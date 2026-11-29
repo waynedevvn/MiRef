@@ -515,8 +515,9 @@ fn build_update_banner(core: &Core) -> Option<Node> {
     if !core.caps.updates || core.media.update_banner_dismissed || core.dialog == Some(crate::ui::Panel::About) {
         return None;
     }
+    let restarting = matches!(core.settings.update_status(), UpdateStatus::Restarting { .. });
     match core.settings.update_status() {
-        UpdateStatus::Ready { version, .. } => Some(Node::with(
+        UpdateStatus::Ready { version, .. } | UpdateStatus::Restarting { version, .. } => Some(Node::with(
             "toasts:update-banner",
             Widget::Island { solid: true, gap: theme::SPACE_10 },
             vec![
@@ -537,11 +538,11 @@ fn build_update_banner(core: &Core) -> Option<Node> {
                 Node::leaf(
                     "toasts:update-banner:apply",
                     Widget::ActionButton {
-                        label: tr("Save and update").into_owned(),
+                        label: if restarting { tr("Restarting…") } else { tr("Save and update") }.into_owned(),
                         icon: None,
                         shortcut: None,
                         kind: ButtonKind::Gold,
-                        disabled: false,
+                        disabled: restarting,
                     },
                 ),
                 Node::leaf(
@@ -561,7 +562,7 @@ fn build_update_banner(core: &Core) -> Option<Node> {
                         icon: None,
                         shortcut: None,
                         kind: ButtonKind::Ghost,
-                        disabled: false,
+                        disabled: restarting,
                     },
                 ),
             ],
@@ -639,6 +640,68 @@ fn build_update_banner(core: &Core) -> Option<Node> {
     }
 }
 
+/// One signed server notice, styled like the startup alert. Only shown when no update banner is
+/// pending (the update banner wins) and the build has software updates.
+fn build_notice_banner(core: &Core) -> Option<Node> {
+    if !core.caps.updates {
+        return None;
+    }
+    let notice = crate::notice::select_banner(&core.media.notices, core.device.now_ms())?;
+    let lang = crate::i18n::lang().code();
+    let (tone, icon) = match notice.level() {
+        crate::notice::Level::Warning => (BadgeTone::Warn, "alert-triangle.svg"),
+        crate::notice::Level::Info => (BadgeTone::Neutral, "info-circle.svg"),
+    };
+    let mut actions = Vec::new();
+    if notice.link().is_some() {
+        actions.push(Node::leaf(
+            "toasts:notice:link",
+            Widget::ActionButton {
+                label: tr("Learn more").into_owned(),
+                icon: None,
+                shortcut: None,
+                kind: ButtonKind::Ghost,
+                disabled: false,
+            },
+        ));
+    }
+    actions.push(Node::leaf(
+        "toasts:notice:dismiss",
+        Widget::ActionButton {
+            label: tr("Dismiss").into_owned(),
+            icon: None,
+            shortcut: None,
+            kind: ButtonKind::Surface,
+            disabled: false,
+        },
+    ));
+    Some(Node::with(
+        "toasts:notice",
+        Widget::Island { solid: true, gap: theme::SPACE_12 },
+        vec![
+            Node::leaf(
+                "toasts:notice:badge",
+                Widget::Badge { label: String::new(), tone, icon: Some(icon.into()), dot: false },
+            ),
+            Node::with(
+                "toasts:notice:copy",
+                Widget::Stack { gap: theme::SPACE_2 },
+                vec![
+                    Node::leaf(
+                        "toasts:notice:title",
+                        Widget::Text { text: notice.title(lang).to_owned(), tone: Tone::Normal },
+                    ),
+                    Node::leaf(
+                        "toasts:notice:body",
+                        Widget::Text { text: notice.body(lang).to_owned(), tone: Tone::Muted },
+                    ),
+                ],
+            ),
+            Node::with("toasts:notice:actions", Widget::Row { gap: theme::SPACE_6 }, actions),
+        ],
+    ))
+}
+
 /// Build the toasts, busy pill, startup error, update banner and top-center alerts tree.
 pub fn build(core: &Core) -> Option<Node> {
     let mut alerts = Vec::new();
@@ -667,6 +730,8 @@ pub fn build(core: &Core) -> Option<Node> {
         alerts.push(build_version_alert(version_alert));
     }
     let update_banner = build_update_banner(core);
+    // The update banner wins over a notice; the notice only fills the island when no update is due.
+    let notice_banner = if update_banner.is_none() { build_notice_banner(core) } else { None };
 
     let mut stack_items: Vec<Node> = core
         .sync
@@ -726,7 +791,7 @@ pub fn build(core: &Core) -> Option<Node> {
         ));
     }
 
-    if alerts.is_empty() && stack_items.is_empty() && update_banner.is_none() {
+    if alerts.is_empty() && stack_items.is_empty() && update_banner.is_none() && notice_banner.is_none() {
         return None;
     }
 
@@ -735,6 +800,8 @@ pub fn build(core: &Core) -> Option<Node> {
         children.push(Node::with("toasts:alerts", Widget::Stack { gap: theme::SPACE_12 }, alerts));
     }
     if let Some(banner) = update_banner {
+        children.push(banner);
+    } else if let Some(banner) = notice_banner {
         children.push(banner);
     }
     if !stack_items.is_empty() {
@@ -845,19 +912,45 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             Vec::new()
         }
         "toasts:update-banner:notes" => {
-            if let UpdateStatus::Available { notes, changelog_url, .. } = core.settings.update_status()
-                && notes.trim().is_empty()
-                && let Ok(valid) = crate::media::validate_http_url(changelog_url)
-            {
-                return vec![Effect::OpenUrl(valid)];
+            if !core.caps.updates {
+                return Vec::new();
             }
-            core.settings.update_notes_open = true;
-            core.dialog = Some(Panel::About);
-            vec![Effect::View]
+            crate::panels::about::open_whats_new(core)
         }
         "toasts:update-banner:later" => {
+            if matches!(core.settings.update_status(), UpdateStatus::Restarting { .. }) {
+                return Vec::new();
+            }
             core.media.update_banner_dismissed = true;
             vec![Effect::View]
+        }
+        "toasts:notice:link" => {
+            if !core.caps.updates {
+                return Vec::new();
+            }
+            let Some(link) = crate::notice::select_banner(&core.media.notices, core.device.now_ms())
+                .and_then(|notice| notice.link().map(str::to_owned))
+            else {
+                return Vec::new();
+            };
+            match crate::media::validate_http_url(&link) {
+                Ok(valid) => vec![Effect::OpenUrl(valid)],
+                Err(msg) => vec![Effect::Error(msg)],
+            }
+        }
+        "toasts:notice:dismiss" => {
+            if !core.caps.updates {
+                return Vec::new();
+            }
+            let Some(id) = crate::notice::select_banner(&core.media.notices, core.device.now_ms())
+                .map(|notice| notice.id().to_owned())
+            else {
+                return Vec::new();
+            };
+            core.media.notices.retain(|notice| notice.id() != id);
+            // Move the banner selection to the next notice so the redraw already reflects it.
+            let _ = crate::notice::banner_tick(core);
+            vec![Effect::DismissNotice(id), Effect::View]
         }
         _ => Vec::new(),
     }
@@ -1007,6 +1100,98 @@ mod tests {
             assert!(matches!(&build(&guest).unwrap().find("toasts:access-wait:title").unwrap().widget,
                 Widget::Text { text, .. } if text == expected));
         }
+    }
+
+    #[test]
+    fn notice_banner_yields_to_the_update_and_dismisses_with_one_effect() {
+        use crate::library::tests::setup;
+        use crate::notice::{Level, sample};
+        let (mut core, _, _) = setup();
+        core.media.notices = vec![sample("info-1", Level::Info, Some("https://miref.e18.us/"), None, None)];
+
+        let tree = build(&core).unwrap();
+        assert!(matches!(
+            &tree.find("toasts:notice:badge").unwrap().widget,
+            Widget::Badge { tone: BadgeTone::Neutral, .. }
+        ));
+        assert!(matches!(
+            &tree.find("toasts:notice:title").unwrap().widget,
+            Widget::Text { text, .. } if text == "Title info-1"
+        ));
+        assert!(matches!(
+            &tree.find("toasts:notice:body").unwrap().widget,
+            Widget::Text { text, .. } if text == "First line of info-1\nSecond line"
+        ));
+        assert_eq!(
+            handle(&mut core, "toasts:notice:link", Value::Click),
+            vec![Effect::OpenUrl("https://miref.e18.us/".into())]
+        );
+
+        // A stored link is validated again at click time instead of being trusted.
+        core.media.notices = vec![sample("info-1", Level::Info, Some("javascript:alert(1)"), None, None)];
+        assert!(matches!(handle(&mut core, "toasts:notice:link", Value::Click).as_slice(), [Effect::Error(_)]));
+
+        core.media.notices = vec![
+            sample("warn-1", Level::Warning, None, None, None),
+            sample("info-1", Level::Info, Some("https://miref.e18.us/"), None, None),
+        ];
+        let tree = build(&core).unwrap();
+        assert!(matches!(
+            &tree.find("toasts:notice:badge").unwrap().widget,
+            Widget::Badge { tone: BadgeTone::Warn, .. }
+        ));
+        assert!(tree.find("toasts:notice:link").is_none(), "warnings carry no link here");
+
+        // Dismissing hides this notice locally and tells the broker; the next notice takes its place.
+        let effects = handle(&mut core, "toasts:notice:dismiss", Value::Click);
+        assert!(effects.contains(&Effect::DismissNotice("warn-1".into())), "{effects:?}");
+        assert_eq!(core.media.notices.len(), 1);
+        assert_eq!(core.media.notice_shown.as_deref(), Some("info-1"));
+        assert!(matches!(
+            &build(&core).unwrap().find("toasts:notice:title").unwrap().widget,
+            Widget::Text { text, .. } if text == "Title info-1"
+        ));
+
+        // The update banner wins over a notice.
+        core.settings.set_update_status(UpdateStatus::Ready { version: "0.3.0".into(), notes: String::new() });
+        let tree = build(&core).unwrap();
+        assert!(tree.find("toasts:update-banner").is_some());
+        assert!(tree.find("toasts:notice").is_none());
+
+        // A build without software updates never fetches notices, so it must not act on one either.
+        let (mut viewer, _, _) = setup();
+        viewer.set_capabilities(crate::Capabilities::viewer());
+        viewer.media.notices = vec![sample("info-1", Level::Info, Some("https://miref.e18.us/"), None, None)];
+        assert!(handle(&mut viewer, "toasts:notice:link", Value::Click).is_empty());
+        assert!(handle(&mut viewer, "toasts:notice:dismiss", Value::Click).is_empty());
+    }
+
+    #[test]
+    fn restart_banner_disables_immediately_and_surfaces_a_failure() {
+        use crate::library::tests::setup;
+
+        let (mut core, _, _) = setup();
+        let ready = UpdateStatus::Ready { version: "0.2.0-beta.21".into(), notes: String::new() };
+        core.settings.set_update_status(ready.clone());
+        assert_eq!(
+            handle(&mut core, "toasts:update-banner:notes", Value::Click),
+            vec![Effect::OpenUrl("https://github.com/waynedevvn/MiRef/releases/tag/v0.2.0-beta.21".into())]
+        );
+        assert!(core.dialog.is_none());
+        assert_eq!(
+            handle(&mut core, "toasts:update-banner:apply", Value::Click),
+            vec![Effect::ApplyUpdate, Effect::View]
+        );
+        // A report from an older check must not undo restart feedback.
+        assert!(core.apply_update_status(ready).is_empty());
+        assert!(matches!(
+            &build(&core).unwrap().find("toasts:update-banner:apply").unwrap().widget,
+            Widget::ActionButton { label, disabled: true, .. } if label == "Restarting…"
+        ));
+        let failed = UpdateStatus::Failed("Updater exited".into());
+        let effects = core.dispatch(crate::Event::UpdateStatus(failed.clone()), &Default::default());
+        assert!(effects.contains(&Effect::Error("Updater exited".into())));
+        assert_eq!(core.settings.update_status(), &failed);
     }
 
     #[test]

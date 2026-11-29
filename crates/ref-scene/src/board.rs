@@ -388,7 +388,7 @@ fn label(f: &mut Frame, id: u32, i: &Item, style: ref_core::CanvasStyle) {
 fn table(f: &mut Frame, id: u32, i: &Item) {
     let Some(table) = &i.table else { return f.graphics(id, &[]) };
     let scale = (i.font_size / 16.).max(0.25);
-    let (pad, line) = (8. * scale, i.font_size * 1.32);
+    let pad = ref_core::table_style::CellLayout::new(i.font_size, false).padding;
     let title = ref_core::table_style::title_height(i);
     let (mut draws, mut cells, mut y) = (Vec::new(), Vec::new(), title);
     if title > 0. {
@@ -414,9 +414,11 @@ fn table(f: &mut Frame, id: u32, i: &Item) {
                 width: scale.max(1.) as f32,
             });
             let style = text::plain_run(i.font_size, if cs.bold { 600 } else { 400 }, &cs.ink);
+            let layout = ref_core::table_style::CellLayout::new(i.font_size, cs.bold);
+            let line = layout.dot_line_height;
             let limit = (((height - pad * 1.5) / line).floor() as usize).max(1);
             let status_tone = cell.and_then(|v| ref_core::ui::table_status_tone(&v.text));
-            let status_space = if status_tone.is_some() { scale * f64::from(theme::TABLE_STATUS_GAP) } else { 0. };
+            let status_space = if status_tone.is_some() { layout.status_width } else { 0. };
             let mut rows = text::wrap(cell.map_or("", |v| v.text.as_str()), &style, (width - pad * 2. - status_space).max(1.));
             if rows.len() > limit { rows.truncate(limit); if let Some(last) = rows.last_mut() { last.pop(); last.push('…'); } }
             let status_color = status_tone.map(|tone| match tone {
@@ -425,15 +427,16 @@ fn table(f: &mut Frame, id: u32, i: &Item) {
                 ref_core::ui::TableStatusTone::Queued => theme::SUBTLE,
             });
             if let Some(fill) = status_color {
+                let dot = layout.dot_center();
                 draws.push(Draw { shape: Shape::Ellipse([
-                    (x + pad + scale * f64::from(theme::TABLE_STATUS_DOT_SIZE) / 2.) as f32,
-                    (y + pad + line * f64::from(theme::TABLE_STATUS_DOT_OFFSET)) as f32,
-                    (scale * f64::from(theme::TABLE_STATUS_DOT_SIZE) / 2.) as f32,
-                    (scale * f64::from(theme::TABLE_STATUS_DOT_SIZE) / 2.) as f32,
+                    (x + dot[0]) as f32,
+                    (y + dot[1]) as f32,
+                    (layout.dot_size / 2.) as f32,
+                    (layout.dot_size / 2.) as f32,
                 ]), fill, stroke: fill, width: 0. });
             }
-            let text_x = x + pad + status_space;
-            cells.push((rows, text_x, y + pad, style));
+            let origin = layout.text_origin(status_tone.is_some());
+            cells.push((rows, x + origin[0], y + origin[1], style));
             x += width;
         }
         y += height;
@@ -510,6 +513,40 @@ mod tests {
 
     fn item(tool: ref_core::tool::Tool) -> Item {
         ref_core::tool::place(tool, [50., 40.], 1., 0).unwrap()
+    }
+
+    #[test]
+    fn table_status_canvas_matches_inline_cell_layout() {
+        let mut item = item(ref_core::tool::Tool::Table);
+        item.name.clear();
+        item.font_size = 13.;
+        let table_data = item.table.as_mut().unwrap();
+        table_data.rows[0][0].text = "Approved".into();
+        let bold = ref_core::table_style::resolve_cell_style(&item, 0, 0).bold;
+        let layout = ref_core::table_style::CellLayout::new(item.font_size, bold);
+        let mut frame = Frame::new(1, 400., 300., 1., 0, false);
+        table(&mut frame, 10, &item);
+        let decoded = decode(&frame.finish()).unwrap();
+        let dot = decoded.ops.iter().find_map(|op| match op {
+            Op::Content(_, Content::Graphics(draws)) => draws.iter().find_map(|d| match d.geometry {
+                ref_canvas::protocol::Geometry::Ellipse(v) => Some(v), _ => None,
+            }),
+            _ => None,
+        }).unwrap();
+        let run = decoded.ops.iter().find_map(|op| match op {
+            Op::Content(_, Content::Text(runs)) => runs.iter().find(|r| r.text == "Approved"),
+            _ => None,
+        }).unwrap();
+        let origin = layout.text_origin(true);
+        let center = layout.dot_center();
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-4, "{a} != {b}");
+        near(run.x as f64, origin[0]);
+        near(run.baseline as f64, origin[1] + layout.ascent);
+        near(dot[0] as f64, center[0]);
+        near(dot[1] as f64, center[1]);
+        // GPUI positions its dot inside the same line box and the input at this origin.
+        near(origin[0], layout.padding + layout.dot_size + (layout.status_width - layout.dot_size));
+        near(center[1], layout.padding + (layout.dot_line_height - layout.dot_size) / 2. + layout.dot_size / 2.);
     }
 
     #[test]

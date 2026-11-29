@@ -23,6 +23,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 ref-keep = { path = "../ref-keep" }
 # Same Loro as ref-editor; only to read version vectors of kept entries (keep.rs, doc.rs).
 loro = "1.18"
+semver = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ref-pur = { path = "../ref-pur" }

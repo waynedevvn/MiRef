@@ -208,11 +208,11 @@ fn compact_topbar_is_one_row_with_more_menu_and_no_layers() {
     core.set_compact_layout(true);
     let top = core.panel(Panel::TopBar).unwrap();
     let all = ids(&top);
-    for id in ["topbar:menu", "topbar:brand", "topbar:title", "topbar:save", "topbar:more", "topbar:focus"] {
+    for id in ["topbar:menu", "topbar:brand", "topbar:title", "topbar:more", "topbar:focus"] {
         assert!(all.iter().any(|i| i == id), "{id} in compact top bar");
     }
     assert!(!all.iter().any(|i| i == "topbar:layers"));
-    assert!(matches!(&top.find("topbar:save").unwrap().widget, Widget::Badge { dot: true, label, .. } if label == "Saved"));
+    assert!(top.find("topbar:save").is_none(), "a settled save shows no badge");
     click(&mut core, Panel::TopBar, "topbar:more:trigger");
     assert!(popover_open(&core.panel(Panel::TopBar).unwrap(), "topbar:more"));
     click(&mut core, Panel::TopBar, "topbar:focus");

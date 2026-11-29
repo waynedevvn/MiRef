@@ -953,7 +953,7 @@ pub fn stage_update(
     bail!("{LINUX_UPDATE_DISABLED_MSG}")
 }
 
-pub fn apply_staged_update(_stage: &Path, _release: &VerifiedRelease) -> Result<()> {
+pub fn apply_staged_update(_stage: &Path, _release: &VerifiedRelease) -> Result<(std::process::Child, PathBuf)> {
     bail!("{LINUX_UPDATE_DISABLED_MSG}")
 }
 

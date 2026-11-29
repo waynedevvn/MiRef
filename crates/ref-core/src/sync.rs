@@ -1823,7 +1823,10 @@ pub(crate) fn pending_uploads_for(core: &Core, board: &str) -> Vec<String> {
 /// `net::Out::Doc` updates only when this device can write (`caps.edit && access::can_write`).
 pub fn flush(core: &mut Core) -> Vec<Effect> {
     let mut effects = Vec::new();
-    if !read_only(core) && crate::library::needs_save(core) {
+    if read_only(core) {
+        return effects;
+    }
+    if crate::library::needs_save(core) {
         if let Err(error) = crate::library::save_result(core) {
             core.library.save_failed = true;
             effects.push(Effect::Error(error.to_string()));
@@ -1859,6 +1862,7 @@ pub fn send_pending(core: &mut Core) -> Vec<Effect> {
         && let Some(board) = core.board.as_ref()
         && core.sync.sessions.contains_key(&id)
         && core.caps.edit
+        && core.library.locked_by.is_none()
         && !core.access.pending.contains_key(&id)
         && access::can_write(core, &id, &core.device.node_id())
     {
@@ -4482,6 +4486,23 @@ mod tests {
                 Effect::Net(net::Out::KeepOpen { board, .. } | net::Out::KeepClose { board }) if board == &board_a
             )),
             "restarting board-b must leave sibling board-a keeper untouched: {fx_restart_b:?}"
+        );
+    }
+
+    #[test]
+    fn flush_skips_sync_and_keeper_for_foreign_locked_board() {
+        let mut owner = core(15);
+        let _ = crate::library::create(&mut owner, "Locked", "");
+        let board = owner.board_id.clone().unwrap();
+        let _ = host(&mut owner, &board);
+        owner.board.as_mut().unwrap().commit(crate::Command::Rename { title: "LocalEdit".into() }).unwrap();
+        owner.library.dirty = true;
+        owner.library.locked_by = Some("Other-Mac".into());
+
+        let effects = flush(&mut owner);
+        assert!(
+            !effects.iter().any(|e| matches!(e, Effect::Net(_))),
+            "flush must not emit sync or Keeper network ops for a foreign-locked board: {effects:?}"
         );
     }
 }

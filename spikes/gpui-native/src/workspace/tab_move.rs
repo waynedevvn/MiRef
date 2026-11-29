@@ -129,6 +129,11 @@ pub(crate) fn init(cx: &mut App) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn init_for_test(cx: &mut App) {
+    cx.set_global(Coordinator::default());
+}
+
 pub(crate) fn pointer_listener(id: WindowId) -> AnyElement {
     canvas(
         |_, _, _| (),
@@ -174,7 +179,10 @@ fn press(
 ) -> bool {
     let local = Point::new(local.x.into(), local.y.into());
     let ws = cx.global::<DesktopWorkspace>();
-    if current_held(cx).is_some() || !ws.can_dock(window_id, cx) {
+    if current_held(cx).is_some()
+        || ws.broker.is_restarting()
+        || !ws.can_dock(window_id, cx)
+    {
         return false;
     }
     let Some(hits) = ws.tab_strip_hits(window_id) else {
@@ -511,6 +519,9 @@ fn tear_off(held: &mut Held, cx: &mut App) -> bool {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        if cx.global::<DesktopWorkspace>().broker.is_restarting() {
+            return false;
+        }
         let origin = held.movement.origin.origin.window;
         held.floating = if held
             .movement
@@ -655,11 +666,15 @@ pub(crate) fn window_closed(window: WindowId, cx: &mut App) {
     }
 }
 
+pub(crate) fn can_start_tab_move(cx: &App) -> bool {
+    current_held(cx).is_none() && !cx.global::<DesktopWorkspace>().broker.is_restarting()
+}
+
 pub(crate) fn move_to_new_window(tab: TabId, cx: &mut App) {
-    let ws = cx.global::<DesktopWorkspace>();
-    if current_held(cx).is_some() {
+    if !can_start_tab_move(cx) {
         return;
     }
+    let ws = cx.global::<DesktopWorkspace>();
     let Some(movement) = LiveMove::begin(&ws.tabs, tab, ws.view(tab)) else {
         return;
     };
@@ -675,10 +690,10 @@ pub(crate) fn move_to_new_window(tab: TabId, cx: &mut App) {
 }
 
 pub(crate) fn move_to_existing_window(tab: TabId, target: WindowId, slot: usize, cx: &mut App) {
-    let ws = cx.global::<DesktopWorkspace>();
-    if current_held(cx).is_some() {
+    if !can_start_tab_move(cx) {
         return;
     }
+    let ws = cx.global::<DesktopWorkspace>();
     let Some(movement) = LiveMove::begin(&ws.tabs, tab, ws.view(tab)) else {
         return;
     };

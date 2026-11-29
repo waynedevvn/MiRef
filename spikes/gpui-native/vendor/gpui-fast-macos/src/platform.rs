@@ -56,6 +56,30 @@ use std::{
     },
 };
 
+/// Optional application-provided symbol lookup for native menu actions.
+static MENU_SYMBOL: OnceLock<fn(&dyn Action) -> Option<&'static str>> = OnceLock::new();
+
+pub fn set_menu_symbol_lookup(lookup: fn(&dyn Action) -> Option<&'static str>) {
+    let _ = MENU_SYMBOL.set(lookup);
+}
+
+static MENU_TITLE_SYMBOLS: OnceLock<Mutex<std::collections::HashMap<String, &'static str>>> = OnceLock::new();
+
+pub fn set_menu_title_symbols(symbols: std::collections::HashMap<String, &'static str>) {
+    *MENU_TITLE_SYMBOLS.get_or_init(Default::default).lock() = symbols;
+}
+
+unsafe fn set_title_symbol(item: &NSMenuItem, title: &str) {
+    if MacPlatform::os_version() < Version::new(26, 0, 0) { return; }
+    let Some(symbol) = MENU_TITLE_SYMBOLS.get().and_then(|symbols| symbols.lock().get(title).copied()) else { return; };
+    unsafe {
+        let image: *mut AnyObject = msg_send![class!(NSImage),
+            imageWithSystemSymbolName: &*NSString::from_str(symbol),
+            accessibilityDescription: &*NSString::from_str(title)];
+        if !image.is_null() { let _: () = msg_send![item, setImage: image]; }
+    }
+}
+
 const MAC_PLATFORM_IVAR: &CStr = c"platform";
 static mut APP_CLASS: *const AnyClass = ptr::null();
 static mut APP_DELEGATE_CLASS: *const AnyClass = ptr::null();
@@ -423,6 +447,16 @@ impl MacPlatform {
                         );
                     }
 
+                    if Self::os_version() >= Version::new(26, 0, 0)
+                        && let Some(symbol) = MENU_SYMBOL.get().and_then(|lookup| lookup(action.as_ref()))
+                    {
+                        let image: *mut AnyObject = msg_send![class!(NSImage),
+                            imageWithSystemSymbolName: &*NSString::from_str(symbol),
+                            accessibilityDescription: &*NSString::from_str(name)];
+                        if !image.is_null() {
+                            let _: () = msg_send![&item, setImage: image];
+                        }
+                    }
                     if *checked {
                         item.setState(NSControlStateValueOn);
                     }
@@ -447,6 +481,7 @@ impl MacPlatform {
                     item.setSubmenu(Some(&submenu));
                     item.setEnabled(!disabled);
                     item.setTitle(&NSString::from_str(name));
+                    set_title_symbol(&item, name);
                     item
                 }
                 MenuItem::SystemMenu(OsMenu { name, menu_type }) => {
@@ -455,6 +490,7 @@ impl MacPlatform {
                     let _: () = msg_send![&submenu, setDelegate: delegate];
                     item.setSubmenu(Some(&submenu));
                     item.setTitle(&NSString::from_str(name));
+                    set_title_symbol(&item, name);
 
                     match menu_type {
                         SystemMenuType::Services => {

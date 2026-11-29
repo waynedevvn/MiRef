@@ -2,7 +2,7 @@
 name = "ref-text"
 version = "0.1.0"
 edition = "2024"
-license = "PolyForm-Noncommercial-1.0.0"
+license = "PolyForm-Noncommercial-1.0.0 OR LicenseRef-PolyForm-Internal-Use-1.0.0"
 
 [dependencies]
 etagere = "0.2"

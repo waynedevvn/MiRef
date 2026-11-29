@@ -387,6 +387,43 @@ pub fn resolve_cell_style(item: &Node, r: usize, c: usize) -> ResolvedCellStyle 
     ResolvedCellStyle { fill, ink, border, bold, is_header, is_footer: is_footer_row }
 }
 
+/// Geometry shared by the canvas table and its inline editor, in world units.
+#[derive(Debug, Clone, Copy)]
+pub struct CellLayout {
+    pub padding: f64,
+    pub line_height: f64,
+    pub ascent: f64,
+    pub dot_size: f64,
+    pub dot_line_height: f64,
+    pub status_width: f64,
+}
+
+impl CellLayout {
+    pub fn new(font_size: f64, bold: bool) -> Self {
+        let scale = (font_size / 16.).max(0.25);
+        let metrics = ref_text::line_metrics(&ref_text::Style {
+            family: "Open Sans".into(), size: font_size, weight: if bold { 600 } else { 400 },
+            italic: false, spacing: 0.,
+        });
+        Self {
+            padding: 8. * scale,
+            line_height: metrics.ascent + metrics.descent,
+            ascent: metrics.ascent,
+            dot_size: scale * f64::from(crate::theme::TABLE_STATUS_DOT_SIZE),
+            dot_line_height: font_size * 1.32,
+            status_width: scale * f64::from(crate::theme::TABLE_STATUS_GAP),
+        }
+    }
+
+    pub fn text_origin(self, status: bool) -> [f64; 2] {
+        [self.padding + if status { self.status_width } else { 0. }, self.padding]
+    }
+
+    pub fn dot_center(self) -> [f64; 2] {
+        [self.padding + self.dot_size / 2., self.padding + self.dot_line_height / 2.]
+    }
+}
+
 /// Height of the optional table title strip in world units (zero when `item.name` is empty).
 /// A titled table's whole spare height is its title strip, so the rows always end at the item
 /// box's bottom edge (old boards stored a taller title area than `32 * scale`).

@@ -351,6 +351,18 @@ impl BoardSession {
     /// first call ticks, saves and releases the board (and bumps the generation to invalidate
     /// pending work). The returned board-scoped effects are routed by the process services.
     pub(crate) fn close_final(&mut self) -> Vec<Effect> {
+        self.close(true)
+    }
+
+    /// Close a session skipped by update restart without ticking or saving its snapshot.
+    ///
+    /// A sharing-role viewer can hold the local file lock while carrying a dirty snapshot from an
+    /// incoming sync update. Finalization releases the lock without writing to disk.
+    pub(crate) fn close_skipped(&mut self) -> Vec<Effect> {
+        self.close(false)
+    }
+
+    fn close(&mut self, flush_and_save: bool) -> Vec<Effect> {
         if self.closed {
             return Vec::new();
         }
@@ -362,6 +374,10 @@ impl BoardSession {
         self.ordered_drops.clear();
         self.media_aliases.clear();
         self.send_timer = false;
+        if !flush_and_save {
+            ref_core::library::release_open_board(&mut self.core);
+            return Vec::new();
+        }
         let state = self.core.ui_state(false, false);
         let mut effects = self.core.dispatch(Event::Tick, &state);
         let close_effects = ref_core::library::close_board(&mut self.core);
@@ -457,11 +473,16 @@ mod tests {
     struct MemStoreFiles {
         files: RefCell<BTreeMap<String, Vec<u8>>>,
         writes: Cell<usize>,
+        fail_doc_writes: Cell<bool>,
     }
 
     impl MemStore {
         fn writes(&self) -> usize {
             self.0.writes.get()
+        }
+
+        fn set_fail_doc_writes(&self, fail: bool) {
+            self.0.fail_doc_writes.set(fail);
         }
     }
 
@@ -470,6 +491,9 @@ mod tests {
             self.0.files.borrow().get(name).cloned()
         }
         fn write(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+            if self.0.fail_doc_writes.get() && name.ends_with("/doc.loro") {
+                return Err(std::io::Error::other("injected write failure"));
+            }
             self.0.writes.set(self.0.writes.get() + 1);
             self.0.files.borrow_mut().insert(name.into(), bytes.into());
             Ok(())
@@ -771,5 +795,167 @@ mod tests {
         session.core.dispatch(Event::Run(Action::FocusMode), &state);
         assert!(!session.strip_visible());
         assert_eq!(session.viewport_area()[1], base_top);
+    }
+
+    #[test]
+    fn restart_flush_with_foreign_writer_and_pending_title_emits_no_doc() {
+        let (mut session, store, board_id) = edited_session();
+        join_sync(&mut session, &store, &board_id);
+        let _ = crate::flush_for_close(&mut session.core, |_| {});
+        assert_eq!(session.core.board().unwrap().title(), "Session board");
+
+        // Another live writer takes over the shared heartbeat lock.
+        let foreign = ref_core::library::BoardLock {
+            machine: "Other-Mac".into(),
+            pid: 999,
+            timestamp_ms: TestDevice.now_ms(),
+            ..Default::default()
+        };
+        store
+            .write(
+                &format!("boards/{board_id}/.lock"),
+                &serde_json::to_vec(&foreign).unwrap(),
+            )
+            .unwrap();
+
+        let mut sent = Vec::new();
+        let outcome = crate::restart_flush(&mut session.core, Some("Skipped rename"), |out| sent.push(out))
+            .expect("confirmed live foreign writer is skipped");
+        assert_eq!(outcome, ref_core::library::RestartSaveOutcome::Skipped);
+        assert!(ref_core::sync::read_only(&session.core));
+        assert!(
+            session
+                .core
+                .panel(ref_core::ui::Panel::Toasts)
+                .and_then(|toasts| toasts.find("toasts:board-lock").cloned())
+                .is_some(),
+            "board was demoted to foreign-locked"
+        );
+        assert_eq!(session.core.board().unwrap().title(), "Session board");
+        assert!(
+            !sent.iter().any(|out| matches!(out, net::Out::Doc { .. })),
+            "a foreign-locked board must never broadcast Out::Doc: {sent:?}"
+        );
+        // Even a direct send_pending on a foreign-locked board emits no Out::Doc.
+        assert!(
+            !ref_core::sync::send_pending(&mut session.core)
+                .iter()
+                .any(|e| matches!(e, Effect::Net(net::Out::Doc { .. })))
+        );
+    }
+
+    #[test]
+    fn restart_skipped_sharing_viewer_holding_local_lock_never_writes_on_finalization() {
+        let store = MemStore::default();
+        let owner_key = [9u8; 32];
+        let owner_node = ref_sync::node_id_from_key(&owner_key);
+        let viewer_node = TestDevice.node_id();
+
+        let mut owner_core = Core::new(Box::new(store.clone()), 1);
+        ref_core::library::create_fixture(&mut owner_core, "Shared Viewer Board", Vec::new());
+        let board_id = owner_core.board_id().unwrap().to_owned();
+        let _ = ref_core::library::close_board(&mut owner_core);
+
+        let body = AccessBody {
+            board: board_id.clone(),
+            owner_node: owner_node.clone(),
+            rev: 1,
+            members: vec![
+                Member {
+                    email: "owner@example.test".into(),
+                    name: "Owner".into(),
+                    role: Role::Owner,
+                    nodes: vec![owner_node.clone()],
+                    picture: String::new(),
+                },
+                Member {
+                    email: "viewer@example.test".into(),
+                    name: "Viewer".into(),
+                    role: Role::Viewer,
+                    nodes: vec![viewer_node],
+                    picture: String::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        let mut payload = b"miref-board-access-v1\0".to_vec();
+        payload.extend(serde_json::to_vec(&body).unwrap());
+        let record = SignedAccess {
+            signature: ref_sync::sign_with_key(&owner_key, &payload),
+            body,
+        };
+        store
+            .write(&format!("access/{board_id}.json"), &serde_json::to_vec(&record).unwrap())
+            .unwrap();
+        let mut pin_payload = b"miref-owner-pin-v1\0".to_vec();
+        pin_payload.extend(board_id.as_bytes());
+        pin_payload.push(0);
+        pin_payload.extend(owner_node.as_bytes());
+        let pin = serde_json::json!({
+            "board": board_id,
+            "ownerNode": owner_node,
+            "signature": TestDevice.sign(&pin_payload),
+        });
+        store
+            .write(&format!("access/{board_id}.pin.json"), &serde_json::to_vec(&pin).unwrap())
+            .unwrap();
+
+        // The viewer opens the board alone on this machine, so it holds the local file lock.
+        let mut core = Core::new(Box::new(store.clone()), 2);
+        core.set_platform(Platform::Mac);
+        core.set_device(Box::new(TestDevice));
+        let _ = ref_core::library::open(&mut core, &board_id);
+        let _ = ref_core::sync::host(&mut core, &board_id);
+        assert!(
+            core.panel(ref_core::ui::Panel::Toasts)
+                .and_then(|toasts| toasts.find("toasts:board-lock").cloned())
+                .is_none(),
+            "viewer holds the local file lock"
+        );
+        assert!(store.read(&format!("boards/{board_id}/.lock")).is_some());
+        assert!(ref_core::sync::read_only(&core), "sharing role is Viewer");
+
+        // An incoming remote update updates the viewer's in-memory snapshot and leaves it dirty.
+        let saved_doc = store.read(&format!("boards/{board_id}/doc.loro")).unwrap();
+        let mut remote = ref_editor::Editor::from_snapshot(&saved_doc).unwrap();
+        let before = remote.version();
+        remote
+            .execute(ref_editor::Command::Rename { title: "Incoming remote title".into() })
+            .unwrap();
+        let delta = remote.updates_since(&before).unwrap();
+        store.set_fail_doc_writes(true);
+        let state = core.ui_state(false, false);
+        let _ = core.dispatch(
+            Event::Net(net::In::DocUpdate {
+                board: board_id.clone(),
+                node: owner_node,
+                bytes: delta,
+            }),
+            &state,
+        );
+        store.set_fail_doc_writes(false);
+        assert_eq!(core.board().unwrap().title(), "Incoming remote title");
+
+        let mut session = BoardSession::init(core, 3);
+        let writes_before = store.writes();
+        let doc_before = store.read(&format!("boards/{board_id}/doc.loro"));
+
+        let mut sent = Vec::new();
+        let outcome = crate::restart_flush(&mut session.core, Some("Viewer edit"), |out| sent.push(out))
+            .expect("sharing viewer is skipped");
+        assert_eq!(outcome, ref_core::library::RestartSaveOutcome::Skipped);
+        assert!(sent.is_empty());
+        assert_eq!(store.writes(), writes_before);
+
+        // Carrying the skip decision into finalization releases the local lock without saving.
+        let effects = session.close_skipped();
+        assert!(effects.is_empty());
+        assert!(session.is_closed());
+        assert_eq!(store.writes(), writes_before, "finalization must not write a skipped viewer board");
+        assert_eq!(store.read(&format!("boards/{board_id}/doc.loro")), doc_before);
+        assert!(
+            store.read(&format!("boards/{board_id}/.lock")).is_none(),
+            "local lock is still released on quit"
+        );
     }
 }

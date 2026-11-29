@@ -135,7 +135,7 @@ pub enum SessionEvent {
     /// Process-wide URL open routed via broker.
     OpenUrl(String),
     /// Process-wide quit-for-update routed via broker.
-    QuitForUpdate,
+    QuitForUpdate(crate::updater::Handoff),
 }
 
 /// One stamped message delivered to a session mailbox.
@@ -399,8 +399,9 @@ impl<W> DeliveryHub<W> {
                         BrokerEvent::Update(status) => {
                             SessionEvent::Core(Event::UpdateStatus(status))
                         }
+                        BrokerEvent::Notices(list) => SessionEvent::Core(Event::Notices(list)),
                         BrokerEvent::OpenUrl(url) => SessionEvent::OpenUrl(url),
-                        BrokerEvent::QuitForUpdate => SessionEvent::QuitForUpdate,
+                        BrokerEvent::QuitForUpdate(handoff) => SessionEvent::QuitForUpdate(handoff),
                     });
                 }
             }
@@ -422,6 +423,8 @@ pub enum BackgroundEffect {
     CancelBoardImport(u64),
     ComputeDominantColors { job_id: u64, board_id: Option<String>, hashes: Vec<String> },
     CheckUpdates,
+    CheckNotices,
+    DismissNotice(String),
     ApplyUpdate,
     SaveFiles { folder: String, files: Vec<(String, Vec<u8>)> },
     SwitchLibraryFolder { path: String, move_boards: bool },
@@ -620,6 +623,8 @@ pub fn route_effects<W: Copy>(
                 })
             }
             Effect::CheckUpdates => routed.background.push(BackgroundEffect::CheckUpdates),
+            Effect::CheckNotices => routed.background.push(BackgroundEffect::CheckNotices),
+            Effect::DismissNotice(id) => routed.background.push(BackgroundEffect::DismissNotice(id)),
             Effect::ApplyUpdate => routed.background.push(BackgroundEffect::ApplyUpdate),
             Effect::SaveFiles { folder, files } => {
                 routed.background.push(BackgroundEffect::SaveFiles { folder, files })
@@ -820,7 +825,7 @@ pub(crate) enum DeliveryFollowUp {
     /// Process-wide URL open.
     OpenUrl(String),
     /// Process-wide quit-for-update.
-    QuitForUpdate,
+    QuitForUpdate(crate::updater::Handoff),
 }
 
 /// Result of attempting to deliver one stamped [`SessionEvent`] to a [`BoardSession`].
@@ -934,13 +939,8 @@ pub(crate) fn deliver_event<W: Copy>(
             routed.extend(route_effects(session, effects, owner, now, true));
         }
         SessionEvent::Reading(label) => {
-            if !session.core.set_busy(label).is_empty() {
-                if let Some(w) = owner.filter(|_| session.is_mounted()) {
-                    routed.window = Some((w, vec![WindowEffect::View]));
-                } else {
-                    session.mark_dirty_view();
-                }
-            }
+            let effects = session.core.set_busy(label);
+            routed.extend(route_effects(session, effects, owner, now, true));
         }
         SessionEvent::DropResolved { seq, target, primed, drop } => {
             let ready = session.ordered_drops.complete(
@@ -1014,8 +1014,8 @@ pub(crate) fn deliver_event<W: Copy>(
         SessionEvent::OpenUrl(url) => {
             follow_up.push(DeliveryFollowUp::OpenUrl(url));
         }
-        SessionEvent::QuitForUpdate => {
-            follow_up.push(DeliveryFollowUp::QuitForUpdate);
+        SessionEvent::QuitForUpdate(handoff) => {
+            follow_up.push(DeliveryFollowUp::QuitForUpdate(handoff));
         }
     }
 

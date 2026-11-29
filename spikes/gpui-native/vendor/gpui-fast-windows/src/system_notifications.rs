@@ -13,9 +13,14 @@ use gpui::{
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::{
-    ToastActivatedEventArgs, ToastNotification, ToastNotificationManager, ToastNotifier,
+    NotificationSetting, ToastActivatedEventArgs, ToastNotification, ToastNotificationManager,
+    ToastNotifier,
 };
 use windows::core::{IInspectable, Interface as _, h};
+
+const DELIVERY_OK: &str = "gpui.delivery:ok";
+const DELIVERY_DENIED: &str = "gpui.delivery:denied";
+const DELIVERY_FAILED: &str = "gpui.delivery:failed";
 
 type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationResponse)>>>>;
 
@@ -47,9 +52,32 @@ impl SystemNotificationState {
         app_identity: Option<(&str, &str)>,
         notification: SystemNotification,
     ) -> windows::core::Result<()> {
+        let tag = notification.tag.clone();
+        match self.try_show(has_package_identity, app_identity, notification) {
+            Ok(receipt) => {
+                self.send_receipt(tag, receipt);
+                Ok(())
+            }
+            Err(error) => {
+                self.send_receipt(tag, DELIVERY_FAILED);
+                Err(error)
+            }
+        }
+    }
+
+    fn try_show(
+        &mut self,
+        has_package_identity: bool,
+        app_identity: Option<(&str, &str)>,
+        notification: SystemNotification,
+    ) -> windows::core::Result<&'static str> {
         let Some(notifier) = self.notifier(has_package_identity, app_identity)? else {
-            return Ok(());
+            return Ok(DELIVERY_FAILED);
         };
+        if notifier.Setting()? != NotificationSetting::Enabled {
+            log::info!("system notification denied by Windows notification settings");
+            return Ok(DELIVERY_DENIED);
+        }
 
         let document = toast_document(&notification)?;
         let toast = ToastNotification::CreateToastNotification(&document)?;
@@ -87,7 +115,16 @@ impl SystemNotificationState {
         }
         notifier.Show(&toast)?;
         self.active_toasts.insert(notification.tag, toast);
-        Ok(())
+        Ok(DELIVERY_OK)
+    }
+
+    fn send_receipt(&self, tag: SharedString, receipt: &'static str) {
+        self.response_sender
+            .unbounded_send(SystemNotificationResponse {
+                tag,
+                action_id: Some(SharedString::from(receipt)),
+            })
+            .ok();
     }
 
     pub(crate) fn dismiss(&mut self, tag: &str) {

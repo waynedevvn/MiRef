@@ -2,7 +2,7 @@
   "name": "miref-web",
   "private": true,
   "version": "0.0.0",
-  "license": "PolyForm-Noncommercial-1.0.0",
+  "license": "PolyForm-Noncommercial-1.0.0 OR LicenseRef-PolyForm-Internal-Use-1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",

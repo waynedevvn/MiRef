@@ -1,8 +1,8 @@
 # MiRef trademark policy
 
-The source code of MiRef is licensed under the PolyForm Noncommercial License 1.0.0. **The license does not grant any
-right to use the MiRef name, the Eighteen Studio name, or the MiRef logos and icons** (PolyForm Noncommercial 1.0.0,
-"No Other Rights"). These marks belong to Wayne and identify the official MiRef builds.
+The source code of MiRef is licensed under the PolyForm Noncommercial License 1.0.0 or the PolyForm Internal Use License
+1.0.0. **Neither license grants any right to use the MiRef name, the Eighteen Studio name, or the MiRef logos and icons**
+("No Other Rights" in both). These marks belong to Wayne and identify the official MiRef builds.
 
 ## You may
 

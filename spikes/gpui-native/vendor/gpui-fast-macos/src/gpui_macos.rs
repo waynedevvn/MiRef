@@ -46,7 +46,7 @@ pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 pub(crate) use window::*;
 
-pub use platform::MacPlatform;
+pub use platform::{MacPlatform, set_menu_symbol_lookup, set_menu_title_symbols};
 
 trait BoolExt {
     fn to_objc(self) -> Bool;

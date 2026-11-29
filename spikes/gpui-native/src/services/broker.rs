@@ -42,8 +42,9 @@ pub enum BrokerEvent {
     Net(net::In),
     Auth(auth::In),
     Update(settings::UpdateStatus),
+    Notices(Vec<ref_core::notice::Notice>),
     OpenUrl(String),
-    QuitForUpdate,
+    QuitForUpdate(crate::updater::Handoff),
 }
 
 /// Records which windows were hidden before an interactive region capture so every hidden window
@@ -226,10 +227,11 @@ enum AuthDelivery {
 
 enum MiscEvent {
     Update(settings::UpdateStatus),
+    Notices,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     FirewallBlocked(bool),
     OpenUrl { target: SubscriberId, url: String },
-    QuitForUpdate { target: SubscriberId },
+    QuitForUpdate { target: SubscriberId, handoff: crate::updater::Handoff },
 }
 
 struct BrokerInner {
@@ -259,11 +261,15 @@ pub struct Broker {
     capture_active: AtomicBool,
     update_check_active: Arc<AtomicBool>,
     update_apply_active: Arc<AtomicBool>,
+    notice_check_active: Arc<AtomicBool>,
+    notices: Arc<crate::notices::NoticeCenter>,
     fw_check_active: Arc<AtomicBool>,
     n0_timeout: Duration,
     inner: Mutex<BrokerInner>,
     /// Shared wake callback installed on `SyncHandle` and background threads.
     wake_hook: Arc<Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>>,
+    #[cfg(test)]
+    apply_update_hook: Mutex<Option<Box<dyn Fn(SubscriberId) + Send + Sync>>>,
 }
 
 impl Broker {
@@ -312,6 +318,7 @@ impl Broker {
         let (auth_tx, auth_rx) = mpsc::channel();
         let (misc_tx, misc_rx) = mpsc::channel();
         let updater = Arc::new(crate::updater::Updater::new(config_root));
+        let notices = Arc::new(crate::notices::NoticeCenter::production(config_root));
         let pending_rollback = crate::updater::Updater::rollback_status();
         Self {
             root: config_root.to_path_buf(),
@@ -327,6 +334,8 @@ impl Broker {
             capture_active: AtomicBool::new(false),
             update_check_active: Arc::new(AtomicBool::new(false)),
             update_apply_active: Arc::new(AtomicBool::new(false)),
+            notice_check_active: Arc::new(AtomicBool::new(false)),
+            notices,
             fw_check_active: Arc::new(AtomicBool::new(false)),
             n0_timeout,
             inner: Mutex::new(BrokerInner {
@@ -341,6 +350,8 @@ impl Broker {
                 misc_rx,
             }),
             wake_hook: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(test)]
+            apply_update_hook: Mutex::new(None),
         }
     }
 
@@ -369,8 +380,14 @@ impl Broker {
                 false
             };
             inner.subscribers.insert(id, Subscriber { wake: wake.clone(), queue });
+            // A new subscriber starts with no banner: send the list only when it has something.
+            let visible = self.notices.broadcast_visible();
+            let has_notices = !visible.is_empty();
+            if has_notices {
+                inner.subscribers.get_mut(&id).unwrap().queue.push_back(BrokerEvent::Notices(visible));
+            }
             self.sync_wake_hooks_locked(&inner);
-            had_rollback
+            had_rollback || has_notices
         };
         if notify {
             wake();
@@ -380,34 +397,55 @@ impl Broker {
     /// Unsubscribe `sub` and leave only the boards and Keeper memberships it owned.
     /// Does not shut down the shared `SyncHandle` while other tabs remain active.
     pub fn unsubscribe(&self, sub: SubscriberId) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.subscribers.remove(&sub);
-        self.sync_wake_hooks_locked(&inner);
-
-        let owned: Vec<String> = inner
-            .boards
-            .iter()
-            .filter_map(|(b, e)| (e.owner == sub).then_some(b.clone()))
-            .collect();
-        for board in &owned {
-            inner.boards.remove(board);
-        }
-
-        match &mut inner.sync {
-            SyncState::Running { handle, .. } => {
-                for board in &owned {
-                    handle.leave(board);
-                    handle.keeper_close(board);
-                    handle.clear_board_relay(board);
+        let rerouted_wake = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut handoff_wake = None;
+            if let Some(removed) = inner.subscribers.remove(&sub) {
+                for event in removed.queue {
+                    if let BrokerEvent::QuitForUpdate(handoff) = event {
+                        if let Some(&dest) = inner.subscribers.keys().min() {
+                            if let Some(target) = inner.subscribers.get_mut(&dest) {
+                                target.queue.push_back(BrokerEvent::QuitForUpdate(handoff));
+                                handoff_wake = Some(target.wake.clone());
+                            }
+                        } else {
+                            drop(handoff);
+                            self.update_apply_active.store(false, Ordering::SeqCst);
+                        }
+                    }
                 }
             }
-            SyncState::Starting { queued, legacy_starts, .. } => {
-                queued.retain(|(s, out)| {
-                    *s != sub && out_board(out).is_none_or(|b| !owned.iter().any(|o| o == b))
-                });
-                legacy_starts.retain(|s| *s != sub);
+            self.sync_wake_hooks_locked(&inner);
+
+            let owned: Vec<String> = inner
+                .boards
+                .iter()
+                .filter_map(|(b, e)| (e.owner == sub).then_some(b.clone()))
+                .collect();
+            for board in &owned {
+                inner.boards.remove(board);
             }
-            SyncState::Idle => {}
+
+            match &mut inner.sync {
+                SyncState::Running { handle, .. } => {
+                    for board in &owned {
+                        handle.leave(board);
+                        handle.keeper_close(board);
+                        handle.clear_board_relay(board);
+                    }
+                }
+                SyncState::Starting { queued, legacy_starts, .. } => {
+                    queued.retain(|(s, out)| {
+                        *s != sub && out_board(out).is_none_or(|b| !owned.iter().any(|o| o == b))
+                    });
+                    legacy_starts.retain(|s| *s != sub);
+                }
+                SyncState::Idle => {}
+            }
+            handoff_wake
+        };
+        if let Some(wake) = rerouted_wake {
+            wake();
         }
     }
 
@@ -870,14 +908,22 @@ impl Broker {
             });
     }
 
+    /// Process-wide notice center shared with the main-thread OS notifier.
+    pub(crate) fn notices(&self) -> Arc<crate::notices::NoticeCenter> {
+        self.notices.clone()
+    }
+
     /// Check for updates once across the process, broadcasting status updates to all subscribers.
     pub fn check_updates(&self) {
-        if self.update_check_active.swap(true, Ordering::SeqCst) {
+        if self.update_apply_active.load(Ordering::SeqCst)
+            || self.update_check_active.swap(true, Ordering::SeqCst)
+        {
             return;
         }
         let tx = self.misc_tx.clone();
         let wake = self.make_broadcast_wake();
         let updater = self.updater.clone();
+        let notices = self.notices.clone();
         let active = self.update_check_active.clone();
         let spawned = std::thread::Builder::new().name("miref-updates".into()).spawn(move || {
             let tx_progress = tx.clone();
@@ -886,6 +932,8 @@ impl Broker {
                 let _ = tx_progress.send(MiscEvent::Update(progress));
                 wake_progress();
             });
+            notices.set_update(&status);
+            notices.request_evaluate();
             active.store(false, Ordering::SeqCst);
             let _ = tx.send(MiscEvent::Update(status));
             wake();
@@ -895,33 +943,125 @@ impl Broker {
         }
     }
 
-    /// Apply a staged update once across the process.
-    pub fn apply_update(&self, requester: SubscriberId) {
+    pub fn check_notices(&self) {
+        match self.notices.begin_refresh() {
+            crate::notices::Refresh::Disabled { changed } => {
+                if changed {
+                    let _ = self.misc_tx.send(MiscEvent::Notices);
+                    self.make_broadcast_wake()();
+                }
+                self.notices.request_evaluate();
+            }
+            crate::notices::Refresh::NoSource { changed } => {
+                if changed {
+                    let _ = self.misc_tx.send(MiscEvent::Notices);
+                    self.make_broadcast_wake()();
+                }
+                self.notices.request_evaluate();
+            }
+            crate::notices::Refresh::Fetch { url, changed } => {
+                if changed {
+                    let _ = self.misc_tx.send(MiscEvent::Notices);
+                    self.make_broadcast_wake()();
+                }
+                if self.notice_check_active.swap(true, Ordering::SeqCst) {
+                    self.notices.request_evaluate();
+                    return;
+                }
+                let tx = self.misc_tx.clone();
+                let wake = self.make_broadcast_wake();
+                let center = self.notices.clone();
+                let active = self.notice_check_active.clone();
+                let spawned = std::thread::Builder::new().name("miref-notices".into()).spawn(move || {
+                    center.commit(crate::notices::fetch(&url));
+                    active.store(false, Ordering::SeqCst);
+                    let _ = tx.send(MiscEvent::Notices);
+                    wake();
+                    center.request_evaluate();
+                });
+                if spawned.is_err() {
+                    self.notice_check_active.store(false, Ordering::SeqCst);
+                    self.notices.request_evaluate();
+                }
+            }
+        }
+    }
+
+    pub fn dismiss_notice(&self, id: &str) {
+        if self.notices.dismiss(id) {
+            let _ = self.misc_tx.send(MiscEvent::Notices);
+            self.make_broadcast_wake()();
+        }
+    }
+
+    /// Claim the process-wide restart and announce it to all sessions.
+    pub fn begin_update_restart(&self, status: settings::UpdateStatus) -> bool {
         if self.update_apply_active.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        if self.update_check_active.load(Ordering::SeqCst) {
+            self.fail_update_restart(ref_core::i18n::tr("Checking for updates…").into_owned());
+            return false;
+        }
+        self.notices.set_update(&status);
+        let _ = self.misc_tx.send(MiscEvent::Update(status));
+        self.make_broadcast_wake()();
+        true
+    }
+
+    pub fn is_restarting(&self) -> bool {
+        self.update_apply_active.load(Ordering::SeqCst)
+    }
+
+    pub fn fail_update_restart(&self, message: String) {
+        self.update_apply_active.store(false, Ordering::SeqCst);
+        let status = settings::UpdateStatus::Failed(message);
+        self.notices.set_update(&status);
+        let _ = self.misc_tx.send(MiscEvent::Update(status));
+        self.make_broadcast_wake()();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_apply_update_hook(&self, hook: impl Fn(SubscriberId) + Send + Sync + 'static) {
+        *self.apply_update_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Launch the helper after the initial save. Keep the restart claimed until quit or failure.
+    pub fn apply_update(&self, requester: SubscriberId) {
+        #[cfg(test)]
+        if let Some(hook) = self.apply_update_hook.lock().unwrap().as_ref() {
+            hook(requester);
             return;
         }
         let tx = self.misc_tx.clone();
         let wake = self.make_broadcast_wake();
         let updater = self.updater.clone();
+        let notices = self.notices.clone();
         let active = self.update_apply_active.clone();
         let spawned = std::thread::Builder::new().name("miref-update-apply".into()).spawn(move || {
-            match updater.apply() {
-                crate::updater::ApplyOutcome::QuitForRestart => {
-                    let _ = tx.send(MiscEvent::QuitForUpdate { target: requester });
+            let status = match updater.apply() {
+                crate::updater::ApplyOutcome::QuitForRestart(handoff) => {
+                    let _ = tx.send(MiscEvent::QuitForUpdate { target: requester, handoff });
+                    wake();
+                    return;
                 }
-                crate::updater::ApplyOutcome::OpenDownload { url, status } => {
-                    let _ = tx.send(MiscEvent::Update(status));
+                crate::updater::ApplyOutcome::OpenDownload { url, status, error } => {
+                    if let Some(error) = error {
+                        let _ = tx.send(MiscEvent::Update(settings::UpdateStatus::Failed(error)));
+                    }
                     let _ = tx.send(MiscEvent::OpenUrl { target: requester, url });
+                    status
                 }
-                crate::updater::ApplyOutcome::Failed(status) => {
-                    let _ = tx.send(MiscEvent::Update(status));
-                }
-            }
+                crate::updater::ApplyOutcome::Failed(status) => status,
+            };
+            notices.set_update(&status);
+            notices.request_evaluate();
             active.store(false, Ordering::SeqCst);
+            let _ = tx.send(MiscEvent::Update(status));
             wake();
         });
-        if spawned.is_err() {
-            self.update_apply_active.store(false, Ordering::SeqCst);
+        if let Err(error) = spawned {
+            self.fail_update_restart(error.to_string());
         }
     }
 
@@ -1333,6 +1473,10 @@ impl Broker {
                         wakes,
                     );
                 }
+                MiscEvent::Notices => {
+                    let visible = self.notices.broadcast_visible();
+                    broadcast_tagged(&mut inner.subscribers, || BrokerEvent::Notices(visible.clone()), wakes);
+                }
                 MiscEvent::FirewallBlocked(blocked) => {
                     broadcast_tagged(
                         &mut inner.subscribers,
@@ -1345,9 +1489,12 @@ impl Broker {
                         push_tagged(&mut inner.subscribers, dest, BrokerEvent::OpenUrl(url), wakes);
                     }
                 }
-                MiscEvent::QuitForUpdate { target } => {
+                MiscEvent::QuitForUpdate { target, handoff } => {
                     if let Some(dest) = pick_single_target(&inner.subscribers, target) {
-                        push_tagged(&mut inner.subscribers, dest, BrokerEvent::QuitForUpdate, wakes);
+                        push_tagged(&mut inner.subscribers, dest, BrokerEvent::QuitForUpdate(handoff), wakes);
+                    } else {
+                        drop(handoff);
+                        self.update_apply_active.store(false, Ordering::SeqCst);
                     }
                 }
             }
@@ -1631,6 +1778,64 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::AtomicUsize;
 
+    #[test]
+    fn notices_new_subscriber_and_toggle_broadcast_cached_state() {
+        let mut h = Harness::new();
+        h.broker.notices = Arc::new(crate::notices::tests::center(h._dir.path(), Some("https://example.com/notice"), crate::notices::tests::KEY));
+        assert!(h.broker.notices.commit(Ok(crate::notices::tests::VALID.into())));
+        let sub = h.broker.subscribe(|| {});
+        assert!(matches!(h.broker.drain(sub).as_slice(), [BrokerEvent::Notices(list)] if list.len() == 1));
+        std::fs::write(h._dir.path().join("settings.json"), r#"{"notifyNews":false}"#).unwrap();
+        h.broker.check_notices();
+        assert!(matches!(h.broker.drain(sub).as_slice(), [BrokerEvent::Notices(list)] if list.is_empty()));
+        std::fs::write(h._dir.path().join("settings.json"), r#"{"notifyNews":true}"#).unwrap();
+        // A fetch already in flight keeps this test offline and proves the cache arrives before it completes.
+        h.broker.notice_check_active.store(true, Ordering::SeqCst);
+        h.broker.check_notices();
+        assert!(matches!(h.broker.drain(sub).as_slice(), [BrokerEvent::Notices(list)] if list.len() == 1));
+    }
+
+    #[test]
+    fn notices_broadcast_current_state_to_all_subscribers() {
+        let mut h = Harness::new();
+        h.broker.notices = Arc::new(crate::notices::tests::center(h._dir.path(), None, crate::notices::tests::KEY));
+        let a = h.broker.subscribe(|| {});
+        let b = h.broker.subscribe(|| {});
+        for sub in [a, b] {
+            assert!(h.broker.drain(sub).is_empty(), "no banner yet: a new subscriber gets nothing");
+        }
+        assert!(h.broker.notices.commit(Ok(crate::notices::tests::VALID.into())));
+        h.broker.misc_tx.send(MiscEvent::Notices).unwrap();
+        for sub in [a, b] {
+            assert!(matches!(h.broker.drain(sub).as_slice(), [BrokerEvent::Notices(list)] if list.len() == 1));
+        }
+        let late = h.broker.subscribe(|| {});
+        assert!(matches!(h.broker.drain(late).as_slice(), [BrokerEvent::Notices(list)] if list.len() == 1));
+        let (eval_tx, eval_rx) = async_channel::bounded::<()>(1);
+        h.broker.notices().set_evaluator(eval_tx);
+        std::fs::write(h._dir.path().join("settings.json"), r#"{"notifyNews":false}"#).unwrap();
+        h.broker.check_notices();
+        assert!(eval_rx.try_recv().is_ok());
+        for sub in [a, b, late] {
+            assert!(matches!(h.broker.drain(sub).as_slice(), [BrokerEvent::Notices(list)] if list.is_empty()));
+        }
+        std::fs::write(h._dir.path().join("settings.json"), r#"{"notifyNews":true}"#).unwrap();
+        h.broker.check_notices();
+        assert!(eval_rx.try_recv().is_ok());
+        for sub in [a, b, late] {
+            assert!(matches!(h.broker.drain(sub).as_slice(), [BrokerEvent::Notices(list)] if list.len() == 1));
+        }
+        h.broker.check_notices();
+        assert!(h.broker.drain(a).is_empty());
+        h.broker.misc_tx.send(MiscEvent::Notices).unwrap(); // stale worker event
+        h.broker.dismiss_notice("test");
+        for sub in [a, b, late] {
+            let events = h.broker.drain(sub);
+            assert!(!events.is_empty());
+            assert!(events.iter().all(|event| matches!(event, BrokerEvent::Notices(list) if list.is_empty())));
+        }
+    }
+
     fn node_hex() -> String {
         ref_sync::node_id_from_key(&[7u8; 32])
     }
@@ -1878,6 +2083,8 @@ mod tests {
         let wb = wake_b.clone();
         let sub_a = h.broker.subscribe(move || { wa.fetch_add(1, Ordering::Relaxed); });
         let sub_b = h.broker.subscribe(move || { wb.fetch_add(1, Ordering::Relaxed); });
+        h.broker.drain(sub_a);
+        h.broker.drain(sub_b);
 
         // Tab A (LAN-only) and Tab B (custom internet relay) both start while the endpoint is Idle/Starting.
         let custom = "https://relay.miref.e18.us:8443/";
@@ -1950,6 +2157,8 @@ mod tests {
         let h = Harness::new();
         let sub_a = h.broker.subscribe(|| {});
         let sub_b = h.broker.subscribe(|| {});
+        h.broker.drain(sub_a);
+        h.broker.drain(sub_b);
 
         // Tab A joins LAN-only with a live peer and an open Keeper board.
         h.broker.run_net(sub_a, net::Out::Start {
@@ -2107,6 +2316,7 @@ mod tests {
     fn same_relay_start_retry_clears_last_ticket_and_redelivers_started() {
         let h = Harness::new();
         let sub_a = h.broker.subscribe(|| {});
+        h.broker.drain(sub_a);
         let custom = "https://relay.miref.e18.us:8443/";
 
         h.broker.run_net(sub_a, net::Out::Start {
@@ -2239,6 +2449,8 @@ mod tests {
         let h = Harness::with_n0_timeout(Duration::ZERO);
         let sub_a = h.broker.subscribe(|| {});
         let sub_b = h.broker.subscribe(|| {});
+        h.broker.drain(sub_a);
+        h.broker.drain(sub_b);
 
         h.broker.run_net(sub_a, net::Out::Start {
             board: "board-a".into(),
@@ -2276,6 +2488,8 @@ mod tests {
         let h = Harness::new();
         let sub_a = h.broker.subscribe(|| {});
         let sub_b = h.broker.subscribe(|| {});
+        h.broker.drain(sub_a);
+        h.broker.drain(sub_b);
 
         h.broker.run_net(sub_a, net::Out::Start {
             board: "board-a".into(),
@@ -2393,6 +2607,51 @@ mod tests {
             !ev_a_after.iter().any(|e| matches!(e, BrokerEvent::Net(net::In::Error(_) | net::In::BoardError { .. }))),
             "Tab A must stay live without errors: {ev_a_after:?}"
         );
+        broker.shutdown();
+    }
+
+    #[test]
+    fn restart_flag_clears_on_failure_and_unsubscribe_reroutes_or_clears_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Arc::new(RwLock::new(dir.path().to_path_buf()));
+        let broker = Broker::new(dir.path(), lib);
+        let sub_a = broker.subscribe(|| {});
+        let sub_b = broker.subscribe(|| {});
+
+        assert!(broker.begin_update_restart(settings::UpdateStatus::Restarting {
+            version: "1.0.1".into(),
+            notes: String::new(),
+        }));
+        assert!(broker.is_restarting());
+        broker.fail_update_restart("copy failed".into());
+        assert!(!broker.is_restarting());
+
+        // Reroute queued QuitForUpdate(Handoff) when the target subscriber closes first.
+        assert!(broker.begin_update_restart(settings::UpdateStatus::Restarting {
+            version: "1.0.1".into(),
+            notes: String::new(),
+        }));
+        {
+            let mut inner = broker.inner.lock().unwrap();
+            inner.subscribers.get_mut(&sub_a).unwrap().queue.push_back(
+                BrokerEvent::QuitForUpdate(crate::updater::Handoff::for_test()),
+            );
+        }
+        broker.unsubscribe(sub_a);
+        assert!(broker.is_restarting(), "rerouted handoff keeps restart active");
+        let events_b = broker.drain(sub_b);
+        assert!(events_b.iter().any(|e| matches!(e, BrokerEvent::QuitForUpdate(_))));
+
+        // Unsubscribing the last subscriber with a queued handoff clears the flag.
+        {
+            let mut inner = broker.inner.lock().unwrap();
+            inner.subscribers.get_mut(&sub_b).unwrap().queue.push_back(
+                BrokerEvent::QuitForUpdate(crate::updater::Handoff::for_test()),
+            );
+        }
+        broker.unsubscribe(sub_b);
+        assert!(!broker.is_restarting(), "dropping last handoff must clear restart flag");
+
         broker.shutdown();
     }
 }

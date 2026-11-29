@@ -1801,7 +1801,7 @@ fn stage_macos_disk_image(
     Ok(stage)
 }
 
-pub fn apply_staged_update(stage: &Path, release: &VerifiedRelease) -> Result<()> {
+pub fn apply_staged_update(stage: &Path, release: &VerifiedRelease) -> Result<(std::process::Child, PathBuf)> {
     let target = installed_app_bundle()
         .with_context(|| ref_core::i18n::tr("Move MiRef.app to Applications, then try again").into_owned())?;
     let parent = target
@@ -1846,7 +1846,7 @@ pub fn apply_staged_update(stage: &Path, release: &VerifiedRelease) -> Result<()
         let _ = child.kill();
         let _ = child.wait();
     }
-    result
+    result.map(|()| (child, parent.join(format!(".MiRef-new-{token}.app"))))
 }
 
 pub fn cleanup_stale_update_mount(stage_dir: &Path) -> Result<()> {

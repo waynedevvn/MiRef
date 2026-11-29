@@ -6,7 +6,7 @@
 
   <p>A shared canvas for your visual references.</p>
 
-  [![License: PolyForm Noncommercial](https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue.svg)](LICENSE)
+  [![License: PolyForm Noncommercial or Internal Use](https://img.shields.io/badge/license-PolyForm%20Noncommercial%20%7C%20Internal%20Use-blue.svg)](LICENSE)
   [![Latest release](https://img.shields.io/github/v/release/waynedevvn/MiRef?include_prereleases&label=release)](https://github.com/waynedevvn/MiRef/releases/latest)
   ![Platforms: macOS, Windows, Web](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Web-555)
   [![Discussions](https://img.shields.io/badge/GitHub-Discussions-8957e5?logo=github)](https://github.com/waynedevvn/MiRef/discussions)
@@ -81,22 +81,24 @@ See the [development guide](docs/development.md) for tests and the repository la
 
 ## License
 
-MiRef is source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE) with the
-[MiRef attribution condition](LICENSE-ATTRIBUTION.md). It is not an OSI open source license.
+MiRef is source-available under your choice of two licenses: the [PolyForm Noncommercial License 1.0.0](LICENSE)
+with the [MiRef attribution condition](LICENSE-ATTRIBUTION.md), or the
+[PolyForm Internal Use License 1.0.0](LICENSE-INTERNAL-USE). They are not OSI open source licenses.
 
 **Free:** personal use with no anticipated commercial application (including study, hobby projects and personal
-research), and any use by charities, schools and universities, public research organizations, public safety and health
-services, and government institutions, regardless of funding.
+research); any use by charities, schools and universities, public research organizations, public safety and health
+services, and government institutions, regardless of funding; and use, changes and forks for the internal business
+operations of any company, as long as the software stays inside that company.
 
-**Paid:** selling MiRef or anything built from it, offering it as a paid service, commercial research or product
-development, or any other commercial use, including use inside a company, needs a commercial license. Request one at
+**Paid:** selling MiRef or anything built from it, distributing it to anyone outside your company for a commercial
+purpose, or offering it to others as a service needs a commercial license. Request one at
 <https://miref.e18.us/licence>.
 
 **If you publish anything built from MiRef**, in an app store or marketplace, on a website or web app, or as a download,
 show `Based on MiRef by Wayne - https://github.com/waynedevvn/MiRef` where users can see it: in the product's About or
 credits screen (or the site footer) and in the store or download page description. This is a license condition. Also:
 
-- keep [`LICENSE`](LICENSE), [`LICENSE-ATTRIBUTION.md`](LICENSE-ATTRIBUTION.md) and [`NOTICE`](NOTICE) with every copy;
+- keep [`LICENSE`](LICENSE), [`LICENSE-INTERNAL-USE`](LICENSE-INTERNAL-USE), [`LICENSE-ATTRIBUTION.md`](LICENSE-ATTRIBUTION.md) and [`NOTICE`](NOTICE) with every copy;
 - use your own name and logo. See the [trademark policy](TRADEMARKS.md);
 - mark the files you changed (project guidance).
 

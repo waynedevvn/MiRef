@@ -635,7 +635,7 @@ fn web_editor_omits_specific_unsupported_entries_and_blocks_shortcuts() {
     // TopBar keeps menu, editable title, save status, layers, focus; omits boards, comments, overlay, versions, share.
     let topbar = core.panel(Panel::TopBar).expect("topbar present");
     assert!(topbar.find("topbar:menu").is_some());
-    assert!(topbar.find("topbar:save").is_some());
+    assert!(topbar.find("topbar:save").is_none(), "a settled save shows no label");
     assert!(topbar.find("topbar:layers").is_some());
     assert!(topbar.find("topbar:focus").is_some());
     assert!(matches!(

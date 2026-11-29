@@ -1129,38 +1129,101 @@ fn make_read_only(core: &mut Core, id: &str, owner: String) {
     core.library.local_lock = None;
 }
 
-/// A writer validates the recorded owner even between heartbeats, before any save. Loss of the
-/// heartbeat ends this open session's ownership regardless of the other record's age.
+/// Outcome of [`save_for_restart`] for one open board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartSaveOutcome {
+    /// No board was open, or the writable board is clean or saved in place.
+    Saved,
+    /// The board is read-only (viewer access or a confirmed live competing writer) and was skipped.
+    Skipped,
+}
+
+enum WriteClaim {
+    Owned,
+    Foreign(String),
+    Unverified,
+}
+
+/// Whether `lock` proves another live writer currently owns `id`, using the same freshness,
+/// local-claim and process-liveness rules as [`try_claim_board`].
+fn is_live_competing_lock(core: &Core, id: &str, lock: &BoardLock, local_held: bool) -> bool {
+    if owns_lock(core, lock) {
+        return false;
+    }
+    if sibling_board_owner(core, id).is_some() {
+        return true;
+    }
+    let node = core.device.node_id();
+    if local_held && lock.uses_local_claim_on(&node) {
+        return false;
+    }
+    lock.blocks(
+        &core.device.machine_name(),
+        core.device.process_id(),
+        &node,
+        core.device.now_ms(),
+        |pid| core.device.process_state(pid),
+    )
+}
+
+fn check_write_claim(core: &Core, id: &str) -> WriteClaim {
+    let local_ok = has_local_claim(core, id);
+    let local_held = local_ok && core.library.local_lock.is_some();
+    if local_ok && (core.library.lock_refreshed_at.is_none() || !locks_supported(core)) {
+        return WriteClaim::Owned;
+    }
+    if let Some(lock) = read_lock(core, id) {
+        if local_ok && owns_lock(core, &lock) {
+            return WriteClaim::Owned;
+        }
+        if is_live_competing_lock(core, id, &lock, local_held) {
+            return WriteClaim::Foreign(lock_holder_name(core, Some(&lock)));
+        }
+    }
+    WriteClaim::Unverified
+}
+
+/// A writer validates the recorded owner even between heartbeats, before any save.
+///
+/// Only a confirmed live competing writer demotes the open board to read-only. A missing drive or
+/// unreadable/expired heartbeat leaves `locked_by` clear so pending edits stay dirty for retry.
 pub(crate) fn can_save_board(core: &mut Core, id: &str) -> bool {
     if core.library.locked_by.is_some() || core.library.folder_busy {
         return false;
     }
-    if !has_local_claim(core, id) {
-        let owner = lock_owner_name(core, id);
-        make_read_only(core, id, owner);
-        return false;
-    }
-    if core.library.lock_refreshed_at.is_some() && locks_supported(core) {
-        let lock = read_lock(core, id);
-        if !lock.as_ref().is_some_and(|lock| owns_lock(core, lock)) {
-            let owner = lock_holder_name(core, lock.as_ref());
+    match check_write_claim(core, id) {
+        WriteClaim::Owned => true,
+        WriteClaim::Foreign(owner) => {
             make_read_only(core, id, owner);
-            return false;
+            false
         }
+        WriteClaim::Unverified => false,
     }
-    true
 }
 
-fn refresh_lock(core: &mut Core, id: &str, now: u64) -> bool {
-    if !can_save_board(core, id) {
-        return false;
+fn refresh_lock(core: &mut Core, id: &str, now: u64) -> WriteClaim {
+    if let Some(owner) = core.library.locked_by.clone() {
+        return WriteClaim::Foreign(owner);
+    }
+    if core.library.folder_busy {
+        return WriteClaim::Unverified;
+    }
+    match check_write_claim(core, id) {
+        WriteClaim::Owned => {}
+        WriteClaim::Foreign(owner) => {
+            make_read_only(core, id, owner.clone());
+            return WriteClaim::Foreign(owner);
+        }
+        WriteClaim::Unverified => return WriteClaim::Unverified,
     }
     if !write_lock(core, id, now) {
-        let owner = lock_owner_name(core, id);
-        make_read_only(core, id, owner);
-        return false;
+        if let WriteClaim::Foreign(owner) = check_write_claim(core, id) {
+            make_read_only(core, id, owner.clone());
+            return WriteClaim::Foreign(owner);
+        }
+        return WriteClaim::Unverified;
     }
-    true
+    WriteClaim::Owned
 }
 
 /// Remove this session's lock. A lock owned by a live sibling tab (or another process) is kept.
@@ -1247,7 +1310,22 @@ fn existing_board_mutation_lock(core: &mut Core, board_id: &str) -> Result<Optio
 
 fn board_claim(core: &mut Core, board_id: &str) -> Result<Option<LocalBoardLock>> {
     if core.board_id.as_deref() == Some(board_id) {
-        ensure!(can_save_board(core, board_id), "{}", tr("You have view access to this board."));
+        if core.library.locked_by.is_some() {
+            anyhow::bail!("{}", tr("You have view access to this board."));
+        }
+        if core.library.folder_busy {
+            anyhow::bail!("{}", tr("Could not save board. Try again."));
+        }
+        match check_write_claim(core, board_id) {
+            WriteClaim::Owned => {}
+            WriteClaim::Foreign(owner) => {
+                make_read_only(core, board_id, owner);
+                anyhow::bail!("{}", tr("You have view access to this board."));
+            }
+            WriteClaim::Unverified => {
+                anyhow::bail!("{}", tr("Could not save board. Try again."));
+            }
+        }
         if core.library.local_lock.is_some() {
             return Ok(None);
         }
@@ -1296,9 +1374,10 @@ pub fn set_session_id(core: &mut Core, session_id: u64) {
         core.library.session_id = session_id;
         if write_lock(core, &board, core.device.now_ms()) {
             register_board(core, &board);
-        } else {
-            let owner = lock_owner_name(core, &board);
+        } else if let WriteClaim::Foreign(owner) = check_write_claim(core, &board) {
             make_read_only(core, &board, owner);
+        } else {
+            register_board(core, &board);
         }
     }
     core.library.session_id = session_id;
@@ -1321,11 +1400,86 @@ pub fn open_anyway(core: &mut Core) -> Vec<Effect> {
     open_with_lock(core, &id, true)
 }
 
+/// Save the open board in place before an update restart, through the regular save path.
+///
+/// Only boards confirmed not ours to write are skipped: viewer access, or a fresh live lock
+/// another writer holds. A writable board whose library or lock claim cannot be verified now
+/// (library drive missing, folder move running, lock file gone, expired/dead foreign heartbeat)
+/// returns an error instead of being demoted, so the app never quits for an update with edits only
+/// in memory.
+///
+/// `title` is a board-title field edit not yet committed: it is applied in memory and written by
+/// this one save (never applied when a competing writer already holds the board).
+pub fn save_for_restart(core: &mut Core, title: Option<&str>) -> Result<RestartSaveOutcome> {
+    let Some(id) = core.board_id.clone() else { return Ok(RestartSaveOutcome::Saved) };
+    if crate::sync::read_only(core) {
+        return Ok(RestartSaveOutcome::Skipped);
+    }
+    let title = title.map(str::trim).filter(|title| {
+        !title.is_empty() && core.caps.edit && core.board.as_ref().is_some_and(|board| board.title() != *title)
+    });
+    if !needs_save(core) && title.is_none() {
+        if !core.library.folder_busy
+            && let WriteClaim::Foreign(owner) = check_write_claim(core, &id)
+        {
+            make_read_only(core, &id, owner);
+            return Ok(RestartSaveOutcome::Skipped);
+        }
+        return Ok(RestartSaveOutcome::Saved);
+    }
+    if core.library.folder_busy {
+        if let (Some(title), Some(board)) = (title, core.board.as_mut()) {
+            board.commit(Command::Rename { title: title.into() })?;
+            core.library.dirty = true;
+        }
+        anyhow::bail!("{}", tr("Could not save board. Try again."));
+    }
+    match check_write_claim(core, &id) {
+        WriteClaim::Owned => {}
+        WriteClaim::Foreign(owner) => {
+            // Another live writer took the board: demote without applying the skipped title.
+            make_read_only(core, &id, owner);
+            return Ok(RestartSaveOutcome::Skipped);
+        }
+        WriteClaim::Unverified => {
+            if let (Some(title), Some(board)) = (title, core.board.as_mut()) {
+                board.commit(Command::Rename { title: title.into() })?;
+                core.library.dirty = true;
+            }
+            anyhow::bail!("{}", tr("Could not save board. Try again."));
+        }
+    }
+    if let (Some(title), Some(board)) = (title, core.board.as_mut()) {
+        board.commit(Command::Rename { title: title.into() })?;
+        core.library.dirty = true;
+    }
+    save_result(core)?;
+    if core.library.locked_by.is_some() {
+        return Ok(RestartSaveOutcome::Skipped);
+    }
+    if let Some(title) = title {
+        // The board is saved; a stale recents title is cosmetic and must not block the restart.
+        let _ = note_recent(core, &id, title);
+        invalidate_cache(core);
+    }
+    Ok(RestartSaveOutcome::Saved)
+}
+
 /// Persist the current board atomically through the shell; dirty state clears only on success.
 pub fn save_result(core: &mut Core) -> Result<()> {
     let Some(id) = core.board_id.clone() else { return Ok(()) };
-    if core.board.is_none() || !can_save_board(core, &id) {
+    if core.board.is_none() || core.library.locked_by.is_some() || core.library.folder_busy {
         return Ok(());
+    }
+    match check_write_claim(core, &id) {
+        WriteClaim::Owned => {}
+        WriteClaim::Foreign(owner) => {
+            make_read_only(core, &id, owner);
+            return Ok(());
+        }
+        WriteClaim::Unverified => {
+            anyhow::bail!("{}", tr("Could not save board. Try again."));
+        }
     }
     let Some(board) = core.board.as_ref() else { return Ok(()) };
     let snapshot = board.snapshot()?;
@@ -1361,7 +1515,7 @@ pub fn tick(core: &mut Core) -> Vec<Effect> {
     let now = core.device.now_ms();
     if let Some(id) = core.board_id.clone()
         && core.library.lock_refreshed_at.is_some_and(|timestamp| now.saturating_sub(timestamp) >= LOCK_REFRESH_MS)
-        && !refresh_lock(core, &id, now)
+        && matches!(refresh_lock(core, &id, now), WriteClaim::Foreign(_))
     {
         return vec![Effect::View];
     }
@@ -2301,6 +2455,16 @@ pub fn close_board(core: &mut Core) -> Vec<Effect> {
         release_writer(core, &id);
     }
     effects
+}
+
+/// Release this session's writer claim on the open board without saving pending edits.
+///
+/// Used when update restart skipped a read-only or viewer board so finalization neither ticks nor
+/// writes its snapshot to disk.
+pub fn release_open_board(core: &mut Core) {
+    if let Some(id) = core.board_id.clone() {
+        release_writer(core, &id);
+    }
 }
 
 /// Ask confirmation before resetting the library folder to the default app data directory.
@@ -5283,6 +5447,196 @@ pub(crate) mod tests {
         successful(open(&mut foreign, &board_id));
         assert!(crate::sync::read_only(&foreign), "another process holding a fresh lock still blocks writes");
         assert_eq!(foreign.library.locked_by.as_deref(), Some("Studio-Mac"));
+    }
+
+    #[test]
+    fn restart_save_skips_only_boards_confirmed_not_ours_and_fails_when_the_claim_is_unverified() {
+        let store = Memory::default();
+        let clock = Rc::new(Cell::new(1_000_000));
+        let mut core = Core::new(Box::new(store.clone()), 1);
+        core.set_device(Box::new(HostDevice { now: clock.clone(), machine: "Studio-Mac".into(), pid: 101 }));
+        set_session_id(&mut core, 7);
+        successful(create(&mut core, "Restart", ""));
+        let id = core.board_id().unwrap().to_owned();
+        let edit = |core: &mut Core, title: &str| {
+            core.board.as_mut().unwrap().commit(Command::Rename { title: title.into() }).unwrap();
+            core.library.dirty = true;
+        };
+
+        // Writable and verified: saved in place through the regular save.
+        edit(&mut core, "Saved");
+        assert_eq!(save_for_restart(&mut core, None).unwrap(), RestartSaveOutcome::Saved);
+        assert!(!core.library.dirty);
+        assert_eq!(json(&core, &format!("boards/{id}/board.json"))["title"], "Saved");
+        // A pending title field edit is applied in memory and written by the same save.
+        assert_eq!(save_for_restart(&mut core, Some(" Titled ")).unwrap(), RestartSaveOutcome::Saved);
+        assert_eq!(core.board.as_ref().unwrap().title(), "Titled");
+        assert_eq!(json(&core, &format!("boards/{id}/board.json"))["title"], "Titled");
+        assert_eq!(recents(&core)[0].title, "Titled");
+
+        // Claim not verifiable (lock file gone, folder move running): error, edits stay dirty.
+        edit(&mut core, "Unverified");
+        let lock = store.read(&lock_path(&id)).unwrap();
+        store.remove(&lock_path(&id)).unwrap();
+        assert!(save_for_restart(&mut core, None).is_err());
+        assert!(core.library.dirty && core.library.locked_by.is_none());
+        store.write(&lock_path(&id), &lock).unwrap();
+        core.library.folder_busy = true;
+        assert!(save_for_restart(&mut core, None).is_err());
+        core.library.folder_busy = false;
+
+        // Another live writer holds a fresh lock: confirmed not ours, skipped and demoted without applying title.
+        let foreign = BoardLock { machine: "Other-Mac".into(), pid: 202, timestamp_ms: clock.get(), ..BoardLock::default() };
+        store.write(&lock_path(&id), &serde_json::to_vec(&foreign).unwrap()).unwrap();
+        assert_eq!(save_for_restart(&mut core, Some("Skipped")).unwrap(), RestartSaveOutcome::Skipped);
+        assert_eq!(core.library.locked_by.as_deref(), Some("Other-Mac"));
+        assert_eq!(core.board.as_ref().unwrap().title(), "Unverified");
+        // A read-only board is skipped as well.
+        core.library.dirty = true;
+        assert_eq!(save_for_restart(&mut core, Some("Viewer")).unwrap(), RestartSaveOutcome::Skipped);
+        assert_eq!(json(&core, &format!("boards/{id}/board.json"))["title"], "Titled");
+    }
+
+    #[test]
+    fn missing_heartbeat_before_tick_or_between_restart_reads_fails_and_retains_edits() {
+        // Case 1: heartbeat disappears before autosave and refresh ticks — never sets locked_by.
+        let store = Memory::default();
+        let clock = Rc::new(Cell::new(1_000_000));
+        let mut core = Core::new(Box::new(store.clone()), 1);
+        core.set_device(Box::new(HostDevice { now: clock.clone(), machine: "Studio-Mac".into(), pid: 101 }));
+        set_session_id(&mut core, 11);
+        successful(create(&mut core, "Original", ""));
+        let id = core.board_id().unwrap().to_owned();
+        core.board.as_mut().unwrap().commit(Command::Rename { title: "Unsaved edit".into() }).unwrap();
+        core.library.dirty = true;
+        store.remove(&lock_path(&id)).unwrap();
+
+        clock.set(1_000_000 + 2_000);
+        let effects = tick(&mut core);
+        assert!(effects.iter().any(|e| matches!(e, Effect::Error(_))));
+        assert!(core.library.locked_by.is_none(), "missing heartbeat must not demote to locked_by on autosave");
+        assert!(core.library.dirty && core.library.save_failed);
+
+        clock.set(1_000_000 + LOCK_REFRESH_MS + 2_000);
+        let effects = tick(&mut core);
+        assert!(effects.iter().any(|e| matches!(e, Effect::Error(_))));
+        assert!(core.library.locked_by.is_none(), "missing heartbeat must not demote on lock refresh");
+        assert!(core.library.dirty);
+
+        assert!(save_for_restart(&mut core, None).is_err());
+        assert!(core.library.dirty && core.library.locked_by.is_none());
+        assert_eq!(core.board.as_ref().unwrap().title(), "Unsaved edit");
+        assert_eq!(json(&core, &format!("boards/{id}/board.json"))["title"], "Original");
+
+        // Case 2: heartbeat disappears between save_for_restart's verification and save_result's read.
+        #[derive(Clone)]
+        struct VanishingLockStore {
+            inner: Memory,
+            drop_after_lock_reads: Rc<Cell<usize>>,
+            lock_reads: Rc<Cell<usize>>,
+        }
+        impl Store for VanishingLockStore {
+            fn read(&self, name: &str) -> Option<Vec<u8>> {
+                if name.ends_with("/.lock") {
+                    let count = self.lock_reads.get();
+                    self.lock_reads.set(count + 1);
+                    if count >= self.drop_after_lock_reads.get() {
+                        return None;
+                    }
+                }
+                self.inner.read(name)
+            }
+            fn write(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> { self.inner.write(name, bytes) }
+            fn remove(&self, name: &str) -> std::io::Result<()> { self.inner.remove(name) }
+            fn list(&self, prefix: &str) -> Vec<String> { self.inner.list(prefix) }
+            fn exists(&self, name: &str) -> bool { self.inner.exists(name) }
+        }
+        let inner = Memory::default();
+        let drop_after = Rc::new(Cell::new(usize::MAX));
+        let lock_reads = Rc::new(Cell::new(0));
+        let vanishing = VanishingLockStore {
+            inner: inner.clone(),
+            drop_after_lock_reads: drop_after.clone(),
+            lock_reads: lock_reads.clone(),
+        };
+        let mut core2 = Core::new(Box::new(vanishing), 2);
+        core2.set_device(Box::new(HostDevice { now: clock.clone(), machine: "Studio-Mac".into(), pid: 101 }));
+        set_session_id(&mut core2, 12);
+        successful(create(&mut core2, "Before vanish", ""));
+        let id2 = core2.board_id().unwrap().to_owned();
+        core2.board.as_mut().unwrap().commit(Command::Rename { title: "Between reads".into() }).unwrap();
+        core2.library.dirty = true;
+        // Let the first read in save_for_restart succeed, then hide the lock before save_result's check.
+        drop_after.set(lock_reads.get() + 1);
+        assert!(save_for_restart(&mut core2, None).is_err());
+        assert!(core2.library.dirty && core2.library.locked_by.is_none());
+        assert_eq!(core2.board.as_ref().unwrap().title(), "Between reads");
+        assert_eq!(json(&core2, &format!("boards/{id2}/board.json"))["title"], "Before vanish");
+    }
+
+    #[test]
+    fn expired_or_dead_foreign_heartbeat_fails_restart_and_retains_edits() {
+        struct ProbedDevice {
+            now: Rc<Cell<u64>>,
+            state: Rc<Cell<ProcessState>>,
+        }
+        impl Device for ProbedDevice {
+            fn now_ms(&self) -> u64 { self.now.get() }
+            fn node_id(&self) -> String { "node-a".into() }
+            fn sign(&self, _: &[u8]) -> String { String::new() }
+            fn machine_name(&self) -> String { "Studio-Mac".into() }
+            fn process_id(&self) -> u32 { 101 }
+            fn process_state(&self, pid: u32) -> ProcessState {
+                if pid == 101 { ProcessState::Running { started: 100 } } else { self.state.get() }
+            }
+        }
+        let store = Memory::default();
+        let clock = Rc::new(Cell::new(2_000_000));
+        let proc_state = Rc::new(Cell::new(ProcessState::Gone));
+        let mut core = Core::new(Box::new(store.clone()), 1);
+        core.set_device(Box::new(ProbedDevice { now: clock.clone(), state: proc_state.clone() }));
+        set_session_id(&mut core, 13);
+        successful(create(&mut core, "Initial", ""));
+        let id = core.board_id().unwrap().to_owned();
+        core.board.as_mut().unwrap().commit(Command::Rename { title: "Keep me".into() }).unwrap();
+        core.library.dirty = true;
+
+        // Expired heartbeat from another machine (e.g. restored by folder sync): must error, not demote.
+        let expired_foreign = BoardLock {
+            machine: "Other-Mac".into(),
+            pid: 202,
+            node: "node-b".into(),
+            timestamp_ms: clock.get() - LOCK_STALE_MS,
+            ..BoardLock::default()
+        };
+        store.write(&lock_path(&id), &serde_json::to_vec(&expired_foreign).unwrap()).unwrap();
+        assert!(save_for_restart(&mut core, None).is_err());
+        assert!(core.library.dirty && core.library.locked_by.is_none());
+        assert_eq!(core.board.as_ref().unwrap().title(), "Keep me");
+
+        // Fresh heartbeat from a dead process on this same device: must error, not demote.
+        let dead_local = BoardLock {
+            machine: "Studio-Mac".into(),
+            pid: 202,
+            node: "node-a".into(),
+            timestamp_ms: clock.get() - 1_000,
+            process_start: 55,
+            ..BoardLock::default()
+        };
+        store.write(&lock_path(&id), &serde_json::to_vec(&dead_local).unwrap()).unwrap();
+        proc_state.set(ProcessState::Gone);
+        assert!(save_for_restart(&mut core, None).is_err());
+        assert!(core.library.dirty && core.library.locked_by.is_none());
+
+        // Same pid reused by another process (mismatched process_start): also dead, must error.
+        proc_state.set(ProcessState::Running { started: 99 });
+        assert!(save_for_restart(&mut core, None).is_err());
+        assert!(core.library.dirty && core.library.locked_by.is_none());
+
+        // Same pid still running with matching start stamp: live competing writer -> demote & skip.
+        proc_state.set(ProcessState::Running { started: 55 });
+        assert_eq!(save_for_restart(&mut core, None).unwrap(), RestartSaveOutcome::Skipped);
+        assert_eq!(core.library.locked_by.as_deref(), Some("Studio-Mac"));
     }
 
     #[test]

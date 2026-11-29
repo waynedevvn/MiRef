@@ -12,6 +12,6 @@ Copy-Item (Join-Path $release 'miref-gpui.exe') (Join-Path $dist 'MiRef.exe') -F
 $thumb = Join-Path $release 'miref_thumbs_win.dll'
 if (-not (Test-Path $thumb)) { $thumb = Join-Path $root 'target\release\miref_thumbs_win.dll' }
 if (Test-Path $thumb) { Copy-Item $thumb $dist -Force }
-Copy-Item (Join-Path $root 'LICENSE') $dist -Force; Copy-Item (Join-Path $root 'NOTICE') $dist -Force; Copy-Item (Join-Path $root 'LICENSE-ATTRIBUTION.md') $dist -Force
+Copy-Item (Join-Path $root 'LICENSE') $dist -Force; Copy-Item (Join-Path $root 'NOTICE') $dist -Force; Copy-Item (Join-Path $root 'LICENSE-ATTRIBUTION.md') $dist -Force; Copy-Item (Join-Path $root 'LICENSE-INTERNAL-USE') $dist -Force
 Write-Host "Built local app in $dist"
 if ($Run) { Start-Process (Join-Path $dist 'MiRef.exe') }

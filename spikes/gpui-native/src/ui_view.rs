@@ -12,6 +12,9 @@ use std::rc::Rc;
 /// Per-field synchronization metadata kept alongside `Studio::ui_inputs`.
 pub(crate) struct InputMeta {
     _sub: Subscription,
+    panel: Panel,
+    node_id: String,
+    commit_on_blur: bool,
     last_core_value: String,
     last_placeholder: String,
     max_len: Rc<Cell<usize>>,
@@ -1478,30 +1481,55 @@ fn render_stack(
             .into_any_element();
     }
     if node.id == "about:hero" {
+        // One left edge for the whole dialog: the wordmark leads, the version sits on the same line at the right.
         let children = render_children(studio, &node.children, child_ctx, window, cx);
         return div()
             .w_full()
-            .py(px(theme::SPACE_4))
             .flex()
-            .flex_col()
+            .flex_row()
             .items_center()
-            .gap(px(theme::SPACE_8))
+            .justify_between()
+            .gap(px(theme::SPACE_12))
             .children(children)
             .into_any_element();
     }
     if node.id == "about:update" {
+        // No card: the update section shares the dialog's left edge; hairlines separate the sections.
         let children = render_children(studio, &node.children, child_ctx, window, cx);
         return div()
             .w_full()
-            .px(px(theme::SPACE_14))
-            .py(px(13.0))
-            .rounded(px(theme::R_MD))
-            .bg(col(theme::WELL_BG))
-            .border_1()
-            .border_color(col(theme::LINE))
             .flex()
             .flex_col()
-            .gap(px(theme::SPACE_11))
+            .gap(px(theme::SPACE_10))
+            .children(children)
+            .into_any_element();
+    }
+    if node.id == "about:update:body" {
+        // Same two-line height as `about:update:copy` so Downloading never changes dialog height.
+        let line_h = theme::TYPE_CAPTION.size * 1.45;
+        let children = render_children(studio, &node.children, child_ctx, window, cx);
+        let mut iter = children.into_iter();
+        let bar = iter.next();
+        let copy = iter.next();
+        return div()
+            .w_full()
+            .h(px(line_h * 2.0))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .when_some(bar, |d, b| d.child(div().w_full().h(px(line_h)).flex().items_center().child(b)))
+            .when_some(copy, |d, c| d.child(div().w_full().h(px(line_h)).flex().items_center().child(c)))
+            .into_any_element();
+    }
+    if node.id == "about:licence" {
+        // Left edge like every other section; the links carry no padding so they line up with the text.
+        let children = render_children(studio, &node.children, child_ctx, window, cx);
+        return div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(theme::SPACE_6))
             .children(children)
             .into_any_element();
     }
@@ -2187,6 +2215,18 @@ fn render_row(
             .items_center()
             .justify_between()
             .gap(px(theme::SPACE_16))
+            .children(children)
+            .into_any_element();
+    }
+    if node.id == "about:update:head" {
+        let children = render_children(studio, &node.children, RenderCtx { in_row: true, ..ctx }, window, cx);
+        return div()
+            .w_full()
+            .h(px(theme::AVATAR_SM))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(gap))
             .children(children)
             .into_any_element();
     }
@@ -5035,6 +5075,14 @@ fn render_text(id: &str, text: &str, tone: Tone, style: Option<UiTextStyle>, ctx
             .child(text.to_owned())
             .into_any_element();
     }
+    if id == "about:licence:text" {
+        return style_text(div(), theme::TYPE_CONTROL_BODY)
+            .max_w(px(420.0))
+            .line_height(relative(1.45))
+            .text_color(col(theme::MUTED))
+            .child(text.to_owned())
+            .into_any_element();
+    }
     if id == "about:tagline" {
         return style_text(div(), theme::TYPE_CONTROL_BODY)
             .mt(px(theme::SPACE_2))
@@ -5046,23 +5094,31 @@ fn render_text(id: &str, text: &str, tone: Tone, style: Option<UiTextStyle>, ctx
             .into_any_element();
     }
     if id == "about:update:copy" {
+        // Always two lines tall, so About keeps its height across every update state.
+        let line_h = theme::TYPE_CAPTION.size * 1.45;
+        let color = match tone {
+            Tone::Normal => theme::INK,
+            Tone::Muted => theme::MUTED,
+            Tone::Error => theme::DANGER,
+        };
         return style_text(div(), theme::TYPE_CAPTION)
             .line_height(relative(1.45))
-            .text_color(col(theme::MUTED))
+            .h(px(line_h * 2.0))
+            .min_h(px(line_h * 2.0))
+            .overflow_hidden()
+            .line_clamp(2)
+            .text_color(col(color))
             .child(text.to_owned())
             .into_any_element();
     }
-    if id == "about:update:notes" {
+    if id == "about:update:progress-copy" {
         return style_text(div(), theme::TYPE_CAPTION)
             .w_full()
-            .px(px(theme::SPACE_10))
-            .py(px(theme::SPACE_8))
-            .rounded(px(theme::R_SM))
-            .bg(col(theme::ISLAND_SOLID))
-            .border_1()
-            .border_color(col(theme::LINE_SOFT))
             .line_height(relative(1.45))
-            .text_color(col(theme::INK))
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .text_ellipsis()
+            .text_color(col(theme::MUTED))
             .child(text.to_owned())
             .into_any_element();
     }
@@ -5531,6 +5587,8 @@ fn render_action_button(
     let is_live_share = id == "topbar:share:live";
     let is_template_pill = id.starts_with("library:template:");
     let is_recent_link = id.starts_with("recent:");
+    // About's licence links read as text links on the dialog's left edge: no padding, fill or border.
+    let is_about_link = (id.starts_with("about:licence:") && id != "about:licence:text") || id == "about:update:whats-new";
     let is_recent_open = is_recent_link && !id.ends_with(":pin");
     let is_clear_recent = id == "library:clear-recent";
     let is_restore = id == "versions:restore";
@@ -5583,13 +5641,13 @@ fn render_action_button(
     };
     let bg = if is_template_pill {
         Some(theme::KBD_BOX_BG)
-    } else if is_recent_link {
+    } else if is_recent_link || is_about_link {
         None
     } else {
         bg
     };
-    let border = if is_recent_link { None } else { border };
-    let hover_bg = if is_recent_link { None } else { hover_bg };
+    let border = if is_recent_link || is_about_link { None } else { border };
+    let hover_bg = if is_recent_link || is_about_link { None } else { hover_bg };
     let event_id = id.to_owned();
     let tip_text = if is_zoom {
         ref_core::i18n::tr(ref_core::panels::camera::RESET_ZOOM_TOOLTIP).into_owned()
@@ -5612,8 +5670,10 @@ fn render_action_button(
         .when(is_compact_ghost, |d| d.h(px(theme::AVATAR_SM)).px(px(theme::SPACE_7)).rounded(px(theme::R_XS)))
         .when(is_template_pill || is_clear_recent || is_slide_interval, |d| d.h(px(theme::CTL_SM)))
         .when(is_recent_link, |d| d.h(px(theme::AVATAR_SM)).max_w(px(136.0)).overflow_hidden())
+        .when(is_about_link, |d| d.h(px(theme::AVATAR_SM)).px(px(0.)))
         .when(
             !is_template_pill
+                && !is_about_link
                 && !is_recent_link
                 && !is_clear_recent
                 && !is_compact_ghost
@@ -5645,11 +5705,12 @@ fn render_action_button(
                 && !is_empty_import
                 && !is_template_pill
                 && !is_recent_link
+                && !is_about_link
                 && !is_clear_recent
                 && !is_compact_ghost,
             |d| d.px(px(if is_inline_clear { theme::SPACE_9 } else { theme::SPACE_12 })).rounded(px(theme::R_SM)),
         )
-        .when(!is_recent_link, |d| d.border_1())
+        .when(!is_recent_link && !is_about_link, |d| d.border_1())
         .when_some(border, |d, b| d.border_color(col(b)))
         .when_some(bg, |d, fill| d.bg(col(fill)))
         .when(!sh.is_empty(), |d| d.shadow(sh))
@@ -7142,6 +7203,11 @@ fn render_field(
             .into_any_element();
     }
     let live_change = ref_core::ui::field_is_live(id);
+    let pending_title = if is_title {
+        studio.pending_title_for_open_board().map(str::to_owned)
+    } else {
+        None
+    };
     let state = ensure_input(
         studio,
         id,
@@ -7155,6 +7221,19 @@ fn render_field(
         window,
         cx,
     );
+    if let Some(pending) = pending_title.as_deref() {
+        let restore = studio.ui_input_meta.get(id).is_some_and(|meta| !meta.dirty.get());
+        if restore {
+            if let Some(meta) = studio.ui_input_meta.get(id) {
+                meta.syncing.set(true);
+                let next = pending.to_owned();
+                state.update(cx, |s, cx| s.set_value(next, window, cx));
+                meta.syncing.set(false);
+                meta.dirty.set(true);
+            }
+        }
+    }
+    let display_value = pending_title.as_deref().unwrap_or(value);
     let focused = state.read(cx).focus_handle(cx).is_focused(window);
     let border_color = if !error.is_empty() {
         theme::DANGER
@@ -7170,7 +7249,7 @@ fn render_field(
     let title_max = ref_core::panels::topbar::title_max_width(&studio.core, focused);
     let input_box = style_text(div(), text_style)
         .h(px(theme::CTL_H))
-        .when(is_title, |d| d.w(px(title_width(value, focused, title_max))).px(px(theme::SPACE_4)))
+        .when(is_title, |d| d.w(px(title_width(display_value, focused, title_max))).px(px(theme::SPACE_4)))
         .when(is_home_search, |d| d.w(px(SEARCH_HOME_W)).px(px(theme::SPACE_4)))
         .when(is_sc_filter, |d| d.w(px(FILTER_SHORTCUTS_W)).px(px(theme::SPACE_4)))
         .when(is_layers_search, |d| d.w_full().px(px(theme::SPACE_4)))
@@ -7216,7 +7295,7 @@ fn render_field(
             // text, so keyboard traversal (Tab) can never land in it and rename the board; a click
             // starts editing, exactly as before. GPUI registers a tab stop per rendered editor, so
             // not rendering one is what keeps it out of the tab order.
-            let shown = if value.is_empty() { placeholder } else { value };
+            let shown = if display_value.is_empty() { placeholder } else { display_value };
             let state_for_click = state.clone();
             div()
                 .id("topbar:title-text")
@@ -7608,19 +7687,17 @@ fn render_table_cell(
         .or_else(|| studio.core.selection().first().map(String::as_str))
         .and_then(|tid| studio.core.board()?.get(tid))
         .cloned();
-    let (font_px, pad_px, ink_rgba, is_bold) = if let Some(ref item) = item {
+    let (font_size, zoom, ink_rgba, is_bold) = if let Some(ref item) = item {
         let cs = ref_core::table_style::resolve_cell_style(item, r, c);
-        let scale = (item.font_size / 16.).max(0.25);
-        (
-            ((item.font_size * cam.zoom) as f32).max(6.),
-            ((8. * scale * cam.zoom) as f32).max(2.),
-            frame::color(&cs.ink),
-            cs.bold,
-        )
+        (item.font_size, cam.zoom, frame::color(&cs.ink), cs.bold)
     } else {
         let bold = matches!(role, ref_core::ui::TableCellRole::HeaderRow | ref_core::ui::TableCellRole::HeaderCol);
-        (16., 8., frame::color(ref_core::table_style::INK_DARK), bold)
+        (16., 1., frame::color(ref_core::table_style::INK_DARK), bold)
     };
+    let layout = ref_core::table_style::CellLayout::new(font_size, is_bold);
+    let font_px = (font_size * zoom) as f32;
+    let pad_px = (layout.padding * zoom) as f32;
+    let line_px = (layout.line_height * zoom) as f32;
     let weight = FontWeight(if is_bold { 600. } else { 400. });
     // A status dot marks text; an empty cell shows none.
     let status_color = status.filter(|_| !value.trim().is_empty()).map(|tone| match tone {
@@ -7628,11 +7705,11 @@ fn render_table_cell(
         ref_core::ui::TableStatusTone::Draft => theme::MUTED,
         ref_core::ui::TableStatusTone::Queued => theme::SUBTLE,
     });
-    let dot_sz = (theme::TABLE_STATUS_DOT_SIZE * (font_px / 16.).max(0.25)).max(4.);
-    // Same dot-to-text spacing as the canvas renderer (ref-scene board::table).
-    let status_gap = ((theme::TABLE_STATUS_GAP - theme::TABLE_STATUS_DOT_SIZE) * (font_px / 16.)).max(0.);
+    let dot_sz = (layout.dot_size * zoom) as f32;
+    let dot_line_px = (layout.dot_line_height * zoom) as f32;
+    let status_gap = ((layout.status_width - layout.dot_size) * zoom) as f32;
     let status_dot = || {
-        status_color.map(|ink| div().size(px(dot_sz)).rounded_full().bg(col(ink)).flex_shrink_0())
+        status_color.map(|ink| div().size(px(dot_sz)).mt(px((dot_line_px - dot_sz) / 2.)).rounded_full().bg(col(ink)).flex_shrink_0())
     };
     if disabled {
         return div()
@@ -7642,7 +7719,7 @@ fn render_table_cell(
             .font_family("Open Sans")
             .text_size(px(font_px))
             .font_weight(weight)
-            .line_height(relative(1.32))
+            .line_height(px(line_px))
             .flex()
             .items_start()
             .text_color(raw_col(ink_rgba))
@@ -7667,7 +7744,7 @@ fn render_table_cell(
         .font_family("Open Sans")
         .text_size(px(font_px))
         .font_weight(weight)
-        .line_height(relative(1.32))
+        .line_height(px(line_px))
         .when(focused, |d| d.border_2().border_color(col(theme::ACCENT)))
         .flex()
         .items_start()
@@ -7723,12 +7800,13 @@ fn render_table_cell(
             div().flex_1().min_w_0().child(
                 Input::new(&state)
                     .appearance(false)
+                    .h(px(line_px))
                     .py_0()
                     .px_0()
                     .font_family("Open Sans")
                     .text_size(px(font_px))
                     .font_weight(weight)
-                    .line_height(relative(1.32))
+                    .line_height(px(line_px))
                     .text_color(raw_col(ink_rgba)),
             ),
         )
@@ -8947,11 +9025,12 @@ fn render_slider(
     let span = (max - min).max(f32::EPSILON);
     let frac = ((value - min) / span).clamp(0.0, 1.0);
     let adjust_slider = id.starts_with("sel:adjust:") || id.starts_with("properties:adjust:");
-    if matches!(id, "import-progress:bar" | "lan:transfer:bar") {
+    if matches!(id, "import-progress:bar" | "lan:transfer:bar" | "about:update:bar") {
         let lan = id == "lan:transfer:bar";
+        let h = if id == "import-progress:bar" { theme::IMPORT_PROGRESS_H } else { theme::LAN_PROGRESS_H };
         return div()
             .w_full()
-            .h(px(if lan { theme::LAN_PROGRESS_H } else { theme::IMPORT_PROGRESS_H }))
+            .h(px(h))
             .rounded(px(theme::R_PILL))
             .bg(col(theme::ISLAND_RAISED))
             .overflow_hidden()
@@ -10516,6 +10595,89 @@ fn render_popover(
     popover.into_any_element()
 }
 
+fn collect_pending_blur_inputs<'a>(
+    entries: impl Iterator<Item = (&'a String, Panel, &'a str, bool, &'a Cell<bool>)>,
+) -> Vec<(String, Panel, String)> {
+    let mut pending = Vec::new();
+    for (key, panel, node_id, commit_on_blur, dirty) in entries {
+        if commit_on_blur && dirty.get() {
+            dirty.set(false);
+            pending.push((key.clone(), panel, node_id.to_owned()));
+        }
+    }
+    pending
+}
+
+/// Commit one UI field value to the core, retaining an open board's title when a library rename
+/// fails (e.g. disconnected library drive) so switching tabs or blurring never discards the edit.
+fn commit_field_value(
+    studio: &mut Studio,
+    key: &str,
+    panel: Panel,
+    node_id: String,
+    raw: String,
+    window: &mut Window,
+    cx: &mut Context<Studio>,
+) {
+    let is_title = panel == Panel::TopBar && node_id == "topbar:title";
+    let board_id = is_title.then(|| studio.core.board_id().map(str::to_owned)).flatten();
+    let trimmed = is_title.then(|| raw.trim().to_owned());
+    studio.dispatch_event(Event::Ui(panel, node_id, Value::Text(raw)), window, cx);
+    if is_title {
+        let retained = trimmed.as_deref().is_some_and(|title| {
+            !title.is_empty()
+                && board_id.is_some()
+                && studio.core.board_id() == board_id.as_deref()
+                && !ref_core::sync::read_only(&studio.core)
+                && studio.core.board().is_some_and(|board| board.title() != title)
+        });
+        if retained {
+            if let (Some(id), Some(title)) = (board_id, trimmed) {
+                studio.pending_title = Some((id, title));
+            }
+            if let Some(meta) = studio.ui_input_meta.get(key) {
+                meta.dirty.set(true);
+            }
+        } else {
+            studio.pending_title = None;
+        }
+    }
+}
+
+/// Commit any dirty `commit_on_blur` UI inputs into the core before closing or hiding a tab.
+pub(crate) fn commit_pending_blur_inputs(
+    studio: &mut Studio,
+    window: &mut Window,
+    cx: &mut Context<Studio>,
+) {
+    let _ = commit_pending_blur_inputs_except_title(studio, false, window, cx);
+}
+
+/// Like [`commit_pending_blur_inputs`]; with `defer_title` a dirty board title is returned instead
+/// of renamed (a rename saves at once), so the restart save applies it in the same write.
+pub(crate) fn commit_pending_blur_inputs_except_title(
+    studio: &mut Studio,
+    defer_title: bool,
+    window: &mut Window,
+    cx: &mut Context<Studio>,
+) -> Option<String> {
+    let pending = collect_pending_blur_inputs(studio.ui_input_meta.iter().map(|(key, meta)| {
+        (key, meta.panel, meta.node_id.as_str(), meta.commit_on_blur, &*meta.dirty)
+    }));
+    let mut title = None;
+    for (key, panel, node_id) in pending {
+        if let Some(state) = studio.ui_inputs.get(&key).cloned() {
+            let raw = state.read(cx).value().to_string();
+            if defer_title && panel == Panel::TopBar && node_id == "topbar:title" {
+                title = Some(raw);
+                continue;
+            }
+            commit_field_value(studio, &key, panel, node_id, raw, window, cx);
+        }
+    }
+    title
+}
+
 /// Commit any uncommitted table cell or title edits before canvas focus/selection changes.
 pub(crate) fn flush_dirty_table_inputs(
     studio: &mut Studio,
@@ -10621,6 +10783,7 @@ fn ensure_input_live(
         let dirty_sub = dirty.clone();
         let syncing_sub = syncing.clone();
         let event_id = node_id.to_owned();
+        let input_key = key.to_owned();
         let sub = cx.subscribe_in(&state, window, move |this, state, event: &InputEvent, window, cx| {
             match event {
                 InputEvent::Change => {
@@ -10683,11 +10846,7 @@ fn ensure_input_live(
                         // comment and dropped its draft by the time this press lands. Writing the
                         // field's text back as a draft would refill the box with the posted comment.
                         if !is_comment_composer(&event_id) {
-                            this.dispatch_event(
-                                Event::Ui(panel, event_id.clone(), Value::Text(raw)),
-                                window,
-                                cx,
-                            );
+                            commit_field_value(this, &input_key, panel, event_id.clone(), raw, window, cx);
                         }
                         if matches!(live_mode, InputLive::Hex6 | InputLive::Byte) {
                             blur_color_inputs(this, window, cx);
@@ -10699,11 +10858,7 @@ fn ensure_input_live(
                 InputEvent::Blur if commit_on_blur && dirty_sub.get() => {
                     dirty_sub.set(false);
                     let raw = state.read(cx).value().to_string();
-                    this.dispatch_event(
-                        Event::Ui(panel, event_id.clone(), Value::Text(raw)),
-                        window,
-                        cx,
-                    );
+                    commit_field_value(this, &input_key, panel, event_id.clone(), raw, window, cx);
                 }
                 InputEvent::Focus | InputEvent::Blur => cx.notify(),
             }
@@ -10713,6 +10868,9 @@ fn ensure_input_live(
             key.to_owned(),
             InputMeta {
                 _sub: sub,
+                panel,
+                node_id: node_id.to_owned(),
+                commit_on_blur,
                 last_core_value: value.to_owned(),
                 last_placeholder: placeholder.to_owned(),
                 max_len: max_len_cell,
@@ -10732,6 +10890,9 @@ fn ensure_input_live(
         state.update(cx, |s, cx| s.focus(window, cx));
     }
     let meta = studio.ui_input_meta.get_mut(key).expect("input meta exists");
+    meta.panel = panel;
+    meta.node_id = node_id.to_owned();
+    meta.commit_on_blur = commit_on_blur;
     meta.max_len.set(max_len);
     if meta.last_placeholder != placeholder {
         meta.last_placeholder = placeholder.to_owned();
@@ -10819,10 +10980,12 @@ fn field_renders_editor(id: &str, focused: bool) -> bool {
 mod tests {
     // No `use super::*;` here: this file's glob-import chain is deep enough that a wildcard import
     // in a `#[cfg(test)]` module trips the crate's macro recursion limit while expanding `#[test]`.
-    use super::{COMPOSER_CONTEXT, composer_tab_bindings, field_renders_editor};
+    use super::{COMPOSER_CONTEXT, collect_pending_blur_inputs, composer_tab_bindings, field_renders_editor};
     /// A real action standing in for the window root's Tab -> focus traversal binding.
     use crate::native_menu::Quit as FocusNextTabStop;
     use gpui_kit::{KeyBinding, KeyContext, Keymap, Keystroke};
+    use ref_core::{Core, Event, library, ui::{Panel, Value}};
+    use std::cell::Cell;
 
     #[test]
     fn the_board_title_is_an_editor_only_once_it_is_focused() {
@@ -10852,5 +11015,59 @@ mod tests {
             bindings.iter().any(|binding| binding.action().partial_eq(&FocusNextTabStop)),
             "Tab outside a composer still moves focus"
         );
+    }
+
+    #[test]
+    fn pending_blur_inputs_are_committed_into_core_before_restart_save() {
+        let keys = [
+            "topbar:title".to_owned(),
+            "table:cell:t1:0:0".to_owned(),
+            "prop:clean".to_owned(),
+            "comments:draft:n1".to_owned(),
+        ];
+        let dirty_title = Cell::new(true);
+        let dirty_cell = Cell::new(true);
+        let clean_prop = Cell::new(false);
+        let live_comment = Cell::new(true);
+        let entries = [
+            (&keys[0], Panel::TopBar, "topbar:title", true, &dirty_title),
+            (&keys[1], Panel::Table, "table:cell:t1:0:0", true, &dirty_cell),
+            (&keys[2], Panel::Properties, "prop:clean", true, &clean_prop),
+            (&keys[3], Panel::Comments, "comments:draft:n1", false, &live_comment),
+        ];
+        let pending = collect_pending_blur_inputs(entries.into_iter());
+        assert_eq!(
+            pending,
+            vec![
+                ("topbar:title".to_owned(), Panel::TopBar, "topbar:title".to_owned()),
+                ("table:cell:t1:0:0".to_owned(), Panel::Table, "table:cell:t1:0:0".to_owned()),
+            ]
+        );
+        assert!(!dirty_title.get() && !dirty_cell.get());
+        assert!(live_comment.get(), "non-blur-commit inputs stay untouched");
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::FileStore::with_root(dir.path().to_owned());
+        let mut core = Core::new(Box::new(store), 1);
+        let mut note = ref_core::tool::place(ref_core::tool::Tool::Note, [220., 180.], 1., 0).unwrap();
+        note.id = "n1".into();
+        library::create_fixture(&mut core, "Before", vec![note]);
+        let _ = library::save(&mut core);
+
+        let state = core.ui_state(false, false);
+        let _ = core.dispatch(Event::Viewport([0., 0., 800., 600.]), &state);
+        let _ = core.dispatch(Event::Run(ref_core::action::Action::SelectAll), &state);
+        assert_eq!(core.selection().len(), 1);
+        let _ = core.dispatch(
+            Event::Ui(Panel::Properties, "properties:name".into(), Value::Text("Hero".into())),
+            &state,
+        );
+        assert_eq!(core.board().unwrap().items()[0].name, "Hero");
+        // The restart save writes the committed field in place.
+        crate::restart_flush(&mut core, None, |_| {}).unwrap();
+        let id = core.board_id().unwrap().to_owned();
+        let mut reader = Core::new(Box::new(crate::store::FileStore::with_root(dir.path().to_owned())), 2);
+        let _ = library::open(&mut reader, &id);
+        assert_eq!(reader.board().unwrap().items()[0].name, "Hero");
     }
 }

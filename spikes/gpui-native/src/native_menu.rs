@@ -31,6 +31,7 @@ pub(crate) struct MenuSnapshot {
 }
 
 pub(crate) fn register_global_actions(cx: &mut App) {
+    gpui_macos::set_menu_symbol_lookup(menu_action_symbol);
     cx.on_action(|_: &Quit, cx| cx.defer(crate::window_host::request_quit));
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
@@ -96,8 +97,26 @@ pub(crate) fn sync(
     for menu in &snapshot.menus {
         out.push(Menu::new(menu.label.clone()).items(convert_items(&menu.items, text_focused)));
     }
-    out.push(build_window_menu(fullscreen));
+    out.push(build_window_menu());
 
+    let mut titles = std::collections::HashMap::new();
+    titles.insert(tr("Services").into_owned(), "gearshape.2");
+    fn collect_submenus(items: &[PlatformMenuItem], titles: &mut std::collections::HashMap<String, &'static str>) {
+        for item in items {
+            if let PlatformMenuItem::Submenu { key, label, items, .. } = item {
+                let symbol = match key.as_str() {
+                    "recent" => "clock", "templates" => "doc.on.doc", "export" => "square.and.arrow.up",
+                    "filter" => "line.3.horizontal.decrease.circle", "align" => "align.horizontal.left",
+                    "arrange" | "sort" => "square.grid.2x2", "image" => "photo",
+                    _ => "square.grid.2x2",
+                };
+                titles.insert(label.clone(), symbol);
+                collect_submenus(items, titles);
+            }
+        }
+    }
+    for menu in &snapshot.menus { collect_submenus(&menu.items, &mut titles); }
+    gpui_macos::set_menu_title_symbols(titles);
     cx.set_menus(out);
     *last = Some(snapshot);
 }
@@ -133,18 +152,179 @@ fn build_app_menu(core: &Core) -> Menu {
     Menu::new("MiRef").items(items)
 }
 
-fn build_window_menu(fullscreen: bool) -> Menu {
-    let fs_label = if fullscreen {
-        tr("Exit full screen")
-    } else {
-        tr("Enter full screen")
-    };
+fn build_window_menu() -> Menu {
     Menu::new(tr("Window").into_owned()).items([
         MenuItem::action(tr("Minimize").into_owned(), Minimize),
         MenuItem::action(tr("Zoom").into_owned(), Zoom),
-        MenuItem::separator(),
-        MenuItem::action(fs_label.into_owned(), ToggleFullScreen),
     ])
+}
+
+
+// IDs are stable across translations; recent board IDs carry a dynamic suffix.
+fn command_symbol(id: &str) -> Option<&'static str> {
+    if id.starts_with("menu:recent:open:") { return Some("clock"); }
+    Some(match id {
+        "menu:align:top" => "align.vertical.top",
+        "menu:view:fit-board" => "viewfinder",
+        "menu:view:fit-all" => "viewfinder",
+        "menu:view:actual" => "1.magnifyingglass",
+        "menu:view:reset" => "arrow.counterclockwise",
+        "menu:view:focus" => "viewfinder",
+        "menu:view:overlay" => "square.on.square",
+        "menu:view:slideshow" => "play.rectangle",
+        "menu:view:snap" => "grid",
+        "menu:view:next-tab" => "arrow.right",
+        "menu:view:prev-tab" => "arrow.left",
+        "menu:file:new-tab" => "plus.square",
+        "menu:file:close-tab" => "xmark",
+        "menu:file:move-tab-window" => "macwindow",
+        "menu:file:reveal" => "folder",
+        "menu:file:versions" => "clock.arrow.circlepath",
+        "menu:file:lan" => "network",
+        "menu:file:clean-media" => "trash",
+        "menu:insert:ellipse" => "circle",
+        "menu:insert:eyedropper" => "eyedropper",
+        "menu:insert:table" => "tablecells",
+        "menu:insert:frame" => "viewfinder",
+        "menu:insert:page" => "doc",
+        "menu:insert:connector" => "line.diagonal",
+        "menu:insert:swatch" => "paintpalette",
+        "menu:insert:chip" => "tag",
+        "menu:insert:sticker" => "face.smiling",
+        "menu:obj:properties" => "slider.horizontal.3",
+        "menu:obj:edit" => "pencil",
+        "menu:obj:front" => "square.3.layers.3d.top.filled",
+        "menu:obj:back" => "square.3.layers.3d.bottom.filled",
+        "menu:obj:forward" => "arrow.up",
+        "menu:obj:backward" => "arrow.down",
+        "menu:recent:clear" => "trash",
+        "menu:recent:empty" => "clock",
+        "menu:img:source" => "link",
+        "menu:img:replace" => "photo",
+        "menu:img:ratio" => "lock",
+        "menu:img:raw" => "1.magnifyingglass",
+        "menu:img:reset" => "arrow.counterclockwise",
+        "menu:img:reset-crop" => "arrow.counterclockwise",
+        "menu:img:reset-rotation" => "arrow.counterclockwise",
+
+        "menu:align:bottom" |
+        "menu:align:center-h" |
+        "menu:align:center-v" |
+        "menu:align:dist-h" |
+        "menu:align:dist-v" |
+        "menu:align:eq-area" |
+        "menu:align:eq-height" |
+        "menu:align:eq-size" |
+        "menu:align:eq-width" |
+        "menu:align:left" |
+        "menu:align:right" |
+        "menu:align:stack" |
+        "menu:arr:addition" |
+        "menu:arr:column" |
+        "menu:arr:fit" |
+        "menu:arr:grid" |
+        "menu:arr:inside" |
+        "menu:arr:justify" |
+        "menu:arr:name" |
+        "menu:arr:order" |
+        "menu:arr:pack" |
+        "menu:arr:path" |
+        "menu:arr:random" |
+        "menu:arr:row" |
+        "menu:eq:area" |
+        "menu:eq:height" |
+        "menu:eq:size" |
+        "menu:eq:width" |
+        "menu:file:library" |
+        "menu:sort:addition" |
+        "menu:sort:color" |
+        "menu:sort:name" |
+        "menu:sort:random" |
+        "menu:sort:reverse" => "square.grid.2x2",
+        "menu:view:top" => "pin",
+        "menu:edit:copy" => "doc.on.doc",
+        "menu:edit:cut" => "scissors",
+        "menu:edit:delete" => "trash",
+        "menu:edit:duplicate" |
+        "menu:edit:select-duplicates" => "square.on.square",
+        "menu:edit:paste" => "doc.on.clipboard",
+        "menu:edit:redo" => "arrow.uturn.forward",
+        "menu:edit:select-all" => "checkmark.circle",
+        "menu:edit:undo" => "arrow.uturn.backward",
+        "menu:export:folder" |
+        "menu:export:media" |
+        "menu:export:png" |
+        "menu:export:pur" |
+        "menu:export:selection" |
+        "menu:export:sep" |
+        "menu:export:svg" |
+        "menu:filter:blue" |
+        "menu:filter:contrast" |
+        "menu:filter:grayscale" |
+        "menu:filter:green" |
+        "menu:filter:line-art" |
+        "menu:filter:normal" |
+        "menu:filter:red" |
+        "menu:img:flip-v" |
+        "menu:img:grayscale" |
+        "menu:img:match-area" |
+        "menu:img:match-height" |
+        "menu:img:match-width" |
+        "menu:img:nearest" |
+        "menu:recent:sep" |
+        "menu:tpl:demo" |
+        "menu:tpl:hyper-casual" |
+        "menu:tpl:sep" |
+        "menu:tpl:three-pages" |
+        "menu:tpl:web" |
+        "menu:view:filter" => "circle",
+        "menu:file:new" => "plus.square",
+        "menu:file:open" => "folder",
+        "menu:file:save" => "square.and.arrow.down",
+        "menu:file:settings" => "gearshape",
+        "menu:file:share" => "square.and.arrow.up",
+        "menu:help:about" => "info.circle",
+        "menu:help:shortcuts" => "keyboard",
+        "menu:help:updates" |
+        "menu:view:optimize" => "arrow.clockwise",
+        "menu:img:crop" => "crop",
+        "menu:img:flip-h" |
+        "menu:view:flip-h" => "arrow.left.and.right.righttriangle.left.righttriangle.right",
+        "menu:img:rotate-left" => "rotate.left",
+        "menu:img:rotate-right" => "rotate.right",
+        "menu:insert:capture" => "camera",
+        "menu:insert:draw" => "pencil",
+        "menu:insert:import" => "photo",
+        "menu:insert:note" => "note.text",
+        "menu:insert:rectangle" => "rectangle",
+        "menu:insert:text" => "textformat",
+        "menu:insert:url" => "link",
+        "menu:obj:comments" |
+        "menu:view:comments" => "bubble.left",
+        "menu:obj:group" |
+        "menu:obj:ungroup" => "square.stack.3d.up",
+        "menu:obj:lock" |
+        "menu:view:lock-canvas" => "lock",
+        "menu:view:gray" => "circle.lefthalf.filled",
+        "menu:view:layers" => "square.3.layers.3d",
+        "menu:view:minimap" => "map",
+        "menu:view:zoom-in" => "plus.magnifyingglass",
+        "menu:view:zoom-out" => "minus.magnifyingglass",
+        _ => return None,
+    })
+}
+
+fn menu_action_symbol(action: &dyn gpui_kit::Action) -> Option<&'static str> {
+    let any = action.as_any();
+    if let Some(command) = any.downcast_ref::<MenuCommand>() { return command_symbol(&command.id); }
+    if any.is::<input::Undo>() { return Some("arrow.uturn.backward"); }
+    if any.is::<input::Redo>() { return Some("arrow.uturn.forward"); }
+    if any.is::<Hide>() || any.is::<HideOthers>() { return Some("eye.slash"); }
+    if any.is::<ShowAll>() { return Some("eye"); }
+    if any.is::<Quit>() { return Some("power"); }
+    if any.is::<Minimize>() { return Some("minus"); }
+    if any.is::<Zoom>() { return Some("plus"); }
+    None // AppKit supplies the standard editing selectors' images.
 }
 
 fn convert_items(items: &[PlatformMenuItem], text_focused: bool) -> Vec<MenuItem> {
@@ -380,6 +560,34 @@ fn chord_to_gpui_menu_spec(chord: &Chord) -> Option<String> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn native_menu_commands_have_symbols_or_system_selectors() {
+        struct NullStore;
+        impl ref_core::Store for NullStore {
+            fn read(&self, _: &str) -> Option<Vec<u8>> { None }
+            fn write(&self, _: &str, _: &[u8]) -> std::io::Result<()> { Ok(()) }
+        }
+        fn check(items: &[PlatformMenuItem]) {
+            for item in items {
+                match item {
+                    PlatformMenuItem::Submenu { items, .. } => check(items),
+                    PlatformMenuItem::Command { id, .. } => assert!(command_symbol(id).is_some(), "missing symbol for {id}"),
+                    PlatformMenuItem::Separator => {}
+                }
+            }
+        }
+        let mut core = Core::new(Box::new(NullStore), 1);
+        for caps in [ref_core::Capabilities::all(), ref_core::Capabilities::macos(), ref_core::Capabilities::viewer()] {
+            core.set_capabilities(caps);
+            for editing in [false, true] {
+                for menu in platform_menus(&core, true, editing) { check(&menu.items); }
+            }
+        }
+        for id in ["menu:file:settings", "menu:help:updates", "menu:help:about", "menu:recent:open:dynamic"] {
+            assert!(command_symbol(id).is_some(), "missing symbol for {id}");
+        }
+    }
 
     #[test]
     fn tab_menu_bindings_include_secondary_chords_and_do_not_require_studio_focus() {

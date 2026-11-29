@@ -2,7 +2,8 @@
 # Build, sign and notarize the gpui desktop app as a universal MiRef.dmg.
 # It replaces MiRef Studio in place: same bundle id (app.miref.studio), executable name (miref-studio)
 # and Studio-mode MiRefUpdater, so Studio users update through update-studio-macos.json.
-# Required env: MIREF_VERSION (semver, e.g. 0.2.0-beta.4), MIREF_BUILD (integer above the live build).
+# Required env: MIREF_VERSION (semver, e.g. 0.2.0-beta.4), MIREF_BUILD (integer above the live build),
+# MIREF_NOTICE_URL (the published signed notice.json URL, baked into the app).
 # Reads the signing keychain from ~/.config/miref/apple-signing, the release key from ~/.config/miref/release-key.pem,
 # notary and Google OAuth values from MIREF_SECRETS (required; points to the release secrets directory). Never prints them.
 # Builds local artifacts only; it never publishes. MIREF_LOCAL_TEST_APP=1 stops after signing (no notarization).
@@ -37,6 +38,12 @@ MIREF_RELEASE_PUBLIC_KEY_HEX="$(openssl pkey -in "$RELEASE_KEY" -pubout -outform
 MIREF_OAUTH_CLIENT_ID="$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));d=d.get("installed",d);print(d["client_id"])' "$SECRETS/google_oauth_client.json")"
 MIREF_OAUTH_CLIENT_SECRET="$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));d=d.get("installed",d);print(d["client_secret"])' "$SECRETS/google_oauth_client.json")"
 export MIREF_VERSION MIREF_BUILD MIREF_RELEASE_PUBLIC_KEY_HEX MIREF_OAUTH_CLIENT_ID MIREF_OAUTH_CLIENT_SECRET
+# Notice feed baked into the build (crates/ref-core: option_env!). This script is exported to the public
+# repository, so the URL is never hard-coded here: the release environment provides it.
+: "${MIREF_NOTICE_URL:?Set MIREF_NOTICE_URL to the published notice.json URL}"
+[[ "$MIREF_NOTICE_URL" == https://* && "$MIREF_NOTICE_URL" != *\?* && "$MIREF_NOTICE_URL" != *[[:space:]]* ]] \
+  || { echo "MIREF_NOTICE_URL must be an https URL without a query string" >&2; exit 1; }
+export MIREF_NOTICE_URL
 if [[ -n "${MIREF_N0_API_KEY:-}" ]]; then
   export MIREF_N0_API_KEY
 fi
@@ -92,6 +99,7 @@ cp "$ROOT/ico/MR-macOS.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"
 cp "$ROOT/NOTICE" "$APP/Contents/Resources/NOTICE"
 cp "$ROOT/LICENSE-ATTRIBUTION.md" "$APP/Contents/Resources/LICENSE-ATTRIBUTION.md"
+cp "$ROOT/LICENSE-INTERNAL-USE" "$APP/Contents/Resources/LICENSE-INTERNAL-USE"
 cp "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
 cat >"$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -111,7 +119,7 @@ cat >"$APP/Contents/Info.plist" <<EOF
 	<key>LSMinimumSystemVersion</key><string>12.0</string>
 	<key>NSHighResolutionCapable</key><true/>
 	<key>LSApplicationCategoryType</key><string>public.app-category.graphics-design</string>
-	<key>NSHumanReadableCopyright</key><string>© 2026 Wayne. PolyForm Noncommercial 1.0.0. https://miref.e18.us</string>
+	<key>NSHumanReadableCopyright</key><string>© 2026 Wayne. PolyForm Noncommercial 1.0.0 or Internal Use 1.0.0. https://miref.e18.us</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

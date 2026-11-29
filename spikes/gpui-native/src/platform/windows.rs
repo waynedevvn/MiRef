@@ -1265,7 +1265,7 @@ mod imp {
         Ok(())
     }
 
-    pub fn apply_staged_update(stage: &Path, release: &VerifiedRelease) -> Result<()> {
+    pub fn apply_staged_update(stage: &Path, release: &VerifiedRelease) -> Result<(std::process::Child, PathBuf)> {
         let target = installed_exe().with_context(|| {
             ref_core::i18n::tr("Run MiRef.exe from its own folder, then try again").into_owned()
         })?;
@@ -1294,7 +1294,8 @@ mod imp {
         let start = std::time::Instant::now();
         while start.elapsed() < std::time::Duration::from_secs(15) {
             if std::fs::read_to_string(stage.join("handoff.ready")).is_ok_and(|s| s == token) {
-                return Ok(());
+                let candidate = target.with_file_name(format!(".MiRef-new-{token}.exe"));
+                return Ok((child, candidate));
             }
             if child.try_wait()?.is_some() {
                 bail!(

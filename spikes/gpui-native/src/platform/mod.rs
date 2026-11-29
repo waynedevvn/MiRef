@@ -1279,7 +1279,7 @@ pub fn stage_update(
 }
 
 /// Launch the native updater handoff for a staged update.
-pub fn apply_staged_update(stage: &Path, release: &VerifiedRelease) -> anyhow::Result<()> {
+pub fn apply_staged_update(stage: &Path, release: &VerifiedRelease) -> anyhow::Result<(std::process::Child, PathBuf)> {
     imp::apply_staged_update(stage, release)
 }
 

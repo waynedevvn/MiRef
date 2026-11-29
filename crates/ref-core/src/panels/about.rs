@@ -8,78 +8,60 @@ use crate::{Core, Effect};
 
 pub const WEBSITE_URL: &str = "https://miref.e18.us";
 pub const SOURCE_CODE_URL: &str = "https://github.com/waynedevvn/MiRef";
+pub const RELEASE_TAG_BASE_URL: &str = "https://github.com/waynedevvn/MiRef/releases/tag/v";
 pub const COMMERCIAL_LICENCE_URL: &str = "https://miref.e18.us/licence";
 pub const THIRD_PARTY_NOTICES_URL: &str =
     "https://github.com/waynedevvn/MiRef/blob/main/THIRD_PARTY_NOTICES.md";
 
-fn platform_label() -> &'static str {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        "macOS (Apple silicon)"
-    } else if cfg!(target_os = "macos") {
-        "macOS (Intel)"
-    } else if cfg!(target_os = "windows") {
-        "Windows"
-    } else if cfg!(target_os = "linux") {
-        "Linux"
-    } else if cfg!(target_arch = "wasm32") {
-        "Web (WebAssembly)"
-    } else {
-        "Desktop"
+fn update_head(status: Node, show_whats_new: bool) -> Node {
+    let mut children = vec![status];
+    if show_whats_new {
+        children.push(Node::leaf(
+            "about:update:whats-new",
+            Widget::ActionButton {
+                label: tr("What's new").into_owned(),
+                icon: None,
+                shortcut: None,
+                kind: ButtonKind::Ghost,
+                disabled: false,
+            },
+        ));
     }
+    Node::with("about:update:head", Widget::Row { gap: theme::SPACE_12 }, children)
 }
 
-fn meta_row(id: &str, key: &str, value: &str, mono: bool) -> Node {
-    let val_node = if mono {
-        Node::leaf(format!("about:meta:{id}:val"), Widget::Kbd { keys: value.into(), boxed: false })
-    } else {
-        Node::leaf(
-            format!("about:meta:{id}:val"),
-            Widget::Text { text: value.into(), tone: Tone::Normal },
-        )
-    };
-    Node::with(
-        format!("about:meta:{id}"),
-        Widget::Row { gap: theme::SPACE_12 },
-        vec![
-            Node::leaf(
-                format!("about:meta:{id}:key"),
-                Widget::Text { text: key.into(), tone: Tone::Muted },
-            ),
-            val_node,
-        ],
-    )
+fn update_actions(primary: Option<Node>, check_disabled: bool) -> Node {
+    let mut children = Vec::new();
+    if let Some(button) = primary {
+        children.push(button);
+    }
+    children.push(Node::leaf(
+        "about:update:check",
+        Widget::ActionButton {
+            label: tr("Check for updates").into_owned(),
+            icon: None,
+            shortcut: None,
+            kind: ButtonKind::Surface,
+            disabled: check_disabled,
+        },
+    ));
+    Node::with("about:update:actions", Widget::Row { gap: theme::SPACE_8 }, children)
 }
 
 fn update_card(core: &Core) -> Node {
-    let mut rows = Vec::new();
-    match &core.settings.update_status {
-        UpdateStatus::Ready { version, notes } => {
+    let (head, body, actions) = match &core.settings.update_status {
+        UpdateStatus::Ready { version, notes } | UpdateStatus::Restarting { version, notes } => {
+            let restarting = matches!(core.settings.update_status, UpdateStatus::Restarting { .. });
             let version = &crate::update::version_label(version);
-            rows.push(Node::with(
-                "about:update:head",
-                Widget::Row { gap: theme::SPACE_12 },
-                vec![
-                    Node::leaf(
-                        "about:update:status",
-                        Widget::Badge {
-                            label: trf("MiRef {version} is ready", &[("version", version)]),
-                            tone: BadgeTone::Live,
-                            icon: None,
-                            dot: true,
-                        },
-                    ),
-                    Node::leaf(
-                        "about:update:whats-new",
-                        Widget::ActionButton {
-                            label: tr("What's new").into_owned(),
-                            icon: None,
-                            shortcut: None,
-                            kind: ButtonKind::Ghost,
-                            disabled: false,
-                        },
-                    ),
-                ],
-            ));
+            let status = Node::leaf(
+                "about:update:status",
+                Widget::Badge {
+                    label: trf("MiRef {version} is ready", &[("version", version)]),
+                    tone: BadgeTone::Live,
+                    icon: None,
+                    dot: true,
+                },
+            );
             // The release notes summary, then this device's own state of the download.
             let summary = crate::update::summary_line(notes);
             let copy = if summary.is_empty() {
@@ -87,54 +69,21 @@ fn update_card(core: &Core) -> Node {
             } else {
                 trf("{summary} Downloaded and ready to install.", &[("summary", &summary)])
             };
-            rows.push(Node::leaf(
-                "about:update:copy",
-                Widget::Text { text: copy, tone: Tone::Muted },
-            ));
-            if core.settings.update_notes_open {
-                let cleaned = crate::update::clean_notes(notes);
-                let body = if cleaned.is_empty() {
-                    tr("No release notes were included with this update.").into_owned()
-                } else {
-                    cleaned
-                };
-                rows.push(Node::leaf(
-                    "about:update:notes",
-                    Widget::Text {
-                        text: body,
-                        tone: Tone::Muted,
-                    },
-                ));
-            }
-            rows.push(Node::with(
-                "about:update:actions",
-                Widget::Row { gap: theme::SPACE_8 },
-                vec![
-                    Node::leaf(
-                        "about:update:restart",
-                        Widget::ActionButton {
-                            label: tr("Restart to update").into_owned(),
-                            icon: Some("refresh.svg".into()),
-                            shortcut: None,
-                            kind: ButtonKind::Gold,
-                            disabled: false,
-                        },
-                    ),
-                    Node::leaf(
-                        "about:update:check",
-                        Widget::ActionButton {
-                            label: tr("Check for updates").into_owned(),
-                            icon: None,
-                            shortcut: None,
-                            kind: ButtonKind::Surface,
-                            disabled: false,
-                        },
-                    ),
-                ],
-            ));
+            let body = Node::leaf("about:update:copy", Widget::Text { text: copy, tone: Tone::Muted });
+            let restart = Node::leaf(
+                "about:update:restart",
+                Widget::ActionButton {
+                    label: if restarting { tr("Restarting…") } else { tr("Restart to update") }.into_owned(),
+                    icon: Some("refresh.svg".into()),
+                    shortcut: None,
+                    kind: ButtonKind::Gold,
+                    disabled: restarting,
+                },
+            );
+            (update_head(status, true), body, update_actions(Some(restart), restarting))
         }
         UpdateStatus::Checking => {
-            rows.push(Node::leaf(
+            let status = Node::leaf(
                 "about:update:status",
                 Widget::Badge {
                     label: tr("Checking for updates…").into_owned(),
@@ -142,109 +91,50 @@ fn update_card(core: &Core) -> Node {
                     icon: Some("refresh.svg".into()),
                     dot: false,
                 },
-            ));
-            rows.push(Node::leaf(
+            );
+            let body = Node::leaf(
                 "about:update:copy",
                 Widget::Text {
                     text: tr("Looking for the latest MiRef release.").into_owned(),
                     tone: Tone::Muted,
                 },
-            ));
-            rows.push(Node::with(
-                "about:update:actions",
-                Widget::Row { gap: theme::SPACE_8 },
-                vec![Node::leaf(
-                    "about:update:check",
-                    Widget::ActionButton {
-                        label: tr("Check for updates").into_owned(),
-                        icon: None,
-                        shortcut: None,
-                        kind: ButtonKind::Surface,
-                        disabled: true,
-                    },
-                )],
-            ));
+            );
+            (update_head(status, false), body, update_actions(None, true))
         }
         UpdateStatus::Available { version, notes, download_url, .. } => {
             let version = &crate::update::version_label(version);
-            rows.push(Node::with(
-                "about:update:head",
-                Widget::Row { gap: theme::SPACE_12 },
-                vec![
-                    Node::leaf(
-                        "about:update:status",
-                        Widget::Badge {
-                            label: trf("MiRef {version} is available", &[("version", version)]),
-                            tone: BadgeTone::Gold,
-                            icon: None,
-                            dot: true,
-                        },
-                    ),
-                    Node::leaf(
-                        "about:update:whats-new",
-                        Widget::ActionButton {
-                            label: tr("What's new").into_owned(),
-                            icon: None,
-                            shortcut: None,
-                            kind: ButtonKind::Ghost,
-                            disabled: false,
-                        },
-                    ),
-                ],
-            ));
+            let status = Node::leaf(
+                "about:update:status",
+                Widget::Badge {
+                    label: trf("MiRef {version} is available", &[("version", version)]),
+                    tone: BadgeTone::Gold,
+                    icon: None,
+                    dot: true,
+                },
+            );
             let summary = crate::update::summary_line(notes);
             let copy = if summary.is_empty() {
                 tr("Signed in-place installation is not available for this build. Open the verified download to update.").into_owned()
             } else {
                 trf("{summary} Open the verified download to install this update.", &[("summary", &summary)])
             };
-            rows.push(Node::leaf(
-                "about:update:copy",
-                Widget::Text { text: copy, tone: Tone::Muted },
-            ));
-            if core.settings.update_notes_open {
-                let cleaned = crate::update::clean_notes(notes);
-                let body = if cleaned.is_empty() {
-                    tr("No release notes were included with this update.").into_owned()
-                } else {
-                    cleaned
-                };
-                rows.push(Node::leaf(
-                    "about:update:notes",
-                    Widget::Text { text: body, tone: Tone::Muted },
-                ));
-            }
-            rows.push(Node::with(
-                "about:update:actions",
-                Widget::Row { gap: theme::SPACE_8 },
-                vec![
-                    Node::leaf(
-                        "about:update:download",
-                        Widget::ActionButton {
-                            label: tr("Download update").into_owned(),
-                            icon: Some("download.svg".into()),
-                            shortcut: None,
-                            kind: ButtonKind::Gold,
-                            disabled: crate::media::validate_http_url(download_url).is_err(),
-                        },
-                    ),
-                    Node::leaf(
-                        "about:update:check",
-                        Widget::ActionButton {
-                            label: tr("Check for updates").into_owned(),
-                            icon: None,
-                            shortcut: None,
-                            kind: ButtonKind::Surface,
-                            disabled: false,
-                        },
-                    ),
-                ],
-            ));
+            let body = Node::leaf("about:update:copy", Widget::Text { text: copy, tone: Tone::Muted });
+            let download = Node::leaf(
+                "about:update:download",
+                Widget::ActionButton {
+                    label: tr("Download update").into_owned(),
+                    icon: Some("download.svg".into()),
+                    shortcut: None,
+                    kind: ButtonKind::Gold,
+                    disabled: crate::media::validate_http_url(download_url).is_err(),
+                },
+            );
+            (update_head(status, true), body, update_actions(Some(download), false))
         }
         UpdateStatus::Downloading { version, received, total } => {
             let version = &crate::update::version_label(version);
             let pct = if *total > 0 { (*received * 100 / *total).min(100) } else { 0 };
-            rows.push(Node::leaf(
+            let status = Node::leaf(
                 "about:update:status",
                 Widget::Badge {
                     label: tr("Downloading update…").into_owned(),
@@ -252,22 +142,43 @@ fn update_card(core: &Core) -> Node {
                     icon: Some("spinner.svg".into()),
                     dot: false,
                 },
-            ));
-            rows.push(Node::leaf(
-                "about:update:copy",
-                Widget::Text {
-                    text: if *total > 0 {
-                        let pct_s = pct.to_string();
-                        trf("Downloading MiRef {version} ({pct}%).", &[("version", version), ("pct", &pct_s)])
-                    } else {
-                        trf("Downloading MiRef {version}…", &[("version", version)])
-                    },
-                    tone: Tone::Muted,
-                },
-            ));
+            );
+            let progress_text = if *total > 0 {
+                let received_s = crate::panels::import_progress::format_size(*received);
+                let total_s = crate::panels::import_progress::format_size(*total);
+                let pct_s = pct.to_string();
+                trf(
+                    "{received} of {total} ({pct}%)",
+                    &[("received", &received_s), ("total", &total_s), ("pct", &pct_s)],
+                )
+            } else {
+                trf("Downloading MiRef {version}…", &[("version", version)])
+            };
+            let body = Node::with(
+                "about:update:body",
+                Widget::Stack { gap: theme::SPACE_4 },
+                vec![
+                    Node::leaf(
+                        "about:update:bar",
+                        Widget::Slider {
+                            label: String::new(),
+                            value: pct as f32,
+                            min: 0.0,
+                            max: 100.0,
+                            display: String::new(),
+                            disabled: true,
+                        },
+                    ),
+                    Node::leaf(
+                        "about:update:progress-copy",
+                        Widget::Text { text: progress_text, tone: Tone::Muted },
+                    ),
+                ],
+            );
+            (update_head(status, false), body, update_actions(None, true))
         }
         UpdateStatus::Failed(reason) => {
-            rows.push(Node::leaf(
+            let status = Node::leaf(
                 "about:update:status",
                 Widget::Badge {
                     label: tr("Update check failed").into_owned(),
@@ -275,28 +186,15 @@ fn update_card(core: &Core) -> Node {
                     icon: Some("error-circle.svg".into()),
                     dot: false,
                 },
-            ));
-            rows.push(Node::leaf(
+            );
+            let body = Node::leaf(
                 "about:update:copy",
                 Widget::Text { text: reason.clone(), tone: Tone::Error },
-            ));
-            rows.push(Node::with(
-                "about:update:actions",
-                Widget::Row { gap: theme::SPACE_8 },
-                vec![Node::leaf(
-                    "about:update:check",
-                    Widget::ActionButton {
-                        label: tr("Check for updates").into_owned(),
-                        icon: None,
-                        shortcut: None,
-                        kind: ButtonKind::Surface,
-                        disabled: false,
-                    },
-                )],
-            ));
+            );
+            (update_head(status, false), body, update_actions(None, false))
         }
         UpdateStatus::UpToDate => {
-            rows.push(Node::leaf(
+            let status = Node::leaf(
                 "about:update:status",
                 Widget::Badge {
                     label: trf("MiRef {version} is up to date", &[("version", &app_version())]),
@@ -304,31 +202,18 @@ fn update_card(core: &Core) -> Node {
                     icon: None,
                     dot: true,
                 },
-            ));
-            rows.push(Node::leaf(
+            );
+            let body = Node::leaf(
                 "about:update:copy",
                 Widget::Text {
                     text: tr("You are running the latest version on this device.").into_owned(),
                     tone: Tone::Muted,
                 },
-            ));
-            rows.push(Node::with(
-                "about:update:actions",
-                Widget::Row { gap: theme::SPACE_8 },
-                vec![Node::leaf(
-                    "about:update:check",
-                    Widget::ActionButton {
-                        label: tr("Check for updates").into_owned(),
-                        icon: None,
-                        shortcut: None,
-                        kind: ButtonKind::Surface,
-                        disabled: false,
-                    },
-                )],
-            ));
+            );
+            (update_head(status, false), body, update_actions(None, false))
         }
-    }
-    Node::with("about:update", Widget::Stack { gap: theme::SPACE_10 }, rows)
+    };
+    Node::with("about:update", Widget::Stack { gap: theme::SPACE_10 }, vec![head, body, actions])
 }
 
 /// First quiet update check after start (`15 s`), so launch stays fast.
@@ -338,6 +223,10 @@ pub const AUTO_CHECK_EVERY_MS: u64 = 6 * 60 * 60 * 1000;
 
 /// Check for updates without a notice: shortly after start, then every six hours. A ready update
 /// shows the update banner; a failed quiet check only shows in About.
+///
+/// The same deadline also refreshes the signed notice feed, even while an update is pending, so
+/// there is no second timer. A notice that starts or expires between checks is redrawn by the
+/// core tick (`notice::banner_tick`).
 pub fn tick(core: &mut Core) -> Vec<Effect> {
     if !core.caps.updates {
         return Vec::new();
@@ -351,15 +240,39 @@ pub fn tick(core: &mut Core) -> Vec<Effect> {
         return Vec::new();
     }
     core.media.update_next_check_ms = now.saturating_add(AUTO_CHECK_EVERY_MS);
+    let mut effects = vec![Effect::CheckNotices];
     if !matches!(core.settings.update_status, UpdateStatus::UpToDate | UpdateStatus::Failed(_)) {
-        return Vec::new();
+        return effects;
     }
     core.settings.update_status = UpdateStatus::Checking;
-    vec![Effect::CheckUpdates, Effect::View]
+    effects.push(Effect::CheckUpdates);
+    effects.push(Effect::View);
+    effects
 }
 
-/// Licence notice and links (website, source, commercial licence).
+/// The one manual update check: the About button and [`crate::Action::CheckUpdates`] both use it.
+pub fn manual_check(core: &mut Core) -> Vec<Effect> {
+    if !core.caps.updates || matches!(core.settings.update_status, UpdateStatus::Restarting { .. }) {
+        return Vec::new();
+    }
+    core.settings.set_update_status(UpdateStatus::Checking);
+    core.media.update_banner_dismissed = false;
+    vec![
+        Effect::CheckUpdates,
+        Effect::CheckNotices,
+        Effect::Notice(tr("Checking for updates…").into_owned()),
+        Effect::View,
+    ]
+}
+
+/// Licence notice and links (website, source, licence page, third-party notices).
 fn licence_block() -> Node {
+    let link = |id: &str, label: std::borrow::Cow<'static, str>| {
+        Node::leaf(
+            format!("about:licence:{id}"),
+            Widget::ActionButton { label: label.into_owned(), icon: None, shortcut: None, kind: ButtonKind::Ghost, disabled: false },
+        )
+    };
     Node::with(
         "about:licence",
         Widget::Stack { gap: theme::SPACE_8 },
@@ -367,25 +280,18 @@ fn licence_block() -> Node {
             Node::leaf(
                 "about:licence:text",
                 Widget::Text {
-                    text: tr("MiRef is free for personal use, study and education under the PolyForm Noncommercial License 1.0.0. Other commercial use needs a paid licence.").into_owned(),
-                    tone: Tone::Muted,
-                },
-            ),
-            Node::leaf(
-                "about:licence:copyright",
-                Widget::Text {
-                    text: tr("© 2026 Wayne. MiRef and the MiRef logo are trademarks of Wayne.").into_owned(),
+                    text: tr("© 2026 Wayne. Free for personal use, education and internal company use. Selling or distributing MiRef needs a licence.").into_owned(),
                     tone: Tone::Muted,
                 },
             ),
             Node::with(
                 "about:licence:links",
-                Widget::Row { gap: theme::SPACE_8 },
+                Widget::Row { gap: theme::SPACE_16 },
                 vec![
-                    Node::leaf("about:licence:website", Widget::ActionButton { label: tr("Website").into_owned(), icon: None, shortcut: None, kind: ButtonKind::Ghost, disabled: false }),
-                    Node::leaf("about:licence:source", Widget::ActionButton { label: tr("Source code").into_owned(), icon: None, shortcut: None, kind: ButtonKind::Ghost, disabled: false }),
-                    Node::leaf("about:licence:commercial", Widget::ActionButton { label: tr("Commercial licence").into_owned(), icon: None, shortcut: None, kind: ButtonKind::Ghost, disabled: false }),
-                    Node::leaf("about:licence:third-party", Widget::ActionButton { label: tr("Third-party licences").into_owned(), icon: None, shortcut: None, kind: ButtonKind::Ghost, disabled: false }),
+                    link("website", tr("Website")),
+                    link("source", tr("Source")),
+                    link("commercial", tr("Licence")),
+                    link("third-party", tr("Third-party")),
                 ],
             ),
         ],
@@ -409,23 +315,6 @@ pub fn build(core: &Core) -> Option<Node> {
                 "about:version",
                 Widget::Kbd { keys: trf("Version {version}", &[("version", &app_version())]), boxed: false },
             ),
-            Node::leaf(
-                "about:tagline",
-                Widget::Text {
-                    text: tr("A workspace for references, sketches, and visual thinking.").into_owned(),
-                    tone: Tone::Muted,
-                },
-            ),
-        ],
-    );
-    let meta = Node::with(
-        "about:meta",
-        Widget::Stack { gap: theme::SPACE_6 },
-        vec![
-            meta_row("formats", &tr("Board formats"), ".mir, .pur", true),
-            meta_row("platform", &tr("Platform"), platform_label(), false),
-            meta_row("storage", &tr("Storage"), &tr("Saved locally on this device"), false),
-            meta_row("sync", &tr("Peer sync"), &tr("Direct LAN & relay optional"), false),
         ],
     );
     let footer = Node::with(
@@ -434,7 +323,7 @@ pub fn build(core: &Core) -> Option<Node> {
         vec![
             Node::leaf(
                 "about:legal",
-                Widget::Text { text: tr("Studio 18 art tools").into_owned(), tone: Tone::Muted },
+                Widget::Text { text: "Eighteen Studio".to_owned(), tone: Tone::Muted },
             ),
             Node::leaf(
                 "about:done",
@@ -448,10 +337,14 @@ pub fn build(core: &Core) -> Option<Node> {
             ),
         ],
     );
-    let mut children = vec![hero, meta, licence_block()];
+    // The update card sits right under the hero, so an update a notification announced is the
+    // first thing visible (the dialog has no scroll-to-node support).
+    let mut children = vec![hero, Node::leaf("about:rule:hero", Widget::Divider)];
     if core.caps.updates {
         children.push(update_card(core));
+        children.push(Node::leaf("about:rule:update", Widget::Divider));
     }
+    children.push(licence_block());
     children.push(Node::leaf("about:footer:divider", Widget::Divider));
     children.push(footer);
     Some(Node::with(
@@ -461,7 +354,25 @@ pub fn build(core: &Core) -> Option<Node> {
     ))
 }
 
-/// Handle update checks, release notes toggle, and dismiss actions in the About dialog.
+/// Open the GitHub release tag page for the pending update in the browser.
+pub(crate) fn open_whats_new(core: &Core) -> Vec<Effect> {
+    let version = match core.settings.update_status() {
+        UpdateStatus::Available { version, .. }
+        | UpdateStatus::Ready { version, .. }
+        | UpdateStatus::Restarting { version, .. } => version.trim(),
+        _ => return Vec::new(),
+    };
+    if version.is_empty() {
+        return Vec::new();
+    }
+    let url = format!("{RELEASE_TAG_BASE_URL}{version}");
+    match crate::media::validate_http_url(&url) {
+        Ok(valid) => vec![Effect::OpenUrl(valid)],
+        Err(msg) => vec![Effect::Error(msg)],
+    }
+}
+
+/// Handle update checks, release page links, and dismiss actions in the About dialog.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     if !core.caps.updates && id.starts_with("about:update:") {
         return Vec::new();
@@ -469,18 +380,10 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     match (id, value) {
         ("about" | "about:done", Value::Click) => {
             core.dialog = None;
+            core.media.about_update_first = false;
             vec![Effect::View]
         }
-        ("about:update:whats-new", Value::Click) => {
-            if let UpdateStatus::Available { notes, changelog_url, .. } = &core.settings.update_status
-                && notes.trim().is_empty()
-                && let Ok(valid) = crate::media::validate_http_url(changelog_url)
-            {
-                return vec![Effect::OpenUrl(valid)];
-            }
-            core.settings.update_notes_open = !core.settings.update_notes_open;
-            vec![Effect::View]
-        }
+        ("about:update:whats-new", Value::Click) => open_whats_new(core),
         ("about:update:download", Value::Click) => {
             if let UpdateStatus::Available { download_url, .. } = &core.settings.update_status {
                 return match crate::media::validate_http_url(download_url) {
@@ -490,11 +393,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             }
             Vec::new()
         }
-        ("about:update:check", Value::Click) => {
-            core.settings.update_status = UpdateStatus::Checking;
-            core.media.update_banner_dismissed = false;
-            vec![Effect::CheckUpdates, Effect::Notice(tr("Checking for updates…").into_owned()), Effect::View]
-        }
+        ("about:update:check", Value::Click) => manual_check(core),
         ("about:update:restart", Value::Click) => {
             crate::media::apply_update(core)
         }
@@ -516,14 +415,44 @@ mod tests {
         let (mut core, _, now) = setup();
         assert!(tick(&mut core).is_empty());
         now.set(now.get() + AUTO_CHECK_FIRST_MS);
-        assert_eq!(tick(&mut core), vec![Effect::CheckUpdates, Effect::View]);
+        assert_eq!(tick(&mut core), vec![Effect::CheckNotices, Effect::CheckUpdates, Effect::View]);
         assert_eq!(*core.settings.update_status(), UpdateStatus::Checking);
         core.settings.set_update_status(UpdateStatus::UpToDate);
         now.set(now.get() + AUTO_CHECK_EVERY_MS - 1);
         assert!(tick(&mut core).is_empty());
         core.settings.set_update_status(UpdateStatus::Ready { version: "0.2.0 Beta 6".into(), notes: String::new() });
         now.set(now.get() + 1);
-        assert!(tick(&mut core).is_empty(), "a ready update is not checked again");
+        // A pending update is not checked again, but the notice feed still refreshes on the deadline.
+        assert_eq!(tick(&mut core), vec![Effect::CheckNotices]);
+        core.settings.set_update_status(UpdateStatus::UpToDate);
+        now.set(now.get() + AUTO_CHECK_EVERY_MS);
+        assert_eq!(tick(&mut core), vec![Effect::CheckNotices, Effect::CheckUpdates, Effect::View]);
+    }
+
+    #[test]
+    fn one_manual_check_path_serves_the_button_and_the_action() {
+        let (mut core, _, _) = setup();
+        let button = handle(&mut core, "about:update:check", Value::Click);
+        let (mut action_core, _, _) = setup();
+        let action = action_core.dispatch(crate::Event::Run(crate::action::Action::CheckUpdates), &Default::default());
+        assert_eq!(button, action, "the About button and the menu action share manual_check");
+        assert_eq!(
+            button,
+            vec![
+                Effect::CheckUpdates,
+                Effect::CheckNotices,
+                Effect::Notice("Checking for updates…".into()),
+                Effect::View,
+            ]
+        );
+        assert_eq!(*core.settings.update_status(), UpdateStatus::Checking);
+        assert_eq!(*action_core.settings.update_status(), UpdateStatus::Checking);
+
+        // Both paths stay inert in a build without software updates.
+        let (mut viewer, _, _) = setup();
+        viewer.set_capabilities(crate::Capabilities::viewer());
+        assert!(handle(&mut viewer, "about:update:check", Value::Click).is_empty());
+        assert!(manual_check(&mut viewer).is_empty());
     }
 
     #[test]
@@ -532,7 +461,7 @@ mod tests {
         assert!(build(&core).is_none());
         core.dialog = Some(Panel::About);
         core.settings.set_update_status(UpdateStatus::Ready {
-            version: "0.2.0 Beta 4".into(),
+            version: "0.2.0-beta.21".into(),
             notes: "Faster PureRef import and lower texture memory on multi-page boards.".into(),
         });
         let tree = build(&core).unwrap();
@@ -540,13 +469,12 @@ mod tests {
         assert!(matches!(
             &tree.find("about:update:status").unwrap().widget,
             Widget::Badge { label, tone: BadgeTone::Live, dot: true, .. }
-                if label == "MiRef 0.2.0 Beta 4 is ready"
+                if label == "MiRef 0.2.0 Beta 21 is ready"
         ));
         assert!(tree.find("about:update:restart").is_some());
-        assert!(tree.find("about:meta:formats").is_some());
         assert!(matches!(
             &tree.find("about:licence:text").unwrap().widget,
-            Widget::Text { text, tone: Tone::Muted } if text.contains("PolyForm Noncommercial License 1.0.0")
+            Widget::Text { text, tone: Tone::Muted } if text.contains("internal company use")
         ));
         assert!(tree.find("about:licence:website").is_some());
         assert!(tree.find("about:licence:source").is_some());
@@ -562,36 +490,109 @@ mod tests {
         core.set_busy(Some("Saving board file…".into()));
         // Pressed while busy: queued, then run once the work finishes.
         assert!(!handle(&mut core, "about:update:restart", Value::Click).contains(&Effect::ApplyUpdate));
-        assert!(core.set_busy(None).contains(&Effect::ApplyUpdate));
-
-        handle(&mut core, "about:update:whats-new", Value::Click);
         assert!(matches!(
-            &build(&core).unwrap().find("about:update:notes").unwrap().widget,
-            Widget::Text { text, .. }
-                if text == "Faster PureRef import and lower texture memory on multi-page boards."
+            &build(&core).unwrap().find("about:update:restart").unwrap().widget,
+            Widget::ActionButton { label, disabled: true, .. } if label == "Restarting…"
         ));
+        assert!(core.set_busy(None).contains(&Effect::ApplyUpdate));
+        assert!(handle(&mut core, "about:update:restart", Value::Click).is_empty());
+        assert!(manual_check(&mut core).is_empty());
 
-        // Available update shows real notes inline and opens the verified download URL.
+        assert_eq!(
+            handle(&mut core, "about:update:whats-new", Value::Click),
+            vec![Effect::OpenUrl("https://github.com/waynedevvn/MiRef/releases/tag/v0.2.0-beta.21".into())]
+        );
+        assert!(build(&core).unwrap().find("about:update:notes").is_none());
+
+        // Available update opens the release tag page and the verified download URL.
         core.settings.set_update_status(UpdateStatus::Available {
             version: "0.2.0-beta.5".into(),
             notes: "# MiRef 0.2.0 Beta 5\n- Verified LAN sync fix.\n- Signed updater download.".into(),
             download_url: "https://miref.e18.us/releases/MiRef-0.2.0-build5-macos.dmg".into(),
             changelog_url: "https://miref.e18.us/releases/0.2.0-build5/changelog.md".into(),
         });
-        assert!(matches!(
-            &build(&core).unwrap().find("about:update:notes").unwrap().widget,
-            Widget::Text { text, .. } if text.contains("Verified LAN sync fix.")
-        ));
+        assert_eq!(
+            handle(&mut core, "about:update:whats-new", Value::Click),
+            vec![Effect::OpenUrl("https://github.com/waynedevvn/MiRef/releases/tag/v0.2.0-beta.5".into())]
+        );
         assert_eq!(
             handle(&mut core, "about:update:download", Value::Click),
             vec![Effect::OpenUrl("https://miref.e18.us/releases/MiRef-0.2.0-build5-macos.dmg".into())]
         );
+
+        // Invalid semver with whitespace is rejected by validate_http_url.
+        core.settings.set_update_status(UpdateStatus::Ready {
+            version: "0.2.0 Beta 4".into(),
+            notes: String::new(),
+        });
+        assert!(matches!(
+            handle(&mut core, "about:update:whats-new", Value::Click).as_slice(),
+            [Effect::Error(_)]
+        ));
 
         handle(&mut core, "about:update:check", Value::Click);
         assert_eq!(*core.settings.update_status(), UpdateStatus::Checking);
 
         handle(&mut core, "about:done", Value::Click);
         assert!(core.dialog.is_none());
+    }
+
+    #[test]
+    fn update_section_keeps_three_slots_in_every_state() {
+        let (mut core, _, _) = setup();
+        core.dialog = Some(Panel::About);
+        let states = [
+            UpdateStatus::Checking,
+            UpdateStatus::UpToDate,
+            UpdateStatus::Available {
+                version: "0.2.0-beta.21".into(),
+                notes: "Release summary".into(),
+                download_url: "https://miref.e18.us/releases/MiRef.dmg".into(),
+                changelog_url: String::new(),
+            },
+            UpdateStatus::Downloading {
+                version: "0.2.0-beta.21".into(),
+                received: 12 * 1024 * 1024,
+                total: 48 * 1024 * 1024,
+            },
+            UpdateStatus::Ready {
+                version: "0.2.0-beta.21".into(),
+                notes: "Release summary".into(),
+            },
+            UpdateStatus::Restarting {
+                version: "0.2.0-beta.21".into(),
+                notes: "Release summary".into(),
+            },
+            UpdateStatus::Failed("Connection timed out".into()),
+        ];
+
+        for status in states {
+            let is_downloading = matches!(status, UpdateStatus::Downloading { .. });
+            core.settings.set_update_status(status);
+            let tree = build(&core).unwrap();
+            let update = tree.find("about:update").unwrap();
+            assert_eq!(update.children.len(), 3, "every state must have head, body, actions");
+            assert_eq!(update.children[0].id, "about:update:head");
+            assert!(matches!(update.children[0].widget, Widget::Row { .. }));
+            assert_eq!(update.children[2].id, "about:update:actions");
+            assert!(matches!(update.children[2].widget, Widget::Row { .. }));
+
+            if is_downloading {
+                assert_eq!(update.children[1].id, "about:update:body");
+                assert!(matches!(update.children[1].widget, Widget::Stack { .. }));
+                assert_eq!(update.children[1].children.len(), 2);
+                assert_eq!(update.children[1].children[0].id, "about:update:bar");
+                assert!(matches!(update.children[1].children[0].widget, Widget::Slider { value, .. } if value == 25.0));
+                assert_eq!(update.children[1].children[1].id, "about:update:progress-copy");
+                assert!(matches!(
+                    &update.children[1].children[1].widget,
+                    Widget::Text { text, tone: Tone::Muted } if text == "12 MiB of 48 MiB (25%)"
+                ));
+            } else {
+                assert_eq!(update.children[1].id, "about:update:copy");
+                assert!(matches!(update.children[1].widget, Widget::Text { .. }));
+            }
+        }
     }
 
     #[test]
@@ -608,7 +609,7 @@ mod tests {
         let tree = build(&core).unwrap();
         assert!(tree.find("about:update").is_none());
         assert!(tree.find("about:hero").is_some());
-        assert!(tree.find("about:meta").is_some());
+        assert!(tree.find("about:licence").is_some());
 
         assert!(handle(&mut core, "about:update:check", Value::Click).is_empty());
         assert!(handle(&mut core, "about:update:restart", Value::Click).is_empty());

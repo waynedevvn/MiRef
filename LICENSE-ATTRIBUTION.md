@@ -1,7 +1,8 @@
 # MiRef attribution condition
 
-MiRef is licensed under the PolyForm Noncommercial License 1.0.0 (`LICENSE`) **on the additional condition below**.
-The PolyForm text itself is unchanged. If you do not meet this condition, you have no license to distribute MiRef or
+Under the PolyForm Noncommercial License 1.0.0 (`LICENSE`), MiRef is licensed **on the additional condition below**.
+The PolyForm text itself is unchanged. (The other license MiRef offers, PolyForm Internal Use 1.0.0 in
+`LICENSE-INTERNAL-USE`, does not allow distribution at all, so this condition has nothing to add there.) If you do not meet this condition, you have no license to distribute MiRef or
 works based on it.
 
 ## Condition
@@ -29,6 +30,6 @@ not suggest that Wayne made, endorses or supports your product. Use your own pro
 ## Relation to the license
 
 - This condition applies in addition to the PolyForm Noncommercial License 1.0.0 and its `Required Notice:` lines
-  (`NOTICE`). It does not grant any extra rights; in particular it does not allow commercial use.
-- Commercial use needs a separate paid license: https://miref.e18.us/licence. A commercial license may set its own
+  (`NOTICE`). It does not grant any extra rights; in particular it does not allow commercial distribution.
+- Selling, commercial distribution or offering MiRef to others as a service needs a separate paid license: https://miref.e18.us/licence. A commercial license may set its own
   attribution terms.

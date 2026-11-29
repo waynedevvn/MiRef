@@ -1450,6 +1450,8 @@ fn effect_variant_name(effect: &Effect) -> &'static str {
         Effect::FetchAvatar { .. } => "FetchAvatar",
         Effect::RenderPng { .. } => "RenderPng",
         Effect::CheckUpdates => "CheckUpdates",
+        Effect::CheckNotices => "CheckNotices",
+        Effect::DismissNotice(_) => "DismissNotice",
         Effect::ApplyUpdate => "ApplyUpdate",
         Effect::RetryStartup => "RetryStartup",
         Effect::RunBoardImport { .. } => "RunBoardImport",

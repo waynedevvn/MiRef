@@ -203,6 +203,13 @@ pub struct DropBatch {
 /// Core state for media playback, replacement, URL fetches, drag-over hints, busy and updates.
 #[derive(Clone, Debug, Default)]
 pub struct State {
+    /// Signed server notices sent by the shell; the broker already removed dismissals and hides
+    /// them all while news is off.
+    pub notices: Vec<crate::notice::Notice>,
+    /// Notice id the banner showed at the last check, so a start or expiry boundary redraws.
+    pub notice_shown: Option<String>,
+    /// Open About with the update card directly after the hero (set by a notification click).
+    pub about_update_first: bool,
     /// Per-item GIF and video playback state keyed by item ID.
     pub playback: BTreeMap<String, Playback>,
     /// Item ID currently open in the floating media player bar.
@@ -701,7 +708,12 @@ pub fn reset(core: &mut Core) -> Vec<Effect> {
     if is_fetching_busy(core) {
         core.media.busy = None;
     }
-    core.media.update_queued = false;
+    if core.media.update_queued {
+        core.media.update_queued = false;
+        if let settings::UpdateStatus::Restarting { version, notes } = core.settings.update_status() {
+            core.settings.set_update_status(settings::UpdateStatus::Ready { version: version.clone(), notes: notes.clone() });
+        }
+    }
     effects
 }
 
@@ -1194,7 +1206,7 @@ fn finish_fetch_tail(
         }
     };
     // The new media is on the board first, so a queued update saves it too.
-    if done && core.media.update_queued { effects.extend(apply_update(core)); }
+    if done { effects.extend(resume_update(core)); }
     effects
 }
 
@@ -1348,28 +1360,32 @@ fn fail_shell_file(core: &mut Core, purpose: &str, message: &str) -> Vec<Effect>
     vec![Effect::Error(text), Effect::View]
 }
 
-/// Save successfully before asking the shell to install a ready update and restart.
+/// Show restart feedback immediately. The shell owns saving and handing off the update.
 pub fn apply_update(core: &mut Core) -> Vec<Effect> {
-    if !matches!(core.settings.update_status(), settings::UpdateStatus::Ready { .. }) {
+    let settings::UpdateStatus::Ready { version, notes } = core.settings.update_status() else {
         return Vec::new();
-    }
-    if core.media.busy.is_some() {
-        core.media.update_queued = true;
-        return vec![Effect::View];
-    }
-    core.media.update_queued = false;
-    let mut effects = library::save(core);
-    if !effects.iter().any(|e| matches!(e, Effect::Error(_))) {
-        effects.push(Effect::ApplyUpdate);
-    }
+    };
+    core.settings.set_update_status(settings::UpdateStatus::Restarting {
+        version: version.clone(),
+        notes: notes.clone(),
+    });
+    core.media.update_queued = true;
+    let mut effects = resume_update(core);
     effects.push(Effect::View);
     effects
+}
+
+fn resume_update(core: &mut Core) -> Vec<Effect> {
+    if core.media.busy.is_some() || !std::mem::take(&mut core.media.update_queued) {
+        return Vec::new();
+    }
+    vec![Effect::ApplyUpdate]
 }
 
 /// Clears the busy pill and runs an update the person asked for while the work was running.
 pub(crate) fn clear_busy(core: &mut Core) -> Vec<Effect> {
     core.media.busy = None;
-    if core.media.update_queued { apply_update(core) } else { Vec::new() }
+    resume_update(core)
 }
 
 fn url_filename(url: &str) -> String {

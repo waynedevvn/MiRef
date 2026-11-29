@@ -898,20 +898,14 @@ impl Platform for WindowsPlatform {
     }
 
     fn set_app_identity(&self, identifier: &str, name: &str) {
-        // If the process has package identity, it's automatally granted an AUMID by the system.
+        // If the process has package identity, it's automatically granted an AUMID by the system.
         if self.has_package_identity {
             return;
         }
 
-        let identifier_utf16 = windows::core::HSTRING::from(identifier);
-        // SAFETY: `identifier_utf16` outlives the call and is null-terminated.
-        if let Err(error) = unsafe {
-            windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
-                windows::core::PCWSTR(identifier_utf16.as_ptr()),
-            )
-        } {
-            log::warn!("failed to set the process AppUserModelID: {error}");
-        }
+        // Store the identity for toasts only without calling
+        // `SetCurrentProcessExplicitAppUserModelID`, which would re-key taskbar
+        // grouping and split existing taskbar pins.
         *self.app_identity.borrow_mut() = Some((identifier.to_string(), name.to_string()));
     }
 

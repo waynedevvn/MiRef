@@ -23,7 +23,7 @@ case "$(uname -s)" in
     rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
     install -m 755 "$BIN" "$APP/Contents/MacOS/MiRef"
     cp "$ROOT/ico/MR-macOS.icns" "$APP/Contents/Resources/AppIcon.icns"
-    cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"; cp "$ROOT/NOTICE" "$APP/Contents/Resources/NOTICE"; cp "$ROOT/LICENSE-ATTRIBUTION.md" "$APP/Contents/Resources/LICENSE-ATTRIBUTION.md"
+    cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"; cp "$ROOT/NOTICE" "$APP/Contents/Resources/NOTICE"; cp "$ROOT/LICENSE-ATTRIBUTION.md" "$APP/Contents/Resources/LICENSE-ATTRIBUTION.md"; cp "$ROOT/LICENSE-INTERNAL-USE" "$APP/Contents/Resources/LICENSE-INTERNAL-USE"
     cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

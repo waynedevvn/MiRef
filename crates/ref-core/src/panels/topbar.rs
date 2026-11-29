@@ -99,7 +99,10 @@ pub fn build(core: &Core) -> Option<Node> {
         },
     ));
     if caps.library || caps.edit {
-        left_children.push(Node::leaf("topbar:save", Widget::Text { text: save_label, tone: save_tone }));
+        // Saving is automatic, so a settled save shows nothing; only "Saving…", a failure or a note appear.
+        if !save_label.is_empty() {
+            left_children.push(Node::leaf("topbar:save", Widget::Text { text: save_label, tone: save_tone }));
+        }
         if core.library.save_failed {
             left_children.push(Node::leaf(
                 "topbar:retry-save",
@@ -288,10 +291,10 @@ fn build_compact(core: &Core, board: &crate::doc::Board) -> Node {
         } else {
             BadgeTone::Neutral
         };
-        left_children.push(Node::leaf(
-            "topbar:save",
-            Widget::Badge { label: save_status_text(core, note), tone, icon: None, dot: true },
-        ));
+        let label = save_status_text(core, note);
+        if !label.is_empty() {
+            left_children.push(Node::leaf("topbar:save", Widget::Badge { label, tone, icon: None, dot: true }));
+        }
         if core.library.save_failed {
             left_children.push(icon_btn("topbar:retry-save", "retry.svg", &tr("Retry save"), false, false));
         }
@@ -530,7 +533,8 @@ fn save_status_text(core: &Core, status_note: Option<String>) -> String {
     } else if saving(core) {
         tr("Saving…").into_owned()
     } else {
-        tr("Saved").into_owned()
+        // Every change saves on its own (owner feedback 29/11): a settled save needs no label.
+        String::new()
     }
 }
 
@@ -661,25 +665,19 @@ mod tests {
     fn topbar_reflects_save_working_and_menu_state() {
         let mut core = core_with_board();
         let tree = core.panel(Panel::TopBar).unwrap();
-        assert!(matches!(
-            &tree.find("topbar:save").unwrap().widget,
-            Widget::Text { text, .. } if text == "Saved"
-        ));
+        assert!(tree.find("topbar:save").is_none(), "a settled save shows no label");
         assert!(matches!(
             &tree.find("topbar:share").unwrap().widget,
             Widget::ActionButton { label, kind: ButtonKind::Gold, .. } if label == "Share"
         ));
 
-        // A stroke or drag with a pending save keeps "Saved" and the gold Share (no flicker per stroke, 25/11).
+        // A stroke or drag with a pending save shows no save label and the gold Share (no flicker per stroke, 25/11).
         core.library.dirty = true;
         core.library.changed_at = Some(0);
         core.working = true;
         core.invalidate_topbar();
         let tree = core.panel(Panel::TopBar).unwrap();
-        assert!(matches!(
-            &tree.find("topbar:save").unwrap().widget,
-            Widget::Text { text, .. } if text == "Saved"
-        ));
+        assert!(tree.find("topbar:save").is_none(), "a settled save shows no label");
         assert!(matches!(
             &tree.find("topbar:share").unwrap().widget,
             Widget::ActionButton { kind: ButtonKind::Gold, .. }
@@ -774,13 +772,10 @@ mod tests {
         // At the minimum window the wide row's items move into the More menu, so the islands stay
         // short enough to share the row instead of overlapping the tab strip or each other.
         viewport(&mut core, theme::WINDOW_MIN_W);
-        assert!(matches!(
-            core.panel(Panel::TopBar).unwrap().find("topbar:save").unwrap().widget,
-            Widget::Badge { .. }
-        ));
+        assert!(core.panel(Panel::TopBar).unwrap().find("topbar:save").is_none(), "a settled save shows no badge");
         let left = island_children(&core, "topbar:left");
         let right = island_children(&core, "topbar:right");
-        for id in ["topbar:menu", "topbar:title", "topbar:save"] {
+        for id in ["topbar:menu", "topbar:title"] {
             assert!(left.contains(&id.to_owned()), "narrow row keeps {id}: {left:?}");
         }
         for id in ["topbar:boards", "topbar:layers"] {
@@ -995,7 +990,7 @@ mod tests {
     #[test]
     fn topbar_save_status_shows_sync_note_unless_locked_or_failed() {
         let mut core = core_with_board();
-        assert_eq!(save_status_text(&core, None), "Saved");
+        assert_eq!(save_status_text(&core, None), "");
         assert_eq!(
             save_status_text(&core, Some("Sending 2 images…".into())),
             "Sending 2 images…",

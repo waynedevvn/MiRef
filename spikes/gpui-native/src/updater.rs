@@ -5,7 +5,8 @@ use anyhow::Context;
 use anyhow::{Result, ensure};
 use ref_core::{settings::UpdateStatus, update::{self, VerifiedRelease}};
 #[cfg(not(target_os = "linux"))]
-use std::{io::Read, time::Duration};
+use std::io::Read;
+use std::time::Duration;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -15,11 +16,56 @@ use std::{
 /// Result of invoking `ApplyUpdate` from the core.
 pub enum ApplyOutcome {
     /// Native updater helper accepted handoff; the shell must flush boards and quit so it can swap files.
-    QuitForRestart,
+    QuitForRestart(Handoff),
     /// In-place replacement is not available; open the verified release download URL and update UI state.
-    OpenDownload { url: String, status: UpdateStatus },
+    OpenDownload { url: String, status: UpdateStatus, error: Option<String> },
     /// No verified update could be applied.
     Failed(UpdateStatus),
+}
+
+/// A helper that has acknowledged readiness. A failed quit must stop it before the
+/// user can exit normally, since the helper treats parent exit as permission to replace the app.
+#[derive(Debug)]
+pub struct Handoff {
+    child: Option<std::process::Child>,
+    stage: Option<tempfile::TempDir>,
+    candidate: PathBuf,
+}
+
+impl Handoff {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self { child: None, stage: None, candidate: PathBuf::new() }
+    }
+
+    pub fn proceed(mut self) -> Result<()> {
+        let child = self.child.as_mut().unwrap();
+        ensure!(child.try_wait()?.is_none(), "MiRefUpdater exited before restart");
+        // The helper will clean the stage after it installs or rolls back.
+        let _ = self.stage.take().unwrap().keep();
+        self.child.take();
+        Ok(())
+    }
+}
+
+impl Drop for Handoff {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let stage = self.stage.take();
+            let candidate = std::mem::take(&mut self.candidate);
+            let _ = std::thread::Builder::new().name("miref-update-cancel".into()).spawn(move || {
+                if child.wait().is_ok() {
+                    // Only an acknowledged helper has reserved this token-specific sibling.
+                    #[cfg(target_os = "macos")]
+                    let _ = fs::remove_dir_all(candidate);
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = fs::remove_file(candidate);
+                }
+                drop(stage);
+            });
+        }
+    }
 }
 
 struct Prepared {
@@ -160,10 +206,12 @@ impl Updater {
 
         if let Some(stage) = prepared.stage.take() {
             match crate::platform::apply_staged_update(stage.path(), &prepared.release) {
-                Ok(()) => {
-                    // Transfer stage ownership to `MiRefUpdater`; it deletes the stage when finished.
-                    let _ = stage.keep();
-                    return ApplyOutcome::QuitForRestart;
+                Ok((child, candidate)) => {
+                    return ApplyOutcome::QuitForRestart(Handoff {
+                        child: Some(child),
+                        stage: Some(stage),
+                        candidate,
+                    });
                 }
                 Err(error) => {
                     eprintln!("miref: in-place update failed: {error:#}");
@@ -176,7 +224,7 @@ impl Updater {
                         changelog_url: prepared.release.changelog_url.clone(),
                     };
                     *self.prepared.lock().unwrap() = Some(prepared);
-                    return ApplyOutcome::OpenDownload { url, status };
+                    return ApplyOutcome::OpenDownload { url, status, error: Some(error.to_string()) };
                 }
             }
         }
@@ -189,11 +237,10 @@ impl Updater {
             changelog_url: prepared.release.changelog_url.clone(),
         };
         *self.prepared.lock().unwrap() = Some(prepared);
-        ApplyOutcome::OpenDownload { url, status }
+        ApplyOutcome::OpenDownload { url, status, error: None }
     }
 }
 
-#[cfg(not(target_os = "linux"))]
 pub(crate) fn http_client(custom_feed: Option<&str>) -> Result<reqwest::blocking::Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let allowed_feed = custom_feed.map(str::to_owned);

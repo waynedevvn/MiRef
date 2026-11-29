@@ -10,6 +10,7 @@ mod item_drag;
 mod native_menu;
 mod media_prep;
 mod open_routing;
+mod os_notify;
 mod platform;
 mod selection_bar;
 mod services;
@@ -19,6 +20,7 @@ mod store;
 mod ui_custom;
 mod ui_view;
 mod updater;
+mod notices;
 mod screens;
 mod window_host;
 mod workspace;
@@ -238,6 +240,9 @@ struct Studio {
     shell_ui: shell::ShellUi,
     selection_ui: selection_bar::SelectionUi,
     ui_inputs: HashMap<String, Entity<InputState>>,
+    /// Unsaved board title retained when a library rename fails (e.g. disconnected drive) so
+    /// switching tabs or blurring never discards the typed title. Keyed by board id.
+    pending_title: Option<(String, String)>,
     /// Focus handles for the Adjust Color histogram level handles, keyed by handle node id.
     histogram_focus: HashMap<String, FocusHandle>,
     /// The screen harness holds a file drag that no OS drag backs (26-empty-board).
@@ -625,6 +630,7 @@ impl Studio {
             shell_ui: Default::default(),
             selection_ui: Default::default(),
             ui_inputs: HashMap::new(),
+            pending_title: None,
             histogram_focus: HashMap::new(),
             held_file_drag: false,
             native_drag_active: false,
@@ -930,10 +936,33 @@ impl Studio {
         }
     }
 
+    pub(crate) fn pending_title_for_open_board(&self) -> Option<&str> {
+        let (board_id, title) = self.pending_title.as_ref()?;
+        if self.core.board_id() != Some(board_id.as_str()) || ref_core::sync::read_only(&self.core) {
+            return None;
+        }
+        if self.core.board().is_some_and(|board| board.title() == title) {
+            return None;
+        }
+        Some(title.as_str())
+    }
+
     fn unmount(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.unmount_inner(true, window, cx);
+    }
+
+    fn unmount_for_finalize(&mut self, skipped: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.unmount_inner(!skipped, window, cx);
+    }
+
+    fn unmount_inner(&mut self, commit_edits: bool, window: &mut Window, cx: &mut Context<Self>) {
         let leased = self.leased_state();
         open_routing::note_tab_unmount(self.tab, window, leased, cx);
-        self.commit_edit(window, cx);
+        if commit_edits {
+            self.commit_edit(window, cx);
+            // A field committed on blur must reach the core before its input goes away below.
+            ui_view::commit_pending_blur_inputs(self, window, cx);
+        }
         let state = self.ui_state();
         let effects = self.session.unmount(&state);
         self.run_presentation_effects(effects);
@@ -1025,6 +1054,25 @@ impl Studio {
     fn preflight_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.mounted == Some(window.window_handle()) {
             self.commit_edit(window, cx);
+            ui_view::commit_pending_blur_inputs(self, window, cx);
+        }
+        if let Some(pending) = self.pending_title_for_open_board().map(str::to_owned) {
+            let board_id = self.core.board_id().map(str::to_owned);
+            self.dispatch_event(
+                Event::Ui(ref_core::ui::Panel::TopBar, "topbar:title".into(), ref_core::ui::Value::Text(pending.clone())),
+                window,
+                cx,
+            );
+            let still_unapplied = board_id.is_some()
+                && self.core.board_id() == board_id.as_deref()
+                && !ref_core::sync::read_only(&self.core)
+                && self.core.board().is_some_and(|board| board.title() != pending);
+            if still_unapplied {
+                self.core.push_error(ref_core::i18n::tr("Could not save board. Try again."), "");
+                cx.notify();
+                return false;
+            }
+            self.pending_title = None;
         }
         if let Err(error) = flush_for_close(&mut self.session.core, |out| self.services.run_net(out)) {
             self.core.push_error(ref_core::i18n::tr("Could not save board. Try again."), error);
@@ -1032,6 +1080,36 @@ impl Studio {
             return false;
         }
         true
+    }
+
+    /// Save this tab in place for an update restart, synchronously through the regular save and
+    /// flush that quit uses, so ordering with sync and Keeper markers is unchanged. Unlike close,
+    /// a writable board whose claim cannot be verified fails instead of being skipped.
+    fn save_for_restart(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<ref_core::library::RestartSaveOutcome, String> {
+        let mut title = None;
+        if self.mounted == Some(window.window_handle()) {
+            self.commit_edit(window, cx);
+            title = ui_view::commit_pending_blur_inputs_except_title(self, true, window, cx);
+        }
+        let title = title.or_else(|| self.pending_title_for_open_board().map(str::to_owned));
+        match restart_flush(&mut self.session.core, title.as_deref(), |out| self.services.run_net(out)) {
+            Ok(outcome) => {
+                self.pending_title = None;
+                Ok(outcome)
+            }
+            Err(error) => {
+                if let Some(pending) = self.pending_title_for_open_board()
+                    && self.core.board().is_some_and(|board| board.title() == pending)
+                {
+                    self.pending_title = None;
+                }
+                Err(error)
+            }
+        }
     }
 
     fn apply_shared_auth(&mut self, change: &workspace::config::AuthChange, cx: &mut Context<Self>) {
@@ -1066,6 +1144,9 @@ impl Studio {
 
     /// Flush any live text-editor state with `App` access before closing this session on quit.
     fn flush_before_quit_with_cx(&mut self, cx: &App) {
+        if self.session.is_closed() {
+            return;
+        }
         if let Some(edit) = self.editing.as_ref() {
             let event = Event::Text(edit.id.clone(), edit.state.read(cx).value().to_string());
             let state = self.ui_state();
@@ -1077,19 +1158,41 @@ impl Studio {
 
     /// Release this session's board and subscription once.
     fn flush_before_quit(&mut self) {
+        self.close_before_quit(false);
+    }
+
+    /// Release this session's board and subscription once; when `skipped` is true (a viewer or
+    /// foreign-locked tab skipped by update restart), release locks without ticking or saving.
+    fn close_before_quit(&mut self, skipped: bool) {
         self.canvas = None;
         if self.session.is_closed() {
             return;
         }
-        if self.editing.take().is_some() {
-            let _ = self.core.dispatch(Event::TextEnd, &Default::default());
-        }
-        for effect in self.session.close_final() {
-            if let Effect::Net(out) = effect {
-                self.services.run_net(out);
+        if skipped {
+            self.editing = None;
+            let _ = self.session.close_skipped();
+        } else {
+            if self.editing.take().is_some() {
+                let _ = self.core.dispatch(Event::TextEnd, &Default::default());
+            }
+            for effect in self.session.close_final() {
+                if let Effect::Net(out) = effect {
+                    self.services.run_net(out);
+                }
             }
         }
         self.services.shutdown();
+    }
+
+    fn set_busy(&mut self, label: Option<String>, cx: &mut Context<Self>) {
+        let effects = self.core.set_busy(label);
+        if effects.contains(&Effect::ApplyUpdate) {
+            let tab = self.tab;
+            cx.defer(move |cx| window_host::apply_update(tab, cx));
+        }
+        if !effects.is_empty() {
+            cx.notify();
+        }
     }
 
     /// Drain completed background sync, auth, media, and native drag events into the core.
@@ -1127,9 +1230,7 @@ impl Studio {
                     );
                 }
                 services::DrainedEvent::Reading(label) => {
-                    if !self.core.set_busy(label).is_empty() {
-                        cx.notify();
-                    }
+                    self.set_busy(label, cx);
                 }
                 services::DrainedEvent::DragEntered(preview) => {
                     self.native_drop(platform::NativeDragEvent::Entered(preview), window, cx);
@@ -1138,8 +1239,8 @@ impl Studio {
                     self.native_drop(platform::NativeDragEvent::Exited, window, cx);
                 }
                 services::DrainedEvent::OpenUrl(url) => self.services.open_url(&url, cx),
-                services::DrainedEvent::QuitForUpdate => {
-                    cx.defer(window_host::request_quit);
+                services::DrainedEvent::QuitForUpdate(handoff) => {
+                    cx.defer(move |cx| window_host::quit_for_update(handoff, cx));
                     return;
                 }
             }
@@ -2413,9 +2514,12 @@ impl Studio {
                     }
                 }
                 Effect::SaveFiles { folder, files } => self.services.save_files(folder, files, window, cx),
-                // Screen captures stay offline and deterministic.
-                Effect::CheckUpdates if std::env::var_os("MIREF_SCREEN").is_some() => {}
+                // Non-interactive runs stay offline and deterministic.
+                Effect::CheckUpdates if !background_checks_allowed(self.bare, self.gallery, std::env::var_os("MIREF_SCREEN").is_some()) => {}
                 Effect::CheckUpdates => self.services.check_updates(),
+                Effect::CheckNotices if !background_checks_allowed(self.bare, self.gallery, std::env::var_os("MIREF_SCREEN").is_some()) => {}
+                Effect::CheckNotices => self.services.check_notices(),
+                Effect::DismissNotice(id) => self.services.dismiss_notice(&id),
                 Effect::ApplyUpdate => {
                     let tab = self.tab;
                     cx.defer(move |cx| window_host::apply_update(tab, cx));
@@ -2700,6 +2804,21 @@ impl Studio {
 
     #[cfg(not(target_os = "macos"))]
     fn sync_native_menus(&mut self, _window: &Window, _cx: &mut App) {}
+}
+
+/// Restart save for one core: the verified in-place save, then (unless skipped as read-only or
+/// foreign-locked) the regular flush that sends pending sync and Keeper edits.
+fn restart_flush(
+    core: &mut ref_core::Core,
+    title: Option<&str>,
+    send: impl FnMut(ref_core::net::Out),
+) -> Result<ref_core::library::RestartSaveOutcome, String> {
+    let outcome = ref_core::library::save_for_restart(core, title).map_err(|error| error.to_string())?;
+    if outcome == ref_core::library::RestartSaveOutcome::Skipped {
+        return Ok(outcome);
+    }
+    flush_for_close(core, send)?;
+    Ok(outcome)
 }
 
 fn flush_for_close(
@@ -3230,6 +3349,10 @@ pub(crate) fn wheel_input(e: &ScrollEvent, at: [f64; 2]) -> Wheel {
     }
 }
 
+fn background_checks_allowed(bare: bool, gallery: bool, screen: bool) -> bool {
+    !bare && !gallery && !screen
+}
+
 /// Normalize only file targets for handoff to a primary with a different working directory.
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 fn warm_activation_targets(
@@ -3259,7 +3382,7 @@ fn drain_warm_activations(cx: &mut App) {
         open_routing::route_warm_activations(targets, cx);
     } else if activate {
         // A plain second launch (no file, no link): bring the running window to the front.
-        open_routing::activate_running_instance(cx);
+        let _ = open_routing::activate_running_instance(cx);
     }
 }
 
@@ -3283,11 +3406,11 @@ fn main() {
     });
     let source = classify_source(first.as_deref(), second.as_deref(), check.is_some());
     let cli_targets = open_routing::parse_cli_targets(&raw_args, check.is_some());
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    let warm_activation_guard = if ["MIREF_SCREEN", "MIREF_CHECK_SIZE", "MIREF_GALLERY"]
+    let non_interactive_run = ["MIREF_SCREEN", "MIREF_CHECK_SIZE", "MIREF_GALLERY"]
         .into_iter()
-        .any(|name| std::env::var_os(name).is_some())
-    {
+        .any(|name| std::env::var_os(name).is_some());
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let warm_activation_guard = if non_interactive_run {
         None
     } else {
         // CLI classification has already decoded file URLs. The platform encodes the complete
@@ -3394,6 +3517,37 @@ fn main() {
             open_routing::startup_restore_or_open(cli_targets, cold_urls, live_stats, cx);
         }
         DesktopWorkspace::finish_startup(cx);
+        if !non_interactive_run {
+            let center = cx.global::<DesktopWorkspace>().broker.notices();
+            let center_events = center.clone();
+            os_notify::init(cx, move |event, cx| {
+                if let Some(action) = os_notify::handle_event(event, &center_events) {
+                    let window = open_routing::activate_running_instance(cx);
+                    if let (Some(window), os_notify::ClickAction::ActivateAndShowUpdate(event)) =
+                        (window, action)
+                    {
+                        window_host::deliver_to_active_tab(window, event, cx);
+                    }
+                }
+            });
+            let (eval_tx, eval_rx) = async_channel::bounded::<()>(1);
+            center.set_evaluator(eval_tx);
+            cx.spawn(async move |cx| {
+                while eval_rx.recv().await.is_ok() {
+                    cx.update(|cx| {
+                        let focused = os_notify::app_is_frontmost(cx);
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        let lang = ref_core::i18n::lang().code();
+                        for note in center.due_notes(focused, now_ms, lang) {
+                            os_notify::post(cx, &note);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if listen_for_warm_activations {
             let wake = platform::warm_activation_wake();
@@ -3516,6 +3670,16 @@ mod tests {
         assert!(!session.send_timer);
         session.close_final();
         assert!(!finish_send_timer(&mut session, is_current));
+    }
+
+    #[std::prelude::v1::test]
+    fn background_checks_skip_non_interactive_runs() {
+        for (bare, gallery, screen, allowed) in [
+            (false, false, false, true), (true, false, false, false),
+            (false, true, false, false), (false, false, true, false),
+        ] {
+            assert_eq!(background_checks_allowed(bare, gallery, screen), allowed);
+        }
     }
 
     #[std::prelude::v1::test]

@@ -2103,17 +2103,17 @@ pub(crate) fn route_warm_activations(targets: Vec<String>, cx: &mut App) {
     }
 }
 
-/// Bring the running instance to the front for a plain second launch (no file, no link).
+/// Bring the running instance to the front for a plain second launch (no file, no link)
+/// or an OS notification click.
 ///
-/// The second process forwards an activate handoff and exits, so this instance is the only window
-/// the user sees: focus its last window, or open one when every window was closed, and restore it
-/// if it was minimized.
-#[allow(dead_code)] // Called from the Windows/macOS warm-activation wake loop.
-pub(crate) fn activate_running_instance(cx: &mut App) {
-    let Some(window) = ensure_target_window(cx) else { return };
+/// Focuses the last window, or opens one when every window was closed, restores it if minimized,
+/// and returns that window's id.
+pub(crate) fn activate_running_instance(cx: &mut App) -> Option<WindowId> {
+    let window = ensure_target_window(cx)?;
     cx.global_mut::<window_host::DesktopWorkspace>().tabs.focus(window);
     let _ = window_host::update_host(window, cx, |_, window, _| window.activate_window());
     cx.activate(true);
+    Some(window)
 }
 
 /// Route a batch of [`ExternalTarget`]s onto the focused window (creating one if needed),

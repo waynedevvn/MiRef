@@ -36,7 +36,7 @@ pub struct DropTarget {
 pub enum DrainedEvent {
     Core(Event),
     OpenUrl(String),
-    QuitForUpdate,
+    QuitForUpdate(crate::updater::Handoff),
     DragEntered(Option<(String, usize)>),
     DragExited,
     /// A drop resolved off-thread, tagged with its submission sequence. `primed` metadata must reach
@@ -742,8 +742,16 @@ impl Services {
         self.broker.check_updates();
     }
 
-    pub fn apply_update(&self) {
-        self.broker.apply_update(self.sub_id);
+    pub fn check_notices(&self) {
+        self.broker.check_notices();
+    }
+
+    pub fn dismiss_notice(&self, id: &str) {
+        self.broker.dismiss_notice(id);
+    }
+
+    pub fn subscriber_id(&self) -> broker::SubscriberId {
+        self.sub_id
     }
 
     /// Execute a network transport command from the core via the shared [`Broker`].
@@ -1381,8 +1389,9 @@ impl Services {
                 BrokerEvent::Net(incoming) => events.push(DrainedEvent::Core(Event::Net(incoming))),
                 BrokerEvent::Auth(incoming) => events.push(DrainedEvent::Core(Event::Auth(incoming))),
                 BrokerEvent::Update(status) => events.push(DrainedEvent::Core(Event::UpdateStatus(status))),
+                BrokerEvent::Notices(list) => events.push(DrainedEvent::Core(Event::Notices(list))),
                 BrokerEvent::OpenUrl(url) => events.push(DrainedEvent::OpenUrl(url)),
-                BrokerEvent::QuitForUpdate => events.push(DrainedEvent::QuitForUpdate),
+                BrokerEvent::QuitForUpdate(handoff) => events.push(DrainedEvent::QuitForUpdate(handoff)),
             }
         }
         events
@@ -1552,8 +1561,7 @@ async fn drop_paths_task(
     if let Some(label) = &reading {
         let label = label.clone();
         let _ = this.update_in(cx, |studio, _, cx| {
-            let _ = studio.core.set_busy(Some(label));
-            cx.notify();
+            studio.set_busy(Some(label), cx);
         });
     }
     let (files, errors) = cx
@@ -1562,8 +1570,7 @@ async fn drop_paths_task(
         .await;
     if reading.is_some() {
         let _ = this.update_in(cx, |studio, _, cx| {
-            let _ = studio.core.set_busy(None);
-            cx.notify();
+            studio.set_busy(None, cx);
         });
     }
     if files.is_empty() && errors.is_empty() {
@@ -1634,8 +1641,7 @@ async fn import_paths_task(
         if show_reading {
             let label = ref_core::panels::import_progress::reading_label(&name);
             let _ = this.update_in(cx, |studio, _, cx| {
-                let _ = studio.core.set_busy(Some(label));
-                cx.notify();
+                studio.set_busy(Some(label), cx);
             });
         }
         let read = cx
@@ -1645,16 +1651,13 @@ async fn import_paths_task(
         let purpose = purpose.clone();
         let alive = this.update_in(cx, |studio, window, cx| {
             if show_reading {
-                let _ = studio.core.set_busy(None);
+                studio.set_busy(None, cx);
             }
             match read {
                 Ok(bytes) => {
                     studio.dispatch_event(Event::File { purpose, name, bytes }, window, cx);
                 }
                 Err(err) => {
-                    if show_reading {
-                        cx.notify();
-                    }
                     studio.set_error(ref_core::i18n::trf("Could not read file: {error}", &[("error", &err.to_string())]), cx);
                 }
             }

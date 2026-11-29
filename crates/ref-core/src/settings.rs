@@ -428,6 +428,24 @@ pub fn specs() -> &'static [Spec] {
             kind: Kind::Text { max_len: 512 },
             default: Default::Str(""),
         },
+        // Update and notice notifications (desktop). The shell reads both from `settings.json`; only
+        // `notifyNews` also drives the core (a change asks for a fresh notice fetch).
+        Spec {
+            key: "notifyUpdates",
+            label: tr_key("Notify me about new versions"),
+            group: tr_key("Notifications"),
+            scope: Scope::Device,
+            kind: Kind::Bool,
+            default: Default::Bool(true),
+        },
+        Spec {
+            key: "notifyNews",
+            label: tr_key("Show news from MiRef"),
+            group: tr_key("Notifications"),
+            scope: Scope::Device,
+            kind: Kind::Bool,
+            default: Default::Bool(true),
+        },
     ];
     SPECS
 }
@@ -467,7 +485,14 @@ pub enum UpdateStatus {
         /// Short summary of changes included in the update.
         notes: String,
     },
-    /// Checking or downloading an update failed with a user-visible reason.
+    /// An install was requested and is queued or preparing to restart.
+    Restarting {
+        /// Target version label.
+        version: String,
+        /// Short summary of changes included in the update.
+        notes: String,
+    },
+    /// Checking, downloading or applying an update failed with a user-visible reason.
     Failed(String),
 }
 
@@ -500,7 +525,6 @@ pub struct Settings {
     pub(crate) ui_section: Option<String>,
     pub(crate) shortcuts_filter: String,
     pub(crate) update_status: UpdateStatus,
-    pub(crate) update_notes_open: bool,
 }
 
 impl std::default::Default for Settings {
@@ -527,7 +551,6 @@ impl Settings {
             ui_section: None,
             shortcuts_filter: String::new(),
             update_status: UpdateStatus::UpToDate,
-            update_notes_open: false,
         }
     }
 
@@ -786,12 +809,10 @@ pub fn save_changed(
     let ui_section = settings.ui_section.clone();
     let shortcuts_filter = settings.shortcuts_filter.clone();
     let update_status = settings.update_status.clone();
-    let update_notes_open = settings.update_notes_open;
     *settings = merged;
     settings.ui_section = ui_section;
     settings.shortcuts_filter = shortcuts_filter;
     settings.update_status = update_status;
-    settings.update_notes_open = update_notes_open;
     Ok(())
 }
 

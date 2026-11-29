@@ -5,9 +5,26 @@
 //! not-in-a-bundle abort) until the application posts a notification or
 //! registers a response callback.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+
+const DELIVERY_OK: &str = "gpui.delivery:ok";
+const DELIVERY_DENIED: &str = "gpui.delivery:denied";
+const DELIVERY_FAILED: &str = "gpui.delivery:failed";
+
+fn send_receipt(
+    sender: &mpsc::UnboundedSender<SystemNotificationResponse>,
+    tag: SharedString,
+    receipt: &'static str,
+) {
+    sender
+        .unbounded_send(SystemNotificationResponse {
+            tag,
+            action_id: Some(SharedString::from(receipt)),
+        })
+        .ok();
+}
 
 use block2::RcBlock;
 use futures::StreamExt as _;
@@ -105,13 +122,13 @@ struct NotificationCenter {
     /// The center's `delegate` property is weak; keeping the delegate retained
     /// here keeps response handling alive for the app's lifetime.
     _delegate: Retained<NotificationResponseDelegate>,
+    sender: mpsc::UnboundedSender<SystemNotificationResponse>,
     /// The union of every action set registered so far. Categories are shared
     /// by notifications with identical actions because macOS replaces the
     /// entire registered set whenever a category is added.
     categories: RefCell<
         HashMap<Vec<SystemNotificationAction>, (SharedString, Retained<UNNotificationCategory>)>,
     >,
-    authorization_requested: Cell<bool>,
 }
 
 impl NotificationCenter {
@@ -127,43 +144,19 @@ impl NotificationCenter {
         }
 
         let center = UNUserNotificationCenter::currentNotificationCenter();
-        let delegate = NotificationResponseDelegate::new(sender);
+        let delegate = NotificationResponseDelegate::new(sender.clone());
         center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 
         Some(Self {
             center,
             _delegate: delegate,
+            sender,
             categories: RefCell::new(HashMap::new()),
-            authorization_requested: Cell::new(false),
         })
     }
 
-    fn request_authorization(&self) {
-        if self.authorization_requested.replace(true) {
-            return;
-        }
-        let completion = RcBlock::new(|granted: Bool, error: *mut NSError| {
-            // SAFETY: when non-null, `error` is a valid `NSError` for the
-            // duration of the callback.
-            if let Some(error) = unsafe { error.as_ref() } {
-                log::warn!(
-                    "system notification authorization failed: {}",
-                    error.localizedDescription()
-                );
-            } else if !granted.as_bool() {
-                log::info!("system notification authorization denied");
-            }
-        });
-        self.center
-            .requestAuthorizationWithOptions_completionHandler(
-                UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
-                &completion,
-            );
-    }
-
     fn show(&self, notification: SystemNotification) {
-        self.request_authorization();
-
+        let tag = notification.tag.clone();
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(&notification.title));
         content.setBody(&NSString::from_str(&notification.body));
@@ -180,18 +173,52 @@ impl NotificationCenter {
             &content,
             None,
         );
-        let completion = RcBlock::new(|error: *mut NSError| {
+
+        let center = self.center.clone();
+        let sender = self.sender.clone();
+        // Ask on every post: macOS prompts only while status is undetermined
+        // and answers immediately afterwards, so delivery happens only after
+        // authorization is granted.
+        let auth_completion = RcBlock::new(move |granted: Bool, error: *mut NSError| {
             // SAFETY: when non-null, `error` is a valid `NSError` for the
             // duration of the callback.
             if let Some(error) = unsafe { error.as_ref() } {
                 log::warn!(
-                    "failed to deliver system notification: {}",
+                    "system notification authorization failed: {}",
                     error.localizedDescription()
                 );
+                send_receipt(&sender, tag.clone(), DELIVERY_DENIED);
+                return;
             }
+            if !granted.as_bool() {
+                log::info!("system notification authorization denied");
+                send_receipt(&sender, tag.clone(), DELIVERY_DENIED);
+                return;
+            }
+
+            let add_sender = sender.clone();
+            let add_tag = tag.clone();
+            let add_completion = RcBlock::new(move |error: *mut NSError| {
+                // SAFETY: when non-null, `error` is a valid `NSError` for the
+                // duration of the callback.
+                let receipt = if let Some(error) = unsafe { error.as_ref() } {
+                    log::warn!(
+                        "failed to deliver system notification: {}",
+                        error.localizedDescription()
+                    );
+                    DELIVERY_FAILED
+                } else {
+                    DELIVERY_OK
+                };
+                send_receipt(&add_sender, add_tag.clone(), receipt);
+            });
+            center.addNotificationRequest_withCompletionHandler(&request, Some(&add_completion));
         });
         self.center
-            .addNotificationRequest_withCompletionHandler(&request, Some(&completion));
+            .requestAuthorizationWithOptions_completionHandler(
+                UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+                &auth_completion,
+            );
     }
 
     fn register_category(&self, actions: &[SystemNotificationAction]) -> SharedString {

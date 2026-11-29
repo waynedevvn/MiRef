@@ -318,6 +318,7 @@ fn setting_visible(core: &Core, key: &str) -> bool {
         "syncConnection" | "syncRelayUrl" => core.caps.lan,
         "keepDefault" => core.caps.share_manage
             && crate::keep::keeper_available(core),
+        "notifyUpdates" | "notifyNews" => core.caps.updates,
         _ => true,
     }
 }
@@ -503,6 +504,17 @@ pub fn build(core: &Core) -> Option<Node> {
             None,
         )
     };
+    // Both notification toggles live together, right after the network preferences; the whole group
+    // is absent in builds without software updates.
+    let notifications = || {
+        section_group(
+            core,
+            "notifications",
+            "Notifications",
+            tr("Choose how MiRef tells you about updates and news."),
+            None,
+        )
+    };
     let navigation = || {
         section_group(
             core,
@@ -642,6 +654,9 @@ pub fn build(core: &Core) -> Option<Node> {
         "profile" => children.push(profile()),
         "advanced" => {
             children.push(advanced());
+            if core.caps.updates {
+                children.push(notifications());
+            }
             children.push(maintenance_group(core));
         }
         _ => {
@@ -1063,6 +1078,39 @@ mod tests {
         let clean_row = maint.find("settings:row:cleanMedia").unwrap();
         assert!(clean_row.find("settings:clean-media:desc").is_some());
         assert!(clean_row.find("settings:clean-media").is_some());
+    }
+
+    #[test]
+    fn notifications_group_follows_the_update_capability() {
+        let (mut core, _, _) = setup();
+        core.dialog = Some(Panel::Settings);
+        handle(&mut core, "settings:nav", Value::Text("advanced".into()));
+        let group = build(&core).unwrap().find("group:Notifications").unwrap().clone();
+        assert!(matches!(
+            &group.find("setting:notifyUpdates").unwrap().widget,
+            Widget::Toggle { value: true, .. }
+        ));
+        assert!(matches!(
+            &group.find("setting:notifyNews").unwrap().widget,
+            Widget::Toggle { value: true, .. }
+        ));
+
+        // The toggle redraws with the stored value; the CheckNotices effect is covered in notice.rs.
+        core.dispatch(
+            crate::Event::Set("notifyNews".into(), crate::settings::Value::Bool(false)),
+            &Default::default(),
+        );
+        assert!(matches!(
+            &build(&core).unwrap().find("setting:notifyNews").unwrap().widget,
+            Widget::Toggle { value: false, .. }
+        ));
+
+        // A build without software updates has no notification toggles at all.
+        let (mut viewer, _, _) = setup();
+        viewer.set_capabilities(crate::Capabilities::viewer());
+        viewer.dialog = Some(Panel::Settings);
+        handle(&mut viewer, "settings:nav", Value::Text("advanced".into()));
+        assert!(build(&viewer).unwrap().find("group:Notifications").is_none());
     }
 
     #[test]

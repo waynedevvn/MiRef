@@ -96,6 +96,8 @@ pub mod sync;
 pub mod keep;
 /// Signed software update manifest verification and release notes helpers.
 pub mod update;
+/// Signed server notices, dismissal state and update/notice OS notification decisions.
+pub mod notice;
 /// Deterministic board fixtures used by native screen comparison harnesses.
 pub mod fixtures;
 
@@ -333,6 +335,12 @@ pub enum Event {
     DragFiles(bool),
     /// The shell's updater reported a software update status transition.
     UpdateStatus(settings::UpdateStatus),
+    /// The shell's notice feed published the notices this device should show (already filtered for
+    /// the news toggle and the user's dismissals).
+    Notices(Vec<notice::Notice>),
+    /// A system notification for an update was clicked: apply this status and open Help > About
+    /// with the update card first.
+    ShowUpdate(settings::UpdateStatus),
     /// Incremental progress from an asynchronous `.pur` / `.mir` board import.
     ImportStep {
         /// Active background import job id.
@@ -601,6 +609,10 @@ pub enum Effect {
     },
     /// Ask the shell's updater to check for a newer release and report via [`Event::UpdateStatus`].
     CheckUpdates,
+    /// Ask the shell to fetch and verify the signed notice feed, then send [`Event::Notices`].
+    CheckNotices,
+    /// Ask the shell's notice centre to remember that the user dismissed this notice id.
+    DismissNotice(String),
     /// Ask the shell's updater to install the downloaded update and restart the application.
     ApplyUpdate,
     /// Ask the shell to retry opening local workspace storage after a startup error.
@@ -996,6 +1008,7 @@ impl Core {
                 };
                 if !keep {
                     self.dialog = None;
+                    self.media.about_update_first = false;
                     self.access.share_board = None;
                     self.shortcuts.recording = None;
                 }
@@ -1389,8 +1402,38 @@ impl Core {
         }
     }
 
+    /// Apply an updater status: a pending update clears an earlier "Later" dismissal, and the About
+    /// card and update banner read the new value.
+    pub(crate) fn apply_update_status(&mut self, status: settings::UpdateStatus) -> Vec<Effect> {
+        if matches!(self.settings.update_status(), settings::UpdateStatus::Restarting { .. })
+            && matches!(status, settings::UpdateStatus::Ready { .. } | settings::UpdateStatus::Checking | settings::UpdateStatus::Downloading { .. } | settings::UpdateStatus::UpToDate)
+        {
+            return Vec::new();
+        }
+        // A process-wide restart supersedes a request still queued in this session.
+        self.media.update_queued = false;
+        if matches!(status, settings::UpdateStatus::Restarting { .. } | settings::UpdateStatus::Ready { .. } | settings::UpdateStatus::Available { .. }) {
+            self.media.update_banner_dismissed = false;
+        }
+        let error = match &status {
+            settings::UpdateStatus::Failed(reason)
+                if matches!(self.settings.update_status(), settings::UpdateStatus::Restarting { .. }) =>
+            {
+                Some(reason.clone())
+            }
+            _ => None,
+        };
+        self.settings.set_update_status(status);
+        let mut effects = vec![Effect::View];
+        if let Some(reason) = error {
+            effects.push(Effect::Error(reason));
+        }
+        effects
+    }
+
     pub(crate) fn on_setting_applied(&mut self, key: &str) -> Vec<Effect> {
         match key {
+            "notifyNews" if self.caps.updates => vec![Effect::CheckNotices],
             "language" => {
                 self.sync_language();
                 Vec::new()
@@ -1971,6 +2014,11 @@ impl Core {
                 }
             }
         }
+        // `about_update_first` only means anything while About is open. Every close path (Esc, the Done
+        // button, a capability change, a board switch) leaves About, so the card never stays promoted.
+        if self.dialog != Some(ui::Panel::About) {
+            self.media.about_update_first = false;
+        }
         effects
     }
 
@@ -2293,6 +2341,7 @@ impl Core {
                 effects.extend(sync::tick(self));
                 effects.extend(modes::tick(self));
                 effects.extend(panels::about::tick(self));
+                effects.extend(notice::banner_tick(self));
                 effects.extend(arrange::request_minimap_colors(self));
                 effects
             }
@@ -2358,12 +2407,21 @@ impl Core {
                 media::sync_progress(self, &id, playing, time, duration)
             }
             Event::DragFiles(active) => self.set_dragging_files(active, None),
-            Event::UpdateStatus(status) => {
-                if matches!(status, settings::UpdateStatus::Ready { .. } | settings::UpdateStatus::Available { .. }) {
-                    self.media.update_banner_dismissed = false;
-                }
-                self.settings.set_update_status(status);
+            Event::UpdateStatus(status) => self.apply_update_status(status),
+            Event::Notices(list) => {
+                self.media.notices = list;
+                // The list replaced whatever was shown; the banner choice may move to another notice.
+                let _ = notice::banner_tick(self);
                 vec![Effect::View]
+            }
+            Event::ShowUpdate(status) => {
+                let effects = self.apply_update_status(status);
+                if self.caps.help_dialogs {
+                    self.media.about_update_first = true;
+                    self.dialog = Some(ui::Panel::About);
+                    self.popover = None;
+                }
+                effects
             }
             Event::ImportStep {
                 job_id,
@@ -2418,7 +2476,6 @@ impl Core {
                     reloaded.ui_section = self.settings.ui_section.clone();
                     reloaded.shortcuts_filter = self.settings.shortcuts_filter.clone();
                     reloaded.update_status = self.settings.update_status.clone();
-                    reloaded.update_notes_open = self.settings.update_notes_open;
                     let reloaded_modes = modes::State::from_settings(&reloaded);
                     self.modes.opacity = reloaded_modes.opacity;
                     self.modes.click_through = reloaded_modes.click_through;
@@ -3118,11 +3175,7 @@ impl Core {
             Action::CopyAsImage => export::copy_as_image(self),
             Action::ExportEachImage => export::export_each_image(self),
             Action::SampleBoard => media::insert_sample_board(self),
-            Action::CheckUpdates => {
-                self.settings.set_update_status(settings::UpdateStatus::Checking);
-                self.media.update_banner_dismissed = false;
-                vec![Effect::CheckUpdates, Effect::Notice(i18n::tr("Checking for updates…").into_owned()), Effect::View]
-            }
+            Action::CheckUpdates => panels::about::manual_check(self),
             Action::VersionHistory => {
                 self.popover = None;
                 let mut effects = versions::show(self);
@@ -3399,6 +3452,7 @@ impl Core {
                 vec![Effect::View]
             }
             Action::OpenAbout => {
+                self.media.about_update_first = false;
                 self.dialog = Some(ui::Panel::About);
                 self.popover = None;
                 vec![Effect::View]

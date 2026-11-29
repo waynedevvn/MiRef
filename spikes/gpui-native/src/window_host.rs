@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 use ref_core::{Event, action::Action, i18n::tr, theme};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, RwLock, atomic::AtomicBool};
@@ -636,7 +636,7 @@ impl WindowHost {
     }
 
     fn try_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if tab_move::cancel_before_close(self.id, cx) {
+        if cx.global::<DesktopWorkspace>().broker.is_restarting() || tab_move::cancel_before_close(self.id, cx) {
             return false;
         }
         let outcome = self.preflight(window, cx);
@@ -655,6 +655,15 @@ impl WindowHost {
     }
 
     fn finalize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finalize_with_skipped(&HashSet::new(), window, cx);
+    }
+
+    fn finalize_with_skipped(
+        &mut self,
+        skipped: &HashSet<TabId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let save_bounds = DesktopWorkspace::can_save_window_bounds(window.window_handle(), cx);
         if save_bounds
             && self
@@ -665,7 +674,11 @@ impl WindowHost {
             platform::save_window_bounds(&store::FileStore::default_root(), window);
         }
         let views = cx.global::<DesktopWorkspace>().window_views(self.id);
-        self.detach(window, cx);
+        self._view_changed = None;
+        if let Some((tab, view)) = self.mounted.take() {
+            let tab_skipped = skipped.contains(&tab);
+            view.update(cx, |studio, cx| studio.unmount_for_finalize(tab_skipped, window, cx));
+        }
         let ws = cx.global_mut::<DesktopWorkspace>();
         ws.tabs.remove_window(self.id);
         ws.hosts.remove(&self.id);
@@ -673,8 +686,9 @@ impl WindowHost {
         for (tab, _) in &views {
             ws.home.remove(tab);
         }
-        for (_, view) in views {
-            view.update(cx, |studio, _| studio.flush_before_quit());
+        for (tab, view) in views {
+            let tab_skipped = skipped.contains(&tab);
+            view.update(cx, |studio, _| studio.close_before_quit(tab_skipped));
         }
         platform::set_window_move_observation(window, false);
         self.pointer.take();
@@ -1092,7 +1106,14 @@ pub(crate) fn close_empty_window(id: WindowId, cx: &mut App) -> bool {
     is_empty
 }
 
+fn can_close_tab(restarting: bool) -> bool {
+    !restarting
+}
+
 pub(crate) fn close_tab(id: WindowId, tab: TabId, cx: &mut App) {
+    if !can_close_tab(cx.global::<DesktopWorkspace>().broker.is_restarting()) {
+        return;
+    }
     if cx
         .global::<DesktopWorkspace>()
         .tabs
@@ -1174,26 +1195,143 @@ fn preflight_workspace(cx: &mut App) -> Option<Vec<WindowId>> {
     Some(windows)
 }
 
-pub(crate) fn apply_update(tab: TabId, cx: &mut App) {
-    if preflight_workspace(cx).is_some()
-        && let Some(view) = cx.global::<DesktopWorkspace>().view(tab)
-    {
-        view.read(cx).services.apply_update();
+struct RestartStartGuard(Option<Arc<services::broker::Broker>>);
+
+impl Drop for RestartStartGuard {
+    fn drop(&mut self) {
+        if let Some(broker) = self.0.take() {
+            broker.fail_update_restart(tr("Could not save board. Try again.").into_owned());
+        }
     }
 }
 
+pub(crate) fn apply_update(tab: TabId, cx: &mut App) {
+    let ws = cx.global::<DesktopWorkspace>();
+    let Some(view) = ws.view(tab) else { return };
+    let status = view.read(cx).core.settings().update_status().clone();
+    if ws.quitting || !matches!(status, ref_core::settings::UpdateStatus::Restarting { .. })
+        || !ws.broker.begin_update_restart(status)
+    {
+        return;
+    }
+    let requester = view.read(cx).services.subscriber_id();
+    let broker = ws.broker.clone();
+    tab_move::cancel_for_quit(cx);
+    let guard = RestartStartGuard(Some(broker.clone()));
+    let mut start = Some(move |cx: &mut App| {
+        // Moving the guard makes the start run once; disarm it now that the save runs.
+        let mut guard = guard;
+        guard.0.take();
+        if cx.global::<DesktopWorkspace>().quitting {
+            return;
+        }
+        match save_workspace_for_restart(cx) {
+            Ok(_) => broker.apply_update(requester),
+            Err(error) => broker.fail_update_restart(error),
+        }
+    });
+    // Let the disabled "Restarting…" state draw and present for one frame before the synchronous
+    // save. GPUI runs `on_next_frame` inside an update of that window before drawing it, so spawn
+    // on the app's foreground executor to run after the window update returns and the frame is
+    // presented.
+    if let Some(owner) = DesktopWorkspace::owner(tab, cx) {
+        let _ = owner.update(cx, |_, window, _| {
+            if window.is_visible() {
+                window.refresh();
+                let start = start.take().unwrap();
+                window.on_next_frame(move |_, cx| {
+                    if cx.global::<DesktopWorkspace>().quitting {
+                        start(cx);
+                        return;
+                    }
+                    cx.spawn(async move |cx| {
+                        let _ = cx.update(|cx| start(cx));
+                    })
+                    .detach();
+                });
+            }
+        });
+    }
+    if let Some(start) = start {
+        start(cx);
+    }
+}
+
+struct RestartPreflight {
+    windows: Vec<WindowId>,
+    skipped: HashSet<TabId>,
+}
+
+/// The helper has verified the update. Save again in place (the workspace can change while the
+/// helper works), then hand off and quit; nothing quits before the save and the handoff succeed.
+pub(crate) fn quit_for_update(handoff: crate::updater::Handoff, cx: &mut App) {
+    tab_move::cancel_for_quit(cx);
+    let broker = cx.global::<DesktopWorkspace>().broker.clone();
+    let preflight = match save_workspace_for_restart(cx) {
+        Ok(preflight) => preflight,
+        Err(error) => {
+            drop(handoff);
+            broker.fail_update_restart(error);
+            return;
+        }
+    };
+    if let Err(error) = handoff.proceed() {
+        broker.fail_update_restart(error.to_string());
+        return;
+    }
+    finish_quit_with_skipped(preflight.windows, &preflight.skipped, cx);
+}
+
+/// Save every tab in place, synchronously, through the regular save path. On failure the tab is
+/// shown and its error returned; nothing is closed.
+fn save_workspace_for_restart(cx: &mut App) -> Result<RestartPreflight, String> {
+    let windows: Vec<_> = cx.global::<DesktopWorkspace>().tabs.windows().iter().map(|window| window.id()).collect();
+    let mut skipped = HashSet::new();
+    for &id in &windows {
+        for (tab, view) in cx.global::<DesktopWorkspace>().window_views(id) {
+            let result = update_host(id, cx, |_, window, cx| {
+                view.update(cx, |studio, cx| studio.save_for_restart(window, cx))
+            })
+            .unwrap_or_else(|| Err(tr("Could not save board. Try again.").into_owned()));
+            match result {
+                Ok(ref_core::library::RestartSaveOutcome::Saved) => {}
+                Ok(ref_core::library::RestartSaveOutcome::Skipped) => {
+                    skipped.insert(tab);
+                }
+                Err(error) => {
+                    activate(id, tab, cx);
+                    let _ = update_host(id, cx, |_, window, _| window.activate_window());
+                    return Err(error);
+                }
+            }
+        }
+    }
+    Ok(RestartPreflight { windows, skipped })
+}
+
 pub(crate) fn request_quit(cx: &mut App) {
-    if cx.global::<DesktopWorkspace>().quitting {
+    let ws = cx.global::<DesktopWorkspace>();
+    if ws.quitting || ws.broker.is_restarting() {
         return;
     }
     tab_move::cancel_for_quit(cx);
     let Some(windows) = preflight_workspace(cx) else {
         return;
     };
+    finish_quit(windows, cx);
+}
+
+fn finish_quit(windows: Vec<WindowId>, cx: &mut App) {
+    finish_quit_with_skipped(windows, &HashSet::new(), cx);
+}
+
+fn finish_quit_with_skipped(windows: Vec<WindowId>, skipped: &HashSet<TabId>, cx: &mut App) {
     cx.global_mut::<DesktopWorkspace>().quitting = true;
     crate::open_routing::stage_clean_quit_manifest(cx);
     for id in windows {
-        let _ = update_host(id, cx, |host, window, cx| host.finalize(window, cx));
+        let _ = update_host(id, cx, |host, window, cx| {
+            host.finalize_with_skipped(skipped, window, cx)
+        });
     }
     cx.quit();
 }
@@ -1371,6 +1509,25 @@ fn handle_tab_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut Ap
     }
     dispatch_tab_action(tab, action, cx);
     cx.stop_propagation();
+}
+
+/// Deliver a core event to the active tab of `window_id`, if one is live.
+pub(crate) fn deliver_to_active_tab(window_id: WindowId, event: Event, cx: &mut App) {
+    if cx.try_global::<DesktopWorkspace>().is_none_or(|ws| ws.quitting) {
+        return;
+    }
+    let _ = update_host(window_id, cx, |host, window, cx| {
+        let view = host
+            .mounted
+            .as_ref()
+            .map(|(_, view)| view.clone())
+            .or_else(|| DesktopWorkspace::active_view(window_id, cx));
+        if let Some(view) = view {
+            view.update(cx, |studio, cx| {
+                studio.dispatch_event(event, window, cx);
+            });
+        }
+    });
 }
 
 pub(crate) fn deliver_external_urls(urls: Vec<String>, cx: &mut App) {
@@ -1838,5 +1995,687 @@ mod tests {
             library::close_board(&mut core.into_inner());
         }
         assert!(!store.exists(&format!("boards/{id}/.lock")));
+    }
+
+    #[test]
+    fn tab_close_is_blocked_while_restart_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Arc::new(std::sync::RwLock::new(dir.path().to_path_buf()));
+        let broker = services::broker::Broker::new(dir.path(), lib);
+        assert!(can_close_tab(broker.is_restarting()));
+        assert!(broker.begin_update_restart(ref_core::settings::UpdateStatus::Restarting {
+            version: "1.0.1".into(),
+            notes: String::new(),
+        }));
+        assert!(!can_close_tab(broker.is_restarting()));
+        broker.fail_update_restart("aborted".into());
+        assert!(can_close_tab(broker.is_restarting()));
+        broker.shutdown();
+    }
+
+    #[test]
+    fn restart_save_skips_viewer_boards_and_fails_when_the_library_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_a = crate::store::FileStore::with_root(dir.path().to_owned());
+        let mut owner = Core::new(Box::new(store_a), 1);
+        owner.set_device(Box::new(TestDevice));
+        library::create_fixture(&mut owner, "Shared", Vec::new());
+        let id = owner.board_id().unwrap().to_owned();
+
+        // A second core opening the same board sees the active lock: a viewer is skipped.
+        let store_b = crate::store::FileStore::with_root(dir.path().to_owned());
+        let mut viewer = Core::new(Box::new(store_b), 2);
+        let _ = library::open(&mut viewer, &id);
+        assert!(ref_core::sync::read_only(&viewer));
+        assert_eq!(
+            crate::restart_flush(&mut viewer, Some("Viewer edit"), |_| {}).unwrap(),
+            ref_core::library::RestartSaveOutcome::Skipped
+        );
+        assert_eq!(viewer.board().unwrap().title(), "Shared");
+
+        // A writable board whose library drive is gone fails; the edit stays in memory, unsaved.
+        let config = tempfile::tempdir().unwrap();
+        let lib_dir = dir.path().join("drive");
+        std::fs::create_dir(&lib_dir).unwrap();
+        let lib = Arc::new(std::sync::RwLock::new(lib_dir.clone()));
+        let mut writer = Core::new(Box::new(crate::store::FileStore::with_roots(config.path().to_owned(), lib)), 3);
+        writer.set_device(Box::new(TestDevice));
+        library::create_fixture(&mut writer, "On drive", Vec::new());
+        std::fs::remove_dir_all(&lib_dir).unwrap();
+        assert!(crate::restart_flush(&mut writer, Some("Renamed"), |_| {}).is_err());
+        assert_eq!(writer.board().unwrap().title(), "Renamed");
+    }
+
+    mod gpui_test_platform {
+        use gpui_kit::*;
+        use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
+        use std::borrow::Cow;
+        use std::cell::{Cell, RefCell};
+        use std::collections::VecDeque;
+        use std::ffi::OsString;
+        use std::path::{Path, PathBuf};
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        #[derive(Default)]
+        pub(super) struct TestDispatcher {
+            main: Mutex<VecDeque<RunnableVariant>>,
+            parked: Mutex<Vec<RunnableVariant>>,
+        }
+
+        impl TestDispatcher {
+            pub(super) fn drain_main(&self) {
+                loop {
+                    let next = self.main.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                    let Some(runnable) = next else { break };
+                    runnable.run();
+                }
+            }
+        }
+
+        impl PlatformDispatcher for TestDispatcher {
+            fn is_main_thread(&self) -> bool { true }
+            fn dispatch(&self, runnable: RunnableVariant, _priority: Priority) {
+                self.parked.lock().unwrap_or_else(|e| e.into_inner()).push(runnable);
+            }
+            fn dispatch_on_main_thread(&self, runnable: RunnableVariant, _priority: Priority) {
+                self.main.lock().unwrap_or_else(|e| e.into_inner()).push_back(runnable);
+            }
+            fn dispatch_after(&self, _duration: Duration, runnable: RunnableVariant) {
+                // Keep delayed runnables parked so 1 s background tick timers do not fire immediately.
+                self.parked.lock().unwrap_or_else(|e| e.into_inner()).push(runnable);
+            }
+            fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) { f(); }
+        }
+
+        struct NoopAtlas;
+        impl PlatformAtlas for NoopAtlas {
+            fn get_or_insert_with<'a>(
+                &self,
+                _key: AtlasKey,
+                _build: &mut dyn FnMut() -> anyhow::Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
+            ) -> anyhow::Result<Option<AtlasTile>> {
+                Ok(None)
+            }
+            fn remove(&self, _key: &AtlasKey) {}
+        }
+
+        struct TestKeyboardLayout;
+        impl PlatformKeyboardLayout for TestKeyboardLayout {
+            fn id(&self) -> &str { "us" }
+            fn name(&self) -> &str { "US" }
+        }
+
+        pub(super) struct TestWindowState {
+            pub(super) request_frame: RefCell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
+            pub(super) drawn: Cell<usize>,
+        }
+
+        pub(super) struct TestPlatformWindow {
+            state: Rc<TestWindowState>,
+            bounds: Bounds<Pixels>,
+            input_handler: RefCell<Option<PlatformInputHandler>>,
+        }
+
+        impl HasWindowHandle for TestPlatformWindow {
+            fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
+                Err(HandleError::NotSupported)
+            }
+        }
+
+        impl HasDisplayHandle for TestPlatformWindow {
+            fn display_handle(&self) -> std::result::Result<DisplayHandle<'_>, HandleError> {
+                Err(HandleError::NotSupported)
+            }
+        }
+
+        impl PlatformWindow for TestPlatformWindow {
+            fn bounds(&self) -> Bounds<Pixels> { self.bounds }
+            fn is_maximized(&self) -> bool { false }
+            fn window_bounds(&self) -> WindowBounds { WindowBounds::Windowed(self.bounds) }
+            fn content_size(&self) -> Size<Pixels> { self.bounds.size }
+            fn resize(&mut self, size: Size<Pixels>) { self.bounds.size = size; }
+            fn scale_factor(&self) -> f32 { 1.0 }
+            fn appearance(&self) -> WindowAppearance { WindowAppearance::Dark }
+            fn display(&self) -> Option<Rc<dyn PlatformDisplay>> { None }
+            fn mouse_position(&self) -> Point<Pixels> { point(px(0.), px(0.)) }
+            fn modifiers(&self) -> Modifiers { Modifiers::default() }
+            fn capslock(&self) -> Capslock { Capslock::default() }
+            fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+                *self.input_handler.borrow_mut() = Some(input_handler);
+            }
+            fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
+                self.input_handler.borrow_mut().take()
+            }
+            fn prompt(
+                &self,
+                _level: PromptLevel,
+                _msg: &str,
+                _detail: Option<&str>,
+                _answers: &[PromptButton],
+            ) -> Option<futures::channel::oneshot::Receiver<usize>> {
+                None
+            }
+            fn activate(&self) {}
+            fn is_active(&self) -> bool { true }
+            fn visibility(&self) -> WindowVisibility { WindowVisibility::Visible }
+            fn is_hovered(&self) -> bool { false }
+            fn background_appearance(&self) -> WindowBackgroundAppearance {
+                WindowBackgroundAppearance::Opaque
+            }
+            fn set_title(&mut self, _title: &str) {}
+            fn set_background_appearance(&self, _background_appearance: WindowBackgroundAppearance) {}
+            fn minimize(&self) {}
+            fn zoom(&self) {}
+            fn toggle_fullscreen(&self) {}
+            fn is_fullscreen(&self) -> bool { false }
+            fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
+                *self.state.request_frame.borrow_mut() = Some(callback);
+            }
+            fn on_input(&self, _callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {}
+            fn on_active_status_change(&self, _callback: Box<dyn FnMut(bool)>) {}
+            fn on_visibility_change(&self, _callback: Box<dyn FnMut(WindowVisibility)>) {}
+            fn on_hover_status_change(&self, _callback: Box<dyn FnMut(bool)>) {}
+            fn on_resize(&self, _callback: Box<dyn FnMut(Size<Pixels>, f32)>) {}
+            fn on_moved(&self, _callback: Box<dyn FnMut()>) {}
+            fn on_display_changed(&self, _callback: Box<dyn FnMut()>) {}
+            fn on_should_close(&self, _callback: Box<dyn FnMut() -> bool>) {}
+            fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {}
+            fn on_close(&self, _callback: Box<dyn FnOnce()>) {}
+            fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
+            fn draw(&self, _scene: &Scene) {
+                self.state.drawn.set(self.state.drawn.get() + 1);
+            }
+            fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> { Arc::new(NoopAtlas) }
+            fn is_subpixel_rendering_supported(&self) -> bool { false }
+            #[cfg(target_os = "windows")]
+            fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND {
+                windows::Win32::Foundation::HWND(std::ptr::null_mut())
+            }
+            fn gpu_specs(&self) -> Option<GpuSpecs> { None }
+            fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+        }
+
+        pub(super) struct TestPlatform {
+            pub(super) dispatcher: Arc<TestDispatcher>,
+            pub(super) windows: RefCell<Vec<Rc<TestWindowState>>>,
+        }
+
+        impl TestPlatform {
+            pub(super) fn new() -> Rc<Self> {
+                Rc::new(Self {
+                    dispatcher: Arc::new(TestDispatcher::default()),
+                    windows: RefCell::new(Vec::new()),
+                })
+            }
+
+            pub(super) fn drawn(&self) -> usize {
+                self.windows.borrow().iter().map(|w| w.drawn.get()).sum()
+            }
+
+            pub(super) fn request_frame(&self) {
+                let windows: Vec<_> = self.windows.borrow().clone();
+                for window in windows {
+                    let callback = window.request_frame.borrow_mut().take();
+                    if let Some(mut callback) = callback {
+                        callback(RequestFrameOptions::default());
+                        *window.request_frame.borrow_mut() = Some(callback);
+                    }
+                }
+            }
+
+            pub(super) fn drain_foreground(&self) {
+                self.dispatcher.drain_main();
+            }
+        }
+
+        impl Platform for TestPlatform {
+            fn platform_info(&self) -> PlatformInfo {
+                PlatformInfo {
+                    os: if cfg!(target_os = "macos") {
+                        OperatingSystem::Mac
+                    } else if cfg!(target_os = "windows") {
+                        OperatingSystem::Windows
+                    } else {
+                        OperatingSystem::Linux
+                    },
+                    target: PlatformTarget::Native,
+                }
+            }
+            fn background_executor(&self) -> BackgroundExecutor {
+                BackgroundExecutor::new(self.dispatcher.clone())
+            }
+            fn foreground_executor(&self) -> ForegroundExecutor {
+                ForegroundExecutor::new(self.dispatcher.clone())
+            }
+            fn text_system(&self) -> Arc<dyn PlatformTextSystem> { Arc::new(NoopTextSystem) }
+            fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
+                on_finish_launching();
+            }
+            fn quit(&self) {}
+            fn restart(&self, _binary_path: Option<PathBuf>, _arguments: Vec<OsString>) {}
+            fn activate(&self, _ignoring_other_apps: bool) {}
+            fn hide(&self) {}
+            fn hide_other_apps(&self) {}
+            fn unhide_other_apps(&self) {}
+            fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> { Vec::new() }
+            fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> { None }
+            fn on_displays_changed(&self, _callback: Box<dyn FnMut()>) {}
+            fn active_window(&self) -> Option<AnyWindowHandle> { None }
+            fn open_window(
+                &self,
+                _handle: AnyWindowHandle,
+                _options: WindowParams,
+            ) -> anyhow::Result<Box<dyn PlatformWindow>> {
+                let state = Rc::new(TestWindowState {
+                    request_frame: RefCell::new(None),
+                    drawn: Cell::new(0),
+                });
+                self.windows.borrow_mut().push(state.clone());
+                Ok(Box::new(TestPlatformWindow {
+                    state,
+                    bounds: Bounds {
+                        origin: point(px(0.), px(0.)),
+                        size: size(px(960.), px(640.)),
+                    },
+                    input_handler: RefCell::new(None),
+                }))
+            }
+            fn window_appearance(&self) -> WindowAppearance { WindowAppearance::Dark }
+            fn open_url(&self, _url: &str) {}
+            fn on_open_urls(&self, _callback: Box<dyn FnMut(Vec<String>)>) {}
+            fn register_url_scheme(&self, _url: &str) -> Task<anyhow::Result<()>> { Task::ready(Ok(())) }
+            fn prompt_for_paths(
+                &self,
+                _options: PathPromptOptions,
+            ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>> {
+                let (_tx, rx) = futures::channel::oneshot::channel();
+                rx
+            }
+            fn prompt_for_new_path(
+                &self,
+                _directory: &Path,
+                _suggested_name: Option<&str>,
+            ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<PathBuf>>> {
+                let (_tx, rx) = futures::channel::oneshot::channel();
+                rx
+            }
+            fn can_select_mixed_files_and_dirs(&self) -> bool { false }
+            fn reveal_path(&self, _path: &Path) {}
+            fn open_with_system(&self, _path: &Path) {}
+            fn on_quit(&self, _callback: Box<dyn FnMut() -> bool>) {}
+            fn on_reopen(&self, _callback: Box<dyn FnMut()>) {}
+            fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
+            fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
+            fn set_menus(&self, _menus: Vec<Menu>, _keymap: &Keymap) {}
+            fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {}
+            fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn Action)>) {}
+            fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {}
+            fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn Action) -> bool>) {}
+            fn thermal_state(&self) -> ThermalState { ThermalState::Nominal }
+            fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
+            fn prevent_idle_sleep(&self, _reason: &str) -> Task<anyhow::Result<ActivityGuard>> {
+                Task::ready(Ok(ActivityGuard::noop()))
+            }
+            fn app_path(&self) -> anyhow::Result<PathBuf> { anyhow::bail!("test") }
+            fn path_for_auxiliary_executable(&self, _name: &str) -> anyhow::Result<PathBuf> {
+                anyhow::bail!("test")
+            }
+            fn set_cursor_style(&self, _style: CursorStyle) {}
+            fn hide_cursor_until_mouse_moves(&self) {}
+            fn is_cursor_visible(&self) -> bool { true }
+            fn should_auto_hide_scrollbars(&self) -> bool { false }
+            fn read_from_clipboard(&self) -> Option<ClipboardItem> { None }
+            fn write_to_clipboard(&self, _item: ClipboardItem) {}
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            fn read_from_primary(&self) -> Option<ClipboardItem> { None }
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            fn write_to_primary(&self, _item: ClipboardItem) {}
+            #[cfg(target_os = "macos")]
+            fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> { None }
+            #[cfg(target_os = "macos")]
+            fn write_to_find_pasteboard(&self, _item: ClipboardItem) {}
+            fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<anyhow::Result<()>> {
+                Task::ready(Ok(()))
+            }
+            fn read_credentials(&self, _url: &str) -> Task<anyhow::Result<Option<(String, Vec<u8>)>>> {
+                Task::ready(Ok(None))
+            }
+            fn delete_credentials(&self, _url: &str) -> Task<anyhow::Result<()>> {
+                Task::ready(Ok(()))
+            }
+            fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> { Box::new(TestKeyboardLayout) }
+            fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> { Rc::new(DummyKeyboardMapper) }
+            fn on_keyboard_layout_change(&self, _callback: Box<dyn FnMut()>) {}
+        }
+    }
+
+    fn init_test_workspace(config_root: PathBuf, lib_root: PathBuf, cx: &mut App) -> Arc<services::broker::Broker> {
+        gpui_kit::init(cx);
+        let library_root = Arc::new(RwLock::new(lib_root.clone()));
+        let library_coord = Arc::new(Mutex::new(
+            crate::workspace::library::LibraryCoordinator::new(lib_root),
+        ));
+        let transfers = Arc::new(services::transfer::TransferCoordinator::new());
+        let import_cancels = Arc::new(services::ImportCancels::new());
+        let broker = Arc::new(services::broker::Broker::new(&config_root, library_root.clone()));
+        cx.set_global(DesktopWorkspace {
+            tabs: Workspace::new(),
+            home: HashMap::new(),
+            hosts: HashMap::new(),
+            tab_strips: HashMap::new(),
+            tab_transfers: Vec::new(),
+            config_root,
+            library_root,
+            broker: broker.clone(),
+            library_coord,
+            transfers,
+            import_cancels,
+            custom_folder: true,
+            harness: false,
+            auth: None,
+            catalog_epoch: ref_core::library::catalog_epoch(),
+            texture_budget: None,
+            startup_complete: true,
+            quitting: false,
+        });
+        tab_move::init_for_test(cx);
+        broker
+    }
+
+    fn open_visible_test_window(cx: &mut App) -> (WindowId, TabId, View) {
+        let id = cx.global_mut::<DesktopWorkspace>().tabs.create_window();
+        let mut first_tab = None;
+        cx.open_window(WindowOptions::default(), |window, cx| {
+            let view = add_home(id, None, false, false, window, cx);
+            let tab = view.read(cx).tab;
+            first_tab = Some((tab, view.clone()));
+            let host = cx.new(|cx| WindowHost::new(id, window, cx).0);
+            cx.global_mut::<DesktopWorkspace>().hosts.insert(
+                id,
+                NativeHost {
+                    window: window.window_handle(),
+                    view: host.downgrade(),
+                    visible: window.is_visible(),
+                    #[cfg(target_os = "windows")]
+                    hwnd: None,
+                },
+            );
+            cx.new(|cx| gpui_kit::base::Root::new(host, window, cx))
+        })
+        .expect("open test window");
+        let (tab, view) = first_tab.unwrap();
+        (id, tab, view)
+    }
+
+    #[test]
+    fn visible_window_restart_presents_frame_before_saving_and_launches_helper() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let lib_dir = dir.path().join("lib");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let platform = gpui_test_platform::TestPlatform::new();
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let broker_slot = Rc::new(RefCell::new(None));
+        let tab_slot = Rc::new(Cell::new(None));
+
+        let app = gpui_kit::Application::with_platform(platform.clone());
+        let handle = app.run_embedded({
+            let apply_calls = apply_calls.clone();
+            let broker_slot = broker_slot.clone();
+            let tab_slot = tab_slot.clone();
+            move |cx| {
+                let broker = init_test_workspace(config_dir, lib_dir, cx);
+                broker.set_apply_update_hook({
+                    let apply_calls = apply_calls.clone();
+                    move |_| {
+                        apply_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                let (_win_id, tab, view) = open_visible_test_window(cx);
+                view.update(cx, |studio, cx| {
+                    studio.core.set_device(Box::new(TestDevice));
+                    library::create_fixture(&mut studio.core, "Clean board", Vec::new());
+                    let _ = library::save(&mut studio.core);
+                    studio.record_board_identity(cx);
+                    let state = studio.ui_state();
+                    let _ = studio.core.dispatch(
+                        Event::UpdateStatus(ref_core::settings::UpdateStatus::Restarting {
+                            version: "1.0.1".into(),
+                            notes: String::new(),
+                        }),
+                        &state,
+                    );
+                });
+                *broker_slot.borrow_mut() = Some(broker);
+                tab_slot.set(Some(tab));
+                apply_update(tab, cx);
+                assert_eq!(
+                    apply_calls.load(Ordering::SeqCst),
+                    0,
+                    "visible window must wait for one frame before saving and launching helper"
+                );
+            }
+        });
+
+        let broker = broker_slot.borrow().clone().unwrap();
+        assert!(broker.is_restarting(), "restart claim stays active while waiting for frame");
+        assert_eq!(platform.drawn(), 0);
+
+        // Deliver the frame: GPUI runs on_next_frame inside window update, then draws and presents.
+        platform.request_frame();
+        assert!(platform.drawn() >= 1, "the Restarting… frame must be drawn and presented");
+        assert_eq!(
+            apply_calls.load(Ordering::SeqCst),
+            0,
+            "save and helper launch must wait until after window update and frame presentation return"
+        );
+
+        // Run the foreground task scheduled from on_next_frame.
+        platform.drain_foreground();
+        assert_eq!(
+            apply_calls.load(Ordering::SeqCst),
+            1,
+            "clean board in a visible window must save and launch the updater helper"
+        );
+        assert!(broker.is_restarting(), "helper launch succeeded without failing restart");
+
+        broker.shutdown();
+        drop(handle);
+    }
+
+    #[test]
+    fn typing_title_disconnecting_drive_and_switching_tabs_blocks_restart_and_retains_title() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let lib_dir = dir.path().join("drive");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let platform = gpui_test_platform::TestPlatform::new();
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let broker_slot = Rc::new(RefCell::new(None));
+        let state_slot = Rc::new(RefCell::new(None));
+
+        let app = gpui_kit::Application::with_platform(platform.clone());
+        let handle = app.run_embedded({
+            let apply_calls = apply_calls.clone();
+            let broker_slot = broker_slot.clone();
+            let state_slot = state_slot.clone();
+            let lib_dir = lib_dir.clone();
+            move |cx| {
+                let broker = init_test_workspace(config_dir, lib_dir.clone(), cx);
+                broker.set_apply_update_hook({
+                    let apply_calls = apply_calls.clone();
+                    move |_| {
+                        apply_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                let (win_id, tab1, view1) = open_visible_test_window(cx);
+                view1.update(cx, |studio, cx| {
+                    studio.core.set_device(Box::new(TestDevice));
+                    library::create_fixture(&mut studio.core, "Original Title", Vec::new());
+                    let _ = library::save(&mut studio.core);
+                    studio.record_board_identity(cx);
+                });
+                // Add a second tab in the same window, then keep tab1 active to render its title input.
+                let (tab2, view2) = update_host(win_id, cx, |_, window, cx| {
+                    let view = add_home(win_id, None, false, false, window, cx);
+                    (view.read(cx).tab, view)
+                })
+                .unwrap();
+                activate(win_id, tab1, cx);
+                *broker_slot.borrow_mut() = Some(broker);
+                *state_slot.borrow_mut() = Some((win_id, tab1, view1, tab2, view2));
+            }
+        });
+
+        // Render tab1 once so ui_view builds the `topbar:title` InputState and InputMeta.
+        platform.request_frame();
+        platform.drain_foreground();
+
+        let (win_id, tab1, view1, tab2, view2) = state_slot.borrow().clone().unwrap();
+        let broker = broker_slot.borrow().clone().unwrap();
+
+        // Type a new title in tab1's topbar:title input, disconnect the library drive, then switch to tab2.
+        handle.update(|cx| {
+            update_host(win_id, cx, |_, window, cx| {
+                view1.update(cx, |studio, cx| {
+                    let input = studio
+                        .ui_inputs
+                        .get("topbar:title")
+                        .expect("topbar:title input rendered")
+                        .clone();
+                    input.update(cx, |state, cx| state.replace_all("Offline Title", window, cx));
+                });
+            })
+            .unwrap();
+        });
+        platform.drain_foreground();
+
+        std::fs::remove_dir_all(&lib_dir).unwrap();
+
+        handle.update(|cx| {
+            activate(win_id, tab2, cx);
+        });
+        platform.drain_foreground();
+
+        // Tab1 was unmounted and its UI inputs cleared, yet the typed title is retained on the tab.
+        handle.update(|cx| {
+            let studio1 = view1.read(cx);
+            assert!(studio1.ui_inputs.is_empty(), "unmount cleared UI inputs");
+            assert_eq!(
+                studio1.pending_title_for_open_board(),
+                Some("Offline Title"),
+                "failed rename on unmount must retain the pending title on the tab"
+            );
+            // Trigger update restart from tab2.
+            view2.update(cx, |studio, _| {
+                let state = studio.ui_state();
+                let _ = studio.core.dispatch(
+                    Event::UpdateStatus(ref_core::settings::UpdateStatus::Restarting {
+                        version: "1.0.1".into(),
+                        notes: String::new(),
+                    }),
+                    &state,
+                );
+            });
+            apply_update(tab2, cx);
+        });
+
+        platform.request_frame();
+        platform.drain_foreground();
+
+        assert_eq!(apply_calls.load(Ordering::SeqCst), 0, "restart must not launch helper when pending title cannot save");
+        assert!(!broker.is_restarting(), "restart must fail instead of quitting with lost title");
+        handle.update(|cx| {
+            assert_eq!(
+                cx.global::<DesktopWorkspace>().tabs.window(win_id).unwrap().active(),
+                Some(tab1),
+                "failing tab must be activated"
+            );
+            let studio1 = view1.read(cx);
+            assert_eq!(studio1.core.board().unwrap().title(), "Offline Title");
+            assert!(
+                !ref_core::sync::read_only(&studio1.core),
+                "disconnected drive must not demote tab to read-only"
+            );
+        });
+
+        broker.shutdown();
+        drop(handle);
+    }
+
+    #[test]
+    fn menu_and_shortcut_tab_moves_are_blocked_while_restart_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let lib_dir = dir.path().join("lib");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let platform = gpui_test_platform::TestPlatform::new();
+        let broker_slot = Rc::new(RefCell::new(None));
+        let win_a_slot = Rc::new(Cell::new(None));
+        let win_b_slot = Rc::new(Cell::new(None));
+        let tab2_slot = Rc::new(Cell::new(None));
+
+        let app = gpui_kit::Application::with_platform(platform);
+        let handle = app.run_embedded({
+            let broker_slot = broker_slot.clone();
+            let win_a_slot = win_a_slot.clone();
+            let win_b_slot = win_b_slot.clone();
+            let tab2_slot = tab2_slot.clone();
+            move |cx| {
+                let broker = init_test_workspace(config_dir, lib_dir, cx);
+                *broker_slot.borrow_mut() = Some(broker);
+                let (id_a, _, _) = open_visible_test_window(cx);
+                let (id_b, _, _) = open_visible_test_window(cx);
+                let t2 = cx
+                    .update_window(cx.global::<DesktopWorkspace>().hosts[&id_a].window, |_, window, cx| {
+                        add_home(id_a, None, false, false, window, cx).read(cx).tab
+                    })
+                    .unwrap();
+                win_a_slot.set(Some(id_a));
+                win_b_slot.set(Some(id_b));
+                tab2_slot.set(Some(t2));
+            }
+        });
+
+        let broker = broker_slot.borrow().clone().unwrap();
+        let win_a = win_a_slot.get().unwrap();
+        let win_b = win_b_slot.get().unwrap();
+        let tab2 = tab2_slot.get().unwrap();
+        assert!(broker.begin_update_restart(ref_core::settings::UpdateStatus::Restarting {
+            version: "1.0.1".into(),
+            notes: String::new(),
+        }));
+
+        handle.update(|cx| {
+            assert!(!tab_move::can_start_tab_move(cx));
+            tab_move::move_to_new_window(tab2, cx);
+            assert_eq!(cx.global::<DesktopWorkspace>().tabs.active_owner(tab2), Some(win_a));
+            assert_eq!(cx.global::<DesktopWorkspace>().tabs.window_count(), 2);
+
+            tab_move::move_to_existing_window(tab2, win_b, 0, cx);
+            assert_eq!(cx.global::<DesktopWorkspace>().tabs.active_owner(tab2), Some(win_a));
+        });
+
+        broker.fail_update_restart("aborted".into());
+        handle.update(|cx| {
+            assert!(tab_move::can_start_tab_move(cx));
+            tab_move::move_to_existing_window(tab2, win_b, 0, cx);
+            assert_eq!(cx.global::<DesktopWorkspace>().tabs.active_owner(tab2), Some(win_b));
+        });
+
+        broker.shutdown();
+        drop(handle);
     }
 }

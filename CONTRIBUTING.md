@@ -14,7 +14,8 @@ See the [development guide](docs/development.md) for setup, build commands and t
 
 ## Contributor license agreement
 
-MiRef is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE) and is also offered under paid commercial
+MiRef is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE) or the
+[PolyForm Internal Use License 1.0.0](LICENSE-INTERNAL-USE), at the user's choice, and is also offered under paid commercial
 licenses (request one at https://miref.e18.us/licence). So that both stay possible, every contribution needs this
 agreement. By opening a pull request you agree that:
 
@@ -22,7 +23,7 @@ agreement. By opening a pull request you agree that:
    licenses do not allow this.
 2. You keep the copyright in your contribution, and you grant Wayne (the MiRef maintainer) a perpetual, worldwide,
    non-exclusive, royalty-free, irrevocable license to use, copy, modify, distribute and sublicense it, under the
-   PolyForm Noncommercial License, under commercial licenses, or under any other terms.
+   PolyForm Noncommercial and PolyForm Internal Use licenses, under commercial licenses, or under any other terms.
 3. You grant the same parties a patent license for any of your patents that the contribution necessarily infringes.
 4. Your contribution is given as is, without warranty.
 
