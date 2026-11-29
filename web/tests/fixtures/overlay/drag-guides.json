@@ -1,0 +1,133 @@
+{
+  "cursor": "default",
+  "selectionBox": [
+    502.0,
+    194.4,
+    536.0,
+    314.0
+  ],
+  "topLabelLift": 0.0,
+  "contextMenuAt": null,
+  "parts": [
+    {
+      "kind": "rect",
+      "key": "drag-active",
+      "rect": [
+        500.5,
+        192.9,
+        539.0,
+        317.0
+      ],
+      "stroke": "#7c9cff",
+      "strokeWidth": 1.5,
+      "radius": 4.0,
+      "dashed": false
+    },
+    {
+      "kind": "rect",
+      "key": "drag-ghost-0",
+      "rect": [
+        454.0,
+        171.1,
+        536.0,
+        314.0
+      ],
+      "fill": "rgba(246, 235, 218, 0.02)",
+      "stroke": "rgba(246, 235, 218, 0.2)",
+      "strokeWidth": 1.0,
+      "radius": 4.0,
+      "dashed": true
+    },
+    {
+      "kind": "line",
+      "key": "drag-guide-v",
+      "from": [
+        502.0,
+        72.0
+      ],
+      "to": [
+        502.0,
+        728.0
+      ],
+      "color": "rgba(124, 156, 255, 0.561)",
+      "width": 1.0,
+      "dashed": false
+    },
+    {
+      "kind": "line",
+      "key": "drag-guide-h",
+      "from": [
+        48.0,
+        194.4
+      ],
+      "to": [
+        1232.0,
+        194.4
+      ],
+      "color": "rgba(124, 156, 255, 0.561)",
+      "width": 1.0,
+      "dashed": false
+    },
+    {
+      "kind": "line",
+      "key": "align-guide-0",
+      "from": [
+        1038.0,
+        131.1
+      ],
+      "to": [
+        1038.0,
+        524.1
+      ],
+      "color": "rgba(124, 156, 255, 0.561)",
+      "width": 1.0,
+      "dashed": false
+    },
+    {
+      "kind": "line",
+      "key": "align-guide-1",
+      "from": [
+        56.0,
+        508.4
+      ],
+      "to": [
+        1038.0,
+        508.4
+      ],
+      "color": "rgba(124, 156, 255, 0.561)",
+      "width": 1.0,
+      "dashed": false
+    },
+    {
+      "kind": "label",
+      "key": "drag-hud",
+      "at": [
+        770.0,
+        518.4
+      ],
+      "anchor": "topCenter",
+      "style": "hud",
+      "text": "X 784  Y 304",
+      "secondary": "Snap 24 px",
+      "bg": "rgba(28, 25, 22, 0.941)",
+      "border": "rgba(124, 156, 255, 0.341)",
+      "color": "#f6f1e9",
+      "opacity": 1.0
+    },
+    {
+      "kind": "label",
+      "key": "snap-pill",
+      "at": [
+        14.0,
+        54.0
+      ],
+      "anchor": "viewportBottomRight",
+      "style": "quietPill",
+      "text": "Snap to grid",
+      "bg": "rgba(31, 28, 25, 0.722)",
+      "border": "rgba(246, 235, 218, 0.059)",
+      "color": "#a1978b",
+      "opacity": 0.55
+    }
+  ]
+}

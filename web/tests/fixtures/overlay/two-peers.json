@@ -1,0 +1,119 @@
+{
+  "cursor": "default",
+  "selectionBox": null,
+  "topLabelLift": 0.0,
+  "contextMenuAt": null,
+  "parts": [
+    {
+      "kind": "rect",
+      "key": "peer-sel-0",
+      "rect": [
+        114.51613,
+        356.4613,
+        86.451614,
+        50.64516
+      ],
+      "stroke": "#67be94",
+      "strokeWidth": 1.5,
+      "radius": 4.0,
+      "dashed": false
+    },
+    {
+      "kind": "label",
+      "key": "peer-sel-tag-0",
+      "at": [
+        114.51613,
+        334.4613
+      ],
+      "anchor": "topLeft",
+      "style": "peerTag",
+      "text": "Ana Nguyen",
+      "bg": "#67be94",
+      "color": "#181512",
+      "opacity": 1.0
+    },
+    {
+      "kind": "rect",
+      "key": "peer-sel-1",
+      "rect": [
+        50.322582,
+        413.1226,
+        55.16129,
+        13.451612
+      ],
+      "stroke": "#df84a4",
+      "strokeWidth": 1.5,
+      "radius": 4.0,
+      "dashed": false
+    },
+    {
+      "kind": "label",
+      "key": "peer-sel-tag-1",
+      "at": [
+        50.322582,
+        391.1226
+      ],
+      "anchor": "topLeft",
+      "style": "peerTag",
+      "text": "Minh Le",
+      "bg": "#df84a4",
+      "color": "#181512",
+      "opacity": 1.0
+    },
+    {
+      "kind": "rect",
+      "key": "peer-sel-2",
+      "rect": [
+        103.22581,
+        351.5742,
+        26.838709,
+        18.580645
+      ],
+      "fill": "rgba(223, 132, 164, 0.118)",
+      "stroke": "#df84a4",
+      "strokeWidth": 1.0,
+      "radius": 4.0,
+      "dashed": false
+    },
+    {
+      "kind": "label",
+      "key": "peer-sel-tag-2",
+      "at": [
+        103.22581,
+        329.5742
+      ],
+      "anchor": "topLeft",
+      "style": "peerTag",
+      "text": "Minh Le",
+      "bg": "#df84a4",
+      "color": "#181512",
+      "opacity": 1.0
+    },
+    {
+      "kind": "cursor",
+      "key": "peer-cursor-0",
+      "at": [
+        118.70968,
+        367.5742
+      ],
+      "name": "Ana Nguyen",
+      "color": "#67be94",
+      "edge": "#171513",
+      "ink": "#181512",
+      "opacity": 1.0
+    },
+    {
+      "kind": "cursor",
+      "key": "peer-cursor-1",
+      "at": [
+        173.54839,
+        386.92905
+      ],
+      "name": "Minh Le",
+      "color": "#df84a4",
+      "edge": "#171513",
+      "ink": "#181512",
+      "opacity": 1.0
+    }
+  ]
+}

@@ -1,0 +1,246 @@
+//! Safe decoding of JS input values (pointer, wheel, keyboard, platform, `ui::Value`).
+//! Never panics on malformed or unexpected JS input.
+use ref_core::gesture::Button;
+use ref_core::{Platform, nav};
+
+/// Decode `StartOptions.platform` (`"mac" | "windows" | "linux"`).
+pub fn decode_platform(raw: &str) -> Platform {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "windows" | "win" => Platform::Windows,
+        "linux" => Platform::Linux,
+        _ => Platform::Mac,
+    }
+}
+
+/// Decode DOM `PointerEvent.button` (`0` = primary, `1` = middle, `2` = secondary, `3+` = aux).
+pub fn decode_button(button: i32) -> Button {
+    match button {
+        0 => Button::Left,
+        1 => Button::Middle,
+        2 => Button::Right,
+        _ => Button::Aux,
+    }
+}
+
+/// Decode DOM `PointerEvent.pressure` into the core's normalized `0.0..=1.0` reading.
+/// A missing/zero reading (mouse or a lifted pen) becomes `None`, so the core uses its `0.5` default.
+pub fn decode_pressure(pressure: f64) -> Option<f32> {
+    (pressure.is_finite() && pressure > 0.0).then(|| pressure.clamp(0.0, 1.0) as f32)
+}
+
+/// Decode modifier bitmask matching `ref_core::nav::{SHIFT, ALT, CTRL, CMD}`.
+pub fn decode_mods(mods: u32) -> (bool, bool, bool, bool) {
+    let bits = mods as u8;
+    (
+        bits & nav::SHIFT != 0,
+        bits & nav::ALT != 0,
+        bits & nav::CTRL != 0,
+        bits & nav::CMD != 0,
+    )
+}
+
+/// Character (Unicode scalar) offset of a UTF-16 offset into `text`, as the core counts text
+/// positions. An offset inside a surrogate pair or past the end rounds to the next character.
+pub fn utf16_to_chars(text: &str, utf16: usize) -> usize {
+    let mut units = 0;
+    for (chars, c) in text.chars().enumerate() {
+        if units >= utf16 {
+            return chars;
+        }
+        units += c.len_utf16();
+    }
+    text.chars().count()
+}
+
+/// UTF-16 offset (a DOM text area's selection) of a character offset into `text`, clamped to the end.
+pub fn chars_to_utf16(text: &str, chars: usize) -> usize {
+    text.chars().take(chars).map(char::len_utf16).sum()
+}
+
+/// Normalize DOM `KeyboardEvent.key` (with `code` fallback for dead/Alt-mangled keys)
+/// into the lowercase names expected by `ref_core::keys` and `ref_core::modes`.
+pub fn normalize_key(key: &str, code: &str) -> String {
+    match key {
+        " " => return "space".into(),
+        "Esc" | "Escape" => return "escape".into(),
+        "Return" | "Enter" => return "enter".into(),
+        "Del" | "Delete" => return "delete".into(),
+        _ => {}
+    }
+    let lower = key.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "space"
+            | "escape"
+            | "enter"
+            | "backspace"
+            | "delete"
+            | "tab"
+            | "arrowleft"
+            | "arrowright"
+            | "arrowup"
+            | "arrowdown"
+            | "pageup"
+            | "pagedown"
+            | "home"
+            | "end"
+            | "+"
+            | "-"
+            | "="
+            | "?"
+            | "/"
+            | "["
+            | "]"
+    ) {
+        return lower;
+    }
+    // Single ASCII alphanumeric character (e.g. "0", "f", "F" -> "f").
+    if lower.len() == 1 && lower.is_ascii() {
+        return lower;
+    }
+    // Fallback to physical `code` (useful when Option/Alt produces non-ASCII characters on macOS).
+    if let Some(letter) = code.strip_prefix("Key")
+        && letter.len() == 1
+    {
+        return letter.to_ascii_lowercase();
+    }
+    if let Some(digit) = code.strip_prefix("Digit")
+        && digit.len() == 1
+    {
+        return digit.to_owned();
+    }
+    match code {
+        "Space" => "space".into(),
+        "Equal" => "=".into(),
+        "Minus" => "-".into(),
+        "BracketLeft" => "[".into(),
+        "BracketRight" => "]".into(),
+        _ => lower,
+    }
+}
+
+/// Decode W8's `UiValue` encoding from a `JsValue`:
+/// - `null` / `undefined` -> `Value::Click`
+/// - `{ type: "doubleClick" }` -> `Value::DoubleClick`
+/// - `boolean` -> `Value::Bool(b)`
+/// - `string` -> `Value::Text(s)`
+/// - `number` (finite) -> `Value::Number(n)`
+/// - `[x, y]` (2 finite numbers) -> `Value::Point(x, y)`
+#[cfg(target_arch = "wasm32")]
+pub fn decode_ui_value(value: &wasm_bindgen::JsValue) -> Option<ref_core::ui::Value> {
+    use js_sys::{Array, Reflect};
+    use ref_core::ui::Value;
+    use wasm_bindgen::{JsCast, JsValue};
+
+    if value.is_null() || value.is_undefined() {
+        return Some(Value::Click);
+    }
+    if let Some(b) = value.as_bool() {
+        return Some(Value::Bool(b));
+    }
+    if let Some(s) = value.as_string() {
+        return Some(Value::Text(s));
+    }
+    if let Some(n) = value.as_f64() {
+        return n.is_finite().then_some(Value::Number(n));
+    }
+    if Array::is_array(value) {
+        let arr: &Array = value.unchecked_ref();
+        if arr.length() == 2 {
+            let x = arr.get(0).as_f64()?;
+            let y = arr.get(1).as_f64()?;
+            if x.is_finite() && y.is_finite() {
+                return Some(Value::Point(x as f32, y as f32));
+            }
+        }
+        return None;
+    }
+    if value.is_object() {
+        let kind = Reflect::get(value, &JsValue::from_str("type"))
+            .ok()
+            .and_then(|v| v.as_string());
+        if kind.as_deref() == Some("doubleClick") {
+            return Some(Value::DoubleClick);
+        }
+    }
+    None
+}
+
+/// Pure JSON mirror of `decode_ui_value` for native tests.
+#[cfg(test)]
+pub(crate) fn decode_ui_json(value: &serde_json::Value) -> Option<ref_core::ui::Value> {
+    use ref_core::ui::Value;
+    match value {
+        serde_json::Value::Null => Some(Value::Click),
+        serde_json::Value::Bool(b) => Some(Value::Bool(*b)),
+        serde_json::Value::String(s) => Some(Value::Text(s.clone())),
+        serde_json::Value::Number(n) => n.as_f64().filter(|x| x.is_finite()).map(Value::Number),
+        serde_json::Value::Array(arr) if arr.len() == 2 => {
+            let x = arr[0].as_f64()?;
+            let y = arr[1].as_f64()?;
+            (x.is_finite() && y.is_finite()).then_some(Value::Point(x as f32, y as f32))
+        }
+        serde_json::Value::Object(map)
+            if map.get("type").and_then(|v| v.as_str()) == Some("doubleClick") =>
+        {
+            Some(Value::DoubleClick)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ref_core::ui::Value;
+    use serde_json::json;
+
+    #[test]
+    fn decodes_all_w8_ui_values() {
+        assert_eq!(decode_ui_json(&json!(null)), Some(Value::Click));
+        assert_eq!(decode_ui_json(&json!({"type": "doubleClick"})), Some(Value::DoubleClick));
+        assert_eq!(decode_ui_json(&json!(true)), Some(Value::Bool(true)));
+        assert_eq!(decode_ui_json(&json!("hello")), Some(Value::Text("hello".into())));
+        assert_eq!(decode_ui_json(&json!(42.5)), Some(Value::Number(42.5)));
+        assert_eq!(decode_ui_json(&json!([0.25, 0.75])), Some(Value::Point(0.25, 0.75)));
+        assert_eq!(decode_ui_json(&json!({"type": "unknown"})), None);
+        assert_eq!(decode_ui_json(&json!([1.0])), None);
+    }
+
+    #[test]
+    fn decodes_pen_pressure_and_falls_back_for_missing_readings() {
+        assert!((decode_pressure(0.72).unwrap() - 0.72).abs() < 1e-6);
+        assert_eq!(decode_pressure(2.0), Some(1.0));
+        assert_eq!(decode_pressure(0.0), None);
+        assert_eq!(decode_pressure(-1.0), None);
+        assert_eq!(decode_pressure(f64::NAN), None);
+    }
+
+    #[test]
+    fn normalizes_dom_keys_and_mods() {
+        assert_eq!(normalize_key(" ", "Space"), "space");
+        assert_eq!(normalize_key("Escape", "Escape"), "escape");
+        assert_eq!(normalize_key("ArrowRight", "ArrowRight"), "arrowright");
+        assert_eq!(normalize_key("F", "KeyF"), "f");
+        assert_eq!(normalize_key("ƒ", "KeyF"), "f");
+        assert_eq!(normalize_key("0", "Digit0"), "0");
+        assert_eq!(decode_mods(nav::SHIFT as u32 | nav::CMD as u32), (true, false, false, true));
+    }
+
+    #[test]
+    fn utf16_offsets_map_to_core_characters_and_back() {
+        let text = "a😀é\nb";
+        // a(1) 😀(2 units) é(1) \n(1) b(1)
+        assert_eq!(utf16_to_chars(text, 0), 0);
+        assert_eq!(utf16_to_chars(text, 1), 1);
+        assert_eq!(utf16_to_chars(text, 3), 2);
+        assert_eq!(utf16_to_chars(text, 2), 2, "inside a surrogate pair rounds up");
+        assert_eq!(utf16_to_chars(text, 6), 5);
+        assert_eq!(utf16_to_chars(text, 99), 5);
+        for chars in 0..=5 {
+            assert_eq!(utf16_to_chars(text, chars_to_utf16(text, chars)), chars);
+        }
+        assert_eq!(chars_to_utf16(text, 2), 3);
+        assert_eq!(chars_to_utf16(text, 99), 6);
+    }
+}

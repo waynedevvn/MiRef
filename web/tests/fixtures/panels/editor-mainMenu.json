@@ -1,0 +1,314 @@
+{
+  "id": "menu",
+  "widget": {
+    "type": "stack",
+    "gap": 6.0
+  },
+  "children": [
+    {
+      "id": "menu:bar",
+      "widget": {
+        "type": "island",
+        "solid": true,
+        "gap": 2.0
+      },
+      "children": [
+        {
+          "id": "menu:top:file",
+          "widget": {
+            "type": "button",
+            "label": "File",
+            "icon": null,
+            "shortcut": null,
+            "selected": false,
+            "disabled": false,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        },
+        {
+          "id": "menu:top:edit",
+          "widget": {
+            "type": "button",
+            "label": "Edit",
+            "icon": null,
+            "shortcut": null,
+            "selected": false,
+            "disabled": false,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        },
+        {
+          "id": "menu:top:insert",
+          "widget": {
+            "type": "button",
+            "label": "Insert",
+            "icon": null,
+            "shortcut": null,
+            "selected": false,
+            "disabled": false,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        },
+        {
+          "id": "menu:top:object",
+          "widget": {
+            "type": "button",
+            "label": "Object",
+            "icon": null,
+            "shortcut": null,
+            "selected": true,
+            "disabled": false,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        },
+        {
+          "id": "menu:top:view",
+          "widget": {
+            "type": "button",
+            "label": "View",
+            "icon": null,
+            "shortcut": null,
+            "selected": false,
+            "disabled": false,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "menu:dropdown",
+      "widget": {
+        "type": "menu"
+      },
+      "children": [
+        {
+          "id": "menu:obj:properties",
+          "widget": {
+            "type": "button",
+            "label": "Properties",
+            "icon": "sliders.svg",
+            "shortcut": null,
+            "selected": false,
+            "disabled": true,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        },
+        {
+          "id": "menu:obj:edit",
+          "widget": {
+            "type": "button",
+            "label": "Edit component",
+            "icon": null,
+            "shortcut": "↵",
+            "selected": false,
+            "disabled": true,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        },
+        {
+          "id": "menu:obj:sep-1",
+          "widget": {
+            "type": "divider"
+          },
+          "children": []
+        },
+        {
+          "id": "menu:obj:group",
+          "widget": {
+            "type": "button",
+            "label": "Group",
+            "icon": null,
+            "shortcut": "⌘G",
+            "selected": false,
+            "disabled": true,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        },
+        {
+          "id": "menu:obj:ungroup",
+          "widget": {
+            "type": "button",
+            "label": "Ungroup",
+            "icon": null,
+            "shortcut": "⇧⌘G",
+            "selected": false,
+            "disabled": true,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        },
+        {
+          "id": "menu:obj:lock",
+          "widget": {
+            "type": "button",
+            "label": "Lock",
+            "icon": null,
+            "shortcut": "⌥L",
+            "selected": false,
+            "disabled": true,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        },
+        {
+          "id": "menu:obj:sep-2",
+          "widget": {
+            "type": "divider"
+          },
+          "children": []
+        },
+        {
+          "id": "menu:sub:object:arrange",
+          "widget": {
+            "type": "button",
+            "label": "Arrange & pack",
+            "icon": null,
+            "shortcut": ">",
+            "selected": false,
+            "disabled": false,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        },
+        {
+          "id": "menu:sub:object:align",
+          "widget": {
+            "type": "button",
+            "label": "Align & distribute",
+            "icon": null,
+            "shortcut": ">",
+            "selected": false,
+            "disabled": false,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        },
+        {
+          "id": "menu:sub:object:equal",
+          "widget": {
+            "type": "button",
+            "label": "Equal size",
+            "icon": null,
+            "shortcut": ">",
+            "selected": false,
+            "disabled": false,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        },
+        {
+          "id": "menu:sub:object:sort",
+          "widget": {
+            "type": "button",
+            "label": "Sort",
+            "icon": null,
+            "shortcut": ">",
+            "selected": false,
+            "disabled": false,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        },
+        {
+          "id": "menu:sub:object:image",
+          "widget": {
+            "type": "button",
+            "label": "Image & transform",
+            "icon": null,
+            "shortcut": ">",
+            "selected": false,
+            "disabled": true,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        },
+        {
+          "id": "menu:obj:sep-3",
+          "widget": {
+            "type": "divider"
+          },
+          "children": []
+        },
+        {
+          "id": "menu:obj:front",
+          "widget": {
+            "type": "button",
+            "label": "Bring to front",
+            "icon": null,
+            "shortcut": "⇧⌘]",
+            "selected": false,
+            "disabled": true,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        },
+        {
+          "id": "menu:obj:forward",
+          "widget": {
+            "type": "button",
+            "label": "Bring forward",
+            "icon": null,
+            "shortcut": "⌘]",
+            "selected": false,
+            "disabled": true,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        },
+        {
+          "id": "menu:obj:backward",
+          "widget": {
+            "type": "button",
+            "label": "Send backward",
+            "icon": null,
+            "shortcut": "⌘[",
+            "selected": false,
+            "disabled": true,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        },
+        {
+          "id": "menu:obj:back",
+          "widget": {
+            "type": "button",
+            "label": "Send to back",
+            "icon": null,
+            "shortcut": "⇧⌘[",
+            "selected": false,
+            "disabled": true,
+            "danger": false,
+            "swatch": null
+          },
+          "children": []
+        }
+      ]
+    }
+  ]
+}

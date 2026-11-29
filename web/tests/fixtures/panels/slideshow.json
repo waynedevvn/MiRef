@@ -1,0 +1,250 @@
+{
+  "id": "slideshow",
+  "widget": {
+    "type": "stack",
+    "gap": 0.0
+  },
+  "children": [
+    {
+      "id": "slideshow:exit",
+      "widget": {
+        "type": "actionButton",
+        "label": "Exit slideshow",
+        "icon": "close.svg",
+        "shortcut": "Esc",
+        "kind": "ghost",
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "slideshow:prev",
+      "widget": {
+        "type": "iconButton",
+        "icon": "chevron-left.svg",
+        "tooltip": "Previous (Left arrow)",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "slideshow:next",
+      "widget": {
+        "type": "iconButton",
+        "icon": "chevron-right.svg",
+        "tooltip": "Next (Right arrow)",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "slideshow:hud",
+      "widget": {
+        "type": "island",
+        "solid": false,
+        "gap": 10.0
+      },
+      "children": [
+        {
+          "id": "slideshow:play",
+          "widget": {
+            "type": "iconButton",
+            "icon": "play.svg",
+            "tooltip": "Play slideshow",
+            "selected": false,
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "slideshow:shuffle",
+          "widget": {
+            "type": "iconButton",
+            "icon": "shuffle.svg",
+            "tooltip": "Shuffle (no repeats until every image was shown)",
+            "selected": false,
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "slideshow:interval-cycle",
+          "widget": {
+            "type": "actionButton",
+            "label": "Timer off",
+            "icon": null,
+            "shortcut": null,
+            "kind": "ghost",
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "slideshow:sep-0",
+          "widget": {
+            "type": "divider"
+          },
+          "children": []
+        },
+        {
+          "id": "slideshow:counter",
+          "widget": {
+            "type": "text",
+            "text": "1 of 9",
+            "tone": "muted"
+          },
+          "children": []
+        },
+        {
+          "id": "slideshow:sep-1",
+          "widget": {
+            "type": "divider"
+          },
+          "children": []
+        },
+        {
+          "id": "slideshow:name",
+          "widget": {
+            "type": "text",
+            "text": "kraken_chest_sym.png",
+            "tone": "muted"
+          },
+          "children": []
+        },
+        {
+          "id": "slideshow:sep-2",
+          "widget": {
+            "type": "divider"
+          },
+          "children": []
+        },
+        {
+          "id": "slideshow:dots",
+          "widget": {
+            "type": "row",
+            "gap": 4.0
+          },
+          "children": [
+            {
+              "id": "slideshow:dot:0",
+              "widget": {
+                "type": "custom",
+                "kind": "slide-dot",
+                "data": "true"
+              },
+              "children": []
+            },
+            {
+              "id": "slideshow:dot:1",
+              "widget": {
+                "type": "custom",
+                "kind": "slide-dot",
+                "data": "false"
+              },
+              "children": []
+            },
+            {
+              "id": "slideshow:dot:2",
+              "widget": {
+                "type": "custom",
+                "kind": "slide-dot",
+                "data": "false"
+              },
+              "children": []
+            },
+            {
+              "id": "slideshow:dot:3",
+              "widget": {
+                "type": "custom",
+                "kind": "slide-dot",
+                "data": "false"
+              },
+              "children": []
+            },
+            {
+              "id": "slideshow:dot:4",
+              "widget": {
+                "type": "custom",
+                "kind": "slide-dot",
+                "data": "false"
+              },
+              "children": []
+            },
+            {
+              "id": "slideshow:dot:5",
+              "widget": {
+                "type": "custom",
+                "kind": "slide-dot",
+                "data": "false"
+              },
+              "children": []
+            },
+            {
+              "id": "slideshow:dot:6",
+              "widget": {
+                "type": "custom",
+                "kind": "slide-dot",
+                "data": "false"
+              },
+              "children": []
+            },
+            {
+              "id": "slideshow:dot:7",
+              "widget": {
+                "type": "custom",
+                "kind": "slide-dot",
+                "data": "false"
+              },
+              "children": []
+            },
+            {
+              "id": "slideshow:dot:8",
+              "widget": {
+                "type": "custom",
+                "kind": "slide-dot",
+                "data": "false"
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "slideshow:sep-3",
+          "widget": {
+            "type": "divider"
+          },
+          "children": []
+        },
+        {
+          "id": "slideshow:left-key",
+          "widget": {
+            "type": "kbd",
+            "keys": "←",
+            "boxed": true
+          },
+          "children": []
+        },
+        {
+          "id": "slideshow:right-key",
+          "widget": {
+            "type": "kbd",
+            "keys": "→",
+            "boxed": true
+          },
+          "children": []
+        },
+        {
+          "id": "slideshow:move",
+          "widget": {
+            "type": "text",
+            "text": "Move",
+            "tone": "muted"
+          },
+          "children": []
+        }
+      ]
+    }
+  ]
+}

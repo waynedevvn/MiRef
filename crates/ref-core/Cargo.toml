@@ -1,0 +1,40 @@
+[package]
+name = "ref-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ref-editor = { path = "../ref-editor" }
+ref-text = { path = "../ref-text" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ref-import = { path = "../ref-import" }
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+rsa = { version = "0.9", default-features = false, features = ["std", "sha2"] }
+sha2 = "0.10"
+base64 = "0.22"
+ref-pur = { path = "../ref-pur", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "qoi"] }
+blake3 = "1"
+md5 = "0.7"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+ref-keep = { path = "../ref-keep" }
+# Same Loro as ref-editor; only to read version vectors of kept entries (keep.rs, doc.rs).
+loro = "1.18"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ref-pur = { path = "../ref-pur" }
+
+[features]
+default = ["cpu-export"]
+# CPU rasterizer, PNG encoding, SVG/PureRef/bundle export (desktop). Disabled on wasm where Pixi renders PNGs.
+cpu-export = []
+# Accept local origins (`http://localhost/b/…`) and loopback `http://` relays from tickets in debug builds only.
+dev-links = []
+# Production web receives the same catalogs from a separate, compressed asset.
+external-locales = []
+
+[dev-dependencies]
+ref-model = { path = "../ref-model" }

@@ -1,0 +1,147 @@
+{
+  "id": "empty",
+  "widget": {
+    "type": "stack",
+    "gap": 24.0
+  },
+  "children": [
+    {
+      "id": "empty:stage",
+      "widget": {
+        "type": "stack",
+        "gap": 12.0
+      },
+      "children": [
+        {
+          "id": "empty:fan",
+          "widget": {
+            "type": "row",
+            "gap": 8.0
+          },
+          "children": [
+            {
+              "id": "empty:fan:1",
+              "widget": {
+                "type": "badge",
+                "label": "",
+                "tone": "neutral",
+                "icon": "import-media.svg",
+                "dot": false
+              },
+              "children": []
+            },
+            {
+              "id": "empty:fan:2",
+              "widget": {
+                "type": "badge",
+                "label": "",
+                "tone": "neutral",
+                "icon": "play.svg",
+                "dot": false
+              },
+              "children": []
+            },
+            {
+              "id": "empty:fan:3",
+              "widget": {
+                "type": "badge",
+                "label": "",
+                "tone": "neutral",
+                "icon": "tool-draw.svg",
+                "dot": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "empty:title",
+          "widget": {
+            "type": "text",
+            "text": "Every idea starts somewhere.",
+            "tone": "normal"
+          },
+          "children": []
+        },
+        {
+          "id": "empty:body",
+          "widget": {
+            "type": "text",
+            "text": "Drop images, GIFs or videos onto your board.\nAdd a link, sketch a thought, or paste from your clipboard.",
+            "tone": "muted"
+          },
+          "children": []
+        },
+        {
+          "id": "empty:actions",
+          "widget": {
+            "type": "row",
+            "gap": 10.0
+          },
+          "children": [
+            {
+              "id": "empty:import",
+              "widget": {
+                "type": "actionButton",
+                "label": "Import media",
+                "icon": "plus.svg",
+                "shortcut": null,
+                "kind": "gold",
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "empty:sample",
+              "widget": {
+                "type": "actionButton",
+                "label": "Try a sample board",
+                "icon": "chevron-right.svg",
+                "shortcut": null,
+                "kind": "surface",
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "empty:foot",
+          "widget": {
+            "type": "row",
+            "gap": 4.0
+          },
+          "children": [
+            {
+              "id": "empty:foot:pre",
+              "widget": {
+                "type": "text",
+                "text": "Your work saves automatically on this device. Press",
+                "tone": "muted"
+              },
+              "children": []
+            },
+            {
+              "id": "empty:foot:key",
+              "widget": {
+                "type": "kbd",
+                "keys": "?",
+                "boxed": true
+              },
+              "children": []
+            },
+            {
+              "id": "empty:foot:post",
+              "widget": {
+                "type": "text",
+                "text": "for shortcuts.",
+                "tone": "muted"
+              },
+              "children": []
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

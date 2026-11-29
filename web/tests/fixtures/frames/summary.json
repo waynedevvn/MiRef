@@ -1,0 +1,92 @@
+[
+  {
+    "file": "00-board-dark-fit-all.bin",
+    "name": "board-dark-fit-all",
+    "bytes": 9838,
+    "nodes": 50,
+    "images": 0,
+    "draws": 84,
+    "text_runs": 48
+  },
+  {
+    "file": "01-board-dark-fit-selected.bin",
+    "name": "board-dark-fit-selected",
+    "bytes": 752,
+    "nodes": 3,
+    "images": 0,
+    "draws": 14,
+    "text_runs": 0
+  },
+  {
+    "file": "02-board-dark-demo-all.bin",
+    "name": "board-dark-demo-all",
+    "bytes": 10140,
+    "nodes": 50,
+    "images": 0,
+    "draws": 93,
+    "text_runs": 48
+  },
+  {
+    "file": "03-board-light-fit-all.bin",
+    "name": "board-light-fit-all",
+    "bytes": 9838,
+    "nodes": 50,
+    "images": 0,
+    "draws": 84,
+    "text_runs": 48
+  },
+  {
+    "file": "04-board-light-fit-selected.bin",
+    "name": "board-light-fit-selected",
+    "bytes": 752,
+    "nodes": 3,
+    "images": 0,
+    "draws": 14,
+    "text_runs": 0
+  },
+  {
+    "file": "05-board-light-demo-all.bin",
+    "name": "board-light-demo-all",
+    "bytes": 10140,
+    "nodes": 50,
+    "images": 0,
+    "draws": 93,
+    "text_runs": 48
+  },
+  {
+    "file": "06-table.bin",
+    "name": "table",
+    "bytes": 9838,
+    "nodes": 50,
+    "images": 0,
+    "draws": 84,
+    "text_runs": 48
+  },
+  {
+    "file": "07-images-500-all.bin",
+    "name": "images-500-all",
+    "bytes": 96030,
+    "nodes": 504,
+    "images": 500,
+    "draws": 5,
+    "text_runs": 0
+  },
+  {
+    "file": "08-images-500-view.bin",
+    "name": "images-500-view",
+    "bytes": 450,
+    "nodes": 3,
+    "images": 0,
+    "draws": 5,
+    "text_runs": 0
+  },
+  {
+    "file": "09-empty.bin",
+    "name": "empty",
+    "bytes": 34,
+    "nodes": 0,
+    "images": 0,
+    "draws": 0,
+    "text_runs": 0
+  }
+]

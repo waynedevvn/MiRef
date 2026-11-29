@@ -1,0 +1,137 @@
+/* MiRef Web — Studio design tokens (defaults matching crates/ref-core/src/theme.rs).
+ * App.themeCss() overrides these at runtime on :root.
+ * No third-party font imports (spec 6.6). */
+
+:root {
+  color-scheme: dark;
+
+  /* Deep warm graphite & stone surfaces */
+  --graphite-void: #171513;
+  --graphite-grid: rgba(244, 232, 214, 0.036);
+  --island-bg: rgba(35, 32, 29, 0.94);
+  --island-quiet-bg: rgba(31, 28, 25, 0.86);
+  --island-quiet-line: rgba(246, 235, 218, 0.085);
+  --island-solid: #23201d;
+  --island-solid-float: rgba(35, 32, 29, 0.96);
+  --island-raised: #2d2925;
+  --island-hover: #35302b;
+  --menu-bg: rgba(35, 32, 29, 0.97);
+  --well-bg: #1b1917;
+  --scrim: rgba(14, 12, 10, 0.66);
+
+  /* Warm ivory hairlines & soft layered shadows */
+  --line: rgba(246, 235, 218, 0.095);
+  --line-strong: rgba(246, 235, 218, 0.17);
+  --line-soft: rgba(246, 235, 218, 0.06);
+  --spec-top: inset 0 1px 0 rgba(255, 245, 230, 0.06);
+  --shadow-island: 0 10px 30px rgba(8, 6, 4, 0.46), 0 1px 2px rgba(8, 6, 4, 0.4);
+  --shadow-dialog: 0 32px 84px rgba(6, 5, 4, 0.72), 0 2px 12px rgba(6, 5, 4, 0.48);
+  --shadow-popover: 0 16px 38px rgba(6, 5, 4, 0.62);
+
+  /* Warm alabaster & stone inks */
+  --ink-strong: #f6f1e9;
+  --ink: #dfd7cb;
+  --muted: #a1978b;
+  --subtle: #736b61;
+  --avatar-ink: #181512;
+
+  /* Accent family (theme.rs default dark accent) */
+  --accent: #7c9cff;
+  --accent-hover: #9bb4ff;
+  --accent-soft: rgba(124, 156, 255, 0.16);
+  --accent-soft-hover: rgba(124, 156, 255, 0.24);
+  --accent-border: rgba(124, 156, 255, 0.34);
+  --accent-ink: #19283e;
+  --accent-focus-ring: rgba(124, 156, 255, 0.22);
+
+  /* Legacy gold aliases */
+  --gold: var(--accent);
+  --gold-hover: var(--accent-hover);
+  --gold-soft: var(--accent-soft);
+  --gold-border: var(--accent-border);
+  --gold-ink: var(--accent-ink);
+
+  /* Semantic studio pigments */
+  --live: #69be93;
+  --live-soft: rgba(105, 190, 147, 0.14);
+  --live-border: rgba(105, 190, 147, 0.3);
+  --warn: #e0a952;
+  --warn-soft: rgba(224, 169, 82, 0.14);
+  --warn-border: rgba(224, 169, 82, 0.34);
+  --danger: #d96b68;
+  --danger-bg: rgba(217, 107, 104, 0.13);
+  --danger-border: rgba(217, 107, 104, 0.36);
+
+  /* Peer presence */
+  --peer-0: #c8b698;
+  --peer-1: #67be94;
+  --peer-2: #df84a4;
+  --peer-3: #b098dc;
+  --peer-4: #dca74e;
+
+  --presence-offline: #5b544c;
+  --presence-ring: #1c1917;
+  --slider-track-bg: rgba(246, 235, 218, 0.12);
+  --kbd-box-bg: rgba(246, 235, 218, 0.04);
+  --swatch-border: rgba(255, 255, 255, 0.16);
+
+  /* Typography */
+  --font-sans: "Plus Jakarta Sans", "Avenir Next", "Century Gothic", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 13px;
+  --text-md: 15px;
+  --text-lg: 22px;
+
+  /* Control heights & border radii */
+  --ctl-h: 30px;
+  --ctl-sm: 26px;
+  --r-xs: 6px;
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-pill: 999px;
+
+  /* Safe-area insets (overridable in tests) */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+
+  --opacity-disabled: 0.42;
+  --opacity-pressed: 0.85;
+
+  /* Line popover: a 72px stroke column plus the name, value and check gutters. */
+  --line-popover-w: 260px;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --graphite-void: #f3f1ed;
+  --island-bg: rgba(252, 250, 247, 0.94);
+  --island-quiet-bg: rgba(250, 248, 244, 0.9);
+  --island-quiet-line: rgba(24, 21, 18, 0.1);
+  --island-solid: #fcfaf7;
+  --island-solid-float: rgba(252, 250, 247, 0.97);
+  --island-raised: #f0ece5;
+  --island-hover: #e6e0d6;
+  --menu-bg: rgba(252, 250, 247, 0.98);
+  --well-bg: #ebe6de;
+  --scrim: rgba(24, 21, 18, 0.42);
+  --line: rgba(24, 21, 18, 0.1);
+  --line-strong: rgba(24, 21, 18, 0.18);
+  --line-soft: rgba(24, 21, 18, 0.06);
+  --spec-top: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+  --shadow-island: 0 8px 24px rgba(24, 21, 18, 0.12), 0 1px 2px rgba(24, 21, 18, 0.08);
+  --shadow-dialog: 0 24px 64px rgba(24, 21, 18, 0.22), 0 2px 10px rgba(24, 21, 18, 0.1);
+  --shadow-popover: 0 12px 30px rgba(24, 21, 18, 0.16);
+  --ink-strong: #1b1815;
+  --ink: #342f2a;
+  --muted: #6c645b;
+  --subtle: #8c8378;
+  --slider-track-bg: rgba(24, 21, 18, 0.14);
+  --kbd-box-bg: rgba(24, 21, 18, 0.05);
+  --presence-ring: #fcfaf7;
+}

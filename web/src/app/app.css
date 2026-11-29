@@ -1,0 +1,55 @@
+/* The viewer layer: the canvas fills the viewport, panels (W8) float above it. No text here. */
+.miref-viewer {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  z-index: 10;
+  background: var(--graphite-void, #16171a);
+  overscroll-behavior: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.miref-canvas { position: absolute; inset: 0; touch-action: none; }
+.miref-canvas > canvas { width: 100%; height: 100%; }
+
+/* Full-screen image without the Fullscreen API (iPhone Safari): cover the visual viewport. */
+.miref-viewer[data-fullscreen='layer'] { inset: 0 0 auto 0; height: var(--miref-vvh, 100dvh); z-index: 1000; }
+
+/* Before the board paints: a quiet spinner while the core connects. */
+.miref-spinner {
+  display: none;
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 28px;
+  height: 28px;
+  margin: -14px 0 0 -14px;
+  border-radius: 50%;
+  border: 3px solid var(--muted, #8b9099);
+  border-right-color: transparent;
+  opacity: 0.7;
+  animation: miref-spin 0.8s linear infinite;
+  pointer-events: none;
+}
+.miref-viewer[data-painted='false'][data-state='connecting'] .miref-spinner { display: block; }
+
+/* Offline (cached copy) or nobody online: a strip at the top edge; the words are the core's (top bar, share). */
+.miref-banner {
+  display: none;
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: calc(3px + env(safe-area-inset-top, 0px));
+  background: var(--warn, #d9a441);
+  z-index: 25;
+  pointer-events: none;
+}
+.miref-viewer[data-state='offline'] .miref-banner { display: block; }
+.miref-viewer[data-state='connecting'][data-painted='true'] .miref-banner { display: block; opacity: 0.5; }
+
+/* Denied or expired: the board stays behind the core's message, dimmed. */
+.miref-viewer[data-state='denied'] .miref-canvas { opacity: 0.35; filter: grayscale(1); }
+
+@keyframes miref-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .miref-spinner { animation: none; } }

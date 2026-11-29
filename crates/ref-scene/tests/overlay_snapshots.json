@@ -1,0 +1,759 @@
+{
+  "context-menu": {
+    "cursor": "default",
+    "selectionBox": [
+      454.0,
+      171.1,
+      536.0,
+      314.0
+    ],
+    "topLabelLift": 25.0,
+    "contextMenuAt": [
+      520.0,
+      310.0
+    ],
+    "parts": [
+      {
+        "kind": "label",
+        "key": "sel-dims",
+        "at": [
+          980.0,
+          475.1
+        ],
+        "anchor": "bottomRight",
+        "style": "badge",
+        "text": "838 × 491",
+        "bg": "rgba(24, 21, 18, 0.839)",
+        "border": "rgba(124, 156, 255, 0.341)",
+        "color": "#7c9cff",
+        "opacity": 1.0
+      }
+    ]
+  },
+  "crop": {
+    "cursor": "default",
+    "selectionBox": [
+      196.0,
+      187.1,
+      536.0,
+      314.0
+    ],
+    "topLabelLift": 25.0,
+    "contextMenuAt": null,
+    "parts": [
+      {
+        "kind": "rect",
+        "key": "crop-dim-0",
+        "rect": [
+          98.545456,
+          145.91968,
+          725.49493,
+          41.18033
+        ],
+        "fill": "rgba(23, 21, 19, 0.651)",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "rect",
+        "key": "crop-dim-1",
+        "rect": [
+          98.545456,
+          501.1,
+          725.49493,
+          48.90164
+        ],
+        "fill": "rgba(23, 21, 19, 0.651)",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "rect",
+        "key": "crop-dim-2",
+        "rect": [
+          98.545456,
+          187.1,
+          97.454544,
+          314.0
+        ],
+        "fill": "rgba(23, 21, 19, 0.651)",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "rect",
+        "key": "crop-dim-3",
+        "rect": [
+          732.0,
+          187.1,
+          92.040405,
+          314.0
+        ],
+        "fill": "rgba(23, 21, 19, 0.651)",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "rect",
+        "key": "crop-frame",
+        "rect": [
+          196.0,
+          187.1,
+          536.0,
+          314.0
+        ],
+        "stroke": "#7c9cff",
+        "strokeWidth": 1.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "line",
+        "key": "crop-third-v0",
+        "from": [
+          374.6667,
+          187.1
+        ],
+        "to": [
+          374.6667,
+          501.1
+        ],
+        "color": "rgba(255, 255, 255, 0.239)",
+        "width": 1.0,
+        "dashed": false
+      },
+      {
+        "kind": "line",
+        "key": "crop-third-h0",
+        "from": [
+          196.0,
+          291.76666
+        ],
+        "to": [
+          732.0,
+          291.76666
+        ],
+        "color": "rgba(255, 255, 255, 0.239)",
+        "width": 1.0,
+        "dashed": false
+      },
+      {
+        "kind": "line",
+        "key": "crop-third-v1",
+        "from": [
+          553.3334,
+          187.1
+        ],
+        "to": [
+          553.3334,
+          501.1
+        ],
+        "color": "rgba(255, 255, 255, 0.239)",
+        "width": 1.0,
+        "dashed": false
+      },
+      {
+        "kind": "line",
+        "key": "crop-third-h1",
+        "from": [
+          196.0,
+          396.43335
+        ],
+        "to": [
+          732.0,
+          396.43335
+        ],
+        "color": "rgba(255, 255, 255, 0.239)",
+        "width": 1.0,
+        "dashed": false
+      },
+      {
+        "kind": "rect",
+        "key": "crop-corner-0",
+        "rect": [
+          196.0,
+          187.1,
+          14.0,
+          3.0
+        ],
+        "fill": "#7c9cff",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "rect",
+        "key": "crop-corner-1",
+        "rect": [
+          196.0,
+          187.1,
+          3.0,
+          14.0
+        ],
+        "fill": "#7c9cff",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "rect",
+        "key": "crop-corner-2",
+        "rect": [
+          718.0,
+          187.1,
+          14.0,
+          3.0
+        ],
+        "fill": "#7c9cff",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "rect",
+        "key": "crop-corner-3",
+        "rect": [
+          732.0,
+          187.1,
+          3.0,
+          14.0
+        ],
+        "fill": "#7c9cff",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "rect",
+        "key": "crop-corner-4",
+        "rect": [
+          718.0,
+          501.1,
+          14.0,
+          3.0
+        ],
+        "fill": "#7c9cff",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "rect",
+        "key": "crop-corner-5",
+        "rect": [
+          732.0,
+          487.1,
+          3.0,
+          14.0
+        ],
+        "fill": "#7c9cff",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "rect",
+        "key": "crop-corner-6",
+        "rect": [
+          196.0,
+          501.1,
+          14.0,
+          3.0
+        ],
+        "fill": "#7c9cff",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "rect",
+        "key": "crop-corner-7",
+        "rect": [
+          196.0,
+          487.1,
+          3.0,
+          14.0
+        ],
+        "fill": "#7c9cff",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "rect",
+        "key": "crop-edge-0",
+        "rect": [
+          448.0,
+          187.1,
+          32.0,
+          3.0
+        ],
+        "fill": "#7c9cff",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "rect",
+        "key": "crop-edge-1",
+        "rect": [
+          448.0,
+          501.1,
+          32.0,
+          3.0
+        ],
+        "fill": "#7c9cff",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "rect",
+        "key": "crop-edge-2",
+        "rect": [
+          196.0,
+          328.1,
+          3.0,
+          32.0
+        ],
+        "fill": "#7c9cff",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "rect",
+        "key": "crop-edge-3",
+        "rect": [
+          732.0,
+          328.1,
+          3.0,
+          32.0
+        ],
+        "fill": "#7c9cff",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "label",
+        "key": "crop-badge",
+        "at": [
+          464.0,
+          513.1
+        ],
+        "anchor": "topCenter",
+        "style": "badge",
+        "text": "528 × 325 px",
+        "bg": "rgba(24, 21, 18, 0.839)",
+        "color": "#7c9cff",
+        "opacity": 1.0
+      }
+    ]
+  },
+  "drag-guides": {
+    "cursor": "default",
+    "selectionBox": [
+      502.0,
+      194.4,
+      536.0,
+      314.0
+    ],
+    "topLabelLift": 0.0,
+    "contextMenuAt": null,
+    "parts": [
+      {
+        "kind": "rect",
+        "key": "drag-active",
+        "rect": [
+          500.5,
+          192.9,
+          539.0,
+          317.0
+        ],
+        "stroke": "#7c9cff",
+        "strokeWidth": 1.5,
+        "radius": 4.0,
+        "dashed": false
+      },
+      {
+        "kind": "rect",
+        "key": "drag-ghost-0",
+        "rect": [
+          454.0,
+          171.1,
+          536.0,
+          314.0
+        ],
+        "fill": "rgba(246, 235, 218, 0.02)",
+        "stroke": "rgba(246, 235, 218, 0.2)",
+        "strokeWidth": 1.0,
+        "radius": 4.0,
+        "dashed": true
+      },
+      {
+        "kind": "line",
+        "key": "drag-guide-v",
+        "from": [
+          502.0,
+          72.0
+        ],
+        "to": [
+          502.0,
+          728.0
+        ],
+        "color": "rgba(124, 156, 255, 0.561)",
+        "width": 1.0,
+        "dashed": false
+      },
+      {
+        "kind": "line",
+        "key": "drag-guide-h",
+        "from": [
+          48.0,
+          194.4
+        ],
+        "to": [
+          1232.0,
+          194.4
+        ],
+        "color": "rgba(124, 156, 255, 0.561)",
+        "width": 1.0,
+        "dashed": false
+      },
+      {
+        "kind": "line",
+        "key": "align-guide-0",
+        "from": [
+          1038.0,
+          131.1
+        ],
+        "to": [
+          1038.0,
+          524.1
+        ],
+        "color": "rgba(124, 156, 255, 0.561)",
+        "width": 1.0,
+        "dashed": false
+      },
+      {
+        "kind": "line",
+        "key": "align-guide-1",
+        "from": [
+          56.0,
+          508.4
+        ],
+        "to": [
+          1038.0,
+          508.4
+        ],
+        "color": "rgba(124, 156, 255, 0.561)",
+        "width": 1.0,
+        "dashed": false
+      },
+      {
+        "kind": "label",
+        "key": "drag-hud",
+        "at": [
+          770.0,
+          518.4
+        ],
+        "anchor": "topCenter",
+        "style": "hud",
+        "text": "X 784  Y 304",
+        "secondary": "Snap 24 px",
+        "bg": "rgba(28, 25, 22, 0.941)",
+        "border": "rgba(124, 156, 255, 0.341)",
+        "color": "#f6f1e9",
+        "opacity": 1.0
+      },
+      {
+        "kind": "label",
+        "key": "snap-pill",
+        "at": [
+          14.0,
+          54.0
+        ],
+        "anchor": "viewportBottomRight",
+        "style": "quietPill",
+        "text": "Snap to grid",
+        "bg": "rgba(31, 28, 25, 0.722)",
+        "border": "rgba(246, 235, 218, 0.059)",
+        "color": "#a1978b",
+        "opacity": 0.55
+      }
+    ]
+  },
+  "rotate": {
+    "cursor": "rotate-30",
+    "selectionBox": [
+      412.82443,
+      72.94513,
+      618.3511,
+      510.30975
+    ],
+    "topLabelLift": 0.0,
+    "contextMenuAt": null,
+    "parts": [
+      {
+        "kind": "label",
+        "key": "rotate-hud",
+        "at": [
+          722.0,
+          18.945131
+        ],
+        "anchor": "topCenter",
+        "style": "hud",
+        "text": "25°",
+        "secondary": "Shift snap 15°",
+        "bg": "rgba(28, 25, 22, 0.941)",
+        "border": "rgba(124, 156, 255, 0.341)",
+        "color": "#7c9cff",
+        "opacity": 1.0
+      },
+      {
+        "kind": "label",
+        "key": "sel-dims",
+        "at": [
+          1021.17554,
+          573.2549
+        ],
+        "anchor": "bottomRight",
+        "style": "badge",
+        "text": "838 × 491",
+        "bg": "rgba(24, 21, 18, 0.839)",
+        "border": "rgba(124, 156, 255, 0.341)",
+        "color": "#7c9cff",
+        "opacity": 1.0
+      }
+    ]
+  },
+  "text-caret": {
+    "cursor": "default",
+    "selectionBox": [
+      56.0,
+      522.4,
+      342.0,
+      83.400024
+    ],
+    "topLabelLift": 0.0,
+    "contextMenuAt": null,
+    "parts": [
+      {
+        "kind": "caret",
+        "key": "caret",
+        "rect": [
+          144.97803,
+          575.55457,
+          1.5,
+          11.5
+        ],
+        "color": "#1a140c",
+        "collapsed": true
+      }
+    ]
+  },
+  "text-edit": {
+    "cursor": "default",
+    "selectionBox": [
+      56.0,
+      522.4,
+      342.0,
+      83.400024
+    ],
+    "topLabelLift": 0.0,
+    "contextMenuAt": null,
+    "parts": [
+      {
+        "kind": "rect",
+        "key": "text-sel-0",
+        "rect": [
+          149.50708,
+          558.7645,
+          77.91699,
+          11.5
+        ],
+        "fill": "rgba(124, 156, 255, 0.161)",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false
+      },
+      {
+        "kind": "caret",
+        "key": "caret",
+        "rect": [
+          226.67407,
+          558.7645,
+          1.5,
+          11.5
+        ],
+        "color": "#1a140c",
+        "collapsed": false
+      }
+    ]
+  },
+  "text-edit-rotated": {
+    "cursor": "default",
+    "selectionBox": [
+      90.718216,
+      576.93134,
+      527.9386,
+      380.04144
+    ],
+    "topLabelLift": 0.0,
+    "contextMenuAt": null,
+    "parts": [
+      {
+        "kind": "rect",
+        "key": "text-sel-0",
+        "rect": [
+          241.34755,
+          728.4236,
+          121.7453,
+          17.96875
+        ],
+        "fill": "rgba(124, 156, 255, 0.161)",
+        "strokeWidth": 0.0,
+        "radius": 0.0,
+        "dashed": false,
+        "angle": 0.5235988
+      },
+      {
+        "kind": "caret",
+        "key": "caret",
+        "rect": [
+          354.18747,
+          758.8599,
+          1.5,
+          17.96875
+        ],
+        "color": "#1a140c",
+        "collapsed": false,
+        "angle": 0.5235988
+      }
+    ]
+  },
+  "two-peers": {
+    "cursor": "default",
+    "selectionBox": null,
+    "topLabelLift": 0.0,
+    "contextMenuAt": null,
+    "parts": [
+      {
+        "kind": "rect",
+        "key": "peer-sel-0",
+        "rect": [
+          114.51613,
+          356.4613,
+          86.451614,
+          50.64516
+        ],
+        "stroke": "#67be94",
+        "strokeWidth": 1.5,
+        "radius": 4.0,
+        "dashed": false
+      },
+      {
+        "kind": "label",
+        "key": "peer-sel-tag-0",
+        "at": [
+          114.51613,
+          334.4613
+        ],
+        "anchor": "topLeft",
+        "style": "peerTag",
+        "text": "Ana Nguyen",
+        "bg": "#67be94",
+        "color": "#181512",
+        "opacity": 1.0
+      },
+      {
+        "kind": "rect",
+        "key": "peer-sel-1",
+        "rect": [
+          50.322582,
+          413.1226,
+          55.16129,
+          13.451612
+        ],
+        "stroke": "#df84a4",
+        "strokeWidth": 1.5,
+        "radius": 4.0,
+        "dashed": false
+      },
+      {
+        "kind": "label",
+        "key": "peer-sel-tag-1",
+        "at": [
+          50.322582,
+          391.1226
+        ],
+        "anchor": "topLeft",
+        "style": "peerTag",
+        "text": "Minh Le",
+        "bg": "#df84a4",
+        "color": "#181512",
+        "opacity": 1.0
+      },
+      {
+        "kind": "rect",
+        "key": "peer-sel-2",
+        "rect": [
+          103.22581,
+          351.5742,
+          26.838709,
+          18.580645
+        ],
+        "fill": "rgba(223, 132, 164, 0.118)",
+        "stroke": "#df84a4",
+        "strokeWidth": 1.0,
+        "radius": 4.0,
+        "dashed": false
+      },
+      {
+        "kind": "label",
+        "key": "peer-sel-tag-2",
+        "at": [
+          103.22581,
+          329.5742
+        ],
+        "anchor": "topLeft",
+        "style": "peerTag",
+        "text": "Minh Le",
+        "bg": "#df84a4",
+        "color": "#181512",
+        "opacity": 1.0
+      },
+      {
+        "kind": "cursor",
+        "key": "peer-cursor-0",
+        "at": [
+          118.70968,
+          367.5742
+        ],
+        "name": "Ana Nguyen",
+        "color": "#67be94",
+        "edge": "#171513",
+        "ink": "#181512",
+        "opacity": 1.0
+      },
+      {
+        "kind": "cursor",
+        "key": "peer-cursor-1",
+        "at": [
+          173.54839,
+          386.92905
+        ],
+        "name": "Minh Le",
+        "color": "#df84a4",
+        "edge": "#171513",
+        "ink": "#181512",
+        "opacity": 1.0
+      }
+    ]
+  }
+}

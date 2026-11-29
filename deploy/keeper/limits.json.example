@@ -1,0 +1,8 @@
+{
+  "max_boards_per_founder": 20,
+  "storage_alert_1_bytes": 85899345920,
+  "storage_alert_2_bytes": 107374182400,
+  "storage_stop_bytes": 118111600640,
+  "min_disk_free_bytes": 21474836480,
+  "monthly_traffic_bytes": 8796093022208
+}

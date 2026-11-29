@@ -1,0 +1,3721 @@
+//! `miref-web`: WebAssembly glue implementing the `App` contract of `web/src/api.ts`.
+//!
+//! Runs `ref-core`, `ref-scene`, `ref-sync` (relay-only, `BlobPolicy::Visible`, serving blobs only
+//! as an editor) and `ref-text` on the browser main thread with zero feature logic in TypeScript.
+pub mod device;
+pub mod host;
+pub mod input;
+pub mod media;
+pub mod store;
+pub mod sync_bridge;
+pub mod theme_css;
+
+use crate::device::WebDevice;
+use crate::host::{HostPort, ParsedStartOptions};
+use crate::input::{chars_to_utf16, decode_button, decode_mods, decode_pressure, normalize_key, utf16_to_chars};
+use crate::store::{MemStore, StoreState};
+use crate::sync_bridge::{NetAction, ServeScope, SyncBridge};
+use ref_core::action::Action;
+use ref_core::gesture::{Pointer, Wheel};
+use ref_core::keys::Chord;
+use ref_core::ui::{Panel, Value as UiValue};
+use ref_core::drop::{DropFile, DropItem, DropPayload, PreparedDropFile, PreparedDropPayload};
+use ref_core::{Capabilities, Core, Effect, Event, net};
+
+/// Phone breakpoint of the web shell (`web/src/ui/PanelHost.svelte` `isPhone`, keep both equal): narrower than
+/// 600 px, or a phone on its side (lower than 500 px and narrower than a desktop window). The core then builds its
+/// compact phone panels (spec 2026-11-22).
+pub fn compact_layout(width: f64, height: f64) -> bool {
+    width < 600.0 || (height < 500.0 && width < 1024.0)
+}
+use ref_scene::{ModeKey, SceneBuilder, mode_key};
+use serde::Serialize;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+/// Panels a viewer shell draws (spec 6.3); `overlay` carries the focus-mode exit button.
+const VIEWER_PANELS: [Panel; 10] = [
+    Panel::TopBar,
+    Panel::Camera,
+    Panel::Pages,
+    Panel::Minimap,
+    Panel::Toasts,
+    Panel::Share,
+    Panel::Slideshow,
+    Panel::Player,
+    Panel::Empty,
+    Panel::Overlay,
+];
+
+/// Panels an editor shell draws (spec 6.2). Not in step 2: library, versions, LAN, gallery,
+/// shortcuts, about, comments and tables.
+const EDITOR_PANELS: [Panel; 19] = [
+    Panel::TopBar,
+    Panel::Dock,
+    Panel::Selection,
+    Panel::ContextMenu,
+    Panel::Properties,
+    Panel::Layers,
+    Panel::MainMenu,
+    Panel::Settings,
+    Panel::ImportMedia,
+    Panel::ImportProgress,
+    Panel::Camera,
+    Panel::Pages,
+    Panel::Minimap,
+    Panel::Toasts,
+    Panel::Share,
+    Panel::Slideshow,
+    Panel::Player,
+    Panel::Empty,
+    Panel::Overlay,
+];
+
+/// Shell effects returned by `App.takeEffects()`, matching `ShellEffect` in `web/src/api.ts`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ShellEffect {
+    OpenUrl { url: String },
+    Copy { text: String },
+    Fullscreen { on: bool },
+    WakeLock { on: bool },
+    Title { text: String },
+    /// `Effect::Media`: playback state for one GIF/video item (the `<video>` pool applies it).
+    Media {
+        id: String,
+        /// Blob hash of the item's media (the `<video>` pool is keyed by asset; TS never reads the document).
+        asset: Option<String>,
+        playing: bool,
+        time: f64,
+        seek: Option<f64>,
+        looping: bool,
+        muted: bool,
+        volume: f64,
+        speed: f64,
+    },
+    /// `Effect::BeginEdit`: open the hidden text area on `text` with this selection (UTF-16 offsets).
+    BeginEdit {
+        id: String,
+        text: String,
+        #[serde(rename = "selStart")]
+        sel_start: usize,
+        #[serde(rename = "selEnd")]
+        sel_end: usize,
+    },
+    /// The core moved the caret or selection (UTF-16 offsets into the text area's value).
+    TextSelection { start: usize, end: usize },
+    EndEdit,
+    PickFile { purpose: String, extensions: Vec<String>, multiple: bool },
+    ReadClipboard,
+    Fetch { url: String, purpose: String },
+    FocusUi { id: Option<String> },
+    /// `Effect::CopyRich`: ONE clipboard item with the MiRef text and/or a Pixi-rendered PNG.
+    CopyRich {
+        text: String,
+        /// Selection render for the live Pixi renderer; `None` copies text only.
+        render: Option<PngRender>,
+    },
+    /// `Effect::CopyImage`: put one PNG on the clipboard, with no MiRef text payload.
+    CopyImage { png: Vec<u8> },
+    /// `Effect::RenderPng`: render the selection on the live Pixi renderer and download as PNG.
+    RenderPng { name: String, render: PngRender },
+    /// `Effect::SaveFile`: offer the bytes to the browser as one download.
+    Download { name: String, bytes: Vec<u8> },
+    /// `Effect::SaveFiles`: download each file (web has no folder picker and no zip dependency).
+    DownloadFiles { files: Vec<(String, Vec<u8>)> },
+}
+
+/// World-space selection render request for the web shell's PixiJS renderer.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PngRender {
+    /// World-space rectangle `[x, y, width, height]` to render.
+    pub rect: [f64; 4],
+    /// Output pixel scale factor (pixels per world unit).
+    pub scale: f64,
+    /// Scene body node IDs (`WORLD` children) to draw, or empty to draw every visible board item.
+    pub node_ids: Vec<u32>,
+}
+
+/// `App.pending()`: whether local edits or own blobs have not reached a peer yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Pending {
+    pub unsent: bool,
+    /// Hashes of blobs added here that no peer has confirmed (the shell pins them in its store).
+    pub uploads: Vec<String>,
+}
+
+/// What `App.drop()` carries (`DropPayload` of `web/src/api.ts`), decoded from JS.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WebDrop {
+    pub files: Vec<(String, Vec<u8>)>,
+    /// Files prepared off-thread by the media worker and already stored in IndexedDB (`BlobStore`).
+    pub prepared_files: Vec<(String, ref_core::library::PrimedMedia)>,
+    pub urls: Vec<String>,
+    pub html: Option<String>,
+    pub text: Option<String>,
+    pub at: Option<[f64; 2]>,
+    pub from_paste: bool,
+}
+
+/// Result of [`prepare_media`] for the media worker (`prepareMedia` of `web/src/api.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedMedia {
+    pub hash: String,
+    pub mime: String,
+    pub width: f64,
+    pub height: f64,
+    pub dhash: Option<u64>,
+}
+
+/// Hash, type, size and perceptual hash of a media file, off the main thread and with no `Core`
+/// (spec 6.5): the same functions the core runs in `library::store_blob`.
+pub fn prepare_media(bytes: &[u8]) -> PreparedMedia {
+    let (mime, width, height) = ref_core::library::sniff_mime_and_dims(bytes);
+    PreparedMedia {
+        hash: blake3::hash(bytes).to_hex().to_string(),
+        mime,
+        width,
+        height,
+        dhash: ref_core::dedup::dhash_from_bytes(bytes),
+    }
+}
+
+/// Tab title when there is no board title to show (untitled board, waiting for access).
+const APP_NAME: &str = "MiRef";
+/// Shortest gap between two `send_now` sends: one update per 50 ms while typing or dragging.
+const SEND_GAP_MS: f64 = 50.0;
+
+/// Connection/access summary returned by `App.status()`, matching `web/src/api.ts`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AppStatus {
+    pub state: &'static str,
+    pub peers: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ActivePointer {
+    id: i32,
+    at: [f64; 2],
+    button: ref_core::gesture::Button,
+}
+
+/// Target-independent core controller behind the `wasm-bindgen` `App` export.
+pub struct AppCore {
+    core: Core,
+    scene: SceneBuilder,
+    host: Rc<dyn HostPort>,
+    store_state: Rc<RefCell<StoreState>>,
+    guest_name: Rc<RefCell<String>>,
+    sync: SyncBridge,
+    frames: Vec<Vec<u8>>,
+    effects: Vec<ShellEffect>,
+    sent: bool,
+    /// The board changed since the last `send_now`: local edits may be waiting to go out.
+    send_due: bool,
+    /// When `send_now` last sent (epoch ms), for the `SEND_GAP_MS` limit.
+    last_send_ms: f64,
+    /// Board id (or `""` for an unnamed board) that has already been fitted to the viewport.
+    fitted_board: Option<String>,
+    last_mode_key: ModeKey,
+    /// Last values sent for the core's `Fullscreen` / `KeepAwake` / `Title` effects: a nested
+    /// dispatch (e.g. `Event::Open` inside a sync event) can report the same change twice.
+    last_fullscreen: bool,
+    last_wake_lock: bool,
+    last_title: String,
+    /// Board title last reported by `Effect::Title` (shown only once access is granted).
+    core_title: String,
+    denied: bool,
+    space_down: bool,
+    active_pointer: Option<ActivePointer>,
+    dropped_effects: u64,
+    /// Which blobs this device serves as an editor (`Own` on touch devices, spec 6.6).
+    serve_scope: ServeScope,
+    /// Item whose text the hidden text area is editing (between `beginEdit` and its end).
+    editing: Option<String>,
+    /// The text selection `(characters, backward)` the shell's text area holds, as last sent either way.
+    shell_selection: Option<(std::ops::Range<usize>, bool)>,
+    /// Last hover position of a mouse or pen (for the overlay's cursor), `None` for touch.
+    hover: Option<[f64; 2]>,
+    /// Pending async sync startups requested during the latest dispatch (consumed by wasm `App`).
+    pending_spawns: Vec<SpawnRequest>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    pending_adjust_pick: Option<AdjustPixelRead>,
+    #[cfg(target_arch = "wasm32")]
+    reading_adjust_histogram: bool,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+struct AdjustPixelRead {
+    board: String,
+    selection: Vec<String>,
+    generation: u64,
+    asset: String,
+    uv: [f64; 2],
+}
+
+/// One `ref_sync::start_web` the wasm layer must spawn: `(boot_gen, relay_url, user, serve)`.
+pub type SpawnRequest = (u64, String, ref_sync::UserInfo, bool);
+
+impl AppCore {
+    pub fn new(host: Rc<dyn HostPort>, opts: ParsedStartOptions) -> Self {
+        let store_state = Rc::new(RefCell::new(StoreState::from_seed(opts.files)));
+        let guest_name = Rc::new(RefCell::new("Guest".to_owned()));
+        let device = WebDevice::new(opts.node_key, host.clone(), guest_name.clone());
+        let node_id = device.node_id_str().to_owned();
+        let digest = blake3::hash(node_id.as_bytes());
+        let seed_bytes: [u8; 8] = digest.as_bytes()[..8].try_into().unwrap_or([1; 8]);
+        let seed = u64::from_le_bytes(seed_bytes) | 1;
+
+        let mut core = Core::new(Box::new(MemStore::new(store_state.clone(), host.clone())), seed);
+        core.set_capabilities(Capabilities::viewer());
+        core.set_platform(opts.platform);
+        core.set_system_locales(opts.locales);
+        core.set_device(Box::new(device));
+        if let Some(limits) = opts.limits {
+            core.set_media_limits(limits);
+        }
+
+        let last_mode_key = mode_key(&core);
+        Self {
+            core,
+            // Spec 6.3: a move of many items sends transforms only.
+            scene: SceneBuilder::new([0., 0.], 1.).with_light_moves(true),
+            host,
+            store_state,
+            guest_name,
+            sync: SyncBridge::new(opts.node_key),
+            frames: Vec::new(),
+            effects: Vec::new(),
+            sent: false,
+            send_due: false,
+            last_send_ms: f64::NEG_INFINITY,
+            fitted_board: None,
+            last_mode_key,
+            last_fullscreen: false,
+            last_wake_lock: false,
+            last_title: String::new(),
+            core_title: String::new(),
+            denied: false,
+            space_down: false,
+            active_pointer: None,
+            dropped_effects: 0,
+            serve_scope: if opts.touch { ServeScope::Own } else { ServeScope::All },
+            editing: None,
+            shell_selection: None,
+            hover: None,
+            pending_spawns: Vec::new(),
+            #[cfg(any(target_arch = "wasm32", test))]
+            pending_adjust_pick: None,
+            #[cfg(target_arch = "wasm32")]
+            reading_adjust_histogram: false,
+        }
+    }
+
+    pub fn open_link(&mut self, href: &str, guest_name: &str) {
+        let clean_name = guest_name.trim();
+        *self.guest_name.borrow_mut() = if clean_name.is_empty() {
+            "Guest".to_owned()
+        } else {
+            clean_name.to_owned()
+        };
+        self.denied = false;
+        self.dispatch_event(Event::OpenLink(href.to_owned()));
+    }
+
+    pub fn set_viewport(&mut self, width: f64, height: f64, dpr: f64) {
+        self.set_viewport_with_visible(width, height, dpr, None);
+    }
+
+    /// Update the canvas drawing size (`width`, `height`, `dpr`) and optionally the usable/visible
+    /// viewport rectangle (`[x, y, w, h]` in surface-local CSS px, e.g. the visual viewport above a
+    /// phone soft keyboard) reported to the core via `Event::Viewport`.
+    pub fn set_viewport_with_visible(
+        &mut self,
+        width: f64,
+        height: f64,
+        dpr: f64,
+        visible: Option<[f64; 4]>,
+    ) {
+        if !width.is_finite() || !height.is_finite() || !dpr.is_finite() {
+            return;
+        }
+        let w = width.max(0.0);
+        let h = height.max(0.0);
+        let dpr = dpr.clamp(0.5, 16.0);
+        let size = [w as f32, h as f32];
+        let dpr_f32 = dpr as f32;
+        let changed = self.scene.size != size || self.scene.dpr != dpr_f32;
+        self.scene.size = size;
+        self.scene.dpr = dpr_f32;
+
+        let area = match visible {
+            Some([vx, vy, vw, vh])
+                if vx.is_finite()
+                    && vy.is_finite()
+                    && vw.is_finite()
+                    && vh.is_finite()
+                    && vw > 0.0
+                    && vh > 0.0 =>
+            {
+                [vx, vy, vw, vh]
+            }
+            _ => [0.0, 0.0, w.max(1.0), h.max(1.0)],
+        };
+        let mut effects = self.dispatch_raw(Event::Viewport(area));
+        if w > 0.0 && h > 0.0 {
+            let compact = compact_layout(w, h);
+            if compact != self.core.compact_layout() {
+                self.core.set_compact_layout(compact);
+                effects.push(Effect::View);
+            }
+        }
+
+        if w > 0.0 && h > 0.0 {
+            if self.core.board_visible() {
+                let (fitted_now, fit_effects) = self.fit_if_needed();
+                effects.extend(fit_effects);
+                if !self.sent || fitted_now {
+                    self.send_all();
+                } else if changed {
+                    self.send_view();
+                }
+            } else if self.core.waiting_for_access() && (changed || !self.sent) {
+                self.send_all();
+            }
+        }
+        self.apply_effects(effects, false);
+    }
+
+    /// B7: drives `Event::Tick` (called ~1 Hz by the shell, never per animation frame).
+    pub fn tick(&mut self, _now_ms: f64) {
+        self.dispatch_event(Event::Tick);
+    }
+
+    /// Send local edits right after they happen instead of on the next 1 Hz tick (which made every edit
+    /// wait 0.5 s on average). Called by the shell on the animation frame that follows a change; edits
+    /// closer together than `SEND_GAP_MS` (typing, dragging) go out together. Returns how many ms to wait
+    /// before calling again (0 = nothing waiting).
+    pub fn send_now(&mut self, now_ms: f64) -> f64 {
+        if !self.send_due {
+            return 0.0;
+        }
+        // Clamped: a clock that jumped back never holds a send for longer than one gap.
+        let wait = (SEND_GAP_MS - (now_ms - self.last_send_ms)).min(SEND_GAP_MS);
+        if wait > 0.0 {
+            return wait;
+        }
+        self.send_due = false;
+        let effects = self.core.send_pending();
+        if !effects.is_empty() {
+            self.last_send_ms = now_ms;
+            self.apply_effects(effects, false);
+        }
+        0.0
+    }
+
+    /// Nudge the transport to redial immediately (e.g. browser `online` / `visibilitychange`).
+    pub fn reconnect(&mut self) {
+        self.sync.reconnect();
+        if self.sync.had_error()
+            && let Some(board) = self.core.board_id().map(str::to_owned)
+        {
+            let effects = ref_core::sync::retry_connect(&mut self.core, &board);
+            self.apply_effects(effects, false);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer(
+        &mut self,
+        kind: &str,
+        id: i32,
+        x: f64,
+        y: f64,
+        button: i32,
+        mods: u32,
+        device: &str,
+        clicks: u32,
+    ) {
+        self.pointer_with_pressure(kind, id, x, y, button, mods, device, clicks, None);
+    }
+
+    /// Pointer event carrying the shell's normalized pen/trackpad pressure (`0.0..=1.0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer_pressure(
+        &mut self,
+        kind: &str,
+        id: i32,
+        x: f64,
+        y: f64,
+        button: i32,
+        mods: u32,
+        device: &str,
+        clicks: u32,
+        pressure: f64,
+    ) {
+        self.pointer_with_pressure(kind, id, x, y, button, mods, device, clicks, decode_pressure(pressure));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pointer_with_pressure(
+        &mut self,
+        kind: &str,
+        id: i32,
+        x: f64,
+        y: f64,
+        button: i32,
+        mods: u32,
+        device: &str,
+        clicks: u32,
+        pressure: Option<f32>,
+    ) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        // Handle sizes and touch gestures follow the device of each pointer (spec 6.3).
+        let coarse = device == "touch";
+        if coarse != self.core.coarse_pointer() {
+            self.core.set_coarse_pointer(coarse);
+        }
+        let (shift, alt, ctrl, cmd) = decode_mods(mods);
+        let btn = decode_button(button);
+        let space = self.space_down;
+        let pointer = |at: [f64; 2], button| Pointer {
+            at,
+            button,
+            shift,
+            alt,
+            cmd,
+            ctrl,
+            clicks,
+            space,
+            pressure,
+        };
+        match kind {
+            "down" => {
+                self.active_pointer = Some(ActivePointer { id, at: [x, y], button: btn });
+                self.hover = (!coarse).then_some([x, y]);
+                self.dispatch_event(Event::PointerDown(pointer([x, y], btn)));
+            }
+            "move" => {
+                if let Some(active) = &mut self.active_pointer
+                    && active.id == id
+                {
+                    active.at = [x, y];
+                }
+                self.hover = (!coarse).then_some([x, y]);
+                self.dispatch_event(Event::PointerMove(pointer([x, y], btn)));
+            }
+            "up" => {
+                if self.active_pointer.is_some_and(|a| a.id == id) {
+                    self.active_pointer = None;
+                }
+                self.dispatch_event(Event::PointerUp(pointer([x, y], btn)));
+            }
+            // A still touch past the hold time (spec 6.8): the core decides what it means.
+            "hold" => {
+                let (at, hold_btn) = match self.active_pointer {
+                    Some(a) if a.id == id => (a.at, a.button),
+                    _ => ([x, y], btn),
+                };
+                self.dispatch_event(Event::PointerHold(pointer(at, hold_btn)));
+            }
+            // Lost capture, `pointercancel`, a second finger, window blur: the core reverts the
+            // gesture's preview and commits nothing.
+            "cancel" => {
+                self.active_pointer = None;
+                self.dispatch_event(Event::PointerCancel);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn wheel(&mut self, x: f64, y: f64, dx: f64, dy: f64, mods: u32) {
+        if !x.is_finite() || !y.is_finite() || !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let (shift, alt, ctrl, _cmd) = decode_mods(mods);
+        let wheel = Wheel { at: [x, y], dx, dy, ctrl, shift, alt, lines: false, precise: false };
+        self.dispatch_event(Event::Wheel(wheel));
+    }
+
+    /// B3: two-finger pinch `(x, y, scale, dx, dy)`: the pan goes to the core as a pixel
+    /// `Shift + Wheel` (which pans by `-dx, -dy`), the zoom as `Event::Pinch`. The core owns the
+    /// pan rules (canvas lock, slideshow, waiting for access) and re-ranks downloads.
+    pub fn pinch(&mut self, x: f64, y: f64, scale: f64, dx: f64, dy: f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let mut effects = Vec::new();
+        if dx.is_finite() && dy.is_finite() && (dx != 0.0 || dy != 0.0) {
+            let pan = Wheel { at: [x, y], dx: -dx, dy: -dy, ctrl: false, shift: true, alt: false, lines: false, precise: false };
+            effects.extend(self.dispatch_raw(Event::Wheel(pan)));
+        }
+        if scale.is_finite() && scale > 0.0 && (scale - 1.0).abs() > f64::EPSILON {
+            effects.extend(self.dispatch_raw(Event::Pinch {
+                at: [x, y],
+                delta: scale - 1.0,
+                alt: false,
+            }));
+        }
+        if !effects.is_empty() {
+            self.apply_effects(effects, false);
+        }
+    }
+
+    pub fn key(&mut self, key: &str, code: &str, mods: u32, down: bool) -> bool {
+        let normalized = normalize_key(key, code);
+        if normalized == "space" {
+            self.space_down = down;
+        }
+        if !down || normalized.is_empty() {
+            return false;
+        }
+        let (shift, alt, ctrl, cmd) = decode_mods(mods);
+        let chord = Chord { key: normalized, cmd, ctrl, alt, shift };
+        let effects = self.dispatch_raw(Event::Key(chord));
+        let handled = !effects.is_empty();
+        if handled {
+            self.apply_effects(effects, false);
+        }
+        handled
+    }
+
+    pub fn ui(&mut self, panel: &str, id: &str, value: UiValue) {
+        let Some(panel) = Panel::from_name(panel).filter(|&p| self.shows(p)) else {
+            return;
+        };
+        self.dispatch_event(Event::Ui(panel, id.to_owned(), value));
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn finish_adjust_pick(&mut self, pick: AdjustPixelRead, bytes: &[u8]) {
+        if self.core.board_id() == Some(pick.board.as_str())
+            && self.core.selection() == pick.selection
+            && self.core.adjust_pick_generation() == Some(pick.generation)
+            && let Some(rgba) = ref_core::color::sample_adjust_pixel(bytes, pick.uv)
+        {
+            self.dispatch_event(Event::Pixel(rgba));
+        }
+    }
+
+    /// A key pressed inside a panel field (Enter, Escape, Tab, arrows): the core decides. True: handled.
+    pub fn ui_key(&mut self, panel: &str, id: &str, key: &str, code: &str, mods: u32, text: &str) -> bool {
+        let Some(panel) = Panel::from_name(panel).filter(|&p| self.shows(p)) else {
+            return false;
+        };
+        let normalized = normalize_key(key, code);
+        if normalized.is_empty() {
+            return false;
+        }
+        let (shift, alt, ctrl, cmd) = decode_mods(mods);
+        let chord = Chord { key: normalized, cmd, ctrl, alt, shift };
+        let effects = self.dispatch_raw(Event::UiKey { panel, id: id.to_owned(), chord, text: text.to_owned() });
+        let handled = !effects.is_empty();
+        self.apply_effects(effects, false);
+        handled
+    }
+
+    /// The text area's whole value after an `input` event (also during composition).
+    pub fn text_input(&mut self, value: &str) {
+        let Some(id) = self.editing.clone() else { return };
+        self.dispatch_event(Event::Text(id, value.to_owned()));
+    }
+
+    /// The text area's selection in UTF-16 offsets of its value.
+    pub fn text_selection(&mut self, start_utf16: u32, end_utf16: u32) {
+        let Some(id) = self.editing.as_deref() else { return };
+        let Some(text) = self.item_text(id) else { return };
+        // The sink sends a backward selection anchor first (start > end).
+        let backward = start_utf16 > end_utf16;
+        let (a, b) = (start_utf16.min(end_utf16) as usize, start_utf16.max(end_utf16) as usize);
+        let range = utf16_to_chars(&text, a)..utf16_to_chars(&text, b);
+        let direction_changed = !range.is_empty() && self.core.text_selection_backward() != backward;
+        if self.core.text_selection() != Some(range.clone()) || direction_changed {
+            let mut primed = Vec::new();
+            if !range.is_empty() {
+                // The core takes the direction from where the anchor sits, so place the anchor first.
+                // Its effects run with the final ones below, so the shell never sees the collapsed step.
+                let anchor = if backward { range.end } else { range.start };
+                primed = self.dispatch_raw(Event::TextSelection(anchor..anchor));
+            }
+            let mut effects = self.dispatch_raw(Event::TextSelection(range));
+            primed.append(&mut effects);
+            let effects = primed;
+            self.shell_selection =
+                self.core.text_selection().map(|r| (r, self.core.text_selection_backward()));
+            self.apply_effects(effects, false);
+        } else {
+            self.shell_selection = Some((range, self.core.text_selection_backward()));
+        }
+    }
+
+    /// A key outside composition while the text area has focus. True: the core handled it.
+    pub fn text_key(&mut self, key: &str, code: &str, mods: u32) -> bool {
+        if self.editing.is_none() {
+            return false;
+        }
+        let normalized = normalize_key(key, code);
+        if normalized.is_empty() {
+            return false;
+        }
+        let (shift, alt, ctrl, cmd) = decode_mods(mods);
+        let effects = self.dispatch_raw(Event::TextKey(Chord { key: normalized, cmd, ctrl, alt, shift }));
+        let handled = !effects.is_empty();
+        self.apply_effects(effects, false);
+        handled
+    }
+
+    /// The text area lost focus: the edit ends.
+    pub fn text_blur(&mut self) {
+        let effects = self.end_edit_session();
+        self.apply_effects(effects, false);
+    }
+
+    /// Files are dragged over the page (`true`) or left it (`false`).
+    pub fn drag_files(&mut self, over: bool) {
+        self.dispatch_event(Event::DragFiles(over));
+    }
+
+    /// One drop or paste; the core decides what each part is (spec 6.5).
+    pub fn drop(&mut self, payload: WebDrop) {
+        if !payload.prepared_files.is_empty() {
+            let board = self.core.board_id().unwrap_or("").to_owned();
+            let mut prepared = Vec::with_capacity(payload.prepared_files.len());
+            for (name, meta) in payload.prepared_files {
+                let hash = meta.hash.clone();
+                self.store_state.borrow_mut().mark_own_blob(&board, &hash);
+                self.core.prime_media(meta);
+                prepared.push(PreparedDropFile { name, hash });
+            }
+            let fallback_files = payload.files.into_iter().map(|(name, bytes)| DropFile { name, bytes }).collect();
+            self.dispatch_event(Event::DropPrepared(PreparedDropPayload {
+                files: prepared,
+                fallback_files,
+                urls: payload.urls,
+                html: payload.html,
+                text: payload.text,
+                at: payload.at,
+                from_paste: payload.from_paste,
+            }));
+            return;
+        }
+        let item = DropItem {
+            promised_files: Vec::new(),
+            images: Vec::new(),
+            local_files: payload.files.into_iter().map(|(name, bytes)| DropFile { name, bytes }).collect(),
+            urls: payload.urls,
+            html: payload.html.into_iter().collect(),
+            text: payload.text,
+        };
+        self.dispatch_event(Event::Drop(DropPayload {
+            items: vec![item],
+            errors: Vec::new(),
+            at: payload.at,
+            from_paste: payload.from_paste,
+        }));
+    }
+
+    /// Bytes for a `pickFile` or `fetch` effect.
+    pub fn file(&mut self, purpose: &str, name: &str, bytes: Vec<u8>) {
+        self.dispatch_event(Event::File { purpose: purpose.to_owned(), name: name.to_owned(), bytes });
+    }
+
+    /// A `pickFile` or `fetch` effect failed (or the shell's store refused the bytes).
+    pub fn file_failed(&mut self, purpose: &str, message: &str) {
+        self.dispatch_event(Event::FileFailed { purpose: purpose.to_owned(), message: message.to_owned() });
+    }
+
+    /// `None`: the shell may read the file; else the core's message.
+    pub fn accepts(&self, name: &str, size: f64) -> Option<String> {
+        let size = if size.is_finite() && size > 0.0 { size as u64 } else { 0 };
+        self.core.accepts_file(name, size).err()
+    }
+
+    /// The media worker's perceptual hash for a blob, before the drop or file event that adds it.
+    pub fn prime_media(&mut self, hash: &str, dhash: Option<u64>) {
+        self.core.prime_dhash(hash, dhash);
+    }
+
+    /// The DOM overlay list (`ref_scene::overlay`) as JSON, `None` when no board is shown.
+    pub fn overlay_json(&self) -> Option<String> {
+        if !self.core.board_visible() {
+            return None;
+        }
+        let overlay = self.scene.overlay_with(&self.core, self.hover, self.space_down);
+        serde_json::to_string(&overlay).ok()
+    }
+
+    /// Save and send now (page hidden or closing).
+    pub fn flush(&mut self) {
+        let effects = self.core.flush();
+        self.apply_effects(effects, false);
+    }
+
+    pub fn pending(&self) -> Pending {
+        Pending { unsent: self.core.unsent_changes(), uploads: self.core.pending_uploads() }
+    }
+
+    /// Item being edited in the hidden text area, if any.
+    pub fn editing(&self) -> Option<&str> {
+        self.editing.as_deref()
+    }
+
+    /// The core behind the glue (read-only, for tests and diagnostics).
+    pub fn core(&self) -> &Core {
+        &self.core
+    }
+
+    pub fn take_frames(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.frames)
+    }
+
+    /// Whether this shell draws `panel`: the editor panels for an editor, else only the step-1 viewer panels
+    /// (spec 6.2, 6.3). The core also builds panels the web has no use for (library, versions, gallery).
+    fn shows(&self, panel: Panel) -> bool {
+        if self.core.capabilities().edit {
+            EDITOR_PANELS.contains(&panel)
+        } else {
+            VIEWER_PANELS.contains(&panel)
+        }
+    }
+
+    pub fn panels(&self) -> Vec<&'static str> {
+        Panel::NAMES
+            .iter()
+            .filter(|&&(panel, _)| self.shows(panel))
+            .filter_map(|&(panel, name)| self.core.panel(panel).map(|_| name))
+            .collect()
+    }
+
+    pub fn panel_json(&self, name: &str) -> Option<String> {
+        let panel = Panel::from_name(name).filter(|&p| self.shows(p))?;
+        let node = self.core.panel(panel)?;
+        serde_json::to_string(&node).ok()
+    }
+
+    pub fn take_effects(&mut self) -> Vec<ShellEffect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    pub fn theme_css(&self) -> String {
+        theme_css::theme_css(&self.core)
+    }
+
+    /// Whether the `sharpText` setting (field-rendered canvas text) is on.
+    pub fn sharp_text(&self) -> bool {
+        self.core.sharp_text()
+    }
+
+    /// Accessible names the shell's widgets need but no panel node carries (close and dismiss buttons, stepper
+    /// arrows, slide dots), translated by the core. `slideOf` keeps its `{current}` and `{total}` placeholders.
+    pub fn labels(&self) -> Vec<(&'static str, String)> {
+        use ref_core::i18n::tr;
+        vec![
+            ("close", tr("Close").into_owned()),
+            ("dismiss", tr("Dismiss").into_owned()),
+            ("decrease", tr("Decrease").into_owned()),
+            ("increase", tr("Increase").into_owned()),
+            ("slideOf", tr("{current} of {total}").into_owned()),
+            ("textEditor", tr("Edit text").into_owned()),
+            ("hue", tr(ref_core::ui::HUE_SLIDER_LABEL).into_owned()),
+            ("shade", tr(ref_core::ui::SHADE_AREA_LABEL).into_owned()),
+            ("tools", tr("Tools").into_owned()),
+            ("noFill", tr("No fill").into_owned()),
+            // Channel letters as the desktop colour picker draws them (`ref_core::ui::RGB_CHANNELS`).
+            ("rgbR", ref_core::ui::RGB_CHANNELS[0].to_owned()),
+            ("rgbG", ref_core::ui::RGB_CHANNELS[1].to_owned()),
+            ("rgbB", ref_core::ui::RGB_CHANNELS[2].to_owned()),
+            ("editText", tr("Edit text").into_owned()),
+            ("appMenu", tr("App menu").into_owned()),
+        ]
+    }
+
+    pub fn blob_ready(&mut self, board: &str, hash: &str) {
+        if board.is_empty() || !ref_core::library::valid_blob_hash(hash) {
+            return;
+        }
+        // `Host.blobHas` is the source of truth (its index is updated before `blobReady`, and
+        // eviction removes entries), so the download's landed mark is dropped here (mf8 review).
+        self.store_state.borrow_mut().blob_committed(board, hash);
+        self.dispatch_event(Event::Net(net::In::BlobReady {
+            board: board.to_owned(),
+            hash: hash.to_owned(),
+        }));
+    }
+
+    /// The `<video>` pool / GIF player reports playback (feeds the Player panel's time line).
+    pub fn media_progress(&mut self, id: &str, playing: bool, time: f64, duration: f64) {
+        if id.is_empty() || !time.is_finite() || !duration.is_finite() {
+            return;
+        }
+        self.dispatch_event(Event::MediaProgress { id: id.to_owned(), playing, time, duration });
+    }
+
+    pub fn status(&self) -> AppStatus {
+        let peers = self.sync.peer_count(self.core.board_id());
+        let state = if self.denied {
+            "denied"
+        } else if self.core.waiting_for_access() {
+            "waiting"
+        } else if self.sync.is_starting() {
+            "connecting"
+        } else if self.core.board_visible() {
+            if self.sync.is_running() && peers > 0 {
+                "live"
+            } else {
+                "offline"
+            }
+        } else if self.sync.is_running() {
+            "connecting"
+        } else if self.sync.had_error() {
+            "offline"
+        } else {
+            "idle"
+        };
+        AppStatus { state, peers }
+    }
+
+    pub fn dropped_effects(&self) -> u64 {
+        self.dropped_effects
+    }
+
+    pub fn sync_bridge(&self) -> &SyncBridge {
+        &self.sync
+    }
+
+    pub fn drain_pending_spawns(&mut self) -> Vec<SpawnRequest> {
+        std::mem::take(&mut self.pending_spawns)
+    }
+
+    pub fn store_state(&self) -> Rc<RefCell<StoreState>> {
+        self.store_state.clone()
+    }
+
+    pub fn host(&self) -> Rc<dyn HostPort> {
+        self.host.clone()
+    }
+
+    pub fn node_key(&self) -> [u8; 32] {
+        self.sync.node_key()
+    }
+
+    /// Process a `ref_sync::SyncEvent` arriving asynchronously on wasm32.
+    pub fn on_sync_event(&mut self, event: ref_sync::SyncEvent) {
+        let peers_before = self.sync.peer_count(self.core.board_id());
+        match &event {
+            ref_sync::SyncEvent::PeerUp { board, node, .. } => self.sync.note_peer_up(board, node),
+            ref_sync::SyncEvent::PeerDown { board, node } => self.sync.note_peer_down(board, node),
+            _ => {}
+        }
+        let peers_changed = self.sync.peer_count(self.core.board_id()) != peers_before;
+        let Some(mapped) = sync_bridge::map_sync_event(event) else {
+            if peers_changed {
+                self.host.wake();
+            }
+            return;
+        };
+        let is_access = matches!(mapped, net::In::Access { .. });
+        let role = role_input(&mapped);
+        let effects = self.dispatch_raw(Event::Net(mapped));
+        self.apply_effects_with(effects, is_access, role);
+        if peers_changed {
+            self.host.wake();
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn on_sync_boot_ready(
+        &mut self,
+        boot_gen: u64,
+        handle: ref_sync::SyncHandle,
+        user: ref_sync::UserInfo,
+        relay_url: String,
+    ) -> bool {
+        let Some((board, node, ticket)) = self.sync.on_boot_ready(boot_gen, handle, user, relay_url) else {
+            return false;
+        };
+        self.dispatch_event(Event::Net(net::In::Started { board, node, ticket }));
+        true
+    }
+
+    pub fn on_sync_boot_or_stream_failed(&mut self, boot_gen: u64, message: String) {
+        if self.sync.on_boot_or_stream_failed(boot_gen) {
+            self.dispatch_event(Event::Net(net::In::Error(message)));
+        }
+    }
+
+    // ------------------------------------------------------------ internal loop
+
+    fn dispatch_raw(&mut self, event: Event) -> Vec<Effect> {
+        let state = self.core.ui_state(false, self.editing.is_some());
+        self.core.dispatch(event, &state)
+    }
+
+    /// Text of an unlocked item (the text area's value while it is edited).
+    fn item_text(&self, id: &str) -> Option<String> {
+        self.core.board()?.get(id).filter(|i| !i.locked).map(|i| i.text.clone())
+    }
+
+    /// Set the capabilities, the panels, writing and serving from this device's role on the open board
+    /// (spec 6.1, 6.2). Called after a dispatch that handled an access message or opened a board.
+    /// Returns the effects of ending a text edit when the device lost write access.
+    fn update_role(&mut self) -> (bool, Vec<Effect>) {
+        let editor = self
+            .core
+            .board_id()
+            .is_some_and(|board| ref_core::keep::writer(&self.core, board));
+        let caps = if editor { Capabilities::web_editor() } else { Capabilities::viewer() };
+        let changed = self.core.capabilities() != caps;
+        if changed {
+            self.core.set_capabilities(caps);
+            if !editor {
+                self.scene.marquee = None;
+                self.active_pointer = None;
+            }
+        }
+        let changed = self.sync.set_can_write(editor) || changed;
+        let effects = if editor { Vec::new() } else { self.end_edit_session() };
+        (changed, effects)
+    }
+
+    /// `Effect::BeginEdit`: the core starts editing an item's text (desktop `begin_edit`, one undo step).
+    fn begin_edit(&mut self, id: String) -> Vec<Effect> {
+        let prior = (self.editing.is_none() || self.editing.as_deref() == Some(id.as_str()))
+            .then(|| self.core.text_selection())
+            .flatten();
+        let mut effects = self.end_edit_session();
+        if let Some(range) = prior {
+            effects.extend(self.dispatch_raw(Event::TextSelection(range)));
+        }
+        let Some(text) = self.item_text(&id) else {
+            return effects;
+        };
+        let chars = self.core.initial_edit_selection(&id);
+        self.editing = Some(id.clone());
+        effects.extend(self.dispatch_raw(Event::TextStart));
+        effects.extend(self.dispatch_raw(Event::TextSelection(chars.clone())));
+        let backward = self.core.text_selection_backward();
+        self.shell_selection = Some((chars.clone(), backward));
+        let lo = chars_to_utf16(&text, chars.start);
+        let hi = chars_to_utf16(&text, chars.end);
+        let (sel_start, sel_end) = if backward { (hi, lo) } else { (lo, hi) };
+        self.effects.push(ShellEffect::BeginEdit {
+            id,
+            sel_start,
+            sel_end,
+            text,
+        });
+        effects
+    }
+
+    /// End the current text edit in the core (`Event::TextEnd`), if one is open.
+    fn end_edit_session(&mut self) -> Vec<Effect> {
+        let Some(id) = self.editing.take() else {
+            return Vec::new();
+        };
+        self.shell_selection = None;
+        self.effects.push(ShellEffect::EndEdit);
+        let mut effects = self.dispatch_raw(Event::TextEnd);
+        if self.core.board().and_then(|b| b.get(&id)).is_some() {
+            effects.push(Effect::Items { changed: vec![id], deleted: Vec::new() });
+        }
+        effects
+    }
+
+    fn dispatch_event(&mut self, event: Event) {
+        let is_access = matches!(event, Event::Net(net::In::Access { .. }));
+        let role = matches!(&event, Event::Net(input) if role_input(input));
+        let effects = self.dispatch_raw(event);
+        self.apply_effects_with(effects, is_access, role);
+    }
+
+    fn current_board_key(&self) -> Option<String> {
+        self.core
+            .board_visible()
+            .then(|| self.core.board_id().unwrap_or("").to_owned())
+    }
+
+    /// Fit a newly shown board once. Returns whether it fitted and the core's effects of `FitAll`
+    /// (`PrioritizeBlobs` for the new view, shell effects), which the caller must apply.
+    fn fit_if_needed(&mut self) -> (bool, Vec<Effect>) {
+        let Some(key) = self.current_board_key() else {
+            return (false, Vec::new());
+        };
+        if self.fitted_board.as_deref() == Some(key.as_str()) {
+            return (false, Vec::new());
+        }
+        if self.scene.size[0] <= 0.0 || self.scene.size[1] <= 0.0 {
+            return (false, Vec::new());
+        }
+        let mut effects = self.dispatch_raw(Event::Run(Action::FitAll));
+        // The caller sends a full frame with the fitted camera right after this.
+        effects.retain(|e| !matches!(e, Effect::View));
+        self.fitted_board = Some(key);
+        (true, effects)
+    }
+
+    fn handle_net_out(&mut self, out: net::Out) -> Option<Event> {
+        let out = match out {
+            // A phone serves only the blobs it added (spec 6.6); the core announces every blob it holds.
+            net::Out::HaveBlobs { board, mut hashes } if self.serve_scope == ServeScope::Own => {
+                let pending =
+                    if self.core.board_id() == Some(board.as_str()) { self.core.pending_uploads() } else { Vec::new() };
+                let store = self.store_state.borrow();
+                hashes.retain(|h| store.is_own_blob(&board, h) || pending.contains(h));
+                drop(store);
+                if hashes.is_empty() {
+                    return None;
+                }
+                net::Out::HaveBlobs { board, hashes }
+            }
+            other => other,
+        };
+        match self.sync.run_net(out) {
+            NetAction::None => None,
+            NetAction::ImmediateStarted { board, node, ticket } => {
+                Some(Event::Net(net::In::Started { board, node, ticket }))
+            }
+            NetAction::SpawnWeb { boot_gen, relay_url, user, serve } => {
+                self.pending_spawns.push((boot_gen, relay_url, user, serve));
+                None
+            }
+        }
+    }
+
+    fn map_png_request(&self, request: ref_core::PngRequest) -> Option<PngRender> {
+        if !request.scale.is_finite()
+            || request.scale <= 0.0
+            || request.rect.iter().any(|v| !v.is_finite())
+            || request.rect[2] <= 0.0
+            || request.rect[3] <= 0.0
+        {
+            return None;
+        }
+        let node_ids = if request.items.is_empty() {
+            Vec::new()
+        } else {
+            let ids: Vec<u32> = request
+                .items
+                .iter()
+                .filter_map(|id| self.scene.node_id_for_item(id))
+                .collect();
+            if ids.is_empty() {
+                return None;
+            }
+            ids
+        };
+        Some(PngRender { rect: request.rect, scale: request.scale, node_ids })
+    }
+
+    fn apply_effects(&mut self, initial: Vec<Effect>, from_access: bool) {
+        self.apply_effects_with(initial, from_access, from_access);
+    }
+
+    /// `apply_effects`; `role` also sets the role first (an access message or a keeper input handled).
+    fn apply_effects_with(&mut self, initial: Vec<Effect>, from_access: bool, role: bool) {
+        // Network-only effects (the 1 Hz presence beat) change nothing on screen, so they must not wake the shell.
+        let had_effects = initial.iter().any(|e| !matches!(e, Effect::Net(_)));
+        let frames_before = self.frames.len();
+        let effects_before = self.effects.len();
+        let mut queue: VecDeque<(Effect, bool)> =
+            initial.into_iter().map(|e| (e, from_access)).collect();
+        let mut need_all = false;
+        let mut need_view = false;
+        let mut board_changed = false;
+        let mut changed_ids = Vec::new();
+
+        // The role decides what may go out in this very batch (the document, `Have`), so it is set
+        // before the effects run.
+        if role || queue.iter().any(|(e, _)| matches!(e, Effect::BoardChanged)) {
+            let (changed, end_effects) = self.update_role();
+            need_all |= changed;
+            queue.extend(end_effects.into_iter().map(|e| (e, false)));
+        }
+
+        loop {
+            while let Some((effect, is_access)) = queue.pop_front() {
+                match effect {
+                    Effect::View | Effect::Selection | Effect::SettingsChanged => {
+                        // A rename or group change shows only as View; pan and zoom never send View.
+                        self.send_due = true;
+                        need_view = true;
+                    }
+                    Effect::Marquee(rect) => {
+                        self.scene.marquee = rect;
+                        need_view = true;
+                    }
+                    Effect::Items { changed, deleted } => {
+                        // Items changed: maybe a local edit; `send_now` sends only if the version moved.
+                        self.send_due = true;
+                        self.scene.forget_extent();
+                        if !deleted.is_empty() {
+                            need_all = true;
+                        } else {
+                            changed_ids.extend(changed);
+                        }
+                    }
+                    Effect::BoardChanged => {
+                        board_changed = true;
+                    }
+                    Effect::OpenUrl(url) => {
+                        self.effects.push(ShellEffect::OpenUrl { url });
+                    }
+                    Effect::Copy(text) => {
+                        self.effects.push(ShellEffect::Copy { text });
+                    }
+                    Effect::CopyRich { text, render } => {
+                        let render = render.and_then(|request| self.map_png_request(request));
+                        if !text.is_empty() || render.is_some() {
+                            self.effects.push(ShellEffect::CopyRich { text, render });
+                        }
+                    }
+                    Effect::CopyImage { png } => {
+                        self.effects.push(ShellEffect::CopyImage { png });
+                    }
+                    Effect::RenderPng { name, rect, scale, items } => {
+                        if let Some(render) = self.map_png_request(ref_core::PngRequest { rect, scale, items }) {
+                            self.effects.push(ShellEffect::RenderPng { name, render });
+                        }
+                    }
+                    Effect::SaveFile { name, bytes } => {
+                        self.effects.push(ShellEffect::Download { name, bytes });
+                    }
+                    Effect::SaveFiles { files, .. } => {
+                        self.effects.push(ShellEffect::DownloadFiles { files });
+                    }
+                    Effect::BeginEdit(id) => {
+                        changed_ids.push(id.clone());
+                        for next in self.begin_edit(id) {
+                            queue.push_back((next, false));
+                        }
+                    }
+                    Effect::EndEdit => {
+                        for next in self.end_edit_session() {
+                            queue.push_back((next, false));
+                        }
+                    }
+                    Effect::FocusUi(id) => {
+                        self.effects.push(ShellEffect::FocusUi { id });
+                    }
+                    #[cfg(any(target_arch = "wasm32", test))]
+                    Effect::PickPixel { asset, uv } => {
+                        if let (Some(board), Some(generation)) = (self.core.board_id(), self.core.adjust_pick_generation()) {
+                            self.pending_adjust_pick = Some(AdjustPixelRead {
+                                board: board.to_owned(), selection: self.core.selection().to_vec(), generation, asset, uv,
+                            });
+                        }
+                    }
+                    Effect::PickFile { purpose, extensions } => {
+                        let multiple = purpose == "add-media";
+                        self.effects.push(ShellEffect::PickFile { purpose, extensions, multiple });
+                    }
+                    Effect::ReadClipboard => {
+                        self.effects.push(ShellEffect::ReadClipboard);
+                    }
+                    Effect::Fetch { url, purpose } => {
+                        self.effects.push(ShellEffect::Fetch { url, purpose });
+                    }
+                    Effect::Net(out) => {
+                        if is_access && matches!(out, net::Out::Leave { .. }) {
+                            self.denied = true;
+                        }
+                        if let Some(reply) = self.handle_net_out(out) {
+                            for next in self.dispatch_raw(reply) {
+                                queue.push_back((next, false));
+                            }
+                        }
+                    }
+                    Effect::Error(_) | Effect::Notice(_) => {
+                        // Already turned into toasts by `Core::dispatch` (`Panel::Toasts`).
+                    }
+                    // The core is the only source of these three; the glue only drops repeats.
+                    Effect::Fullscreen(on) => {
+                        if on != self.last_fullscreen {
+                            self.last_fullscreen = on;
+                            self.effects.push(ShellEffect::Fullscreen { on });
+                        }
+                    }
+                    Effect::KeepAwake(on) => {
+                        if on != self.last_wake_lock {
+                            self.last_wake_lock = on;
+                            self.effects.push(ShellEffect::WakeLock { on });
+                        }
+                    }
+                    Effect::Title(text) => {
+                        self.core_title = text;
+                    }
+                    Effect::Media { id, playing, time, seek, looping, muted, volume, speed } => {
+                        let asset = self.core.board().and_then(|b| b.get(&id)).and_then(|n| n.asset.clone());
+                        self.effects.push(ShellEffect::Media {
+                            id,
+                            asset,
+                            playing,
+                            time,
+                            seek,
+                            looping,
+                            muted,
+                            volume,
+                            speed,
+                        });
+                    }
+                    Effect::FetchAvatar { url } => {
+                        for next in self.dispatch_raw(Event::AvatarCached {
+                            url: url.clone(),
+                            path: Some(url),
+                        }) {
+                            queue.push_back((next, false));
+                        }
+                    }
+                    other => {
+                        self.record_dropped_effect(&other);
+                    }
+                }
+            }
+            if self
+                .editing
+                .as_deref()
+                .is_some_and(|id| !self.core.board_visible() || self.item_text(id).is_none())
+            {
+                let end_effects = self.end_edit_session();
+                if !end_effects.is_empty() {
+                    queue.extend(end_effects.into_iter().map(|e| (e, false)));
+                    continue;
+                }
+            }
+            break;
+        }
+
+        let next_mode = mode_key(&self.core);
+        if next_mode != self.last_mode_key {
+            self.last_mode_key = next_mode;
+            need_all = true;
+        }
+
+        let has_viewport = self.scene.size[0] > 0.0 && self.scene.size[1] > 0.0;
+        let mut fit_later = Vec::new();
+
+        if board_changed {
+            self.scene.marquee = None;
+            self.scene.forget_extent();
+            if self.core.board_visible() {
+                if has_viewport {
+                    let (_, fit_effects) = self.fit_if_needed();
+                    fit_later = fit_effects;
+                    self.send_all();
+                } else {
+                    self.sent = false;
+                }
+            } else {
+                self.fitted_board = None;
+                self.sent = false;
+                if has_viewport {
+                    let bytes = self.scene.clear(&self.core);
+                    self.frames.push(bytes);
+                }
+            }
+        } else if has_viewport {
+            if !self.sent && self.core.board_visible() {
+                let (_, fit_effects) = self.fit_if_needed();
+                fit_later = fit_effects;
+                self.send_all();
+            } else if self.sent {
+                if need_all || self.scene.ids_changed(&self.core) {
+                    self.send_all();
+                } else if !changed_ids.is_empty() {
+                    self.send_items(&changed_ids);
+                } else if need_view {
+                    self.send_view();
+                }
+            }
+        }
+
+        if self.core.board_visible() {
+            self.denied = false;
+        }
+
+        // `FitAll`'s own effects (`PrioritizeBlobs` for the fitted view, `View`): one more pass.
+        if !fit_later.is_empty() {
+            self.apply_effects(fit_later, false);
+        }
+
+        // The core moved the caret or selection (pointer in the text, Up/Down/Home/End): tell the text area.
+        if let Some(id) = self.editing.clone() {
+            let selection = self.core.text_selection().map(|range| {
+                let backward = self.core.text_selection_backward();
+                (range, backward)
+            });
+            if selection != self.shell_selection {
+                if let (Some((range, backward)), Some(text)) = (&selection, self.item_text(&id)) {
+                    let lo = chars_to_utf16(&text, range.start);
+                    let hi = chars_to_utf16(&text, range.end);
+                    // Anchor first: `start > end` matches the text sink's `ordered(a, b)` contract.
+                    let (start, end) = if *backward { (hi, lo) } else { (lo, hi) };
+                    self.effects.push(ShellEffect::TextSelection { start, end });
+                }
+                self.shell_selection = selection;
+            }
+        }
+
+        // Title: the core's, but the app name while waiting for access (the guest must not see
+        // the board's title before admission) and for an untitled board.
+        let title = match self.core_title.trim() {
+            t if !t.is_empty() && !self.core.waiting_for_access() => t.to_owned(),
+            _ => APP_NAME.to_owned(),
+        };
+        if title != self.last_title {
+            self.last_title = title.clone();
+            self.effects.push(ShellEffect::Title { text: title });
+        }
+
+        // B3: `tick` (slideshow autoplay, toast expiry) and `blobReady` change state without input;
+        // the shell draws only after `Host.wake()`.
+        if had_effects || self.frames.len() > frames_before || self.effects.len() > effects_before {
+            self.host.wake();
+        }
+    }
+
+    fn send_all(&mut self) {
+        if let Some(bytes) = self.scene.all(&self.core) {
+            self.frames.push(bytes);
+            self.sent = true;
+        }
+    }
+
+    fn send_items(&mut self, ids: &[String]) {
+        let bytes = self.scene.items(&self.core, ids);
+        self.frames.push(bytes);
+    }
+
+    fn send_view(&mut self) {
+        let bytes = self.scene.view(&self.core);
+        self.frames.push(bytes);
+    }
+
+    fn record_dropped_effect(&mut self, effect: &Effect) {
+        self.dropped_effects = self.dropped_effects.saturating_add(1);
+        let name = effect_variant_name(effect);
+        #[cfg(all(target_arch = "wasm32", debug_assertions))]
+        web_sys::console::debug_1(&wasm_bindgen::JsValue::from_str(&format!(
+            "[miref-web] dropped non-web effect: {name} (total {})",
+            self.dropped_effects
+        )));
+        #[cfg(not(all(target_arch = "wasm32", debug_assertions)))]
+        let _ = name;
+    }
+}
+
+/// Inputs after which this device's role may differ: an access record, or a keep record or keeper
+/// frame (a first-time link guest gets its role from the keep record, `keep::writer`).
+fn role_input(input: &net::In) -> bool {
+    matches!(input, net::In::Access { .. } | net::In::KeeperFrame { .. } | net::In::KeepRecord { .. })
+}
+
+fn effect_variant_name(effect: &Effect) -> &'static str {
+    match effect {
+        Effect::Window { .. } => "Window",
+        Effect::ReleaseImageCache => "ReleaseImageCache",
+        Effect::Fullscreen(_) => "Fullscreen",
+        Effect::KeepAwake(_) => "KeepAwake",
+        Effect::Title(_) => "Title",
+        Effect::DragWindow => "DragWindow",
+        Effect::Perform(_) => "Perform",
+        Effect::View => "View",
+        Effect::Items { .. } => "Items",
+        Effect::Selection => "Selection",
+        Effect::Marquee(_) => "Marquee",
+        Effect::BeginEdit(_) => "BeginEdit",
+        Effect::EndEdit => "EndEdit",
+        Effect::FocusUi(_) => "FocusUi",
+        Effect::SettingsChanged => "SettingsChanged",
+        Effect::Error(_) => "Error",
+        Effect::Notice(_) => "Notice",
+        Effect::BoardChanged => "BoardChanged",
+        Effect::PickFile { .. } => "PickFile",
+        Effect::SaveFile { .. } => "SaveFile",
+        Effect::SaveFiles { .. } => "SaveFiles",
+        Effect::OpenUrl(_) => "OpenUrl",
+        Effect::RevealBoard(_) => "RevealBoard",
+        Effect::Copy(_) => "Copy",
+        Effect::CopyImage { .. } => "CopyImage",
+        Effect::CopyRich { .. } => "CopyRich",
+        Effect::ReadClipboard => "ReadClipboard",
+        Effect::Net(_) => "Net",
+        Effect::Auth(_) => "Auth",
+        Effect::PickPixel { .. } => "PickPixel",
+        Effect::Media { .. } => "Media",
+        Effect::Fetch { .. } => "Fetch",
+        Effect::FetchAvatar { .. } => "FetchAvatar",
+        Effect::RenderPng { .. } => "RenderPng",
+        Effect::CheckUpdates => "CheckUpdates",
+        Effect::ApplyUpdate => "ApplyUpdate",
+        Effect::RetryStartup => "RetryStartup",
+        Effect::RunBoardImport { .. } => "RunBoardImport",
+        Effect::CancelBoardImport(_) => "CancelBoardImport",
+        Effect::CaptureRegion => "CaptureRegion",
+        Effect::PickFolder { .. } => "PickFolder",
+        Effect::SwitchLibraryFolder { .. } => "SwitchLibraryFolder",
+        Effect::ComputeDominantColors { .. } => "ComputeDominantColors",
+        Effect::OpenIntent(_) => "OpenIntent",
+    }
+}
+
+// ============================================================================
+// wasm-bindgen JS surface (`web/src/api.ts`)
+// ============================================================================
+
+/// Whether a finished histogram read must chain a new one because the selection now needs another source.
+///
+/// A `None` blob for the *same* source must not retry (it would loop forever), but a pending read for a
+/// different source (the user switched images while reading) must continue even when this one failed.
+#[cfg(any(target_arch = "wasm32", test))]
+fn adjust_read_needs_retry(
+    pending: Option<&ref_core::color::AdjustHistogramSource>,
+    finished: &ref_core::color::AdjustHistogramSource,
+) -> bool {
+    pending.is_some_and(|next| next != finished)
+}
+
+#[cfg(target_arch = "wasm32")]
+mod wasm_api {
+    use super::*;
+    use crate::host::js::{JsHost, parse_start_options};
+    use crate::input::decode_ui_value;
+    use crate::sync_bridge::WebBlobIo;
+    use js_sys::{Array, Object, Reflect, Uint8Array};
+    use std::rc::Weak;
+    use std::sync::Arc;
+    use wasm_bindgen::prelude::*;
+
+    fn set_prop(obj: &Object, key: &str, val: JsValue) {
+        let _ = Reflect::set(obj, &JsValue::from_str(key), &val);
+    }
+
+    fn png_render_to_js(render: PngRender) -> JsValue {
+        let obj = Object::new();
+        let rect = Array::new();
+        for v in render.rect {
+            rect.push(&JsValue::from_f64(v));
+        }
+        let ids = Array::new();
+        for id in render.node_ids {
+            ids.push(&JsValue::from_f64(f64::from(id)));
+        }
+        set_prop(&obj, "rect", rect.into());
+        set_prop(&obj, "scale", JsValue::from_f64(render.scale));
+        set_prop(&obj, "nodeIds", ids.into());
+        obj.into()
+    }
+
+    fn shell_effect_to_js(effect: ShellEffect) -> JsValue {
+        let obj = Object::new();
+        match effect {
+            ShellEffect::OpenUrl { url } => {
+                set_prop(&obj, "kind", JsValue::from_str("openUrl"));
+                set_prop(&obj, "url", JsValue::from_str(&url));
+            }
+            ShellEffect::Copy { text } => {
+                set_prop(&obj, "kind", JsValue::from_str("copy"));
+                set_prop(&obj, "text", JsValue::from_str(&text));
+            }
+            ShellEffect::CopyRich { text, render } => {
+                set_prop(&obj, "kind", JsValue::from_str("copyRich"));
+                set_prop(&obj, "text", JsValue::from_str(&text));
+                set_prop(&obj, "render", render.map_or(JsValue::NULL, png_render_to_js));
+            }
+            ShellEffect::CopyImage { png } => {
+                set_prop(&obj, "kind", JsValue::from_str("copyImage"));
+                set_prop(&obj, "png", Uint8Array::from(png.as_slice()).into());
+            }
+            ShellEffect::RenderPng { name, render } => {
+                set_prop(&obj, "kind", JsValue::from_str("renderPng"));
+                set_prop(&obj, "name", JsValue::from_str(&name));
+                set_prop(&obj, "render", png_render_to_js(render));
+            }
+            ShellEffect::Download { name, bytes } => {
+                set_prop(&obj, "kind", JsValue::from_str("download"));
+                set_prop(&obj, "name", JsValue::from_str(&name));
+                set_prop(&obj, "bytes", Uint8Array::from(bytes.as_slice()).into());
+            }
+            ShellEffect::DownloadFiles { files } => {
+                set_prop(&obj, "kind", JsValue::from_str("downloadFiles"));
+                let list = Array::new();
+                for (name, bytes) in files {
+                    let file = Object::new();
+                    set_prop(&file, "name", JsValue::from_str(&name));
+                    set_prop(&file, "bytes", Uint8Array::from(bytes.as_slice()).into());
+                    list.push(&file.into());
+                }
+                set_prop(&obj, "files", list.into());
+            }
+            ShellEffect::Fullscreen { on } => {
+                set_prop(&obj, "kind", JsValue::from_str("fullscreen"));
+                set_prop(&obj, "on", JsValue::from_bool(on));
+            }
+            ShellEffect::WakeLock { on } => {
+                set_prop(&obj, "kind", JsValue::from_str("wakeLock"));
+                set_prop(&obj, "on", JsValue::from_bool(on));
+            }
+            ShellEffect::Title { text } => {
+                set_prop(&obj, "kind", JsValue::from_str("title"));
+                set_prop(&obj, "text", JsValue::from_str(&text));
+            }
+            ShellEffect::Media { id, asset, playing, time, seek, looping, muted, volume, speed } => {
+                set_prop(&obj, "kind", JsValue::from_str("media"));
+                set_prop(&obj, "id", JsValue::from_str(&id));
+                set_prop(&obj, "asset", asset.as_deref().map_or(JsValue::NULL, JsValue::from_str));
+                set_prop(&obj, "playing", JsValue::from_bool(playing));
+                set_prop(&obj, "time", JsValue::from_f64(time));
+                set_prop(&obj, "seek", seek.map_or(JsValue::NULL, JsValue::from_f64));
+                set_prop(&obj, "loop", JsValue::from_bool(looping));
+                set_prop(&obj, "muted", JsValue::from_bool(muted));
+                set_prop(&obj, "volume", JsValue::from_f64(volume));
+                set_prop(&obj, "speed", JsValue::from_f64(speed));
+            }
+            ShellEffect::BeginEdit { id, text, sel_start, sel_end } => {
+                set_prop(&obj, "kind", JsValue::from_str("beginEdit"));
+                set_prop(&obj, "id", JsValue::from_str(&id));
+                set_prop(&obj, "text", JsValue::from_str(&text));
+                set_prop(&obj, "selStart", JsValue::from_f64(sel_start as f64));
+                set_prop(&obj, "selEnd", JsValue::from_f64(sel_end as f64));
+            }
+            ShellEffect::TextSelection { start, end } => {
+                set_prop(&obj, "kind", JsValue::from_str("textSelection"));
+                set_prop(&obj, "start", JsValue::from_f64(start as f64));
+                set_prop(&obj, "end", JsValue::from_f64(end as f64));
+            }
+            ShellEffect::EndEdit => {
+                set_prop(&obj, "kind", JsValue::from_str("endEdit"));
+            }
+            ShellEffect::PickFile { purpose, extensions, multiple } => {
+                set_prop(&obj, "kind", JsValue::from_str("pickFile"));
+                set_prop(&obj, "purpose", JsValue::from_str(&purpose));
+                let list = Array::new();
+                for ext in extensions {
+                    list.push(&JsValue::from_str(&ext));
+                }
+                set_prop(&obj, "extensions", list.into());
+                set_prop(&obj, "multiple", JsValue::from_bool(multiple));
+            }
+            ShellEffect::ReadClipboard => {
+                set_prop(&obj, "kind", JsValue::from_str("readClipboard"));
+            }
+            ShellEffect::Fetch { url, purpose } => {
+                set_prop(&obj, "kind", JsValue::from_str("fetch"));
+                set_prop(&obj, "url", JsValue::from_str(&url));
+                set_prop(&obj, "purpose", JsValue::from_str(&purpose));
+            }
+            ShellEffect::FocusUi { id } => {
+                set_prop(&obj, "kind", JsValue::from_str("focusUi"));
+                set_prop(&obj, "id", id.as_deref().map_or(JsValue::NULL, JsValue::from_str));
+            }
+        }
+        obj.into()
+    }
+
+    fn get(obj: &JsValue, key: &str) -> JsValue {
+        Reflect::get(obj, &JsValue::from_str(key)).unwrap_or(JsValue::UNDEFINED)
+    }
+
+    /// `DropPayload` of `web/src/api.ts`; anything malformed is skipped, never a panic.
+    fn decode_prepared(val: &JsValue) -> Option<ref_core::library::PrimedMedia> {
+        if !val.is_object() || val.is_null() {
+            return None;
+        }
+        let hash = get(val, "hash").as_string()?;
+        if !ref_core::library::valid_blob_hash(&hash) {
+            return None;
+        }
+        let mime = get(val, "mime").as_string()?;
+        let width = get(val, "width").as_f64().filter(|n| n.is_finite() && *n > 0.0)?;
+        let height = get(val, "height").as_f64().filter(|n| n.is_finite() && *n > 0.0)?;
+        let size = get(val, "size").as_f64().filter(|n| n.is_finite() && *n >= 0.0)? as u64;
+        let dhash = decode_dhash(&get(val, "dhash"));
+        Some(ref_core::library::PrimedMedia { hash, mime, width, height, size, dhash })
+    }
+
+    fn decode_drop(payload: &JsValue, host: &dyn HostPort, board: Option<&str>) -> Option<WebDrop> {
+        if !payload.is_object() {
+            return None;
+        }
+        let strings = |v: JsValue| -> Vec<String> {
+            v.dyn_into::<Array>()
+                .map(|a| a.iter().filter_map(|s| s.as_string()).collect())
+                .unwrap_or_default()
+        };
+        let mut files = Vec::new();
+        let mut prepared_files = Vec::new();
+        if let Ok(list) = get(payload, "files").dyn_into::<Array>() {
+            for file in list.iter() {
+                let name = get(&file, "name").as_string().unwrap_or_default();
+                if let Some(b) = board
+                    && let Some(meta) = decode_prepared(&get(&file, "prepared"))
+                    && host.blob_has(b, &meta.hash)
+                {
+                    // Bytes are already verified and persisted in IndexedDB by the media worker:
+                    // avoid copying multi-megabyte buffers into wasm linear memory or re-hashing.
+                    prepared_files.push((name, meta));
+                    continue;
+                }
+                if let Ok(bytes) = get(&file, "bytes").dyn_into::<Uint8Array>() {
+                    files.push((name, bytes.to_vec()));
+                }
+            }
+        }
+        let at = get(payload, "at");
+        let at = (at.is_object())
+            .then(|| (get(&at, "x").as_f64(), get(&at, "y").as_f64()))
+            .and_then(|(x, y)| Some([x?, y?]))
+            .filter(|p| p[0].is_finite() && p[1].is_finite());
+        Some(WebDrop {
+            files,
+            prepared_files,
+            urls: strings(get(payload, "urls")),
+            html: get(payload, "html").as_string(),
+            text: get(payload, "text").as_string(),
+            at,
+            from_paste: get(payload, "fromPaste").as_bool().unwrap_or(false),
+        })
+    }
+
+    /// A JS `bigint` (or a safe integer number) as a 64-bit perceptual hash; `null` is none.
+    fn decode_dhash(value: &JsValue) -> Option<u64> {
+        if let Some(big) = value.dyn_ref::<js_sys::BigInt>() {
+            return u64::try_from(big.clone()).ok();
+        }
+        value.as_f64().filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0).map(|n| n as u64)
+    }
+
+    /// For the media worker (spec 6.5): `{ hash, mime, width, height, dhash }`, no `App` needed.
+    #[wasm_bindgen(js_name = prepareMedia)]
+    pub fn prepare_media_js(bytes: &[u8]) -> JsValue {
+        let media = prepare_media(bytes);
+        let obj = Object::new();
+        set_prop(&obj, "hash", JsValue::from_str(&media.hash));
+        set_prop(&obj, "mime", JsValue::from_str(&media.mime));
+        set_prop(&obj, "width", JsValue::from_f64(media.width));
+        set_prop(&obj, "height", JsValue::from_f64(media.height));
+        set_prop(&obj, "dhash", media.dhash.map_or(JsValue::NULL, |d| js_sys::BigInt::from(d).into()));
+        obj.into()
+    }
+
+    fn adjust_blob_location<'a>(host: &dyn HostPort, board: &'a str, asset: &str) -> Option<(&'a str, u64)> {
+        host.blob_size(board, asset).map(|size| (board, size))
+            .or_else(|| host.blob_size("", asset).map(|size| ("", size)))
+    }
+
+    async fn read_adjust_blob(host: &dyn HostPort, board: &str, asset: &str) -> Option<Vec<u8>> {
+        let (board, size) = adjust_blob_location(host, board, asset)?;
+        host.blob_read(board, asset, 0, size).await
+    }
+
+    fn spawn_adjust_reads(rc: &Rc<RefCell<AppCore>>) {
+        let (host, histogram, pixel) = {
+            let Ok(mut inner) = rc.try_borrow_mut() else { return };
+            let host = inner.host();
+            let histogram = if !inner.reading_adjust_histogram {
+                inner.core.board_id().and_then(|board| {
+                    let source = inner.core.pending_adjust_histogram()?;
+                    adjust_blob_location(&*host, board, &source.asset)?;
+                    Some((board.to_owned(), source))
+                })
+            } else {
+                None
+            };
+            inner.reading_adjust_histogram |= histogram.is_some();
+            (host, histogram, inner.pending_adjust_pick.take())
+        };
+        if let Some((board, source)) = histogram {
+            let weak = Rc::downgrade(rc);
+            let host = host.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let bytes = read_adjust_blob(&*host, &board, &source.asset).await;
+                let Some(rc) = weak.upgrade() else { return };
+                let (accepted, retry) = {
+                    let mut inner = rc.borrow_mut();
+                    inner.reading_adjust_histogram = false;
+                    let retry = adjust_read_needs_retry(inner.core.pending_adjust_histogram().as_ref(), &source);
+                    let accepted = inner.core.board_id() == Some(board.as_str())
+                        && bytes.as_ref().is_some_and(|bytes| inner.core.supply_adjust_histogram(source, bytes));
+                    (accepted, retry)
+                };
+                if accepted {
+                    host.wake();
+                } else if retry {
+                    // A changed selection may now be waiting for a different source, even if this blob read failed.
+                    spawn_adjust_reads(&rc);
+                }
+            });
+        }
+        if let Some(pick) = pixel {
+            let weak = Rc::downgrade(rc);
+            wasm_bindgen_futures::spawn_local(async move {
+                let bytes = read_adjust_blob(&*host, &pick.board, &pick.asset).await;
+                if let (Some(rc), Some(bytes)) = (weak.upgrade(), bytes) {
+                    rc.borrow_mut().finish_adjust_pick(pick, &bytes);
+                }
+            });
+        }
+    }
+
+    fn drain_and_spawn(rc: &Rc<RefCell<AppCore>>) {
+        spawn_adjust_reads(rc);
+        let (spawns, host, store_state, node_key) = {
+            let Ok(mut inner) = rc.try_borrow_mut() else {
+                return;
+            };
+            let spawns = inner.drain_pending_spawns();
+            if spawns.is_empty() {
+                return;
+            }
+            (spawns, inner.host(), inner.store_state(), inner.node_key())
+        };
+        for (boot_gen, relay_url, user, serve) in spawns {
+            spawn_web_sync(Rc::downgrade(rc), host.clone(), store_state.clone(), node_key, boot_gen, relay_url, user, serve);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_web_sync(
+        weak: Weak<RefCell<AppCore>>,
+        host: Rc<dyn HostPort>,
+        store_state: Rc<RefCell<StoreState>>,
+        node_key: [u8; 32],
+        boot_gen: u64,
+        relay_url: String,
+        user: ref_sync::UserInfo,
+        serve: bool,
+    ) {
+        wasm_bindgen_futures::spawn_local(async move {
+            let cfg = ref_sync::WebConfig {
+                key: node_key,
+                relay_url: relay_url.clone(),
+                user: user.clone(),
+                blobs: Arc::new(WebBlobIo::new(host.clone(), store_state)),
+                policy: ref_sync::BlobPolicy::Visible,
+                // An editor serves blobs; `SyncBridge::set_can_write` switches it when the role changes.
+                serve,
+            };
+            match ref_sync::start_web(cfg).await {
+                Ok((handle, mut rx)) => {
+                    let Some(rc) = weak.upgrade() else {
+                        handle.shutdown();
+                        return;
+                    };
+                    let accepted = {
+                        let Ok(mut inner) = rc.try_borrow_mut() else {
+                            handle.shutdown();
+                            return;
+                        };
+                        inner.on_sync_boot_ready(boot_gen, handle, user, relay_url)
+                    };
+                    if !accepted {
+                        return;
+                    }
+                    drain_and_spawn(&rc);
+                    host.wake();
+
+                    while let Some(ev) = rx.recv().await {
+                        let Some(rc) = weak.upgrade() else {
+                            break;
+                        };
+                        if let Ok(mut inner) = rc.try_borrow_mut() {
+                            inner.on_sync_event(ev);
+                        }
+                        drain_and_spawn(&rc);
+                    }
+
+                    if let Some(rc) = weak.upgrade() {
+                        if let Ok(mut inner) = rc.try_borrow_mut() {
+                            inner.on_sync_boot_or_stream_failed(
+                                boot_gen,
+                                ref_core::i18n::tr("Live sync stopped.").into_owned(),
+                            );
+                        }
+                        drain_and_spawn(&rc);
+                        host.wake();
+                    }
+                }
+                Err(err) => {
+                    if let Some(rc) = weak.upgrade() {
+                        if let Ok(mut inner) = rc.try_borrow_mut() {
+                            inner.on_sync_boot_or_stream_failed(boot_gen, format!("{err:#}"));
+                        }
+                        drain_and_spawn(&rc);
+                        host.wake();
+                    }
+                }
+            }
+        });
+    }
+
+    /// Supply a catalog packaged by the production web shell.
+    #[cfg(feature = "external-locales")]
+    #[wasm_bindgen(js_name = installLocaleCatalog)]
+    pub fn install_locale_catalog(code: &str, json: String) {
+        ref_core::i18n::install_catalog(code, json);
+    }
+
+    /// Create a new `App` instance from `(host: Host, options: StartOptions)`.
+    #[wasm_bindgen]
+    pub fn start(host: JsValue, options: JsValue) -> Result<App, JsValue> {
+        App::new(host, options)
+    }
+
+    /// Web viewer application surface implementing `App` of `web/src/api.ts`.
+    #[wasm_bindgen]
+    pub struct App {
+        inner: Rc<RefCell<AppCore>>,
+    }
+
+    impl App {
+        pub(crate) fn inner_ref(&self) -> &Rc<RefCell<AppCore>> {
+            &self.inner
+        }
+    }
+
+    #[wasm_bindgen]
+    impl App {
+        #[wasm_bindgen(constructor)]
+        pub fn new(host: JsValue, options: JsValue) -> Result<App, JsValue> {
+            let js_host: Rc<dyn HostPort> = Rc::new(JsHost::from_js(host)?);
+            let parsed = parse_start_options(&options)?;
+            let core = AppCore::new(js_host, parsed);
+            Ok(Self { inner: Rc::new(RefCell::new(core)) })
+        }
+
+        #[wasm_bindgen(js_name = openLink)]
+        pub fn open_link(&self, href: &str, guest_name: &str) {
+            if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                inner.open_link(href, guest_name);
+            }
+            drain_and_spawn(&self.inner);
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[wasm_bindgen(js_name = setViewport)]
+        pub fn set_viewport(
+            &self,
+            width: f64,
+            height: f64,
+            dpr: f64,
+            visible_x: Option<f64>,
+            visible_y: Option<f64>,
+            visible_w: Option<f64>,
+            visible_h: Option<f64>,
+        ) {
+            if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                let visible = match (visible_x, visible_y, visible_w, visible_h) {
+                    (Some(vx), Some(vy), Some(vw), Some(vh)) => Some([vx, vy, vw, vh]),
+                    _ => None,
+                };
+                inner.set_viewport_with_visible(width, height, dpr, visible);
+            }
+            drain_and_spawn(&self.inner);
+        }
+
+        pub fn tick(&self, now_ms: f64) {
+            if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                inner.tick(now_ms);
+            }
+            drain_and_spawn(&self.inner);
+        }
+
+        /// Send local edits now; returns ms to wait before calling again (0 = nothing waiting).
+        #[wasm_bindgen(js_name = sendNow)]
+        pub fn send_now(&self, now_ms: f64) -> f64 {
+            let wait = match self.inner.try_borrow_mut() {
+                Ok(mut inner) => inner.send_now(now_ms),
+                Err(_) => 0.0,
+            };
+            drain_and_spawn(&self.inner);
+            wait
+        }
+
+        pub fn reconnect(&self) {
+            self.with(AppCore::reconnect);
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn pointer(
+            &self,
+            kind: &str,
+            id: i32,
+            x: f64,
+            y: f64,
+            button: i32,
+            mods: u32,
+            device: &str,
+            clicks: u32,
+            pressure: f64,
+        ) {
+            if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                inner.pointer_pressure(kind, id, x, y, button, mods, device, clicks, pressure);
+            }
+            drain_and_spawn(&self.inner);
+        }
+
+        pub fn wheel(&self, x: f64, y: f64, dx: f64, dy: f64, mods: u32) {
+            if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                inner.wheel(x, y, dx, dy, mods);
+            }
+            drain_and_spawn(&self.inner);
+        }
+
+        pub fn pinch(&self, x: f64, y: f64, scale: f64, dx: f64, dy: f64) {
+            if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                inner.pinch(x, y, scale, dx, dy);
+            }
+            drain_and_spawn(&self.inner);
+        }
+
+        pub fn key(&self, key: &str, code: &str, mods: u32, down: bool) -> bool {
+            let handled = self
+                .inner
+                .try_borrow_mut()
+                .map(|mut inner| inner.key(key, code, mods, down))
+                .unwrap_or(false);
+            drain_and_spawn(&self.inner);
+            handled
+        }
+
+        pub fn ui(&self, panel: &str, id: &str, value: JsValue) {
+            let Some(decoded) = decode_ui_value(&value) else {
+                return;
+            };
+            if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                inner.ui(panel, id, decoded);
+            }
+            drain_and_spawn(&self.inner);
+        }
+
+        #[wasm_bindgen(js_name = takeFrames)]
+        pub fn take_frames(&self) -> Array {
+            let frames = self
+                .inner
+                .try_borrow_mut()
+                .map(|mut inner| inner.take_frames())
+                .unwrap_or_default();
+            let out = Array::new_with_length(frames.len() as u32);
+            for (idx, bytes) in frames.into_iter().enumerate() {
+                out.set(idx as u32, Uint8Array::from(bytes.as_slice()).into());
+            }
+            out
+        }
+
+        pub fn panels(&self) -> Array {
+            let names = self
+                .inner
+                .try_borrow()
+                .map(|inner| inner.panels())
+                .unwrap_or_default();
+            let out = Array::new_with_length(names.len() as u32);
+            for (idx, name) in names.into_iter().enumerate() {
+                out.set(idx as u32, JsValue::from_str(name));
+            }
+            out
+        }
+
+        pub fn panel(&self, name: &str) -> JsValue {
+            match self.inner.try_borrow().ok().and_then(|inner| inner.panel_json(name)) {
+                Some(json) => JsValue::from_str(&json),
+                None => JsValue::NULL,
+            }
+        }
+
+        #[wasm_bindgen(js_name = takeEffects)]
+        pub fn take_effects(&self) -> Array {
+            let effects = self
+                .inner
+                .try_borrow_mut()
+                .map(|mut inner| inner.take_effects())
+                .unwrap_or_default();
+            let out = Array::new_with_length(effects.len() as u32);
+            for (idx, eff) in effects.into_iter().enumerate() {
+                out.set(idx as u32, shell_effect_to_js(eff));
+            }
+            out
+        }
+
+        #[wasm_bindgen(js_name = themeCss)]
+        pub fn theme_css(&self) -> String {
+            self.inner
+                .try_borrow()
+                .map(|inner| inner.theme_css())
+                .unwrap_or_default()
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[wasm_bindgen(js_name = rasterText)]
+        pub fn raster_text(
+            &self,
+            text: &str,
+            family: &str,
+            size: f64,
+            weight: f64,
+            italic: bool,
+            spacing: f64,
+            scale: f64,
+            color: Option<u32>,
+            device_ppem: Option<f32>,
+        ) -> JsValue {
+            let Some(run) = media::raster_text(text, family, size, weight, italic, spacing, scale, color, device_ppem)
+            else {
+                return JsValue::NULL;
+            };
+            let obj = Object::new();
+            set_prop(&obj, "width", JsValue::from_f64(f64::from(run.width)));
+            set_prop(&obj, "height", JsValue::from_f64(f64::from(run.height)));
+            set_prop(&obj, "left", JsValue::from_f64(f64::from(run.left)));
+            set_prop(&obj, "top", JsValue::from_f64(f64::from(run.top)));
+            set_prop(&obj, "data", Uint8Array::from(run.data.as_slice()).into());
+            set_prop(&obj, "rgba", JsValue::from_bool(run.rgba));
+            set_prop(&obj, "minPpem", JsValue::from_f64(f64::from(run.ppem_range[0])));
+            set_prop(&obj, "maxPpem", JsValue::from_f64(f64::from(run.ppem_range[1])));
+            obj.into()
+        }
+
+        #[wasm_bindgen(js_name = sharpText)]
+        pub fn sharp_text(&self) -> bool {
+            self.inner.try_borrow().map(|inner| inner.sharp_text()).unwrap_or(false)
+        }
+
+        #[wasm_bindgen(js_name = glyphFrame)]
+        pub fn glyph_frame(&self, budget_ms: f64, soft_pages: Option<u32>) {
+            media::glyph_frame(budget_ms, soft_pages.map(|n| n as usize));
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[wasm_bindgen(js_name = glyphRun)]
+        pub fn glyph_run(
+            &self,
+            node_id: u32,
+            run_index: u32,
+            text: &str,
+            family: &str,
+            size: f64,
+            weight: f64,
+            italic: bool,
+            spacing: f64,
+            x: f64,
+            baseline: f64,
+            color: u32,
+            device_ppem: Option<f64>,
+        ) -> JsValue {
+            let Some(run) = media::glyph_run(
+                node_id, run_index, text, family, size, weight, italic, spacing, x, baseline, color, device_ppem.unwrap_or(size),
+            ) else {
+                return JsValue::NULL;
+            };
+            let obj = Object::new();
+            set_prop(&obj, "verts", js_sys::Float32Array::from(run.verts.as_slice()).into());
+            set_prop(&obj, "pages", js_sys::Uint16Array::from(run.pages.as_slice()).into());
+            set_prop(&obj, "kinds", js_sys::Uint8Array::from(run.kinds.as_slice()).into());
+            set_prop(&obj, "pending", JsValue::from_bool(run.pending));
+            obj.into()
+        }
+
+        #[wasm_bindgen(js_name = glyphDropNode)]
+        pub fn glyph_drop_node(&self, node_id: u32) {
+            media::glyph_drop_node(node_id);
+        }
+
+        #[wasm_bindgen(js_name = glyphClearNodes)]
+        pub fn glyph_clear_nodes(&self) {
+            media::glyph_clear_nodes();
+        }
+
+        #[wasm_bindgen(js_name = glyphUploads)]
+        pub fn glyph_uploads(&self) -> Array {
+            let uploads = media::glyph_uploads();
+            let out = Array::new_with_length(uploads.len() as u32);
+            for (idx, up) in uploads.into_iter().enumerate() {
+                let obj = Object::new();
+                set_prop(&obj, "page", JsValue::from_f64(f64::from(up.page)));
+                let bitmap = up.kind == ref_text::atlas::PageKind::Bitmap;
+                set_prop(&obj, "kind", JsValue::from_f64(f64::from(u8::from(bitmap))));
+                set_prop(&obj, "x", JsValue::from_f64(f64::from(up.x)));
+                set_prop(&obj, "y", JsValue::from_f64(f64::from(up.y)));
+                set_prop(&obj, "width", JsValue::from_f64(f64::from(up.width)));
+                set_prop(&obj, "height", JsValue::from_f64(f64::from(up.height)));
+                set_prop(&obj, "data", Uint8Array::from(up.rgba.as_slice()).into());
+                out.set(idx as u32, obj.into());
+            }
+            out
+        }
+
+        #[wasm_bindgen(js_name = glyphEpoch)]
+        pub fn glyph_epoch(&self) -> f64 {
+            media::glyph_epoch()
+        }
+
+        #[wasm_bindgen(js_name = glyphReset)]
+        pub fn glyph_reset(&self) {
+            media::glyph_reset();
+        }
+
+        #[wasm_bindgen(js_name = glyphStats)]
+        pub fn glyph_stats(&self) -> JsValue {
+            let s = media::glyph_stats();
+            let obj = Object::new();
+            set_prop(&obj, "glyphs", JsValue::from_f64(s.glyphs as f64));
+            set_prop(&obj, "pages", JsValue::from_f64(s.pages as f64));
+            set_prop(&obj, "plain", JsValue::from_f64(s.plain as f64));
+            set_prop(&obj, "evicted", JsValue::from_f64(s.evicted as f64));
+            set_prop(&obj, "pageSize", JsValue::from_f64(f64::from(s.page_size)));
+            set_prop(&obj, "range", JsValue::from_f64(f64::from(s.range)));
+            set_prop(&obj, "guard", JsValue::from_f64(f64::from(s.guard)));
+            set_prop(&obj, "weightBias", JsValue::from_f64(f64::from(s.weight_bias)));
+            set_prop(&obj, "bitmapPages", JsValue::from_f64(s.bitmap_pages as f64));
+            obj.into()
+        }
+
+        #[wasm_bindgen(js_name = lodSide)]
+        pub fn lod_side(
+            &self,
+            w: f64,
+            h: f64,
+            scale: f64,
+            previous: u32,
+            dpr: f64,
+            native: u32,
+        ) -> u32 {
+            media::lod_side(w, h, scale, previous, dpr, native)
+        }
+
+        #[wasm_bindgen(js_name = decodeImage)]
+        pub fn decode_image(&self, bytes: &[u8], max_side: u32) -> JsValue {
+            let Some(rgba) = media::decode_image(bytes, max_side) else {
+                return JsValue::NULL;
+            };
+            let obj = Object::new();
+            set_prop(&obj, "width", JsValue::from_f64(f64::from(rgba.width)));
+            set_prop(&obj, "height", JsValue::from_f64(f64::from(rgba.height)));
+            set_prop(&obj, "data", Uint8Array::from(rgba.data.as_slice()).into());
+            obj.into()
+        }
+
+        #[wasm_bindgen(js_name = blobReady)]
+        pub fn blob_ready(&self, board: &str, hash: &str) {
+            if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                inner.blob_ready(board, hash);
+            }
+            drain_and_spawn(&self.inner);
+        }
+
+        #[wasm_bindgen(js_name = addFont)]
+        pub fn add_font(&self, ttf: &[u8]) {
+            media::add_font(ttf);
+        }
+
+        /// `{ close, dismiss, decrease, increase, slideOf, textEditor, hue, shade, tools }`: accessible names for the
+        /// shell's widgets.
+        pub fn labels(&self) -> JsValue {
+            let obj = Object::new();
+            if let Ok(inner) = self.inner.try_borrow() {
+                for (key, text) in inner.labels() {
+                    set_prop(&obj, key, JsValue::from_str(&text));
+                }
+            }
+            obj.into()
+        }
+
+        #[wasm_bindgen(js_name = mediaProgress)]
+        pub fn media_progress(&self, id: &str, playing: bool, time: f64, duration: f64) {
+            if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                inner.media_progress(id, playing, time, duration);
+            }
+            drain_and_spawn(&self.inner);
+        }
+
+        /// Run one input call on the core, then start any sync the dispatch asked for.
+        fn with<R: Default>(&self, f: impl FnOnce(&mut AppCore) -> R) -> R {
+            let out = self.inner.try_borrow_mut().map(|mut inner| f(&mut inner)).unwrap_or_default();
+            drain_and_spawn(&self.inner);
+            out
+        }
+
+        #[wasm_bindgen(js_name = uiKey)]
+        pub fn ui_key(&self, panel: &str, id: &str, key: &str, code: &str, mods: u32, text: &str) -> bool {
+            self.with(|inner| inner.ui_key(panel, id, key, code, mods, text))
+        }
+
+        #[wasm_bindgen(js_name = textInput)]
+        pub fn text_input(&self, value: &str) {
+            self.with(|inner| inner.text_input(value));
+        }
+
+        #[wasm_bindgen(js_name = textSelection)]
+        pub fn text_selection(&self, start_utf16: f64, end_utf16: f64) {
+            let clamp = |n: f64| if n.is_finite() && n > 0.0 { n.min(u32::MAX as f64) as u32 } else { 0 };
+            self.with(|inner| inner.text_selection(clamp(start_utf16), clamp(end_utf16)));
+        }
+
+        #[wasm_bindgen(js_name = textKey)]
+        pub fn text_key(&self, key: &str, code: &str, mods: u32) -> bool {
+            self.with(|inner| inner.text_key(key, code, mods))
+        }
+
+        #[wasm_bindgen(js_name = textBlur)]
+        pub fn text_blur(&self) {
+            self.with(AppCore::text_blur);
+        }
+
+        #[wasm_bindgen(js_name = dragFiles)]
+        pub fn drag_files(&self, over: bool) {
+            self.with(|inner| inner.drag_files(over));
+        }
+
+        pub fn drop(&self, payload: JsValue) {
+            let decoded = self.inner.try_borrow().ok().and_then(|inner| {
+                decode_drop(&payload, inner.host.as_ref(), inner.core.board_id())
+            });
+            let Some(drop) = decoded else { return };
+            self.with(|inner| inner.drop(drop));
+        }
+
+        pub fn file(&self, purpose: &str, name: &str, bytes: &[u8]) {
+            self.with(|inner| inner.file(purpose, name, bytes.to_vec()));
+        }
+
+        #[wasm_bindgen(js_name = fileFailed)]
+        pub fn file_failed(&self, purpose: &str, message: &str) {
+            self.with(|inner| inner.file_failed(purpose, message));
+        }
+
+        /// `null` when the shell may read the file, else the core's message.
+        pub fn accepts(&self, name: &str, size: f64) -> Option<String> {
+            self.inner.try_borrow().ok().and_then(|inner| inner.accepts(name, size))
+        }
+
+        #[wasm_bindgen(js_name = primeMedia)]
+        pub fn prime_media(&self, hash: &str, dhash: JsValue) {
+            let dhash = decode_dhash(&dhash);
+            self.with(|inner| inner.prime_media(hash, dhash));
+        }
+
+        pub fn overlay(&self) -> Option<String> {
+            self.inner.try_borrow().ok().and_then(|inner| inner.overlay_json())
+        }
+
+        pub fn flush(&self) {
+            self.with(AppCore::flush);
+        }
+
+        /// `{ unsent, uploads }`: unsent local edits and the hashes of own blobs no peer has yet.
+        pub fn pending(&self) -> JsValue {
+            let pending = self.inner.try_borrow().map(|inner| inner.pending()).unwrap_or_default();
+            let obj = Object::new();
+            set_prop(&obj, "unsent", JsValue::from_bool(pending.unsent));
+            let uploads = Array::new();
+            for hash in pending.uploads {
+                uploads.push(&JsValue::from_str(&hash));
+            }
+            set_prop(&obj, "uploads", uploads.into());
+            obj.into()
+        }
+
+        /// Bytes the core's store holds in wasm memory (blobs never stay there).
+        #[wasm_bindgen(js_name = storeBytes)]
+        pub fn store_bytes(&self) -> f64 {
+            self.inner.try_borrow().map(|inner| inner.store_state().borrow().bytes_in_memory() as f64).unwrap_or(0.0)
+        }
+
+        pub fn status(&self) -> JsValue {
+            let st = self
+                .inner
+                .try_borrow()
+                .map(|inner| inner.status())
+                .unwrap_or(AppStatus { state: "idle", peers: 0 });
+            let obj = Object::new();
+            set_prop(&obj, "state", JsValue::from_str(st.state));
+            set_prop(&obj, "peers", JsValue::from_f64(st.peers as f64));
+            obj.into()
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use wasm_api::{App, prepare_media_js, start};
+
+#[cfg(target_arch = "wasm32")]
+impl App {
+    /// Read the glue's state from Rust (tests and diagnostics; not part of the JS surface).
+    pub fn with_core<R>(&self, f: impl FnOnce(&AppCore) -> R) -> Option<R> {
+        self.inner_ref().try_borrow().ok().map(|inner| f(&inner))
+    }
+}
+
+// ============================================================================
+// Native unit tests for AppCore (run via `cargo test -p miref-web`)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ref_core::access::{AccessBody, Guest, Member, Role, SignedAccess};
+    use ref_core::doc::Board;
+    use ref_core::{Platform, fixtures};
+    use ref_core::camera::Camera;
+    use std::cell::Cell;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    struct TestHost {
+        now: Cell<u64>,
+        writes: RefCell<Vec<(String, Option<Vec<u8>>)>>,
+        blobs: RefCell<BTreeSet<(String, String)>>,
+        wakes: Cell<u32>,
+        /// `Host.blobPut` calls: `(board, hash, byte length)`.
+        puts: RefCell<Vec<(String, String, usize)>>,
+    }
+
+    impl TestHost {
+        fn new() -> Self {
+            Self {
+                now: Cell::new(1_000_000),
+                writes: RefCell::new(Vec::new()),
+                blobs: RefCell::new(BTreeSet::new()),
+                wakes: Cell::new(0),
+                puts: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HostPort for TestHost {
+        fn now_ms(&self) -> u64 { self.now.get() }
+        fn store_write(&self, name: &str, bytes: Option<&[u8]>) {
+            self.writes.borrow_mut().push((name.to_owned(), bytes.map(|b| b.to_vec())));
+        }
+        fn blob_has(&self, board: &str, hash: &str) -> bool {
+            self.blobs.borrow().contains(&(board.to_owned(), hash.to_owned()))
+        }
+        fn blob_open(&self, _board: &str, _hash: &str, _total: u64) -> i32 { -1 }
+        fn blob_write(&self, _sink: i32, _chunk: &[u8]) -> bool { true }
+        fn blob_close(&self, _sink: i32, _ok: bool) {}
+        fn wake(&self) { self.wakes.set(self.wakes.get() + 1); }
+        fn blob_put(&self, board: &str, hash: &str, bytes: &[u8]) {
+            self.puts.borrow_mut().push((board.to_owned(), hash.to_owned(), bytes.len()));
+            self.blobs.borrow_mut().insert((board.to_owned(), hash.to_owned()));
+        }
+        fn blob_size(&self, board: &str, hash: &str) -> Option<u64> {
+            let puts = self.puts.borrow();
+            puts.iter().find(|(b, h, _)| b == board && h == hash).map(|(_, _, n)| *n as u64)
+        }
+    }
+
+    /// Build a validly signed access record + owner pin so `openLink` admits `viewer_key` offline.
+    fn seed_admitted_fixture_files(
+        board_id: &str,
+        owner_key: &[u8; 32],
+        viewer_key: &[u8; 32],
+        items: Vec<ref_editor::Node>,
+    ) -> (BTreeMap<String, Vec<u8>>, String) {
+        seed_with_role(board_id, owner_key, viewer_key, items, Role::Viewer)
+    }
+
+    /// The fixture record with the guest given `role` (`Viewer` or `Editor`).
+    fn seed_with_role(
+        board_id: &str,
+        owner_key: &[u8; 32],
+        viewer_key: &[u8; 32],
+        items: Vec<ref_editor::Node>,
+        role: Role,
+    ) -> (BTreeMap<String, Vec<u8>>, String) {
+        let owner_node = ref_sync::node_id_from_key(owner_key);
+        let viewer_node = ref_sync::node_id_from_key(viewer_key);
+
+        let board = Board::from_items("Fixture Board", items, 1).unwrap();
+        let doc_bytes = board.snapshot().unwrap();
+
+        let body = AccessBody {
+            board: board_id.to_owned(),
+            owner_node: owner_node.clone(),
+            rev: 1,
+            members: vec![Member {
+                email: "owner@example.com".into(),
+                name: "Owner".into(),
+                role: Role::Owner,
+                nodes: vec![owner_node.clone()],
+                picture: String::new(),
+            }],
+            signer: owner_node.clone(),
+            recovery: vec![],
+            pending_owner: String::new(),
+            links: vec![],
+            guests: vec![Guest {
+                node: viewer_node.clone(),
+                name: "Viewer".into(),
+                role,
+                link: "link1".into(),
+            }],
+        };
+        let mut sign_msg = b"miref-board-access-v1\0".to_vec();
+        sign_msg.extend(serde_json::to_vec(&body).unwrap());
+        let signature = ref_sync::sign_with_key(owner_key, &sign_msg);
+        let signed = SignedAccess { body, signature };
+
+        let mut pin_msg = b"miref-owner-pin-v1\0".to_vec();
+        pin_msg.extend(board_id.as_bytes());
+        pin_msg.push(0);
+        pin_msg.extend(owner_node.as_bytes());
+        let pin_sig = ref_sync::sign_with_key(viewer_key, &pin_msg);
+        let pin_json = serde_json::json!({
+            "board": board_id,
+            "ownerNode": owner_node,
+            "signature": pin_sig,
+        });
+
+        let mut files = BTreeMap::new();
+        files.insert(format!("boards/{board_id}/doc.loro"), doc_bytes);
+        files.insert(format!("access/{board_id}.json"), serde_json::to_vec(&signed).unwrap());
+        files.insert(format!("access/{board_id}.pin.json"), serde_json::to_vec(&pin_json).unwrap());
+
+        let link = format!("https://miref.e18.us/b/{board_id}#t={owner_node}");
+        (files, link)
+    }
+
+    fn world_transform(frame: &ref_canvas::protocol::Frame) -> Option<[f64; 6]> {
+        frame.ops.iter().find_map(|op| match op {
+            ref_canvas::protocol::Op::Node(n) if n.id == ref_scene::board::WORLD => Some(n.transform.0),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn bad_link_produces_error_toast_in_toasts_panel() {
+        let host = Rc::new(TestHost::new());
+        let mut app = AppCore::new(
+            host,
+            ParsedStartOptions {
+                node_key: [7; 32],
+                files: BTreeMap::new(),
+                locales: vec!["en-US".into()],
+                platform: Platform::Mac,
+                touch: false,
+                limits: None,
+            },
+        );
+        app.open_link("https://example.invalid/not-a-board", "Ada");
+        let toasts = app.panel_json("toasts").expect("toasts panel should exist");
+        let parsed: serde_json::Value = serde_json::from_str(&toasts).unwrap();
+        assert!(toasts.contains("error") || parsed.to_string().contains("error"), "{toasts}");
+    }
+
+    #[test]
+    fn fixture_document_decodes_panels_pan_and_store_writes() {
+        let owner_key = [1u8; 32];
+        let viewer_key = [2u8; 32];
+        let items = fixtures::board_items();
+        let expected_items = items.len();
+        let (files, link) = seed_admitted_fixture_files("fixture_1", &owner_key, &viewer_key, items);
+
+        let host = Rc::new(TestHost::new());
+        let mut app = AppCore::new(
+            host.clone(),
+            ParsedStartOptions {
+                node_key: viewer_key,
+                files,
+                locales: vec!["en-US".into()],
+                platform: Platform::Mac,
+                touch: false,
+                limits: None,
+            },
+        );
+        app.set_viewport(1280.0, 800.0, 2.0);
+        app.open_link(&link, "Guest A");
+
+        // (b) takeFrames decodes cleanly with expected item nodes.
+        let frames = app.take_frames();
+        assert!(!frames.is_empty(), "expected at least one frame");
+        let decoded = ref_canvas::protocol::decode(frames.last().unwrap()).expect("valid frame");
+        let item_roots = decoded
+            .ops
+            .iter()
+            .filter(|op| matches!(op, ref_canvas::protocol::Op::Node(n) if n.parent == ref_scene::board::WORLD))
+            .count();
+        assert_eq!(item_roots, expected_items, "expected one root node per fixture item");
+        let before_world = world_transform(&decoded).expect("WORLD node");
+
+        // (c) every step-1 panel returns valid JSON or None without panicking.
+        for name in ["topBar", "camera", "pages", "minimap", "toasts", "share", "slideshow", "player", "empty"] {
+            if let Some(json) = app.panel_json(name) {
+                let _: serde_json::Value = serde_json::from_str(&json).expect("valid panel JSON");
+            }
+        }
+
+        // (c2) a viewer gets only step-1 panels: no gallery, library, menus or dock on top of the board.
+        let listed = app.panels();
+        for name in &listed {
+            assert!(Panel::from_name(name).is_some_and(|p| VIEWER_PANELS.contains(&p)), "unexpected panel {name}");
+        }
+        assert!(listed.contains(&"topBar"), "{listed:?}");
+        for name in ["gallery", "library", "mainMenu", "contextMenu", "dock"] {
+            assert!(app.panel_json(name).is_none(), "{name} must not reach a viewer");
+        }
+        // Focus mode hides the chrome and lists `overlay` (the exit button); its click leaves focus mode.
+        app.ui("topBar", "topbar:focus", UiValue::Click);
+        assert!(app.panels().contains(&"overlay"), "{:?}", app.panels());
+        assert!(app.panel_json("overlay").is_some_and(|j| j.contains("focus:exit")));
+        app.ui("overlay", "focus:exit", UiValue::Click);
+        assert!(!app.panels().contains(&"overlay"), "{:?}", app.panels());
+        assert!(app.panels().contains(&"topBar"));
+
+        // (d) pointer drag on empty canvas yields a view frame with a moved world transform.
+        app.pointer("down", 1, 10.0, 10.0, 0, 0, "mouse", 1);
+        app.pointer("move", 1, 110.0, 60.0, 0, 0, "mouse", 1);
+        app.pointer("up", 1, 110.0, 60.0, 0, 0, "mouse", 1);
+        let drag_frames = app.take_frames();
+        assert!(!drag_frames.is_empty(), "pointer drag must emit a view frame");
+        let after = ref_canvas::protocol::decode(drag_frames.last().unwrap()).expect("valid drag frame");
+        let after_world = world_transform(&after).expect("WORLD node after drag");
+        assert!(
+            (after_world[4] - before_world[4]).abs() > 10.0 || (after_world[5] - before_world[5]).abs() > 10.0,
+            "world transform must move: before={before_world:?}, after={after_world:?}"
+        );
+
+        // (f) store writes (e.g. studio-sync.json) reached Host.storeWrite.
+        assert!(
+            host.writes.borrow().iter().any(|(name, data)| name == "studio-sync.json" && data.is_some()),
+            "expected studio-sync.json write to reach Host.storeWrite"
+        );
+    }
+
+    #[test]
+    fn copy_emits_one_rich_clipboard_effect_with_the_payload_and_a_render_request() {
+        let hash = "9".repeat(64);
+        let img = make_image_node("img", 0.0, 0.0, 200.0, 200.0, &hash);
+        let (mut app, _host) = app_with_role("copy_rich", vec![img], Role::Editor, false);
+        app.set_viewport(800.0, 600.0, 1.0);
+        let at = screen_center(&app, "img");
+        app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", 1);
+        app.pointer("up", 1, at[0], at[1], 0, 0, "mouse", 1);
+        app.take_effects();
+
+        app.dispatch_event(Event::Run(ref_core::action::Action::Copy));
+        let fx = app.take_effects();
+        let (text, render) = fx.iter().find_map(|e| match e {
+            ShellEffect::CopyRich { text, render } => Some((text.clone(), render.clone())),
+            _ => None,
+        }).expect("copyRich shell effect");
+        assert!(text.starts_with("miref-items:v2:"), "{text}");
+        let render = render.expect("web delegates PNG rasterization to the Pixi renderer");
+        assert!(render.rect[2] >= 200.0 && render.rect[3] >= 200.0);
+        assert!(render.scale > 0.0);
+        assert_eq!(render.node_ids.len(), 1);
+    }
+
+    #[test]
+    fn image_copy_and_save_actions_delegate_png_rendering_to_pixi() {
+        let bytes = png_bytes(40, 24);
+        let (mut app, _host) = app_with_role("img_export", vec![], Role::Editor, false);
+        app.set_viewport(800.0, 600.0, 1.0);
+        app.drop(WebDrop {
+            files: vec![("hero.png".into(), bytes.clone())],
+            at: Some([200.0, 200.0]),
+            ..Default::default()
+        });
+        app.take_effects();
+
+        app.dispatch_event(Event::Run(ref_core::action::Action::CopyImage));
+        let copy_fx = app.take_effects();
+        assert!(copy_fx.iter().any(|e| matches!(
+            e,
+            ShellEffect::CopyRich { text, render: Some(r) } if text.is_empty() && r.node_ids.len() == 1
+        )), "CopyImage on web must delegate to Pixi via CopyRich render request: {copy_fx:?}");
+
+        app.dispatch_event(Event::Run(ref_core::action::Action::SaveImageAs));
+        let save_fx = app.take_effects();
+        assert!(save_fx.iter().any(|e| matches!(
+            e,
+            ShellEffect::RenderPng { name, render } if name == "hero.png" && render.node_ids.len() == 1
+        )), "SaveImageAs on web must delegate to Pixi via RenderPng: {save_fx:?}");
+    }
+
+    fn make_image_node(id: &str, x: f64, y: f64, w: f64, h: f64, asset: &str) -> ref_editor::Node {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "kind": "image",
+            "x": x,
+            "y": y,
+            "width": w,
+            "height": h,
+            "rotation": 0.0,
+            "opacity": 1.0,
+            "z": 0.0,
+            "locked": false,
+            "name": id,
+            "fill": "transparent",
+            "stroke": "transparent",
+            "strokeWidth": 0.0,
+            "text": "",
+            "fontSize": 14.0,
+            "points": [],
+            "asset": asset,
+            "url": null,
+            "comment": ""
+        }))
+        .expect("image node")
+    }
+
+    #[test]
+    fn b6_fit_and_pan_prioritize_newly_visible_blobs_and_clear_on_empty_view() {
+        let owner_key = [11u8; 32];
+        let viewer_key = [12u8; 32];
+        let hash_a = "1".repeat(64);
+        let hash_b = "2".repeat(64);
+        let a_off = make_image_node("img-a-off", -5000.0, 0.0, 200.0, 200.0, &hash_a);
+        let a = make_image_node("img-a", 0.0, 0.0, 200.0, 200.0, &hash_a);
+        let b = make_image_node("img-b", 5000.0, 0.0, 200.0, 200.0, &hash_b);
+
+        let (files, link) =
+            seed_admitted_fixture_files("b6_board", &owner_key, &viewer_key, vec![a_off, a, b]);
+        let host = Rc::new(TestHost::new());
+        let mut app = AppCore::new(
+            host,
+            ParsedStartOptions {
+                node_key: viewer_key,
+                files,
+                locales: vec!["en-US".into()],
+                platform: Platform::Mac,
+                touch: false,
+                limits: None,
+            },
+        );
+        app.set_viewport(800.0, 600.0, 1.0);
+        app.open_link(&link, "Guest B");
+        // The core ranks downloads once the transport started (its wanted list is built then).
+        let node = ref_sync::node_id_from_key(&viewer_key);
+        app.dispatch_event(Event::Net(net::In::Started { board: String::new(), node, ticket: "t".into() }));
+        app.tick(0.0);
+
+        // FitAll shows all images -> both hashes prioritized (deduped).
+        let (_, prio) = app.sync_bridge().last_prioritized().expect("prioritized after fit");
+        assert!(prio.contains(&hash_a) && prio.contains(&hash_b), "both visible after fit: {prio:?}");
+
+        // Pan so only img-a (0,0) is visible while img-a-off (-50000,0) and img-b (5000,0) are off-screen:
+        // verifies off-screen duplicate does not suppress on-screen hash_a, and hash_b drops out.
+        app.core.set_camera(Camera { x: 100.0, y: 100.0, zoom: 1.0, flip_x: false });
+        app.pinch(100.0, 100.0, 1.0, 1.0, 0.0);
+        let (_, only_a) = app.sync_bridge().last_prioritized().expect("prioritized on img-a");
+        assert_eq!(only_a, &vec![hash_a.clone()], "only img-a should be visible: {only_a:?}");
+
+        // Pan over to img-b -> hash_b is newly requested.
+        app.pinch(100.0, 100.0, 1.0, -5000.0, 0.0);
+        let (_, only_b) = app.sync_bridge().last_prioritized().expect("prioritized on img-b");
+        assert_eq!(only_b, &vec![hash_b.clone()], "pan to img-b must request hash_b: {only_b:?}");
+
+        // Pan to empty space -> empty PrioritizeBlobs cancels off-screen downloads.
+        app.pinch(400.0, 300.0, 1.0, 100_000.0, 100_000.0);
+        let (_, empty_prio) = app.sync_bridge().last_prioritized().expect("prioritized after pan to empty");
+        assert!(empty_prio.is_empty(), "empty viewport must send empty PrioritizeBlobs, got {empty_prio:?}");
+    }
+
+    fn admitted_app(board_id: &str, items: Vec<ref_editor::Node>) -> (AppCore, Rc<TestHost>, String) {
+        let owner_key = [21u8; 32];
+        let viewer_key = [22u8; 32];
+        let (files, link) = seed_admitted_fixture_files(board_id, &owner_key, &viewer_key, items);
+        let host = Rc::new(TestHost::new());
+        let app = AppCore::new(
+            host.clone(),
+            ParsedStartOptions {
+                node_key: viewer_key,
+                files,
+                locales: vec!["en-US".into()],
+                platform: Platform::Mac,
+                touch: true,
+                limits: None,
+            },
+        );
+        (app, host, link)
+    }
+
+    fn count(fx: &[ShellEffect], want: &ShellEffect) -> usize {
+        fx.iter().filter(|e| *e == want).count()
+    }
+
+    #[test]
+    fn b2_s1_double_tap_opens_full_screen_image_with_the_cores_shell_effects() {
+        let hash = "3".repeat(64);
+        let img = make_image_node("img", 0.0, 0.0, 200.0, 200.0, &hash);
+        let (mut app, host, link) = admitted_app("b2_board", vec![img]);
+        app.set_viewport(800.0, 600.0, 1.0);
+        app.open_link(&link, "Guest");
+        let fx = app.take_effects();
+        assert_eq!(count(&fx, &ShellEffect::Title { text: "Fixture Board".into() }), 1, "{fx:?}");
+        assert!(!fx.iter().any(|e| matches!(e, ShellEffect::Fullscreen { .. })), "{fx:?}");
+
+        // A drag still pans (the core pans for read-only viewers without a forced hand tool).
+        let before = app.core.camera();
+        app.pointer("down", 1, 700.0, 500.0, 0, 0, "touch", 1);
+        app.pointer("move", 1, 650.0, 450.0, 0, 0, "touch", 1);
+        app.pointer("up", 1, 650.0, 450.0, 0, 0, "touch", 1);
+        assert_ne!(app.core.camera(), before, "drag on a viewer pans");
+        app.take_effects();
+
+        // Double tap on the (fitted, centred) image: full-screen image, once, no wake lock.
+        let wakes = host.wakes.get();
+        app.pointer("down", 1, 400.0, 300.0, 0, 0, "touch", 1);
+        app.pointer("up", 1, 400.0, 300.0, 0, 0, "touch", 1);
+        app.pointer("down", 1, 400.0, 300.0, 0, 0, "touch", 2);
+        app.pointer("up", 1, 400.0, 300.0, 0, 0, "touch", 2);
+        let fx = app.take_effects();
+        assert_eq!(count(&fx, &ShellEffect::Fullscreen { on: true }), 1, "{fx:?}");
+        assert!(!fx.contains(&ShellEffect::WakeLock { on: true }), "a paused still image keeps no wake lock: {fx:?}");
+        assert!(host.wakes.get() > wakes, "the shell must be woken");
+
+        app.key("Escape", "Escape", 0, true);
+        let fx = app.take_effects();
+        assert_eq!(count(&fx, &ShellEffect::Fullscreen { on: false }), 1, "{fx:?}");
+    }
+
+    #[test]
+    fn b3_blob_ready_wakes_the_shell() {
+        let hash = "4".repeat(64);
+        let img = make_image_node("img", 0.0, 0.0, 200.0, 200.0, &hash);
+        let (mut app, host, link) = admitted_app("b3_board", vec![img]);
+        app.set_viewport(800.0, 600.0, 1.0);
+        app.open_link(&link, "Guest");
+        app.take_frames();
+        let wakes = host.wakes.get();
+        host.blobs.borrow_mut().insert(("b3_board".into(), hash.clone()));
+        app.blob_ready("b3_board", &hash);
+        assert!(!app.take_frames().is_empty(), "a stored image redraws its item");
+        assert!(host.wakes.get() > wakes, "blobReady must wake the shell");
+    }
+
+    #[test]
+    fn s1_title_is_the_app_name_until_access_is_granted() {
+        // A board doc without an access record: the guest waits (or is refused) and must not
+        // see the board title in the tab.
+        let board = Board::from_items("Secret Title", fixtures::board_items(), 1).unwrap();
+        let mut files = BTreeMap::new();
+        files.insert("boards/w_board/doc.loro".to_owned(), board.snapshot().unwrap());
+        let host = Rc::new(TestHost::new());
+        let mut app = AppCore::new(
+            host,
+            ParsedStartOptions {
+                node_key: [31; 32],
+                files,
+                locales: vec!["en-US".into()],
+                platform: Platform::Mac,
+                touch: false,
+                limits: None,
+            },
+        );
+        app.set_viewport(800.0, 600.0, 1.0);
+        let owner = ref_sync::node_id_from_key(&[32; 32]);
+        app.open_link(&format!("https://miref.e18.us/b/w_board#t={owner}"), "Guest");
+        let fx = app.take_effects();
+        assert!(
+            !fx.iter().any(|e| matches!(e, ShellEffect::Title { text } if text.contains("Secret"))),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn phone_breakpoint_sets_the_compact_layout() {
+        let mut app = AppCore::new(
+            Rc::new(TestHost::new()),
+            ParsedStartOptions {
+                node_key: [42; 32],
+                files: BTreeMap::new(),
+                locales: vec!["en-US".into()],
+                platform: Platform::Mac,
+                touch: true,
+                limits: None,
+            },
+        );
+        assert!(!app.core.compact_layout());
+        app.set_viewport(390.0, 844.0, 3.0);
+        assert!(app.core.compact_layout(), "portrait phone");
+        app.set_viewport(844.0, 390.0, 3.0);
+        assert!(app.core.compact_layout(), "phone on its side");
+        app.set_viewport(820.0, 1180.0, 2.0);
+        assert!(!app.core.compact_layout(), "tablet");
+        app.set_viewport(1440.0, 450.0, 2.0);
+        assert!(!app.core.compact_layout(), "short desktop window");
+        app.set_viewport(599.0, 900.0, 1.0);
+        assert!(app.core.compact_layout());
+        app.set_viewport(600.0, 900.0, 1.0);
+        assert!(!app.core.compact_layout());
+    }
+
+    #[test]
+    fn labels_are_translated_and_complete() {
+        let app = AppCore::new(
+            Rc::new(TestHost::new()),
+            ParsedStartOptions {
+                node_key: [42; 32],
+                files: BTreeMap::new(),
+                locales: vec!["en-US".into()],
+                platform: Platform::Mac,
+                touch: false,
+                limits: None,
+            },
+        );
+        let labels: BTreeMap<_, _> = app.labels().into_iter().collect();
+        assert_eq!(labels.get("close").map(String::as_str), Some("Close"));
+        for key in ["noFill", "rgbR", "rgbG", "rgbB", "editText", "appMenu"] {
+            assert!(labels.contains_key(key), "missing label {key}");
+        }
+        assert!(labels.get("slideOf").is_some_and(|t| t.contains("{current}") && t.contains("{total}")));
+        assert_eq!(labels.get("textEditor").map(String::as_str), Some("Edit text"));
+        assert!(labels.values().all(|t| !t.is_empty()));
+    }
+
+    #[test]
+    fn s4_core_media_effect_reaches_the_shell() {
+        let mut app = AppCore::new(
+            Rc::new(TestHost::new()),
+            ParsedStartOptions {
+                node_key: [41; 32],
+                files: BTreeMap::new(),
+                locales: vec!["en-US".into()],
+                platform: Platform::Mac,
+                touch: false,
+                limits: None,
+            },
+        );
+        app.apply_effects(
+            vec![Effect::Media {
+                id: "v1".into(),
+                playing: true,
+                time: 0.0,
+                seek: Some(1.5),
+                looping: true,
+                muted: true,
+                volume: 1.0,
+                speed: 1.0,
+            }],
+            false,
+        );
+        let fx = app.take_effects();
+        assert!(
+            fx.iter().any(|e| matches!(e, ShellEffect::Media { id, asset: None, seek: Some(_), .. } if id == "v1")),
+            "{fx:?}"
+        );
+        assert_eq!(app.dropped_effects(), 0);
+    }
+
+    // ------------------------------------------------------------------ E9: editing glue
+
+    fn make_note_node(id: &str, x: f64, y: f64, text: &str) -> ref_editor::Node {
+        let mut node = make_image_node(id, x, y, 200.0, 120.0, "");
+        node.kind = ref_editor::Kind::Note;
+        node.asset = None;
+        node.text = text.into();
+        node
+    }
+
+    fn png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x * 255 / w) as u8, (y * 255 / h) as u8, 90, 255]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img).write_to(&mut out, image::ImageFormat::Png).expect("png");
+        out.into_inner()
+    }
+
+    /// An app opened on a board where this device's guest role is `role`, with a 1280x800 viewport.
+    fn app_with_role(board_id: &str, items: Vec<ref_editor::Node>, role: Role, touch: bool) -> (AppCore, Rc<TestHost>) {
+        let (owner_key, me_key) = ([31u8; 32], [32u8; 32]);
+        let (files, link) = seed_with_role(board_id, &owner_key, &me_key, items, role);
+        let host = Rc::new(TestHost::new());
+        let opts = ParsedStartOptions {
+            node_key: me_key,
+            files,
+            locales: vec!["en-US".into()],
+            platform: Platform::Mac,
+            touch,
+            limits: None,
+        };
+        let mut app = AppCore::new(host.clone(), opts);
+        app.set_viewport(1280.0, 800.0, 2.0);
+        app.open_link(&link, "Ada");
+        assert!(app.core.board_visible(), "fixture board must open");
+        (app, host)
+    }
+
+    fn item_pos(app: &AppCore, id: &str) -> [f64; 2] {
+        let item = app.core.board().and_then(|b| b.get(id)).expect("item");
+        [item.x, item.y]
+    }
+
+    #[test]
+    fn adjust_web_editor_analyzes_the_selected_blob() {
+        let hash = "a".repeat(64);
+        let image = make_image_node("img", 0., 0., 200., 200., &hash);
+        let (mut app, _host) = app_with_role("adjust_histogram", vec![image], Role::Editor, false);
+        let [x, y] = screen_center(&app, "img");
+        app.pointer("down", 1, x, y, 0, 0, "mouse", 1);
+        app.pointer("up", 1, x, y, 0, 0, "mouse", 1);
+        app.ui("selection", "sel:adjust", UiValue::Click);
+        let source = app.core.pending_adjust_histogram().expect("open panel needs source");
+        assert_eq!(source.asset, hash);
+        assert!(app.core.supply_adjust_histogram(source, &png_bytes(12, 12)));
+        assert!(app.core.pending_adjust_histogram().is_none());
+        app.ui("selection", "sel:adjust:auto", UiValue::Click);
+        let adjust = app.core.board().unwrap().committed("img").unwrap().adjust.unwrap();
+        assert!(adjust.levels_black > 0.0 && adjust.levels_white < 1.0);
+    }
+
+    #[test]
+    fn adjust_histogram_failed_read_retries_only_a_different_pending_selection() {
+        let source = |asset: &str| ref_core::color::AdjustHistogramSource { asset: asset.into(), crop: None };
+        let (a, b) = (source(&"a".repeat(64)), source(&"b".repeat(64)));
+        // Image A's blob returned None while the user switched to B: B is still pending, so read it.
+        assert!(adjust_read_needs_retry(Some(&b), &a));
+        // The same source failed: retrying would loop forever on a missing blob.
+        assert!(!adjust_read_needs_retry(Some(&a), &a));
+        // The popover closed or nothing else is pending.
+        assert!(!adjust_read_needs_retry(None, &a));
+    }
+
+    #[test]
+    fn adjust_web_eyedropper_ignores_a_stale_read_and_applies_the_latest() {
+        let image = make_image_node("img", 0., 0., 200., 200., &"b".repeat(64));
+        let (mut app, _host) = app_with_role("adjust_picker", vec![image], Role::Editor, false);
+        let [x, y] = screen_center(&app, "img");
+        let click = |app: &mut AppCore, id| {
+            app.pointer("down", id, x, y, 0, 0, "mouse", 1);
+            app.pointer("up", id, x, y, 0, 0, "mouse", 1);
+        };
+        click(&mut app, 1);
+        app.ui("selection", "sel:adjust", UiValue::Click);
+        app.ui("selection", "sel:adjust:eyedropper", UiValue::Click);
+        click(&mut app, 2);
+        let stale = app.pending_adjust_pick.take().expect("first pixel read");
+        click(&mut app, 3);
+        let latest = app.pending_adjust_pick.take().expect("latest pixel read");
+        let bytes = png_bytes(1, 1);
+        app.finish_adjust_pick(stale, &bytes);
+        assert!(!app.core.board().unwrap().can_undo());
+        app.finish_adjust_pick(latest, &bytes);
+        let adjust = app.core.board().unwrap().committed("img").unwrap().adjust.unwrap();
+        assert_eq!((adjust.temperature, adjust.tint), ref_core::color::white_balance_from_sample(0, 0, 90));
+        assert_eq!(app.core.tool(), ref_core::tool::Tool::Select);
+    }
+
+    /// Screen centre of an item under the current camera.
+    fn screen_center(app: &AppCore, id: &str) -> [f64; 2] {
+        let item = app.core.board().and_then(|b| b.get(id)).expect("item");
+        app.core.camera().to_screen([item.x + item.width / 2.0, item.y + item.height / 2.0])
+    }
+
+    fn frames_touch_item(frames: &[Vec<u8>]) -> bool {
+        frames.iter().any(|bytes| {
+            ref_canvas::protocol::decode(bytes).is_ok_and(|f| {
+                f.ops.iter().any(|op| matches!(op, ref_canvas::protocol::Op::Node(n) if n.parent == ref_scene::board::WORLD))
+            })
+        })
+    }
+
+    #[test]
+    fn send_now_sends_an_edit_without_waiting_for_the_tick_and_never_echoes_remote_edits() {
+        let items = vec![make_image_node("img", 0.0, 0.0, 400.0, 300.0, &"a".repeat(64))];
+        let drag = |app: &mut AppCore, dx: f64| {
+            let at = screen_center(app, "img");
+            app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", 1);
+            app.pointer("move", 1, at[0] + dx, at[1], 0, 0, "mouse", 1);
+            app.pointer("up", 1, at[0] + dx, at[1], 0, 0, "mouse", 1);
+        };
+        for role in [Role::Editor, Role::Viewer] {
+            let (mut app, _host) = app_with_role("send_now_board", items.clone(), role, false);
+            let base = app.sync.queued_docs();
+            assert_eq!(app.send_now(500.0), 0.0, "nothing changed yet");
+            assert_eq!(app.sync.queued_docs(), base);
+            drag(&mut app, 60.0);
+            assert_eq!(app.send_now(1000.0), 0.0);
+            assert_eq!(app.sync.queued_docs(), base + usize::from(role == Role::Editor), "sent at once for {role:?}");
+            if role == Role::Viewer {
+                continue;
+            }
+            // A second edit 10 ms later waits out the 50 ms gap, then goes out.
+            drag(&mut app, 60.0);
+            let wait = app.send_now(1010.0);
+            assert!(wait > 0.0 && wait <= SEND_GAP_MS, "wait {wait}");
+            assert_eq!(app.sync.queued_docs(), base + 1);
+            assert_eq!(app.send_now(1010.0 + wait), 0.0);
+            assert_eq!(app.sync.queued_docs(), base + 2);
+            // A remote edit changes the board too, but is never sent back.
+            let mut peer = Board::from_snapshot(&app.core.board().unwrap().snapshot().unwrap(), 99).unwrap();
+            peer.commit(ref_editor::Command::Put { items: vec![make_note_node("remote", 900.0, 0.0, "hi")] }).unwrap();
+            let owner = ref_sync::node_id_from_key(&[31u8; 32]);
+            app.dispatch_event(Event::Net(net::In::DocUpdate { board: "send_now_board".into(), node: owner, bytes: peer.snapshot().unwrap() }));
+            assert!(app.core.board().unwrap().get("remote").is_some());
+            assert_eq!(app.send_now(5000.0), 0.0);
+            assert_eq!(app.sync.queued_docs(), base + 2, "remote edit echoed");
+        }
+    }
+
+    #[test]
+    fn e9_a_editor_gets_the_dock_moves_items_and_sends_the_doc_viewer_does_not() {
+        let items = vec![make_image_node("img", 0.0, 0.0, 400.0, 300.0, &"a".repeat(64))];
+        for role in [Role::Editor, Role::Viewer] {
+            let editor = role == Role::Editor;
+            let (mut app, _host) = app_with_role("e9_board_a", items.clone(), role, false);
+            assert_eq!(app.panels().contains(&"dock"), editor, "dock for {role:?}");
+            assert_eq!(app.core.capabilities(), if editor { Capabilities::web_editor() } else { Capabilities::viewer() });
+            assert_eq!(app.sync.can_write(), editor);
+            app.take_frames();
+            let at = screen_center(&app, "img");
+            let before = item_pos(&app, "img");
+            app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", 1);
+            app.pointer("move", 1, at[0] + 40.0, at[1] + 30.0, 0, 0, "mouse", 1);
+            app.pointer("move", 1, at[0] + 80.0, at[1] + 60.0, 0, 0, "mouse", 1);
+            app.pointer("up", 1, at[0] + 80.0, at[1] + 60.0, 0, 0, "mouse", 1);
+            let frames = app.take_frames();
+            assert_eq!(frames_touch_item(&frames), editor, "items frame for {role:?}");
+            assert_eq!(item_pos(&app, "img") != before, editor, "item moved for {role:?}");
+            app.tick(0.0);
+            assert_eq!(app.sync.queued_docs(), usize::from(editor), "Doc for the bridge for {role:?}");
+        }
+    }
+
+    #[test]
+    fn e9_b_cancel_during_a_move_reverts_and_keeps_the_version() {
+        let items = vec![make_image_node("img", 0.0, 0.0, 400.0, 300.0, &"a".repeat(64))];
+        let (mut app, _host) = app_with_role("e9_board_b", items, Role::Editor, false);
+        let version = app.core.board().unwrap().version();
+        let before = item_pos(&app, "img");
+        let at = screen_center(&app, "img");
+        app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", 1);
+        app.pointer("move", 1, at[0] + 90.0, at[1] + 50.0, 0, 0, "mouse", 1);
+        app.pointer("cancel", 1, at[0] + 90.0, at[1] + 50.0, 0, 0, "mouse", 0);
+        assert_eq!(app.core.board().unwrap().version(), version);
+        assert_eq!(item_pos(&app, "img"), before);
+    }
+
+    #[test]
+    fn e9_c_a_dropped_png_after_prime_adds_one_item_through_blob_put_only() {
+        let (mut app, host) = app_with_role("e9_board_c", vec![], Role::Editor, false);
+        let png = png_bytes(64, 48);
+        let media = prepare_media(&png);
+        app.prime_media(&media.hash, media.dhash);
+        let memory_before = app.store_state.borrow().bytes_in_memory();
+        let decodes = ref_core::dedup::dhash_decode_count();
+        app.drop(WebDrop {
+            files: vec![("photo.png".into(), png.clone())],
+            at: Some([300.0, 200.0]),
+            ..WebDrop::default()
+        });
+        let items = app.core.board().unwrap().items();
+        assert_eq!(items.len(), 1, "one item added");
+        assert_eq!(items[0].asset.as_deref(), Some(media.hash.as_str()));
+        assert_eq!(*host.puts.borrow(), vec![("e9_board_c".to_owned(), media.hash.clone(), png.len())]);
+        assert_eq!(ref_core::dedup::dhash_decode_count(), decodes, "primed dhash: no decode on the main thread");
+        let memory_after = app.store_state.borrow().bytes_in_memory();
+        assert!(memory_after < memory_before + png.len(), "blob bytes must not stay in wasm memory");
+        assert!(!app.store_state.borrow().has_blob_in_memory("e9_board_c", &media.hash));
+        assert!(app.pending().uploads.is_empty() || app.pending().uploads == vec![media.hash.clone()]);
+    }
+
+    #[test]
+    fn pf1_prepared_drop_skips_bytes_copy_rehash_and_blob_put_when_already_stored() {
+        let (mut app, host) = app_with_role("pf1_board", vec![], Role::Editor, true);
+        let png = png_bytes(80, 60);
+        let media = prepare_media(&png);
+        // Simulate media worker having already persisted the blob in IndexedDB.
+        host.blobs.borrow_mut().insert(("pf1_board".to_owned(), media.hash.clone()));
+        let decodes = ref_core::dedup::dhash_decode_count();
+        app.drop(WebDrop {
+            prepared_files: vec![(
+                "photo.png".into(),
+                ref_core::library::PrimedMedia {
+                    hash: media.hash.clone(),
+                    mime: media.mime.clone(),
+                    width: media.width,
+                    height: media.height,
+                    size: png.len() as u64,
+                    dhash: media.dhash,
+                },
+            )],
+            at: Some([300.0, 200.0]),
+            ..WebDrop::default()
+        });
+        let items = app.core.board().unwrap().items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].asset.as_deref(), Some(media.hash.as_str()));
+        assert_eq!((items[0].width, items[0].height), (80.0, 60.0));
+        assert!(host.puts.borrow().is_empty(), "already-stored blob must not be re-written via blobPut");
+        assert_eq!(ref_core::dedup::dhash_decode_count(), decodes, "no decode on the main thread");
+        assert!(app.store_state.borrow().is_own_blob("pf1_board", &media.hash), "phone ServeScope::Own tracks own blob");
+    }
+
+    #[test]
+    fn e9_d_double_click_on_a_note_edits_its_text_through_the_text_area() {
+        let items = vec![make_note_node("note", 0.0, 0.0, "hi")];
+        let (mut app, _host) = app_with_role("e9_board_d", items, Role::Editor, false);
+        app.take_effects();
+        let at = screen_center(&app, "note");
+        for clicks in [1, 2] {
+            app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", clicks);
+            app.pointer("up", 1, at[0], at[1], 0, 0, "mouse", clicks);
+        }
+        let fx = app.take_effects();
+        assert!(
+            fx.iter().any(|e| matches!(e, ShellEffect::BeginEdit { id, text, .. } if id == "note" && text == "hi")),
+            "beginEdit expected, got {fx:?}"
+        );
+        assert_eq!(app.editing(), Some("note"));
+        app.text_input("abc");
+        assert_eq!(app.core.board().unwrap().get("note").unwrap().text, "abc");
+        app.text_selection(3, 3);
+        assert_eq!(app.core.text_selection(), Some(3..3));
+        assert!(!app.take_effects().iter().any(|e| matches!(e, ShellEffect::TextSelection { .. })), "no echo");
+        app.text_blur();
+        assert_eq!(app.editing(), None);
+        assert!(app.core.text_selection().is_none());
+    }
+
+    #[test]
+    fn re5_backward_selection_from_the_text_area_reaches_the_core() {
+        let items = vec![make_note_node("note", 0.0, 0.0, "hello world")];
+        let (mut app, _host) = app_with_role("re5_board_sel", items, Role::Editor, false);
+        app.take_effects();
+        let at = screen_center(&app, "note");
+        for clicks in [1, 2] {
+            app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", clicks);
+            app.pointer("up", 1, at[0], at[1], 0, 0, "mouse", clicks);
+        }
+        app.take_effects();
+        app.text_input("hello world!");
+        // Anchor first: the text area selected backward from 12 to 9.
+        app.text_selection(12, 9);
+        assert_eq!(app.core.text_selection(), Some(9..12));
+        assert!(app.core.text_selection_backward(), "backward direction must reach the core");
+        // Same range, now forward: only the direction changes.
+        app.text_selection(9, 12);
+        assert_eq!(app.core.text_selection(), Some(9..12));
+        assert!(!app.core.text_selection_backward());
+    }
+
+    #[test]
+    fn e9_e_overlay_during_a_drag_holds_a_guide_or_the_xy_label() {
+        let items = vec![
+            make_image_node("img", 0.0, 0.0, 400.0, 300.0, &"a".repeat(64)),
+            make_image_node("other", 600.0, 0.0, 400.0, 300.0, &"b".repeat(64)),
+        ];
+        let (mut app, _host) = app_with_role("e9_board_e", items, Role::Editor, false);
+        let at = screen_center(&app, "img");
+        app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", 1);
+        app.pointer("move", 1, at[0] + 30.0, at[1] + 2.0, 0, 0, "mouse", 1);
+        app.pointer("move", 1, at[0] + 60.0, at[1] + 3.0, 0, 0, "mouse", 1);
+        let json = app.overlay_json().expect("overlay during a drag");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("overlay JSON");
+        let parts = parsed["parts"].as_array().expect("parts");
+        assert!(
+            parts.iter().any(|p| p["kind"] == "line" || (p["kind"] == "label" && p["style"] == "hud")),
+            "guide or X/Y label expected: {json}"
+        );
+        app.pointer("up", 1, at[0] + 60.0, at[1] + 3.0, 0, 0, "mouse", 1);
+    }
+
+    #[test]
+    fn e9_f_prepare_media_matches_the_core() {
+        let png = png_bytes(64, 48);
+        let media = prepare_media(&png);
+        let host: Rc<dyn HostPort> = Rc::new(TestHost::new());
+        let mut core = Core::new(Box::new(MemStore::new(Rc::new(RefCell::new(StoreState::default())), host)), 1);
+        let asset = ref_core::library::store_blob(&mut core, "photo.png", &png).expect("store_blob");
+        assert_eq!(media.hash, asset.id);
+        assert_eq!(media.mime, asset.mime);
+        assert_eq!([media.width, media.height], [asset.width, asset.height]);
+        assert_eq!([media.width, media.height], [64.0, 48.0]);
+        let decoded = image::load_from_memory(&png).expect("decode");
+        assert_eq!(media.dhash, ref_core::dedup::dhash_image(&decoded));
+        assert!(media.dhash.is_some());
+    }
+
+    #[test]
+    fn e9_g_flush_writes_the_snapshot_through_store_write() {
+        let items = vec![make_image_node("img", 0.0, 0.0, 400.0, 300.0, &"a".repeat(64))];
+        let (mut app, host) = app_with_role("e9_board_g", items, Role::Editor, false);
+        let at = screen_center(&app, "img");
+        app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", 1);
+        app.pointer("move", 1, at[0] + 50.0, at[1] + 50.0, 0, 0, "mouse", 1);
+        app.pointer("up", 1, at[0] + 50.0, at[1] + 50.0, 0, 0, "mouse", 1);
+        host.writes.borrow_mut().clear();
+        app.flush();
+        assert!(
+            host.writes.borrow().iter().any(|(n, b)| n == "boards/e9_board_g/doc.loro" && b.is_some()),
+            "flush must write the snapshot: {:?}",
+            host.writes.borrow().iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn e9_touch_editor_serves_only_own_blobs_and_pick_file_is_multiple_for_media() {
+        let items = vec![make_image_node("img", 0.0, 0.0, 400.0, 300.0, &"a".repeat(64))];
+        let (mut app, _host) = app_with_role("e9_board_s", items, Role::Editor, true);
+        app.store_state.borrow_mut().mark_own_for_test("e9_board_s", &"c".repeat(64));
+        let have = net::Out::HaveBlobs { board: "e9_board_s".into(), hashes: vec!["a".repeat(64), "c".repeat(64)] };
+        assert!(app.handle_net_out(have).is_none());
+        let queued = app.sync.queued_haves();
+        assert_eq!(queued, vec!["c".repeat(64)], "a phone announces only what it added");
+        app.apply_effects(vec![Effect::PickFile { purpose: "add-media".into(), extensions: vec![] }], false);
+        app.apply_effects(vec![Effect::PickFile { purpose: "replace".into(), extensions: vec![] }], false);
+        let picks: Vec<bool> = app
+            .take_effects()
+            .into_iter()
+            .filter_map(|e| match e { ShellEffect::PickFile { multiple, .. } => Some(multiple), _ => None })
+            .collect();
+        assert_eq!(picks, vec![true, false]);
+    }
+
+    fn signed_access_msg(
+        board_id: &str,
+        owner_key: &[u8; 32],
+        guest_key: &[u8; 32],
+        rev: u64,
+        guest_role: Option<Role>,
+    ) -> Vec<u8> {
+        let owner_node = ref_sync::node_id_from_key(owner_key);
+        let guest_node = ref_sync::node_id_from_key(guest_key);
+        let guests = guest_role
+            .map(|role| {
+                vec![Guest {
+                    node: guest_node,
+                    name: "Viewer".into(),
+                    role,
+                    link: "link1".into(),
+                }]
+            })
+            .unwrap_or_default();
+        let body = AccessBody {
+            board: board_id.to_owned(),
+            owner_node: owner_node.clone(),
+            rev,
+            members: vec![Member {
+                email: "owner@example.com".into(),
+                name: "Owner".into(),
+                role: Role::Owner,
+                nodes: vec![owner_node.clone()],
+                picture: String::new(),
+            }],
+            signer: owner_node,
+            recovery: vec![],
+            pending_owner: String::new(),
+            links: vec![],
+            guests,
+        };
+        let mut sign_msg = b"miref-board-access-v1\0".to_vec();
+        sign_msg.extend(serde_json::to_vec(&body).unwrap());
+        let signature = ref_sync::sign_with_key(owner_key, &sign_msg);
+        let signed = SignedAccess { body, signature };
+        serde_json::to_vec(&serde_json::json!({ "record": signed })).unwrap()
+    }
+
+    #[test]
+    fn re3_1_end_edit_emitted_once_on_demotion_delete_lock_board_gone_and_core_end() {
+        let (owner_key, me_key) = ([31u8; 32], [32u8; 32]);
+        let owner_node = ref_sync::node_id_from_key(&owner_key);
+
+        // 1a. Normal core Effect::EndEdit (Escape) emits ShellEffect::EndEdit exactly once (no duplicate).
+        let items = vec![make_note_node("note1", 0.0, 0.0, "hello")];
+        let (mut app, _host) = app_with_role("re3_1a", items, Role::Editor, false);
+        app.take_effects();
+        let at = screen_center(&app, "note1");
+        for clicks in [1, 2] {
+            app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", clicks);
+            app.pointer("up", 1, at[0], at[1], 0, 0, "mouse", clicks);
+        }
+        assert_eq!(app.editing(), Some("note1"));
+        app.take_effects();
+        app.text_key("Escape", "Escape", 0);
+        let fx = app.take_effects();
+        assert_eq!(app.editing(), None);
+        assert_eq!(count(&fx, &ShellEffect::EndEdit), 1, "expected single EndEdit: {fx:?}");
+
+        // 1b. Role demotion from Editor to Viewer while editing emits ShellEffect::EndEdit once.
+        for clicks in [1, 2] {
+            app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", clicks);
+            app.pointer("up", 1, at[0], at[1], 0, 0, "mouse", clicks);
+        }
+        assert_eq!(app.editing(), Some("note1"));
+        app.take_effects();
+        let demote = signed_access_msg("re3_1a", &owner_key, &me_key, 2, Some(Role::Viewer));
+        app.dispatch_event(Event::Net(net::In::Access {
+            board: "re3_1a".into(),
+            node: owner_node.clone(),
+            bytes: demote,
+        }));
+        let fx = app.take_effects();
+        assert_eq!(app.editing(), None);
+        assert!(app.core.text_selection().is_none());
+        assert_eq!(count(&fx, &ShellEffect::EndEdit), 1, "demotion must emit EndEdit once: {fx:?}");
+
+        // 1c. Remote DocUpdate locking the edited item emits ShellEffect::EndEdit once.
+        let note_a = make_note_node("noteA", 0.0, 0.0, "hello");
+        let note_b = make_note_node("noteB", 300.0, 0.0, "world");
+        let (mut app, _host) = app_with_role("re3_1c", vec![note_a.clone(), note_b.clone()], Role::Editor, false);
+        let at_a = screen_center(&app, "noteA");
+        for clicks in [1, 2] {
+            app.pointer("down", 1, at_a[0], at_a[1], 0, 0, "mouse", clicks);
+            app.pointer("up", 1, at_a[0], at_a[1], 0, 0, "mouse", clicks);
+        }
+        assert_eq!(app.editing(), Some("noteA"));
+        app.take_effects();
+        let mut peer_board = Board::from_snapshot(&app.core.board().unwrap().snapshot().unwrap(), 99).unwrap();
+        let mut locked_a = note_a.clone();
+        locked_a.locked = true;
+        peer_board.commit(ref_editor::Command::Put { items: vec![locked_a] }).unwrap();
+        app.dispatch_event(Event::Net(net::In::DocUpdate {
+            board: "re3_1c".into(),
+            node: owner_node.clone(),
+            bytes: peer_board.snapshot().unwrap(),
+        }));
+        let fx = app.take_effects();
+        assert_eq!(app.editing(), None);
+        assert_eq!(count(&fx, &ShellEffect::EndEdit), 1, "locking edited item must emit EndEdit once: {fx:?}");
+
+        // 1d. Remote DocUpdate deleting the edited item emits ShellEffect::EndEdit once.
+        let at_b = screen_center(&app, "noteB");
+        for clicks in [1, 2] {
+            app.pointer("down", 1, at_b[0], at_b[1], 0, 0, "mouse", clicks);
+            app.pointer("up", 1, at_b[0], at_b[1], 0, 0, "mouse", clicks);
+        }
+        assert_eq!(app.editing(), Some("noteB"));
+        app.take_effects();
+        peer_board.commit(ref_editor::Command::Delete { ids: vec!["noteB".into()] }).unwrap();
+        app.dispatch_event(Event::Net(net::In::DocUpdate {
+            board: "re3_1c".into(),
+            node: owner_node.clone(),
+            bytes: peer_board.snapshot().unwrap(),
+        }));
+        let fx = app.take_effects();
+        assert_eq!(app.editing(), None);
+        assert_eq!(count(&fx, &ShellEffect::EndEdit), 1, "deleting edited item must emit EndEdit once: {fx:?}");
+
+        // 1e. Access removal (board disappears while editing) emits ShellEffect::EndEdit once.
+        let (mut app, _host) =
+            app_with_role("re3_1e", vec![make_note_node("note1", 0.0, 0.0, "bye")], Role::Editor, false);
+        let at = screen_center(&app, "note1");
+        for clicks in [1, 2] {
+            app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", clicks);
+            app.pointer("up", 1, at[0], at[1], 0, 0, "mouse", clicks);
+        }
+        assert_eq!(app.editing(), Some("note1"));
+        app.take_effects();
+        let kick = signed_access_msg("re3_1e", &owner_key, &me_key, 2, None);
+        app.dispatch_event(Event::Net(net::In::Access {
+            board: "re3_1e".into(),
+            node: owner_node,
+            bytes: kick,
+        }));
+        let fx = app.take_effects();
+        assert!(!app.core.board_visible());
+        assert_eq!(app.editing(), None);
+        assert_eq!(count(&fx, &ShellEffect::EndEdit), 1, "board going away must emit EndEdit once: {fx:?}");
+    }
+
+    #[test]
+    fn re3_2_demotion_resets_hand_tool_selection_marquee_and_restores_viewer_double_click() {
+        let (owner_key, me_key) = ([31u8; 32], [32u8; 32]);
+        let owner_node = ref_sync::node_id_from_key(&owner_key);
+        let items = vec![make_image_node("img", 0.0, 0.0, 400.0, 300.0, &"a".repeat(64))];
+        let (mut app, _host) = app_with_role("re3_2", items, Role::Editor, false);
+        let clean_snap = app.core.board().unwrap().snapshot().unwrap();
+
+        // Select the image, switch to Hand tool, open context popover, and start a marquee preview.
+        let at = screen_center(&app, "img");
+        app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", 1);
+        app.pointer("up", 1, at[0], at[1], 0, 0, "mouse", 1);
+        assert_eq!(app.core.selection(), ["img"]);
+        app.ui("dock", "dock:hand", UiValue::Click);
+        assert_eq!(app.core.tool(), ref_core::tool::Tool::Hand);
+        app.ui("contextMenu", "ctx:open:10,10", UiValue::Click);
+        assert!(app.core.popover_id().is_some());
+        app.scene.marquee = Some([0.0, 0.0, 100.0, 100.0]);
+        app.take_effects();
+
+        // Demote to Viewer via signed access update.
+        let demote = signed_access_msg("re3_2", &owner_key, &me_key, 2, Some(Role::Viewer));
+        app.dispatch_event(Event::Net(net::In::Access {
+            board: "re3_2".into(),
+            node: owner_node.clone(),
+            bytes: demote,
+        }));
+        assert_eq!(app.core.capabilities(), Capabilities::viewer());
+        assert_eq!(app.core.tool(), ref_core::tool::Tool::Select);
+        assert!(app.core.selection().is_empty());
+        assert!(app.core.popover_id().is_none());
+        assert!(app.scene.marquee.is_none());
+        assert!(!app.core.ui_state(false, false).popover_open);
+
+        // Owner sends the fresh viewer snapshot after re-join; double-click opens full-screen media.
+        app.dispatch_event(Event::Net(net::In::DocUpdate {
+            board: "re3_2".into(),
+            node: owner_node,
+            bytes: clean_snap,
+        }));
+        app.take_effects();
+
+        let at = screen_center(&app, "img");
+        for clicks in [1, 2] {
+            app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", clicks);
+            app.pointer("up", 1, at[0], at[1], 0, 0, "mouse", clicks);
+        }
+        let fx = app.take_effects();
+        assert!(
+            fx.contains(&ShellEffect::Fullscreen { on: true }),
+            "viewer double-click must open full-screen media after demotion: {fx:?}"
+        );
+    }
+
+    #[test]
+    fn re3_4_begin_edit_does_not_leak_selection_and_text_selection_carries_backward_direction() {
+        let note_a = make_note_node("noteA", 0.0, 0.0, "first line\nsecond line");
+        let note_b = make_note_node("noteB", 300.0, 0.0, "hi");
+        let (mut app, _host) = app_with_role("re3_4", vec![note_a, note_b], Role::Editor, false);
+        app.take_effects();
+
+        // Begin editing noteA (22 chars, caret at 22..22).
+        let at_a = screen_center(&app, "noteA");
+        for clicks in [1, 2] {
+            app.pointer("down", 1, at_a[0], at_a[1], 0, 0, "mouse", clicks);
+            app.pointer("up", 1, at_a[0], at_a[1], 0, 0, "mouse", clicks);
+        }
+        assert_eq!(app.editing(), Some("noteA"));
+        assert_eq!(app.core.text_selection(), Some(22..22));
+        app.take_effects();
+
+        // Shift+Up extends the selection backward: ShellEffect::TextSelection must carry start > end.
+        assert!(app.text_key("ArrowUp", "ArrowUp", u32::from(ref_core::nav::SHIFT)));
+        assert!(app.core.text_selection_backward(), "Shift+Up from end must produce backward selection");
+        let fx = app.take_effects();
+        let backward_sel = fx.iter().find_map(|e| match e {
+            ShellEffect::TextSelection { start, end } => Some((*start, *end)),
+            _ => None,
+        });
+        let (start, end) = backward_sel.expect("expected TextSelection effect after Shift+Up");
+        assert!(start > end, "backward selection must send anchor first (start > end), got {start}..{end}");
+
+        // Reporting a backward selection from the shell must not echo a forward TextSelection back.
+        app.text_selection(10, 4);
+        assert!(
+            !app.take_effects().iter().any(|e| matches!(e, ShellEffect::TextSelection { .. })),
+            "shell-reported backward selection must not echo back"
+        );
+
+        // Switching directly to noteB ("hi", 2 chars) must not copy noteA's selection range.
+        app.apply_effects(vec![Effect::BeginEdit("noteB".into())], false);
+        let fx = app.take_effects();
+        assert_eq!(count(&fx, &ShellEffect::EndEdit), 1, "switching notes emits EndEdit for noteA: {fx:?}");
+        let begin_b = fx.iter().find_map(|e| match e {
+            ShellEffect::BeginEdit { id, text, sel_start, sel_end } if id == "noteB" => {
+                Some((text.as_str(), *sel_start, *sel_end))
+            }
+            _ => None,
+        });
+        assert_eq!(begin_b, Some(("hi", 2, 2)), "noteB must get its own initial selection, not noteA's: {fx:?}");
+        assert_eq!(app.core.text_selection(), Some(2..2));
+    }
+
+    #[test]
+    fn begin_edit_on_a_fresh_note_gives_the_shell_the_whole_placeholder_selected() {
+        let mut fresh = make_note_node("fresh", 0.0, 0.0, "Your next idea");
+        fresh.text = "Your next idea".into();
+        let (mut app, _host) = app_with_role("mf6_ph", vec![fresh], Role::Editor, true);
+        app.take_effects();
+        app.apply_effects(vec![Effect::BeginEdit("fresh".into())], false);
+        let fx = app.take_effects();
+        let begin = fx.iter().find_map(|e| match e {
+            ShellEffect::BeginEdit { id, text, sel_start, sel_end } if id == "fresh" => {
+                Some((text.clone(), *sel_start, *sel_end))
+            }
+            _ => None,
+        });
+        assert_eq!(begin, Some(("Your next idea".to_owned(), 0, 14)), "{fx:?}");
+        assert_eq!(app.core.text_selection(), Some(0..14));
+        // The shell reporting the same selection back must not echo.
+        app.text_selection(0, 14);
+        assert!(!app.take_effects().iter().any(|e| matches!(e, ShellEffect::TextSelection { .. })));
+    }
+
+    #[test]
+    fn visible_viewport_shrink_and_multiline_typing_keep_caret_above_keyboard() {
+        let note = make_note_node("n1", 0.0, 0.0, "Line 1");
+        let (mut app, _host) = app_with_role("mf1_vv", vec![note], Role::Editor, true);
+        // Phone layout viewport (390x844), note positioned in the lower half of the screen.
+        app.set_viewport(390.0, 844.0, 2.0);
+        app.core.set_camera(ref_core::camera::Camera { x: 40.0, y: 560.0, zoom: 1.0, flip_x: false });
+        app.take_frames();
+        app.take_effects();
+
+        // Start editing the note (caret starts near y ~ 560, below where the keyboard will sit).
+        let at = screen_center(&app, "n1");
+        for clicks in [1, 2] {
+            app.pointer("down", 1, at[0], at[1], 0, 0, "touch", clicks);
+            app.pointer("up", 1, at[0], at[1], 0, 0, "touch", clicks);
+        }
+        assert_eq!(app.editing(), Some("n1"));
+        app.take_frames();
+
+        // Simulate iOS Safari keyboard opening: canvas stays 390x844, visual viewport shrinks to 390x340 at y=40.
+        app.set_viewport_with_visible(390.0, 844.0, 2.0, Some([0.0, 40.0, 390.0, 340.0]));
+        assert_eq!(app.scene.size, [390.0, 844.0], "canvas size stays full while visual viewport shrinks");
+        assert!(
+            !app.take_frames().is_empty(),
+            "shrinking visual viewport must emit a view frame when camera pans"
+        );
+        let caret = app.core.edit_caret().expect("caret while editing");
+        assert!(
+            caret[1] >= 40.0 && caret[1] + caret[3] <= 380.0,
+            "caret must pan inside shifted visual viewport [40..380]: {caret:?}"
+        );
+
+        // Typing several new lines keeps the caret inside the visual viewport [40..380].
+        let mut text = String::from("Line 1");
+        for i in 2..=12 {
+            text.push_str(&format!("\nLine {i}"));
+            let len_u16 = text.encode_utf16().count() as u32;
+            app.text_input(&text);
+            app.text_selection(len_u16, len_u16);
+            let c = app.core.edit_caret().expect("caret after newline");
+            assert!(
+                c[1] >= 40.0 && c[1] + c[3] <= 380.0,
+                "caret on line {i} must stay inside visual viewport [40..380]: {c:?}"
+            );
+        }
+
+        // Starting edit on a note already below the current shrunk visual viewport pans immediately on begin_edit.
+        app.text_blur();
+        app.core.set_camera(ref_core::camera::Camera { x: 40.0, y: 600.0, zoom: 1.0, flip_x: false });
+        app.apply_effects(vec![Effect::BeginEdit("n1".into())], false);
+        let c = app.core.edit_caret().expect("caret right after begin_edit");
+        assert!(
+            c[1] >= 40.0 && c[1] + c[3] <= 380.0,
+            "begin_edit must pan caret into current visual viewport [40..380]: {c:?}"
+        );
+    }
+
+    // ---------------------------------------------------------------- board keeper (K6b)
+
+    /// Native known answer of `node_dh` (seed 0x11 with the node key of seed 0x22); `tests/web.rs` pins the same.
+    const DH_KNOWN: &str = "e4f89e666efa723bce776c3df12d9313a2416965d9acc2279388230b8a136262";
+
+    #[test]
+    fn web_device_dh_matches_the_native_known_answer() {
+        use ref_core::Device;
+        let device = WebDevice::new([0x11; 32], Rc::new(TestHost::new()), Rc::new(RefCell::new(String::new())));
+        let bob: [u8; 32] = ref_keep::decode_hex_exact(&ref_sync::node_id_from_key(&[0x22; 32])).unwrap();
+        assert_eq!(ref_keep::encode_hex(&device.dh(&bob).unwrap()), DH_KNOWN);
+        assert_eq!(device.dh(&[0; 32]), None, "a low-order point gives no key");
+    }
+
+    fn internet(app: &mut AppCore) {
+        app.dispatch_event(Event::Set("syncConnection".into(), ref_core::settings::Value::Text("internet".into())));
+    }
+
+    fn bare_app(key: [u8; 32], files: BTreeMap<String, Vec<u8>>) -> AppCore {
+        let opts = ParsedStartOptions {
+            node_key: key,
+            files,
+            locales: vec!["en-US".into()],
+            platform: Platform::Mac,
+            touch: false,
+            limits: None,
+        };
+        AppCore::new(Rc::new(TestHost::new()), opts)
+    }
+
+    /// An owner device that kept `board` online with an edit and a view link: the two link URLs, the keep id,
+    /// and the keeper's `Opened` and snapshot `Entry` frames as a guest would receive them.
+    fn kept_board(board: &str) -> (String, String, [u8; 16], Vec<u8>, Vec<u8>) {
+        use ref_keep::wire::{FromKeeper, ToKeeper};
+        let owner_key = [41u8; 32];
+        let (files, _) = seed_with_role(board, &owner_key, &[42u8; 32], vec![make_note_node("n", 0.0, 0.0, "hi")], Role::Viewer);
+        let mut o = bare_app(owner_key, files);
+        internet(&mut o);
+        ref_core::keep::set_keeper(&mut o.core, Some(format!("{}@https://relay.test", ref_sync::node_id_from_key(&[99; 32]))));
+        // Record 1 waits for the keeper's Hello (R6); on a live keeper the Hello comes before turn-on.
+        let hello = ref_keep::wire::encode(&FromKeeper::Hello { v: 1, caps: vec![], limits: Default::default() }).unwrap();
+        o.on_sync_event(ref_sync::SyncEvent::KeeperFrame { board: board.into(), bytes: hello });
+        let mut link = |role| {
+            let fx = ref_core::access::create_link(&mut o.core, board, role, false).unwrap();
+            fx.into_iter().find_map(|e| match e { Effect::Copy(url) => Some(url), _ => None }).expect("link URL")
+        };
+        let (edit, view) = (link(Role::Editor), link(Role::Viewer));
+        let fx = ref_core::keep::turn_on(&mut o.core, board).unwrap();
+        let (keep, record, snapshot) = fx
+            .iter()
+            .find_map(|e| match e {
+                Effect::Net(net::Out::KeepSend { frame, .. }) => match ref_keep::wire::decode(frame).ok()? {
+                    ToKeeper::Put { keep, record, snapshot, .. } => Some((keep, record, snapshot?)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("turn_on sends Put with the snapshot");
+        let state = ref_keep::wire::State { rev: 1, epoch: 1, snap_seq: 1, head_seq: 1, log_bytes: 0, blob_bytes: 0 };
+        let opened = ref_keep::wire::encode(&FromKeeper::Opened { keep, record, state }).unwrap();
+        let entry = ref_keep::wire::encode(&FromKeeper::Entry { keep, seq: 1, entry: snapshot }).unwrap();
+        (edit, view, keep, opened, entry)
+    }
+
+    #[test]
+    fn pen_pressure_reaches_the_stroke_created_by_the_core() {
+        use ref_core::tool::{DrawMode, Tool};
+        let (mut app, _host) = app_with_role("pen_pressure", Vec::new(), Role::Owner, false);
+        let state = app.core.ui_state(false, false);
+        app.core.dispatch(Event::Run(Action::Tool(Tool::Draw)), &state);
+        let state = app.core.ui_state(false, false);
+        app.core.dispatch(Event::Run(Action::DrawMode(DrawMode::Pen)), &state);
+
+        app.pointer_pressure("down", 1, 400.0, 300.0, 0, 0, "pen", 1, 0.2);
+        app.pointer_pressure("move", 1, 440.0, 320.0, 0, 0, "pen", 0, 0.35);
+        app.pointer_pressure("move", 1, 480.0, 340.0, 0, 0, "pen", 0, 0.9);
+        app.pointer_pressure("up", 1, 480.0, 340.0, 0, 0, "pen", 1, 0.0);
+
+        let board = app.core.board().expect("board open");
+        let stroke = board
+            .items()
+            .into_iter()
+            .find(|n| n.kind == ref_editor::Kind::Path)
+            .expect("pen stroke created");
+        let pressures = stroke.pressures.as_deref().expect("varying pressure stored");
+        assert_eq!(pressures.len(), stroke.points.len());
+        assert!(pressures.iter().any(|p| *p > 40), "pressure samples retained: {pressures:?}");
+    }
+
+    #[test]
+    fn keeper_events_reach_the_core_and_a_kept_snapshot_gives_a_link_guest_its_role() {
+        let board = "kept_board";
+        let (edit, view, keep, opened, entry) = kept_board(board);
+        for (url, editor) in [(edit, true), (view, false)] {
+            let mut g = bare_app([43u8; 32], BTreeMap::new());
+            g.set_viewport(1280.0, 800.0, 2.0);
+            g.open_link(&url, "Guest A");
+            internet(&mut g);
+            // K5 opens the keeper from `open_link`; the bridge is tested here, so it is opened by hand.
+            assert!(!ref_core::keep::open(&mut g.core, board, Some(keep), None).is_empty());
+            let frame = |bytes: &Vec<u8>| ref_sync::SyncEvent::KeeperFrame { board: board.into(), bytes: bytes.clone() };
+            g.on_sync_event(frame(&opened));
+            assert!(ref_core::keep::is_kept(&g.core, board), "the Opened frame reached the core");
+            assert_eq!(g.core.capabilities(), Capabilities::viewer(), "no role before the kept snapshot");
+            assert!(!g.sync.can_write());
+            g.on_sync_event(frame(&entry));
+            let role = if editor { Role::Editor } else { Role::Viewer };
+            assert_eq!(ref_core::keep::link_role(&g.core, board), Some(role));
+            let caps = if editor { Capabilities::web_editor() } else { Capabilities::viewer() };
+            assert_eq!(g.core.capabilities(), caps, "capabilities for {role:?}");
+            assert_eq!(g.sync.can_write(), editor);
+        }
+    }
+
+    #[test]
+    fn sharp_text_follows_settings_panel_and_persisted_settings() {
+        let (mut editor, _host) = app_with_role("sharp_text_setting", vec![], Role::Editor, false);
+        assert!(editor.sharp_text(), "sharpText is on by default");
+        editor.ui("settings", "setting:sharpText", UiValue::Bool(false));
+        assert!(!editor.sharp_text(), "sharpText turns off");
+        editor.ui("settings", "setting:sharpText", UiValue::Bool(true));
+        assert!(editor.sharp_text(), "sharpText turns back on");
+
+        let mut files = BTreeMap::new();
+        files.insert("settings.json".into(), br#"{"sharpText":true}"#.to_vec());
+        let seeded = bare_app([44u8; 32], files);
+        assert!(seeded.sharp_text(), "sharpText loads true from persisted settings.json");
+    }
+}

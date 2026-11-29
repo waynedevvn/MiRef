@@ -1,0 +1,280 @@
+//! Adapter capabilities declared by the hosting shell.
+//!
+//! Capabilities describe what the shell's adapter can do (local library, file import/export,
+//! software updates, LAN sync, desktop window controls, board tabs and tear-off windows, share
+//! management, and editing UI), never which OS or browser is running. All flags default to `true`
+//! so desktop behaviour is unchanged; shells that render a single board clear `tabs`.
+
+use crate::action::Action;
+use crate::tool::Tool;
+
+/// What the hosting shell's adapter supports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    /// Local board library (create, browse, switch, recents, templates, version history, clean unused media).
+    pub library: bool,
+    /// Importing board files, local media files, media URLs, and screen captures.
+    pub import: bool,
+    /// Saving board files and exporting PNG, SVG, PureRef, bundles, folders, media, or images.
+    pub export: bool,
+    /// Saving/copying the selected image(s) as edited PNGs and exporting one file per image.
+    pub image_export: bool,
+    /// The shell can ask for a destination folder before writing several files (desktop).
+    pub folder_picker: bool,
+    /// Checking for and applying software updates.
+    pub updates: bool,
+    /// LAN sync discovery and dialog.
+    pub lan: bool,
+    /// Desktop window controls (overlay mode, always-on-top).
+    pub windows: bool,
+    /// Board tabs and tear-off windows: tab chrome, tab menu commands and their shortcuts. The web
+    /// viewer and browser editor keep one board and leave this off.
+    pub tabs: bool,
+    /// Opening and managing board sharing (Share dialog, creating links, managing members).
+    pub share_manage: bool,
+    /// Showing editing tools and edit entries in menus, toolbars and docks.
+    pub edit: bool,
+    /// Capturing an interactive screen region (`Action::CaptureRegion`).
+    pub capture: bool,
+    /// Reading raw media blob bytes synchronously inside the core (eyedropper, colour sort, duplicate detection).
+    pub media_bytes: bool,
+    /// Item and board comments panels (`Action::OpenComments`, `Action::BoardComments`).
+    pub comments: bool,
+    /// Table placement tool and inline table editor (`Action::Tool(Tool::Table)`).
+    pub tables: bool,
+    /// Keyboard shortcuts and About dialogs (`Action::OpenShortcuts`, `Action::OpenAbout`).
+    pub help_dialogs: bool,
+    /// Core-handled text navigation keys (`Up`/`Down`/`Home`/`End`/`PageUp`/`PageDown`) and
+    /// caret-follow camera panning; enabled for the web editor, off on desktop where the native
+    /// text widget owns navigation and scrolling.
+    pub core_text_nav: bool,
+    /// Native OS menu bar (macOS) replaces the in-app hamburger menu button in the top bar.
+    pub system_menu: bool,
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl Capabilities {
+    /// Every capability enabled (the default for desktop shells).
+    pub const fn all() -> Self {
+        Self {
+            library: true,
+            import: true,
+            export: true,
+            image_export: true,
+            folder_picker: true,
+            updates: true,
+            lan: true,
+            windows: true,
+            tabs: true,
+            share_manage: true,
+            edit: true,
+            capture: true,
+            media_bytes: true,
+            comments: true,
+            tables: true,
+            help_dialogs: true,
+            core_text_nav: false,
+            system_menu: false,
+        }
+    }
+
+    /// Desktop macOS profile: full desktop capabilities with a native system menu bar.
+    pub const fn macos() -> Self {
+        Self {
+            system_menu: true,
+            ..Self::all()
+        }
+    }
+
+    /// Read-only viewer profile: all adapter capabilities disabled.
+    pub const fn viewer() -> Self {
+        Self {
+            library: false,
+            import: false,
+            export: false,
+            image_export: false,
+            folder_picker: false,
+            updates: false,
+            lan: false,
+            windows: false,
+            tabs: false,
+            share_manage: false,
+            edit: false,
+            capture: false,
+            media_bytes: false,
+            comments: false,
+            tables: false,
+            help_dialogs: false,
+            core_text_nav: false,
+            system_menu: false,
+        }
+    }
+
+    /// Browser editor profile (spec 6.2): editing and media import enabled, desktop-only adapters disabled.
+    pub const fn web_editor() -> Self {
+        Self {
+            library: false,
+            import: true,
+            export: false,
+            image_export: true,
+            folder_picker: false,
+            updates: false,
+            lan: false,
+            windows: false,
+            tabs: false,
+            share_manage: false,
+            edit: true,
+            capture: false,
+            media_bytes: false,
+            comments: false,
+            tables: false,
+            help_dialogs: false,
+            core_text_nav: true,
+            system_menu: false,
+        }
+    }
+
+    /// Whether `action` is supported under these capabilities.
+    pub const fn allows(self, action: Action) -> bool {
+        match action {
+            // Library
+            Action::NewBoard
+            | Action::OpenLibrary
+            | Action::VersionHistory
+            | Action::CleanUnusedMedia => self.library,
+
+            // Import
+            Action::ImportFile => self.import && self.library,
+            Action::CaptureRegion => self.capture && self.import && self.edit,
+            Action::ImportMedia
+            | Action::AddMediaUrl
+            | Action::ReplaceMedia => self.import && self.edit,
+
+            // Export
+            Action::SaveBoardFile
+            | Action::ExportPng
+            | Action::ExportSvg
+            | Action::ExportPur
+            | Action::ExportSelection
+            | Action::ExportBoardFolder
+            | Action::ExportMedia => self.export,
+
+            // Edited image PNGs stay available in the browser (downloads), unlike board/vector export.
+            Action::SaveImageAs
+            | Action::CopyImage
+            | Action::SaveOriginal
+            | Action::ExportEachImage => self.image_export,
+
+            // Updates
+            Action::CheckUpdates => self.updates,
+
+            // LAN sync
+            Action::LanSync => self.lan,
+
+            // Desktop window modes
+            Action::OverlayMode | Action::AlwaysOnTop => self.windows,
+
+            // Board tabs and tear-off windows
+            Action::NewTab
+            | Action::CloseTab
+            | Action::NextTab
+            | Action::PrevTab
+            | Action::MoveTabToNewWindow => self.tabs,
+
+            // Share management
+            Action::Share => self.share_manage,
+
+            // Navigation tools stay available; placement/editing tools require `edit` (with extra gates for eyedropper and table).
+            Action::Tool(Tool::Select | Tool::Hand) => true,
+            Action::Tool(Tool::Eyedropper) => self.edit && self.media_bytes,
+            Action::Tool(Tool::Table) => self.edit && self.tables,
+            Action::Tool(_) | Action::ShapeTool(_) | Action::DrawMode(_) => self.edit,
+            // Auto Levels and the white-point eyedropper decode blob bytes in the core.
+            Action::AutoLevels | Action::AdjustEyedropper | Action::ResetAdjust => self.edit,
+            // Choosing a marquee is a non-mutating view action; Smart Lasso stays disabled by `action::enabled`.
+            Action::SelectMode(_) => true,
+
+            // Actions that require synchronous blob byte access in the core.
+            Action::Arrange(crate::arrange::Layout::Color)
+            | Action::SelectDuplicates => self.edit && self.media_bytes,
+
+            // Sample board populates a local starter board.
+            Action::SampleBoard => self.edit && self.library,
+
+            // Comments panels.
+            Action::OpenComments | Action::BoardComments => self.edit && self.comments,
+
+            // Help dialogs (Shortcuts, About).
+            Action::OpenShortcuts | Action::OpenAbout => self.help_dialogs,
+
+            // Editing actions
+            Action::SnapToGrid
+            | Action::PixelArtSharp
+            | Action::Copy
+            | Action::CopyAsImage
+            | Action::Cut
+            | Action::Paste
+            | Action::Group
+            | Action::Ungroup
+            | Action::Arrange(_)
+            | Action::Nudge(_, _)
+            | Action::Duplicate
+            | Action::BringToFront
+            | Action::BringForward
+            | Action::SendBackward
+            | Action::SendToBack
+            | Action::Delete
+            | Action::ToggleLock
+            | Action::ToggleGrayscale
+            | Action::EditText
+            | Action::Undo
+            | Action::Redo
+            | Action::SelectAll
+            | Action::FlipHorizontal
+            | Action::FlipVertical
+            | Action::RotateLeft
+            | Action::RotateRight
+            | Action::ResetRotation
+            | Action::Crop
+            | Action::ResetCrop
+            | Action::CropShape(_)
+            | Action::ResetTransform
+            | Action::RawSize
+            | Action::MatchWidth
+            | Action::MatchHeight
+            | Action::MatchArea
+            | Action::ToggleRatio
+            | Action::OpenProperties
+            | Action::ToggleLayers => self.edit,
+
+            // View, navigation, playback and settings actions are always available.
+            Action::FocusMode
+            | Action::Slideshow
+            | Action::NextSlide
+            | Action::PreviousSlide
+            | Action::SlideshowPlay
+            | Action::CanvasGrayscale
+            | Action::FlipView
+            | Action::LockCamera
+            | Action::ToggleMinimap
+            | Action::ReleaseImageCache
+            | Action::FitSelection
+            | Action::ActualSize
+            | Action::FitAll
+            | Action::ResetCamera
+            | Action::ZoomIn
+            | Action::ZoomOut
+            | Action::OpenSourceUrl
+            | Action::ToggleMediaPlay
+            | Action::OpenPlayer
+            | Action::ClosePopover
+            | Action::ClearSelection
+            | Action::OpenSettings => true,
+        }
+    }
+}

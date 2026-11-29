@@ -1,0 +1,29 @@
+{
+  "name": "miref-web",
+  "private": true,
+  "version": "0.0.0",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "test": "vitest run",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "pixi.js": "8.23.0",
+    "svelte": "5.57.3"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.56.0",
+    "@sveltejs/vite-plugin-svelte": "7.3.1",
+    "@types/node": "^24.0.0",
+    "fake-indexeddb": "^6.2.8",
+    "svelte-check": "^4.3.0",
+    "typescript": "^5.9.3",
+    "vite": "8.3.8",
+    "vitest": "^4.0.0"
+  }
+}

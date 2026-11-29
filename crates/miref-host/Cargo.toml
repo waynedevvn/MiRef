@@ -1,0 +1,22 @@
+[package]
+name = "miref-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless MiRef board host: ref-core + ref-sync, a folder store and a key file, driven by stdin."
+
+[[bin]]
+name = "miref-host"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+blake3 = "1"
+ref-core = { path = "../ref-core" }
+ref-editor = { path = "../ref-editor" }
+ref-keep = { path = "../ref-keep" }
+ref-sync = { path = "../ref-sync" }
+rsa = { version = "0.9", default-features = false, features = ["std", "sha2"] }
+serde_json = "1"
+sha2 = "0.10"

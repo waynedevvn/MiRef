@@ -1,0 +1,221 @@
+//! The native canvas protocol is independent of the host window and of the GPU backend.
+pub mod protocol;
+pub mod scene;
+pub mod mailbox;
+pub mod assets;
+pub mod timing;
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+mod types;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+mod glyphs;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+mod media;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+mod gpu;
+#[cfg(all(test, any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+mod text_golden;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+
+#[cfg(target_os = "windows")]
+pub mod windows;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub use gpu::Offscreen;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub use types::{
+    Board, Bounds, Media, MediaProgress, RenderedImage, Stats, TextMode,
+    sample_pixel, use_display_values, use_rust_text, use_text_mode,
+};
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub use media::set_memory_release;
+
+#[cfg(target_os = "macos")]
+pub use macos::Renderer;
+
+#[cfg(target_os = "windows")]
+pub use windows::Renderer;
+
+#[cfg(target_os = "linux")]
+pub use linux::Renderer;
+
+pub const TEXTURE_BUDGET: u64 = 256 * 1024 * 1024;
+pub const MIN_TEXTURE_BUDGET: u64 = 16 * 1024 * 1024;
+pub const MAX_TEXTURE_BUDGET: u64 = 2048 * 1024 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use crate::protocol::{self, Content, Draw, Geometry, Node, Op, Subpath, Transform};
+    use crate::scene::Scene;
+
+    fn encode_frame(width: f32, height: f32, draws: Vec<(u32, Vec<Draw>)>) -> Vec<u8> {
+        let mut out = Vec::new();
+        for v in [0x4643_524du32, 1, 1, width.to_bits(), height.to_bits(), 1.0f32.to_bits(), 0, 0] {
+            out.extend(v.to_le_bytes());
+        }
+        for (order, (id, list)) in draws.into_iter().enumerate() {
+            // Op 1: Node
+            out.push(1);
+            out.extend(id.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+            out.push(1);
+            out.push(1);
+            out.extend((order as f64).to_le_bytes());
+            out.extend((order as u32).to_le_bytes());
+            for v in [1.0f64, 0.0, 0.0, 1.0, 0.0, 0.0] {
+                out.extend(v.to_le_bytes());
+            }
+            out.extend(1.0f32.to_le_bytes());
+            out.extend(u32::MAX.to_le_bytes());
+            // Op 3: Graphics
+            out.push(3);
+            out.extend(id.to_le_bytes());
+            out.extend((list.len() as u32).to_le_bytes());
+            for d in list {
+                match &d.geometry {
+                    Geometry::Rect(r) => {
+                        out.push(0);
+                        for v in r { out.extend(v.to_le_bytes()); }
+                    }
+                    Geometry::RoundRect(r, rad) => {
+                        out.push(1);
+                        for v in r { out.extend(v.to_le_bytes()); }
+                        out.extend(rad.to_le_bytes());
+                    }
+                    Geometry::Ellipse(e) => {
+                        out.push(2);
+                        for v in e { out.extend(v.to_le_bytes()); }
+                    }
+                    Geometry::Path { paths, .. } | Geometry::WindingPath(paths) => {
+                        let tag = match d.geometry {
+                            Geometry::WindingPath(_) => 5,
+                            Geometry::Path { holes: true, .. } => 4,
+                            _ => 3,
+                        };
+                        out.push(tag);
+                        out.extend((paths.len() as u32).to_le_bytes());
+                        for p in paths {
+                            out.push(u8::from(p.closed));
+                            out.extend((p.points.len() as u32).to_le_bytes());
+                            for pt in &p.points {
+                                out.extend(pt[0].to_le_bytes());
+                                out.extend(pt[1].to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                out.extend(d.fill.to_le_bytes());
+                out.extend(d.stroke.to_le_bytes());
+                out.extend(d.stroke_width.to_le_bytes());
+            }
+        }
+        out.push(8);
+        out
+    }
+
+    #[test]
+    fn markup_paths_parametric_shapes_and_selection_handle_decode_and_render() {
+        // Concave 5-point star outline (closed), dashed open path + shadow + arrow head,
+        // and accent-yellow parametric handle dot on SELECTION node (id = 3).
+        let star_pts = vec![
+            [32.0, 6.0], [38.0, 22.0], [56.0, 22.0], [42.0, 32.0], [47.0, 50.0],
+            [32.0, 40.0], [17.0, 50.0], [22.0, 32.0], [8.0, 22.0], [26.0, 22.0],
+        ];
+        let star_draw = Draw {
+            geometry: Geometry::Path { holes: false, paths: vec![Subpath { closed: true, points: star_pts }] },
+            fill: 0x3b82_f6ff,
+            stroke: 0x1118_27ff,
+            stroke_width: 2.0,
+        };
+        let dashed_shadow = Draw {
+            geometry: Geometry::Path {
+                holes: false,
+                paths: vec![
+                    Subpath { closed: false, points: vec![[16.0, 74.0], [36.0, 74.0]] },
+                    Subpath { closed: false, points: vec![[46.0, 74.0], [66.0, 74.0]] },
+                ],
+            },
+            fill: 0,
+            stroke: 0x0000_0026,
+            stroke_width: 3.0,
+        };
+        let dashed_path = Draw {
+            geometry: Geometry::Path {
+                holes: false,
+                paths: vec![
+                    Subpath { closed: false, points: vec![[10.0, 66.0], [30.0, 66.0]] },
+                    Subpath { closed: false, points: vec![[40.0, 66.0], [60.0, 66.0]] },
+                ],
+            },
+            fill: 0,
+            stroke: 0xef44_44ff,
+            stroke_width: 3.0,
+        };
+        let arrow_head = Draw {
+            geometry: Geometry::Path {
+                holes: false,
+                paths: vec![Subpath { closed: false, points: vec![[50.0, 60.0], [60.0, 66.0], [50.0, 72.0]] }],
+            },
+            fill: 0,
+            stroke: 0xef44_44ff,
+            stroke_width: 3.0,
+        };
+        let param_dot = Draw {
+            geometry: Geometry::Ellipse([74.0, 20.0, 5.0, 5.0]),
+            fill: 0xf59e_0bff,
+            stroke: 0xffff_ffff,
+            stroke_width: 1.5,
+        };
+
+        let bytes = encode_frame(96.0, 96.0, vec![
+            (16, vec![star_draw]),
+            (20, vec![dashed_shadow, dashed_path, arrow_head]),
+            (3, vec![param_dot.clone()]),
+        ]);
+        let frame = protocol::decode(&bytes).expect("markup frame must decode cleanly");
+        assert!(frame.ops.iter().any(|op| matches!(
+            op,
+            Op::Content(3, Content::Graphics(draws)) if draws == std::slice::from_ref(&param_dot)
+        )));
+
+        let mut scene = Scene::default();
+        scene.apply(frame).expect("scene apply");
+        assert!(matches!(scene.nodes[&16].content, Content::Graphics(ref d) if d.len() == 1));
+        assert!(matches!(scene.nodes[&20].content, Content::Graphics(ref d) if d.len() == 3));
+        assert!(matches!(scene.nodes[&3].content, Content::Graphics(ref d) if d.len() == 1));
+
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            let mut gpu = match crate::gpu::Gpu::new(None) {
+                Ok(gpu) => gpu,
+                Err(error) => {
+                    eprintln!("Skipping offscreen markup pixel check: {error}");
+                    return;
+                }
+            };
+            let img = gpu.export(&scene, &crate::Board::default()).expect("offscreen export");
+            assert_eq!((img.width, img.height), (96, 96));
+            let px = |x: u32, y: u32| -> [u8; 4] {
+                let i = ((y * img.width + x) * 4) as usize;
+                [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3]]
+            };
+            // Star centre (32, 30) is filled blue (#3b82f6).
+            let star_c = px(32, 30);
+            assert!(star_c[2] > 200 && star_c[3] == 255, "star centre pixel {star_c:?}");
+            // Dashed segment (20, 66) is red, while gap (35, 66) is transparent.
+            assert!(px(20, 66)[0] > 200 && px(20, 66)[3] == 255, "dash pixel {:?}", px(20, 66));
+            assert_eq!(px(35, 66)[3], 0, "dash gap should stay transparent");
+            // Path shadow at (26, 74) has semi-transparent alpha.
+            assert!(px(26, 74)[3] > 0 && px(26, 74)[3] < 128, "shadow pixel {:?}", px(26, 74));
+            // Accent-yellow parametric handle dot at (74, 20) (#f59e0b).
+            let dot_c = px(74, 20);
+            assert!(dot_c[0] > 220 && dot_c[1] > 140 && dot_c[2] < 30 && dot_c[3] == 255, "handle dot pixel {dot_c:?}");
+        }
+        let _ = Node { id: 1, parent: 0, kind: 1, visible: true, z: 0., order: 0, transform: Transform::IDENTITY, alpha: 1., tint: u32::MAX };
+    }
+}

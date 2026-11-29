@@ -1,0 +1,44 @@
+{
+  "cursor": "rotate-30",
+  "selectionBox": [
+    412.82443,
+    72.94513,
+    618.3511,
+    510.30975
+  ],
+  "topLabelLift": 0.0,
+  "contextMenuAt": null,
+  "parts": [
+    {
+      "kind": "label",
+      "key": "rotate-hud",
+      "at": [
+        722.0,
+        18.945131
+      ],
+      "anchor": "topCenter",
+      "style": "hud",
+      "text": "25°",
+      "secondary": "Shift snap 15°",
+      "bg": "rgba(28, 25, 22, 0.941)",
+      "border": "rgba(124, 156, 255, 0.341)",
+      "color": "#7c9cff",
+      "opacity": 1.0
+    },
+    {
+      "kind": "label",
+      "key": "sel-dims",
+      "at": [
+        1021.17554,
+        573.2549
+      ],
+      "anchor": "bottomRight",
+      "style": "badge",
+      "text": "838 × 491",
+      "bg": "rgba(24, 21, 18, 0.839)",
+      "border": "rgba(124, 156, 255, 0.341)",
+      "color": "#7c9cff",
+      "opacity": 1.0
+    }
+  ]
+}

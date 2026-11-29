@@ -1,0 +1,496 @@
+{
+  "id": "properties",
+  "widget": {
+    "type": "stack",
+    "gap": 11.0
+  },
+  "children": [
+    {
+      "id": "properties:title",
+      "widget": {
+        "type": "text",
+        "text": "Media properties",
+        "tone": "normal"
+      },
+      "children": []
+    },
+    {
+      "id": "properties:name",
+      "widget": {
+        "type": "field",
+        "label": "Name and alt text",
+        "value": "Moonlit ghost galleon keyframe — base game backdrop",
+        "placeholder": "",
+        "maxLen": 120,
+        "error": "",
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "properties:geometry",
+      "widget": {
+        "type": "row",
+        "gap": 6.0
+      },
+      "children": [
+        {
+          "id": "properties:x",
+          "widget": {
+            "type": "field",
+            "label": "X",
+            "value": "709",
+            "placeholder": "",
+            "maxLen": 16,
+            "error": "",
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "properties:y",
+          "widget": {
+            "type": "field",
+            "label": "Y",
+            "value": "267",
+            "placeholder": "",
+            "maxLen": 16,
+            "error": "",
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "properties:width",
+          "widget": {
+            "type": "field",
+            "label": "W",
+            "value": "838",
+            "placeholder": "",
+            "maxLen": 16,
+            "error": "",
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "properties:height",
+          "widget": {
+            "type": "field",
+            "label": "H",
+            "value": "491",
+            "placeholder": "",
+            "maxLen": 16,
+            "error": "",
+            "disabled": false
+          },
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "properties:ratio",
+      "widget": {
+        "type": "toggle",
+        "label": "Keep aspect ratio",
+        "value": true,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "properties:sep-adv",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "properties:advanced:toggle",
+      "widget": {
+        "type": "actionButton",
+        "label": "Advanced",
+        "icon": "chevron-down.svg",
+        "shortcut": null,
+        "kind": "ghost",
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "properties:angle",
+      "widget": {
+        "type": "slider",
+        "label": "Angle",
+        "value": 0.0,
+        "min": -180.0,
+        "max": 180.0,
+        "display": "0°",
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "properties:opacity",
+      "widget": {
+        "type": "slider",
+        "label": "Opacity",
+        "value": 100.0,
+        "min": 0.0,
+        "max": 100.0,
+        "display": "100%",
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "properties:fill",
+      "widget": {
+        "type": "colors",
+        "label": "Frame fill swatches",
+        "swatches": [
+          {
+            "value": "#18364a",
+            "label": "Fill #18364a",
+            "icon": null
+          },
+          {
+            "value": "#4cc390",
+            "label": "Fill #4cc390",
+            "icon": null
+          },
+          {
+            "value": "#e4a145",
+            "label": "Fill #e4a145",
+            "icon": null
+          },
+          {
+            "value": "#c94552",
+            "label": "Fill #c94552",
+            "icon": null
+          },
+          {
+            "value": "#2d213d",
+            "label": "Fill #2d213d",
+            "icon": null
+          },
+          {
+            "value": "#24201c",
+            "label": "Fill #24201c",
+            "icon": null
+          },
+          {
+            "value": "#f6f1e9",
+            "label": "Fill #f6f1e9",
+            "icon": null
+          }
+        ],
+        "value": "transparent",
+        "clearable": false,
+        "hexInput": false,
+        "spectrum": null,
+        "error": ""
+      },
+      "children": []
+    },
+    {
+      "id": "properties:stroke-row",
+      "widget": {
+        "type": "row",
+        "gap": 8.0
+      },
+      "children": [
+        {
+          "id": "properties:stroke",
+          "widget": {
+            "type": "colors",
+            "label": "Stroke colour",
+            "swatches": [
+              {
+                "value": "#f6f1e9",
+                "label": "#f6f1e9",
+                "icon": null
+              },
+              {
+                "value": "#d2d8e0",
+                "label": "#d2d8e0",
+                "icon": null
+              },
+              {
+                "value": "#929cab",
+                "label": "#929cab",
+                "icon": null
+              },
+              {
+                "value": "#241e12",
+                "label": "#241e12",
+                "icon": null
+              },
+              {
+                "value": "#0b0e13",
+                "label": "#0b0e13",
+                "icon": null
+              },
+              {
+                "value": "#7c9cff",
+                "label": "#7c9cff",
+                "icon": null
+              },
+              {
+                "value": "#4aa3ff",
+                "label": "#4aa3ff",
+                "icon": null
+              },
+              {
+                "value": "#60cda0",
+                "label": "#60cda0",
+                "icon": null
+              },
+              {
+                "value": "#b0f2cb",
+                "label": "#b0f2cb",
+                "icon": null
+              },
+              {
+                "value": "#ebd89c",
+                "label": "#ebd89c",
+                "icon": null
+              },
+              {
+                "value": "#dca74e",
+                "label": "#dca74e",
+                "icon": null
+              },
+              {
+                "value": "#e58958",
+                "label": "#e58958",
+                "icon": null
+              },
+              {
+                "value": "#d96b68",
+                "label": "#d96b68",
+                "icon": null
+              },
+              {
+                "value": "#b7628a",
+                "label": "#b7628a",
+                "icon": null
+              },
+              {
+                "value": "#b6a0ee",
+                "label": "#b6a0ee",
+                "icon": null
+              },
+              {
+                "value": "#876a54",
+                "label": "#876a54",
+                "icon": null
+              }
+            ],
+            "value": "transparent",
+            "clearable": false,
+            "hexInput": true,
+            "spectrum": {
+              "hue": 0.0,
+              "sat": 0.0,
+              "val": 0.0,
+              "hueRgba": 4278190335,
+              "currentRgba": 255,
+              "rgb": [
+                0,
+                0,
+                0
+              ]
+            },
+            "error": ""
+          },
+          "children": []
+        },
+        {
+          "id": "properties:stroke-width",
+          "widget": {
+            "type": "field",
+            "label": "Width",
+            "value": "0",
+            "placeholder": "",
+            "maxLen": 16,
+            "error": "",
+            "disabled": false
+          },
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "properties:sep-media",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "properties:media-actions",
+      "widget": {
+        "type": "row",
+        "gap": 6.0
+      },
+      "children": [
+        {
+          "id": "properties:flip-h",
+          "widget": {
+            "type": "iconButton",
+            "icon": "flip-horizontal.svg",
+            "tooltip": "Flip horizontally",
+            "selected": false,
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "properties:flip-v",
+          "widget": {
+            "type": "iconButton",
+            "icon": "flip-vertical.svg",
+            "tooltip": "Flip vertically",
+            "selected": false,
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "properties:grayscale",
+          "widget": {
+            "type": "actionButton",
+            "label": "Grayscale",
+            "icon": null,
+            "shortcut": null,
+            "kind": "surface",
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "properties:pixel-sharp",
+          "widget": {
+            "type": "iconButton",
+            "icon": "pixel-sharp.svg",
+            "tooltip": "Pixel-art sharp",
+            "selected": false,
+            "disabled": false
+          },
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "properties:sep-crop",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "properties:crop:head",
+      "widget": {
+        "type": "row",
+        "gap": 6.0
+      },
+      "children": [
+        {
+          "id": "properties:crop:title",
+          "widget": {
+            "type": "text",
+            "text": "Crop image",
+            "tone": "normal"
+          },
+          "children": []
+        },
+        {
+          "id": "properties:reset-crop",
+          "widget": {
+            "type": "actionButton",
+            "label": "Reset crop",
+            "icon": null,
+            "shortcut": null,
+            "kind": "ghost",
+            "disabled": false
+          },
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "properties:crop:grid",
+      "widget": {
+        "type": "row",
+        "gap": 6.0
+      },
+      "children": [
+        {
+          "id": "properties:crop:0",
+          "widget": {
+            "type": "field",
+            "label": "L",
+            "value": "0%",
+            "placeholder": "",
+            "maxLen": 16,
+            "error": "",
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "properties:crop:1",
+          "widget": {
+            "type": "field",
+            "label": "T",
+            "value": "0%",
+            "placeholder": "",
+            "maxLen": 16,
+            "error": "",
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "properties:crop:2",
+          "widget": {
+            "type": "field",
+            "label": "W",
+            "value": "100%",
+            "placeholder": "",
+            "maxLen": 16,
+            "error": "",
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "properties:crop:3",
+          "widget": {
+            "type": "field",
+            "label": "H",
+            "value": "100%",
+            "placeholder": "",
+            "maxLen": 16,
+            "error": "",
+            "disabled": false
+          },
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "properties:replace",
+      "widget": {
+        "type": "actionButton",
+        "label": "Replace media",
+        "icon": "replace-media.svg",
+        "shortcut": null,
+        "kind": "surface",
+        "disabled": false
+      },
+      "children": []
+    }
+  ]
+}

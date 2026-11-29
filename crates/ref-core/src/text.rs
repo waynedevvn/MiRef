@@ -1,0 +1,1023 @@
+//! Connects board items to the shared Rust text core.
+use ref_editor::{Kind, Node as Item, TextFormat, TextRun};
+use ref_text::{Block, Laid, Line, Para, Span, Style};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Affinity {
+    #[default]
+    Downstream,
+    Upstream,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Direction {
+    #[default]
+    Forward,
+    Backward,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragMode {
+    Char { anchor: usize },
+    Word { anchor_start: usize, anchor_end: usize },
+    Paragraph { anchor_start: usize, anchor_end: usize },
+}
+
+/// Transient inline text-editing pointer and navigation state owned by [`crate::Core`].
+#[derive(Default)]
+pub(crate) struct State {
+    drag: Option<DragMode>,
+    anchor: usize,
+    focus: usize,
+    direction: Direction,
+    affinity: Affinity,
+    preferred_x: Option<f64>,
+    last_synced_range: Option<std::ops::Range<usize>>,
+}
+
+impl State {
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+}
+
+/// Return the CSS-like weight used by the text engine.
+pub fn weight_of(run: &TextRun) -> u16 {
+    let weight = if run.weight > 0 { run.weight } else if run.bold { 700 } else { 400 };
+    (((weight as f32 / 100.).round() as u16) * 100).clamp(100, 900)
+}
+/// Return the font family for a text run.
+pub fn family_of(run: &TextRun) -> String { run.font.clone() }
+fn style_of(run: &TextRun) -> Style {
+    Style { family: run.font.clone(), size: run.size, weight: weight_of(run), italic: run.italic, spacing: run.spacing }
+}
+/// Ascent, and everything below the baseline including the font's line gap, in pixels.
+pub fn metrics(run: &TextRun) -> (f64, f64) {
+    let m = ref_text::line_metrics(&style_of(run));
+    (m.ascent, m.descent + m.gap)
+}
+
+/// Build the default run for an item.
+pub fn base_run(i: &Item) -> TextRun {
+    let color = i.text_color.clone().unwrap_or_else(|| {
+        if matches!(i.kind, Kind::Text) { i.fill.clone() } else { "#202936".into() }
+    });
+    TextRun {
+        len: i.text.chars().count() as u32,
+        size: i.font_size,
+        color,
+        bold: false,
+        italic: false,
+        underline: false,
+        strike: false,
+        font: "Open Sans".into(),
+        weight: 400,
+        spacing: 0.,
+        highlight: None,
+    }
+}
+/// Build a plain run for table and canvas labels.
+pub fn plain_run(size: f64, weight: u16, color: &str) -> TextRun {
+    TextRun {
+        len: 0,
+        size,
+        color: color.into(),
+        bold: weight >= 600,
+        italic: false,
+        underline: false,
+        strike: false,
+        font: "Open Sans".into(),
+        weight,
+        spacing: 0.,
+        highlight: None,
+    }
+}
+/// Return item text padding, using the Studio default when absent.
+pub fn padding(i: &Item) -> [f64; 2] { i.text_format.as_ref().map_or([12., 12.], |f| f.padding) }
+
+/// A positioned text fragment produced by layout.
+pub struct Fragment {
+    /// Fragment text.
+    pub text: String,
+    /// Horizontal position in item pixels.
+    pub x: f64,
+    /// Vertical position in item pixels.
+    pub y: f64,
+    /// Baseline position in item pixels.
+    pub baseline: f64,
+    /// Fragment width in item pixels.
+    pub width: f64,
+    /// Index of the source text run.
+    pub run: usize,
+}
+/// Measured text layout in item pixels.
+pub struct Layout {
+    /// Text runs used for layout.
+    pub runs: Vec<TextRun>,
+    /// Positioned fragments.
+    pub fragments: Vec<Fragment>,
+    /// Total measured width.
+    pub width: f64,
+    /// Total measured height.
+    pub height: f64,
+}
+
+fn laid_out(i: &Item) -> (Vec<TextRun>, Laid) {
+    let base = base_run(i);
+    let format = i.text_format.as_ref();
+    let runs: Vec<TextRun> = format
+        .filter(|f| !f.runs.is_empty())
+        .map_or_else(|| vec![base.clone()], |f| f.runs.clone());
+    let spans: Vec<Span> = runs
+        .iter()
+        .map(|r| Span { style: style_of(r), len: r.len })
+        .collect();
+    let paras: Vec<Para> = format
+        .map_or_else(Vec::new, |f| f.paras.iter().map(|p| Para {
+            align: p.align as u8,
+            top: p.top,
+            bottom: p.bottom,
+            line_height: p.line_height,
+            indent: p.indent,
+        }).collect());
+    let is_shape = matches!(i.kind, Kind::Rectangle | Kind::Ellipse);
+    let (box_origin, box_size, box_padding) = if is_shape {
+        let scale = safe_scale(i);
+        let [bx, by, bw, bh] = crate::markup::shape_text_box(i);
+        let w = (bw / scale).max(1.0);
+        let h = (bh / scale).max(1.0);
+        let [px, py] = padding(i);
+        (
+            [bx / scale, by / scale],
+            Some([w, h]),
+            [px.min(w * 0.25), py.min(h * 0.25)],
+        )
+    } else {
+        ([0.0, 0.0], i.text_box, padding(i))
+    };
+    let mut laid = ref_text::layout(&Block {
+        text: &i.text,
+        spans: &spans,
+        base: &style_of(&base),
+        paras: &paras,
+        padding: box_padding,
+        size: box_size,
+    });
+    if is_shape {
+        let [ox, oy] = box_origin;
+        for piece in &mut laid.pieces {
+            piece.x += ox;
+            piece.y += oy;
+            piece.baseline += oy;
+        }
+        for line in &mut laid.lines {
+            line.x += ox;
+            line.y += oy;
+            line.baseline += oy;
+            line.caret_y += oy;
+            for cx in &mut line.char_x {
+                *cx += ox;
+            }
+        }
+    }
+    (runs, laid)
+}
+
+/// Layout in the note's own pixels. Camera zoom and item scale never change wrapping.
+/// Measure and lay out an item's text.
+pub fn layout(i: &Item) -> Layout {
+    let (runs, laid) = laid_out(i);
+    let fragments = laid
+        .pieces
+        .into_iter()
+        .map(|p| Fragment {
+            text: p.text,
+            x: p.x,
+            y: p.y,
+            baseline: p.baseline,
+            width: p.width,
+            run: p.span,
+        })
+        .collect();
+    Layout { runs, fragments, width: laid.width, height: laid.height }
+}
+/// After an edit the box follows its text, as in Studio.
+pub fn fit(i: &mut Item) {
+    let box_size = layout(i);
+    i.width = box_size.width * i.text_scale;
+    i.height = box_size.height * i.text_scale;
+}
+/// When a board opens, Studio measures every text box again and keeps its centre where it was.
+pub fn fit_centered(i: &mut Item) {
+    let (w, h) = (i.width, i.height);
+    fit(i);
+    if (i.width - w).abs() <= 0.5 && (i.height - h).abs() <= 0.5 { (i.width, i.height) = (w, h); return; }
+    i.x += (w - i.width) / 2.;
+    i.y += (h - i.height) / 2.;
+}
+/// Where an item sits in the world at camera `zoom`. A "keep size on screen" item stores its size in screen
+/// pixels: it keeps its top-left corner (the anchor) and scales by `1 / zoom`, so it looks the same at any zoom.
+pub fn on_screen(i: &Item, zoom: f64) -> std::borrow::Cow<'_, Item> {
+    if !i.keep_screen_size || !(zoom.is_finite() && zoom > 0.) || zoom == 1. { return std::borrow::Cow::Borrowed(i) }
+    std::borrow::Cow::Owned(rescale(i.clone(), 1. / zoom))
+}
+/// Undo [`on_screen`] on an item a gesture moved or resized, giving the size to store.
+pub fn from_screen(i: Item, zoom: f64) -> Item {
+    if !i.keep_screen_size || !(zoom.is_finite() && zoom > 0.) || zoom == 1. { return i }
+    rescale(i, zoom)
+}
+fn rescale(mut i: Item, k: f64) -> Item {
+    i.width *= k; i.height *= k; i.text_scale *= k; i.stroke_width *= k;
+    i
+}
+/// Keeps character styles attached to the characters that survive an edit.
+pub fn retext(mut format: TextFormat, old: &str, next: &str) -> TextFormat {
+    let (a, b): (Vec<char>, Vec<char>) = (old.chars().collect(), next.chars().collect());
+    let limit = a.len().min(b.len());
+    let pre = (0..limit).take_while(|&n| a[n] == b[n]).count();
+    let suf = (0..limit - pre).take_while(|&n| a[a.len() - 1 - n] == b[b.len() - 1 - n]).count();
+    let (removed, added) = (a.len() - pre - suf, b.len() - pre - suf);
+    let mut position = 0;
+    for run in &mut format.runs {
+        let (start, end) = (position, position + run.len as usize);
+        position = end;
+        let cut = end.min(pre + removed).saturating_sub(start.max(pre));
+        run.len -= cut as u32;
+    }
+    let (mut target, mut consumed) = (0, 0);
+    for (index, run) in format.runs.iter().enumerate() {
+        target = index;
+        if pre <= consumed + run.len as usize { break; }
+        consumed += run.len as usize;
+    }
+    if let Some(run) = format.runs.get_mut(target) { run.len += added as u32; }
+    let first = a[..pre].iter().filter(|c| **c == '\n').count();
+    let gone = a[pre..pre + removed].iter().filter(|c| **c == '\n').count();
+    let new = b[pre..pre + added].iter().filter(|c| **c == '\n').count();
+    if let Some(para) = format.paras.get(first).cloned() {
+        let end = (first + 1 + gone).min(format.paras.len());
+        format.paras.splice((first + 1).min(end)..end, std::iter::repeat_n(para, new));
+    }
+    if format.runs.iter().any(|r| r.len > 0) { format.runs.retain(|r| r.len > 0); }
+    format
+}
+/// Word wrap for table cells.
+/// Wrap text to a width using a run's style.
+pub fn wrap(text: &str, run: &TextRun, width: f64) -> Vec<String> { ref_text::wrap(text, &style_of(run), width) }
+
+fn safe_scale(item: &Item) -> f64 {
+    if item.text_scale.is_finite() && item.text_scale > 0. { item.text_scale } else { 1. }
+}
+
+fn text_to_world(item: &Item, local: [f64; 2]) -> [f64; 2] {
+    let scale = safe_scale(item);
+    let lx = local[0] * scale;
+    let ly = local[1] * scale;
+    if item.rotation == 0. {
+        [item.x + lx, item.y + ly]
+    } else {
+        let (sa, ca) = item.rotation.to_radians().sin_cos();
+        let dx = lx - item.width / 2.;
+        let dy = ly - item.height / 2.;
+        [item.x + item.width / 2. + dx * ca - dy * sa, item.y + item.height / 2. + dx * sa + dy * ca]
+    }
+}
+
+/// On-screen rotation of `item`'s text in radians (clockwise, about the centre of each caret or
+/// selection rect from [`crate::Core::text_selection_rects`] / [`crate::Core::edit_caret`]).
+/// Zero for unrotated items; a flipped view mirrors the angle.
+pub fn screen_angle(item: &Item, camera: &crate::camera::Camera) -> f64 {
+    if item.rotation == 0. || !item.rotation.is_finite() {
+        return 0.;
+    }
+    let a = item.rotation.to_radians();
+    if camera.flip_x { -a } else { a }
+}
+
+/// Axis-aligned bounds `[x, y, w, h]` of `rect` turned by `angle` radians about its centre.
+pub fn rotated_bounds(rect: [f64; 4], angle: f64) -> [f64; 4] {
+    if angle == 0. {
+        return rect;
+    }
+    let (s, c) = angle.sin_cos();
+    let (w, h) = (rect[2] * c.abs() + rect[3] * s.abs(), rect[2] * s.abs() + rect[3] * c.abs());
+    let (cx, cy) = (rect[0] + rect[2] / 2., rect[1] + rect[3] / 2.);
+    [cx - w / 2., cy - h / 2., w, h]
+}
+
+fn world_to_text(item: &Item, world: [f64; 2]) -> [f64; 2] {
+    let scale = safe_scale(item);
+    let (lx, ly) = if item.rotation == 0. {
+        (world[0] - item.x, world[1] - item.y)
+    } else {
+        let (sa, ca) = (-item.rotation).to_radians().sin_cos();
+        let dx = world[0] - item.x - item.width / 2.;
+        let dy = world[1] - item.y - item.height / 2.;
+        (dx * ca - dy * sa + item.width / 2., dx * sa + dy * ca + item.height / 2.)
+    };
+    [lx / scale, ly / scale]
+}
+
+fn line_for_offset(laid: &Laid, offset: usize, affinity: Affinity) -> usize {
+    if laid.lines.is_empty() {
+        return 0;
+    }
+    let off = offset.min(laid.total_chars);
+    for (idx, line) in laid.lines.iter().enumerate() {
+        if off < line.start || off < line.end {
+            return idx;
+        }
+        if off == line.end {
+            if line.hard_break || affinity == Affinity::Upstream || idx + 1 >= laid.lines.len() {
+                return idx;
+            }
+        }
+    }
+    laid.lines.len() - 1
+}
+
+fn line_at_y(laid: &Laid, local_y: f64) -> usize {
+    if laid.lines.is_empty() {
+        return 0;
+    }
+    if local_y < laid.lines[0].y {
+        return 0;
+    }
+    for (idx, line) in laid.lines.iter().enumerate() {
+        let bottom = line.y + line.height;
+        if local_y < bottom {
+            return idx;
+        }
+        if let Some(next) = laid.lines.get(idx + 1)
+            && local_y < next.y
+        {
+            return if local_y - bottom <= next.y - local_y { idx } else { idx + 1 };
+        }
+    }
+    laid.lines.len() - 1
+}
+
+fn index_in_line(line: &Line, local_x: f64, for_nav: bool) -> (usize, Affinity) {
+    let xs = &line.char_x;
+    if xs.len() <= 1 {
+        return (line.start, Affinity::Downstream);
+    }
+    if local_x <= xs[0] {
+        return (line.start, Affinity::Downstream);
+    }
+    let max_k = if for_nav && !line.hard_break && line.trimmed_end < line.end {
+        line.trimmed_end - line.start
+    } else {
+        xs.len() - 1
+    };
+    for k in 0..max_k {
+        let mid = (xs[k] + xs[k + 1]) * 0.5;
+        if local_x < mid {
+            return (line.start + k, Affinity::Downstream);
+        }
+    }
+    if line.hard_break {
+        (line.start + max_k, Affinity::Downstream)
+    } else if line.trimmed_end < line.end {
+        let end_idx = if for_nav { line.trimmed_end } else { line.end - 1 };
+        (end_idx, Affinity::Downstream)
+    } else {
+        (line.end, Affinity::Upstream)
+    }
+}
+
+fn index_and_affinity_at(item: &Item, screen: [f64; 2], camera: &crate::camera::Camera) -> (usize, Affinity) {
+    let (_, laid) = laid_out(item);
+    if laid.lines.is_empty() {
+        return (0, Affinity::Downstream);
+    }
+    let world = camera.to_world(screen);
+    let local = world_to_text(item, world);
+    let line_idx = line_at_y(&laid, local[1]);
+    index_in_line(&laid.lines[line_idx], local[0], false)
+}
+
+fn caret_layout_box(laid: &Laid, runs: &[TextRun], offset: usize, affinity: Affinity) -> (usize, f64, f64, f64) {
+    if laid.lines.is_empty() {
+        return (0, 0., 0., 16.);
+    }
+    let line_idx = line_for_offset(laid, offset, affinity);
+    let line = &laid.lines[line_idx];
+    let local = offset.clamp(line.start, line.end) - line.start;
+    let x = line.char_x.get(local).copied().unwrap_or(line.x);
+    let (y, h) = if line.spans.is_empty() {
+        (line.caret_y, line.caret_height)
+    } else {
+        let span_idx = if local < line.spans.len() {
+            line.spans[local]
+        } else {
+            line.spans[line.spans.len() - 1]
+        };
+        let style = style_of(&runs[span_idx]);
+        let ascent = ref_text::line_metrics(&style).ascent;
+        (line.baseline - ascent, style.size)
+    };
+    (line_idx, x, y, h)
+}
+
+fn caret_screen_rect(
+    item: &Item,
+    camera: &crate::camera::Camera,
+    laid: &Laid,
+    runs: &[TextRun],
+    offset: usize,
+    affinity: Affinity,
+) -> [f64; 4] {
+    let (_, lx, ly, lh) = caret_layout_box(laid, runs, offset, affinity);
+    let scale = safe_scale(item) * camera.zoom;
+    let mid = camera.to_screen(text_to_world(item, [lx, ly + lh / 2.]));
+    let w = f64::from(crate::theme::TEXT_CARET_W);
+    let h = lh * scale;
+    [mid[0] - w / 2., mid[1] - h / 2., w, h]
+}
+
+fn char_class(ch: char) -> u8 {
+    if ch == '\n' {
+        0
+    } else if ch.is_whitespace() {
+        1
+    } else if ch.is_alphanumeric() || ch == '_' {
+        2
+    } else {
+        3
+    }
+}
+
+fn word_range_at(text: &str, char_idx: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let mut idx = char_idx.min(chars.len());
+    if idx == chars.len() {
+        idx -= 1;
+    } else if idx > 0 && char_class(chars[idx]) != 2 && char_class(chars[idx - 1]) == 2 {
+        idx -= 1;
+    }
+    let cls = char_class(chars[idx]);
+    if cls == 0 {
+        return (idx, idx);
+    }
+    let mut lo = idx;
+    while lo > 0 && char_class(chars[lo - 1]) == cls {
+        lo -= 1;
+    }
+    let mut hi = idx + 1;
+    while hi < chars.len() && char_class(chars[hi]) == cls {
+        hi += 1;
+    }
+    (lo, hi)
+}
+
+fn paragraph_range_at(text: &str, char_idx: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let idx = char_idx.min(chars.len());
+    let mut lo = idx;
+    while lo > 0 && chars[lo - 1] != '\n' {
+        lo -= 1;
+    }
+    let mut hi = idx;
+    while hi < chars.len() && chars[hi] != '\n' {
+        hi += 1;
+    }
+    (lo, hi)
+}
+
+/// Return the Unicode character index in `item.text` nearest to `screen` pixels,
+/// computed from the same `ref-text` layout used by [`crate::Core::text_selection_rects`].
+///
+/// Contract (spec 6.4, E3): transforms `screen` through `camera` into item-local text space,
+/// finds the nearest line and character boundary (`0..=item.text.chars().count()`), and agrees
+/// with [`crate::Core::text_selection_rects`] so that `index_at(item, caret_center(i), camera) == i`
+/// for every character index `i` (including multi-byte UTF-8 such as Vietnamese, CJK, and emoji).
+pub fn index_at(item: &Item, screen: [f64; 2], camera: &crate::camera::Camera) -> usize {
+    index_and_affinity_at(item, screen, camera).0
+}
+
+impl crate::Core {
+    fn edited_text_item(&self) -> Option<Item> {
+        let [id] = self.selection.as_slice() else { return None };
+        let item = self.board.as_ref()?.get(id)?;
+        if !matches!(item.kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse) || item.locked {
+            return None;
+        }
+        Some(on_screen(item, self.camera.zoom).into_owned())
+    }
+
+    fn sync_text_state(&mut self, total_chars: usize) {
+        if self.text_state.last_synced_range == self.text_range {
+            return;
+        }
+        self.text_state.preferred_x = None;
+        self.text_state.affinity = Affinity::Downstream;
+        if let Some(range) = &self.text_range {
+            let start = range.start.min(total_chars);
+            let end = range.end.min(total_chars);
+            if start == end {
+                self.text_state.anchor = end;
+                self.text_state.focus = end;
+                self.text_state.direction = Direction::Forward;
+            } else if self.text_state.anchor == end {
+                self.text_state.focus = start;
+                self.text_state.direction = Direction::Backward;
+            } else {
+                self.text_state.anchor = start;
+                self.text_state.focus = end;
+                self.text_state.direction = Direction::Forward;
+            }
+        } else {
+            self.text_state.anchor = total_chars;
+            self.text_state.focus = total_chars;
+            self.text_state.direction = Direction::Forward;
+        }
+        self.text_state.last_synced_range = self.text_range.clone();
+    }
+
+    fn active_caret_offset(&self, total_chars: usize) -> (usize, Affinity) {
+        let Some(range) = &self.text_range else {
+            return (total_chars, Affinity::Downstream);
+        };
+        let start = range.start.min(total_chars);
+        let end = range.end.min(total_chars);
+        let synced = self.text_state.last_synced_range.as_ref() == Some(range);
+        let affinity = if synced { self.text_state.affinity } else { Affinity::Downstream };
+        if start == end {
+            (end, affinity)
+        } else if synced && self.text_state.direction == Direction::Backward {
+            (start, affinity)
+        } else {
+            (end, affinity)
+        }
+    }
+
+    /// Whether the active text selection currently extends backward (active caret at `range.start`).
+    pub fn text_selection_backward(&self) -> bool {
+        let Some(range) = &self.text_range else { return false };
+        !range.is_empty()
+            && self.text_state.last_synced_range.as_ref() == Some(range)
+            && self.text_state.direction == Direction::Backward
+    }
+
+    /// Screen-space caret rectangle `[x, y, width, height]` for the currently edited text or note item,
+    /// or `None` when not editing text or no caret is available. For a rotated item this is the
+    /// unrotated caret box centred on the caret's screen position; draw it turned by
+    /// [`screen_angle`] about its centre.
+    ///
+    /// Contract (spec 6.4, E3, E5): derived from [`Self::text_selection_rects`] (using the active
+    /// caret end of `text_selection()` when a range is selected), used by `ref_scene::overlay` to
+    /// draw the caret and position the browser's hidden `<textarea>` IME sink.
+    pub fn edit_caret(&self) -> Option<[f64; 4]> {
+        if !self.editing_text {
+            return None;
+        }
+        let item = self.edited_text_item()?;
+        let (runs, laid) = laid_out(&item);
+        let (offset, affinity) = self.active_caret_offset(laid.total_chars);
+        Some(caret_screen_rect(&item, &self.camera, &laid, &runs, offset, affinity))
+    }
+
+    /// Handle pointer down/move/up inside the actively edited text or note item.
+    ///
+    /// Contract (spec 6.4, E3): while `self.editing_text` is true, a down inside the edited item
+    /// places the caret via [`index_at`] (double click selects the word, triple click selects the
+    /// paragraph) and starts a drag that extends `self.text_range` on move. Returns `Some(effects)`
+    /// when consumed by text editing, or `None` to fall through to normal canvas pointer handling.
+    pub(crate) fn text_pointer(
+        &mut self,
+        pointer: &crate::gesture::Pointer,
+        phase: crate::PointerPhase,
+    ) -> Option<Vec<crate::Effect>> {
+        let item = self.edited_text_item()?;
+        match phase {
+            crate::PointerPhase::Down => {
+                if pointer.button != crate::gesture::Button::Left || pointer.space {
+                    self.text_state.drag = None;
+                    return None;
+                }
+                let world = self.camera.to_world(pointer.at);
+                if !crate::select::point_in_item(&item, world) {
+                    self.text_state.drag = None;
+                    return None;
+                }
+                let total = item.text.chars().count();
+                self.sync_text_state(total);
+                let (idx, affinity) = index_and_affinity_at(&item, pointer.at, &self.camera);
+                self.text_state.preferred_x = None;
+                match pointer.clicks {
+                    c if c >= 3 => {
+                        let (lo, hi) = paragraph_range_at(&item.text, idx);
+                        self.text_range = Some(lo..hi);
+                        self.text_state.anchor = lo;
+                        self.text_state.focus = hi;
+                        self.text_state.direction = Direction::Forward;
+                        self.text_state.affinity = Affinity::Downstream;
+                        self.text_state.drag = Some(DragMode::Paragraph { anchor_start: lo, anchor_end: hi });
+                    }
+                    2 => {
+                        let (lo, hi) = word_range_at(&item.text, idx);
+                        self.text_range = Some(lo..hi);
+                        self.text_state.anchor = lo;
+                        self.text_state.focus = hi;
+                        self.text_state.direction = Direction::Forward;
+                        self.text_state.affinity = Affinity::Downstream;
+                        self.text_state.drag = Some(DragMode::Word { anchor_start: lo, anchor_end: hi });
+                    }
+                    _ if pointer.shift => {
+                        let anchor = self.text_state.anchor.min(total);
+                        let (lo, hi, dir) = if idx < anchor {
+                            (idx, anchor, Direction::Backward)
+                        } else {
+                            (anchor, idx, Direction::Forward)
+                        };
+                        self.text_range = Some(lo..hi);
+                        self.text_state.anchor = anchor;
+                        self.text_state.focus = idx;
+                        self.text_state.direction = dir;
+                        self.text_state.affinity = affinity;
+                        self.text_state.drag = Some(DragMode::Char { anchor });
+                    }
+                    _ => {
+                        self.text_range = Some(idx..idx);
+                        self.text_state.anchor = idx;
+                        self.text_state.focus = idx;
+                        self.text_state.direction = Direction::Forward;
+                        self.text_state.affinity = affinity;
+                        self.text_state.drag = Some(DragMode::Char { anchor: idx });
+                    }
+                }
+                self.text_state.last_synced_range = self.text_range.clone();
+                let mut effects = self.keep_caret_visible();
+                if !effects.contains(&crate::Effect::View) {
+                    effects.push(crate::Effect::View);
+                }
+                Some(effects)
+            }
+            crate::PointerPhase::Move => {
+                let mode = self.text_state.drag?;
+                let (idx, affinity) = index_and_affinity_at(&item, pointer.at, &self.camera);
+                self.text_state.preferred_x = None;
+                match mode {
+                    DragMode::Char { anchor } => {
+                        let (lo, hi, dir) = if idx < anchor {
+                            (idx, anchor, Direction::Backward)
+                        } else {
+                            (anchor, idx, Direction::Forward)
+                        };
+                        self.text_range = Some(lo..hi);
+                        self.text_state.anchor = anchor;
+                        self.text_state.focus = idx;
+                        self.text_state.direction = dir;
+                        self.text_state.affinity = affinity;
+                    }
+                    DragMode::Word { anchor_start, anchor_end } => {
+                        let (w_lo, w_hi) = word_range_at(&item.text, idx);
+                        if idx < anchor_start {
+                            self.text_range = Some(w_lo..anchor_end);
+                            self.text_state.anchor = anchor_end;
+                            self.text_state.focus = w_lo;
+                            self.text_state.direction = Direction::Backward;
+                        } else if idx > anchor_end {
+                            self.text_range = Some(anchor_start..w_hi);
+                            self.text_state.anchor = anchor_start;
+                            self.text_state.focus = w_hi;
+                            self.text_state.direction = Direction::Forward;
+                        } else {
+                            self.text_range = Some(anchor_start..anchor_end);
+                            self.text_state.anchor = anchor_start;
+                            self.text_state.focus = anchor_end;
+                            self.text_state.direction = Direction::Forward;
+                        }
+                        self.text_state.affinity = Affinity::Downstream;
+                    }
+                    DragMode::Paragraph { anchor_start, anchor_end } => {
+                        let (p_lo, p_hi) = paragraph_range_at(&item.text, idx);
+                        if idx < anchor_start {
+                            self.text_range = Some(p_lo..anchor_end);
+                            self.text_state.anchor = anchor_end;
+                            self.text_state.focus = p_lo;
+                            self.text_state.direction = Direction::Backward;
+                        } else if idx > anchor_end {
+                            self.text_range = Some(anchor_start..p_hi);
+                            self.text_state.anchor = anchor_start;
+                            self.text_state.focus = p_hi;
+                            self.text_state.direction = Direction::Forward;
+                        } else {
+                            self.text_range = Some(anchor_start..anchor_end);
+                            self.text_state.anchor = anchor_start;
+                            self.text_state.focus = anchor_end;
+                            self.text_state.direction = Direction::Forward;
+                        }
+                        self.text_state.affinity = Affinity::Downstream;
+                    }
+                }
+                self.text_state.last_synced_range = self.text_range.clone();
+                let mut effects = self.keep_caret_visible();
+                if !effects.contains(&crate::Effect::View) {
+                    effects.push(crate::Effect::View);
+                }
+                Some(effects)
+            }
+            crate::PointerPhase::Up => {
+                if pointer.button != crate::gesture::Button::Left {
+                    return None;
+                }
+                self.text_state.drag.take()?;
+                Some(Vec::new())
+            }
+            crate::PointerPhase::Hold => None,
+        }
+    }
+
+    /// Clear any in-progress text pointer drag state (called on cancel, `TextEnd`, and `Open`).
+    pub(crate) fn cancel_text_pointer(&mut self) {
+        self.text_state.drag = None;
+        if !self.editing_text {
+            self.text_state = State::default();
+        }
+    }
+
+    /// Handle line-layout navigation keys (`Up`, `Down`, `Home`, `End`, `PageUp`, `PageDown`,
+    /// with `Shift` extending selection) inside [`crate::Event::TextKey`].
+    ///
+    /// Contract (spec 6.4, E3): updates `self.text_range` using the item's `ref-text` line layout,
+    /// pans the camera if needed via [`Self::keep_caret_visible`], and returns `vec![Effect::View]`
+    /// when handled or an empty vec when the key stays native to the shell's text control.
+    pub(crate) fn text_nav_key(&mut self, chord: &crate::keys::Chord) -> Vec<crate::Effect> {
+        if !self.caps.core_text_nav {
+            return Vec::new();
+        }
+        let primary = match self.platform {
+            crate::Platform::Mac => chord.cmd && !chord.ctrl,
+            _ => chord.ctrl && !chord.cmd,
+        };
+        let other_mod = match self.platform {
+            crate::Platform::Mac => chord.ctrl || chord.alt,
+            _ => chord.cmd || chord.alt,
+        };
+        if other_mod {
+            return Vec::new();
+        }
+        let key = chord.key.to_ascii_lowercase();
+        let is_mac = self.platform == crate::Platform::Mac;
+        enum Nav {
+            Up,
+            Down,
+            PageUp,
+            PageDown,
+            LineStart,
+            LineEnd,
+            DocStart,
+            DocEnd,
+        }
+        let nav = match (key.as_str(), primary) {
+            ("arrowup" | "up", false) => Nav::Up,
+            ("arrowdown" | "down", false) => Nav::Down,
+            ("pageup", false) => Nav::PageUp,
+            ("pagedown", false) => Nav::PageDown,
+            ("home", false) => Nav::LineStart,
+            ("end", false) => Nav::LineEnd,
+            ("home", true) => Nav::DocStart,
+            ("end", true) => Nav::DocEnd,
+            ("arrowup" | "up", true) if is_mac => Nav::DocStart,
+            ("arrowdown" | "down", true) if is_mac => Nav::DocEnd,
+            _ => return Vec::new(),
+        };
+
+        let Some(item) = self.edited_text_item() else { return Vec::new() };
+        let (runs, laid) = laid_out(&item);
+        if laid.lines.is_empty() {
+            return Vec::new();
+        }
+        self.sync_text_state(laid.total_chars);
+
+        let range = self.text_range.clone().unwrap_or(laid.total_chars..laid.total_chars);
+        let r_start = range.start.min(laid.total_chars);
+        let r_end = range.end.min(laid.total_chars);
+        let has_sel = r_start < r_end;
+
+        // When not extending with Shift, collapse from the matching edge of an active selection.
+        let (cur_focus, cur_affinity) = if chord.shift {
+            (self.text_state.focus.min(laid.total_chars), self.text_state.affinity)
+        } else if has_sel {
+            match nav {
+                Nav::Up | Nav::PageUp | Nav::LineStart | Nav::DocStart => (r_start, Affinity::Downstream),
+                Nav::Down | Nav::PageDown | Nav::LineEnd | Nav::DocEnd => (r_end, Affinity::Downstream),
+            }
+        } else {
+            (r_end, self.text_state.affinity)
+        };
+
+        let page_lines = || -> isize {
+            let first_y = laid.lines[0].y;
+            let last = laid.lines.last().unwrap();
+            let avg_h = ((last.y + last.height - first_y) / laid.lines.len() as f64).max(1.);
+            let screen_line_h = (avg_h * safe_scale(&item) * self.camera.zoom).max(1.);
+            if self.viewport[3] > 0. {
+                ((self.viewport[3] * 0.85) / screen_line_h).floor().max(1.) as isize
+            } else {
+                10
+            }
+        };
+
+        let (next_focus, next_affinity, next_pref_x) = match nav {
+            Nav::LineStart => {
+                let line_idx = line_for_offset(&laid, cur_focus, cur_affinity);
+                (laid.lines[line_idx].start, Affinity::Downstream, None)
+            }
+            Nav::LineEnd => {
+                let line_idx = line_for_offset(&laid, cur_focus, cur_affinity);
+                let line = &laid.lines[line_idx];
+                if line.hard_break {
+                    (line.end, Affinity::Downstream, None)
+                } else if line.trimmed_end < line.end {
+                    (line.trimmed_end, Affinity::Downstream, None)
+                } else {
+                    (line.end, Affinity::Upstream, None)
+                }
+            }
+            Nav::DocStart => (0, Affinity::Downstream, None),
+            Nav::DocEnd => (laid.total_chars, Affinity::Downstream, None),
+            Nav::Up | Nav::Down | Nav::PageUp | Nav::PageDown => {
+                let delta = match nav {
+                    Nav::Up => -1,
+                    Nav::Down => 1,
+                    Nav::PageUp => -page_lines(),
+                    Nav::PageDown => page_lines(),
+                    _ => 0,
+                };
+                let (cur_line, cur_x, _, _) = caret_layout_box(&laid, &runs, cur_focus, cur_affinity);
+                let target_x = self.text_state.preferred_x.unwrap_or(cur_x);
+                let target_line = cur_line as isize + delta;
+                if target_line < 0 {
+                    (0, Affinity::Downstream, None)
+                } else if target_line >= laid.lines.len() as isize {
+                    (laid.total_chars, Affinity::Downstream, None)
+                } else {
+                    let (idx, aff) = index_in_line(&laid.lines[target_line as usize], target_x, true);
+                    (idx, aff, Some(target_x))
+                }
+            }
+        };
+
+        if chord.shift {
+            let anchor = self.text_state.anchor.min(laid.total_chars);
+            let (lo, hi, dir) = if next_focus < anchor {
+                (next_focus, anchor, Direction::Backward)
+            } else {
+                (anchor, next_focus, Direction::Forward)
+            };
+            self.text_range = Some(lo..hi);
+            self.text_state.anchor = anchor;
+            self.text_state.focus = next_focus;
+            self.text_state.direction = dir;
+        } else {
+            self.text_range = Some(next_focus..next_focus);
+            self.text_state.anchor = next_focus;
+            self.text_state.focus = next_focus;
+            self.text_state.direction = Direction::Forward;
+        }
+        self.text_state.affinity = next_affinity;
+        self.text_state.preferred_x = next_pref_x;
+        self.text_state.last_synced_range = self.text_range.clone();
+
+        let mut effects = self.keep_caret_visible();
+        if !effects.contains(&crate::Effect::View) {
+            effects.push(crate::Effect::View);
+        }
+        effects
+    }
+
+    /// Pan the camera by the minimum amount needed to keep [`Self::edit_caret`] inside `self.viewport`.
+    ///
+    /// Contract (spec 6.4, E3): invoked after `Event::Text`, `Event::TextSelection`, and
+    /// `Event::Viewport` (e.g. when a mobile keyboard shrinks the visual viewport). Never pans
+    /// when not editing text, when the viewport has zero size, or when the canvas camera is locked.
+    pub(crate) fn keep_caret_visible(&mut self) -> Vec<crate::Effect> {
+        if let Some(item) = self.edited_text_item() {
+            self.sync_text_state(item.text.chars().count());
+        }
+        if !self.caps.core_text_nav || !self.editing_text || crate::modes::camera_locked(self) {
+            return Vec::new();
+        }
+        let [vx, vy, vw, vh] = self.viewport;
+        if !(vw > 0. && vh > 0. && vx.is_finite() && vy.is_finite() && vw.is_finite() && vh.is_finite()) {
+            return Vec::new();
+        }
+        let Some(caret) = self.edit_caret() else { return Vec::new() };
+        let caret = match self.edited_text_item() {
+            Some(item) => rotated_bounds(caret, screen_angle(&item, &self.camera)),
+            None => caret,
+        };
+        let top_pad = 56.0_f64.min((vh - caret[3]).max(0.) * 0.25);
+        let bottom_pad = 24.0_f64.min((vh - caret[3] - top_pad).max(0.) * 0.5);
+        let side_pad = 24.0_f64.min((vw - caret[2]).max(0.) * 0.25);
+        let min_x = vx + side_pad;
+        let max_x = vx + vw - side_pad;
+        let min_y = vy + top_pad;
+        let max_y = vy + vh - bottom_pad;
+
+        let dx = if caret[2] >= max_x - min_x {
+            min_x - caret[0]
+        } else if caret[0] < min_x {
+            min_x - caret[0]
+        } else if caret[0] + caret[2] > max_x {
+            max_x - (caret[0] + caret[2])
+        } else {
+            0.
+        };
+        let dy = if caret[3] >= max_y - min_y {
+            max_y - (caret[1] + caret[3])
+        } else if caret[1] + caret[3] > max_y {
+            max_y - (caret[1] + caret[3])
+        } else if caret[1] < min_y {
+            min_y - caret[1]
+        } else {
+            0.
+        };
+        if dx.abs() < 1e-6 && dy.abs() < 1e-6 {
+            return Vec::new();
+        }
+        crate::sync::stop_following(self);
+        self.camera.x += dx;
+        self.camera.y += dy;
+        vec![crate::Effect::View]
+    }
+    /// `Cmd`/`Ctrl`+`B`, `I`, `U` while editing toggle bold, italic and underline on the selected characters
+    /// (the whole item when nothing is selected), like the toolbar buttons.
+    pub(crate) fn style_key(&mut self, chord: &crate::keys::Chord) -> Vec<crate::Effect> {
+        use crate::edit::{summarize_range, Edit};
+        let primary = match self.platform { crate::Platform::Mac => chord.cmd && !chord.ctrl, _ => chord.ctrl && !chord.cmd };
+        if !primary || chord.alt || chord.shift || self.selection.len() != 1 { return Vec::new() }
+        let Some(item) = self.board.as_ref().and_then(|b| b.get(&self.selection[0])).filter(|i| !i.locked && matches!(i.kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse)) else { return Vec::new() };
+        let s = summarize_range(item, self.text_range.clone());
+        let change = match chord.key.as_str() { "b" => Edit::Bold(!s.bold), "i" => Edit::Italic(!s.italic), "u" => Edit::Underline(!s.underline), _ => return Vec::new() };
+        let ids = vec![item.id.clone()];
+        self.dispatch(crate::Event::Edit(ids, change), &Default::default())
+    }
+    /// Current text selection in Unicode character offsets.
+    pub fn text_selection(&self) -> Option<std::ops::Range<usize>> { self.text_range.clone() }
+    /// Screen rectangles for the text selection and caret using the same rich layout as the canvas.
+    /// For a rotated item each rect is the unrotated box centred on its rotated screen position;
+    /// draw it turned by [`screen_angle`] about its own centre.
+    pub fn text_selection_rects(&self, item: &Item) -> Vec<([f32; 4], bool)> {
+        let Some(range) = self.text_range.clone() else { return Vec::new() };
+        let (runs, laid) = laid_out(item);
+        let start = range.start.min(laid.total_chars);
+        let end = range.end.min(laid.total_chars);
+        if start >= end {
+            let synced = self.text_state.last_synced_range.as_ref() == Some(&range);
+            let affinity = if synced { self.text_state.affinity } else { Affinity::Downstream };
+            let r = caret_screen_rect(item, &self.camera, &laid, &runs, end, affinity);
+            return vec![([r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32], true)];
+        }
+        let scale = safe_scale(item) * self.camera.zoom;
+        let rotated = item.rotation != 0.;
+        // A local text box `[x, y, w, h]` (text units) as a screen rect: rotated items keep the box
+        // upright, centred on its rotated centre (the renderer turns it by `screen_angle`).
+        let place = |x: f64, y: f64, w: f64, h: f64| -> [f32; 4] {
+            let (sw, sh) = (w * scale, h * scale);
+            if rotated {
+                let c = self.camera.to_screen(text_to_world(item, [x + w / 2., y + h / 2.]));
+                [(c[0] - sw / 2.) as f32, (c[1] - sh / 2.) as f32, sw as f32, sh as f32]
+            } else {
+                let pos = self.camera.to_screen(text_to_world(item, [x, y]));
+                let left = if self.camera.flip_x { pos[0] - sw } else { pos[0] };
+                [left as f32, pos[1] as f32, sw as f32, sh as f32]
+            }
+        };
+        let mut out = Vec::new();
+        for line in &laid.lines {
+            let a = start.max(line.start);
+            let b = end.min(line.end);
+            let selects_newline = line.hard_break && line.end < laid.total_chars && start <= line.end && end > line.end;
+            if a < b {
+                let mut cur = a - line.start;
+                let stop = b - line.start;
+                while cur < stop {
+                    let span_idx = line.spans[cur];
+                    let mut next = cur + 1;
+                    while next < stop && line.spans[next] == span_idx {
+                        next += 1;
+                    }
+                    let x0 = line.char_x[cur];
+                    let mut x1 = line.char_x[next];
+                    if next == line.end - line.start && selects_newline {
+                        x1 += runs[span_idx].size * 0.35;
+                    }
+                    let style = style_of(&runs[span_idx]);
+                    let y = line.baseline - ref_text::line_metrics(&style).ascent;
+                    out.push((place(x0, y, x1 - x0, style.size), false));
+                    cur = next;
+                }
+            } else if selects_newline {
+                out.push((place(line.x, line.caret_y, line.caret_height * 0.35, line.caret_height), false));
+            }
+        }
+        out
+    }
+}

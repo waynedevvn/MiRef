@@ -1,0 +1,913 @@
+//! The Keyboard shortcuts sheet (`04-shortcuts`) with live recording, conflict resolution, and JSON import/export.
+use crate::i18n::{tr, tr_str, trf};
+use crate::action::{self, Action};
+use crate::keys::{self, Chord, KeyToken};
+use crate::settings;
+use crate::theme;
+use crate::tool::Tool;
+use crate::ui::{ButtonKind, Node, Panel, Tone, Value, Widget};
+use crate::{Core, Effect, Platform};
+
+/// Pending conflict resolution after recording a chord already assigned to another action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Conflict {
+    /// Action currently being edited.
+    pub target: Action,
+    /// Normalized chord spec that conflicted.
+    pub spec: String,
+    /// Existing action currently bound to that chord.
+    pub other: Action,
+}
+
+/// Transient editing state for the Keyboard shortcuts dialog.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct State {
+    /// Action currently recording a new key chord, if any.
+    pub recording: Option<Action>,
+    /// Pending conflict awaiting Replace / Cancel confirmation.
+    pub conflict: Option<Conflict>,
+    /// Inline validation error for the active row (e.g. reserved OS key).
+    pub row_error: Option<(Action, String)>,
+    /// Inline status message from the latest shortcuts import.
+    pub import_notice: Option<(String, bool)>,
+}
+
+impl State {
+    pub(crate) fn clear(&mut self) {
+        self.recording = None;
+        self.conflict = None;
+        self.row_error = None;
+        self.import_notice = None;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EntryKind {
+    Action(Action),
+    Hint(&'static [KeyToken], &'static [KeyToken]),
+}
+
+#[derive(Clone, Copy)]
+struct DialogEntry {
+    label: &'static str,
+    kind: EntryKind,
+}
+
+#[derive(Clone, Copy)]
+struct DialogSection {
+    id: &'static str,
+    column: usize,
+    title: &'static str,
+    entries: &'static [DialogEntry],
+}
+
+fn sections() -> &'static [DialogSection] {
+    use EntryKind::{Action as A, Hint as H};
+    use KeyToken::{Key as K, Sep as S};
+    static SECTIONS: &[DialogSection] = &[
+        DialogSection {
+            id: "canvas",
+            column: 0,
+            title: "Canvas & navigation",
+            entries: &[
+                DialogEntry {
+                    label: "Zoom at cursor",
+                    kind: H(&[K("Wheel"), S("/"), K("Pinch")], &[K("Wheel"), S("/"), K("Pinch")]),
+                },
+                DialogEntry {
+                    label: "Pan canvas",
+                    kind: H(&[K("Space"), S("+"), K("Drag")], &[K("Space"), S("+"), K("Drag")]),
+                },
+                DialogEntry {
+                    label: "Pan with wheel",
+                    kind: H(&[K("⇧"), S("+"), K("Wheel")], &[K("Shift"), S("+"), K("Wheel")]),
+                },
+                DialogEntry {
+                    label: "Snap rotate to 15°",
+                    kind: H(&[K("⇧"), S("+"), K("Rotate")], &[K("Shift"), S("+"), K("Rotate")]),
+                },
+                DialogEntry {
+                    label: "Straight line (Draw tool)",
+                    kind: H(&[K("⇧"), S("+"), K("Drag")], &[K("Shift"), S("+"), K("Drag")]),
+                },
+                DialogEntry { label: "Fit selection or board", kind: A(Action::FitSelection) },
+                DialogEntry { label: "Fit all", kind: A(Action::FitAll) },
+                DialogEntry { label: "Actual size (100%)", kind: A(Action::ActualSize) },
+                DialogEntry { label: "Reset camera", kind: A(Action::ResetCamera) },
+                DialogEntry { label: "Zoom in", kind: A(Action::ZoomIn) },
+                DialogEntry { label: "Zoom out", kind: A(Action::ZoomOut) },
+                DialogEntry { label: "Nudge left", kind: A(Action::Nudge(-1, 0)) },
+                DialogEntry { label: "Nudge right", kind: A(Action::Nudge(1, 0)) },
+                DialogEntry { label: "Nudge up", kind: A(Action::Nudge(0, -1)) },
+                DialogEntry { label: "Nudge down", kind: A(Action::Nudge(0, 1)) },
+                DialogEntry { label: "Nudge left 10 px", kind: A(Action::Nudge(-10, 0)) },
+                DialogEntry { label: "Nudge right 10 px", kind: A(Action::Nudge(10, 0)) },
+                DialogEntry { label: "Nudge up 10 px", kind: A(Action::Nudge(0, -10)) },
+                DialogEntry { label: "Nudge down 10 px", kind: A(Action::Nudge(0, 10)) },
+            ],
+        },
+        DialogSection {
+            id: "modes",
+            column: 0,
+            title: "Modes & panels",
+            entries: &[
+                DialogEntry { label: "Focus mode", kind: A(Action::FocusMode) },
+                DialogEntry { label: "Next tab", kind: A(Action::NextTab) },
+                DialogEntry { label: "Previous tab", kind: A(Action::PrevTab) },
+                DialogEntry { label: "Overlay mode (assets only)", kind: A(Action::OverlayMode) },
+                DialogEntry { label: "Slideshow", kind: A(Action::Slideshow) },
+                DialogEntry { label: "Layers & pages", kind: A(Action::ToggleLayers) },
+                DialogEntry { label: "Canvas grayscale", kind: A(Action::CanvasGrayscale) },
+                DialogEntry { label: "Flip view horizontally", kind: A(Action::FlipView) },
+                DialogEntry { label: "Lock canvas camera", kind: A(Action::LockCamera) },
+                DialogEntry { label: "Snap to grid", kind: A(Action::SnapToGrid) },
+                DialogEntry { label: "Always on top", kind: A(Action::AlwaysOnTop) },
+                DialogEntry { label: "Properties", kind: A(Action::OpenProperties) },
+                DialogEntry { label: "Board comments", kind: A(Action::BoardComments) },
+                DialogEntry { label: "Keyboard shortcuts", kind: A(Action::OpenShortcuts) },
+                DialogEntry { label: "Close menu", kind: A(Action::ClosePopover) },
+                DialogEntry { label: "Clear selection", kind: A(Action::ClearSelection) },
+            ],
+        },
+        DialogSection {
+            id: "files",
+            column: 1,
+            title: "Files & boards",
+            entries: &[
+                DialogEntry { label: "New board", kind: A(Action::NewBoard) },
+                DialogEntry { label: "New tab", kind: A(Action::NewTab) },
+                DialogEntry { label: "Close tab", kind: A(Action::CloseTab) },
+                DialogEntry { label: "Move tab to new window", kind: A(Action::MoveTabToNewWindow) },
+                DialogEntry { label: "Open board", kind: A(Action::ImportFile) },
+                DialogEntry { label: "Your boards", kind: A(Action::OpenLibrary) },
+                DialogEntry { label: "Save board file", kind: A(Action::SaveBoardFile) },
+                DialogEntry { label: "Export selection (.mir)", kind: A(Action::ExportSelection) },
+                DialogEntry { label: "Capture screen region", kind: A(Action::CaptureRegion) },
+                DialogEntry { label: "Version history", kind: A(Action::VersionHistory) },
+                DialogEntry { label: "Share", kind: A(Action::Share) },
+                DialogEntry { label: "Settings", kind: A(Action::OpenSettings) },
+            ],
+        },
+        DialogSection {
+            id: "edit",
+            column: 1,
+            title: "Edit & transform",
+            entries: &[
+                DialogEntry { label: "Undo", kind: A(Action::Undo) },
+                DialogEntry { label: "Redo", kind: A(Action::Redo) },
+                DialogEntry { label: "Cut", kind: A(Action::Cut) },
+                DialogEntry { label: "Copy", kind: A(Action::Copy) },
+                DialogEntry { label: "Paste", kind: A(Action::Paste) },
+                DialogEntry { label: "Duplicate", kind: A(Action::Duplicate) },
+                DialogEntry { label: "Select all", kind: A(Action::SelectAll) },
+                DialogEntry { label: "Select duplicates", kind: A(Action::SelectDuplicates) },
+                DialogEntry { label: "Group", kind: A(Action::Group) },
+                DialogEntry { label: "Ungroup", kind: A(Action::Ungroup) },
+                DialogEntry { label: "Bring to front", kind: A(Action::BringToFront) },
+                DialogEntry { label: "Bring forward", kind: A(Action::BringForward) },
+                DialogEntry { label: "Send backward", kind: A(Action::SendBackward) },
+                DialogEntry { label: "Send to back", kind: A(Action::SendToBack) },
+                DialogEntry { label: "Comments & highlights", kind: A(Action::OpenComments) },
+                DialogEntry { label: "Lock / unlock", kind: A(Action::ToggleLock) },
+                DialogEntry { label: "Toggle grayscale", kind: A(Action::ToggleGrayscale) },
+                DialogEntry { label: "Pixel-art sharp", kind: A(Action::PixelArtSharp) },
+                DialogEntry { label: "Flip horizontally", kind: A(Action::FlipHorizontal) },
+                DialogEntry { label: "Flip vertically", kind: A(Action::FlipVertical) },
+                DialogEntry { label: "Rotate 90° left", kind: A(Action::RotateLeft) },
+                DialogEntry { label: "Rotate 90° right", kind: A(Action::RotateRight) },
+                DialogEntry { label: "Crop image", kind: A(Action::Crop) },
+                DialogEntry { label: "Reset crop", kind: A(Action::ResetCrop) },
+                DialogEntry { label: "Reset transform", kind: A(Action::ResetTransform) },
+            ],
+        },
+        DialogSection {
+            id: "tools",
+            column: 2,
+            title: "Tools",
+            entries: &[
+                DialogEntry { label: "Select", kind: A(Action::Tool(Tool::Select)) },
+                DialogEntry { label: "Hand (pan)", kind: A(Action::Tool(Tool::Hand)) },
+                DialogEntry { label: "Text", kind: A(Action::Tool(Tool::Text)) },
+                DialogEntry { label: "Sticky note", kind: A(Action::Tool(Tool::Note)) },
+                DialogEntry { label: "Colour swatch", kind: A(Action::Tool(Tool::Swatch)) },
+                DialogEntry { label: "Tag chip", kind: A(Action::Tool(Tool::Chip)) },
+                DialogEntry { label: "Table", kind: A(Action::Tool(Tool::Table)) },
+                DialogEntry { label: "Reaction sticker", kind: A(Action::Tool(Tool::Sticker)) },
+                DialogEntry { label: "Rectangle", kind: A(Action::Tool(Tool::Rectangle)) },
+                DialogEntry { label: "Ellipse", kind: A(Action::Tool(Tool::Ellipse)) },
+                DialogEntry { label: "Draw", kind: A(Action::Tool(Tool::Draw)) },
+                DialogEntry { label: "Connector", kind: A(Action::Tool(Tool::Connector)) },
+                DialogEntry { label: "Frame", kind: A(Action::Tool(Tool::Frame)) },
+                DialogEntry { label: "Page", kind: A(Action::Tool(Tool::Page)) },
+                DialogEntry { label: "Eyedropper", kind: A(Action::Tool(Tool::Eyedropper)) },
+            ],
+        },
+        DialogSection {
+            id: "components",
+            column: 2,
+            title: "Components",
+            entries: &[
+                DialogEntry { label: "Edit component", kind: A(Action::EditText) },
+                DialogEntry {
+                    label: "Open media player",
+                    kind: H(&[K("Double-click")], &[K("Double-click")]),
+                },
+                DialogEntry { label: "Delete selected", kind: A(Action::Delete) },
+            ],
+        },
+    ];
+    SECTIONS
+}
+
+fn binding_label(core: &Core, action: Action) -> String {
+    let labels = keys::display_all_for(action, core.platform, core.settings.shortcuts());
+    if labels.is_empty() {
+        "Unbound".into()
+    } else {
+        labels.join(" / ")
+    }
+}
+
+fn entry_allowed(core: &Core, entry: &DialogEntry) -> bool {
+    match entry.kind {
+        EntryKind::Action(action) => core.caps.allows(action),
+        EntryKind::Hint(_, _) => match entry.label {
+            "Snap rotate to 15°" | "Straight line (Draw tool)" => core.caps.edit,
+            _ => true,
+        },
+    }
+}
+
+fn entry_matches(core: &Core, section: &DialogSection, entry: &DialogEntry, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if section.title.to_lowercase().contains(query)
+        || tr_str(section.title).to_lowercase().contains(query)
+        || entry.label.to_lowercase().contains(query)
+        || tr_str(entry.label).to_lowercase().contains(query)
+    {
+        return true;
+    }
+    match entry.kind {
+        EntryKind::Action(action) => {
+            action.id().to_ascii_lowercase().contains(query)
+                || binding_label(core, action).to_ascii_lowercase().contains(query)
+        }
+        EntryKind::Hint(mac, win) => {
+            let tokens = match core.platform {
+                Platform::Mac => mac,
+                Platform::Windows | Platform::Linux => win,
+            };
+            tokens.iter().any(|token| match token {
+                KeyToken::Key(k) => k.to_ascii_lowercase().contains(query),
+                KeyToken::Sep(_) => false,
+            })
+        }
+    }
+}
+
+fn hint_row(platform: Platform, section_id: &str, idx: usize, label: &str, mac: &[KeyToken], win: &[KeyToken]) -> Node {
+    let tokens = match platform {
+        Platform::Mac => mac,
+        Platform::Windows | Platform::Linux => win,
+    };
+    let key_nodes: Vec<Node> = tokens
+        .iter()
+        .enumerate()
+        .map(|(k_idx, token)| match token {
+            KeyToken::Key(keys) => Node::leaf(
+                format!("shortcuts:{section_id}:{idx}:k{k_idx}"),
+                Widget::Kbd { keys: (*keys).into(), boxed: true },
+            ),
+            KeyToken::Sep(sep) => Node::leaf(
+                format!("shortcuts:{section_id}:{idx}:s{k_idx}"),
+                Widget::Text { text: (*sep).into(), tone: Tone::Muted },
+            ),
+        })
+        .collect();
+    Node::with(
+        format!("shortcuts:{section_id}:{idx}"),
+        Widget::Row { gap: theme::SPACE_10 },
+        vec![
+            Node::leaf(
+                format!("shortcuts:{section_id}:{idx}:label"),
+                Widget::Text { text: label.into(), tone: Tone::Normal },
+            ),
+            Node::with(
+                format!("shortcuts:{section_id}:{idx}:keys"),
+                Widget::Row { gap: theme::SPACE_4 },
+                key_nodes,
+            ),
+        ],
+    )
+}
+
+fn action_row(core: &Core, section_id: &str, idx: usize, label: &str, action: Action) -> Node {
+    let action_id = action.id();
+    let recording = core.shortcuts.recording == Some(action);
+    let overridden = keys::is_overridden(action, core.settings.shortcuts());
+    let text = if recording { tr("Press keys…").into_owned() } else { binding_label(core, action) };
+    let unbound = !recording && keys::effective_specs(action, core.settings.shortcuts()).is_empty();
+    let kind = if recording {
+        ButtonKind::GoldSoft
+    } else if unbound {
+        ButtonKind::Ghost
+    } else {
+        ButtonKind::Surface
+    };
+    let mut key_controls = vec![Node::leaf(
+        format!("shortcuts:bind:{action_id}"),
+        Widget::ActionButton { label: text, icon: None, shortcut: None, kind, disabled: false },
+    )];
+    if overridden {
+        key_controls.push(Node::leaf(
+            format!("shortcuts:reset:{action_id}"),
+            Widget::ActionButton {
+                label: "Reset".into(),
+                icon: None,
+                shortcut: None,
+                kind: ButtonKind::Ghost,
+                disabled: false,
+            },
+        ));
+    }
+    let main_row = Node::with(
+        format!("shortcuts:{section_id}:{idx}"),
+        Widget::Row { gap: theme::SPACE_8 },
+        vec![
+            Node::leaf(
+                format!("shortcuts:{section_id}:{idx}:label"),
+                Widget::Text { text: label.into(), tone: Tone::Normal },
+            ),
+            Node::with(
+                format!("shortcuts:{section_id}:{idx}:keys"),
+                Widget::Row { gap: theme::SPACE_4 },
+                key_controls,
+            ),
+        ],
+    );
+
+    let conflict = core.shortcuts.conflict.as_ref().filter(|c| c.target == action);
+    let row_err = core.shortcuts.row_error.as_ref().filter(|(a, _)| *a == action);
+    if conflict.is_none() && row_err.is_none() {
+        return main_row;
+    }
+
+    let mut stack = vec![main_row];
+    if let Some(conflict) = conflict {
+        let other_label = action::label(conflict.other);
+        stack.push(Node::with(
+            "shortcuts:conflict",
+            Widget::Row { gap: theme::SPACE_6 },
+            vec![
+                Node::leaf(
+                    "shortcuts:conflict:msg",
+                    Widget::Text { text: trf("Also used by {other_label}", &[("other_label", &other_label)]), tone: Tone::Error },
+                ),
+                Node::with(
+                    "shortcuts:conflict:actions",
+                    Widget::Row { gap: theme::SPACE_4 },
+                    vec![
+                        Node::leaf(
+                            "shortcuts:conflict:replace",
+                            Widget::ActionButton {
+                                label: "Replace".into(),
+                                icon: None,
+                                shortcut: None,
+                                kind: ButtonKind::GoldSoft,
+                                disabled: false,
+                            },
+                        ),
+                        Node::leaf(
+                            "shortcuts:conflict:cancel",
+                            Widget::ActionButton {
+                                label: "Cancel".into(),
+                                icon: None,
+                                shortcut: None,
+                                kind: ButtonKind::Ghost,
+                                disabled: false,
+                            },
+                        ),
+                    ],
+                ),
+            ],
+        ));
+    }
+    if let Some((_, msg)) = row_err {
+        stack.push(Node::leaf(
+            "shortcuts:row-error",
+            Widget::Text { text: msg.clone(), tone: Tone::Error },
+        ));
+    }
+    Node::with(format!("shortcuts:{section_id}:{idx}:wrap"), Widget::Stack { gap: theme::SPACE_4 }, stack)
+}
+
+/// Build the Keyboard shortcuts dialog (`04-shortcuts`) when it is open.
+pub fn build(core: &Core) -> Option<Node> {
+    if core.dialog != Some(Panel::Shortcuts) {
+        return None;
+    }
+    let query = core.settings.shortcuts_filter.trim().to_lowercase();
+    let header = Node::with(
+        "shortcuts:header",
+        Widget::Row { gap: theme::SPACE_12 },
+        vec![
+            Node::leaf(
+                "shortcuts:subtitle",
+                Widget::Text {
+                    text: tr("Click any shortcut to rebind. Press Esc to cancel or Backspace to clear.").into_owned(),
+                    tone: Tone::Muted,
+                },
+            ),
+            Node::leaf(
+                "shortcuts:filter",
+                Widget::Field {
+                    label: String::new(),
+                    value: core.settings.shortcuts_filter.clone(),
+                    placeholder: tr("Filter shortcuts").into_owned(),
+                    max_len: 80,
+                    error: String::new(),
+                    disabled: false,
+                },
+            ),
+        ],
+    );
+
+    let mut columns: [Vec<Node>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for section in sections() {
+        let rows: Vec<Node> = section
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry_allowed(core, entry) && entry_matches(core, section, entry, &query))
+            .map(|(idx, entry)| match entry.kind {
+                EntryKind::Action(action) => action_row(core, section.id, idx, entry.label, action),
+                EntryKind::Hint(mac, win) => hint_row(core.platform, section.id, idx, entry.label, mac, win),
+            })
+            .collect();
+        if !rows.is_empty() {
+            let col_idx = section.column.min(2);
+            columns[col_idx].push(Node::with(
+                format!("shortcuts:group:{}", section.id),
+                Widget::Group { title: tr_str(section.title).into_owned() },
+                rows,
+            ));
+        }
+    }
+
+    let col_nodes: Vec<Node> = columns
+        .into_iter()
+        .enumerate()
+        .filter(|(_, groups)| !groups.is_empty())
+        .map(|(idx, groups)| {
+            Node::with(format!("shortcuts:col:{idx}"), Widget::Stack { gap: theme::SPACE_12 }, groups)
+        })
+        .collect();
+
+    let body = if col_nodes.is_empty() {
+        Node::leaf(
+            "shortcuts:empty",
+            Widget::Text { text: tr("No matching shortcuts").into_owned(), tone: Tone::Muted },
+        )
+    } else {
+        Node::with(
+            "shortcuts:body",
+            Widget::Grid { min_width: theme::SWATCH_GRID_W },
+            col_nodes,
+        )
+    };
+
+    let mut footer_buttons = Vec::new();
+    if core.caps.import {
+        footer_buttons.push(Node::leaf(
+            "shortcuts:import",
+            Widget::ActionButton {
+                label: tr("Import shortcuts…").into_owned(),
+                icon: None,
+                shortcut: None,
+                kind: ButtonKind::Surface,
+                disabled: false,
+            },
+        ));
+    }
+    if core.caps.export {
+        footer_buttons.push(Node::leaf(
+            "shortcuts:export",
+            Widget::ActionButton {
+                label: tr("Export shortcuts…").into_owned(),
+                icon: None,
+                shortcut: None,
+                kind: ButtonKind::Surface,
+                disabled: false,
+            },
+        ));
+    }
+    footer_buttons.push(Node::leaf(
+        "shortcuts:reset-all",
+        Widget::ActionButton {
+            label: tr("Reset all shortcuts").into_owned(),
+            icon: None,
+            shortcut: None,
+            kind: ButtonKind::Ghost,
+            disabled: core.settings.shortcuts().is_empty(),
+        },
+    ));
+    let footer_actions = Node::with(
+        "shortcuts:footer:actions",
+        Widget::Row { gap: theme::SPACE_8 },
+        footer_buttons,
+    );
+
+    let footer = Node::with(
+        "shortcuts:footer",
+        Widget::Row { gap: theme::SPACE_12 },
+        vec![
+            footer_actions,
+            Node::leaf(
+                "shortcuts:done",
+                Widget::ActionButton {
+                    label: tr("Done").into_owned(),
+                    icon: None,
+                    shortcut: None,
+                    kind: ButtonKind::Gold,
+                    disabled: false,
+                },
+            ),
+        ],
+    );
+
+    let mut children = vec![header];
+    if let Some((msg, is_err)) = &core.shortcuts.import_notice {
+        children.push(Node::leaf(
+            "shortcuts:notice",
+            Widget::Text { text: msg.clone(), tone: if *is_err { Tone::Error } else { Tone::Muted } },
+        ));
+    }
+    children.push(body);
+    children.push(Node::leaf("shortcuts:footer:divider", Widget::Divider));
+    children.push(footer);
+
+    Some(Node::with(
+        "shortcuts",
+        Widget::Dialog { title: tr("Keyboard shortcuts").into() },
+        children,
+    ))
+}
+
+fn persist_overrides(core: &mut Core, overrides: std::collections::BTreeMap<String, Vec<String>>) -> Vec<Effect> {
+    if let Err(error) = core.settings.set("shortcuts", settings::Value::Shortcuts(overrides)) {
+        return vec![Effect::Error(format!("{error:?}")), Effect::View];
+    }
+    match core.store.write("settings.json", core.settings.to_json().as_bytes()) {
+        Ok(()) => vec![Effect::SettingsChanged, Effect::View],
+        Err(error) => vec![Effect::Error(error.to_string()), Effect::View],
+    }
+}
+
+fn apply_binding(core: &mut Core, target: Action, specs: Vec<String>, unbind: &[Action]) -> Vec<Effect> {
+    let mut map = core.settings.shortcuts().clone();
+    for &other in unbind {
+        map.insert(other.id().into(), Vec::new());
+    }
+    if keys::matches_default(target, &specs) {
+        map.remove(target.id());
+    } else {
+        map.insert(target.id().into(), specs);
+    }
+    persist_overrides(core, map)
+}
+
+/// Intercept raw key events while recording a shortcut, before normal dispatch.
+pub(crate) fn capture_key(core: &mut Core, chord: &Chord) -> Option<Vec<Effect>> {
+    let target = core.shortcuts.recording?;
+    if core.dialog != Some(Panel::Shortcuts) {
+        core.shortcuts.clear();
+        return None;
+    }
+    if keys::is_modifier_key(&chord.key) {
+        return Some(Vec::new());
+    }
+    if keys::is_cancel_chord(chord) {
+        core.shortcuts.recording = None;
+        core.shortcuts.row_error = None;
+        return Some(vec![Effect::View]);
+    }
+    if matches!(chord.key.as_str(), "backspace" | "delete")
+        && !chord.cmd
+        && !chord.ctrl
+        && !chord.alt
+        && !chord.shift
+    {
+        core.shortcuts.recording = None;
+        core.shortcuts.conflict = None;
+        core.shortcuts.row_error = None;
+        return Some(apply_binding(core, target, Vec::new(), &[]));
+    }
+    if keys::is_reserved_chord(chord) {
+        core.shortcuts.row_error = Some((target, tr("Reserved by the operating system.").into_owned()));
+        return Some(vec![Effect::View]);
+    }
+    let Some(spec) = keys::chord_to_spec(chord, core.platform) else {
+        return Some(Vec::new());
+    };
+    if keys::is_reserved_spec(&spec) {
+        core.shortcuts.row_error = Some((target, tr("Reserved by the operating system.").into_owned()));
+        return Some(vec![Effect::View]);
+    }
+    if let Some(other) = keys::find_conflict(target, &spec, core.platform, core.settings.shortcuts()) {
+        core.shortcuts.recording = None;
+        core.shortcuts.row_error = None;
+        core.shortcuts.conflict = Some(Conflict { target, spec, other });
+        return Some(vec![Effect::View]);
+    }
+    core.shortcuts.recording = None;
+    core.shortcuts.conflict = None;
+    core.shortcuts.row_error = None;
+    Some(apply_binding(core, target, vec![spec], &[]))
+}
+
+/// Validate and apply a JSON shortcuts file chosen by the user.
+pub(crate) fn import_file(core: &mut Core, bytes: Vec<u8>) -> Vec<Effect> {
+    let Ok(text) = String::from_utf8(bytes) else {
+        let msg = tr("Could not read shortcuts file: expected UTF-8 JSON.").into_owned();
+        core.shortcuts.import_notice = Some((msg.clone(), true));
+        return vec![Effect::Error(msg), Effect::View];
+    };
+    let report = match keys::import_json(&text) {
+        Ok(report) => report,
+        Err(msg) => {
+            core.shortcuts.import_notice = Some((msg.clone(), true));
+            return vec![Effect::Error(msg), Effect::View];
+        }
+    };
+    core.shortcuts.recording = None;
+    core.shortcuts.conflict = None;
+    core.shortcuts.row_error = None;
+
+    let count = report.overrides.len();
+    let mut parts = vec![if count == 1 { tr("Imported 1 shortcut.").into_owned() } else { trf("Imported {count} shortcuts.", &[("count", &count.to_string())]) }];
+    if !report.unknown_actions.is_empty() {
+        parts.push(trf("Unknown actions: {list}.", &[("list", &report.unknown_actions.join(", "))]));
+    }
+    if !report.invalid_entries.is_empty() {
+        parts.push(trf("Skipped invalid entries: {list}.", &[("list", &report.invalid_entries.join(", "))]));
+    }
+    let summary = parts.join(" ");
+    let has_warnings = !report.unknown_actions.is_empty() || !report.invalid_entries.is_empty();
+    core.shortcuts.import_notice = Some((summary.clone(), has_warnings));
+
+    let mut effects = persist_overrides(core, report.overrides);
+    if !effects.iter().any(|e| matches!(e, Effect::Error(_))) {
+        effects.push(Effect::Notice(summary));
+    }
+    effects
+}
+
+/// Handle filter input, shortcut recording, conflict resolution, resets, import/export, and dismiss.
+pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    if let Some(action_id) = id.strip_prefix("shortcuts:bind:")
+        && matches!(value, Value::Click)
+    {
+        let Some(action) = action::from_id(action_id) else {
+            return Vec::new();
+        };
+        if !core.caps.allows(action) {
+            return Vec::new();
+        }
+        core.shortcuts.conflict = None;
+        core.shortcuts.row_error = None;
+        core.shortcuts.import_notice = None;
+        if core.shortcuts.recording == Some(action) {
+            core.shortcuts.recording = None;
+            return vec![Effect::View];
+        }
+        core.shortcuts.recording = Some(action);
+        return vec![Effect::FocusUi(None), Effect::View];
+    }
+    if let Some(action_id) = id.strip_prefix("shortcuts:reset:")
+        && matches!(value, Value::Click)
+    {
+        let Some(action) = action::from_id(action_id) else {
+            return Vec::new();
+        };
+        if !core.caps.allows(action) {
+            return Vec::new();
+        }
+        if core.shortcuts.recording == Some(action) {
+            core.shortcuts.recording = None;
+        }
+        if core.shortcuts.conflict.as_ref().is_some_and(|c| c.target == action) {
+            core.shortcuts.conflict = None;
+        }
+        if core.shortcuts.row_error.as_ref().is_some_and(|(a, _)| *a == action) {
+            core.shortcuts.row_error = None;
+        }
+        let mut map = core.settings.shortcuts().clone();
+        map.remove(action.id());
+        return persist_overrides(core, map);
+    }
+    match (id, value) {
+        ("shortcuts" | "shortcuts:done", Value::Click) => {
+            core.dialog = None;
+            core.settings.shortcuts_filter.clear();
+            core.shortcuts.clear();
+            vec![Effect::View]
+        }
+        ("shortcuts:filter", Value::Text(query)) => {
+            core.settings.shortcuts_filter = query.chars().take(80).collect();
+            vec![Effect::View]
+        }
+        ("shortcuts:conflict:replace", Value::Click) => {
+            let Some(conflict) = core.shortcuts.conflict.take() else {
+                return Vec::new();
+            };
+            let conflicts = keys::find_conflicts(
+                conflict.target,
+                &conflict.spec,
+                core.platform,
+                core.settings.shortcuts(),
+            );
+            apply_binding(core, conflict.target, vec![conflict.spec], &conflicts)
+        }
+        ("shortcuts:conflict:cancel", Value::Click) => {
+            core.shortcuts.conflict = None;
+            vec![Effect::View]
+        }
+        ("shortcuts:reset-all", Value::Click) => {
+            core.shortcuts.clear();
+            let mut effects = persist_overrides(core, std::collections::BTreeMap::new());
+            if !effects.iter().any(|e| matches!(e, Effect::Error(_))) {
+                effects.push(Effect::Notice(tr("Reset all shortcuts to defaults.").into_owned()));
+            }
+            effects
+        }
+        ("shortcuts:export", Value::Click) => {
+            if !core.caps.export {
+                return Vec::new();
+            }
+            core.shortcuts.recording = None;
+            core.shortcuts.conflict = None;
+            let json = keys::export_json(core.settings.shortcuts());
+            vec![Effect::SaveFile { name: "miref-shortcuts.json".into(), bytes: json.into_bytes() }]
+        }
+        ("shortcuts:import", Value::Click) => {
+            if !core.caps.import {
+                return Vec::new();
+            }
+            core.shortcuts.recording = None;
+            core.shortcuts.conflict = None;
+            vec![Effect::PickFile { purpose: "import-shortcuts".into(), extensions: vec!["json".into()] }]
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Event;
+    use crate::library::tests::setup;
+
+    #[test]
+    fn shortcuts_dialog_lists_all_groups_and_filters() {
+        let (mut core, _, _) = setup();
+        assert!(build(&core).is_none());
+        core.dialog = Some(Panel::Shortcuts);
+        let tree = build(&core).unwrap();
+        assert!(matches!(&tree.widget, Widget::Dialog { title } if title == "Keyboard shortcuts"));
+        for group in ["canvas", "modes", "files", "edit", "tools", "components"] {
+            assert!(tree.find(&format!("shortcuts:group:{group}")).is_some());
+        }
+        assert!(tree.find("shortcuts:done").is_some());
+        assert!(tree.find("shortcuts:export").is_some());
+        assert!(tree.find("shortcuts:import").is_some());
+        assert!(tree.find("shortcuts:reset-all").is_some());
+
+        handle(&mut core, "shortcuts:filter", Value::Text("Eyedropper".into()));
+        let filtered = build(&core).unwrap();
+        assert!(filtered.find("shortcuts:group:tools").is_some());
+        assert!(filtered.find("shortcuts:group:canvas").is_none());
+
+        handle(&mut core, "shortcuts:done", Value::Click);
+        assert!(core.dialog.is_none());
+        assert!(core.settings.shortcuts_filter.is_empty());
+    }
+
+    #[test]
+    fn recording_captures_keys_handles_conflicts_reserved_and_reset() {
+        let (mut core, _, _) = setup();
+        core.set_platform(Platform::Mac);
+        core.dialog = Some(Panel::Shortcuts);
+        let state = core.ui_state(false, false);
+
+        // Start recording for NewBoard; Esc cancels recording without closing the dialog.
+        handle(&mut core, "shortcuts:bind:new-board", Value::Click);
+        assert!(core.is_capturing_shortcut());
+        core.dispatch(Event::Key(keys::parse_for("escape", Platform::Mac).unwrap()), &state);
+        assert!(!core.is_capturing_shortcut());
+        assert_eq!(core.dialog, Some(Panel::Shortcuts));
+
+        // Reserved OS keys cannot be recorded.
+        handle(&mut core, "shortcuts:bind:new-board", Value::Click);
+        for spec in ["cmd+q", "cmd+tab", "alt+f4", "ctrl+alt+delete"] {
+            let chord = keys::parse_for(spec, Platform::Mac).unwrap();
+            core.dispatch(Event::Key(chord), &state);
+            assert!(core.is_capturing_shortcut(), "{spec} should be rejected");
+            assert!(core.settings.shortcuts().is_empty(), "{spec} must not persist");
+        }
+
+        // Conflict with Copy (`mod+c`) shows inline prompt; Replace unbinds Copy and binds NewBoard.
+        core.dispatch(Event::Key(keys::parse_for("mod+c", Platform::Mac).unwrap()), &state);
+        assert!(!core.is_capturing_shortcut());
+        let tree = build(&core).unwrap();
+        assert!(matches!(
+            &tree.find("shortcuts:conflict:msg").unwrap().widget,
+            Widget::Text { text, .. } if text == "Also used by Copy"
+        ));
+        handle(&mut core, "shortcuts:conflict:replace", Value::Click);
+        assert_eq!(core.settings.shortcuts().get("new-board"), Some(&vec!["mod+c".to_owned()]));
+        assert_eq!(core.settings.shortcuts().get("copy"), Some(&Vec::new()));
+
+        // Backspace while recording clears to unbound.
+        handle(&mut core, "shortcuts:bind:new-board", Value::Click);
+        core.dispatch(Event::Key(keys::parse_for("backspace", Platform::Mac).unwrap()), &state);
+        assert_eq!(core.settings.shortcuts().get("new-board"), Some(&Vec::new()));
+
+        // Per-row reset restores default; Reset all clears remaining overrides.
+        handle(&mut core, "shortcuts:reset:new-board", Value::Click);
+        assert!(!core.settings.shortcuts().contains_key("new-board"));
+        assert!(core.settings.shortcuts().contains_key("copy"));
+        handle(&mut core, "shortcuts:reset-all", Value::Click);
+        assert!(core.settings.shortcuts().is_empty());
+    }
+
+    #[test]
+    fn export_and_import_roundtrip_and_report_unknown_actions() {
+        let (mut core, _, _) = setup();
+        core.dialog = Some(Panel::Shortcuts);
+        let state = core.ui_state(false, false);
+
+        // Bind a shortcut and export it.
+        handle(&mut core, "shortcuts:bind:new-board", Value::Click);
+        core.dispatch(Event::Key(keys::parse_for("alt+mod+k", core.platform).unwrap()), &state);
+        let exported = handle(&mut core, "shortcuts:export", Value::Click);
+        let bytes = exported
+            .into_iter()
+            .find_map(|e| match e { Effect::SaveFile { bytes, .. } => Some(bytes), _ => None })
+            .expect("SaveFile effect");
+
+        // Reset and re-import via Event::File.
+        handle(&mut core, "shortcuts:reset-all", Value::Click);
+        assert!(core.settings.shortcuts().is_empty());
+        core.dispatch(
+            Event::File { purpose: "import-shortcuts".into(), name: "keys.json".into(), bytes },
+            &state,
+        );
+        assert_eq!(core.settings.shortcuts().get("new-board"), Some(&vec!["alt+mod+k".to_owned()]));
+
+        // Import with unknown action keeps valid entries and reports unknown action.
+        let mixed = br#"{"new-board":["mod+u"],"future-action":["mod+9"],"copy":[]}"#.to_vec();
+        let fx = core.dispatch(
+            Event::File { purpose: "import-shortcuts".into(), name: "mixed.json".into(), bytes: mixed },
+            &state,
+        );
+        assert_eq!(core.settings.shortcuts().get("new-board"), Some(&vec!["mod+u".to_owned()]));
+        assert_eq!(core.settings.shortcuts().get("copy"), Some(&Vec::new()));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Notice(m) if m.contains("future-action"))));
+
+        // Malformed JSON is rejected without clobbering existing shortcuts.
+        let bad = core.dispatch(
+            Event::File { purpose: "import-shortcuts".into(), name: "bad.json".into(), bytes: b"{not json".to_vec() },
+            &state,
+        );
+        assert!(bad.iter().any(|e| matches!(e, Effect::Error(_))));
+        assert_eq!(core.settings.shortcuts().get("new-board"), Some(&vec!["mod+u".to_owned()]));
+
+        // Effective bindings propagate to menus, tooltips, and the dialog.
+        core.set_platform(Platform::Mac);
+        let board = crate::doc::Board::from_items("Board", vec![], 1).unwrap();
+        core.dispatch(Event::Open(board), &Default::default());
+        core.popover = Some("menu:file".into());
+        let menu_tree = core.panel(Panel::MainMenu).unwrap();
+        assert!(matches!(
+            &menu_tree.find("menu:file:new").unwrap().widget,
+            Widget::Button { shortcut: Some(s), .. } if s == "⌘U"
+        ));
+        core.popover = Some("menu:edit".into());
+        let edit_menu = core.panel(Panel::MainMenu).unwrap();
+        assert!(matches!(
+            &edit_menu.find("menu:edit:copy").unwrap().widget,
+            Widget::Button { shortcut: None, .. }
+        ));
+        // Rebind Note tool and check dock tooltip reflects it.
+        core.dialog = Some(Panel::Shortcuts);
+        handle(&mut core, "shortcuts:bind:tool.note", Value::Click);
+        core.dispatch(Event::Key(keys::parse_for("alt+n", Platform::Mac).unwrap()), &state);
+        let dock_tree = core.panel(Panel::Dock).unwrap();
+        assert!(matches!(
+            &dock_tree.find("dock:note").unwrap().widget,
+            Widget::IconButton { tooltip, .. } if tooltip == "Sticky note (⌥N)"
+        ));
+    }
+}

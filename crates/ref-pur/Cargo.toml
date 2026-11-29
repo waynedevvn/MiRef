@@ -1,0 +1,20 @@
+[package]
+name = "ref-pur"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["native"]
+native = ["dep:rusqlite", "dep:tempfile"]
+
+[dependencies]
+anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "qoi"] }
+md5 = "0.7"
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+tempfile = { version = "3", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+js-sys = "0.3"

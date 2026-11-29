@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#16171a">
+  <meta name="description" content="MiRef is free for personal use with no anticipated commercial application, and for charities, schools, public research, public safety, health and government institutions regardless of funding. Other commercial use needs a licence.">
+  <title>Commercial licence · MiRef</title>
+  <link rel="canonical" href="https://miref.e18.us/licence">
+  <link rel="icon" type="image/svg+xml" href="/assets/miref-mark.svg?v=beta2">
+  <script src="/licence/theme-init.js?v=beta1"></script>
+  <link rel="stylesheet" href="/styles.css?v=beta16">
+</head>
+<body class="licence-page">
+  <header class="site-header">
+    <a class="brand" href="/" aria-label="MiRef home">
+      <img class="for-dark" src="/assets/miref-wordmark.svg?v=beta2" alt="" width="122" height="36">
+      <img class="for-light" src="/assets/miref-wordmark-light.svg?v=beta2" alt="" width="122" height="36">
+    </a>
+    <nav aria-label="Primary navigation">
+      <a href="/#features">Tools</a>
+      <a href="/#together">Share</a>
+      <a href="/#release">Download</a>
+      <a href="/licence" aria-current="page">Licence</a>
+      <a href="https://github.com/waynedevvn/MiRef" rel="noopener">Source code</a>
+    </nav>
+    <div class="theme-switch" role="radiogroup" aria-label="Theme" data-theme-switch>
+      <span class="theme-switch__thumb" aria-hidden="true"></span>
+      <button class="theme-switch__option" type="button" role="radio" aria-checked="true" data-value="dark">Dark</button>
+      <button class="theme-switch__option" type="button" role="radio" aria-checked="false" data-value="light">Light</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="licence-intro" aria-labelledby="licence-title">
+      <h1 id="licence-title">Free for people, paid for business.</h1>
+      <p class="lede">MiRef is free for personal use with no anticipated commercial application, including study, hobby projects and personal research. Any use by charities, schools and universities, public research organizations, public safety and health services, and government institutions is free, regardless of funding. Other commercial use — selling it, offering a paid service with it, commercial research, or use inside a company — needs a commercial licence.</p>
+      <p class="licence-source">The source is published under the <a href="https://github.com/waynedevvn/MiRef/blob/main/LICENSE" rel="noopener">PolyForm Noncommercial License 1.0.0</a>. Read the full <a href="https://github.com/waynedevvn/MiRef/blob/main/LICENSE" rel="noopener">LICENSE</a> and the <a href="https://github.com/waynedevvn/MiRef/blob/main/TRADEMARKS.md" rel="noopener">TRADEMARKS</a> policy. Anything built from MiRef and published, in an app store or marketplace, on a website or web app, or as a download, must show “Based on MiRef by Wayne - https://github.com/waynedevvn/MiRef” where users can see it (the About or credits screen or the site footer, and the store description), and use its own name and logo. See the <a href="https://github.com/waynedevvn/MiRef/blob/main/LICENSE-ATTRIBUTION.md" rel="noopener">attribution condition</a>.</p>
+    </section>
+
+    <section class="licence-terms" aria-labelledby="terms-title">
+      <div class="section-head">
+        <h2 id="terms-title">What is free, and what is not</h2>
+        <p class="section-lede">The short version. The licence text is the one that counts.</p>
+      </div>
+      <div class="licence-groups">
+        <div class="licence-group">
+          <h3>Free</h3>
+          <ul>
+            <li>Personal use with no anticipated commercial application</li>
+            <li>Study, hobby projects and personal research</li>
+            <li>Charities</li>
+            <li>Schools and universities</li>
+            <li>Public research organizations</li>
+            <li>Public safety and health services</li>
+            <li>Government institutions</li>
+            <li>Any use by these institutions, regardless of funding</li>
+          </ul>
+        </div>
+        <div class="licence-group">
+          <h3>Commercial licence</h3>
+          <ul>
+            <li>Selling MiRef or anything built from it</li>
+            <li>A paid service</li>
+            <li>Commercial research or product development</li>
+            <li>Any other commercial use, including use inside a company</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="licence-request" aria-labelledby="request-title">
+      <div class="section-head">
+        <h2 id="request-title">Request a commercial licence</h2>
+        <p class="section-lede">Tell us who you are and how you plan to use MiRef. We reply by email, usually within two business days.</p>
+      </div>
+
+      <form class="licence-form" id="licence-form" action="/api/licence" method="post">
+        <div class="field">
+          <label for="licence-name">Name <span class="req" aria-hidden="true">*</span></label>
+          <input id="licence-name" name="name" type="text" autocomplete="name" maxlength="200" required aria-describedby="licence-name-error">
+          <p class="field-error" id="licence-name-error" hidden></p>
+        </div>
+
+        <div class="field">
+          <label for="licence-email">Email <span class="req" aria-hidden="true">*</span></label>
+          <input id="licence-email" name="email" type="email" autocomplete="email" maxlength="254" required aria-describedby="licence-email-error">
+          <p class="field-error" id="licence-email-error" hidden></p>
+        </div>
+
+        <div class="field">
+          <label for="licence-company">Company or organisation</label>
+          <input id="licence-company" name="company" type="text" autocomplete="organization" maxlength="200">
+        </div>
+
+        <div class="field">
+          <label for="licence-country">Country</label>
+          <input id="licence-country" name="country" type="text" autocomplete="country-name" maxlength="200">
+        </div>
+
+        <fieldset class="field field-wide">
+          <legend>Team size <span class="field-optional">optional</span></legend>
+          <div class="team-options">
+            <label class="team-option"><input type="radio" name="team_size" value="1"><span>1</span></label>
+            <label class="team-option"><input type="radio" name="team_size" value="2–10"><span>2–10</span></label>
+            <label class="team-option"><input type="radio" name="team_size" value="11–50"><span>11–50</span></label>
+            <label class="team-option"><input type="radio" name="team_size" value="51–200"><span>51–200</span></label>
+            <label class="team-option"><input type="radio" name="team_size" value="200+"><span>200+</span></label>
+          </div>
+        </fieldset>
+
+        <div class="field field-wide">
+          <label for="licence-use">Intended use <span class="req" aria-hidden="true">*</span></label>
+          <textarea id="licence-use" name="use" rows="5" maxlength="4000" required aria-describedby="licence-use-hint licence-use-error"></textarea>
+          <p class="field-hint" id="licence-use-hint">A sentence or two is enough: the product, the service or the internal use.</p>
+          <p class="field-error" id="licence-use-error" hidden></p>
+        </div>
+
+        <div class="honeypot" aria-hidden="true">
+          <label for="licence-website">Website</label>
+          <input id="licence-website" name="website" type="text" tabindex="-1" autocomplete="off">
+        </div>
+
+        <div class="form-foot">
+          <button class="button button-primary" id="licence-submit" type="submit">Send request</button>
+          <p class="form-privacy">We only use these details to answer your licence request. No newsletter, no sharing.</p>
+        </div>
+
+        <p class="form-status" id="licence-status" role="status" aria-live="polite" tabindex="-1"></p>
+      </form>
+
+      <div class="licence-success" id="licence-success" role="status" aria-live="polite" tabindex="-1" hidden>
+        <h3>Request received</h3>
+        <p>Thanks — we have your request. We will reply to the email address you gave us, usually within two business days.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer"><span>MiRef by Eighteen Studio</span><span class="footer-licence"><a href="https://github.com/waynedevvn/MiRef" rel="noopener">Source on GitHub, free for personal and noncommercial use</a> <a href="/licence">Commercial licence</a></span><a href="/">Back to the board</a></footer>
+  <script src="/theme-switch.js?v=beta1" defer></script>
+  <script src="/licence/licence.js?v=beta3" defer></script>
+</body>
+</html>

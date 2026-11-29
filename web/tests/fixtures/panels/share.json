@@ -1,0 +1,210 @@
+{
+  "id": "share",
+  "widget": {
+    "type": "dialog",
+    "title": "Joining shared board"
+  },
+  "children": [
+    {
+      "id": "share:subtitle",
+      "widget": {
+        "type": "text",
+        "text": "9682 Art direction",
+        "tone": "muted"
+      },
+      "children": []
+    },
+    {
+      "id": "share:wait-card",
+      "widget": {
+        "type": "stack",
+        "gap": 10.0
+      },
+      "children": [
+        {
+          "id": "share:wait-head",
+          "widget": {
+            "type": "row",
+            "gap": 12.0
+          },
+          "children": [
+            {
+              "id": "share:wait-icon",
+              "widget": {
+                "type": "badge",
+                "label": "",
+                "tone": "neutral",
+                "icon": "hourglass.svg",
+                "dot": false
+              },
+              "children": []
+            },
+            {
+              "id": "share:wait-copy",
+              "widget": {
+                "type": "stack",
+                "gap": 2.0
+              },
+              "children": [
+                {
+                  "id": "share:waiting",
+                  "widget": {
+                    "type": "text",
+                    "text": "Waiting for the board owner to let you in",
+                    "tone": "normal"
+                  },
+                  "children": []
+                },
+                {
+                  "id": "share:waiting-detail",
+                  "widget": {
+                    "type": "text",
+                    "text": "The board opens here as soon as Wayne Tran approves your request.",
+                    "tone": "muted"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "share:wait-status",
+          "widget": {
+            "type": "row",
+            "gap": 10.0
+          },
+          "children": [
+            {
+              "id": "share:wait-status:left",
+              "widget": {
+                "type": "badge",
+                "label": "Connected to owner on local network",
+                "tone": "live",
+                "icon": null,
+                "dot": true
+              },
+              "children": []
+            },
+            {
+              "id": "share:wait-status:right",
+              "widget": {
+                "type": "text",
+                "text": "Request sent",
+                "tone": "muted"
+              },
+              "children": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "share:account",
+      "widget": {
+        "type": "row",
+        "gap": 11.0
+      },
+      "children": [
+        {
+          "id": "share:account:avatar",
+          "widget": {
+            "type": "avatar",
+            "initials": "KP",
+            "peerIndex": 4,
+            "medium": true,
+            "online": null
+          },
+          "children": []
+        },
+        {
+          "id": "share:account:info",
+          "widget": {
+            "type": "stack",
+            "gap": 1.0
+          },
+          "children": [
+            {
+              "id": "share:account:name",
+              "widget": {
+                "type": "text",
+                "text": "Kien Pham",
+                "tone": "normal"
+              },
+              "children": []
+            },
+            {
+              "id": "share:account:email",
+              "widget": {
+                "type": "text",
+                "text": "kien.pham@example.com",
+                "tone": "muted"
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "share:account:tag",
+          "widget": {
+            "type": "badge",
+            "label": "Signed in with Google",
+            "tone": "neutral",
+            "icon": null,
+            "dot": false
+          },
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "share:wait-hint",
+      "widget": {
+        "type": "text",
+        "text": "Only Wayne Tran (wayne@example.com) can invite people or change access for this board. You can keep working on another board while waiting.",
+        "tone": "muted"
+      },
+      "children": []
+    },
+    {
+      "id": "share:foot-divider",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "share:foot",
+      "widget": {
+        "type": "row",
+        "gap": 12.0
+      },
+      "children": [
+        {
+          "id": "share:cancel-request",
+          "widget": {
+            "type": "actionButton",
+            "label": "Cancel request",
+            "icon": null,
+            "shortcut": null,
+            "kind": "dangerQuiet",
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "share:keep-waiting",
+          "widget": {
+            "type": "actionButton",
+            "label": "Keep waiting in background",
+            "icon": null,
+            "shortcut": null,
+            "kind": "gold",
+            "disabled": false
+          },
+          "children": []
+        }
+      ]
+    }
+  ]
+}

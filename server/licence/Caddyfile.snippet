@@ -1,0 +1,101 @@
+# Caddy route for the MiRef commercial licence form.
+#
+# Paste the parts below inside the existing `miref.e18.us { ... }` site block,
+# then run `caddy validate --config /etc/caddy/Caddyfile` and reload.
+#
+# The site block currently ends with something like:
+#
+#     @badmethod not method GET HEAD
+#     respond @badmethod 405
+#
+# Part 1 has to come before that rule. Part 2 replaces the one-line matcher
+# with exact method+path guards, so a POST to the health check or a PUT to the
+# submission endpoint gets the site's 405 from the proxy even when the backend
+# is down, instead of reaching Python or a proxy error.
+#
+# Reverse proxy requests are capped at 16 KB here; licence_server.py rejects
+# anything over 8 KB a second time and aborts a body read that stalls longer
+# than its own 10 second deadline. Each licence handle also sets its own
+# upstream timeouts, so no global `servers { timeouts { ... } }` block is
+# needed and no other site on the server is affected.
+
+# --- Part 1: the licence API (add inside the miref.e18.us block) -------------
+
+	@licenceSubmit {
+		method POST
+		path /api/licence
+	}
+	handle @licenceSubmit {
+		request_body {
+			max_size 16KB
+		}
+		reverse_proxy 127.0.0.1:4820 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 15s
+				read_timeout 15s
+				write_timeout 15s
+			}
+		}
+	}
+
+	@licenceHealth {
+		method GET
+		path /api/licence/health
+	}
+	handle @licenceHealth {
+		reverse_proxy 127.0.0.1:4820 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 15s
+				read_timeout 15s
+				write_timeout 15s
+			}
+		}
+	}
+
+# --- Part 2: replace the existing method guard ------------------------------
+
+	# Exact method guard per API path: 405 from Caddy, not from Python, and
+	# never a proxy error when the backend is down. The method is part of each
+	# matcher, so a correctly matched request above is never caught here.
+	@licenceSubmitBadMethod {
+		path /api/licence
+		not method POST
+	}
+	respond @licenceSubmitBadMethod 405
+
+	@licenceHealthBadMethod {
+		path /api/licence/health
+		not method GET
+	}
+	respond @licenceHealthBadMethod 405
+
+	# Was: @badmethod not method GET HEAD
+	@badmethod {
+		not method GET HEAD
+		not path /api/licence /api/licence/health
+	}
+	respond @badmethod 405
+
+# Notes
+# - `respond` is ordered before the static file handler, so none of these
+#   guards falls through to the site's files.
+# - `request_body` is experimental and needs Caddy 2.10 or newer. Check with
+#   `caddy version`. On an older Caddy the licence API still works (the Python
+#   server enforces its own 8 KB cap) but the proxy will buffer bodies before
+#   forwarding, so upgrade before exposing the endpoint publicly.
+# - Timeouts are scoped to the licence routes through their own
+#   `reverse_proxy { transport http { ... } }` block: a 3 second dial, and 15
+#   seconds each for the response header and the next upstream read/write.
+#   Do not add a server-wide `servers { timeouts { ... } }` option block:
+#   that would apply to every site on the server, and it is not needed here.
+#   The Python handler also enforces its own 10 second body-read deadline and
+#   bounds concurrent handlers, so a stalled upload cannot hold a worker.
+# - `handle` blocks are mutually exclusive and evaluated in the order written,
+#   so keep the API handles above the static file handler.
+# - Caddy appends the real client address to X-Forwarded-For for
+#   reverse_proxy, which is why licence_server.py trusts that header: it only
+#   listens on 127.0.0.1.
+# - Do not add CORS headers: the form is same-origin, and licence_server.py
+#   rejects a foreign or `null` Origin before it counts or stores anything.

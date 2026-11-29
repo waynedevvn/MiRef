@@ -1,0 +1,93 @@
+[
+  {
+    "file": "drag-guides.json",
+    "name": "drag-guides",
+    "cursor": "default",
+    "parts": 8,
+    "rects": 2,
+    "lines": 4,
+    "labels": 2,
+    "cursors": 0,
+    "carets": 0,
+    "hasSelectionBox": true,
+    "hasContextMenu": false
+  },
+  {
+    "file": "rotate.json",
+    "name": "rotate",
+    "cursor": "rotate-30",
+    "parts": 2,
+    "rects": 0,
+    "lines": 0,
+    "labels": 2,
+    "cursors": 0,
+    "carets": 0,
+    "hasSelectionBox": true,
+    "hasContextMenu": false
+  },
+  {
+    "file": "crop.json",
+    "name": "crop",
+    "cursor": "default",
+    "parts": 22,
+    "rects": 17,
+    "lines": 4,
+    "labels": 1,
+    "cursors": 0,
+    "carets": 0,
+    "hasSelectionBox": true,
+    "hasContextMenu": false
+  },
+  {
+    "file": "text-edit.json",
+    "name": "text-edit",
+    "cursor": "default",
+    "parts": 2,
+    "rects": 1,
+    "lines": 0,
+    "labels": 0,
+    "cursors": 0,
+    "carets": 1,
+    "hasSelectionBox": true,
+    "hasContextMenu": false
+  },
+  {
+    "file": "text-caret.json",
+    "name": "text-caret",
+    "cursor": "default",
+    "parts": 1,
+    "rects": 0,
+    "lines": 0,
+    "labels": 0,
+    "cursors": 0,
+    "carets": 1,
+    "hasSelectionBox": true,
+    "hasContextMenu": false
+  },
+  {
+    "file": "two-peers.json",
+    "name": "two-peers",
+    "cursor": "default",
+    "parts": 8,
+    "rects": 3,
+    "lines": 0,
+    "labels": 3,
+    "cursors": 2,
+    "carets": 0,
+    "hasSelectionBox": false,
+    "hasContextMenu": false
+  },
+  {
+    "file": "context-menu.json",
+    "name": "context-menu",
+    "cursor": "default",
+    "parts": 1,
+    "rects": 0,
+    "lines": 0,
+    "labels": 1,
+    "cursors": 0,
+    "carets": 0,
+    "hasSelectionBox": true,
+    "hasContextMenu": true
+  }
+]

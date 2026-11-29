@@ -1,0 +1,199 @@
+{
+  "id": "ctx:canvas",
+  "widget": {
+    "type": "menu"
+  },
+  "children": [
+    {
+      "id": "ctx:head",
+      "widget": {
+        "type": "text",
+        "text": "Add component",
+        "tone": "muted"
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:import",
+      "widget": {
+        "type": "button",
+        "label": "Import media…",
+        "icon": "import-media.svg",
+        "shortcut": null,
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:add-url",
+      "widget": {
+        "type": "button",
+        "label": "Add media URL…",
+        "icon": "external-link.svg",
+        "shortcut": null,
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:add:text",
+      "widget": {
+        "type": "button",
+        "label": "Text",
+        "icon": "tool-text.svg",
+        "shortcut": "T",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:add:note",
+      "widget": {
+        "type": "button",
+        "label": "Sticky note",
+        "icon": "tool-note.svg",
+        "shortcut": "N",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:add:swatch",
+      "widget": {
+        "type": "button",
+        "label": "Colour swatch",
+        "icon": "tool-swatch.svg",
+        "shortcut": "S",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:add:chip",
+      "widget": {
+        "type": "button",
+        "label": "Tag chip",
+        "icon": "tool-chip.svg",
+        "shortcut": "K",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:add:sticker",
+      "widget": {
+        "type": "button",
+        "label": "Reaction sticker…",
+        "icon": "tool-sticker.svg",
+        "shortcut": "E",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:sep-1",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:add:frame",
+      "widget": {
+        "type": "button",
+        "label": "Frame",
+        "icon": "tool-frame.svg",
+        "shortcut": "F",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:add:page",
+      "widget": {
+        "type": "button",
+        "label": "Page",
+        "icon": "tool-page.svg",
+        "shortcut": "A",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:sep-2",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:paste",
+      "widget": {
+        "type": "button",
+        "label": "Paste",
+        "icon": "duplicate.svg",
+        "shortcut": "⌘V",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:fit",
+      "widget": {
+        "type": "button",
+        "label": "Fit all",
+        "icon": "fit-all.svg",
+        "shortcut": "Home",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:settings",
+      "widget": {
+        "type": "button",
+        "label": "Settings…",
+        "icon": "sliders.svg",
+        "shortcut": "⌘,",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    }
+  ]
+}

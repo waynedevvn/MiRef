@@ -1,0 +1,1921 @@
+{
+  "id": "layers",
+  "widget": {
+    "type": "stack",
+    "gap": 8.0
+  },
+  "children": [
+    {
+      "id": "layers:title",
+      "widget": {
+        "type": "text",
+        "text": "Layers & pages",
+        "tone": "normal"
+      },
+      "children": []
+    },
+    {
+      "id": "layers:shortcut",
+      "widget": {
+        "type": "kbd",
+        "keys": "⌘J",
+        "boxed": true
+      },
+      "children": []
+    },
+    {
+      "id": "layers:tabs",
+      "widget": {
+        "type": "tabs",
+        "options": [
+          {
+            "value": "layers",
+            "label": "Layers 24",
+            "icon": null
+          },
+          {
+            "value": "pages",
+            "label": "Pages 3",
+            "icon": null
+          }
+        ],
+        "value": "layers",
+        "style": "panel"
+      },
+      "children": []
+    },
+    {
+      "id": "layers:search",
+      "widget": {
+        "type": "field",
+        "label": "",
+        "value": "",
+        "placeholder": "Find a reference…",
+        "maxLen": 120,
+        "error": "",
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "layers:list",
+      "widget": {
+        "type": "stack",
+        "gap": 2.0
+      },
+      "children": [
+        {
+          "id": "layers:row:page-1",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:toggle:page-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "chevron-down.svg",
+                "tooltip": "Collapse Concept BG",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:item:page-1",
+              "widget": {
+                "type": "button",
+                "label": "Concept BG",
+                "icon": "tool-page.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:page-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide Concept BG",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:page-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename Concept BG",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:page-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock Concept BG",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:page-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete Concept BG",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:plate-8",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:plate-8",
+              "widget": {
+                "type": "button",
+                "label": "hud.png",
+                "icon": "import-media.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:plate-8",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide hud.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:plate-8",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename hud.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:plate-8",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock hud.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:plate-8",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete hud.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:plate-7",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:plate-7",
+              "widget": {
+                "type": "button",
+                "label": "gems.png",
+                "icon": "import-media.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:plate-7",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide gems.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:plate-7",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename gems.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:plate-7",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock gems.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:plate-7",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete gems.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:plate-6",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:plate-6",
+              "widget": {
+                "type": "button",
+                "label": "ghost_compass_emblem.png",
+                "icon": "import-media.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:plate-6",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide ghost_compass_emblem.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:plate-6",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename ghost_compass_emblem.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:plate-6",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock ghost_compass_emblem.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:plate-6",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete ghost_compass_emblem.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:plate-5",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:plate-5",
+              "widget": {
+                "type": "button",
+                "label": "kraken_chest_sym.png",
+                "icon": "import-media.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:plate-5",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide kraken_chest_sym.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:plate-5",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename kraken_chest_sym.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:plate-5",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock kraken_chest_sym.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:plate-5",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete kraken_chest_sym.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:plate-4",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:plate-4",
+              "widget": {
+                "type": "button",
+                "label": "submerged_cave_key.png",
+                "icon": "import-media.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:plate-4",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide submerged_cave_key.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:plate-4",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename submerged_cave_key.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:plate-4",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock submerged_cave_key.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:plate-4",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete submerged_cave_key.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:plate-3",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:plate-3",
+              "widget": {
+                "type": "button",
+                "label": "storm_crimson_key.png",
+                "icon": "import-media.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:plate-3",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide storm_crimson_key.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:plate-3",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename storm_crimson_key.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:plate-3",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock storm_crimson_key.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:plate-3",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete storm_crimson_key.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:plate-2",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:plate-2",
+              "widget": {
+                "type": "button",
+                "label": "Moonlit ghost galleon keyframe — base game backdrop",
+                "icon": "import-media.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:plate-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide Moonlit ghost galleon keyframe — base game backdrop",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:plate-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename Moonlit ghost galleon keyframe — base game backdrop",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:plate-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock Moonlit ghost galleon keyframe — base game backdrop",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:plate-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete Moonlit ghost galleon keyframe — base game backdrop",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:plate-1",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:plate-1",
+              "widget": {
+                "type": "button",
+                "label": "kraken_spirit_key.png",
+                "icon": "import-media.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:plate-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide kraken_spirit_key.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:plate-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename kraken_spirit_key.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:plate-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock kraken_spirit_key.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:plate-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete kraken_spirit_key.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:plate-0",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:plate-0",
+              "widget": {
+                "type": "button",
+                "label": "ghost_captain_silhouette.png",
+                "icon": "import-media.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:plate-0",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide ghost_captain_silhouette.png",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:plate-0",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename ghost_captain_silhouette.png",
+                "selected": false,
+                "disabled": true
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:plate-0",
+              "widget": {
+                "type": "iconButton",
+                "icon": "lock.svg",
+                "tooltip": "Unlock ghost_captain_silhouette.png",
+                "selected": true,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:plate-0",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete ghost_captain_silhouette.png",
+                "selected": false,
+                "disabled": true
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:note-1",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:note-1",
+              "widget": {
+                "type": "button",
+                "label": "Lighting direction",
+                "icon": "tool-note.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:note-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide Lighting direction",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:note-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename Lighting direction",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:note-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock Lighting direction",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:note-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete Lighting direction",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:tag-2",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:tag-2",
+              "widget": {
+                "type": "button",
+                "label": "weathered-gold",
+                "icon": "tool-chip.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:tag-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide weathered-gold",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:tag-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename weathered-gold",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:tag-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock weathered-gold",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:tag-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete weathered-gold",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:tag-1",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:tag-1",
+              "widget": {
+                "type": "button",
+                "label": "cel-shaded",
+                "icon": "tool-chip.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:tag-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide cel-shaded",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:tag-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename cel-shaded",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:tag-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock cel-shaded",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:tag-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete cel-shaded",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:tag-0",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:tag-0",
+              "widget": {
+                "type": "button",
+                "label": "dark-fantasy",
+                "icon": "tool-chip.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:tag-0",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide dark-fantasy",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:tag-0",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename dark-fantasy",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:tag-0",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock dark-fantasy",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:tag-0",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete dark-fantasy",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:swatch-4",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:swatch-4",
+              "widget": {
+                "type": "button",
+                "label": "Abyss (#2d213d)",
+                "icon": "tool-swatch.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:swatch-4",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide Abyss (#2d213d)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:swatch-4",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename Abyss (#2d213d)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:swatch-4",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock Abyss (#2d213d)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:swatch-4",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete Abyss (#2d213d)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:swatch-3",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:swatch-3",
+              "widget": {
+                "type": "button",
+                "label": "Kraken red (#c94552)",
+                "icon": "tool-swatch.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:swatch-3",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide Kraken red (#c94552)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:swatch-3",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename Kraken red (#c94552)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:swatch-3",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock Kraken red (#c94552)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:swatch-3",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete Kraken red (#c94552)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:swatch-2",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:swatch-2",
+              "widget": {
+                "type": "button",
+                "label": "Old gold (#e4a145)",
+                "icon": "tool-swatch.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:swatch-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide Old gold (#e4a145)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:swatch-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename Old gold (#e4a145)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:swatch-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock Old gold (#e4a145)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:swatch-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete Old gold (#e4a145)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:swatch-1",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:swatch-1",
+              "widget": {
+                "type": "button",
+                "label": "Ghost teal (#4cc390)",
+                "icon": "tool-swatch.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:swatch-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide Ghost teal (#4cc390)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:swatch-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename Ghost teal (#4cc390)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:swatch-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock Ghost teal (#4cc390)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:swatch-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete Ghost teal (#4cc390)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:swatch-0",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:swatch-0",
+              "widget": {
+                "type": "button",
+                "label": "Deep sea (#18364a)",
+                "icon": "tool-swatch.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:swatch-0",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide Deep sea (#18364a)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:swatch-0",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename Deep sea (#18364a)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:swatch-0",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock Deep sea (#18364a)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:swatch-0",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete Deep sea (#18364a)",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:frame-4",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:frame-4",
+              "widget": {
+                "type": "button",
+                "label": "04 High-pay symbols & UI",
+                "icon": "tool-frame.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:frame-4",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide 04 High-pay symbols & UI",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:frame-4",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename 04 High-pay symbols & UI",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:frame-4",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock 04 High-pay symbols & UI",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:frame-4",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete 04 High-pay symbols & UI",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:frame-3",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:frame-3",
+              "widget": {
+                "type": "button",
+                "label": "03 Concept background",
+                "icon": "tool-frame.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:frame-3",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide 03 Concept background",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:frame-3",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename 03 Concept background",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:frame-3",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock 03 Concept background",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:frame-3",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete 03 Concept background",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:frame-2",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:frame-2",
+              "widget": {
+                "type": "button",
+                "label": "02 Characters & lighting notes",
+                "icon": "tool-frame.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:frame-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide 02 Characters & lighting notes",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:frame-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename 02 Characters & lighting notes",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:frame-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock 02 Characters & lighting notes",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:frame-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete 02 Characters & lighting notes",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:frame-1",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:frame-1",
+              "widget": {
+                "type": "button",
+                "label": "01 Colour palette",
+                "icon": "tool-frame.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:frame-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide 01 Colour palette",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:frame-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename 01 Colour palette",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:frame-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock 01 Colour palette",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:frame-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete 01 Colour palette",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:page-2",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:toggle:page-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "chevron-down.svg",
+                "tooltip": "Collapse Symbols",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:item:page-2",
+              "widget": {
+                "type": "button",
+                "label": "Symbols",
+                "icon": "tool-page.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:page-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide Symbols",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:page-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename Symbols",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:page-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock Symbols",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:page-2",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete Symbols",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:table-1",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:table-1",
+              "widget": {
+                "type": "button",
+                "label": "Asset delivery tracker",
+                "icon": "tool-table.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:table-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide Asset delivery tracker",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:table-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename Asset delivery tracker",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:table-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock Asset delivery tracker",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:table-1",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete Asset delivery tracker",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:page-3",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:toggle:page-3",
+              "widget": {
+                "type": "iconButton",
+                "icon": "chevron-down.svg",
+                "tooltip": "Collapse UI & HUD",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:item:page-3",
+              "widget": {
+                "type": "button",
+                "label": "UI & HUD",
+                "icon": "tool-page.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:page-3",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide UI & HUD",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:page-3",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename UI & HUD",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:page-3",
+              "widget": {
+                "type": "iconButton",
+                "icon": "unlock.svg",
+                "tooltip": "Lock UI & HUD",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:page-3",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete UI & HUD",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "layers:row:indent:frame-hud",
+          "widget": {
+            "type": "row",
+            "gap": 2.0
+          },
+          "children": [
+            {
+              "id": "layers:item:frame-hud",
+              "widget": {
+                "type": "button",
+                "label": "HUD layout study",
+                "icon": "tool-frame.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "layers:vis:frame-hud",
+              "widget": {
+                "type": "iconButton",
+                "icon": "eye.svg",
+                "tooltip": "Hide HUD layout study",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:rename-btn:frame-hud",
+              "widget": {
+                "type": "iconButton",
+                "icon": "tool-draw.svg",
+                "tooltip": "Rename HUD layout study",
+                "selected": false,
+                "disabled": true
+              },
+              "children": []
+            },
+            {
+              "id": "layers:lock:frame-hud",
+              "widget": {
+                "type": "iconButton",
+                "icon": "lock.svg",
+                "tooltip": "Unlock HUD layout study",
+                "selected": true,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "layers:delete:frame-hud",
+              "widget": {
+                "type": "iconButton",
+                "icon": "trash.svg",
+                "tooltip": "Delete HUD layout study",
+                "selected": false,
+                "disabled": true
+              },
+              "children": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "layers:foot",
+      "widget": {
+        "type": "text",
+        "text": "Double-click a layer to bring it into view.",
+        "tone": "muted"
+      },
+      "children": []
+    }
+  ]
+}

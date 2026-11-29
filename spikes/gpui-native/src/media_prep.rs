@@ -1,0 +1,295 @@
+//! Off-UI-thread media preparation for drops, pastes and fetches: `ref_core::drop::resolve_drop`
+//! already sniffed and hashed the files; this publishes each content-addressed blob (reusing a
+//! complete copy, repairing a partial one) and computes the perceptual hash, so the core applies the
+//! result without a second decode, hash, or fsync on the UI thread.
+use ref_core::Store;
+use ref_core::drop::{DropFile, ResolvedMedia};
+use ref_core::library::{self, PrimedMedia};
+
+/// Blobs stored for a drop, ready for `Event::DropResolved`.
+#[derive(Debug, Default)]
+pub struct PreparedDrop {
+    /// Metadata to register with `Core::prime_media` before the event.
+    pub primed: Vec<PrimedMedia>,
+    /// Entry indices (of the resolved drop) whose file could not be stored; the caller removes those
+    /// slots, highest index first, so no item refers to a missing blob.
+    pub failed: Vec<usize>,
+    /// Files that could not be stored (shown as toasts).
+    pub errors: Vec<String>,
+}
+
+/// Fetched bytes the core can place without sniffing, hashing or writing them again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedFetch {
+    /// Content hash of the stored blob.
+    pub hash: String,
+    /// Metadata to register with `Core::prime_media` before `Event::FilePrepared`.
+    pub media: PrimedMedia,
+}
+
+/// Publish `bytes` under `board`'s content-addressed blob path, reusing a complete copy and replacing a
+/// partial one. Returns whether a write happened.
+pub fn publish_blob(store: &dyn Store, board: &str, hash: &str, bytes: &[u8]) -> std::io::Result<bool> {
+    let path = library::blob_path(Some(board), hash)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid blob path"))?;
+    store.publish_blob(&path, bytes)
+}
+
+/// The perceptual hash of an image blob, `None` for video and for flat images without contrast.
+fn dhash_for(mime: &str, bytes: &[u8]) -> Option<u64> {
+    library::is_supported_image_mime(mime).then(|| ref_core::dedup::dhash_from_bytes(bytes)).flatten()
+}
+
+/// Store every resolved media file (in the drop's own order) and report which entries failed.
+pub fn prepare_drop(store: &dyn Store, board: &str, media: Vec<(usize, ResolvedMedia)>) -> PreparedDrop {
+    let mut out = PreparedDrop::default();
+    for (index, ResolvedMedia { file: DropFile { bytes, .. }, hash, mime, width, height }) in media {
+        if let Err(err) = publish_blob(store, board, &hash, &bytes) {
+            out.failed.push(index);
+            out.errors.push(ref_core::i18n::trf("Could not save file: {error}", &[("error", &err.to_string())]));
+            continue;
+        }
+        // Primed before placement, so the core's duplicate check sees the perceptual hash and the
+        // stored asset keeps it (the UI thread never decodes the image).
+        let dhash = dhash_for(&mime, &bytes);
+        out.primed.push(PrimedMedia { hash, mime, width, height, size: bytes.len() as u64, dhash });
+    }
+    out
+}
+
+/// Publish downloaded bytes when they are supported media and prime their metadata, so the core places
+/// them as `Event::FilePrepared`. `None` means the bytes are not media it can take this way (an HTML
+/// page, an unsupported container): the shell then sends the plain `Event::File`.
+pub fn prepare_fetched(store: &dyn Store, board: &str, bytes: &[u8]) -> Option<PreparedFetch> {
+    let (mime, width, height) = library::sniff_mime_and_dims(bytes);
+    if !library::is_supported_media_mime(&mime) {
+        return None;
+    }
+    let hash = blake3::hash(bytes).to_hex().to_string();
+    publish_blob(store, board, &hash, bytes).ok()?;
+    let dhash = dhash_for(&mime, bytes);
+    Some(PreparedFetch {
+        media: PrimedMedia { hash: hash.clone(), mime, width, height, size: bytes.len() as u64, dhash },
+        hash,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::FileStore;
+    use ref_core::drop::{DropItem, DropPayload, ResolvedEntry};
+
+    /// A native store that reports each blob publish and whether it had to write.
+    struct CountingStore {
+        inner: FileStore,
+        publishes: std::cell::Cell<usize>,
+        writes: std::cell::Cell<usize>,
+    }
+
+    impl CountingStore {
+        fn new(root: std::path::PathBuf) -> Self {
+            Self { inner: FileStore::with_root(root), publishes: std::cell::Cell::new(0), writes: std::cell::Cell::new(0) }
+        }
+    }
+
+    impl Store for CountingStore {
+        fn read(&self, name: &str) -> Option<Vec<u8>> { self.inner.read(name) }
+        fn exists(&self, name: &str) -> bool { self.inner.exists(name) }
+        fn size(&self, name: &str) -> Option<u64> { self.inner.size(name) }
+        fn write(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> { self.inner.write(name, bytes) }
+        fn publish_blob(&self, name: &str, bytes: &[u8]) -> std::io::Result<bool> {
+            self.publishes.set(self.publishes.get() + 1);
+            let written = self.inner.publish_blob(name, bytes)?;
+            if written {
+                self.writes.set(self.writes.get() + 1);
+            }
+            Ok(written)
+        }
+    }
+
+    fn png(color: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, 8, 6);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let pixels: Vec<u8> = (0..8 * 6).flat_map(|_| [color, 9, 9, 255]).collect();
+        enc.write_header().unwrap().write_image_data(&pixels).unwrap();
+        out
+    }
+
+    fn payload(files: Vec<DropFile>) -> DropPayload {
+        DropPayload { items: vec![DropItem { local_files: files, ..Default::default() }], ..Default::default() }
+    }
+
+    /// Board `bd`'s folder exists before any of its blobs do: the library writes `doc.loro` when it
+    /// creates a board, and a worker only ever stores blobs for a board it opened.
+    fn board_folder(root: &std::path::Path) {
+        std::fs::create_dir_all(root.join("boards/bd")).unwrap();
+        std::fs::write(root.join("boards/bd/doc.loro"), b"doc").unwrap();
+    }
+
+    #[test]
+    fn a_complete_blob_is_reused_without_rewriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CountingStore::new(dir.path().to_owned());
+        let (a, b) = (png(1), png(2));
+        let mut resolved = ref_core::drop::resolve_drop(
+            payload(vec![DropFile { name: "a.png".into(), bytes: a.clone() }, DropFile { name: "b.png".into(), bytes: b }]),
+            1 << 20,
+        );
+        let media = resolved.take_media();
+        // `a` is already stored (a retry of the same drop, or a desktop worker that won the race).
+        let a_path = library::blob_path(Some("bd"), &media[0].1.hash).unwrap();
+        store.write(&a_path, &a).unwrap();
+
+        let prepared = prepare_drop(&store, "bd", media);
+        assert!(prepared.errors.is_empty() && prepared.failed.is_empty());
+        assert_eq!(store.publishes.get(), 2, "the store decides reuse for every file");
+        assert_eq!(store.writes.get(), 1, "only the file that was missing is written");
+        assert_eq!(prepared.primed.len(), 2);
+        // Each stored file takes the slot its raw bytes held, so the drop's order is unchanged.
+        assert_eq!(
+            resolved.entries.iter().map(|e| match e { ResolvedEntry::MediaPrimed { name, .. } => name.as_str(), _ => "" }).collect::<Vec<_>>(),
+            ["a.png", "b.png"],
+        );
+        assert_eq!(store.read(&a_path).unwrap(), a);
+        assert_eq!(prepared.primed[0].size, a.len() as u64);
+    }
+
+    #[test]
+    fn a_truncated_blob_is_repaired_before_it_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CountingStore::new(dir.path().to_owned());
+        let bytes = png(7);
+        let mut resolved = ref_core::drop::resolve_drop(
+            payload(vec![DropFile { name: "a.png".into(), bytes: bytes.clone() }]),
+            1 << 20,
+        );
+        let media = resolved.take_media();
+        // A first copy ran out of space: the path exists but holds half the file.
+        let path = library::blob_path(Some("bd"), &media[0].1.hash).unwrap();
+        store.write(&path, &bytes[..bytes.len() / 2]).unwrap();
+
+        let prepared = prepare_drop(&store, "bd", media);
+        assert!(prepared.errors.is_empty());
+        assert_eq!(store.writes.get(), 1, "the partial file is replaced");
+        assert_eq!(store.read(&path).unwrap(), bytes);
+        assert_eq!(store.size(&path), Some(bytes.len() as u64));
+    }
+
+    #[test]
+    fn prepare_drop_primes_the_perceptual_hash_of_images() {
+        let dir = tempfile::tempdir().unwrap();
+        board_folder(dir.path());
+        let store = CountingStore::new(dir.path().to_owned());
+        let bytes = png(9);
+        let mut resolved = ref_core::drop::resolve_drop(
+            payload(vec![DropFile { name: "a.png".into(), bytes: bytes.clone() }]),
+            1 << 20,
+        );
+        let media = resolved.take_media();
+        let prepared = prepare_drop(&store, "bd", media);
+        assert_eq!(prepared.primed[0].dhash, ref_core::dedup::dhash_from_bytes(&bytes));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_stored_is_reported_and_its_entry_dropped() {
+        struct RefusingStore;
+        impl Store for RefusingStore {
+            fn read(&self, _: &str) -> Option<Vec<u8>> { None }
+            fn write(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::Error::other("disk full"))
+            }
+            fn publish_blob(&self, _: &str, _: &[u8]) -> std::io::Result<bool> {
+                Err(std::io::Error::other("disk full"))
+            }
+        }
+        let mut resolved = ref_core::drop::resolve_drop(
+            payload(vec![DropFile { name: "a.png".into(), bytes: png(4) }]),
+            1 << 20,
+        );
+        let prepared = prepare_drop(&RefusingStore, "bd", resolved.take_media());
+        assert_eq!(prepared.failed, [0], "the caller drops this entry before applying the drop");
+        assert_eq!(prepared.errors.len(), 1);
+        assert!(prepared.errors[0].contains("disk full"), "{:?}", prepared.errors);
+        assert!(prepared.primed.is_empty());
+    }
+
+    /// Measurement, not a check: UI-thread time of a 10-image drop, old path vs prepared path.
+    /// `cargo test --release ... drop_ui_thread_time -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn drop_ui_thread_time_before_and_after() {
+        use ref_core::{Core, Event};
+        let noisy = |seed: u32| {
+            let (w, h) = (1600u32, 1200u32);
+            let mut s = seed.wrapping_mul(2654435761).max(1);
+            let pixels: Vec<u8> = (0..w * h * 4)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    (s >> 24) as u8
+                })
+                .collect();
+            let mut out = Vec::new();
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fast);
+            enc.write_header().unwrap().write_image_data(&pixels).unwrap();
+            out
+        };
+        let new_core = || {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FileStore::with_root(dir.path().to_owned());
+            let mut core = Core::new(Box::new(store), 1);
+            ref_core::fixtures::open_board(&mut core);
+            (dir, core)
+        };
+        let state = |core: &Core| core.ui_state(false, false);
+
+        // Both payloads are built before either timer starts, so the second run is not charged with
+        // copying ten encoded images.
+        let files: Vec<DropFile> = (1..=10).map(|n| DropFile { name: format!("{n}.png"), bytes: noisy(n) }).collect();
+        let prepared_files = files.clone();
+
+        let (_d1, mut before) = new_core();
+        let st = state(&before);
+        let t = std::time::Instant::now();
+        let _ = before.dispatch(Event::Drop(payload(files)), &st);
+        let before_ms = t.elapsed().as_secs_f64() * 1e3;
+
+        let (d2, mut after) = new_core();
+        let board = after.board_id().unwrap().to_owned();
+        let store = FileStore::with_root(d2.path().to_owned());
+        let mut resolved = ref_core::drop::resolve_drop(payload(prepared_files), 1 << 30);
+        let media = resolved.take_media();
+        let prepared = prepare_drop(&store, &board, media);
+        let st = state(&after);
+        let t = std::time::Instant::now();
+        for m in prepared.primed {
+            after.prime_media(m);
+        }
+        let _ = after.dispatch(
+            Event::DropResolved(ref_core::drop::ResolvedDrop { board: Some(board), ..resolved }),
+            &st,
+        );
+        let after_ms = t.elapsed().as_secs_f64() * 1e3;
+        println!("UI thread, 10 x 1600x1200 PNG: before {before_ms:.1} ms, after {after_ms:.1} ms");
+    }
+
+    #[test]
+    fn prepare_fetched_stores_media_and_skips_other_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        board_folder(dir.path());
+        let store = FileStore::with_root(dir.path().to_owned());
+        let bytes = png(3);
+        let prepared = prepare_fetched(&store, "bd", &bytes).unwrap();
+        assert_eq!(prepared.hash, blake3::hash(&bytes).to_hex().to_string());
+        assert_eq!(prepared.media.dhash, ref_core::dedup::dhash_from_bytes(&bytes));
+        assert!(store.exists(&library::blob_path(Some("bd"), &prepared.hash).unwrap()));
+        assert!(prepare_fetched(&store, "bd", b"<html>not media</html>").is_none());
+    }
+}

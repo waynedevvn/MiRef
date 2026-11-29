@@ -1,0 +1,2552 @@
+/* MiRef Web Panel Host & Studio Widget Styles
+ * Covers desktop (>= 1024px), tablet (600px..1023px), phone (< 600px),
+ * safe-area padding, touch 44px hit targets, and no-tooltip-on-touch. */
+
+.miref-panels {
+  position: fixed;
+  top: var(--vv-top, 0px);
+  left: var(--vv-left, 0px);
+  width: var(--vv-w, 100%);
+  height: var(--vv-h, 100%);
+  pointer-events: none;
+  z-index: 20;
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: 1.4;
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.miref-safe-probe {
+  position: absolute;
+  inset: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
+  pointer-events: none;
+  visibility: hidden;
+}
+
+.miref-panels *,
+.miref-panels *::before,
+.miref-panels *::after {
+  box-sizing: border-box;
+}
+
+.miref-panels button,
+.miref-panels input {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+/* ==========================================================================
+ * Layout primitives
+ * ========================================================================== */
+
+.miref-stack {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.miref-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  min-width: 0;
+}
+
+.miref-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.miref-group-title {
+  margin: 0;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.01em;
+}
+
+/* ==========================================================================
+ * Floating islands
+ * ========================================================================== */
+
+.miref-island {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 4px;
+  border-radius: var(--r-md);
+  background: var(--island-quiet-bg, var(--island-bg));
+  border: 1px solid var(--island-quiet-line, var(--line));
+  box-shadow: var(--spec-top), var(--shadow-island);
+  backdrop-filter: blur(22px) saturate(120%);
+  -webkit-backdrop-filter: blur(22px) saturate(120%);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.miref-island.is-solid {
+  background: var(--island-solid-float, var(--island-solid));
+  border-color: var(--line);
+}
+
+/* ==========================================================================
+ * Icons (monochrome currentColor SVGs via mask-image)
+ * ========================================================================== */
+
+.miref-icon {
+  display: inline-block;
+  width: var(--icon-size, 15px);
+  height: var(--icon-size, 15px);
+  flex: none;
+  background-color: currentColor;
+  -webkit-mask-image: var(--icon-url);
+  mask-image: var(--icon-url);
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+}
+
+.miref-icon.is-sm {
+  --icon-size: 13px;
+}
+
+.miref-icon.is-xs {
+  --icon-size: 11px;
+}
+
+/* ==========================================================================
+ * Brand
+ * ========================================================================== */
+
+.miref-brand {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.miref-brand-mark {
+  width: 24px;
+  height: 24px;
+  margin-right: 2px;
+}
+
+.miref-brand-wordmark {
+  height: 30px;
+  width: auto;
+}
+
+/* ==========================================================================
+ * Divider
+ * ========================================================================== */
+
+.miref-divider {
+  flex: none;
+  background: var(--line);
+}
+
+.miref-divider.is-vertical {
+  width: 1px;
+  height: 16px;
+  margin: 0 4px;
+}
+
+.miref-divider.is-horizontal {
+  width: 100%;
+  height: 1px;
+  margin: 4px 0;
+}
+
+/* ==========================================================================
+ * Text & TextStyled
+ * ========================================================================== */
+
+.miref-text {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--ink-strong);
+  min-width: 0;
+  white-space: pre-line;
+}
+
+.miref-text.tone-muted {
+  color: var(--muted);
+}
+
+.miref-text.tone-error {
+  color: var(--danger);
+}
+
+.miref-text.style-captionWrap {
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  color: var(--subtle);
+  flex: 1;
+}
+
+.miref-text.style-tabularValue {
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+ * Buttons (Button, ActionButton, IconButton)
+ * ========================================================================== */
+
+.miref-btn {
+  pointer-events: auto;
+  position: relative;
+  height: var(--ctl-h);
+  padding: 0 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: none;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.miref-btn:hover:not(:disabled) {
+  background: var(--island-raised);
+  color: var(--ink-strong);
+}
+
+.miref-btn:active:not(:disabled) {
+  opacity: var(--opacity-pressed);
+}
+
+.miref-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.miref-btn:disabled {
+  opacity: var(--opacity-disabled);
+  cursor: default;
+}
+
+.miref-btn.is-selected {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.miref-btn.is-danger {
+  color: var(--danger);
+}
+
+.miref-btn.is-danger:hover:not(:disabled) {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.miref-btn.kind-ghost {
+  color: var(--muted);
+}
+
+.miref-btn.kind-ghost:hover:not(:disabled) {
+  background: var(--island-raised);
+  color: var(--ink-strong);
+}
+
+.miref-btn.kind-surface {
+  background: var(--island-raised);
+  border-color: var(--line);
+  color: var(--ink-strong);
+}
+
+.miref-btn.kind-surface:hover:not(:disabled) {
+  background: var(--island-hover);
+  border-color: var(--line-strong);
+}
+
+.miref-btn.kind-gold {
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+}
+
+.miref-btn.kind-gold:hover:not(:disabled) {
+  background: var(--accent-hover);
+  color: var(--accent-ink);
+}
+
+.miref-btn.kind-goldSoft {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.miref-btn.kind-goldSoft:hover:not(:disabled) {
+  background: var(--accent-soft-hover);
+  color: var(--accent);
+}
+
+.miref-btn.kind-dangerQuiet {
+  color: var(--danger);
+}
+
+.miref-btn.kind-dangerQuiet:hover:not(:disabled) {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.miref-btn-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid var(--swatch-border);
+  flex: none;
+}
+
+.miref-btn-shortcut {
+  margin-left: auto;
+  padding-left: 8px;
+}
+
+.miref-menu .miref-btn {
+  width: 100%;
+  height: var(--ctl-sm);
+  padding: 0 9px;
+  border-radius: var(--r-xs);
+  justify-content: flex-start;
+}
+
+.miref-icon-btn {
+  pointer-events: auto;
+  position: relative;
+  width: var(--ctl-h);
+  height: var(--ctl-h);
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: none;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.miref-icon-btn:hover:not(:disabled) {
+  background: var(--island-raised);
+  color: var(--ink-strong);
+}
+
+.miref-icon-btn:active:not(:disabled) {
+  opacity: var(--opacity-pressed);
+}
+
+.miref-icon-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.miref-icon-btn.is-selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent-border);
+}
+
+.miref-icon-btn:disabled {
+  opacity: var(--opacity-disabled);
+  cursor: default;
+}
+
+/* Line popover: Preview-style full-width stroke rows (the core sends the expanded geometry). */
+.miref-stroke-row {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-strong);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.miref-stroke-preview {
+  flex: none;
+  display: block;
+  overflow: visible;
+}
+
+.miref-stroke-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+  color: var(--ink-strong);
+}
+
+.miref-stroke-value {
+  flex: none;
+  min-width: 36px;
+  text-align: right;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.miref-stroke-check {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+}
+
+.miref-stroke-row:hover:not(:disabled) {
+  background: var(--island-raised);
+}
+
+.miref-stroke-row.is-selected {
+  background: var(--accent-soft);
+}
+
+.miref-stroke-row.is-selected:hover:not(:disabled) {
+  background: var(--accent-soft-hover);
+}
+
+.miref-stroke-row:active:not(:disabled) {
+  opacity: var(--opacity-pressed);
+}
+
+.miref-stroke-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.miref-stroke-row:disabled {
+  opacity: var(--opacity-disabled);
+  cursor: default;
+}
+
+/* Toolbar line trigger: live stroke preview + current width + arrow glyph. */
+.miref-stroke-btn {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-strong);
+  cursor: pointer;
+  flex: none;
+  white-space: nowrap;
+}
+
+.miref-stroke-btn:hover:not(:disabled) {
+  background: var(--island-raised);
+  border-color: var(--line-strong);
+}
+
+.miref-stroke-btn.is-selected {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.miref-stroke-btn-value {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--ink-strong);
+}
+
+.miref-stroke-btn-arrow {
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.miref-stroke-btn:focus-visible,
+.miref-swatch-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.miref-stroke-btn:disabled,
+.miref-swatch-btn:disabled {
+  opacity: var(--opacity-disabled);
+  cursor: default;
+}
+
+/* Toolbar colour trigger: the swatch only, no hex text. */
+.miref-swatch-btn {
+  pointer-events: auto;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  cursor: pointer;
+}
+
+.miref-swatch-btn:hover:not(:disabled) {
+  background: var(--island-raised);
+  border-color: var(--line-strong);
+}
+
+.miref-swatch-btn.is-selected {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.miref-swatch-btn-chip {
+  width: 18px;
+  height: 18px;
+  border-radius: 3px;
+  border: 1px solid var(--swatch-border);
+  flex: none;
+}
+
+.miref-swatch-btn-chip.is-none {
+  background-image: conic-gradient(
+    var(--line-strong) 25%,
+    var(--well-bg) 0 50%,
+    var(--line-strong) 0 75%,
+    var(--well-bg) 0
+  );
+  background-size: 8px 8px;
+}
+
+/* One toolbar row: 32 px controls, matching the other bars. */
+.miref-toolbar-row > .miref-btn,
+.miref-toolbar-row > .miref-tooltip-anchor > .miref-icon-btn,
+.miref-toolbar-row > .miref-popover > .miref-tooltip-anchor > .miref-icon-btn,
+.miref-toolbar-row > .miref-popover > .miref-stroke-btn,
+.miref-toolbar-row > .miref-popover > .miref-swatch-btn,
+.miref-toolbar-row > .miref-segmented,
+.miref-toolbar-row > .miref-stepper {
+  height: 32px;
+}
+
+.miref-toolbar-row > .miref-tooltip-anchor > .miref-icon-btn,
+.miref-toolbar-row > .miref-popover > .miref-tooltip-anchor > .miref-icon-btn {
+  width: 32px;
+}
+
+.miref-toolbar-row > .miref-segmented {
+  padding: 2px;
+}
+
+.miref-toolbar-row > .miref-segmented .miref-segmented-opt {
+  min-height: 0;
+  height: 28px;
+}
+
+.miref-toolbar-row > .miref-stepper {
+  padding: 2px;
+}
+
+.miref-toolbar-row > .miref-stepper > .miref-icon-btn {
+  width: 28px;
+  height: 28px;
+}
+
+[data-node-id="sel:line:popover"] > .miref-popover-surface {
+  width: var(--line-popover-w, 260px);
+  min-width: 0;
+  padding: 12px;
+}
+
+[data-node-id="sel:line:shadow"] {
+  min-height: 32px;
+  padding: 0 12px;
+}
+
+[data-node-id$=":adjust:popover"] > .miref-popover-surface {
+  width: 296px;
+  min-width: 0;
+  padding: 12px;
+}
+
+[data-node-id$=":adjust:controls"] .miref-slider-row {
+  width: 100%;
+  min-width: 0;
+  padding-right: calc(var(--ctl-h) + 6px);
+}
+
+[data-node-id$=":adjust:controls"] .miref-slider-label {
+  flex: 0 0 85px;
+  white-space: normal;
+  text-align: right;
+}
+
+[data-node-id$=":adjust:controls"] .miref-slider-control {
+  min-width: 0;
+}
+
+[data-node-id$=":adjust:controls"] .miref-slider-control:has(input:focus-visible) {
+  outline: 1px solid var(--accent);
+  border-radius: 3px;
+}
+
+[data-node-id$=":adjust:controls"] .miref-slider-fill {
+  background: #8f969a;
+}
+
+[data-node-id$=":adjust:controls"] .miref-slider-thumb {
+  width: 9px;
+  height: 17px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: #e3e5e6;
+}
+
+[data-node-id$=":adjust:white-balance"] .miref-slider-row {
+  flex: 1;
+  padding-right: 0;
+}
+
+[data-node-id$=":adjust:auto"],
+[data-node-id$=":adjust:reset"] {
+  align-self: center;
+  min-width: 120px;
+}
+
+/* ==========================================================================
+ * Field
+ * ========================================================================== */
+
+.miref-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.miref-field-label {
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.miref-input {
+  pointer-events: auto;
+  height: var(--ctl-h);
+  padding: 0 11px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--well-bg);
+  color: var(--ink-strong);
+  font-size: var(--text-sm);
+  outline: none;
+  min-width: 0;
+  width: 100%;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.miref-island .miref-input {
+  background: transparent;
+  border-color: transparent;
+  font-weight: 600;
+  width: 160px;
+  padding: 0 8px;
+}
+
+.miref-island .miref-input:hover:not(:disabled) {
+  background: var(--island-raised);
+}
+
+.miref-island .miref-input:focus:not(:disabled) {
+  background: var(--well-bg);
+  border-color: var(--accent);
+}
+
+.miref-input::placeholder {
+  color: var(--subtle);
+}
+
+.miref-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-focus-ring);
+}
+
+.miref-input:disabled {
+  opacity: 0.72;
+  cursor: default;
+}
+
+.miref-field-error {
+  font-size: var(--text-xs);
+  color: var(--danger);
+}
+
+/* ==========================================================================
+ * Avatar & AvatarStack
+ * ========================================================================== */
+
+.miref-avatar-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.miref-avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--avatar-ink);
+  flex: none;
+}
+
+.miref-avatar.is-overflow {
+  background: var(--island-raised);
+  color: var(--ink-strong);
+}
+
+.miref-avatar.is-medium {
+  width: 30px;
+  height: 30px;
+  font-size: 11px;
+}
+
+.miref-presence-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 7.5px;
+  height: 7.5px;
+  border-radius: 50%;
+  background: var(--presence-offline);
+  box-shadow: 0 0 0 2px var(--presence-ring);
+}
+
+.miref-presence-dot.is-online {
+  background: var(--live);
+}
+
+.miref-avatar-stack {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 3px;
+}
+
+.miref-avatar-stack-btn {
+  pointer-events: auto;
+  position: relative;
+  padding: 0;
+  margin-left: -6px;
+  border: 0;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  border-radius: 50%;
+}
+
+.miref-avatar-stack-btn:first-child {
+  margin-left: 0;
+}
+
+.miref-avatar-stack-btn .miref-avatar {
+  box-shadow: 0 0 0 1.5px var(--island-solid);
+}
+
+.miref-avatar-stack-btn.is-active .miref-avatar {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.miref-avatar-stack-static {
+  margin-left: -6px;
+  display: inline-flex;
+}
+
+.miref-avatar-stack-static:first-child {
+  margin-left: 0;
+}
+
+.miref-avatar-stack-static .miref-avatar {
+  box-shadow: 0 0 0 1.5px var(--island-solid);
+}
+
+/* ==========================================================================
+ * Badge
+ * ========================================================================== */
+
+.miref-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 20px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  flex: none;
+  background: var(--island-raised);
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+
+.miref-badge.is-icon-only {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: var(--r-sm);
+}
+
+.miref-badge.tone-gold {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.miref-badge.tone-live {
+  background: var(--live-soft);
+  border-color: var(--live-border);
+  color: var(--live);
+}
+
+.miref-badge.tone-warn {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.miref-badge.tone-danger {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.miref-badge-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  flex: none;
+  background: currentColor;
+}
+
+/* ==========================================================================
+ * Slider
+ * ========================================================================== */
+
+.miref-slider-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 84px;
+}
+
+.miref-slider-label {
+  font-size: var(--text-xs);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.miref-slider-control {
+  pointer-events: auto;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 1;
+  min-width: 72px;
+  height: var(--ctl-h);
+  cursor: pointer;
+  touch-action: none;
+}
+
+.miref-slider-control.is-disabled {
+  opacity: var(--opacity-disabled);
+  cursor: default;
+}
+
+.miref-slider-track {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  border-radius: var(--r-pill);
+  background: var(--slider-track-bg);
+  pointer-events: none;
+}
+
+.miref-slider-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+}
+
+.miref-slider-thumb {
+  position: absolute;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--ink-strong);
+  border: 2px solid var(--accent);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  transform: translate(-50%, -50%);
+}
+
+.miref-slider-native {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+  /* Keyboard and screen readers only: pointer input goes to the track, so a click emits one value, not two. */
+  pointer-events: none;
+}
+
+.miref-slider-display {
+  min-width: 44px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+/* ==========================================================================
+ * Tabs
+ * ========================================================================== */
+
+.miref-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.miref-tabs.style-panel {
+  padding: 2px;
+  border-radius: var(--r-sm);
+  background: var(--well-bg);
+  border: 1px solid var(--line-soft);
+}
+
+.miref-tabs.style-sidebar {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+}
+
+.miref-tab {
+  pointer-events: auto;
+  height: var(--ctl-sm);
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: none;
+}
+
+.miref-tab:hover {
+  background: var(--island-raised);
+  color: var(--ink-strong);
+}
+
+.miref-tab.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.miref-tabs.style-panel .miref-tab.is-active {
+  background: var(--island-raised);
+  border-color: var(--line);
+  color: var(--ink-strong);
+}
+
+/* ==========================================================================
+ * Kbd
+ * ========================================================================== */
+
+.miref-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+  flex: none;
+}
+
+.miref-kbd.is-boxed {
+  min-width: 22px;
+  height: 21px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--kbd-box-bg);
+  border: 1px solid var(--line);
+}
+
+/* ==========================================================================
+ * Stepper
+ * ========================================================================== */
+
+.miref-stepper {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r-sm);
+  background: var(--well-bg);
+  border: 1px solid var(--line);
+}
+
+.miref-stepper-val {
+  min-width: 34px;
+  text-align: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-strong);
+}
+
+/* ==========================================================================
+ * Tooltip
+ * ========================================================================== */
+
+.miref-tooltip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: var(--r-sm);
+  background: var(--island-solid);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-popover);
+  color: var(--ink-strong);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 60;
+}
+
+.miref-tooltip-anchor {
+  position: relative;
+  display: inline-flex;
+}
+
+.miref-tooltip-floating {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 6px);
+  transform: translateX(-50%);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 100ms ease;
+}
+
+.miref-tooltip-anchor:hover > .miref-tooltip-floating,
+.miref-tooltip-anchor:focus-within > .miref-tooltip-floating {
+  opacity: 1;
+  visibility: visible;
+}
+
+/* Suppress tooltips on touch devices */
+.miref-panels[data-touch="true"] .miref-tooltip,
+.miref-panels[data-touch="true"] .miref-tooltip-floating {
+  display: none !important;
+}
+
+@media (pointer: coarse) {
+  .miref-tooltip-floating {
+    display: none !important;
+  }
+}
+
+/* ==========================================================================
+ * Popover & Menu
+ * ========================================================================== */
+
+.miref-popover {
+  position: relative;
+  display: inline-flex;
+  pointer-events: auto;
+}
+
+.miref-popover-surface {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 196px;
+  padding: 5px;
+  border-radius: var(--r-md);
+  background: var(--menu-bg);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--spec-top), var(--shadow-popover);
+  z-index: 50;
+}
+
+.miref-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 180px;
+}
+
+/* The grouped dock slots (Select, Shapes, Draw, Sticker) are icon-only palettes (Preview-style): two columns,
+   names and shortcuts live in the tooltips. */
+[data-node-id="dock:select:grid"],
+[data-node-id="dock:shapes:grid"],
+[data-node-id="dock:draw:grid"],
+[data-node-id="dock:sticker:grid"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  justify-items: center;
+  gap: 6px;
+}
+
+/* The phone More sheet is wider, so its reactions section makes a 3×3 block instead. */
+[data-node-id="dock:stickers:grid"] {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  justify-items: center;
+  gap: 6px;
+}
+
+/* Desktop: the compact Preview palette — 36 px tiles, 20 px icons, 4 px gaps, 8 px padding and a 92 px
+   content box (94 px with the 1 px border), centred above the dock slot by computePopoverPlacement.
+   Phones and touch desktops keep the roomier sheet / 44 px targets. */
+:is(
+  .miref-panels:not([data-phone="true"]):not([data-touch="true"]) [data-node-id="dock:select"],
+  .miref-panels:not([data-phone="true"]):not([data-touch="true"]) [data-node-id="dock:shapes"],
+  .miref-panels:not([data-phone="true"]):not([data-touch="true"]) [data-node-id="dock:draw"],
+  .miref-panels:not([data-phone="true"]):not([data-touch="true"]) [data-node-id="dock:sticker"]
+) > .miref-popover-surface {
+  width: 94px;
+  min-width: 0;
+  padding: 8px;
+}
+
+.miref-panels:not([data-phone="true"]):not([data-touch="true"]) .miref-popover-surface :is([data-node-id="dock:select:grid"], [data-node-id="dock:shapes:grid"], [data-node-id="dock:draw:grid"], [data-node-id="dock:sticker:grid"]) {
+  grid-template-columns: repeat(2, 36px);
+  justify-content: center;
+  gap: 4px;
+}
+
+.miref-panels:not([data-phone="true"]):not([data-touch="true"]) .miref-popover-surface :is([data-node-id="dock:select:grid"], [data-node-id="dock:shapes:grid"], [data-node-id="dock:draw:grid"], [data-node-id="dock:sticker:grid"]) .miref-icon-btn {
+  width: 36px;
+  height: 36px;
+}
+
+.miref-panels:not([data-phone="true"]):not([data-touch="true"]) .miref-popover-surface :is([data-node-id="dock:select:grid"], [data-node-id="dock:shapes:grid"], [data-node-id="dock:draw:grid"], [data-node-id="dock:sticker:grid"]) .miref-icon {
+  --icon-size: 20px;
+}
+
+/* ==========================================================================
+ * Toast
+ * ========================================================================== */
+
+.miref-toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  padding: 11px 11px 11px 14px;
+  border-radius: var(--r-md);
+  background: var(--island-solid);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--spec-top), var(--shadow-popover);
+}
+
+.miref-toast.tone-warn {
+  border-color: var(--warn-border);
+}
+
+.miref-toast.tone-error {
+  border-color: var(--danger-border);
+}
+
+.miref-toast-ico {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--r-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.miref-toast.tone-notice .miref-toast-ico {
+  background: var(--live-soft);
+  color: var(--live);
+}
+
+.miref-toast.tone-warn .miref-toast-ico {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.miref-toast.tone-error .miref-toast-ico {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.miref-toast-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.miref-toast-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink-strong);
+  line-height: 1.3;
+}
+
+.miref-toast-body {
+  font-size: var(--text-xs);
+  color: var(--muted);
+  line-height: 1.38;
+}
+
+.miref-toast-close {
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: none;
+}
+
+.miref-toast-close:hover {
+  background: var(--island-raised);
+  color: var(--ink-strong);
+}
+
+/* ==========================================================================
+ * Dialog
+ * ========================================================================== */
+
+.miref-dialog-backdrop {
+  pointer-events: auto;
+  position: fixed;
+  top: var(--vv-top, 0px);
+  left: var(--vv-left, 0px);
+  width: var(--vv-w, 100%);
+  height: var(--vv-h, 100%);
+  padding:
+    calc(16px + var(--safe-top))
+    calc(16px + var(--safe-right))
+    calc(16px + var(--safe-bottom))
+    calc(16px + var(--safe-left));
+  background: var(--scrim);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 40;
+}
+
+.miref-dialog {
+  width: min(460px, 100%);
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-lg);
+  background: var(--island-solid);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--spec-top), var(--shadow-dialog);
+  overflow: hidden;
+}
+
+.miref-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px 12px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.miref-dialog-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  color: var(--ink-strong);
+  min-width: 0;
+}
+
+.miref-dialog-body {
+  padding: 16px 20px 20px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* ==========================================================================
+ * Custom widgets: Minimap, SlideDot, SlideCountdown
+ * ========================================================================== */
+
+.miref-minimap {
+  pointer-events: auto;
+  position: relative;
+  border-radius: var(--r-md);
+  background: var(--island-quiet-bg, var(--island-bg));
+  border: 1px solid var(--island-quiet-line, var(--line));
+  box-shadow: var(--spec-top), var(--shadow-island);
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+}
+
+.miref-minimap.is-dragging {
+  cursor: grabbing;
+}
+
+.miref-minimap svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.miref-slide-dot {
+  pointer-events: auto;
+  border: 0;
+  padding: 6px 2px;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: none;
+}
+
+.miref-slide-dot-pill {
+  display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-pill);
+  background: var(--line-strong);
+  transition: width 140ms ease, background-color 140ms ease;
+}
+
+.miref-slide-dot.is-active .miref-slide-dot-pill {
+  width: 16px;
+  background: var(--accent);
+}
+
+.miref-slide-countdown {
+  position: absolute;
+  left: 0;
+  bottom: var(--safe-bottom);
+  height: 2px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 30;
+}
+
+/* ==========================================================================
+ * Panel slot positioning — Desktop (>= 1024px) & Tablet (600..1023px)
+ * ========================================================================== */
+
+.miref-slot-topbar-left {
+  position: absolute;
+  top: calc(12px + var(--safe-top));
+  left: calc(14px + var(--safe-left));
+  max-width: calc(55% - 20px - var(--safe-left));
+  z-index: 25;
+}
+
+.miref-slot-topbar-right {
+  position: absolute;
+  top: calc(12px + var(--safe-top));
+  right: calc(14px + var(--safe-right));
+  max-width: calc(45% - 20px - var(--safe-right));
+  z-index: 25;
+}
+
+.miref-slot-topbar-following {
+  position: absolute;
+  top: calc(54px + var(--safe-top));
+  right: calc(14px + var(--safe-right));
+  z-index: 25;
+}
+
+.miref-slot-pages {
+  position: absolute;
+  bottom: calc(14px + var(--safe-bottom));
+  left: calc(14px + var(--safe-left));
+  max-width: calc(50% - 24px - var(--safe-left));
+  z-index: 24;
+}
+
+.miref-slot-bottom-right {
+  position: absolute;
+  bottom: calc(14px + var(--safe-bottom));
+  right: calc(14px + var(--safe-right));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  max-width: calc(100% - 28px - var(--safe-left) - var(--safe-right));
+  z-index: 24;
+}
+
+.miref-slot-player {
+  position: absolute;
+  bottom: calc(64px + var(--safe-bottom));
+  left: calc(14px + var(--safe-left));
+  right: calc(14px + var(--safe-right));
+  display: flex;
+  justify-content: center;
+  z-index: 26;
+}
+
+.miref-slot-slideshow-exit {
+  position: absolute;
+  top: calc(18px + var(--safe-top));
+  right: calc(18px + var(--safe-right));
+  z-index: 28;
+}
+
+.miref-slot-slideshow-prev {
+  position: absolute;
+  top: 50%;
+  left: calc(26px + var(--safe-left));
+  transform: translateY(-50%);
+  z-index: 28;
+}
+
+.miref-slot-slideshow-next {
+  position: absolute;
+  top: 50%;
+  right: calc(26px + var(--safe-right));
+  transform: translateY(-50%);
+  z-index: 28;
+}
+
+.miref-slot-slideshow-hud {
+  position: absolute;
+  bottom: calc(22px + var(--safe-bottom));
+  left: calc(14px + var(--safe-left));
+  right: calc(14px + var(--safe-right));
+  display: flex;
+  justify-content: center;
+  z-index: 28;
+}
+
+.miref-slot-toasts-alerts {
+  position: absolute;
+  top: calc(66px + var(--safe-top));
+  left: calc(16px + var(--safe-left));
+  right: calc(16px + var(--safe-right));
+  display: flex;
+  justify-content: center;
+  z-index: 35;
+}
+
+.miref-slot-toasts-stack {
+  position: absolute;
+  right: calc(16px + var(--safe-right));
+  bottom: calc(66px + var(--safe-bottom));
+  width: min(376px, calc(100% - 32px - var(--safe-left) - var(--safe-right)));
+  z-index: 35;
+}
+
+.miref-slot-empty {
+  position: absolute;
+  inset:
+    calc(72px + var(--safe-top))
+    calc(16px + var(--safe-right))
+    calc(72px + var(--safe-bottom))
+    calc(16px + var(--safe-left));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 21;
+}
+
+.miref-slot-overlay {
+  position: absolute;
+  right: calc(16px + var(--safe-right));
+  bottom: calc(16px + var(--safe-bottom));
+  z-index: 28;
+}
+
+.miref-slot-empty > * {
+  align-items: center;
+  text-align: center;
+  max-width: 480px;
+}
+
+/* ==========================================================================
+ * Step 2 edit panels — Desktop & Tablet (>= 600px)
+ * ========================================================================== */
+
+.miref-panels {
+  --dock-clearance: 50px;
+}
+
+.miref-panels[data-touch="true"] {
+  --dock-clearance: 62px;
+}
+
+.miref-slot-dock {
+  position: absolute;
+  bottom: calc(14px + var(--safe-bottom));
+  left: calc(14px + var(--safe-left));
+  right: calc(14px + var(--safe-right));
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 25;
+}
+
+.miref-panels[data-dock-stacked="true"] .miref-slot-pages,
+.miref-panels[data-dock-stacked="true"] .miref-slot-bottom-right {
+  bottom: calc(14px + var(--dock-clearance) + 8px + var(--safe-bottom));
+}
+
+.miref-panels[data-dock-stacked="true"] .miref-slot-player {
+  bottom: calc(14px + var(--dock-clearance) + 64px + var(--safe-bottom));
+}
+
+.miref-selection-bar {
+  position: absolute;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 4px;
+  border-radius: var(--r-md);
+  background: var(--island-solid-float, var(--island-solid));
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--spec-top), var(--shadow-popover);
+  max-width: calc(100% - 28px - var(--safe-left) - var(--safe-right));
+  overflow-x: auto;
+  scrollbar-width: none;
+  z-index: 27;
+}
+
+.miref-selection-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.miref-selection-bar [data-node-id="sel:media-name"],
+.miref-selection-bar [data-node-id="sel:count"] {
+  padding: 0 6px;
+  white-space: nowrap;
+  flex: none;
+}
+
+.miref-selection-bar [data-node-id="sel:media-name"] {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.miref-side-panel {
+  position: absolute;
+  pointer-events: auto;
+  top: calc(56px + var(--safe-top));
+  bottom: calc(62px + var(--safe-bottom));
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-md);
+  background: var(--island-solid-float, var(--island-solid));
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--spec-top), var(--shadow-popover);
+  overflow: hidden;
+  z-index: 26;
+}
+
+.miref-panels[data-dock-stacked="true"] .miref-side-panel {
+  bottom: calc(14px + var(--dock-clearance) + 64px + var(--safe-bottom));
+}
+
+.miref-slot-layers {
+  left: calc(14px + var(--safe-left));
+  width: min(282px, calc(100% - 28px - var(--safe-left) - var(--safe-right)));
+}
+
+.miref-panels[data-touch="true"] .miref-slot-layers {
+  width: min(360px, calc(100% - 28px - var(--safe-left) - var(--safe-right)));
+}
+
+.miref-slot-properties {
+  right: calc(14px + var(--safe-right));
+  width: min(304px, calc(100% - 28px - var(--safe-left) - var(--safe-right)));
+}
+
+.miref-panels[data-touch="true"] .miref-slot-properties {
+  width: min(328px, calc(100% - 28px - var(--safe-left) - var(--safe-right)));
+}
+
+.miref-panels[data-has-properties="true"] .miref-panel-minimap {
+  margin-right: 314px;
+}
+
+.miref-panels[data-touch="true"][data-has-properties="true"] .miref-panel-minimap {
+  margin-right: 338px;
+}
+
+.miref-side-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line-soft);
+  flex: none;
+}
+
+.miref-side-panel-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  color: var(--muted);
+}
+
+.miref-side-panel-title {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--ink-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.miref-side-panel-band {
+  padding: 10px 12px;
+  flex: none;
+}
+
+.miref-side-panel-band.is-search {
+  padding-top: 0;
+}
+
+.miref-side-panel-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.miref-side-panel-foot {
+  padding: 9px 14px;
+  border-top: 1px solid var(--line-soft);
+  flex: none;
+}
+
+.miref-layers-list {
+  padding: 0 8px 8px;
+}
+
+.miref-layers-list [data-node-id^="layers:row:"] {
+  width: 100%;
+  gap: 2px;
+}
+
+.miref-layers-list [data-node-id^="layers:row:indent:"] {
+  padding-left: 16px;
+}
+
+.miref-layers-list [data-node-id^="layers:item:"] {
+  flex: 1 1 44px;
+  min-width: 44px;
+  justify-content: flex-start;
+  overflow: hidden;
+  padding: 0 8px;
+}
+
+.miref-layers-list [data-node-id^="layers:item:"] > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.miref-properties-body {
+  padding: 12px 14px 16px;
+}
+
+.miref-properties-body [data-node-id="properties:geometry"] > .miref-field,
+.miref-properties-body [data-node-id="properties:crop:grid"] > .miref-field {
+  flex: 1 1 44px;
+  min-width: 44px;
+}
+
+.miref-properties-body [data-node-id="properties:align-grid"],
+.miref-properties-body [data-node-id="properties:arrange-grid"],
+.miref-properties-body [data-node-id="properties:media-actions"],
+.miref-properties-body [data-node-id="properties:stroke-row"],
+.miref-properties-body [data-node-id="properties:crop:head"] {
+  flex-wrap: wrap;
+}
+
+.miref-properties-body [data-node-id="properties:stroke-row"] {
+  align-items: flex-start;
+}
+
+.miref-properties-body [data-node-id="properties:stroke"] {
+  flex: 1 1 200px;
+}
+
+.miref-properties-body [data-node-id="properties:stroke-width"] {
+  flex: 0 1 96px;
+  min-width: 64px;
+}
+
+.miref-properties-body [data-node-id="properties:crop:head"] {
+  justify-content: space-between;
+}
+
+/* Main menu & context menu surfaces */
+.miref-menu-backdrop {
+  position: absolute;
+  inset: 0;
+  pointer-events: auto;
+  z-index: 38;
+}
+
+/* Only the menu bar is up (no dropdown open): the canvas under the backdrop keeps its pointer events. */
+.miref-menu-backdrop.is-idle {
+  pointer-events: none;
+}
+
+.miref-menu-backdrop.is-idle > .miref-slot-mainmenu-bar {
+  pointer-events: auto;
+}
+
+.miref-menu-surface {
+  position: absolute;
+  pointer-events: auto;
+  padding: 5px;
+  border-radius: var(--r-md);
+  background: var(--menu-bg);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--spec-top), var(--shadow-popover);
+  backdrop-filter: blur(22px) saturate(120%);
+  -webkit-backdrop-filter: blur(22px) saturate(120%);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  max-height: calc(100% - 24px - var(--safe-top) - var(--safe-bottom));
+  max-width: calc(100% - 24px - var(--safe-left) - var(--safe-right));
+}
+
+.miref-slot-mainmenu-bar {
+  position: absolute;
+  top: calc(56px + var(--safe-top));
+  left: calc(14px + var(--safe-left));
+  max-width: calc(100% - 28px - var(--safe-left) - var(--safe-right));
+  pointer-events: auto;
+}
+
+.miref-slot-mainmenu-dropdown {
+  width: min(264px, calc(100% - 28px - var(--safe-left) - var(--safe-right)));
+}
+
+.miref-slot-mainmenu-submenu {
+  width: min(226px, calc(100% - 28px - var(--safe-left) - var(--safe-right)));
+}
+
+.miref-slot-contextmenu {
+  min-width: 236px;
+}
+
+.miref-slot-contextmenu.is-item {
+  min-width: 242px;
+}
+
+.miref-menu [data-node-id="ctx:head"] {
+  padding: 4px 9px 6px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+.miref-menu [data-node-id="ctx:reactions"] {
+  padding: 2px 4px;
+  flex-wrap: wrap;
+}
+
+/* Settings & import dialogs */
+.miref-panel-settings .miref-dialog {
+  width: min(640px, 100%);
+}
+
+.miref-panel-settings [data-node-id="settings:footer"] {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+.miref-panel-settings [data-node-id="settings:library-folder:actions"] {
+  flex-wrap: wrap;
+}
+
+.miref-avatar {
+  overflow: hidden;
+}
+
+.miref-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* Bottom sheets (phone properties & context menu) */
+.miref-sheet-backdrop {
+  position: absolute;
+  inset: 0;
+  background: var(--scrim);
+  pointer-events: auto;
+  z-index: 42;
+}
+
+.miref-sheet {
+  position: absolute;
+  left: calc(8px + var(--safe-left));
+  right: calc(8px + var(--safe-right));
+  bottom: calc(8px + var(--safe-bottom));
+  max-height: calc(100% - 16px - var(--safe-top) - var(--safe-bottom));
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-lg);
+  background: var(--island-solid);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--spec-top), var(--shadow-dialog);
+  overflow: hidden;
+  pointer-events: auto;
+}
+
+.miref-sheet-handle {
+  width: 36px;
+  height: 4px;
+  border-radius: var(--r-pill);
+  background: var(--line-strong);
+  margin: 8px auto 2px;
+  flex: none;
+}
+
+.miref-context-sheet-body {
+  padding: 6px 10px 12px;
+}
+
+.miref-sheet .miref-menu {
+  min-width: 0;
+  width: 100%;
+}
+
+/* ==========================================================================
+ * Tablet (< 1024px)
+ * ========================================================================== */
+
+@media (max-width: 1023px) {
+  .miref-island {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .miref-island::-webkit-scrollbar {
+    display: none;
+  }
+
+  .miref-island .miref-input {
+    width: 120px;
+  }
+}
+
+/* ==========================================================================
+ * Phone (< 600px) — Hide minimap/layers/mainMenu, dock at bottom, selection bar above it
+ * ========================================================================== */
+
+@media (max-width: 599px) {
+  .miref-panel-minimap {
+    display: none !important;
+  }
+
+  .miref-panel-settings [data-node-id="settings:nav"] {
+    flex-direction: row;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+
+  .miref-panel-settings [data-node-id="settings:nav"]::-webkit-scrollbar {
+    display: none;
+  }
+
+  .miref-slot-slideshow-exit {
+    top: calc(8px + var(--safe-top));
+    right: calc(8px + var(--safe-right));
+  }
+
+  .miref-slot-slideshow-prev {
+    left: calc(8px + var(--safe-left));
+  }
+
+  .miref-slot-slideshow-next {
+    right: calc(8px + var(--safe-right));
+  }
+
+  .miref-slot-slideshow-hud {
+    bottom: calc(8px + var(--safe-bottom));
+    left: calc(8px + var(--safe-left));
+    right: calc(8px + var(--safe-right));
+  }
+
+  .miref-island {
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+}
+
+/* ==========================================================================
+ * Slideshow HUD on narrow and touch screens: the counter stays on one line, the file name is cut with an ellipsis
+ * (phones drop it with the dots), and touch screens drop the arrow-key hints.
+ * ========================================================================== */
+
+.miref-slot-slideshow-hud [data-node-id="slideshow:counter"] {
+  white-space: nowrap;
+  flex: none;
+}
+
+.miref-slot-slideshow-hud [data-node-id="slideshow:name"] {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 280px;
+}
+
+.miref-panels[data-touch="true"] .miref-slot-slideshow-hud :is(
+  [data-node-id="slideshow:sep-3"],
+  [data-node-id="slideshow:left-key"],
+  [data-node-id="slideshow:right-key"],
+  [data-node-id="slideshow:move"]
+) {
+  display: none;
+}
+
+@media (max-width: 599px) {
+  .miref-slot-slideshow-hud :is(
+    [data-node-id="slideshow:sep-1"],
+    [data-node-id="slideshow:name"],
+    [data-node-id="slideshow:sep-2"],
+    [data-node-id="slideshow:dots"],
+    [data-node-id="slideshow:sep-3"],
+    [data-node-id="slideshow:left-key"],
+    [data-node-id="slideshow:right-key"],
+    [data-node-id="slideshow:move"]
+  ) {
+    display: none;
+  }
+}
+
+/* ==========================================================================
+ * Touch targets (>= 44px on touch devices)
+ * ========================================================================== */
+
+.miref-panels[data-touch="true"] .miref-btn,
+.miref-panels[data-touch="true"] .miref-icon-btn,
+.miref-panels[data-touch="true"] .miref-tab,
+.miref-panels[data-touch="true"] .miref-toast-close,
+.miref-panels[data-touch="true"] .miref-avatar-stack-btn,
+.miref-panels[data-touch="true"] .miref-slide-dot,
+.miref-panels[data-touch="true"] .miref-input,
+.miref-panels[data-touch="true"] .miref-slider-control,
+.miref-panels[data-touch="true"] .miref-swatch-btn,
+.miref-panels[data-touch="true"] .miref-stroke-btn {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.miref-panels[data-touch="true"] .miref-icon-btn,
+.miref-panels[data-touch="true"] .miref-toast-close,
+.miref-panels[data-touch="true"] .miref-avatar-stack-btn,
+.miref-panels[data-touch="true"] .miref-slide-dot {
+  width: 44px;
+  height: 44px;
+}
+
+.miref-panels[data-touch="true"] .miref-btn,
+.miref-panels[data-touch="true"] .miref-tab,
+.miref-panels[data-touch="true"] .miref-input {
+  height: 44px;
+}
+
+@media (pointer: coarse) {
+  .miref-btn,
+  .miref-icon-btn,
+  .miref-tab,
+  .miref-toast-close,
+  .miref-avatar-stack-btn,
+  .miref-slide-dot,
+  .miref-input,
+  .miref-slider-control {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .miref-icon-btn,
+  .miref-toast-close,
+  .miref-avatar-stack-btn,
+  .miref-slide-dot {
+    width: 44px;
+    height: 44px;
+  }
+
+  .miref-btn,
+  .miref-tab,
+  .miref-input {
+    height: 44px;
+  }
+}
+
+/* ==========================================================================
+ * Phone layout (spec 2026-11-22): `data-phone` follows the shell's phone rule (narrower than 600 px, or a phone on
+ * its side), the same rule that switches the core to its compact panels. One top bar row; at the bottom a control
+ * row (page chip, undo/redo, zoom chip) over one tool bar, or all on one line on a phone on its side.
+ * ========================================================================== */
+
+.miref-panels[data-phone="true"] {
+  /* Tight on purpose: the board keeps at least 75 % of an upright phone (spec goal 1), 44 px targets inside. */
+  --phone-gap: 6px;
+  --phone-top-h: 46px;
+  --phone-bar-h: 52px;
+  --phone-chip-h: 44px;
+  /* Height of the bottom chrome, for toasts and the media player above it. */
+  --phone-bottom: calc(var(--phone-gap) + var(--phone-chip-h) + var(--phone-gap));
+}
+
+.miref-panels[data-phone="true"][data-has-dock="true"] {
+  --phone-bottom: calc(var(--phone-gap) + var(--phone-bar-h) + var(--phone-gap) + var(--phone-chip-h) + var(--phone-gap));
+}
+
+.miref-panels[data-phone-landscape="true"][data-has-dock="true"] {
+  --phone-bottom: calc(var(--phone-gap) + var(--phone-bar-h) + var(--phone-gap));
+}
+
+.miref-panels[data-phone="true"] .miref-panel-minimap {
+  display: none !important;
+}
+
+/* Top bar: one row, title cut with an ellipsis, a save dot, faces and More. */
+.miref-panels[data-phone="true"] .miref-topbar-phone {
+  position: absolute;
+  top: calc(var(--phone-gap) + var(--safe-top));
+  left: calc(var(--phone-gap) + var(--safe-left));
+  right: calc(var(--phone-gap) + var(--safe-right));
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+  z-index: 25;
+}
+
+.miref-topbar-phone .miref-slot-topbar-left,
+.miref-topbar-phone .miref-slot-topbar-right,
+.miref-topbar-phone .miref-slot-topbar-following {
+  position: static;
+  max-width: none;
+  min-width: 0;
+}
+
+.miref-topbar-phone .miref-slot-topbar-following {
+  grid-column: 1 / -1;
+  justify-self: end;
+}
+
+.miref-topbar-phone .miref-slot-topbar-left {
+  justify-self: start;
+  max-width: 100%;
+}
+
+.miref-topbar-phone .miref-slot-topbar-left > .miref-island,
+.miref-topbar-phone .miref-slot-topbar-right > .miref-island {
+  display: flex;
+  height: var(--phone-top-h);
+  padding: 0 2px;
+  gap: 0;
+  overflow: visible;
+}
+
+.miref-topbar-phone .miref-slot-topbar-left > .miref-island {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.miref-topbar-phone [data-node-id="topbar:title"] {
+  flex: 0 1 auto;
+  min-width: 48px;
+}
+
+.miref-topbar-phone [data-node-id="topbar:title"] .miref-input {
+  width: 100%;
+  max-width: 220px;
+  padding: 0 4px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.miref-topbar-phone [data-node-id="topbar:title"] .miref-input:focus {
+  text-overflow: clip;
+}
+
+.miref-icon-btn.has-art .miref-brand-mark {
+  width: 28px;
+  height: 28px;
+}
+
+/* The save state is a dot; the badge text stays for screen readers. */
+.miref-topbar-phone .miref-badge[data-node-id="topbar:save"] {
+  position: relative;
+  width: 20px;
+  min-height: 0;
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--muted);
+}
+
+.miref-topbar-phone .miref-badge[data-node-id="topbar:save"].tone-gold {
+  color: var(--accent);
+}
+
+.miref-topbar-phone .miref-badge[data-node-id="topbar:save"].tone-danger {
+  color: var(--danger);
+}
+
+.miref-topbar-phone .miref-badge[data-node-id="topbar:save"] .miref-badge-dot {
+  width: 8px;
+  height: 8px;
+}
+
+.miref-topbar-phone .miref-badge[data-node-id="topbar:save"] > span:not(.miref-badge-dot) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Faces overlap; each keeps a 44 px tap area. */
+.miref-topbar-phone .miref-avatar-stack {
+  padding: 0;
+}
+
+.miref-topbar-phone .miref-avatar-stack > * + * {
+  margin-left: -16px;
+}
+
+.miref-topbar-phone .miref-avatar-stack .miref-avatar-stack-btn,
+.miref-topbar-phone .miref-avatar-stack .miref-avatar-stack-static {
+  margin-left: 0;
+}
+
+.miref-topbar-phone .miref-avatar-stack-static {
+  min-width: 44px;
+  justify-content: center;
+}
+
+/* Bottom: control row over the tool bar (portrait), or one line (on its side). */
+.miref-bottom-phone {
+  position: absolute;
+  left: calc(var(--phone-gap) + var(--safe-left));
+  right: calc(var(--phone-gap) + var(--safe-right));
+  bottom: calc(var(--phone-gap) + var(--safe-bottom));
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: "pages camera" "bar bar";
+  align-items: end;
+  column-gap: 8px;
+  row-gap: var(--phone-gap);
+  pointer-events: none;
+  z-index: 24;
+}
+
+.miref-bottom-phone.is-landscape {
+  /* The side chips keep their size; the tool bar or style bar gets the middle and scrolls inside it. */
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: "pages bar camera";
+  align-items: center;
+}
+
+.miref-phone-pages {
+  grid-area: pages;
+  justify-self: start;
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+}
+
+.miref-bottom-phone.is-landscape .miref-phone-pages {
+  max-width: 26vw;
+}
+
+.miref-phone-camera {
+  grid-area: camera;
+  justify-self: end;
+  display: flex;
+}
+
+.miref-phone-bar {
+  grid-area: bar;
+  justify-self: center;
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  justify-content: center;
+}
+
+.miref-bottom-phone .miref-slot-dock,
+.miref-bottom-phone .miref-slot-selection {
+  position: static;
+  left: auto;
+  right: auto;
+  bottom: auto;
+  max-width: 100%;
+  pointer-events: auto;
+}
+
+/* Chips sit on the board on their own solid backgrounds; no wide island behind the row. */
+.miref-phone-pages > *,
+.miref-phone-camera > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Chips only: rows of their open menus keep the menu look. */
+.miref-phone-pages .miref-btn:not(.miref-popover-surface *),
+.miref-phone-camera .miref-btn:not(.miref-popover-surface *),
+.miref-phone-camera .miref-icon-btn:not(.miref-popover-surface *) {
+  height: var(--phone-chip-h);
+  min-height: var(--phone-chip-h);
+  background: var(--island-solid-float, var(--island-solid));
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  box-shadow: var(--shadow-island);
+  color: var(--ink);
+}
+
+.miref-phone-camera .miref-icon-btn {
+  width: var(--phone-chip-h);
+  min-width: var(--phone-chip-h);
+}
+
+.miref-phone-camera .miref-icon-btn:disabled {
+  opacity: 1;
+  color: var(--faint, var(--muted));
+}
+
+.miref-phone-camera .miref-icon-btn:disabled .miref-icon {
+  opacity: var(--opacity-disabled);
+}
+
+.miref-phone-pages .miref-popover,
+.miref-phone-pages [data-node-id="pages:chip"] {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.miref-phone-pages [data-node-id="pages:chip"] {
+  flex-direction: row-reverse;
+  padding: 0 12px 0 14px;
+}
+
+.miref-phone-pages [data-node-id="pages:chip"] > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.miref-phone-camera [data-node-id="camera:zoom"] {
+  padding: 0 12px;
+  min-width: 64px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The one tool bar island: seven 44 px slots. Solid, no backdrop filter and no clipping: the More sheet is a fixed
+   child, and a filtered or clipping dock would become its containing block and cut it off (WebKit). */
+.miref-bottom-phone .miref-phone-bar .miref-dock {
+  height: var(--phone-bar-h);
+  padding: 3px 5px;
+  gap: 2px;
+  overflow: visible;
+  background: var(--island-solid-float, var(--island-solid));
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.miref-phone-bar .miref-dock .miref-icon-btn {
+  color: var(--ink);
+}
+
+/* The Shapes slot opens a group: a small corner mark, as on desktop tool groups. */
+.miref-phone-bar :is([data-node-id="dock:select"], [data-node-id="dock:shapes"], [data-node-id="dock:draw"]) .miref-icon-btn::after {
+  content: "";
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  border: 3px solid transparent;
+  border-right-color: currentColor;
+  border-bottom-color: currentColor;
+  opacity: 0.7;
+}
+
+/* The style bar takes the tool bar's place: same height, same island, scrolls with an edge fade. */
+.miref-phone-bar .miref-selection-bar.is-phone {
+  height: var(--phone-bar-h);
+  padding: 3px 5px;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x;
+  overscroll-behavior-x: contain;
+}
+
+/* The fade is drawn over the row's edges by its wrapper, not with a mask on the row: a mask would also clip the
+   row's popover sheets (fixed, but still painted inside the row), leaving them invisible. */
+.miref-phone-bar {
+  position: relative;
+}
+
+.miref-phone-bar::before,
+.miref-phone-bar::after {
+  content: "";
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  width: 28px;
+  z-index: 28;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.miref-phone-bar::before {
+  left: 1px;
+  border-radius: var(--r-md) 0 0 var(--r-md);
+  background: linear-gradient(to right, var(--island-solid-float, var(--island-solid)), transparent);
+}
+
+.miref-phone-bar::after {
+  right: 1px;
+  border-radius: 0 var(--r-md) var(--r-md) 0;
+  background: linear-gradient(to left, var(--island-solid-float, var(--island-solid)), transparent);
+}
+
+.miref-phone-bar[data-fade-start="true"]::before,
+.miref-phone-bar[data-fade-end="true"]::after {
+  opacity: 1;
+}
+
+.miref-phone-bar .miref-selection-bar.is-phone > * {
+  flex: none;
+}
+
+/* Sheets above the bottom chrome (More tools, pages, style bar pickers) and small menus. */
+.miref-panels[data-phone="true"] .miref-popover-surface.is-phone-sheet {
+  padding: 10px;
+  border-radius: var(--r-lg);
+  background: var(--island-solid);
+  box-shadow: var(--spec-top), var(--shadow-dialog);
+}
+
+.miref-panels[data-phone="true"] .miref-popover-surface .miref-menu {
+  min-width: 0;
+}
+
+.miref-panels[data-phone="true"] .miref-popover-surface .miref-menu .miref-btn {
+  height: 44px;
+  min-height: 44px;
+  font-size: var(--text-md, 14px);
+}
+
+.miref-panels[data-phone="true"] .miref-popover-surface > .miref-text,
+.miref-panels[data-phone="true"] .miref-popover-surface > [data-node-id$=":title"] {
+  display: block;
+  padding: 2px 6px 8px;
+}
+
+.miref-panels[data-phone="true"] [data-node-id="dock:more:grid"] {
+  grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));
+  gap: 6px;
+}
+
+.miref-panels[data-phone="true"] [data-node-id="dock:more:grid"] .miref-btn {
+  flex-direction: column;
+  height: auto;
+  min-height: 68px;
+  padding: 8px 4px;
+  gap: 6px;
+  border-radius: var(--r-md);
+  background: var(--island-raised);
+  font-size: 12px;
+  white-space: normal;
+  text-align: center;
+  line-height: 1.2;
+}
+
+.miref-panels[data-phone="true"] [data-node-id="dock:more:grid"] .miref-btn .miref-icon {
+  --icon-size: 20px;
+}
+
+.miref-panels[data-phone="true"] [data-node-id="dock:more:grid"] .miref-btn.is-selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* The app menu sheet: categories scroll sideways on top, the open category below. */
+.miref-sheet-menu .miref-side-panel-head {
+  gap: 6px;
+}
+
+.miref-sheet-menu-bar {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  --fade: 24px;
+}
+
+.miref-sheet-menu-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.miref-sheet-menu-bar[data-fade-end="true"] {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - var(--fade)), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - var(--fade)), transparent);
+}
+
+.miref-sheet-menu-bar .miref-island {
+  background: none;
+  border: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  overflow: visible;
+  max-width: none;
+}
+
+.miref-sheet-menu-body {
+  padding: 6px 10px 12px;
+  overflow-y: auto;
+}
+
+.miref-sheet-menu-body .miref-menu {
+  min-width: 0;
+  width: 100%;
+}
+
+.miref-sheet-menu-body .miref-menu .miref-btn {
+  height: 44px;
+}
+
+/* Toasts, alerts and the media player clear the phone chrome. */
+.miref-panels[data-phone="true"] .miref-slot-toasts-alerts {
+  top: calc(var(--phone-gap) + var(--phone-top-h) + 8px + var(--safe-top));
+  left: calc(8px + var(--safe-left));
+  right: calc(8px + var(--safe-right));
+}
+
+.miref-panels[data-phone="true"] .miref-slot-toasts-stack {
+  left: calc(8px + var(--safe-left));
+  right: calc(8px + var(--safe-right));
+  bottom: calc(var(--phone-bottom) + var(--safe-bottom));
+  width: auto;
+}
+
+.miref-panels[data-phone="true"] .miref-slot-player {
+  left: calc(8px + var(--safe-left));
+  right: calc(8px + var(--safe-right));
+  bottom: calc(var(--phone-bottom) + var(--safe-bottom));
+}
+
+.miref-panels[data-phone="true"] .miref-slot-empty {
+  inset:
+    calc(var(--phone-gap) + var(--phone-top-h) + 12px + var(--safe-top))
+    calc(12px + var(--safe-right))
+    calc(var(--phone-bottom) + 12px + var(--safe-bottom))
+    calc(12px + var(--safe-left));
+}
+
+/* The file name is a hint on a phone; the controls after it matter more. */
+.miref-phone-bar .miref-selection-bar [data-node-id="sel:media-name"] {
+  max-width: 112px;
+}

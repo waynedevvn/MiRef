@@ -1,0 +1,92 @@
+{
+  "id": "camera",
+  "widget": {
+    "type": "island",
+    "solid": false,
+    "gap": 3.0
+  },
+  "children": [
+    {
+      "id": "camera:undo",
+      "widget": {
+        "type": "iconButton",
+        "icon": "undo.svg",
+        "tooltip": "Undo",
+        "selected": false,
+        "disabled": true
+      },
+      "children": []
+    },
+    {
+      "id": "camera:redo",
+      "widget": {
+        "type": "iconButton",
+        "icon": "redo.svg",
+        "tooltip": "Redo",
+        "selected": false,
+        "disabled": true
+      },
+      "children": []
+    },
+    {
+      "id": "camera:sep-1",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "camera:zoom-out",
+      "widget": {
+        "type": "iconButton",
+        "icon": "minus.svg",
+        "tooltip": "Zoom out",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "camera:zoom",
+      "widget": {
+        "type": "actionButton",
+        "label": "64%",
+        "icon": null,
+        "shortcut": null,
+        "kind": "ghost",
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "camera:zoom-in",
+      "widget": {
+        "type": "iconButton",
+        "icon": "plus.svg",
+        "tooltip": "Zoom in",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "camera:sep-2",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "camera:fit",
+      "widget": {
+        "type": "actionButton",
+        "label": "Fit board",
+        "icon": null,
+        "shortcut": null,
+        "kind": "ghost",
+        "disabled": false
+      },
+      "children": []
+    }
+  ]
+}

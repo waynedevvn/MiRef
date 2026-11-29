@@ -1,0 +1,151 @@
+{
+  "id": "player",
+  "widget": {
+    "type": "island",
+    "solid": true,
+    "gap": 6.0
+  },
+  "children": [
+    {
+      "id": "player:toggle",
+      "widget": {
+        "type": "iconButton",
+        "icon": "pause.svg",
+        "tooltip": "Pause",
+        "selected": true,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "player:restart",
+      "widget": {
+        "type": "iconButton",
+        "icon": "reset.svg",
+        "tooltip": "Restart",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "player:sep-1",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "player:name",
+      "widget": {
+        "type": "text",
+        "text": "galleon_sail_loop_v03.mp4",
+        "tone": "normal"
+      },
+      "children": []
+    },
+    {
+      "id": "player:current",
+      "widget": {
+        "type": "kbd",
+        "keys": "0:08",
+        "boxed": false
+      },
+      "children": []
+    },
+    {
+      "id": "player:seek",
+      "widget": {
+        "type": "slider",
+        "label": "Video position",
+        "value": 8.0,
+        "min": 0.0,
+        "max": 18.0,
+        "display": "",
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "player:duration",
+      "widget": {
+        "type": "kbd",
+        "keys": "0:18",
+        "boxed": false
+      },
+      "children": []
+    },
+    {
+      "id": "player:sep-2",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "player:loop",
+      "widget": {
+        "type": "iconButton",
+        "icon": "loop.svg",
+        "tooltip": "Loop playback",
+        "selected": true,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "player:mute",
+      "widget": {
+        "type": "iconButton",
+        "icon": "volume.svg",
+        "tooltip": "Mute",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "player:volume",
+      "widget": {
+        "type": "slider",
+        "label": "Volume",
+        "value": 1.0,
+        "min": 0.0,
+        "max": 1.0,
+        "display": "",
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "player:speed",
+      "widget": {
+        "type": "actionButton",
+        "label": "1×",
+        "icon": null,
+        "shortcut": null,
+        "kind": "surface",
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "player:sep-3",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "player:stop",
+      "widget": {
+        "type": "iconButton",
+        "icon": "close.svg",
+        "tooltip": "Stop media",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    }
+  ]
+}

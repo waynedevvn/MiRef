@@ -1,0 +1,109 @@
+# A trial of a native UI over the Metal canvas. Separate workspace: it needs its own toolchain and a patched crate.
+[workspace]
+
+[package]
+name = "miref-gpui"
+version = "0.0.1"
+edition = "2024"
+license = "PolyForm-Noncommercial-1.0.0"
+publish = false
+
+[dependencies]
+gpui-kit = { version = "=0.8.1", features = ["gpui-fast"] }
+ref-canvas = { path = "../../crates/ref-canvas" }
+ref-editor = { path = "../../crates/ref-editor" }
+ref-core = { path = "../../crates/ref-core" }
+ref-import = { path = "../../crates/ref-import" }
+ref-text = { path = "../../crates/ref-text" }
+ref-scene = { path = "../../crates/ref-scene" }
+ref-sync = { path = "../../crates/ref-sync" }
+ref-keep = { path = "../../crates/ref-keep" }
+ref-auth = { path = "../../crates/ref-auth" }
+# The shipped bundle keeps the legacy Studio identifiers used by live update feeds.
+miref-updater = { path = "../../crates/miref-updater", features = ["studio"] }
+anyhow = "1"
+async-channel = "2"
+blake3 = "1"
+getrandom = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+tempfile = "3"
+mimalloc = { version = "=0.1.52", default-features = false }
+raw-window-handle = "0.6"
+serde_json = "1"
+png = "0.18.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "qoi"] }
+dirs = "6"
+sys-locale = "0.3"
+
+[build-dependencies]
+embed-resource = "3.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", features = ["NSResponder", "NSView", "NSWindow", "NSColor", "NSButton", "NSControl", "NSEvent"] }
+objc2-quartz-core = { version = "0.3", features = ["CALayer", "CAMetalLayer"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Environment",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.62"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "file_chooser", "screenshot"] }
+async-io = "2"
+yeslogic-fontconfig-sys = { version = "6", features = ["dlopen"] }
+
+# Vietnamese Telex and VNI: input methods can commit arrow keys as text. Patched in vendor/gpui-fast-macos (typed_text.rs).
+[patch.crates-io]
+gpui-fast-macos = { path = "vendor/gpui-fast-macos" }
+# Windows release builds cross-compiled from macOS: prebuilt shader bytes instead of fxc.exe (see vendor/*/build.rs).
+gpui-fast-windows = { path = "vendor/gpui-fast-windows" }
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = true

@@ -1,0 +1,54 @@
+{
+  "id": "pages",
+  "widget": {
+    "type": "island",
+    "solid": false,
+    "gap": 3.0
+  },
+  "children": [
+    {
+      "id": "pages:tabs",
+      "widget": {
+        "type": "tabs",
+        "options": [
+          {
+            "value": "page-1",
+            "label": "Concept BG",
+            "icon": null
+          },
+          {
+            "value": "page-2",
+            "label": "Symbols",
+            "icon": null
+          },
+          {
+            "value": "page-3",
+            "label": "UI & HUD",
+            "icon": null
+          }
+        ],
+        "value": "page-1",
+        "style": "page"
+      },
+      "children": []
+    },
+    {
+      "id": "pages:sep",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "pages:add",
+      "widget": {
+        "type": "iconButton",
+        "icon": "plus.svg",
+        "tooltip": "Add page",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    }
+  ]
+}

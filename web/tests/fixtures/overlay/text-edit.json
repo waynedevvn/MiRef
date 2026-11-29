@@ -1,0 +1,39 @@
+{
+  "cursor": "default",
+  "selectionBox": [
+    56.0,
+    522.4,
+    342.0,
+    83.400024
+  ],
+  "topLabelLift": 0.0,
+  "contextMenuAt": null,
+  "parts": [
+    {
+      "kind": "rect",
+      "key": "text-sel-0",
+      "rect": [
+        149.50708,
+        558.7645,
+        77.91699,
+        11.5
+      ],
+      "fill": "rgba(124, 156, 255, 0.161)",
+      "strokeWidth": 0.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "caret",
+      "key": "caret",
+      "rect": [
+        226.67407,
+        558.7645,
+        1.5,
+        11.5
+      ],
+      "color": "#1a140c",
+      "collapsed": false
+    }
+  ]
+}

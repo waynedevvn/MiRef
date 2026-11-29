@@ -1,0 +1,327 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createServer, type ViteDevServer } from 'vite';
+import { chromium, type Browser, type Page } from '@playwright/test';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const webRoot = path.resolve(here, '../../..');
+const fixturesDir = path.resolve(here, '../../fixtures/panels');
+
+function loadFixture(name: string): Record<string, unknown> {
+  return JSON.parse(fs.readFileSync(path.join(fixturesDir, `${name}.json`), 'utf8'));
+}
+
+interface LayoutHarness {
+  mount(cfg: Record<string, unknown>): void;
+  setAnchors(next: Record<string, unknown> | null): void;
+  setTextEditing(editing: boolean): void;
+  pushEffects(batch: unknown[]): void;
+  emitEffectsOnNextUi(batch: unknown[]): void;
+  emitEffectsOnNextUiKey(batch: unknown[]): void;
+  getRecords(): Array<{ method: string; args: unknown[] }>;
+  clearRecords(): void;
+  getSyncEffects(): Array<{ effects: Array<{ kind: string; [k: string]: unknown }>; synchronous: boolean }>;
+  getDeferredEffects(): Array<Array<{ kind: string; [k: string]: unknown }>>;
+  getWarnings(): string[];
+  focusTextSink(text?: string, start?: number, end?: number): void;
+  getTextSinkState(): { focused: boolean; start: number; end: number };
+}
+
+describe('E11 PanelHost anchors, synchronous effects, uiKey, focusUi & keepTextFocus', () => {
+  let server: ViteDevServer;
+  let browser: Browser;
+  let page: Page;
+  let url: string;
+
+  beforeAll(async () => {
+    server = await createServer({
+      root: webRoot,
+      configFile: path.join(webRoot, 'vite.config.ts'),
+      server: { port: 0, strictPort: false, host: '127.0.0.1' },
+      logLevel: 'silent',
+    });
+    await server.listen();
+    const addr = server.httpServer?.address();
+    if (!addr || typeof addr === 'string') throw new Error('failed to start vite dev server');
+    url = `http://127.0.0.1:${addr.port}/tests/ui/layout/harness.html`;
+    browser = await chromium.launch({ headless: true });
+    page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await page.goto(url, { waitUntil: 'networkidle' });
+  }, 30000);
+
+  afterAll(async () => {
+    await browser?.close();
+    await server?.close();
+  });
+
+  it('places selection bar and contextMenu from E5 overlay anchors (prop and app.overlay())', async () => {
+    const selTree = loadFixture('editor-selection-image');
+    const ctxTree = loadFixture('editor-contextMenu-canvas');
+
+    // 1. Anchors via app.overlay() JSON (no geometry maths in TS)
+    await page.evaluate(
+      ([selection]) => {
+        const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+        api.mount({
+          panels: { selection },
+          overlays: [{ cursor: 'default', selectionBox: [500, 420, 200, 120], topLabelLift: 24, contextMenuAt: null, parts: [] }],
+          touch: false,
+        });
+      },
+      [selTree] as const,
+    );
+    await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))); // next frame
+
+    const aboveRect = await page.locator('[data-panel="selection"]').boundingBox();
+    expect(aboveRect).not.toBeNull();
+    // Centered over x=500..700 (center 600), sitting above y=420 - 24 - 40 = 356
+    expect(aboveRect!.x + aboveRect!.width / 2).toBeCloseTo(600, -1);
+    expect(aboveRect!.y + aboveRect!.height).toBeLessThanOrEqual(360);
+
+    // 2. When selectionBox is near the top edge, selection bar flips below the box
+    await page.evaluate(() => {
+      const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+      api.setAnchors({ selectionBox: [500, 50, 200, 100], topLabelLift: 0, contextMenuAt: null });
+    });
+    await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))); // next frame
+    const belowRect = await page.locator('[data-panel="selection"]').boundingBox();
+    expect(belowRect).not.toBeNull();
+    expect(belowRect!.y).toBeGreaterThanOrEqual(185);
+
+    // 3. Context menu anchored at contextMenuAt and clamped inside viewport near bottom-right
+    await page.evaluate(
+      ([contextMenu]) => {
+        const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+        api.mount({
+          panels: { contextMenu },
+          anchors: { selectionBox: null, topLabelLift: 0, contextMenuAt: [1250, 780] },
+          touch: false,
+        });
+      },
+      [ctxTree] as const,
+    );
+    await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))); // next frame
+    const ctxRect = await page.locator('.miref-slot-contextmenu').boundingBox();
+    expect(ctxRect).not.toBeNull();
+    expect(ctxRect!.x + ctxRect!.width).toBeLessThanOrEqual(1280 - 11);
+    expect(ctxRect!.y + ctxRect!.height).toBeLessThanOrEqual(800 - 11);
+  });
+
+  it('forwards ALL drained effects synchronously after app.ui and app.uiKey and runs focusUiNode', async () => {
+    const propsTree = loadFixture('editor-properties');
+    const allEffects = [
+      { kind: 'copy', text: 'https://miref.e18.us/b/test' },
+      { kind: 'openUrl', url: 'https://example.com' },
+      { kind: 'title', text: 'Updated Board' },
+      { kind: 'pickFile', purpose: 'add-media', extensions: ['png'], multiple: true },
+      { kind: 'readClipboard' },
+      { kind: 'media', id: 'vid-1', asset: 'abc', playing: true, time: 0, seek: null, loop: true, muted: false, volume: 1, speed: 1 },
+      { kind: 'focusUi', id: 'properties:name' },
+    ];
+
+    // Via InputController (afterInput)
+    await page.evaluate(
+      ([properties]) => {
+        const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+        api.mount({
+          panels: { properties },
+          touch: false,
+          useInput: true,
+          uiKeyHandled: true,
+        });
+      },
+      [propsTree] as const,
+    );
+    await page.evaluate((fx) => {
+      const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+      api.emitEffectsOnNextUi(fx);
+    }, allEffects);
+
+    await page.click('[data-node-id="properties:ratio"]');
+
+    const afterClick = await page.evaluate(() => {
+      const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+      const active = document.activeElement;
+      return {
+        syncBatches: api.getSyncEffects(),
+        focusedInputId: active?.closest('[data-node-id]')?.getAttribute('data-node-id') ?? null,
+      };
+    });
+
+    expect(afterClick.syncBatches).toHaveLength(1);
+    expect(afterClick.syncBatches[0].synchronous).toBe(true);
+    expect(afterClick.syncBatches[0].effects.map((e) => e.kind)).toEqual([
+      'copy',
+      'openUrl',
+      'title',
+      'pickFile',
+      'readClipboard',
+      'media',
+      'focusUi',
+    ]);
+    expect(afterClick.focusedInputId).toBe('properties:name');
+
+    // Now test uiKey through InputController + focusUi(null) returning focus to canvas
+    await page.evaluate(() => {
+      const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+      api.clearRecords();
+      api.emitEffectsOnNextUiKey([
+        { kind: 'copy', text: 'from-uiKey' },
+        { kind: 'focusUi', id: null },
+      ]);
+    });
+
+    await page.keyboard.press('Enter');
+
+    const afterKey = await page.evaluate(() => {
+      const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+      return {
+        records: api.getRecords(),
+        syncBatches: api.getSyncEffects(),
+        activeTag: document.activeElement?.tagName ?? null,
+      };
+    });
+
+    expect(afterKey.records.some((r) => r.method === 'uiKey' && r.args[0] === 'properties' && r.args[1] === 'properties:name' && r.args[2] === 'Enter')).toBe(true);
+    expect(afterKey.syncBatches).toHaveLength(2);
+    expect(afterKey.syncBatches[1].synchronous).toBe(true);
+    expect(afterKey.syncBatches[1].effects.map((e) => e.kind)).toEqual(['copy', 'focusUi']);
+    expect(afterKey.activeTag).not.toBe('INPUT');
+
+    // Standalone PanelHost with onEffects prop (without InputController)
+    await page.evaluate(
+      ([properties, fx]) => {
+        const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+        api.mount({
+          panels: { properties },
+          touch: false,
+          useInput: false,
+          useOnEffects: true,
+        });
+        api.emitEffectsOnNextUi(fx);
+      },
+      [propsTree, allEffects] as const,
+    );
+    await page.click('[data-node-id="properties:ratio"]');
+    const standalone = await page.evaluate(() => {
+      const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+      const active = document.activeElement;
+      return {
+        syncBatches: api.getSyncEffects(),
+        focusedInputId: active?.closest('[data-node-id]')?.getAttribute('data-node-id') ?? null,
+      };
+    });
+    expect(standalone.syncBatches).toHaveLength(1);
+    expect(standalone.syncBatches[0].synchronous).toBe(true);
+    expect(standalone.syncBatches[0].effects).toHaveLength(allEffects.length);
+    expect(standalone.focusedInputId).toBe('properties:name');
+  });
+
+  it('keeps text-sink focus and selection when clicking formatting buttons in the selection bar (Finding 12)', async () => {
+    const selNote = loadFixture('editor-selection-note');
+    await page.evaluate(
+      ([selection]) => {
+        const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+        api.mount({
+          panels: { selection },
+          anchors: { selectionBox: [400, 320, 260, 140], topLabelLift: 0, contextMenuAt: null },
+          touch: false,
+        });
+        api.focusTextSink('Hello world', 0, 5);
+        api.clearRecords();
+      },
+      [selNote] as const,
+    );
+
+    await page.click('[data-node-id="sel:bold"]');
+    await page.click('[data-node-id="sel:italic"]');
+    await page.click('[data-node-id="sel:underline"]');
+
+    const result = await page.evaluate(() => {
+      const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+      return {
+        sink: api.getTextSinkState(),
+        uiIds: api.getRecords().filter((r) => r.method === 'ui').map((r) => r.args[1]),
+      };
+    });
+
+    expect(result.sink.focused).toBe(true);
+    expect(result.sink.start).toBe(0);
+    expect(result.sink.end).toBe(5);
+    expect(result.uiIds).toEqual(['sel:bold', 'sel:italic', 'sel:underline']);
+  });
+
+  it('hides phone chrome while textEditing is true and restores it on end, leaving desktop unchanged', async () => {
+    const panels = {
+      topBar: loadFixture('editor-topBar'),
+      pages: loadFixture('pages'),
+      camera: loadFixture('editor-camera'),
+      selection: loadFixture('editor-selection-note'),
+      dock: loadFixture('editor-dock'),
+    };
+    const countChrome = () =>
+      page.evaluate(() => ({
+        topBar: document.querySelectorAll('[data-panel="topBar"]').length,
+        pages: document.querySelectorAll('[data-panel="pages"]').length,
+        camera: document.querySelectorAll('[data-panel="camera"]').length,
+        selection: document.querySelectorAll('[data-panel="selection"]').length,
+        dock: document.querySelectorAll('[data-panel="dock"]').length,
+      }));
+
+    // Desktop (1280x800): chrome stays visible while textEditing is true.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.evaluate((p) => {
+      const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+      api.mount({ panels: p, touch: false, textEditing: true });
+    }, panels);
+    await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))); // next frame
+    const desktopCounts = await countChrome();
+    expect(desktopCounts.topBar).toBeGreaterThan(0);
+    expect(desktopCounts.pages).toBe(1);
+    expect(desktopCounts.camera).toBe(1);
+    expect(desktopCounts.selection).toBe(1);
+    expect(desktopCounts.dock).toBe(1);
+
+    // Phone (390x844), compact trees: the style bar stands in the tool bar's place while something is selected;
+    // all chrome hides during textEditing and comes back when editing ends.
+    const phonePanels = {
+      topBar: loadFixture('phone-topBar'),
+      pages: loadFixture('phone-pages'),
+      camera: loadFixture('phone-camera'),
+      selection: loadFixture('phone-selection-note'),
+      dock: loadFixture('phone-dock'),
+    };
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate((p) => {
+      const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+      api.mount({ panels: p, touch: true, textEditing: false });
+    }, phonePanels);
+    await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))); // next frame
+    expect(await countChrome()).toEqual({ topBar: 1, pages: 1, camera: 1, selection: 1, dock: 0 });
+
+    await page.evaluate(() => {
+      (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest.setTextEditing(true);
+    });
+    await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))); // next frame
+    expect(await countChrome()).toEqual({ topBar: 0, pages: 0, camera: 0, selection: 0, dock: 0 });
+
+    await page.evaluate(() => {
+      (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest.setTextEditing(false);
+    });
+    await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))); // next frame
+    expect(await countChrome()).toEqual({ topBar: 1, pages: 1, camera: 1, selection: 1, dock: 0 });
+
+    // Nothing selected: the tool bar is back under the control row.
+    const { selection: _selection, ...idlePanels } = phonePanels;
+    await page.evaluate((p) => {
+      const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+      api.mount({ panels: p, touch: true, textEditing: false });
+    }, idlePanels);
+    await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))); // next frame
+    expect(await countChrome()).toEqual({ topBar: 1, pages: 1, camera: 1, selection: 0, dock: 1 });
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+  });
+});

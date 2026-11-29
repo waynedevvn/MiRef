@@ -1,0 +1,33 @@
+[package]
+name = "ref-import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1"
+ref-editor = { path = "../ref-editor" }
+ref-model = { path = "../ref-model" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+md5 = "0.7"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "qoi"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ref-pur = { path = "../ref-pur" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ref-pur = { path = "../ref-pur", default-features = false }
+wasm-bindgen = "0.2"
+uuid = { version = "1", features = ["js"] }
+getrandom = { version = "0.2", features = ["js"] }
+
+[dev-dependencies]
+ref-store = { path = "../ref-store" }
+tempfile = "3"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false

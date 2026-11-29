@@ -1,0 +1,99 @@
+{
+  "id": "topbar",
+  "widget": {
+    "type": "row",
+    "gap": 0.0
+  },
+  "children": [
+    {
+      "id": "topbar:left",
+      "widget": {
+        "type": "island",
+        "solid": false,
+        "gap": 3.0
+      },
+      "children": [
+        {
+          "id": "topbar:brand",
+          "widget": {
+            "type": "brand",
+            "kind": "mark"
+          },
+          "children": []
+        },
+        {
+          "id": "topbar:menu",
+          "widget": {
+            "type": "iconButton",
+            "icon": "menu.svg",
+            "tooltip": "App menu",
+            "selected": false,
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "topbar:sep-title",
+          "widget": {
+            "type": "divider"
+          },
+          "children": []
+        },
+        {
+          "id": "topbar:title",
+          "widget": {
+            "type": "field",
+            "label": "",
+            "value": "9682 Art direction",
+            "placeholder": "Untitled board",
+            "maxLen": 120,
+            "error": "",
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "topbar:save",
+          "widget": {
+            "type": "text",
+            "text": "Saved",
+            "tone": "muted"
+          },
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "topbar:right",
+      "widget": {
+        "type": "island",
+        "solid": false,
+        "gap": 3.0
+      },
+      "children": [
+        {
+          "id": "topbar:layers",
+          "widget": {
+            "type": "iconButton",
+            "icon": "layers.svg",
+            "tooltip": "Layers and pages",
+            "selected": false,
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "topbar:focus",
+          "widget": {
+            "type": "iconButton",
+            "icon": "focus-mode.svg",
+            "tooltip": "Focus mode",
+            "selected": false,
+            "disabled": false
+          },
+          "children": []
+        }
+      ]
+    }
+  ]
+}

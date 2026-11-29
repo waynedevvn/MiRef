@@ -1,0 +1,40 @@
+[package]
+name = "miref-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+image = { version = "0.25", default-features = false, features = ["tiff", "qoi"] }
+ref-canvas = { path = "../ref-canvas" }
+ref-core = { path = "../ref-core", default-features = false }
+ref-editor = { path = "../ref-editor" }
+ref-keep = { path = "../ref-keep" }
+ref-scene = { path = "../ref-scene" }
+ref-sync = { path = "../ref-sync" }
+ref-text = { path = "../ref-text" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+tokio = { version = "1", features = ["sync"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["console"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+[features]
+# Local testing only (debug builds): localhost links and loopback http relays. ref-core refuses it in release.
+dev-links = ["ref-core/dev-links"]
+external-locales = ["ref-core/external-locales"]

@@ -1,0 +1,116 @@
+{
+  "id": "camera",
+  "widget": {
+    "type": "row",
+    "gap": 6.0
+  },
+  "children": [
+    {
+      "id": "camera:undo",
+      "widget": {
+        "type": "iconButton",
+        "icon": "undo.svg",
+        "tooltip": "Undo",
+        "selected": false,
+        "disabled": true
+      },
+      "children": []
+    },
+    {
+      "id": "camera:redo",
+      "widget": {
+        "type": "iconButton",
+        "icon": "redo.svg",
+        "tooltip": "Redo",
+        "selected": false,
+        "disabled": true
+      },
+      "children": []
+    },
+    {
+      "id": "camera:zoom-menu",
+      "widget": {
+        "type": "popover",
+        "trigger": {
+          "id": "camera:zoom",
+          "widget": {
+            "type": "actionButton",
+            "label": "64%",
+            "icon": null,
+            "shortcut": null,
+            "kind": "surface",
+            "disabled": false
+          },
+          "children": []
+        },
+        "open": true
+      },
+      "children": [
+        {
+          "id": "camera:zoom-menu:list",
+          "widget": {
+            "type": "menu"
+          },
+          "children": [
+            {
+              "id": "camera:zoom-in",
+              "widget": {
+                "type": "button",
+                "label": "Zoom in",
+                "icon": "plus.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "camera:zoom-out",
+              "widget": {
+                "type": "button",
+                "label": "Zoom out",
+                "icon": "minus.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "camera:reset",
+              "widget": {
+                "type": "button",
+                "label": "Reset to 100%",
+                "icon": "reset.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "camera:fit",
+              "widget": {
+                "type": "button",
+                "label": "Fit board",
+                "icon": "fit-all.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

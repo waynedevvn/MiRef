@@ -1,0 +1,743 @@
+//! Personal undo for shared boards. Each step remembers the before and after of
+//! every field this person changed. A field goes back only while it still holds
+//! this person's value, so undo never erases what someone else did later.
+use super::Editor;
+use anyhow::Result;
+use loro::{LoroMap, ToJson};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+const MAX_STEPS: usize = 500;
+const MAX_CHANGES: usize = 200_000;
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+const CHANGE_BYTES: usize = 160;
+const EXISTS: &str = "true";
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Target {
+    Item { id: String, key: String },
+    Exists { id: String },
+    Group { id: String },
+    Meta { key: &'static str },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Change {
+    target: Target,
+    before: Option<String>,
+    after: Option<String>,
+    /// For a new item: a fingerprint of its fields, so a bulk add needs one
+    /// change per item and later edits by others can still be spotted.
+    stamp: Option<u64>,
+}
+impl Change {
+    fn bytes(&self) -> usize {
+        let target = match &self.target {
+            Target::Item { id, key } => id.len() + key.len(),
+            Target::Exists { id } | Target::Group { id } => id.len(),
+            Target::Meta { .. } => 0,
+        };
+        let value = |v: &Option<String>| v.as_ref().map_or(0, String::len);
+        CHANGE_BYTES + target + value(&self.before) + value(&self.after)
+    }
+    /// (value expected now, value to restore) for this direction.
+    fn ends(&self, redo: bool) -> (&Option<String>, &Option<String>) {
+        if redo {
+            (&self.before, &self.after)
+        } else {
+            (&self.after, &self.before)
+        }
+    }
+}
+
+/// Order-independent, so one field can be swapped without rereading the others.
+fn field_hash(key: &str, value: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in key.bytes().chain([0]).chain(value.bytes()) {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+struct Step {
+    changes: Vec<Change>,
+    bytes: usize,
+}
+impl Step {
+    fn new(mut changes: Vec<Change>) -> Self {
+        changes.shrink_to_fit();
+        let bytes = changes.iter().map(Change::bytes).sum();
+        Self { changes, bytes }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct History {
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    open: Vec<Change>,
+    index: HashMap<Target, usize>,
+    grouped: bool,
+    added_open: bool,
+}
+impl History {
+    pub(crate) fn can_undo(&self) -> bool {
+        !self.undo.is_empty() || self.open.iter().any(|c| c.before != c.after)
+    }
+    pub(crate) fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+    pub(crate) fn all_changes(&self) -> impl Iterator<Item = &Change> {
+        self.undo
+            .iter()
+            .chain(&self.redo)
+            .flat_map(|step| step.changes.iter())
+            .chain(&self.open)
+    }
+    fn add(&mut self, change: Change) {
+        self.redo.clear();
+        if let Some(&at) = self.index.get(&change.target) {
+            self.open[at].after = change.after;
+        } else {
+            self.index.insert(change.target.clone(), self.open.len());
+            self.open.push(change);
+        }
+    }
+    /// Folds an edit into a new item of the open step, if there is one.
+    fn restamp(&mut self, id: &str, key: &str, before: Option<&str>, after: Option<&str>) -> bool {
+        if !self.added_open {
+            return false;
+        }
+        let target = Target::Exists { id: id.to_string() };
+        let Some(&at) = self.index.get(&target) else {
+            return false;
+        };
+        let Some(stamp) = self.open[at].stamp else {
+            return false;
+        };
+        let hash = |value: Option<&str>| value.map_or(0, |v| field_hash(key, v));
+        self.open[at].stamp = Some(
+            stamp
+                .wrapping_sub(hash(before))
+                .wrapping_add(hash(after)),
+        );
+        true
+    }
+    pub(crate) fn begin(&mut self) {
+        self.close();
+        self.grouped = true;
+    }
+    pub(crate) fn close(&mut self) {
+        self.grouped = false;
+        self.added_open = false;
+        // A bulk edit must not leave its working memory behind.
+        self.index = HashMap::new();
+        let step: Vec<_> = std::mem::take(&mut self.open)
+            .into_iter()
+            .filter(|c| c.before != c.after)
+            .collect();
+        if step.is_empty() {
+            return;
+        }
+        self.undo.push(Step::new(step));
+        let mut total: usize = self.undo.iter().map(|s| s.changes.len()).sum();
+        let mut bytes: usize = self.undo.iter().map(|s| s.bytes).sum();
+        let mut drop = 0;
+        while self.undo.len() - drop > 1
+            && (self.undo.len() - drop > MAX_STEPS || total > MAX_CHANGES || bytes > MAX_BYTES)
+        {
+            total -= self.undo[drop].changes.len();
+            bytes -= self.undo[drop].bytes;
+            drop += 1;
+        }
+        self.undo.drain(..drop);
+    }
+    pub(crate) fn finish_command(&mut self) {
+        if !self.grouped {
+            self.close();
+        }
+    }
+}
+
+impl Editor {
+    fn target_map(&self, target: &Target) -> LoroMap {
+        match target {
+            Target::Item { id, .. } => self.doc.get_map(format!("studio:item:{id}")),
+            Target::Exists { .. } => self.doc.get_map("studio:items"),
+            Target::Group { .. } => self.doc.get_map("studio:groups"),
+            Target::Meta { .. } => self.doc.get_map("studio"),
+        }
+    }
+    fn read_target(&self, target: &Target) -> Option<String> {
+        let map = self.target_map(target);
+        let key = match target {
+            Target::Item { key, .. } => key.as_str(),
+            Target::Exists { id } | Target::Group { id } => id.as_str(),
+            Target::Meta { key } => key,
+        };
+        let value = map.get(key)?.get_deep_value().to_json_value();
+        match target {
+            Target::Exists { .. } => (value == Value::Bool(true)).then(|| EXISTS.to_string()),
+            _ => value.as_str().map(str::to_string),
+        }
+    }
+    fn write_target(&self, target: &Target, value: Option<&str>) -> Result<()> {
+        let map = self.target_map(target);
+        match (target, value) {
+            (Target::Exists { id }, value) => map.insert(id, value.is_some())?,
+            (Target::Item { key, .. }, Some(value)) => map.insert(key, value)?,
+            (Target::Group { id }, Some(value)) => map.insert(id, value)?,
+            (Target::Meta { key }, Some(value)) => map.insert(key, value)?,
+            (Target::Item { key, .. }, None) => map.delete(key)?,
+            (Target::Group { id }, None) => map.delete(id)?,
+            (Target::Meta { key }, None) => map.delete(key)?,
+        }
+        Ok(())
+    }
+    fn set(&mut self, target: Target, after: Option<String>) -> Result<()> {
+        let before = self.read_target(&target);
+        if before != after {
+            self.write_target(&target, after.as_deref())?;
+            if let Target::Item { id, key } = &target {
+                if self
+                    .history
+                    .restamp(id, key, before.as_deref(), after.as_deref())
+                {
+                    return Ok(());
+                }
+            }
+            self.history.add(Change {
+                target,
+                before,
+                after,
+                stamp: None,
+            });
+        }
+        Ok(())
+    }
+    fn item_stamp(&self, id: &str) -> u64 {
+        let mut stamp = 0u64;
+        self.doc
+            .get_map(format!("studio:item:{id}"))
+            .for_each(|key, value| {
+                if let Some(text) = value.get_deep_value().to_json_value().as_str() {
+                    stamp = stamp.wrapping_add(field_hash(key, text));
+                }
+            });
+        stamp
+    }
+    /// Writes a brand-new item as one history entry. Returns false when the id
+    /// was used before, so the caller records each field as usual.
+    pub(crate) fn add_new_item(
+        &mut self,
+        id: &str,
+        fields: &serde_json::Map<String, Value>,
+    ) -> Result<bool> {
+        let target = Target::Exists { id: id.to_string() };
+        let map = self.doc.get_map(format!("studio:item:{id}"));
+        if self.read_target(&target).is_some() || !map.is_empty() {
+            return Ok(false);
+        }
+        let mut stamp = 0u64;
+        for (key, value) in fields {
+            let text = serde_json::to_string(value)?;
+            map.insert(key, text.as_str())?;
+            stamp = stamp.wrapping_add(field_hash(key, &text));
+        }
+        let after = Some(EXISTS.to_string());
+        self.write_target(&target, after.as_deref())?;
+        self.history.add(Change {
+            target,
+            before: None,
+            after,
+            stamp: Some(stamp),
+        });
+        self.history.added_open = true;
+        Ok(true)
+    }
+    pub(crate) fn set_field(&mut self, id: &str, key: &str, value: &Value) -> Result<()> {
+        let target = Target::Item {
+            id: id.to_string(),
+            key: key.to_string(),
+        };
+        self.set(target, Some(serde_json::to_string(value)?))
+    }
+    pub(crate) fn clear_field(&mut self, id: &str, key: &str) -> Result<()> {
+        self.set(Target::Item { id: id.to_string(), key: key.to_string() }, None)
+    }
+    pub(crate) fn set_exists(&mut self, id: &str, exists: bool) -> Result<()> {
+        let target = Target::Exists { id: id.to_string() };
+        self.set(target, exists.then(|| EXISTS.to_string()))
+    }
+    pub(crate) fn set_group(&mut self, id: &str, group: Option<&super::Group>) -> Result<()> {
+        let after = group.map(serde_json::to_string).transpose()?;
+        self.set(Target::Group { id: id.to_string() }, after)
+    }
+    pub(crate) fn set_meta<T: serde::Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<()> {
+        self.set(Target::Meta { key }, Some(serde_json::to_string(value)?))
+    }
+
+    /// Runs the newest step that still does something. Returns how many items or
+    /// board fields were left alone because someone else changed them.
+    pub(crate) fn step_history(&mut self, redo: bool) -> Result<usize> {
+        self.history.close();
+        loop {
+            let stack = if redo {
+                &mut self.history.redo
+            } else {
+                &mut self.history.undo
+            };
+            let Some(step) = stack.pop() else {
+                return Ok(0);
+            };
+            let (done, kept) = self.replay(&step.changes, redo)?;
+            let changed = !done.is_empty();
+            if changed {
+                if redo {
+                    self.history.undo.push(Step::new(done));
+                } else {
+                    self.history.redo.push(Step::new(done));
+                }
+            }
+            if changed || kept > 0 {
+                return Ok(kept);
+            }
+        }
+    }
+
+    fn replay(&mut self, step: &[Change], redo: bool) -> Result<(Vec<Change>, usize)> {
+        let mut fields: BTreeMap<&str, Vec<&Change>> = BTreeMap::new();
+        for change in step {
+            if let Target::Item { id, .. } = &change.target {
+                fields.entry(id).or_default().push(change);
+            }
+        }
+        let mut done = Vec::new();
+        let mut kept = 0;
+        let mut gone = HashSet::new();
+        let mut held = HashSet::new();
+        let mut listed = HashSet::new();
+        for change in step {
+            let Target::Exists { id } = &change.target else {
+                continue;
+            };
+            listed.insert(id.as_str());
+            let (_, to) = change.ends(redo);
+            let current = self.read_target(&change.target);
+            if current == *to {
+                if to.is_none() {
+                    gone.insert(id.as_str());
+                }
+                continue;
+            }
+            let stamp_differs = change.stamp.is_some_and(|s| s != self.item_stamp(id));
+            if to.is_some() && stamp_differs {
+                kept += 1;
+            }
+            if to.is_none() {
+                let edited = stamp_differs
+                    || fields.get(id.as_str()).is_some_and(|list| {
+                        list.iter()
+                            .any(|c| self.read_target(&c.target) != *c.ends(redo).0)
+                    });
+                if edited {
+                    held.insert(id.as_str());
+                    kept += 1;
+                    continue;
+                }
+                gone.insert(id.as_str());
+            }
+            self.write_target(&change.target, to.as_deref())?;
+            done.push(change.clone());
+        }
+
+        for (id, list) in fields {
+            if held.contains(id) {
+                continue;
+            }
+            if gone.contains(id) {
+                // The fields stay in the document so redo can bring the item back.
+                if done
+                    .iter()
+                    .any(|c| matches!(&c.target, Target::Exists { id: d } if d == id))
+                {
+                    done.extend(list.into_iter().cloned());
+                }
+                continue;
+            }
+            let exists = Target::Exists { id: id.to_string() };
+            if self.read_target(&exists).is_none() {
+                kept += 1;
+                continue;
+            }
+            let mut plan = Vec::new();
+            let mut settled = Vec::new();
+            let mut conflict = false;
+            for change in list {
+                let (from, to) = change.ends(redo);
+                let current = self.read_target(&change.target);
+                if current == *to {
+                    settled.push(change);
+                } else if current == *from {
+                    plan.push(change);
+                } else {
+                    conflict = true;
+                }
+            }
+            if !plan.is_empty() && !self.plan_is_valid(id, &plan, redo) {
+                plan.clear();
+                conflict = true;
+            }
+            for change in &plan {
+                self.write_target(&change.target, change.ends(redo).1.as_deref())?;
+            }
+            kept += usize::from(conflict);
+            done.extend(plan.into_iter().cloned());
+            // An added item needs all its fields to spot later edits by others.
+            if listed.contains(id) {
+                done.extend(settled.into_iter().cloned());
+            }
+        }
+
+        for change in step {
+            if !matches!(change.target, Target::Meta { .. } | Target::Group { .. }) {
+                continue;
+            }
+            let (from, to) = change.ends(redo);
+            let current = self.read_target(&change.target);
+            if current == *from {
+                self.write_target(&change.target, to.as_deref())?;
+                done.push(change.clone());
+            } else if current != *to {
+                kept += 1;
+            }
+        }
+        Ok((done, kept))
+    }
+
+    fn plan_is_valid(&self, id: &str, plan: &[&Change], redo: bool) -> bool {
+        let map = self.doc.get_map(format!("studio:item:{id}"));
+        let mut value = map.get_deep_value().to_json_value();
+        let Some(fields) = value.as_object_mut() else {
+            return false;
+        };
+        for change in plan {
+            let Target::Item { key, .. } = &change.target else {
+                continue;
+            };
+            match change.ends(redo).1 {
+                Some(next) => fields.insert(key.clone(), Value::String(next.clone())),
+                None => fields.remove(key),
+            };
+        }
+        Self::parse_item(value).is_ok()
+    }
+
+    /// Return every asset hash referenced by the in-memory undo/redo/open history window.
+    pub fn history_assets(&self) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut item_ids = HashSet::new();
+        for change in self.history.all_changes() {
+            match &change.target {
+                Target::Exists { id } => {
+                    item_ids.insert(id.as_str());
+                }
+                Target::Item { id, key } => {
+                    item_ids.insert(id.as_str());
+                    if key == "asset" {
+                        for raw in [&change.before, &change.after].into_iter().flatten() {
+                            if let Ok(Some(hash)) = serde_json::from_str::<Option<String>>(raw)
+                                && !hash.is_empty()
+                            {
+                                out.insert(hash);
+                            }
+                        }
+                    }
+                }
+                Target::Meta { key: "sources" } => {
+                    for raw in [&change.before, &change.after].into_iter().flatten() {
+                        if let Ok(sources) = serde_json::from_str::<Vec<super::Source>>(raw) {
+                            for src in sources {
+                                if !src.asset.is_empty() {
+                                    out.insert(src.asset);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for id in item_ids {
+            let map = self.doc.get_map(format!("studio:item:{id}"));
+            if let Some(val) = map.get("asset")
+                && let Some(raw) = val.get_deep_value().to_json_value().as_str()
+                && let Ok(Some(hash)) = serde_json::from_str::<Option<String>>(raw)
+                && !hash.is_empty()
+            {
+                out.insert(hash);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+
+    fn node(id: &str) -> Node {
+        serde_json::from_value(serde_json::json!({"id":id,"kind":"rectangle","x":0,"y":0,"width":100,"height":80,"rotation":0,"opacity":1,"z":0,"locked":false,"name":"Shape","fill":"#ffffff","stroke":"#000000","strokeWidth":2,"text":"","fontSize":24,"points":[],"asset":null,"url":null,"comment":""})).unwrap()
+    }
+    fn patch(id: &str, field: &str, value: f64) -> Command {
+        Command::Patch {
+            ids: vec![id.into()],
+            fields: serde_json::Map::from_iter([(field.into(), Value::from(value))]),
+        }
+    }
+    fn add(e: &mut Editor, id: &str) {
+        e.execute(Command::Put {
+            items: vec![node(id)],
+        })
+        .unwrap();
+    }
+    fn sync(a: &mut Editor, b: &mut Editor) {
+        a.merge(&b.snapshot().unwrap()).unwrap();
+        b.merge(&a.snapshot().unwrap()).unwrap();
+    }
+    fn pair(ids: &[&str]) -> (Editor, Editor) {
+        let mut seed = Editor::new("shared", "Board").unwrap();
+        for id in ids {
+            add(&mut seed, id);
+        }
+        let bytes = seed.snapshot().unwrap();
+        (
+            Editor::from_snapshot(&bytes).unwrap(),
+            Editor::from_snapshot(&bytes).unwrap(),
+        )
+    }
+    fn get(e: &Editor, id: &str) -> Option<Node> {
+        e.view().unwrap().items.into_iter().find(|n| n.id == id)
+    }
+    fn undo(e: &mut Editor) -> usize {
+        e.execute_delta(Command::Undo).unwrap().kept
+    }
+    fn redo(e: &mut Editor) -> usize {
+        e.execute_delta(Command::Redo).unwrap().kept
+    }
+
+    #[test]
+    fn undo_touches_only_my_items() {
+        let (mut a, mut b) = pair(&["one", "two"]);
+        a.execute(patch("one", "x", 10.)).unwrap();
+        b.execute(patch("two", "x", 20.)).unwrap();
+        sync(&mut a, &mut b);
+        assert_eq!(undo(&mut a), 0);
+        assert_eq!(get(&a, "one").unwrap().x, 0.);
+        assert_eq!(get(&a, "two").unwrap().x, 20.);
+    }
+
+    #[test]
+    fn undo_keeps_a_newer_edit_of_the_same_field() {
+        let (mut a, mut b) = pair(&["one"]);
+        a.execute(patch("one", "x", 10.)).unwrap();
+        sync(&mut a, &mut b);
+        b.execute(patch("one", "x", 20.)).unwrap();
+        sync(&mut a, &mut b);
+        assert_eq!(undo(&mut a), 1);
+        assert_eq!(get(&a, "one").unwrap().x, 20.);
+        assert!(!a.view().unwrap().redo);
+        assert_eq!(undo(&mut b), 0);
+        assert_eq!(get(&b, "one").unwrap().x, 10.);
+    }
+
+    #[test]
+    fn undo_reverts_my_field_and_keeps_their_other_field() {
+        let (mut a, mut b) = pair(&["one"]);
+        a.execute(patch("one", "x", 10.)).unwrap();
+        sync(&mut a, &mut b);
+        b.execute(patch("one", "opacity", 0.5)).unwrap();
+        sync(&mut a, &mut b);
+        assert_eq!(undo(&mut a), 0);
+        let item = get(&a, "one").unwrap();
+        assert_eq!((item.x, item.opacity), (0., 0.5));
+        assert_eq!(redo(&mut a), 0);
+        assert_eq!(get(&a, "one").unwrap().x, 10.);
+    }
+
+    #[test]
+    fn undoing_a_delete_keeps_later_edits() {
+        let (mut a, mut b) = pair(&["one"]);
+        b.execute(patch("one", "x", 30.)).unwrap();
+        a.execute(Command::Delete {
+            ids: vec!["one".into()],
+        })
+        .unwrap();
+        sync(&mut a, &mut b);
+        assert!(get(&a, "one").is_none());
+        assert_eq!(undo(&mut a), 0);
+        assert_eq!(get(&a, "one").unwrap().x, 30.);
+    }
+
+    #[test]
+    fn added_item_stays_when_someone_edited_it() {
+        let (mut a, mut b) = pair(&[]);
+        add(&mut a, "new");
+        sync(&mut a, &mut b);
+        b.execute(patch("new", "x", 40.)).unwrap();
+        sync(&mut a, &mut b);
+        assert_eq!(undo(&mut a), 1);
+        assert_eq!(get(&a, "new").unwrap().x, 40.);
+    }
+
+    #[test]
+    fn untouched_added_item_undoes_and_redoes_repeatedly() {
+        let (mut a, mut b) = pair(&[]);
+        add(&mut a, "new");
+        sync(&mut a, &mut b);
+        for _ in 0..2 {
+            assert_eq!(undo(&mut a), 0);
+            assert!(get(&a, "new").is_none());
+            assert_eq!(redo(&mut a), 0);
+            assert!(get(&a, "new").is_some());
+        }
+        sync(&mut a, &mut b);
+        b.execute(patch("new", "x", 40.)).unwrap();
+        sync(&mut a, &mut b);
+        assert_eq!(undo(&mut a), 1);
+        assert!(get(&a, "new").is_some());
+    }
+
+    #[test]
+    fn bulk_add_keeps_one_change_per_item() {
+        let mut e = Editor::new("solo", "Board").unwrap();
+        let items = vec![node("one"), node("two")];
+        e.execute(Command::Put { items }).unwrap();
+        assert_eq!(e.history.undo[0].changes.len(), 2);
+        assert_eq!(undo(&mut e), 0);
+        assert!(e.view().unwrap().items.is_empty());
+        assert_eq!(redo(&mut e), 0);
+        assert_eq!(e.view().unwrap().items.len(), 2);
+    }
+
+    #[test]
+    fn item_added_and_edited_in_one_group_undoes_cleanly() {
+        let (mut a, mut b) = pair(&[]);
+        a.begin_undo_group().unwrap();
+        add(&mut a, "new");
+        a.execute(patch("new", "x", 5.)).unwrap();
+        a.end_undo_group();
+        sync(&mut a, &mut b);
+        assert_eq!(undo(&mut a), 0);
+        assert!(get(&a, "new").is_none());
+        assert_eq!(redo(&mut a), 0);
+        assert_eq!(get(&a, "new").unwrap().x, 5.);
+        sync(&mut a, &mut b);
+        b.execute(patch("new", "y", 7.)).unwrap();
+        sync(&mut a, &mut b);
+        assert_eq!(undo(&mut a), 1);
+        assert_eq!(get(&a, "new").unwrap().y, 7.);
+    }
+
+    #[test]
+    fn undoing_later_edit_then_add_removes_the_item() {
+        let mut e = Editor::new("solo", "Board").unwrap();
+        add(&mut e, "new");
+        e.execute(patch("new", "x", 5.)).unwrap();
+        assert_eq!(undo(&mut e), 0);
+        assert_eq!(undo(&mut e), 0);
+        assert!(get(&e, "new").is_none());
+    }
+
+    #[test]
+    fn redo_survives_remote_edits_but_not_overwrites() {
+        let (mut a, mut b) = pair(&["one", "two"]);
+        a.execute(patch("one", "x", 10.)).unwrap();
+        undo(&mut a);
+        sync(&mut a, &mut b);
+        b.execute(patch("two", "x", 5.)).unwrap();
+        sync(&mut a, &mut b);
+        assert!(a.view().unwrap().redo);
+        assert_eq!(redo(&mut a), 0);
+        assert_eq!(get(&a, "one").unwrap().x, 10.);
+        undo(&mut a);
+        sync(&mut a, &mut b);
+        b.execute(patch("one", "x", 7.)).unwrap();
+        sync(&mut a, &mut b);
+        assert_eq!(redo(&mut a), 1);
+        assert_eq!(get(&a, "one").unwrap().x, 7.);
+    }
+
+    #[test]
+    fn remote_edits_are_not_on_my_stack() {
+        let (mut a, mut b) = pair(&["one"]);
+        b.execute(patch("one", "x", 10.)).unwrap();
+        sync(&mut a, &mut b);
+        assert!(!a.view().unwrap().undo);
+        assert_eq!(undo(&mut a), 0);
+        assert_eq!(get(&a, "one").unwrap().x, 10.);
+    }
+
+    #[test]
+    fn item_deleted_by_someone_else_stays_deleted() {
+        let (mut a, mut b) = pair(&["one"]);
+        a.execute(patch("one", "x", 10.)).unwrap();
+        sync(&mut a, &mut b);
+        b.execute(Command::Delete {
+            ids: vec!["one".into()],
+        })
+        .unwrap();
+        sync(&mut a, &mut b);
+        assert_eq!(undo(&mut a), 1);
+        assert!(get(&a, "one").is_none());
+    }
+
+    #[test]
+    fn both_people_undoing_converge() {
+        let (mut a, mut b) = pair(&["one"]);
+        a.execute(patch("one", "x", 10.)).unwrap();
+        sync(&mut a, &mut b);
+        b.execute(patch("one", "x", 20.)).unwrap();
+        sync(&mut a, &mut b);
+        undo(&mut a);
+        undo(&mut b);
+        sync(&mut a, &mut b);
+        assert_eq!(a.view().unwrap().items, b.view().unwrap().items);
+        assert_eq!(get(&a, "one").unwrap().x, 10.);
+    }
+
+    #[test]
+    fn partial_group_redoes_only_what_was_undone() {
+        let (mut a, mut b) = pair(&["one", "two"]);
+        a.begin_undo_group().unwrap();
+        a.execute(patch("one", "x", 1.)).unwrap();
+        a.execute(patch("two", "x", 2.)).unwrap();
+        a.end_undo_group();
+        sync(&mut a, &mut b);
+        b.execute(patch("two", "x", 9.)).unwrap();
+        sync(&mut a, &mut b);
+        assert_eq!(undo(&mut a), 1);
+        assert_eq!(get(&a, "one").unwrap().x, 0.);
+        assert_eq!(get(&a, "two").unwrap().x, 9.);
+        assert_eq!(redo(&mut a), 0);
+        assert_eq!(get(&a, "one").unwrap().x, 1.);
+        assert_eq!(get(&a, "two").unwrap().x, 9.);
+    }
+
+    #[test]
+    fn a_new_edit_clears_redo_and_undo_closes_an_open_group() {
+        let mut e = Editor::new("solo", "Board").unwrap();
+        add(&mut e, "one");
+        e.begin_undo_group().unwrap();
+        e.execute(patch("one", "x", 1.)).unwrap();
+        assert_eq!(undo(&mut e), 0);
+        assert_eq!(get(&e, "one").unwrap().x, 0.);
+        assert!(e.view().unwrap().redo);
+        e.execute(patch("one", "y", 2.)).unwrap();
+        assert!(!e.view().unwrap().redo);
+    }
+}

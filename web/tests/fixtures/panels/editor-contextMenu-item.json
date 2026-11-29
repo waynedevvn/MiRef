@@ -1,0 +1,372 @@
+{
+  "id": "ctx:item",
+  "widget": {
+    "type": "menu"
+  },
+  "children": [
+    {
+      "id": "ctx:head",
+      "widget": {
+        "type": "text",
+        "text": "Image",
+        "tone": "muted"
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:reactions",
+      "widget": {
+        "type": "row",
+        "gap": 4.0
+      },
+      "children": [
+        {
+          "id": "ctx:react:approve",
+          "widget": {
+            "type": "iconButton",
+            "icon": "check.svg",
+            "tooltip": "Approve",
+            "selected": false,
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "ctx:react:love",
+          "widget": {
+            "type": "iconButton",
+            "icon": "reaction-heart.svg",
+            "tooltip": "Love",
+            "selected": false,
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "ctx:react:star",
+          "widget": {
+            "type": "iconButton",
+            "icon": "reaction-star.svg",
+            "tooltip": "Star",
+            "selected": false,
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "ctx:react:flame",
+          "widget": {
+            "type": "iconButton",
+            "icon": "reaction-flame.svg",
+            "tooltip": "Flame",
+            "selected": false,
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "ctx:react:question",
+          "widget": {
+            "type": "iconButton",
+            "icon": "reaction-question.svg",
+            "tooltip": "Question",
+            "selected": false,
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "ctx:react:pin",
+          "widget": {
+            "type": "iconButton",
+            "icon": "pin.svg",
+            "tooltip": "Pin",
+            "selected": false,
+            "disabled": false
+          },
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "ctx:sep-1",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:duplicate",
+      "widget": {
+        "type": "button",
+        "label": "Duplicate",
+        "icon": "duplicate.svg",
+        "shortcut": "⌘D",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:edit",
+      "widget": {
+        "type": "button",
+        "label": "Edit filename",
+        "icon": "tool-text.svg",
+        "shortcut": "↵",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:item-settings",
+      "widget": {
+        "type": "button",
+        "label": "Image settings",
+        "icon": "sliders.svg",
+        "shortcut": null,
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:sep-2",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:raw-size",
+      "widget": {
+        "type": "button",
+        "label": "Reset to raw size",
+        "icon": "fit-all.svg",
+        "shortcut": "1:1",
+        "selected": false,
+        "disabled": true,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:ratio",
+      "widget": {
+        "type": "button",
+        "label": "Keep aspect ratio",
+        "icon": "aspect-ratio.svg",
+        "shortcut": null,
+        "selected": true,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:crop",
+      "widget": {
+        "type": "button",
+        "label": "Crop image",
+        "icon": "crop.svg",
+        "shortcut": "⌥⇧⌘C",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:reset-crop",
+      "widget": {
+        "type": "button",
+        "label": "Reset crop",
+        "icon": "crop.svg",
+        "shortcut": "⇧⌘C",
+        "selected": false,
+        "disabled": true,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:grayscale",
+      "widget": {
+        "type": "button",
+        "label": "Grayscale",
+        "icon": "grayscale.svg",
+        "shortcut": "⌥G",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:pixel-sharp",
+      "widget": {
+        "type": "button",
+        "label": "Pixel-art sharp",
+        "icon": "pixel-sharp.svg",
+        "shortcut": "⌥T",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:flip-h",
+      "widget": {
+        "type": "button",
+        "label": "Flip horizontally",
+        "icon": "flip-horizontal.svg",
+        "shortcut": "⌥⇧H",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:flip-v",
+      "widget": {
+        "type": "button",
+        "label": "Flip vertically",
+        "icon": "flip-vertical.svg",
+        "shortcut": "⌥⇧V",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:rotate-left",
+      "widget": {
+        "type": "button",
+        "label": "Rotate 90° left",
+        "icon": "rotate-left.svg",
+        "shortcut": "⌥[",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:rotate-right",
+      "widget": {
+        "type": "button",
+        "label": "Rotate 90° right",
+        "icon": "rotate-right.svg",
+        "shortcut": "⌥]",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:reset-rotation",
+      "widget": {
+        "type": "button",
+        "label": "Reset rotation",
+        "icon": "reset.svg",
+        "shortcut": null,
+        "selected": false,
+        "disabled": true,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:sep-3",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:front",
+      "widget": {
+        "type": "button",
+        "label": "Bring to front",
+        "icon": "bring-front.svg",
+        "shortcut": "⇧⌘]",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:back",
+      "widget": {
+        "type": "button",
+        "label": "Send to back",
+        "icon": "send-back.svg",
+        "shortcut": "⇧⌘[",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:lock",
+      "widget": {
+        "type": "button",
+        "label": "Lock",
+        "icon": "lock.svg",
+        "shortcut": "⌥L",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:sep-4",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:delete",
+      "widget": {
+        "type": "button",
+        "label": "Delete",
+        "icon": "trash.svg",
+        "shortcut": "⌫",
+        "selected": false,
+        "disabled": false,
+        "danger": true,
+        "swatch": null
+      },
+      "children": []
+    }
+  ]
+}

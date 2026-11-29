@@ -1,0 +1,325 @@
+{
+  "cursor": "default",
+  "selectionBox": [
+    196.0,
+    187.1,
+    536.0,
+    314.0
+  ],
+  "topLabelLift": 25.0,
+  "contextMenuAt": null,
+  "parts": [
+    {
+      "kind": "rect",
+      "key": "crop-dim-0",
+      "rect": [
+        98.545456,
+        145.91968,
+        725.49493,
+        41.18033
+      ],
+      "fill": "rgba(23, 21, 19, 0.651)",
+      "strokeWidth": 0.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "rect",
+      "key": "crop-dim-1",
+      "rect": [
+        98.545456,
+        501.1,
+        725.49493,
+        48.90164
+      ],
+      "fill": "rgba(23, 21, 19, 0.651)",
+      "strokeWidth": 0.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "rect",
+      "key": "crop-dim-2",
+      "rect": [
+        98.545456,
+        187.1,
+        97.454544,
+        314.0
+      ],
+      "fill": "rgba(23, 21, 19, 0.651)",
+      "strokeWidth": 0.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "rect",
+      "key": "crop-dim-3",
+      "rect": [
+        732.0,
+        187.1,
+        92.040405,
+        314.0
+      ],
+      "fill": "rgba(23, 21, 19, 0.651)",
+      "strokeWidth": 0.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "rect",
+      "key": "crop-frame",
+      "rect": [
+        196.0,
+        187.1,
+        536.0,
+        314.0
+      ],
+      "stroke": "#7c9cff",
+      "strokeWidth": 1.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "line",
+      "key": "crop-third-v0",
+      "from": [
+        374.6667,
+        187.1
+      ],
+      "to": [
+        374.6667,
+        501.1
+      ],
+      "color": "rgba(255, 255, 255, 0.239)",
+      "width": 1.0,
+      "dashed": false
+    },
+    {
+      "kind": "line",
+      "key": "crop-third-h0",
+      "from": [
+        196.0,
+        291.76666
+      ],
+      "to": [
+        732.0,
+        291.76666
+      ],
+      "color": "rgba(255, 255, 255, 0.239)",
+      "width": 1.0,
+      "dashed": false
+    },
+    {
+      "kind": "line",
+      "key": "crop-third-v1",
+      "from": [
+        553.3334,
+        187.1
+      ],
+      "to": [
+        553.3334,
+        501.1
+      ],
+      "color": "rgba(255, 255, 255, 0.239)",
+      "width": 1.0,
+      "dashed": false
+    },
+    {
+      "kind": "line",
+      "key": "crop-third-h1",
+      "from": [
+        196.0,
+        396.43335
+      ],
+      "to": [
+        732.0,
+        396.43335
+      ],
+      "color": "rgba(255, 255, 255, 0.239)",
+      "width": 1.0,
+      "dashed": false
+    },
+    {
+      "kind": "rect",
+      "key": "crop-corner-0",
+      "rect": [
+        196.0,
+        187.1,
+        14.0,
+        3.0
+      ],
+      "fill": "#7c9cff",
+      "strokeWidth": 0.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "rect",
+      "key": "crop-corner-1",
+      "rect": [
+        196.0,
+        187.1,
+        3.0,
+        14.0
+      ],
+      "fill": "#7c9cff",
+      "strokeWidth": 0.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "rect",
+      "key": "crop-corner-2",
+      "rect": [
+        718.0,
+        187.1,
+        14.0,
+        3.0
+      ],
+      "fill": "#7c9cff",
+      "strokeWidth": 0.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "rect",
+      "key": "crop-corner-3",
+      "rect": [
+        732.0,
+        187.1,
+        3.0,
+        14.0
+      ],
+      "fill": "#7c9cff",
+      "strokeWidth": 0.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "rect",
+      "key": "crop-corner-4",
+      "rect": [
+        718.0,
+        501.1,
+        14.0,
+        3.0
+      ],
+      "fill": "#7c9cff",
+      "strokeWidth": 0.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "rect",
+      "key": "crop-corner-5",
+      "rect": [
+        732.0,
+        487.1,
+        3.0,
+        14.0
+      ],
+      "fill": "#7c9cff",
+      "strokeWidth": 0.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "rect",
+      "key": "crop-corner-6",
+      "rect": [
+        196.0,
+        501.1,
+        14.0,
+        3.0
+      ],
+      "fill": "#7c9cff",
+      "strokeWidth": 0.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "rect",
+      "key": "crop-corner-7",
+      "rect": [
+        196.0,
+        487.1,
+        3.0,
+        14.0
+      ],
+      "fill": "#7c9cff",
+      "strokeWidth": 0.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "rect",
+      "key": "crop-edge-0",
+      "rect": [
+        448.0,
+        187.1,
+        32.0,
+        3.0
+      ],
+      "fill": "#7c9cff",
+      "strokeWidth": 0.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "rect",
+      "key": "crop-edge-1",
+      "rect": [
+        448.0,
+        501.1,
+        32.0,
+        3.0
+      ],
+      "fill": "#7c9cff",
+      "strokeWidth": 0.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "rect",
+      "key": "crop-edge-2",
+      "rect": [
+        196.0,
+        328.1,
+        3.0,
+        32.0
+      ],
+      "fill": "#7c9cff",
+      "strokeWidth": 0.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "rect",
+      "key": "crop-edge-3",
+      "rect": [
+        732.0,
+        328.1,
+        3.0,
+        32.0
+      ],
+      "fill": "#7c9cff",
+      "strokeWidth": 0.0,
+      "radius": 0.0,
+      "dashed": false
+    },
+    {
+      "kind": "label",
+      "key": "crop-badge",
+      "at": [
+        464.0,
+        513.1
+      ],
+      "anchor": "topCenter",
+      "style": "badge",
+      "text": "528 × 325 px",
+      "bg": "rgba(24, 21, 18, 0.839)",
+      "color": "#7c9cff",
+      "opacity": 1.0
+    }
+  ]
+}

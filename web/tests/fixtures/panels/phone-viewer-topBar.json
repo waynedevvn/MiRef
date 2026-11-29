@@ -1,0 +1,106 @@
+{
+  "id": "topbar",
+  "widget": {
+    "type": "row",
+    "gap": 0.0
+  },
+  "children": [
+    {
+      "id": "topbar:left",
+      "widget": {
+        "type": "island",
+        "solid": false,
+        "gap": 3.0
+      },
+      "children": [
+        {
+          "id": "topbar:brand",
+          "widget": {
+            "type": "brand",
+            "kind": "mark"
+          },
+          "children": []
+        },
+        {
+          "id": "topbar:title",
+          "widget": {
+            "type": "field",
+            "label": "",
+            "value": "9682 Art direction",
+            "placeholder": "Untitled board",
+            "maxLen": 120,
+            "error": "",
+            "disabled": true
+          },
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "topbar:right",
+      "widget": {
+        "type": "island",
+        "solid": false,
+        "gap": 3.0
+      },
+      "children": [
+        {
+          "id": "topbar:more",
+          "widget": {
+            "type": "popover",
+            "trigger": {
+              "id": "topbar:more:trigger",
+              "widget": {
+                "type": "iconButton",
+                "icon": "more.svg",
+                "tooltip": "More",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            "open": false
+          },
+          "children": [
+            {
+              "id": "topbar:more:list",
+              "widget": {
+                "type": "menu"
+              },
+              "children": [
+                {
+                  "id": "topbar:slideshow",
+                  "widget": {
+                    "type": "button",
+                    "label": "Slideshow",
+                    "icon": "play.svg",
+                    "shortcut": null,
+                    "selected": false,
+                    "disabled": false,
+                    "danger": false,
+                    "swatch": null
+                  },
+                  "children": []
+                },
+                {
+                  "id": "topbar:focus",
+                  "widget": {
+                    "type": "button",
+                    "label": "Focus mode",
+                    "icon": "focus-mode.svg",
+                    "shortcut": null,
+                    "selected": false,
+                    "disabled": false,
+                    "danger": false,
+                    "swatch": null
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

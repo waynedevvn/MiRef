@@ -1,0 +1,41 @@
+[Unit]
+Description=MiRef commercial licence request API
+Documentation=https://miref.e18.us/licence
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=miref-licence
+StateDirectoryMode=0700
+WorkingDirectory=/opt/miref-licence
+ExecStart=/usr/bin/python3 -I /opt/miref-licence/licence_server.py
+Environment=PORT=4820
+Environment=DATA_DIR=/var/lib/miref-licence
+EnvironmentFile=-/etc/miref-licence.env
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+
+# Hardening: the service only needs its own state directory and loopback sockets.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+MemoryMax=64M
+# licence_server.py allows 16 request handlers + 4 notify workers + the main
+# thread, so a slow client or endpoint stays below this task budget.
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

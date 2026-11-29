@@ -1,0 +1,29 @@
+{
+  "id": "toasts",
+  "widget": {
+    "type": "stack",
+    "gap": 12.0
+  },
+  "children": [
+    {
+      "id": "toasts:stack",
+      "widget": {
+        "type": "stack",
+        "gap": 10.0
+      },
+      "children": [
+        {
+          "id": "toasts:item:1",
+          "widget": {
+            "type": "toast",
+            "title": "Copied link",
+            "body": "Paste it anywhere.",
+            "tone": "notice",
+            "dismissible": true
+          },
+          "children": []
+        }
+      ]
+    }
+  ]
+}

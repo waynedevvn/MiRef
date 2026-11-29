@@ -1,0 +1,20 @@
+[package]
+name = "ref-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+getrandom = "0.2"
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
+open = "5"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form", "http2", "charset", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync"] }
+url = "2"

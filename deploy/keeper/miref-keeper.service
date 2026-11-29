@@ -1,0 +1,44 @@
+[Unit]
+Description=MiRef board keeper (end-to-end encrypted, e18keep/1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# O5 on 24/11 (owner): limits per Google account (desktop OAuth client id). Open to every node (owner decision 24/11); for a closed list add --founders /etc/miref-keeper/founders.txt
+Type=simple
+User=miref-keeper
+Group=miref-keeper
+EnvironmentFile=/etc/miref-keeper/relay.env
+ExecStart=/usr/local/bin/miref-keeper serve \
+    --data /var/lib/miref-keeper \
+    --key /etc/miref-keeper/node.key \
+    --relay "${MIREF_KEEPER_RELAY}" \
+    --bind-udp 47182 \
+    --metrics 127.0.0.1:9091 \
+    --accounts required \
+    --client-id 123456789012-abcdefghijklmnopqrstuvwxyz012345.apps.googleusercontent.com \
+    --account-key /etc/miref-keeper/account.key
+Restart=on-failure
+RestartSec=5
+
+# Cost 0 (spec 14.6, D14): the keeper must not starve the relay and the web sites on the same VM.
+MemoryMax=2G
+CPUQuota=200%
+
+# Hardening. The key is read only; the data folder is the only place the keeper writes.
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/miref-keeper
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

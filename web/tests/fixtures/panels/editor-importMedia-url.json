@@ -1,0 +1,124 @@
+{
+  "id": "import-media",
+  "widget": {
+    "type": "dialog",
+    "title": "Add a reference from the web"
+  },
+  "children": [
+    {
+      "id": "import-media:subtitle",
+      "widget": {
+        "type": "text",
+        "text": "Paste a direct media URL, a YouTube video, or a Vimeo link.",
+        "tone": "muted"
+      },
+      "children": []
+    },
+    {
+      "id": "import-media:url-band",
+      "widget": {
+        "type": "stack",
+        "gap": 8.0
+      },
+      "children": [
+        {
+          "id": "import-media:url-input",
+          "widget": {
+            "type": "field",
+            "label": "Media URL",
+            "value": "",
+            "placeholder": "https://…",
+            "maxLen": 2048,
+            "error": "",
+            "disabled": false
+          },
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "import-media:kind-band",
+      "widget": {
+        "type": "stack",
+        "gap": 8.0
+      },
+      "children": [
+        {
+          "id": "import-media:url-kind",
+          "widget": {
+            "type": "segmented",
+            "label": "Direct URL type",
+            "options": [
+              {
+                "value": "video",
+                "label": "Video",
+                "icon": null
+              },
+              {
+                "value": "gif",
+                "label": "GIF",
+                "icon": null
+              },
+              {
+                "value": "image",
+                "label": "Image",
+                "icon": null
+              }
+            ],
+            "value": "video"
+          },
+          "children": []
+        },
+        {
+          "id": "import-media:url-note",
+          "widget": {
+            "type": "text",
+            "text": "Playback depends on the source site's embedding policy and the codecs supported by your device.",
+            "tone": "muted"
+          },
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "import-media:foot-divider",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "import-media:foot",
+      "widget": {
+        "type": "row",
+        "gap": 8.0
+      },
+      "children": [
+        {
+          "id": "import-media:cancel",
+          "widget": {
+            "type": "actionButton",
+            "label": "Cancel",
+            "icon": null,
+            "shortcut": null,
+            "kind": "surface",
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "import-media:submit",
+          "widget": {
+            "type": "actionButton",
+            "label": "Add to board",
+            "icon": null,
+            "shortcut": null,
+            "kind": "gold",
+            "disabled": true
+          },
+          "children": []
+        }
+      ]
+    }
+  ]
+}

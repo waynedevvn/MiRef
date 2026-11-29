@@ -1,0 +1,184 @@
+// The wasm surface, frozen for step 1 (web viewer design, section 7).
+// Shape is fixed; names may be adjusted by the builder.
+
+export interface Host {                       // TS side, given to wasm at start
+  now(): number;
+  storeWrite(name: string, bytes: Uint8Array | null): void;      // null removes; written behind
+  blobHas(board: string, hash: string): boolean;                 // from an in-memory index
+  blobOpen(board: string, hash: string, total: number): number;  // sink id
+  blobWrite(sink: number, chunk: Uint8Array): boolean | void;   // false (or a throw): chunk lost, the download fails
+  blobClose(sink: number, ok: boolean): void;
+  /** The core stored a blob (step 2): the store already has the bytes when the media worker wrote them. */
+  blobPut(board: string, hash: string, bytes: Uint8Array): void;
+  blobRead(board: string, hash: string, offset: number, length: number): Promise<Uint8Array | null>;
+  blobSize(board: string, hash: string): number | null;               // total bytes, for serving a blob in chunks
+  wake(): void;                                                  // state changed: schedule a frame
+}
+
+export interface StartOptions {
+  nodeKey: Uint8Array;                 // 32 bytes
+  files: Map<string, Uint8Array>;      // snapshot of the core store
+  locales: string[];
+  platform: 'mac' | 'windows' | 'linux';   // for shortcut labels
+  touch: boolean;
+  /** Media limits by device class (spec 6.5). */
+  limits: { maxFileBytes: number; maxFiles: number; maxPixels: number };
+}
+
+export interface App {
+  openLink(href: string, guestName: string): void;
+  setViewport(
+    width: number,
+    height: number,
+    dpr: number,
+    visibleX?: number,
+    visibleY?: number,
+    visibleW?: number,
+    visibleH?: number,
+  ): void;
+  tick(nowMs: number): void;
+  sendNow(nowMs: number): number;                              // send local edits now; ms to wait before retrying (0 = none)
+  pointer(kind: 'down' | 'move' | 'up' | 'cancel' | 'hold', id: number, x: number, y: number,
+          button: number, mods: number, device: 'mouse' | 'touch' | 'pen', clicks: number,
+          pressure: number): void;
+  wheel(x: number, y: number, dx: number, dy: number, mods: number): void;
+  pinch(x: number, y: number, scale: number, dx: number, dy: number): void;
+  key(key: string, code: string, mods: number, down: boolean): boolean;   // true: handled
+  ui(panel: string, id: string, value: unknown): void;
+  takeFrames(): Uint8Array[];          // canvas frames, docs/native-canvas.md
+  panels(): string[];                  // panels that exist now
+  panel(name: string): string | null;  // ui::Node as JSON
+  takeEffects(): ShellEffect[];        // openUrl, copy, fullscreen, wakeLock, title, media
+  themeCss(): string;                  // CSS variables from ref_core::theme
+  /** Colour is packed RRGGBBAA. Mixed runs bake its RGB and apply opacity at draw time. */
+  rasterText(text: string, family: string, size: number, weight: number, italic: boolean,
+             spacing: number, scale: number, color?: number, devicePpem?: number): TextRaster | null;
+  /** Whether the `sharpText` setting (distance-field canvas text) is on. */
+  sharpText(): boolean;
+  /** Start of a frame: glyph generation budget (ms) and the atlas page count (2 on phones, 4 on desktop). */
+  glyphFrame(budgetMs: number, softPages?: number): void;
+  /** Six vertices per glyph with x, y, u, v, em and premultiplied RGBA. Device ppem selects a bitmap strike. */
+  glyphRun(nodeId: number, runIndex: number, text: string, family: string, size: number, weight: number,
+           italic: boolean, spacing: number, x: number, baseline: number, color: number, devicePpem?: number): GlyphRun | null;
+  glyphDropNode(nodeId: number): void;
+  glyphClearNodes(): void;
+  glyphUploads(): GlyphUpload[];
+  glyphEpoch(): number;
+  glyphReset(): void;
+  glyphStats(): GlyphStats;
+  lodSide(w: number, h: number, scale: number, previous: number, dpr: number, native: number): number;
+  decodeImage(bytes: Uint8Array, maxSide: number): Rgba | null;            // TIFF, QOI
+  blobReady(board: string, hash: string): void;                            // after the store has it
+  /** The <video> pool / GIF player reports playback (Player panel time line). */
+  mediaProgress(id: string, playing: boolean, time: number, duration: number): void;
+  /** Accessible names for widget parts no node carries (core-translated). */
+  labels(): Partial<Record<UiLabel, string>>;
+  // Step 2 additions (spec 7).
+  uiKey(panel: string, id: string, key: string, code: string, mods: number, text: string): boolean;
+  textInput(value: string): void;
+  textSelection(startUtf16: number, endUtf16: number): void;
+  textKey(key: string, code: string, mods: number): boolean;   // true: handled
+  textBlur(): void;
+  dragFiles(over: boolean): void;
+  drop(payload: DropPayload): void;                            // files, urls, html, text, at, fromPaste
+  file(purpose: string, name: string, bytes: Uint8Array): void;   // after pickFile or fetch
+  fileFailed(purpose: string, message: string): void;
+  accepts(name: string, size: number): string | null;          // null: ok, else the core's message
+  primeMedia(hash: string, dhash: bigint | null): void;
+  overlay(): string | null;                                    // ref_scene::overlay as JSON, with the cursor name
+  flush(): void;                                               // save and send now
+  pending(): { unsent: boolean; uploads: string[] };                    // hashes no peer has received yet
+  addFont(ttf: Uint8Array): void;                                          // Plus Jakarta Sans, IBM Plex Mono, fallbacks
+  /** Redial the relay and peers now (network back, page shown again). */
+  reconnect(): void;
+  status(): { state: 'idle' | 'connecting' | 'waiting' | 'live' | 'offline' | 'denied', peers: number };
+}
+
+/**
+ * Keys of `App.labels()`; `slideOf` has `{current}` and `{total}` placeholders. `textEditor` / `editText` name the text
+ * sink, `hue` / `shade` the colour sliders, `tools` the dock toolbar, `noFill` and `rgbR`/`rgbG`/`rgbB` parts of the
+ * Colors widget.
+ */
+export type UiLabel = 'close' | 'dismiss' | 'decrease' | 'increase' | 'slideOf' | 'textEditor' | 'hue' | 'shade' | 'tools'
+  | 'noFill' | 'rgbR' | 'rgbG' | 'rgbB' | 'editText' | 'appMenu';
+
+/** World-space selection render request handled by the live Pixi renderer. */
+export interface PngRender {
+  rect: [number, number, number, number];
+  scale: number;
+  nodeIds: number[];
+}
+
+// Types the spec names but does not define (section 7). Shapes are the closest sound reading; W6 may adjust.
+export type ShellEffect =
+  | { kind: 'openUrl'; url: string }
+  | { kind: 'copy'; text: string }
+  /** ONE clipboard item: the MiRef payload and/or a Pixi-rendered PNG (image-only copies have an empty `text`). */
+  | { kind: 'copyRich'; text: string; render: PngRender | null }
+  /** Put one already-processed PNG on the clipboard, with no MiRef text payload (`Effect::CopyImage`). */
+  | { kind: 'copyImage'; png: Uint8Array }
+  /** Render the selection via Pixi and save it as one PNG download (`Effect::RenderPng`). */
+  | { kind: 'renderPng'; name: string; render: PngRender }
+  /** Save one file via a browser download (`Effect::SaveFile`). */
+  | { kind: 'download'; name: string; bytes: Uint8Array }
+  /** Save several files as sequential downloads (`Effect::SaveFiles`; no zip, no folder picker on web). */
+  | { kind: 'downloadFiles'; files: { name: string; bytes: Uint8Array }[] }
+  | { kind: 'fullscreen'; on: boolean }
+  | { kind: 'wakeLock'; on: boolean }
+  | { kind: 'title'; text: string }
+  | { kind: 'beginEdit'; id: string; text: string; selStart: number; selEnd: number }
+  | { kind: 'textSelection'; start: number; end: number }
+  | { kind: 'endEdit' }
+  | { kind: 'pickFile'; purpose: string; extensions: string[]; multiple: boolean }
+  | { kind: 'readClipboard' }
+  | { kind: 'fetch'; url: string; purpose: string }
+  | { kind: 'focusUi'; id: string | null }
+  /** Playback state for one GIF/video item; `time` is seconds (video) or a frame index (GIF). `asset`: its blob. */
+  | { kind: 'media'; id: string; asset: string | null; playing: boolean; time: number; seek: number | null; loop: boolean;
+      muted: boolean; volume: number; speed: number };
+
+/** Alpha-only glyph mask, row-major, `width * height` bytes. */
+export interface TextMask { width: number; height: number; left: number; top: number; data: Uint8Array; rgba?: false }
+/** Mixed or bitmap-only run with premultiplied RGBA8 and outline RGB baked in. */
+export type TextRaster = (TextMask | (Omit<TextMask, 'rgba'> & { rgba: true })) & {
+  /** Device ppem interval where the selected strikes stay the same, [min, max). */
+  minPpem?: number;
+  maxPpem?: number;
+};
+
+/** One run's glyph quads in paint order. Page indices are local to their kind (0 field, 1 bitmap). */
+export interface GlyphRun { verts: Float32Array; pages: Uint16Array; kinds?: Uint8Array; pending: boolean }
+/** A cell rectangle to write into atlas page `page`. */
+export interface GlyphUpload { page: number; kind?: number; x: number; y: number; width: number; height: number; data: Uint8Array }
+export interface GlyphStats {
+  glyphs: number; pages: number; plain: number; evicted: number;
+  pageSize: number; range: number; guard: number; weightBias: number; bitmapPages?: number;
+}
+
+/** RGBA8 pixels, `width * height * 4` bytes. */
+export interface Rgba { width: number; height: number; data: Uint8Array }
+
+
+/** Metadata already computed by the media worker when the blob is stored in IndexedDB. */
+export interface PreparedDropMeta {
+  hash: string;
+  mime: string;
+  width: number;
+  height: number;
+  size: number;
+  dhash: bigint | null;
+}
+
+/** What was dropped or pasted (spec 7). The core decides what to accept; TS only gathers it. Closest sound reading. */
+export interface DropPayload {
+  files: { name: string; bytes: Uint8Array; prepared?: PreparedDropMeta }[];
+  urls: string[];
+  html: string | null;
+  text: string | null;
+  at: { x: number; y: number } | null;
+  fromPaste: boolean;
+}
+
+/** For the media worker, no App needed (spec 7). Exported by the wasm module. */
+export type PrepareMedia = (bytes: Uint8Array) =>
+  { hash: string; mime: string; width: number; height: number; dhash: bigint | null };

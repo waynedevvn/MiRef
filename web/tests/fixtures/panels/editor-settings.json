@@ -1,0 +1,788 @@
+{
+  "id": "settings",
+  "widget": {
+    "type": "dialog",
+    "title": "Settings"
+  },
+  "children": [
+    {
+      "id": "settings:subtitle",
+      "widget": {
+        "type": "text",
+        "text": "Your workspace, your way.",
+        "tone": "muted"
+      },
+      "children": []
+    },
+    {
+      "id": "settings:nav",
+      "widget": {
+        "type": "tabs",
+        "options": [
+          {
+            "value": "canvas",
+            "label": "Canvas",
+            "icon": "sliders.svg"
+          },
+          {
+            "value": "navigation",
+            "label": "Navigation",
+            "icon": "tool-select.svg"
+          },
+          {
+            "value": "drawing",
+            "label": "Drawing & text",
+            "icon": "tool-draw.svg"
+          },
+          {
+            "value": "profile",
+            "label": "Profile",
+            "icon": "profile.svg"
+          }
+        ],
+        "value": "canvas",
+        "style": "sidebar"
+      },
+      "children": []
+    },
+    {
+      "id": "group:Canvas",
+      "widget": {
+        "type": "group",
+        "title": "Canvas"
+      },
+      "children": [
+        {
+          "id": "settings:desc:canvas",
+          "widget": {
+            "type": "text",
+            "text": "A quiet backdrop for your references.",
+            "tone": "muted"
+          },
+          "children": []
+        },
+        {
+          "id": "setting:theme",
+          "widget": {
+            "type": "segmented",
+            "label": "Appearance",
+            "options": [
+              {
+                "value": "dark",
+                "label": "Dark studio",
+                "icon": null
+              },
+              {
+                "value": "light",
+                "label": "Light studio",
+                "icon": null
+              }
+            ],
+            "value": "dark"
+          },
+          "children": []
+        },
+        {
+          "id": "setting:language",
+          "widget": {
+            "type": "select",
+            "label": "Language",
+            "options": [
+              {
+                "value": "system",
+                "label": "System",
+                "icon": null
+              },
+              {
+                "value": "en",
+                "label": "English",
+                "icon": null
+              },
+              {
+                "value": "vi",
+                "label": "Tiếng Việt",
+                "icon": null
+              },
+              {
+                "value": "ja",
+                "label": "日本語",
+                "icon": null
+              },
+              {
+                "value": "zh-CN",
+                "label": "简体中文",
+                "icon": null
+              },
+              {
+                "value": "ko",
+                "label": "한국어",
+                "icon": null
+              },
+              {
+                "value": "es",
+                "label": "Español",
+                "icon": null
+              },
+              {
+                "value": "de",
+                "label": "Deutsch",
+                "icon": null
+              },
+              {
+                "value": "fr",
+                "label": "Français",
+                "icon": null
+              },
+              {
+                "value": "pt-BR",
+                "label": "Português (Brasil)",
+                "icon": null
+              }
+            ],
+            "value": "system"
+          },
+          "children": []
+        },
+        {
+          "id": "setting:accentColor",
+          "widget": {
+            "type": "colors",
+            "label": "Accent colour",
+            "swatches": [
+              {
+                "value": "#7c9cff",
+                "label": "Blue",
+                "icon": null
+              },
+              {
+                "value": "#dca74e",
+                "label": "Gold",
+                "icon": null
+              },
+              {
+                "value": "#5ec48e",
+                "label": "Green",
+                "icon": null
+              },
+              {
+                "value": "#b094f5",
+                "label": "Violet",
+                "icon": null
+              },
+              {
+                "value": "#e87d9f",
+                "label": "Rose",
+                "icon": null
+              },
+              {
+                "value": "#4dc4cc",
+                "label": "Teal",
+                "icon": null
+              }
+            ],
+            "value": "#7c9cff",
+            "clearable": false,
+            "hexInput": true,
+            "spectrum": {
+              "hue": 225.3435,
+              "sat": 0.5137255,
+              "val": 1.0,
+              "hueRgba": 4128767,
+              "currentRgba": 2090663935,
+              "rgb": [
+                124,
+                156,
+                255
+              ]
+            },
+            "error": ""
+          },
+          "children": []
+        },
+        {
+          "id": "settings:row:canvasBackground",
+          "widget": {
+            "type": "stack",
+            "gap": 6.0
+          },
+          "children": [
+            {
+              "id": "setting:canvasBackground",
+              "widget": {
+                "type": "colors",
+                "label": "Background color",
+                "swatches": [
+                  {
+                    "value": "#f6f1e9",
+                    "label": "#f6f1e9",
+                    "icon": null
+                  },
+                  {
+                    "value": "#d2d8e0",
+                    "label": "#d2d8e0",
+                    "icon": null
+                  },
+                  {
+                    "value": "#929cab",
+                    "label": "#929cab",
+                    "icon": null
+                  },
+                  {
+                    "value": "#241e12",
+                    "label": "#241e12",
+                    "icon": null
+                  },
+                  {
+                    "value": "#0b0e13",
+                    "label": "#0b0e13",
+                    "icon": null
+                  },
+                  {
+                    "value": "#7c9cff",
+                    "label": "#7c9cff",
+                    "icon": null
+                  },
+                  {
+                    "value": "#4aa3ff",
+                    "label": "#4aa3ff",
+                    "icon": null
+                  },
+                  {
+                    "value": "#60cda0",
+                    "label": "#60cda0",
+                    "icon": null
+                  },
+                  {
+                    "value": "#b0f2cb",
+                    "label": "#b0f2cb",
+                    "icon": null
+                  },
+                  {
+                    "value": "#ebd89c",
+                    "label": "#ebd89c",
+                    "icon": null
+                  },
+                  {
+                    "value": "#dca74e",
+                    "label": "#dca74e",
+                    "icon": null
+                  },
+                  {
+                    "value": "#e58958",
+                    "label": "#e58958",
+                    "icon": null
+                  },
+                  {
+                    "value": "#d96b68",
+                    "label": "#d96b68",
+                    "icon": null
+                  },
+                  {
+                    "value": "#b7628a",
+                    "label": "#b7628a",
+                    "icon": null
+                  },
+                  {
+                    "value": "#b6a0ee",
+                    "label": "#b6a0ee",
+                    "icon": null
+                  },
+                  {
+                    "value": "#876a54",
+                    "label": "#876a54",
+                    "icon": null
+                  }
+                ],
+                "value": "",
+                "clearable": true,
+                "hexInput": true,
+                "spectrum": {
+                  "hue": 30.0,
+                  "sat": 0.17391303,
+                  "val": 0.09019608,
+                  "hueRgba": 4286578943,
+                  "currentRgba": 387257343,
+                  "rgb": [
+                    23,
+                    21,
+                    19
+                  ]
+                },
+                "error": ""
+              },
+              "children": []
+            },
+            {
+              "id": "settings:use-theme-color",
+              "widget": {
+                "type": "actionButton",
+                "label": "Use theme color",
+                "icon": null,
+                "shortcut": null,
+                "kind": "ghost",
+                "disabled": true
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "setting:grid",
+          "widget": {
+            "type": "select",
+            "label": "Canvas grid",
+            "options": [
+              {
+                "value": "none",
+                "label": "None",
+                "icon": null
+              },
+              {
+                "value": "dots",
+                "label": "Dots",
+                "icon": null
+              },
+              {
+                "value": "lines",
+                "label": "Lines",
+                "icon": null
+              }
+            ],
+            "value": "dots"
+          },
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "settings:advanced",
+      "widget": {
+        "type": "stack",
+        "gap": 8.0
+      },
+      "children": [
+        {
+          "id": "settings:advanced:toggle",
+          "widget": {
+            "type": "actionButton",
+            "label": "Advanced",
+            "icon": "chevron-down.svg",
+            "shortcut": null,
+            "kind": "ghost",
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "group:Advanced",
+          "widget": {
+            "type": "stack",
+            "gap": 8.0
+          },
+          "children": [
+            {
+              "id": "settings:row:snap",
+              "widget": {
+                "type": "stack",
+                "gap": 2.0
+              },
+              "children": [
+                {
+                  "id": "setting:snap",
+                  "widget": {
+                    "type": "toggle",
+                    "label": "Snap to grid",
+                    "value": false,
+                    "disabled": false
+                  },
+                  "children": []
+                },
+                {
+                  "id": "settings:desc:snap",
+                  "widget": {
+                    "type": "text",
+                    "text": "Place objects on a consistent rhythm.",
+                    "tone": "muted"
+                  },
+                  "children": []
+                }
+              ]
+            },
+            {
+              "id": "settings:row:smartGuides",
+              "widget": {
+                "type": "stack",
+                "gap": 2.0
+              },
+              "children": [
+                {
+                  "id": "setting:smartGuides",
+                  "widget": {
+                    "type": "toggle",
+                    "label": "Smart guides",
+                    "value": true,
+                    "disabled": false
+                  },
+                  "children": []
+                },
+                {
+                  "id": "settings:desc:smartGuides",
+                  "widget": {
+                    "type": "text",
+                    "text": "Align moving items to nearby edges and centres.",
+                    "tone": "muted"
+                  },
+                  "children": []
+                }
+              ]
+            },
+            {
+              "id": "settings:row:canvasFlipX",
+              "widget": {
+                "type": "stack",
+                "gap": 2.0
+              },
+              "children": [
+                {
+                  "id": "setting:canvasFlipX",
+                  "widget": {
+                    "type": "toggle",
+                    "label": "Flip view horizontally",
+                    "value": false,
+                    "disabled": false
+                  },
+                  "children": []
+                },
+                {
+                  "id": "settings:desc:canvasFlipX",
+                  "widget": {
+                    "type": "text",
+                    "text": "Mirror the whole canvas view without changing your images.",
+                    "tone": "muted"
+                  },
+                  "children": []
+                }
+              ]
+            },
+            {
+              "id": "settings:row:canvasGray",
+              "widget": {
+                "type": "stack",
+                "gap": 2.0
+              },
+              "children": [
+                {
+                  "id": "setting:canvasGray",
+                  "widget": {
+                    "type": "toggle",
+                    "label": "Canvas grayscale",
+                    "value": false,
+                    "disabled": false
+                  },
+                  "children": []
+                },
+                {
+                  "id": "settings:desc:canvasGray",
+                  "widget": {
+                    "type": "text",
+                    "text": "Compare values without the distraction of color.",
+                    "tone": "muted"
+                  },
+                  "children": []
+                }
+              ]
+            },
+            {
+              "id": "settings:row:viewFilter",
+              "widget": {
+                "type": "stack",
+                "gap": 6.0
+              },
+              "children": [
+                {
+                  "id": "setting:viewFilter",
+                  "widget": {
+                    "type": "select",
+                    "label": "View filter",
+                    "options": [
+                      {
+                        "value": "normal",
+                        "label": "Normal",
+                        "icon": null
+                      },
+                      {
+                        "value": "grayscale",
+                        "label": "Grayscale",
+                        "icon": null
+                      },
+                      {
+                        "value": "contrast",
+                        "label": "Contrast",
+                        "icon": null
+                      },
+                      {
+                        "value": "line-art",
+                        "label": "Line art",
+                        "icon": null
+                      },
+                      {
+                        "value": "red",
+                        "label": "Red channel",
+                        "icon": null
+                      },
+                      {
+                        "value": "green",
+                        "label": "Green channel",
+                        "icon": null
+                      },
+                      {
+                        "value": "blue",
+                        "label": "Blue channel",
+                        "icon": null
+                      }
+                    ],
+                    "value": "normal"
+                  },
+                  "children": []
+                },
+                {
+                  "id": "settings:desc:viewFilter",
+                  "widget": {
+                    "type": "text",
+                    "text": "Apply a view-only colour or value check to the whole canvas.",
+                    "tone": "muted"
+                  },
+                  "children": []
+                }
+              ]
+            },
+            {
+              "id": "settings:row:canvasLocked",
+              "widget": {
+                "type": "stack",
+                "gap": 2.0
+              },
+              "children": [
+                {
+                  "id": "setting:canvasLocked",
+                  "widget": {
+                    "type": "toggle",
+                    "label": "Lock canvas camera",
+                    "value": false,
+                    "disabled": false
+                  },
+                  "children": []
+                },
+                {
+                  "id": "settings:desc:canvasLocked",
+                  "widget": {
+                    "type": "text",
+                    "text": "Keep this view while reviewing your board.",
+                    "tone": "muted"
+                  },
+                  "children": []
+                }
+              ]
+            },
+            {
+              "id": "settings:row:minimap",
+              "widget": {
+                "type": "stack",
+                "gap": 2.0
+              },
+              "children": [
+                {
+                  "id": "setting:minimap",
+                  "widget": {
+                    "type": "toggle",
+                    "label": "Show minimap",
+                    "value": false,
+                    "disabled": false
+                  },
+                  "children": []
+                },
+                {
+                  "id": "settings:desc:minimap",
+                  "widget": {
+                    "type": "text",
+                    "text": "Show a bird's-eye navigator in the corner of large boards.",
+                    "tone": "muted"
+                  },
+                  "children": []
+                }
+              ]
+            },
+            {
+              "id": "settings:row:autoplayMedia",
+              "widget": {
+                "type": "stack",
+                "gap": 2.0
+              },
+              "children": [
+                {
+                  "id": "setting:autoplayMedia",
+                  "widget": {
+                    "type": "toggle",
+                    "label": "Autoplay media",
+                    "value": true,
+                    "disabled": false
+                  },
+                  "children": []
+                },
+                {
+                  "id": "settings:desc:autoplayMedia",
+                  "widget": {
+                    "type": "text",
+                    "text": "Automatically play GIFs and videos when visible.",
+                    "tone": "muted"
+                  },
+                  "children": []
+                }
+              ]
+            },
+            {
+              "id": "settings:row:selectAllOnEdit",
+              "widget": {
+                "type": "stack",
+                "gap": 2.0
+              },
+              "children": [
+                {
+                  "id": "setting:selectAllOnEdit",
+                  "widget": {
+                    "type": "toggle",
+                    "label": "Select all when editing text",
+                    "value": false,
+                    "disabled": false
+                  },
+                  "children": []
+                },
+                {
+                  "id": "settings:desc:selectAllOnEdit",
+                  "widget": {
+                    "type": "text",
+                    "text": "Start with the whole note selected.",
+                    "tone": "muted"
+                  },
+                  "children": []
+                }
+              ]
+            },
+            {
+              "id": "settings:row:textureBudget",
+              "widget": {
+                "type": "stack",
+                "gap": 6.0
+              },
+              "children": [
+                {
+                  "id": "settings:desc:textureBudget",
+                  "widget": {
+                    "type": "text",
+                    "text": "GPU texture budget for large boards.",
+                    "tone": "muted"
+                  },
+                  "children": []
+                },
+                {
+                  "id": "settings:memory:controls",
+                  "widget": {
+                    "type": "row",
+                    "gap": 8.0
+                  },
+                  "children": [
+                    {
+                      "id": "setting:textureBudget",
+                      "widget": {
+                        "type": "select",
+                        "label": "Image memory",
+                        "options": [
+                          {
+                            "value": "64",
+                            "label": "Light (64 MiB)",
+                            "icon": null
+                          },
+                          {
+                            "value": "96",
+                            "label": "Balanced (96 MiB)",
+                            "icon": null
+                          },
+                          {
+                            "value": "192",
+                            "label": "Large boards (192 MiB)",
+                            "icon": null
+                          },
+                          {
+                            "value": "256",
+                            "label": "Default (256 MiB)",
+                            "icon": null
+                          },
+                          {
+                            "value": "384",
+                            "label": "Maximum (384 MiB)",
+                            "icon": null
+                          }
+                        ],
+                        "value": "256"
+                      },
+                      "children": []
+                    },
+                    {
+                      "id": "settings:release-cache",
+                      "widget": {
+                        "type": "actionButton",
+                        "label": "Release image cache",
+                        "icon": null,
+                        "shortcut": null,
+                        "kind": "surface",
+                        "disabled": false
+                      },
+                      "children": []
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "settings:footer:divider",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "settings:footer",
+      "widget": {
+        "type": "row",
+        "gap": 12.0
+      },
+      "children": [
+        {
+          "id": "settings:foot-note",
+          "widget": {
+            "type": "text",
+            "text": "Changes apply immediately and save on this device.",
+            "tone": "muted"
+          },
+          "children": []
+        },
+        {
+          "id": "settings:done",
+          "widget": {
+            "type": "actionButton",
+            "label": "Done",
+            "icon": null,
+            "shortcut": null,
+            "kind": "gold",
+            "disabled": false
+          },
+          "children": []
+        }
+      ]
+    }
+  ]
+}

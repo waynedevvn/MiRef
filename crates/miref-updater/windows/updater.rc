@@ -1,0 +1,3 @@
+// "Updater" in the file name makes Windows treat the exe as an installer and ask for admin
+// (error 740) unless the manifest says asInvoker. RT_MANIFEST = 24, CREATEPROCESS_MANIFEST_RESOURCE_ID = 1.
+1 24 "updater.manifest"

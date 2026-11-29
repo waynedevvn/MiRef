@@ -1,0 +1,11 @@
+[Unit]
+Description=MiRef keeper nightly backup (no images) to the VM disk
+
+[Service]
+Type=oneshot
+# root: reads the 0700 data folder; writes only the backup folder
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/backups
+PrivateTmp=true
+ExecStart=/usr/local/bin/miref-keeper-backup

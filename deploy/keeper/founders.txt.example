@@ -1,0 +1,3 @@
+# Closed test: node ids (64 hex characters, one per line) that may turn "Keep online" on.
+# Copy to /etc/miref-keeper/founders.txt. Blank lines and # comments are ignored.
+# Counted per founder device (20 boards each). Replaced by accounts in wave 8 (K12, O5).

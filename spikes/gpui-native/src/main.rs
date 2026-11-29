@@ -1,0 +1,3624 @@
+//! Native GPUI shell for MiRef over the Metal canvas.
+// Release builds on Windows are a GUI app: no console window next to MiRef.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod board;
+mod device;
+mod drop_order;
+mod frame;
+mod item_drag;
+#[cfg(target_os = "macos")]
+mod native_menu;
+mod media_prep;
+mod open_routing;
+mod platform;
+mod selection_bar;
+mod services;
+mod session;
+mod shell;
+mod store;
+mod ui_custom;
+mod ui_view;
+mod updater;
+mod screens;
+mod window_host;
+mod workspace;
+
+mod icons {
+    include!(concat!(env!("OUT_DIR"), "/icons.rs"));
+}
+
+use frame::Frame;
+use session::{BoardSession, OrderedDrop};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use ref_canvas::{Bounds as CanvasBounds, Renderer, Stats, TextMode};
+use ref_core::action::{self, Action};
+use ref_core::camera::Camera;
+use ref_core::gesture::{Button, Pointer, Wheel};
+use ref_core::{Effect, Event, theme};
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use window_host::DesktopWorkspace;
+use workspace::{BoardKey, SessionId, TabId};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+unsafe extern "C" {
+    fn mi_collect(force: bool);
+    #[cfg(target_os = "macos")]
+    fn mi_option_set(option: i32, value: std::ffi::c_long);
+}
+
+// Same allocator settings as the Studio app, set before its first allocation, so memory numbers compare fairly.
+#[cfg(target_os = "macos")]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static TUNE_ALLOCATOR: extern "C" fn() = {
+    extern "C" fn tune() { for (option, value) in [(3, 0), (4, 0), (5, 1), (12, 1), (15, 0)] { unsafe { mi_option_set(option, value) }; } }
+    tune
+};
+
+#[cfg(not(target_os = "macos"))]
+actions!(miref_gpui, [Quit]);
+#[cfg(target_os = "macos")]
+use native_menu::{MenuCommand, Quit};
+
+static LIGHT_THEME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ACTIVE_ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(theme::ACCENT);
+static ACTIVE_ACCENT: std::sync::RwLock<theme::AccentPalette> =
+    std::sync::RwLock::new(theme::AccentPalette::DEFAULT);
+
+/// Whether the Light Studio UI appearance is currently active.
+pub(crate) fn is_light_theme() -> bool {
+    LIGHT_THEME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Active runtime dark+light accent palette.
+pub(crate) fn active_accent() -> theme::AccentPalette {
+    *ACTIVE_ACCENT.read().unwrap()
+}
+
+/// Resolve a dark Studio `0xRRGGBBAA` UI chrome token into its active theme + accent `0xRRGGBBAA`.
+pub(crate) fn resolve_u32(hex: u32) -> u32 {
+    theme::resolve_color_with(hex, is_light_theme(), &active_accent())
+}
+
+/// Convert a dark Studio `0xRRGGBBAA` UI chrome token into a GPUI [`Rgba`] colour for the active theme.
+/// Show a local board's folder (`<library>/boards/<id>`) in Finder / Explorer.
+pub(crate) fn reveal_board(id: &str, cx: &App) {
+    if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
+        return;
+    }
+    let library = window_host::DesktopWorkspace::roots(cx).1;
+    let dir = library.read().map(|root| root.join("boards").join(id));
+    if let Ok(dir) = dir
+        && dir.exists()
+    {
+        platform::reveal_path(&dir);
+    }
+}
+
+/// How long a hidden window keeps its board's GPU textures before releasing them.
+const HIDDEN_CANVAS_SUSPEND_AFTER: Duration = Duration::from_secs(120);
+
+/// Whether a minimized window keeps its textures instead of releasing them after the hidden delay.
+///
+/// Windows reports a minimized window as hidden (`IsWindowVisible && !IsIconic` in GPUI), so the
+/// hidden path would release the board's textures 120 s into a minimize and the restore then
+/// reloads every image (~8 s of placeholders on the QA VM, win-report W6). macOS keeps the existing
+/// 120 s hidden-window policy.
+const KEEP_TEXTURES_WHILE_MINIMIZED: bool = cfg!(target_os = "windows");
+
+/// Delay before a hidden window drops its GPU canvas textures, or `None` to keep them.
+fn hidden_suspend_after(minimized: bool, keep_while_minimized: bool) -> Option<Duration> {
+    if minimized && keep_while_minimized { None } else { Some(HIDDEN_CANVAS_SUSPEND_AFTER) }
+}
+
+pub(crate) fn col(hex: u32) -> Rgba {
+    rgba(resolve_u32(hex))
+}
+
+/// Convert a literal data colour (`0xRRGGBBAA`, e.g. user swatch or peer colour) into a GPUI [`Rgba`] without theme remapping.
+pub(crate) fn raw_col(hex: u32) -> Rgba {
+    rgba(hex)
+}
+
+/// Embedded SVG icon assets extracted verbatim from `docs/design/final/*.html`.
+struct Assets;
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        match path {
+            "miref-mark.svg" => return Ok(Some(Cow::Borrowed(include_bytes!("../assets/miref-mark.svg")))),
+            "miref-wordmark.svg" => return Ok(Some(Cow::Borrowed(include_bytes!("../assets/miref-wordmark.svg")))),
+            "miref-wordmark-light.svg" => {
+                return Ok(Some(Cow::Borrowed(include_bytes!("../assets/miref-wordmark-light.svg"))));
+            }
+            _ => {}
+        }
+        if let Some(bytes) = icons::get(path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut out = gpui_kit::assets::Assets.list(path)?;
+        if path.is_empty() || path == "icons" {
+            out.extend(icons::ALL.iter().map(|&name| SharedString::from(name)));
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Source {
+    Library,
+    BoardId(String),
+    Link(String),
+    CheckBoard(Option<String>),
+    File(std::path::PathBuf),
+}
+/// Settings for comparing renders: no interface over the canvas, a set window size, and a camera read from a file.
+struct Check { size: [f32; 2], camera: Option<std::path::PathBuf>, dump: Option<std::path::PathBuf> }
+
+struct Editing { id: String, state: Entity<TextareaState>, _events: Subscription, _selection: Subscription }
+
+/// Shortest gap between two sends of local edits.
+const SEND_GAP: Duration = Duration::from_millis(50);
+
+struct CanvasHost<R = Renderer, S = platform::WindowSurfaceGuard> {
+    // Rust drops fields in order. The render thread must stop before its native surface is destroyed.
+    renderer: R,
+    _surface: S,
+    stats: Arc<Mutex<Stats>>,
+}
+
+enum CanvasDetach {
+    Park,
+    Release,
+}
+
+impl CanvasDetach {
+    fn for_tab_change(canvas_visible: bool) -> Self {
+        if canvas_visible { Self::Park } else { Self::Release }
+    }
+}
+
+struct Studio {
+    /// Durable board state: the core, frame builder, ordered drops and send throttle. It survives
+    /// moving the board to another window; only `mount`/`unmount` change around it.
+    session: BoardSession,
+    tab: TabId,
+    session_id: SessionId,
+    mounted: Option<AnyWindowHandle>,
+    stage_claim: Option<Rc<Cell<bool>>>,
+    board_identity: Option<String>,
+    /// Board ID being imported asynchronously (`Effect::RunBoardImport`), until it finishes or cancels.
+    importing_board: Option<String>,
+    /// Last `Effect::Error` text produced by `dispatch_event` (used by `open_routing`).
+    last_dispatch_error: Option<String>,
+    /// Whether the last `dispatch_event` requested a sign-in or identity token (`require_token`).
+    last_dispatch_auth_requested: bool,
+    canvas: Option<Rc<CanvasHost>>,
+    canvas_visible: bool,
+    /// The renderer dropped this board's GPU textures (hidden long enough, or unmounted).
+    canvas_suspended: bool,
+    /// Bumped on every visibility change so a delayed suspend can tell it is stale.
+    hide_token: u64,
+    media_nodes: HashMap<String, String>,
+    media_intent: HashMap<String, ref_canvas::Media>,
+    drop_enabled: Option<Arc<AtomicBool>>,
+    config_root: std::path::PathBuf,
+    library_root: Arc<std::sync::RwLock<std::path::PathBuf>>,
+    size: [f32; 2],
+    dpr: f32,
+    /// The macOS window buttons are hidden (overlay, focus and slideshow show none).
+    buttons_hidden: bool,
+    /// Last tab-strip visibility applied to `BoardSession::viewport_area`.
+    strip_viewport_active: bool,
+    space: bool,
+    canvas_hovered: bool,
+    pointer_at: Option<[f64; 2]>,
+    /// Latest pen/trackpad pressure (`MousePressureEvent`), or `None` for a plain mouse.
+    pointer_pressure: Option<f32>,
+    canvas_cursor: ref_core::select::CanvasCursor,
+    editing: Option<Editing>,
+    stats: Arc<Mutex<Stats>>,
+    shown: Stats,
+    focus: FocusHandle,
+    bare: bool,
+    dump: Option<std::path::PathBuf>,
+    gallery: bool,
+    shell_ui: shell::ShellUi,
+    selection_ui: selection_bar::SelectionUi,
+    ui_inputs: HashMap<String, Entity<InputState>>,
+    /// Focus handles for the Adjust Color histogram level handles, keyed by handle node id.
+    histogram_focus: HashMap<String, FocusHandle>,
+    /// The screen harness holds a file drag that no OS drag backs (26-empty-board).
+    held_file_drag: bool,
+    /// Active native macOS external drag (browser or Finder) over this window.
+    native_drag_active: bool,
+    ui_input_meta: HashMap<String, ui_view::InputMeta>,
+    ui_sliders: HashMap<String, std::rc::Rc<Cell<Option<Bounds<Pixels>>>>>,
+    thumb_cache: HashMap<(String, String), Option<Arc<gpui_kit::Image>>>,
+    /// Tab-strip favicon of the open board, read by the window host.
+    pub(crate) favicon: shell::favicon::FaviconState,
+    /// The window whose GPU atlas still holds `thumb_cache` after a visible tab switch; a later
+    /// mount in another window drops them there.
+    thumb_window: Option<AnyWindowHandle>,
+    avatar_cache: HashMap<String, Option<Arc<gpui_kit::Image>>>,
+    services: services::Services,
+    #[cfg(target_os = "macos")]
+    last_native_menu: Option<native_menu::MenuSnapshot>,
+    #[cfg(target_os = "macos")]
+    /// Core state the native menu reads may have changed since the last rebuild.
+    menu_dirty: bool,
+}
+
+// The durable half of `Studio` is the board session. Deref keeps every existing board-facing call
+// site (`self.core`, `studio.scene`, `self.drops`, ...) reading the session's state, while the
+// window-bound presentation stays on `Studio` itself.
+impl std::ops::Deref for Studio {
+    type Target = BoardSession;
+    fn deref(&self) -> &Self::Target {
+        &self.session
+    }
+}
+
+impl std::ops::DerefMut for Studio {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.session
+    }
+}
+
+fn is_link(arg: &str) -> bool {
+    arg.starts_with("miref://") || arg.starts_with("https://") || arg.starts_with("http://")
+}
+
+fn is_board_file_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mir" | "pur"))
+}
+
+fn classify_source(first: Option<&str>, second: Option<&str>, has_check: bool) -> Source {
+    match first {
+        Some("--pur") => Source::File(second.unwrap_or_default().into()),
+        Some(arg) if has_check => Source::CheckBoard(Some(arg.to_owned())),
+        None if has_check => Source::CheckBoard(None),
+        Some(arg) if is_link(arg) => Source::Link(arg.to_owned()),
+        Some(arg) if is_board_file_path(std::path::Path::new(arg)) && std::path::Path::new(arg).is_file() => {
+            Source::File(arg.into())
+        }
+        Some(arg) => Source::BoardId(arg.to_owned()),
+        None => Source::Library,
+    }
+}
+
+/// Free an image's decoded texture in `window` and its cached asset.
+pub(crate) fn drop_gpu_image(image: &Arc<gpui_kit::Image>, window: &mut Window, cx: &mut App) {
+    if let Some(rendered) = image.clone().get_render_image(window, cx) {
+        let _ = window.drop_image(rendered);
+    }
+    image.clone().remove_asset(cx);
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn file_url_to_path(url: &str) -> Option<std::path::PathBuf> {
+    let rest = url
+        .strip_prefix("file://localhost")
+        .or_else(|| url.strip_prefix("file://"))?;
+    let decoded = percent_decode_utf8(rest)?;
+    #[cfg(windows)]
+    let decoded = {
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+            decoded[1..].to_owned()
+        } else {
+            decoded
+        }
+    };
+    Some(std::path::PathBuf::from(decoded))
+}
+
+/// Translate a GPUI keystroke into the core's normalized shortcut representation.
+fn chord(key: &gpui_kit::Keystroke) -> ref_core::keys::Chord {
+    // GPUI folds Shift into printable punctuation on macOS.
+    let (name, shift) = match key.key.as_str() {
+        "{" => ("[".into(), true),
+        "}" => ("]".into(), true),
+        // Shift+= arrives as "+" with Shift held; the plus key itself is the shortcut.
+        "+" => ("+".into(), false),
+        name => (name.to_ascii_lowercase(), key.modifiers.shift),
+    };
+    ref_core::keys::Chord {
+        key: name,
+        cmd: key.modifiers.platform,
+        ctrl: key.modifiers.control,
+        alt: key.modifiers.alt,
+        shift,
+    }
+}
+
+fn pointer_button(button: MouseButton) -> Button {
+    match button {
+        MouseButton::Middle => Button::Middle,
+        MouseButton::Right => Button::Right,
+        MouseButton::Navigate(_) => Button::Aux,
+        _ => Button::Left,
+    }
+}
+
+/// Resolve a callback's original session through the tab's current registry location.
+fn current_session_location<H: PartialEq>(
+    tabs: &workspace::Workspace<H>,
+    tab: TabId,
+    session: &H,
+    home_view: impl FnOnce() -> Option<H>,
+) -> Option<workspace::TabLocation> {
+    let is_current = match tabs.tab(tab)?.slot().handle() {
+        Some(handle) => handle == session,
+        // Home can have a Studio before the tab has a live board slot.
+        None => home_view().as_ref() == Some(session),
+    };
+    if !is_current {
+        return None;
+    }
+    tabs.locate(tab)
+}
+
+enum OwnerUpdate {
+    Delivered,
+    Retry,
+    Closed,
+}
+
+fn finish_send_timer(session: &mut BoardSession, is_current: impl FnOnce() -> bool) -> bool {
+    session.clear_send_timer();
+    !session.is_closed() && is_current()
+}
+
+impl Studio {
+    fn update_at_owner(
+        tab: TabId,
+        this: &WeakEntity<Self>,
+        cx: &mut App,
+        update: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
+    ) -> OwnerUpdate {
+        let Some(view) = this.upgrade() else { return OwnerUpdate::Closed };
+        if view.read(cx).session.is_closed() {
+            return OwnerUpdate::Closed;
+        }
+        let Some(ws) = cx.try_global::<DesktopWorkspace>() else { return OwnerUpdate::Retry };
+        if current_session_location(&ws.tabs, tab, &view, || ws.view(tab)).is_none() {
+            return OwnerUpdate::Retry;
+        }
+        let Some(owner) = DesktopWorkspace::owner(tab, cx) else { return OwnerUpdate::Retry };
+        match owner.update(cx, |_, window, cx| {
+            view.update(cx, |studio, cx| update(studio, window, cx));
+        }) {
+            Ok(()) => OwnerUpdate::Delivered,
+            Err(_) => OwnerUpdate::Retry,
+        }
+    }
+
+    fn new(
+        tab: TabId,
+        session_id: SessionId,
+        check: Option<&Check>,
+        gallery: bool,
+        live_stats: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let is_screen = std::env::var_os("MIREF_SCREEN").is_some();
+        let (config_root, library_root, broker, custom_folder) = DesktopWorkspace::roots(cx);
+        let initial_lib = library_root.read().unwrap().clone();
+        let store = store::FileStore::with_roots(config_root.clone(), library_root.clone());
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64);
+        let mut core = ref_core::Core::new(Box::new(store), seed);
+        ref_core::library::set_session_id(&mut core, session_id.get());
+        core.set_platform(ref_core::Platform::current());
+        #[cfg(target_os = "macos")]
+        core.set_capabilities(ref_core::Capabilities::macos());
+        core.set_system_locales(platform::system_locales());
+        core.set_async_import(true);
+        core.set_async_color_sort(true);
+        let mut desktop = device::DesktopDevice::new(&config_root);
+        if is_screen { desktop = desktop.frozen_at(screens::SCREEN_NOW_MS); }
+        core.set_device(Box::new(desktop));
+        let (library_coord, transfers, import_cancels) = DesktopWorkspace::coordinators(cx);
+        let services = services::Services::new_with_shared(
+            &config_root,
+            library_root.clone(),
+            library_coord,
+            transfers,
+            import_cancels,
+            broker,
+            tab,
+            window,
+            cx,
+        );
+        // `WindowHost` owns external OS drops per window; keep `Services`' legacy hook disabled so
+        // background/staged `Studio` instances never intercept drops meant for the active tab.
+        services.set_drop_enabled(false);
+        // The screen harness sets the signed-in user itself; a real status reply would replace it.
+        if !is_screen {
+            services.run_auth(ref_core::auth::Out::Status);
+            let create_root = !custom_folder;
+            if let Err(err) = store::FileStore::probe_library_root(&initial_lib, create_root) {
+                let title = if custom_folder {
+                    ref_core::i18n::tr("Could not open library folder")
+                } else {
+                    ref_core::i18n::tr("Could not open local workspace storage")
+                };
+                let _ = core.set_startup_error(Some((title.into(), err.to_string())));
+            }
+        }
+
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let bare = check.is_some();
+        let mut session = BoardSession::init(core, session_id.get());
+        session.tabs_chrome_enabled =
+            session.core.capabilities().tabs && !bare && !gallery && !is_screen;
+        let strip_viewport_active = session.strip_visible();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let alive = cx.update(|cx| {
+                let Some(owner) = DesktopWorkspace::owner(tab, cx) else { return false };
+                owner.update(cx, |_, window, cx| {
+                    this.update(cx, |studio, cx| {
+                        if studio.mounted == Some(window.window_handle()) {
+                            open_routing::note_window_bounds(
+                                studio.tab,
+                                window,
+                                studio.core.modes().overlay,
+                                cx,
+                            );
+                        }
+                        if studio.canvas_visible
+                            && !studio.core.modes().overlay
+                            && DesktopWorkspace::can_save_window_bounds(window.window_handle(), cx)
+                        {
+                            platform::save_window_bounds(&studio.config_root, window);
+                        }
+                        studio.dispatch_event(Event::Tick, window, cx);
+                    }).is_ok()
+                }).unwrap_or(false)
+            });
+            if !alive { break; }
+        }).detach();
+        if live_stats {
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let alive = this.update(cx, |this, cx| {
+                    let now = *this.stats.lock().unwrap();
+                    if now.gpu_bytes != this.shown.gpu_bytes || now.textures != this.shown.textures { this.shown = now; cx.notify(); }
+                });
+                if alive.is_err() { break; }
+            }).detach();
+        }
+        // Debug driver for frame timing: `MIREF_AUTO_NAV=1` replays pinch zoom and trackpad pan at 120 Hz
+        // through the normal dispatch path; `MIREF_AUTO_NAV_SECS=n` quits after n seconds.
+        if std::env::var_os("MIREF_AUTO_NAV").is_some_and(|v| v == "1") {
+            let secs: f64 = std::env::var("MIREF_AUTO_NAV_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(f64::INFINITY);
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                let start = Instant::now();
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(8)).await;
+                    let t = start.elapsed().as_secs_f64();
+                    let alive = this.update_in(cx, |studio, window, cx| {
+                        if t > secs { cx.defer(window_host::request_quit); return; }
+                        let area = studio.viewport_area();
+                        let at = [area[0] + area[2] * 0.5, area[1] + area[3] * 0.5];
+                        // 3 s pinch, 1 s still, 3 s two-finger pan, 1 s still.
+                        let phase = t % 8.;
+                        if (3. ..4.).contains(&phase) || phase >= 7. { return; }
+                        let event = if phase < 3. {
+                            Event::Pinch { at, delta: 0.03 * (phase * std::f64::consts::TAU / 1.5).cos(), alt: false }
+                        } else {
+                            let a = phase * std::f64::consts::TAU;
+                            Event::Wheel(Wheel { at, dx: 14. * a.cos(), dy: 14. * a.sin(), ctrl: false, shift: false, alt: false, lines: false, precise: true })
+                        };
+                        studio.dispatch_event(event, window, cx);
+                    });
+                    if alive.is_err() { break; }
+                }
+            })
+            .detach();
+        }
+        // Comparison runs: the camera follows a small text file, "x y zoom".
+        if let Some(path) = check.and_then(|c| c.camera.clone()) {
+            cx.spawn(async move |this, cx| {
+                let mut last = String::new();
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                    let now = std::fs::read_to_string(&path).unwrap_or_default();
+                    if now == last { continue; }
+                    let v: Vec<f64> = now.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+                    last = now;
+                    if v.len() != 3 { continue; }
+                    let alive = this.update(cx, |this, cx| {
+                        let flip_x = this.core.view_flipped();
+                        this.core.set_camera(Camera { x: v[0], y: v[1], zoom: v[2], flip_x });
+                        this.fitted = true;
+                        this.send_view();
+                        cx.notify();
+                    });
+                    if alive.is_err() { break; }
+                }
+            }).detach();
+        }
+        let dump = check.and_then(|check| check.dump.clone());
+        let focus = cx.focus_handle();
+        Self {
+            session,
+            tab,
+            session_id,
+            mounted: None,
+            stage_claim: None,
+            board_identity: None,
+            importing_board: None,
+            last_dispatch_error: None,
+            last_dispatch_auth_requested: false,
+            canvas: None,
+            canvas_visible: false,
+            canvas_suspended: true,
+            hide_token: 0,
+            media_nodes: HashMap::new(),
+            media_intent: HashMap::new(),
+            drop_enabled: None,
+            config_root,
+            library_root,
+            size: [0., 0.],
+            dpr: 2.,
+            buttons_hidden: false,
+            strip_viewport_active,
+            space: false,
+            canvas_hovered: false,
+            pointer_at: None,
+            pointer_pressure: None,
+            canvas_cursor: ref_core::select::CanvasCursor::Default,
+            editing: None,
+            stats,
+            shown: Stats::default(),
+            focus,
+            bare,
+            dump,
+            gallery,
+            shell_ui: Default::default(),
+            selection_ui: Default::default(),
+            ui_inputs: HashMap::new(),
+            histogram_focus: HashMap::new(),
+            held_file_drag: false,
+            native_drag_active: false,
+            ui_input_meta: HashMap::new(),
+            ui_sliders: HashMap::new(),
+            thumb_cache: HashMap::new(),
+            favicon: Default::default(),
+            thumb_window: None,
+            avatar_cache: HashMap::new(),
+            services,
+            #[cfg(target_os = "macos")]
+            last_native_menu: None,
+            #[cfg(target_os = "macos")]
+            menu_dirty: true,
+        }
+    }
+
+    fn start(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        let screen = std::env::var_os("MIREF_SCREEN");
+        self.sync_theme(cx);
+        window_host::texture_budget_changed(self.core.texture_budget_bytes(), cx);
+        if screen.is_none() && self.canvas.is_some() {
+            self.services.report_update_health();
+        }
+        if let Some(screen) = screen.and_then(|v| v.into_string().ok()) {
+            screens::apply(self, &screen, window, cx);
+            self.sync_theme(cx);
+            self.sync_renderer_settings(cx);
+            self.sync_native_menus(window, cx);
+        }
+        if self.gallery {
+            window.set_window_title(&ref_core::i18n::tr("MiRef — Widget Gallery"));
+            return;
+        }
+        let event = match source {
+            Source::CheckBoard(id) => id
+                .or_else(|| ref_core::library::list(&self.core).first().map(|b| b.id.clone()))
+                .map(Event::OpenBoard),
+            Source::File(path) => {
+                self.services.import_paths("import".into(), vec![path], vec![], window, cx);
+                None
+            }
+            Source::BoardId(id) => Some(Event::OpenBoard(id)),
+            Source::Link(link) => Some(Event::OpenLink(link)),
+            Source::Library => None,
+        };
+        if let Some(event) = event {
+            self.dispatch_event(event, window, cx);
+        }
+    }
+
+    /// Mount the retained session on the owner's canvas with fresh window UI.
+    fn mount(
+        &mut self,
+        canvas: Option<Rc<CanvasHost>>,
+        drop_enabled: Arc<AtomicBool>,
+        stage_claim: Rc<Cell<bool>>,
+        visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(canvas) = &canvas {
+            self.stats = canvas.stats.clone();
+        }
+        self.canvas = canvas;
+        if let Some(old) = self.thumb_window.take()
+            && old != window.window_handle()
+        {
+            let images: Vec<_> = self.thumb_cache.drain().filter_map(|(_, image)| image).collect();
+            let _ = cx.update_window(old, |_, old_window, cx| {
+                for image in images {
+                    if let Some(rendered) = image.clone().get_render_image(old_window, cx) {
+                        let _ = old_window.drop_image(rendered);
+                    }
+                    image.remove_asset(cx);
+                }
+            });
+        }
+        self.mounted = Some(window.window_handle());
+        open_routing::note_window_drop_enabled(self.tab, drop_enabled.clone(), window, cx);
+        self.drop_enabled = Some(drop_enabled);
+        self.stage_claim = Some(stage_claim);
+        self.canvas_visible = visible;
+        self.focus = cx.focus_handle();
+        let hide_buttons = self.hides_window_buttons();
+        self.buttons_hidden = hide_buttons;
+        platform::set_window_buttons(window, hide_buttons);
+        self.apply_window_policy(window);
+        self.sync_stage(self.core.modes().slideshow.is_some(), window);
+        platform::sync_canvas_bounds(window);
+        platform::log_window_dpi(window, "viewport");
+        self.rebind_canvas(window);
+        self.sync_window_title(window);
+        self.sync_renderer_settings(cx);
+        self.focus.focus(window, cx);
+        self.refresh_native_menus(window, cx);
+        cx.notify();
+    }
+
+    fn hides_window_buttons(&self) -> bool {
+        let m = self.core.modes();
+        m.overlay || m.focus || m.slideshow.is_some()
+    }
+
+    fn renderer(&self) -> Option<&Renderer> {
+        self.canvas.as_ref().filter(|_| self.canvas_visible).map(|canvas| &canvas.renderer)
+    }
+
+    fn apply_window_policy(&self, window: &Window) {
+        let modes = self.core.modes();
+        platform::set_window_flags(
+            window,
+            if modes.overlay { modes.overlay_on_top } else { modes.always_on_top },
+            modes.overlay,
+            modes.overlay && modes.click_through,
+            if modes.overlay { modes.opacity } else { 1. },
+        );
+        platform::set_click_through_hotkey_for_window(window, modes.overlay && modes.click_through);
+    }
+
+    fn sync_stage(&self, stage: bool, window: &Window) {
+        if !self.bare && !self.gallery && std::env::var_os("MIREF_SCREEN").is_none()
+            && let Some(claim) = self.stage_claim.as_ref()
+        {
+            window_host::set_stage_fullscreen(claim, stage, window);
+        }
+    }
+
+    fn rebind_canvas(&mut self, window: &Window) {
+        let bounds = canvas_bounds(window);
+        self.size = [bounds.width as f32, bounds.height as f32];
+        self.dpr = bounds.dpr as f32;
+        let state = self.ui_state();
+        let camera = self.core.camera();
+        let mut effects = self.session.resize_canvas(bounds, &state);
+        // The first mount may adjust the viewport, but moving an existing camera must keep it.
+        if self.fitted && self.core.camera() != camera {
+            self.core.set_camera(camera);
+        }
+        if bounds.width > 0. && bounds.height > 0. {
+            effects.extend(self.session.fit_canvas_once(&state));
+        }
+        self.run_presentation_effects(effects);
+        self.sent = false;
+        self.dirty_view = true;
+        if let Some(canvas) = self.canvas.clone() {
+            let renderer = &canvas.renderer;
+            if !self.canvas_visible {
+                self.session.binding_gen = renderer.suspend();
+                self.canvas_suspended = true;
+                return;
+            }
+            self.canvas_suspended = false;
+            let has_scene = self.core.board_visible() || self.core.waiting_for_access();
+            let frame = if has_scene { self.session.frame_all() } else { Some(self.session.clear_frame()) };
+            let next = renderer.binding_gen().saturating_add(1);
+            let board = self.session.canvas_board(self.library_root().join("boards"), next);
+            match renderer.rebind_with_frame(board.clone(), bounds, frame) {
+                Ok(generation) => {
+                    self.session.binding_gen = generation;
+                    self.sent = has_scene;
+                    self.dirty_view = false;
+                    self.restore_media(renderer);
+                }
+                Err(error) => {
+                    // Rejecting a frame must never leave the outgoing tab's pixels bound.
+                    self.session.binding_gen = renderer.rebind(board, bounds);
+                    self.core.push_error(ref_core::i18n::tr("Canvas renderer unavailable"), error);
+                }
+            }
+        }
+    }
+
+    fn set_canvas_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.canvas_visible = visible;
+        self.hide_token = self.hide_token.wrapping_add(1);
+        if visible {
+            if self.canvas_suspended {
+                self.rebind_canvas(window);
+            } else if let Some(canvas) = self.canvas.clone() {
+                // Hidden only briefly: the textures are still on the GPU, so resend the scene for
+                // the same binding without resetting the render state.
+                if let Some(frame) = self.session.frame_all() {
+                    let _ = canvas.renderer.frame_for(self.session.binding_gen, frame);
+                }
+                self.dirty_view = true;
+            }
+            if let Some(enabled) = &self.drop_enabled {
+                enabled.store(true, Ordering::Relaxed);
+            }
+            self.sync_renderer_settings(cx);
+        } else {
+            if let Some(enabled) = &self.drop_enabled {
+                enabled.store(false, Ordering::Relaxed);
+            }
+            // Keep the GPU textures while the window is hidden for a short while (switching apps,
+            // another window on top, a quick minimise): drop them only if it stays hidden. A
+            // minimized window keeps them (see `hidden_suspend_after`), so restoring never reloads.
+            let delay = hidden_suspend_after(platform::window_minimized(window), KEEP_TEXTURES_WHILE_MINIMIZED);
+            let token = self.hide_token;
+            if let Some(delay) = delay {
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(delay).await;
+                    let _ = this.update_in(cx, |studio, window, cx| {
+                        if !studio.canvas_visible && studio.hide_token == token && !studio.canvas_suspended {
+                            studio.suspend_canvas();
+                            studio.clear_board_thumbnails(window, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    fn suspend_canvas(&mut self) {
+        self.detach_canvas(CanvasDetach::Release);
+    }
+
+    fn detach_canvas(&mut self, detach: CanvasDetach) {
+        self.canvas_suspended = true;
+        self.media_nodes.clear();
+        if let Some(canvas) = &self.canvas {
+            self.session.binding_gen = match detach {
+                CanvasDetach::Park => canvas.renderer.park(),
+                CanvasDetach::Release => canvas.renderer.suspend(),
+            };
+        }
+        self.sent = false;
+        self.dirty_view = true;
+    }
+
+    fn clear_board_thumbnails(&mut self, window: &mut Window, cx: &mut App) {
+        self.thumb_window = None;
+        for image in self.thumb_cache.drain().filter_map(|(_, image)| image) {
+            drop_gpu_image(&image, window, cx);
+        }
+    }
+
+    /// Keep the tab favicon in step with the board's lead image. A revision check per call; the
+    /// blob is read and downscaled only when that image changed.
+    fn refresh_favicon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use shell::favicon::{self, Step};
+        // `core` is reached through `Deref`, so take the state out while the board is borrowed.
+        let mut state = std::mem::take(&mut self.favicon);
+        let step = match self.core.board() {
+            Some(board) => state.refresh(self.core.board_id(), board.revision(), || {
+                board.items().into_iter().cloned().collect()
+            }),
+            None => Step::Clear(state.take()),
+        };
+        self.favicon = state;
+        match step {
+            Step::Idle => {}
+            Step::Clear(old) => {
+                if let Some(old) = old {
+                    drop_gpu_image(&old.image, window, cx);
+                }
+                cx.notify();
+            }
+            Step::Load(key) => {
+                let bytes = ref_core::library::board_blob(&self.core, &key.board_id, &key.hash);
+                cx.spawn_in(window, async move |this, cx| {
+                    let png = match bytes {
+                        Some(bytes) => cx.background_executor().spawn(async move { favicon::downscale(&bytes) }).await,
+                        None => None,
+                    };
+                    let image = png.map(|png| Arc::new(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png)));
+                    let _ = this.update_in(cx, |studio, window, cx| {
+                        if let Some(old) = studio.favicon.finish(key, image) {
+                            drop_gpu_image(&old.image, window, cx);
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn run_presentation_effects(&mut self, effects: Vec<Effect>) {
+        // The incoming full frame or outgoing detach handles visual effects.
+        for effect in effects {
+            if let Effect::Net(out) = effect {
+                self.services.run_net(out);
+            }
+        }
+    }
+
+    /// Detach this window's presentation while the durable session stays alive.
+    ///
+    /// This is the hide/tear-off step: composed text is committed through the editor path, then the
+    /// renderer, canvas registration, text box, UI inputs and focus go away. The core keeps its
+    /// document, undo, selection, camera, sync membership, ordered drops and send throttle, so no
+    /// `FitAll`, save, `close_board` or sync leave happens here.
+    /// This studio's manifest-relevant state, for workspace snapshots taken while it is leased.
+    fn leased_state(&self) -> open_routing::LeasedStudio {
+        open_routing::LeasedStudio {
+            tab: self.tab,
+            persistable: self.core.board().is_some() && !self.core.waiting_for_access(),
+            overlay: self.core.modes().overlay,
+        }
+    }
+
+    fn unmount(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let leased = self.leased_state();
+        open_routing::note_tab_unmount(self.tab, window, leased, cx);
+        self.commit_edit(window, cx);
+        let state = self.ui_state();
+        let effects = self.session.unmount(&state);
+        self.run_presentation_effects(effects);
+        self.space = false;
+        self.ui_inputs.clear();
+        self.ui_input_meta.clear();
+        self.histogram_focus.clear();
+        self.ui_sliders.clear();
+        self.shell_ui = Default::default();
+        self.selection_ui = Default::default();
+        if let Some(drop_enabled) = self.drop_enabled.take() {
+            drop_enabled.store(false, Ordering::Relaxed);
+        }
+        self.services.set_drop_enabled(false);
+        self.native_drag_active = false;
+        self.held_file_drag = false;
+        self.canvas_hovered = false;
+        self.pointer_at = None;
+        self.pointer_pressure = None;
+        self.canvas_cursor = ref_core::select::CanvasCursor::Default;
+        platform::set_rotate_cursor_for_window(window, None);
+        // A visible tab switch keeps the Home thumbnails so coming back does not reload them
+        // (owner 28/11: Recent flickered when switching between two Home tabs).
+        if self.canvas_visible {
+            self.thumb_window = Some(window.window_handle());
+        } else {
+            self.clear_board_thumbnails(window, cx);
+        }
+        self.detach_canvas(CanvasDetach::for_tab_change(self.canvas_visible));
+        self.canvas = None;
+        self.canvas_visible = false;
+        self.buttons_hidden = false;
+        self.mounted = None;
+        self.stage_claim = None;
+        platform::set_overlay_interactive_rects(window, Vec::new());
+        platform::set_click_through_hotkey_for_window(window, false);
+        #[cfg(target_os = "macos")]
+        {
+            self.last_native_menu = None;
+            self.menu_dirty = true;
+        }
+        cx.notify();
+    }
+
+    /// Apply the core's canvas settings (texture budget, text mode) to this window's renderer.
+    fn sync_renderer_settings(&self, cx: &App) {
+        if let Some(renderer) = self.renderer() {
+            renderer.set_texture_budget(window_host::visible_texture_budget(self.core.texture_budget_bytes(), cx));
+            renderer.set_text_mode(if self.core.sharp_text() { TextMode::Field } else { TextMode::Raster });
+        }
+    }
+
+    fn open_external_urls(&mut self, urls: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs_enabled() {
+            cx.defer(move |cx| open_routing::route_external_urls(urls, cx));
+            return;
+        }
+        let mut board_paths = Vec::new();
+        let mut links = Vec::new();
+        for url in urls {
+            if is_link(&url) {
+                links.push(url);
+                continue;
+            }
+            let path = file_url_to_path(&url).or_else(|| {
+                let p = std::path::PathBuf::from(&url);
+                p.is_file().then_some(p)
+            });
+            if let Some(path) = path
+                && is_board_file_path(&path)
+            {
+                board_paths.push(path);
+            }
+        }
+        if !board_paths.is_empty() {
+            self.services.import_paths(
+                "import".into(),
+                board_paths,
+                vec!["mir".into(), "pur".into()],
+                window,
+                cx,
+            );
+        }
+        for link in links {
+            self.dispatch_event(Event::OpenLink(link), window, cx);
+        }
+    }
+
+    fn preflight_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.mounted == Some(window.window_handle()) {
+            self.commit_edit(window, cx);
+        }
+        if let Err(error) = flush_for_close(&mut self.session.core, |out| self.services.run_net(out)) {
+            self.core.push_error(ref_core::i18n::tr("Could not save board. Try again."), error);
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    fn apply_shared_auth(&mut self, change: &workspace::config::AuthChange, cx: &mut Context<Self>) {
+        let effects = ref_core::auth::apply_shared(&mut self.core, change.user.clone(), &change.client_id);
+        if effects.is_empty() { return; }
+        let board_changed = effects.iter().any(|effect| matches!(effect, Effect::BoardChanged));
+        if board_changed && !self.record_board_identity(cx) {
+            cx.notify();
+            return;
+        }
+        self.run_presentation_effects(effects);
+        self.dirty_view = true;
+        self.sent = false;
+        let tab = self.tab;
+        cx.defer(move |cx| window_host::refresh_tab_binding(tab, cx));
+        cx.notify();
+    }
+
+    fn native_drop(&mut self, event: platform::NativeDragEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            platform::NativeDragEvent::Entered(preview) => {
+                self.native_drag_active = true;
+                if !self.core.set_dragging_files(true, preview).is_empty() { cx.notify(); }
+            }
+            platform::NativeDragEvent::Exited => {
+                self.native_drag_active = false;
+                if self.core.dragging_files() { self.dispatch_event(Event::DragFiles(false), window, cx); }
+            }
+            platform::NativeDragEvent::Dropped(payload) => self.dispatch_drop(payload, window, cx),
+        }
+    }
+
+    /// Flush any live text-editor state with `App` access before closing this session on quit.
+    fn flush_before_quit_with_cx(&mut self, cx: &App) {
+        if let Some(edit) = self.editing.as_ref() {
+            let event = Event::Text(edit.id.clone(), edit.state.read(cx).value().to_string());
+            let state = self.ui_state();
+            let effects = self.core.dispatch(event, &state);
+            self.run_presentation_effects(effects);
+        }
+        self.flush_before_quit();
+    }
+
+    /// Release this session's board and subscription once.
+    fn flush_before_quit(&mut self) {
+        self.canvas = None;
+        if self.session.is_closed() {
+            return;
+        }
+        if self.editing.take().is_some() {
+            let _ = self.core.dispatch(Event::TextEnd, &Default::default());
+        }
+        for effect in self.session.close_final() {
+            if let Effect::Net(out) = effect {
+                self.services.run_net(out);
+            }
+        }
+        self.services.shutdown();
+    }
+
+    /// Drain completed background sync, auth, media, and native drag events into the core.
+    pub(crate) fn drain_services(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for drained in self.services.drain() {
+            match drained {
+                services::DrainedEvent::Core(Event::Drop(payload)) => self.dispatch_drop(payload, window, cx),
+                services::DrainedEvent::Core(event) => {
+                    self.dispatch_event(event, window, cx);
+                }
+                services::DrainedEvent::DropResolved { seq, target, primed, drop } => {
+                    self.complete_ordered_drop(
+                        seq,
+                        OrderedDrop::Resolved { target, primed, drop },
+                        window,
+                        cx,
+                    );
+                }
+                services::DrainedEvent::DropFailed { seq } => {
+                    self.set_error(ref_core::i18n::tr("Could not prepare the drop. Try again.").into_owned(), cx);
+                    self.complete_ordered_drop(seq, OrderedDrop::None, window, cx);
+                }
+                services::DrainedEvent::Fetched { purpose, name, prepared, board, root } => {
+                    // The blob was stored for the board (and library folder) the download started on.
+                    // Prime that metadata only while it is still the same board: otherwise the asset it
+                    // describes belongs to a board the user has left.
+                    if board.as_deref() == self.core.board_id() && self.library_root() == root {
+                        self.core.prime_media(prepared.media);
+                    }
+                    // Delivered either way: the core forgets the request and releases its busy state.
+                    self.dispatch_event(
+                        Event::FilePrepared { purpose, name, hash: prepared.hash },
+                        window,
+                        cx,
+                    );
+                }
+                services::DrainedEvent::Reading(label) => {
+                    if !self.core.set_busy(label).is_empty() {
+                        cx.notify();
+                    }
+                }
+                services::DrainedEvent::DragEntered(preview) => {
+                    self.native_drop(platform::NativeDragEvent::Entered(preview), window, cx);
+                }
+                services::DrainedEvent::DragExited => {
+                    self.native_drop(platform::NativeDragEvent::Exited, window, cx);
+                }
+                services::DrainedEvent::OpenUrl(url) => self.services.open_url(&url, cx),
+                services::DrainedEvent::QuitForUpdate => {
+                    cx.defer(window_host::request_quit);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Deliver a drop or paste. On an editable board the payload is resolved, stored and dhashed on a
+    /// worker thread (never on the UI thread) and applied as `Event::DropResolved` in submission order;
+    /// Home and view-only boards take the ordinary path, which creates a board or explains the refusal
+    /// before any blob is written.
+    pub(crate) fn dispatch_drop(&mut self, payload: ref_core::drop::DropPayload, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(board) = self.core.board_id().map(str::to_owned) else {
+            self.dispatch_event(Event::Drop(payload), window, cx);
+            return;
+        };
+        // A view-only board must not receive blobs it can never reference.
+        if !self.core.accepts_drop() {
+            self.dispatch_event(Event::Drop(payload), window, cx);
+            return;
+        }
+        let target = services::DropTarget {
+            board,
+            root: self.library_root(),
+            // Captured now: panning, or another positioned paste, cannot move these items later.
+            target: self.core.drop_target(payload.at, payload.from_paste),
+        };
+        let seq = self.session.ordered_drops.submit();
+        if let Err((payload, err)) = self.services.prepare_drop(payload, target, seq) {
+            self.set_error(
+                ref_core::i18n::trf("Could not prepare the drop: {error}", &[("error", &err.to_string())]),
+                cx,
+            );
+            // The drop is not lost: it takes the ordinary path, still in submission order.
+            self.complete_ordered_drop(seq, OrderedDrop::Sync(payload), window, cx);
+        }
+    }
+
+    /// Deliver files dropped through GPUI's `ExternalPaths` handler (Linux and fallback path drops).
+    ///
+    /// Everything that decides where the batch lands - the board, the library folder, the world point
+    /// and its submission sequence - is captured here, at input time, and the reads happen on the drop
+    /// worker under it. A 400 MB video read that ends after a board switch, a close or a pan therefore
+    /// cannot land on the board open now, and a paste submitted while it reads cannot take its place in
+    /// the submission order. Home and a refused board have no board to bind to: they take the ordinary
+    /// read path, which creates (or explains the refusal for) a board when the files arrive.
+    pub(crate) fn drop_paths(&mut self, paths: Vec<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(board) = self.core.board_id().map(str::to_owned) else {
+            self.services.drop_paths(paths, window, cx);
+            return;
+        };
+        if !self.core.accepts_drop() {
+            self.services.drop_paths(paths, window, cx);
+            return;
+        }
+        let target = services::DropTarget {
+            board,
+            root: self.library_root(),
+            target: self.core.drop_target(None, false),
+        };
+        let seq = self.session.ordered_drops.submit();
+        if let Err((paths, err)) = self.services.prepare_drop_paths(paths, target, seq) {
+            self.set_error(
+                ref_core::i18n::trf("Could not prepare the drop: {error}", &[("error", &err.to_string())]),
+                cx,
+            );
+            // The drop is not lost: it is read and dispatched as before, still in submission order.
+            self.complete_ordered_drop(seq, OrderedDrop::None, window, cx);
+            self.services.drop_paths(paths, window, cx);
+        }
+    }
+
+    /// Complete `seq` on the unified `session.ordered_drops` queue and apply every released OS drop
+    /// and cross-board transfer in exact submission order. A result prepared for a board (or library
+    /// folder) the user has since left is discarded: its blobs belong to the old one.
+    fn complete_ordered_drop(
+        &mut self,
+        seq: u64,
+        outcome: OrderedDrop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ready = self.session.ordered_drops.complete(seq, outcome);
+        for item in ready {
+            match item {
+                OrderedDrop::None => {}
+                OrderedDrop::Sync(payload) => {
+                    self.dispatch_event(Event::Drop(payload), window, cx);
+                }
+                OrderedDrop::Resolved { target, primed, drop } => {
+                    if self.library_root() != target.root || self.core.board_id() != Some(target.board.as_str()) {
+                        continue;
+                    }
+                    for media in primed {
+                        self.core.prime_media(media);
+                    }
+                    self.dispatch_event(Event::DropResolved(drop), window, cx);
+                }
+                OrderedDrop::Transfer(prepared) => {
+                    item_drag::apply_released_transfer_in_studio(self, prepared, cx);
+                }
+                OrderedDrop::TransferFailed { message } => {
+                    self.set_error(message, cx);
+                }
+            }
+        }
+    }
+
+    /// Route a shell-originated error into the core toast queue.
+    pub(crate) fn set_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.core.push_error(message, "");
+        cx.notify();
+    }
+
+    /// Build a board frame for PNG export (`transparent` = clipboard copy, no backdrop).
+    fn png_frame(&self, rect: [f64; 4], scale: f64, items: &[String], transparent: bool) -> Option<Vec<u8>> {
+        if !scale.is_finite() || scale <= 0. || rect.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let width = (rect[2].abs() * scale).round().clamp(1., 16384.) as f32;
+        let height = (rect[3].abs() * scale).round().clamp(1., 16384.) as f32;
+        let style = self.core.canvas_style();
+        let mut frame = Frame::new(0, width, height, 1., 0, style.dark_canvas);
+        if transparent {
+            frame = frame.transparent();
+        }
+        board::world(&mut frame, -rect[0] * scale, -rect[1] * scale, scale, false);
+        if let Some(board) = self.core.board() {
+            for (index, item) in board.items().iter().enumerate() {
+                if item.hidden || (!items.is_empty() && !items.contains(&item.id)) { continue; }
+                board::place(&mut frame, index, item, true, false);
+                board::content(&mut frame, index, item, false, false, style);
+            }
+        }
+        Some(frame.finish())
+    }
+
+    fn sync_window_title(&self, window: &mut Window) {
+        if self.gallery {
+            return;
+        }
+        let waiting = self.core.waiting_for_access();
+        let name = if waiting {
+            String::new()
+        } else {
+            self.core
+                .board()
+                .map(|board| board.title().to_owned())
+                .unwrap_or_default()
+        };
+        let win_title = if name.is_empty() { "MiRef" } else { name.as_str() };
+        window.set_window_title(win_title);
+    }
+
+    fn library_root(&self) -> std::path::PathBuf {
+        self.library_root.read().unwrap().clone()
+    }
+
+    pub(crate) fn on_library_root_changed(&mut self) {
+        self.thumb_cache.clear();
+        self.suspend_canvas();
+    }
+
+    fn on_board_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mounted == Some(window.window_handle()) {
+            self.finish_edit(window, cx);
+            self.clear_board_thumbnails(window, cx);
+        }
+        self.scene.marquee = None;
+        self.scene.forget_extent();
+        if !self.record_board_identity(cx) {
+            return;
+        }
+        if ref_canvas::timing::enabled() && self.core.board_id().is_some() {
+            ref_canvas::timing::mark(ref_canvas::timing::BOARD_OPENED);
+        }
+        self.sent = false;
+        self.dirty_view = true;
+        if self.mounted == Some(window.window_handle()) {
+            self.rebind_canvas(window);
+            self.sync_window_title(window);
+        }
+    }
+
+    fn record_board_identity(&mut self, cx: &mut Context<Self>) -> bool {
+        let board_id = self.core.board_id().map(str::to_owned);
+        if self.board_identity != board_id {
+            self.board_identity = board_id.clone();
+            self.media_intent.clear();
+            self.fitted = false;
+        }
+        let board = board_id.map(|id| {
+            let root = self.library_root();
+            BoardKey::new(root.canonicalize().unwrap_or(root), id)
+        });
+        if DesktopWorkspace::session_changed(self.tab, self.session_id, cx.entity(), board, cx) {
+            true
+        } else {
+            self.board_identity = None;
+            self.media_intent.clear();
+            self.fitted = false;
+            self.detach_canvas(CanvasDetach::for_tab_change(self.canvas_visible));
+            false
+        }
+    }
+
+    pub(crate) fn viewport_area(&self) -> [f64; 4] {
+        self.session.viewport_area()
+    }
+    /// Apply the initial appearance or an appearance change from the settings mutation.
+    ///
+    /// Never from `render`: swapping the process-wide kit theme per frame made every window fight
+    /// over the global theme state and re-entered `Theme::change` inside painting.
+    fn sync_theme(&self, cx: &mut Context<Self>) {
+        let light = self.core.is_light_theme();
+        let prev_light = LIGHT_THEME.swap(light, std::sync::atomic::Ordering::Relaxed);
+        let palette = self.core.accent_palette();
+        let prev_accent = ACTIVE_ACCENT_RGB.swap(palette.dark.base, std::sync::atomic::Ordering::Relaxed);
+        if prev_accent != palette.dark.base {
+            *ACTIVE_ACCENT.write().unwrap() = palette;
+        }
+        if prev_light != light {
+            let mode = if light {
+                gpui_kit::component::ThemeMode::Light
+            } else {
+                gpui_kit::component::ThemeMode::Dark
+            };
+            gpui_kit::component::Theme::change(mode, None, cx);
+        }
+        if prev_light != light || prev_accent != palette.dark.base {
+            ui_view::configure_kit_theme(cx);
+        }
+    }
+
+    fn send(&self, bytes: Vec<u8>) { if let Some(r) = self.renderer() { let _ = r.frame_for(self.session.binding_gen, bytes); } }
+    fn send_view(&mut self) { let _span = ref_canvas::timing::frame::span("h.scene"); let bytes = self.session.frame_view(); self.send(bytes); }
+    /// What decides which items the canvas shows; a change re-sends every item.
+    fn mode_key(&self) -> ref_scene::ModeKey { ref_scene::mode_key(&self.core) }
+    fn send_all(&mut self) {
+        if self.renderer().is_none() { self.dirty_view = true; return; }
+        let _span = ref_canvas::timing::frame::span("h.scene_all");
+        if let Some(bytes) = self.session.frame_all() {
+            self.send(bytes);
+            self.sent = true;
+            self.dirty_view = false;
+        }
+    }
+    fn send_items(&mut self, ids: &[String]) { let _span = ref_canvas::timing::frame::span("h.scene"); let bytes = self.session.frame_items(ids); self.send(bytes); }
+    fn ids_changed(&self) -> bool { self.session.ids_changed() }
+
+    fn begin_edit(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let range = self.core.text_selection();
+        self.finish_edit(window, cx);
+        if let Some(range) = range { let _ = self.core.dispatch(Event::TextSelection(range), &Default::default()); }
+        let Some(text) = self.core.board().and_then(|b| b.get(&id)).filter(|i| !i.locked).map(|i| i.text.clone()) else {
+            return;
+        };
+        let chars = self.core.initial_edit_selection(&id);
+        let char_to_byte = |pos: usize| text.char_indices().nth(pos).map_or(text.len(), |(i, _)| i);
+        let start = char_to_byte(chars.start);
+        let end = char_to_byte(chars.end);
+        let state = cx.new(|cx| TextareaState::new(window, cx).default_value(text));
+        state.update(cx, |state, cx| state.set_selected_range(start..end, cx));
+        let _ = self.core.dispatch(Event::TextSelection(chars), &Default::default());
+        let edit_id = id.clone();
+        let events = cx.subscribe_in(&state, window, move |this, state, e: &InputEvent, window, cx| match e {
+            InputEvent::Change => {
+                let value = state.read(cx).value().to_string();
+                this.dispatch_event(Event::Text(edit_id.clone(), value), window, cx);
+            }
+            InputEvent::Blur => {},
+            _ => {}
+        });
+        state.read(cx).focus_handle(cx).focus(window, cx);
+        // Everything typed until the box closes is one undo step.
+        let _ = self.core.dispatch(Event::TextStart, &Default::default());
+        let selection = cx.observe(&state, |this, state, cx| {
+            let text = state.read(cx).value().to_string();
+            let bytes = state.read(cx).selected_range();
+            let start = text.get(..bytes.start).unwrap_or("").chars().count();
+            let end = text.get(..bytes.end).unwrap_or("").chars().count();
+            if this.core.text_selection() != Some(start..end) {
+                let _ = this.core.dispatch(Event::TextSelection(start..end), &Default::default());
+                cx.notify();
+            }
+        });
+        self.editing = Some(Editing { id: id.clone(), state, _events: events, _selection: selection });
+        if self.sent {
+            self.send_items(&[id]);
+        }
+        cx.notify();
+    }
+    /// Send local edits now, not on the next 1 s tick (which made every edit wait 0.5 s on average). Edits closer
+    /// than `SEND_GAP` (typing, wheel-scaling a crop) go out together from one timer. A no-op unless the board's
+    /// version moved; imported remote edits are never echoed.
+    fn send_edits(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        match self.session.send_slot(now, SEND_GAP) {
+            session::SendSlot::Waiting => return,
+            session::SendSlot::After(wait) => {
+                let tab = self.tab;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    cx.update(|cx| {
+                        let _ = this.update(cx, |studio, cx| {
+                            if finish_send_timer(&mut studio.session, || {
+                                let view = cx.entity();
+                                cx.try_global::<DesktopWorkspace>().is_some_and(|ws| {
+                                    current_session_location(&ws.tabs, tab, &view, || ws.view(tab)).is_some()
+                                })
+                            }) {
+                                studio.send_edits(cx);
+                            }
+                        });
+                    });
+                })
+                .detach();
+                return;
+            }
+            session::SendSlot::Now => {}
+        }
+        let effects = self.core.send_pending();
+        if effects.is_empty() {
+            return;
+        }
+        self.session.mark_sent(now);
+        for effect in effects {
+            match effect {
+                Effect::Net(out) => self.services.run_net(out),
+                Effect::Error(message) => self.set_error(message, cx),
+                _ => {}
+            }
+        }
+    }
+
+    fn commit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(edit) = self.editing.as_ref() {
+            let event = Event::Text(edit.id.clone(), edit.state.read(cx).value().to_string());
+            let state = self.ui_state();
+            let effects = self.core.dispatch(event, &state);
+            self.run_presentation_effects(effects);
+        }
+        self.finish_edit(window, cx);
+    }
+
+    fn finish_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.editing.take() else { return };
+        let _ = self.core.dispatch(Event::TextEnd, &Default::default());
+        self.send_edits(cx);
+        if self.sent {
+            self.send_items(&[edit.id]);
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn pointer_from_down(&self, e: &MouseDownEvent) -> Pointer {
+        Pointer {
+            at: [f64::from(f32::from(e.position.x)), f64::from(f32::from(e.position.y))],
+            button: pointer_button(e.button),
+            shift: e.modifiers.shift,
+            alt: e.modifiers.alt,
+            cmd: e.modifiers.platform,
+            ctrl: e.modifiers.control,
+            clicks: e.click_count as u32,
+            space: self.space,
+            pressure: self.pointer_pressure,
+        }
+    }
+    fn pointer_from_move(&self, e: &MouseMoveEvent) -> Pointer {
+        Pointer {
+            at: [f64::from(f32::from(e.position.x)), f64::from(f32::from(e.position.y))],
+            button: e.pressed_button.map_or(Button::Left, pointer_button),
+            shift: e.modifiers.shift,
+            alt: e.modifiers.alt,
+            cmd: e.modifiers.platform,
+            ctrl: e.modifiers.control,
+            clicks: 0,
+            space: self.space,
+            pressure: self.pointer_pressure,
+        }
+    }
+    fn pointer_from_up(&self, e: &MouseUpEvent) -> Pointer {
+        Pointer {
+            at: [f64::from(f32::from(e.position.x)), f64::from(f32::from(e.position.y))],
+            button: pointer_button(e.button),
+            shift: e.modifiers.shift,
+            alt: e.modifiers.alt,
+            cmd: e.modifiers.platform,
+            ctrl: e.modifiers.control,
+            clicks: e.click_count as u32,
+            space: self.space,
+            pressure: self.pointer_pressure,
+        }
+    }
+
+    /// Keep the latest pen/trackpad pressure for the next pointer move/up sample.
+    fn mouse_pressure(&mut self, e: &MousePressureEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.pointer_pressure = (e.pressure.is_finite() && e.pressure > 0.0)
+            .then(|| e.pressure.clamp(0.0, 1.0));
+    }
+
+    fn sync_cursor(&mut self, window: &Window) -> bool {
+        let at = if self.canvas_hovered || self.core.rotating() { self.pointer_at } else { None };
+        let next = self.core.canvas_cursor(at, self.space);
+        match next {
+            ref_core::select::CanvasCursor::Rotate(angle) => {
+                platform::set_rotate_cursor_for_window(window, Some(angle))
+            }
+            _ => platform::set_rotate_cursor_for_window(window, None),
+        }
+        if next != self.canvas_cursor {
+            self.canvas_cursor = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Send a normalized pointer position for an active range slider drag.
+    pub(crate) fn apply_slider_drag(
+        &mut self,
+        drag: &shell::SliderDrag,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(area) = drag.bounds.get() else { return };
+        let w = f32::from(area.size.width).max(1.0);
+        let t = ((f32::from(position.x) - f32::from(area.origin.x)) / w).clamp(0.0, 1.0);
+        let span = (drag.max - drag.min).max(f32::EPSILON);
+        let next = f64::from(drag.min + t * span);
+        self.dispatch_event(
+            Event::Ui(drag.panel, drag.id.clone(), ref_core::ui::Value::Number(next)),
+            window,
+            cx,
+        );
+    }
+
+    /// Send a normalized pointer position for an active colour picker drag.
+    pub(crate) fn apply_color_drag(
+        &mut self,
+        drag: &shell::ColorDrag,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(area) = drag.bounds.get() else { return };
+        let w = f32::from(area.size.width).max(1.0);
+        let h = f32::from(area.size.height).max(1.0);
+        let nx = ((f32::from(position.x) - f32::from(area.origin.x)) / w).clamp(0.0, 1.0);
+        let ny = ((f32::from(position.y) - f32::from(area.origin.y)) / h).clamp(0.0, 1.0);
+        let event = match drag.kind {
+            shell::ColorDragKind::Sv => Event::Ui(
+                drag.panel,
+                format!("{}:sv", drag.base_id),
+                ref_core::ui::Value::Point(nx, ny),
+            ),
+            shell::ColorDragKind::Hue => Event::Ui(
+                drag.panel,
+                format!("{}:hue", drag.base_id),
+                ref_core::ui::Value::Number(f64::from(nx)),
+            ),
+            shell::ColorDragKind::Channel(ch) => Event::Ui(
+                drag.panel,
+                format!("{}:rgb:{ch}", drag.base_id),
+                ref_core::ui::Value::Number(f64::from(nx * 255.0)),
+            ),
+        };
+        self.dispatch_event(event, window, cx);
+    }
+
+    /// Send a normalized pointer position for an active minimap pan drag.
+    pub(crate) fn apply_minimap_drag(
+        &mut self,
+        drag: &shell::MinimapDrag,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(area) = drag.bounds.get() else { return };
+        let w = f32::from(area.size.width).max(1.0);
+        let h = f32::from(area.size.height).max(1.0);
+        let nx = ((f32::from(position.x) - f32::from(area.origin.x)) / w).clamp(0.0, 1.0);
+        let ny = ((f32::from(position.y) - f32::from(area.origin.y)) / h).clamp(0.0, 1.0);
+        self.dispatch_event(
+            Event::Ui(
+                ref_core::ui::Panel::Minimap,
+                "minimap:canvas".into(),
+                ref_core::ui::Value::Point(nx, ny),
+            ),
+            window,
+            cx,
+        );
+    }
+
+    fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Focus is set here, so the default focus-on-click must not take it back from a text box opened below.
+        window.prevent_default();
+        ui_view::flush_dirty_table_inputs(self, window, cx);
+        self.finish_edit(window, cx);
+        self.focus.focus(window, cx);
+        if e.button == MouseButton::Right {
+            self.shell_ui.right_down = Some([f32::from(e.position.x), f32::from(e.position.y)]);
+        } else {
+            self.shell_ui.right_down = None;
+        }
+        let pointer = self.pointer_from_down(e);
+        self.pointer_at = Some(pointer.at);
+        self.dispatch_event(Event::PointerDown(pointer), window, cx);
+        if e.button == MouseButton::Left {
+            item_drag::begin_canvas_press(self, window, cx);
+        }
+        if self.sync_cursor(window) {
+            cx.notify();
+        }
+    }
+    fn mouse_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let pointer = self.pointer_from_move(e);
+        self.pointer_at = Some(pointer.at);
+        if e.pressed_button.is_none() && self.core.gesture_active() {
+            let mut up = pointer;
+            if let Some(btn) = self.core.active_gesture_button() {
+                up.button = btn;
+            }
+            self.dispatch_event(Event::PointerUp(up), window, cx);
+            if self.sync_cursor(window) {
+                cx.notify();
+            }
+            return;
+        }
+        if self.dispatch_event(Event::PointerMove(pointer), window, cx) {
+            cx.stop_propagation();
+        }
+        if self.sync_cursor(window) {
+            cx.notify();
+        }
+    }
+    fn mouse_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let right_click = if e.button == MouseButton::Right {
+            self.shell_ui.right_down.take().and_then(|start| {
+                let pos = [f32::from(e.position.x), f32::from(e.position.y)];
+                ((pos[0] - start[0]).hypot(pos[1] - start[1]) < 4.).then_some(pos)
+            })
+        } else {
+            None
+        };
+        let pointer = self.pointer_from_up(e);
+        self.pointer_at = Some(pointer.at);
+        self.dispatch_event(Event::PointerUp(pointer), window, cx);
+        self.pointer_pressure = None;
+        if self.sync_cursor(window) {
+            cx.notify();
+        }
+        if let Some([x, y]) = right_click {
+            self.dispatch_event(
+                Event::Ui(
+                    ref_core::ui::Panel::ContextMenu,
+                    format!("ctx:open:{x:.0},{y:.0}"),
+                    ref_core::ui::Value::Click,
+                ),
+                window,
+                cx,
+            );
+        }
+    }
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Letters typed in a text box bubble up here too.
+        if !self.focus.is_focused(window) {
+            return;
+        }
+        let mods = event.keystroke.modifiers;
+        if event.keystroke.key == "space"
+            && !mods.control
+            && !mods.alt
+            && !mods.platform
+            && self.editing.is_none()
+            && !self.core.is_capturing_shortcut()
+            // The slideshow uses Space to pause or step.
+            && self.core.modes().slideshow.is_none()
+        {
+            self.space = true;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.dispatch_event(Event::Key(chord(&event.keystroke)), window, cx) {
+            cx.stop_propagation();
+        }
+    }
+    fn key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
+        if event.keystroke.key == "space" && self.space {
+            self.space = false;
+            cx.notify();
+        }
+    }
+
+    /// Whether a floating editor sits on the selection in place of its frame and handles.
+    fn frame_covered(&self) -> bool { ref_scene::frame_covered(&self.core) }
+
+    /// `.item-highlight-ring`, `.highlight-chip` and `.comment-pin` around commented items.
+    /// `.video-badge` and `.gif-badge`: playback readouts in the corners of playing media.
+    fn media_badges(&self) -> Vec<AnyElement> {
+        if self.bare { return Vec::new(); }
+        self.core.media_badges().into_iter().map(|b| {
+            let [x, y, w, h] = b.rect.map(|v| v as f32);
+            let [height, pad, radius, inset] = if b.state.is_some() { theme::VIDEO_BADGE } else { theme::GIF_BADGE };
+            let chip = div().absolute().bottom(px(inset)).h(px(height)).px(px(pad)).rounded(px(radius))
+                .bg(col(theme::MEDIA_BADGE_BG)).border_1().border_color(col(theme::LINE))
+                .flex().items_center().gap(px(theme::SPACE_6)).whitespace_nowrap();
+            let chip = match b.state {
+                Some(state) => chip.left(px(inset)).text_size(px(theme::TEXT_XS)).text_color(col(theme::INK_STRONG))
+                    .child(div().size(px(theme::DOT_SIZE)).rounded_full().bg(col(if b.playing { theme::LIVE } else { theme::MUTED })).flex_shrink_0())
+                    .child(div().min_w(px(theme::MEDIA_STATE_W)).child(state))
+                    .child(div().font_family(theme::FONT_MONO).font_features(ui_view::tabular_nums())
+                        .min_w(px(theme::MEDIA_TIME_SPAN_W)).text_right()
+                        .text_color(col(theme::MUTED)).child(b.text)),
+                None => chip.right(px(inset)).min_w(px(theme::GIF_BADGE_MIN_W)).justify_center()
+                    .font_family(theme::FONT_MONO).font_features(ui_view::tabular_nums())
+                    .text_size(px(theme::GIF_BADGE_TEXT))
+                    .text_color(col(theme::MUTED)).child(b.text),
+            };
+            div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).child(chip).into_any_element()
+        }).collect()
+    }
+
+    fn comment_highlights(&self) -> Vec<AnyElement> {
+        if self.bare { return Vec::new(); }
+        let shadow = |color: u32, y: f32, blur: f32, spread: f32| BoxShadow {
+            color: rgba(color).into(), offset: point(px(0.), px(y)), blur_radius: px(blur), spread_radius: px(spread), inset: false,
+        };
+        self.core.comment_highlights().into_iter().map(|h| {
+            let [x, y, w, height] = h.rect.map(|v| v as f32);
+            let halo = (h.color & 0xffff_ff00) | theme::HIGHLIGHT_HALO_ALPHA;
+            // CSS box shadows stay outside the box; here they are two outer borders, so the art is not tinted.
+            div()
+                .absolute()
+                .left(px(x - 7.))
+                .top(px(y - 7.))
+                .w(px(w + 14.))
+                .h(px(height + 14.))
+                .rounded(px(12.))
+                .border(px(5.))
+                .border_color(raw_col(halo))
+                .child(
+                    div().absolute().inset(px(0.)).rounded(px(7.)).border_2().border_color(raw_col(h.color)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(12.))
+                        .left(px(12.))
+                        .h(px(24.))
+                        .px(px(9.))
+                        .rounded_full()
+                        .bg(col(theme::HIGHLIGHT_CHIP_BG))
+                        .border_1()
+                        .border_color(raw_col((h.color & 0xffff_ff00) | (theme::ACCENT_BORDER & 0xff)))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(col(theme::INK_STRONG))
+                        .whitespace_nowrap()
+                        .child(div().size(px(theme::DOT_SIZE)).rounded_full().bg(raw_col(h.color)).flex_shrink_0())
+                        .child(h.label),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(-9.))
+                        .right(px(-9.))
+                        .size(px(24.))
+                        .rounded_full()
+                        .bg(raw_col(h.color))
+                        .shadow(vec![shadow(theme::HIGHLIGHT_PIN_SHADOW, 4., 12., 0.)])
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD)
+                        .font_features(ui_view::tabular_nums())
+                        .text_color(raw_col(theme::AVATAR_INK))
+                        .child(h.count.to_string()),
+                )
+                .into_any_element()
+        }).collect()
+    }
+
+    /// Board-working ghosts, snap guides and readouts from core presentation data.
+    fn drag_overlays(&self) -> Vec<AnyElement> {
+        if self.bare { return Vec::new(); }
+        // `.angle-hud`: the turning item's angle and the Shift snap hint.
+        if let Some(rot) = self.core.rotate_view() {
+            let hud = div().flex().items_center().flex_shrink_0().whitespace_nowrap()
+                .h(px(theme::CTL_SM)).px(px(theme::SPACE_10)).gap(px(theme::SPACE_8))
+                .rounded(px(theme::R_SM)).bg(col(theme::DRAG_HUD_BG))
+                .border_1().border_color(col(theme::ACCENT_BORDER)).shadow(ui_view::shadows(&theme::SHADOW_POPOVER))
+                .text_size(px(theme::TEXT_XS))
+                .child(
+                    div().min_w(px(theme::ROTATE_HUD_ANGLE_W)).flex().justify_end()
+                        .font_family(theme::FONT_MONO).font_weight(FontWeight::SEMIBOLD)
+                        .text_color(col(theme::ACCENT)).child(rot.angle),
+                )
+                .child(div().text_color(col(theme::MUTED)).child(rot.hint));
+            return vec![div().absolute().left(px(rot.hud[0] as f32)).top(px(rot.hud[1] as f32))
+                .w_0().flex().justify_center().child(hud).into_any_element()];
+        }
+        let Some(view) = self.core.drag_view() else { return Vec::new() };
+        let mut out = Vec::new();
+        // `.drag-active`: the moving artwork carries a gold ring in place of its handles.
+        let [ax, ay, aw, ah] = view.active.map(|v| v as f32);
+        let ring = theme::DRAG_ACTIVE_RING;
+        out.push(div().absolute().left(px(ax - ring)).top(px(ay - ring)).w(px(aw + ring * 2.)).h(px(ah + ring * 2.))
+            .rounded(px(theme::DRAG_GHOST_RADIUS)).border(px(ring)).border_color(col(theme::ACCENT)).into_any_element());
+        for [x, y, w, h] in view.ghosts {
+            out.push(ui_custom::dashed_box(theme::DRAG_GHOST_RADIUS, 1., theme::DRAG_GHOST_LINE, theme::DRAG_GHOST_BG)
+                .absolute().left(px(x as f32)).top(px(y as f32)).w(px(w as f32)).h(px(h as f32))
+                .into_any_element());
+        }
+        if let Some([x, y]) = view.guides {
+            out.push(div().absolute().left(px(x as f32)).top(px(theme::DRAG_GUIDE_INSET_Y))
+                .bottom(px(theme::DRAG_GUIDE_INSET_Y)).w(px(theme::DRAG_GUIDE_WIDTH))
+                .bg(col(theme::DRAG_GUIDE)).into_any_element());
+            out.push(div().absolute().top(px(y as f32)).left(px(theme::DRAG_GUIDE_INSET_X))
+                .right(px(theme::DRAG_GUIDE_INSET_X)).h(px(theme::DRAG_GUIDE_WIDTH))
+                .bg(col(theme::DRAG_GUIDE)).into_any_element());
+        }
+        let camera = self.core.camera();
+        for seg in view.align_guides {
+            let a = camera.to_screen(seg.from);
+            let b = camera.to_screen(seg.to);
+            let left = a[0].min(b[0]) as f32;
+            let top = a[1].min(b[1]) as f32;
+            let w = (a[0] - b[0]).abs() as f32;
+            let h = (a[1] - b[1]).abs() as f32;
+            if w <= h {
+                out.push(div().absolute().left(px(left)).top(px(top))
+                    .w(px(theme::DRAG_GUIDE_WIDTH)).h(px(h.max(theme::DRAG_GUIDE_WIDTH)))
+                    .bg(col(theme::DRAG_GUIDE)).into_any_element());
+            } else {
+                out.push(div().absolute().left(px(left)).top(px(top))
+                    .w(px(w.max(theme::DRAG_GUIDE_WIDTH))).h(px(theme::DRAG_GUIDE_WIDTH))
+                    .bg(col(theme::DRAG_GUIDE)).into_any_element());
+            }
+        }
+        let hud = div().flex().items_center().flex_shrink_0().whitespace_nowrap()
+            .h(px(theme::CTL_SM)).px(px(theme::SPACE_10)).gap(px(theme::SPACE_8))
+            .rounded(px(theme::R_SM)).bg(col(theme::DRAG_HUD_BG))
+            .border_1().border_color(col(theme::ACCENT_BORDER)).shadow(ui_view::shadows(&theme::SHADOW_POPOVER))
+            .font_family(theme::FONT_MONO).text_size(px(theme::TEXT_XS)).font_weight(FontWeight::MEDIUM)
+            .text_color(col(theme::INK_STRONG))
+            .child(div().text_color(col(theme::MUTED)).child(ref_core::drag_view::X_LABEL))
+            .child(div().min_w(px(theme::DRAG_COORD_W)).text_right().child(view.x.to_string()))
+            .child(div().text_color(col(theme::MUTED)).child(ref_core::drag_view::Y_LABEL))
+            .child(div().min_w(px(theme::DRAG_COORD_W)).text_right().child(view.y.to_string()))
+            .when_some(view.snap_label, |d, label| d.child(div().text_color(col(theme::ACCENT))
+                .font_weight(FontWeight::SEMIBOLD).child(label)));
+        out.push(div().absolute().left(px(view.hud[0] as f32)).top(px(view.hud[1] as f32))
+            .w_0().flex().justify_center().child(hud).into_any_element());
+        if let Some(label) = self.core.snap_pill() {
+            out.push(div().absolute().right(px(theme::SPACE_14)).bottom(px(theme::DRAG_PILL_BOTTOM))
+                .h(px(theme::SPACE_24)).px(px(theme::SPACE_9)).rounded(px(theme::R_SM))
+                .bg(col(theme::DRAG_PILL_BG)).border_1().border_color(col(theme::LINE_SOFT))
+                .text_color(col(theme::MUTED)).text_size(px(theme::TEXT_XS))
+                .opacity(theme::QUIET_PILL_OPACITY).flex().items_center().gap(px(theme::SPACE_6))
+                .child(svg().path("snap-grid.svg").size(px(theme::ICO_XS)).text_color(col(theme::MUTED)))
+                .child(label).into_any_element());
+        }
+        out
+    }
+
+    /// Live collaborator selection frames and marquee rectangles with peer name chips.
+    fn peer_selections(&self) -> Vec<AnyElement> {
+        if self.bare { return Vec::new(); }
+        self.core.peer_selections().into_iter().map(|sel| {
+            let [x, y, w, h] = sel.rect.map(|v| v as f32);
+            let fill = (sel.color & 0xffff_ff00) | theme::PEER_MARQUEE_ALPHA;
+            let tag = (!sel.name.is_empty()).then(|| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(-theme::PEER_SEL_TAG_TOP))
+                    .px(px(theme::PEER_TAG_PAD_X))
+                    .py(px(theme::PEER_TAG_PAD_Y))
+                    .rounded(px(theme::PEER_TAG_RADIUS))
+                    .bg(col(sel.color))
+                    .text_size(px(theme::PEER_TAG_TEXT))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(col(theme::PEER_TAG_INK))
+                    .max_w(px(theme::PEER_TAG_MAX_W))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .shadow(vec![BoxShadow {
+                        color: rgba(theme::PEER_TAG_SHADOW).into(),
+                        offset: point(px(0.), px(theme::SPACE_3)),
+                        blur_radius: px(theme::SPACE_10),
+                        spread_radius: px(0.),
+                        inset: false,
+                    }])
+                    .child(sel.name)
+            });
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(theme::PEER_SEL_RADIUS))
+                .border(px(if sel.marquee { theme::BORDER_W } else { theme::PEER_SEL_BORDER_W }))
+                .border_color(col(sel.color))
+                .when(sel.marquee, |d| d.bg(col(fill)))
+                .children(tag)
+                .into_any_element()
+        }).collect()
+    }
+
+    /// `.peer-cursor`: a peer-coloured arrow with the peer's name in a tag below it.
+    fn peer_cursors(&self) -> Vec<AnyElement> {
+        if self.bare { return Vec::new(); }
+        let hex = |c: u32| format!("#{:06x}", c >> 8);
+        let edge = if is_light_theme() { theme::LIGHT_PEER_CURSOR_EDGE } else { theme::PEER_CURSOR_EDGE };
+        self.core.peer_cursors().into_iter().map(|peer| {
+            let arrow = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="30" height="30"><path d="M2 2 L15 7.5 L9.5 9.8 L7 15.5 Z" fill="{}" stroke="{}" stroke-width="1.2"/></svg>"#,
+                hex(peer.color), hex(edge),
+            );
+            let image = Arc::new(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Svg, arrow.into_bytes()));
+            div()
+                .absolute()
+                .left(px(peer.at[0] as f32))
+                .top(px(peer.at[1] as f32))
+                .when(peer.receded, |d| d.opacity(theme::PEER_CURSOR_RECEDED_OPACITY))
+                .flex()
+                .items_start()
+                .child(img(image).size(px(theme::PEER_CURSOR_SIZE)).flex_shrink_0())
+                .child(
+                    div()
+                        .mt(px(theme::PEER_TAG_OFFSET_Y))
+                        .ml(px(-theme::PEER_TAG_OFFSET_X))
+                        .px(px(theme::PEER_TAG_PAD_X))
+                        .py(px(theme::PEER_TAG_PAD_Y))
+                        .rounded(px(theme::PEER_TAG_RADIUS))
+                        .bg(col(peer.color))
+                        .text_size(px(theme::PEER_TAG_TEXT))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(raw_col(theme::PEER_TAG_INK))
+                        .max_w(px(theme::PEER_TAG_MAX_W))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .shadow(vec![BoxShadow {
+                            color: rgba(theme::PEER_TAG_SHADOW).into(), offset: point(px(0.), px(theme::SPACE_3)), blur_radius: px(theme::SPACE_10), spread_radius: px(0.), inset: false,
+                        }])
+                        .child(peer.name),
+                )
+                .into_any_element()
+        }).collect()
+    }
+
+    fn canvas_selection_overlays(&self) -> Vec<AnyElement> {
+        // A slide shows the art alone (`14-slideshow.html`).
+        if self.bare || self.gallery || self.core.modes().slideshow.is_some() {
+            return Vec::new();
+        }
+        let Some(board) = self.core.board() else {
+            return Vec::new();
+        };
+        let cam = self.core.camera();
+        let mut out = Vec::new();
+        for (at, label) in self.core.selection_gaps() {
+            out.push(div().absolute().left(px(at[0] - theme::SPACE_22)).top(px(at[1] - theme::GAP_BADGE_H / 2.))
+                .min_w(px(theme::GAP_BADGE_MIN_W)).h(px(theme::GAP_BADGE_H)).px(px(theme::SPACE_6)).rounded(px(theme::R_CHIP))
+                .bg(col(theme::BADGE_OVERLAY_BG)).border_1().border_color(col(theme::ACCENT_BORDER))
+                .flex().items_center().justify_center().whitespace_nowrap()
+                .text_color(col(theme::ACCENT)).font_family(theme::FONT_MONO)
+                .text_size(px(theme::TYPE_BADGE.size)).child(label).into_any_element());
+        }
+        if let Some(edit) = &self.editing {
+            if let Some(item) = board.get(&edit.id) {
+                let shown = ref_core::text::on_screen(item, cam.zoom);
+                let rects = self.core.text_selection_rects(&shown);
+                let angle = ref_core::text::screen_angle(&shown, &cam) as f32;
+                let fill = |caret: bool| col(if caret { theme::TEXT_CARET } else { theme::ACCENT_SOFT });
+                if angle == 0. {
+                    for (rect, caret) in rects {
+                        out.push(div().absolute().left(px(rect[0])).top(px(rect[1])).w(px(rect[2])).h(px(rect[3]))
+                            .bg(fill(caret)).into_any_element());
+                    }
+                } else {
+                    // A rotated item: each upright rect turns by `angle` about its own centre.
+                    let (sa, ca) = angle.sin_cos();
+                    out.push(canvas(|_, _, _| {}, move |bounds, _, window, _| {
+                        let (ox, oy) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                        for (r, caret) in &rects {
+                            let (cx, cy) = (ox + r[0] + r[2] / 2., oy + r[1] + r[3] / 2.);
+                            let (hw, hh) = (r[2] / 2., r[3] / 2.);
+                            let corner = |dx: f32, dy: f32| point(px(cx + dx * ca - dy * sa), px(cy + dx * sa + dy * ca));
+                            let mut pb = PathBuilder::fill();
+                            pb.move_to(corner(-hw, -hh));
+                            pb.line_to(corner(hw, -hh));
+                            pb.line_to(corner(hw, hh));
+                            pb.line_to(corner(-hw, hh));
+                            pb.close();
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, fill(*caret));
+                            }
+                        }
+                    }).absolute().inset_0().into_any_element());
+                }
+            }
+        }
+        if self.core.cropping() {
+            if let Some(item) = self.core.selection().first().and_then(|id| board.get(id)) {
+                let [[x, y, w, h], [left, top, cw, ch]] =
+                    ref_core::transform::crop_screen_rects(item, cam);
+                let (l, t) = ((left - x).max(0.), (top - y).max(0.));
+                let mut stage = div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h));
+                for rect in [[0., 0., w, t], [0., t + ch, w, (h - t - ch).max(0.)], [0., t, l, ch], [l + cw, t, (w - l - cw).max(0.), ch]] {
+                    stage = stage.child(div().absolute().left(px(rect[0])).top(px(rect[1])).w(px(rect[2])).h(px(rect[3])).bg(col(theme::CROP_DIM)));
+                }
+                let mut crop = div().absolute().left(px(l)).top(px(t)).w(px(cw)).h(px(ch)).border_1().border_color(col(theme::ACCENT));
+                for f in [1. / 3., 2. / 3.] {
+                    crop = crop.child(div().absolute().left(px(cw * f)).top_0().w(px(theme::SPACE_1)).h_full().bg(col(theme::CROP_THIRDS)))
+                        .child(div().absolute().top(px(ch * f)).left_0().h(px(theme::SPACE_1)).w_full().bg(col(theme::CROP_THIRDS)));
+                }
+                for (hx, hy) in [(0., 0.), (cw, 0.), (cw, ch), (0., ch)] {
+                    let dx = if hx == 0. { 0. } else { -theme::CROP_CORNER };
+                    let dy = if hy == 0. { 0. } else { -theme::CROP_CORNER };
+                    crop = crop.child(div().absolute().left(px(hx + dx)).top(px(hy)).w(px(theme::CROP_CORNER)).h(px(theme::CROP_LINE)).bg(col(theme::ACCENT)))
+                        .child(div().absolute().left(px(hx)).top(px(hy + dy)).w(px(theme::CROP_LINE)).h(px(theme::CROP_CORNER)).bg(col(theme::ACCENT)));
+                }
+                for (ex, ey, ew, eh) in [(cw / 2. - theme::CROP_EDGE / 2., 0., theme::CROP_EDGE, theme::CROP_LINE),
+                    (cw / 2. - theme::CROP_EDGE / 2., ch, theme::CROP_EDGE, theme::CROP_LINE),
+                    (0., ch / 2. - theme::CROP_EDGE / 2., theme::CROP_LINE, theme::CROP_EDGE),
+                    (cw, ch / 2. - theme::CROP_EDGE / 2., theme::CROP_LINE, theme::CROP_EDGE)] {
+                    crop = crop.child(div().absolute().left(px(ex)).top(px(ey)).w(px(ew)).h(px(eh)).bg(col(theme::ACCENT)));
+                }
+                stage = stage.child(crop).child(div().absolute().left(px(l)).top(px(t + ch + theme::SPACE_12)).w(px(cw)).flex().justify_center()
+                    .child(div().min_w(px(theme::CROP_BADGE_MIN_W)).px(px(theme::SPACE_8)).h(px(theme::SPACE_24)).rounded(px(theme::R_CHIP))
+                        .bg(col(theme::BADGE_OVERLAY_BG)).flex().items_center().justify_center().whitespace_nowrap()
+                        .text_color(col(theme::ACCENT)).font_family(theme::FONT_MONO).text_size(px(theme::TYPE_BADGE.size)).child(self.core.crop_badge(item))));
+                out.push(stage.into_any_element());
+            }
+            return out;
+        }
+        for item in board.items() {
+            if let Some((sbox, caption)) = ref_core::select::media_caption(item, &cam) {
+                out.push(
+                    div()
+                        .absolute()
+                        .left(px(sbox[0] as f32))
+                        .top(px(sbox[1] as f32 + sbox[3] as f32 + theme::SPACE_9))
+                        .w(px(sbox[2] as f32))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .max_w_full()
+                                .text_size(px(11.5))
+                                .text_color(col(theme::MUTED))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(caption),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        if self.editing.is_none()
+            && !self.frame_covered()
+            && let [selected_id] = self.core.selection()
+            && let Some(item) = board.get(selected_id)
+        {
+            let item = &*ref_core::text::on_screen(item, cam.zoom);
+            let ov = ref_core::select::overlay(item, &cam, self.core.source_size(item));
+            if let Some(dims) = ov.dimensions {
+                out.push(
+                    div()
+                        .absolute()
+                        .left(px(ov.screen_box[0] as f32))
+                        .top(px(ov.screen_box[1] as f32))
+                        .w(px(ov.screen_box[2] as f32))
+                        .h(px(ov.screen_box[3] as f32))
+                        .child(
+                            div()
+                                .absolute()
+                                .right(px(theme::SPACE_10))
+                                .bottom(px(theme::SPACE_10))
+                                .min_w(px(theme::SEL_DIMS_MIN_W))
+                                .h(px(theme::SPACE_22))
+                                .px(px(theme::SPACE_8))
+                                .rounded(px(theme::R_CHIP))
+                                .bg(col(theme::BADGE_OVERLAY_BG))
+                                .border_1()
+                                .border_color(col(theme::ACCENT_BORDER))
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(theme::TYPE_BADGE.size))
+                                .font_weight(FontWeight(theme::TYPE_BADGE.weight as f32))
+                                .text_color(col(theme::ACCENT))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .whitespace_nowrap()
+                                .child(dims),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        out
+    }
+
+    fn ui_state(&self) -> action::State {
+        self.core.ui_state(false, self.editing.is_some())
+    }
+
+    /// Read one straight-alpha RGBA pixel of a media blob at normalized UV computed by core.
+    fn sample_asset_pixel(&self, asset: &str, uv: [f64; 2]) -> Option<[u8; 4]> {
+        let board_id = self.core.board_id();
+        let path = ref_canvas::assets::find_blob(&self.library_root().join("boards"), board_id, board_id, asset)?;
+        ref_canvas::sample_pixel(&path, uv)
+    }
+
+    fn capture_region(&mut self, window: &Window, cx: &mut Context<Self>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+        struct CaptureLease;
+        impl Drop for CaptureLease {
+            fn drop(&mut self) { CAPTURE_ACTIVE.store(false, Ordering::Release); }
+        }
+
+        if CAPTURE_ACTIVE.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let lease = CaptureLease;
+        let owner = window.window_handle();
+        let hidden = match platform::hide_all_for_capture(window, cx) {
+            Ok(hidden) => hidden,
+            Err(error) => {
+                self.set_error(error, cx);
+                return;
+            }
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        let spawned = std::thread::Builder::new().name("miref-capture".into()).spawn(move || {
+            let _ = tx.try_send(platform::capture_screen_region());
+        });
+        // App-scoped cleanup also runs if the owning board window closes during the capture.
+        cx.spawn(async move |this, cx| {
+            let outcome = match spawned {
+                Ok(_) => rx.recv().await.unwrap_or_else(|_| {
+                    Err(ref_core::i18n::tr("Screen capture failed.").into_owned())
+                }),
+                Err(err) => Err(ref_core::i18n::trf(
+                    "Could not start screen capture: {error}", &[("error", &err.to_string())],
+                )),
+            };
+            cx.update(|cx| {
+                platform::restore_all_after_capture(cx, hidden);
+                drop(lease);
+                let _ = owner.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |studio, cx| {
+                        studio.dispatch_event(Event::CapturedRegion(outcome), window, cx);
+                    });
+                });
+            });
+        }).detach();
+    }
+
+    /// Dispatch `Event::ExecuteOpen(source)` and return the structured outcome for `open_routing`.
+    fn dispatch_open_source(
+        &mut self,
+        source: ref_core::OpenSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> open_routing::OpenDispatchOutcome {
+        let _ = self.dispatch_event(Event::ExecuteOpen(source), window, cx);
+        open_routing::OpenDispatchOutcome {
+            board_id: self.core.board_id().map(str::to_owned),
+            importing_board: self.importing_board.clone(),
+            waiting_for_access: self.core.waiting_for_access(),
+            share_panel_open: self.core.panel(ref_core::ui::Panel::Share).is_some(),
+            auth_requested: self.last_dispatch_auth_requested,
+            error: self.last_dispatch_error.clone(),
+        }
+    }
+
+    fn dispatch_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.session.is_closed() { return false; }
+        self.last_dispatch_error = None;
+        self.last_dispatch_auth_requested = false;
+        let presented = self.mounted == Some(window.window_handle());
+        let tab_action = match &event {
+            Event::Run(action) => Some(*action),
+            Event::Ui(ref_core::ui::Panel::MainMenu, id, ref_core::ui::Value::Click) => {
+                ref_core::panels::menu::action_for_id(id)
+            }
+            _ => None,
+        };
+        if let Some(action) = tab_action.filter(|action| window_host::is_tab_action(*action)) {
+            if presented && self.tabs_enabled()
+                && !self.core.is_capturing_shortcut()
+                && action::enabled_for(action, &self.ui_state(), self.core.capabilities())
+            {
+                if let Event::Ui(..) = event {
+                    // Let the existing hamburger menu close its popover before switching tabs.
+                    let state = self.ui_state();
+                    let _ = self.core.dispatch(event, &state);
+                }
+                window_host::dispatch_tab_action(self.tab, action, cx);
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
+        let shared_auth = match &event {
+            Event::Auth(ref_core::auth::In::Status { user, client_id }) => Some(workspace::config::AuthChange {
+                user: user.clone(), client_id: client_id.clone(),
+            }),
+            _ => None,
+        };
+        if let Event::MediaProgress { id, playing, time, .. } = &event {
+            if !presented || !self.canvas_visible { return false; }
+            if let Some(media) = self.media_intent.get_mut(id) {
+                media.playing = *playing;
+                media.time = *time;
+                media.seek = None;
+            }
+        }
+        if let Event::AvatarCached { path: Some(ref p), .. } = event {
+            self.avatar_cache.remove(p);
+        }
+        if matches!(event, Event::Wheel(_) | Event::Pinch { .. }) { ref_canvas::timing::frame::interval("h.nav_gap", &NAV_GAP); }
+        let _span = ref_canvas::timing::frame::span("h.dispatch");
+        if matches!(&event, Event::Ui(ref_core::ui::Panel::Selection, id, _) if id == "sel:done") {
+            self.finish_edit(window, cx);
+        }
+        let state = self.ui_state();
+        let mode_before = self.mode_key();
+        let board_was_visible = self.core.board_visible();
+        let waiting_before = self.core.waiting_for_access();
+        let budget_before = self.core.texture_budget_bytes();
+        let appearance_before = (self.core.is_light_theme(), self.core.accent_palette());
+        let editing_table_before = self.core.editing_table().map(str::to_owned);
+        let lan_open_before = self.core.panel(ref_core::ui::Panel::Lan).is_some();
+        let was_import_finish_err = matches!(&event, Event::ImportFinish { result: Err(_), .. });
+        let was_auth_terminal = matches!(
+            &event,
+            Event::Auth(ref_core::auth::In::Failed(_) | ref_core::auth::In::Status { user: None, .. })
+        );
+        let kept_waiting_in_background = waiting_before
+            && matches!(
+                &event,
+                Event::Ui(ref_core::ui::Panel::Share, id, ref_core::ui::Value::Click)
+                    if matches!(id.as_str(), "share" | "share:done" | "share:keep-waiting")
+            );
+        if matches!(event, Event::ImportFinish { .. }) {
+            self.importing_board = None;
+        }
+        let effects = self.core.dispatch(event, &state);
+        DesktopWorkspace::catalog_changed(self.tab, cx);
+        if let Some(auth) = shared_auth {
+            open_routing::note_shared_auth(auth.clone(), cx);
+            DesktopWorkspace::auth_changed(self.tab, auth, cx);
+        }
+        if !lan_open_before && self.core.panel(ref_core::ui::Panel::Lan).is_some() {
+            self.services.check_lan_firewall();
+        }
+        if effects.is_empty() {
+            return false;
+        }
+        if effects.iter().all(|e| matches!(e, Effect::Net(ref_core::net::Out::Presence { .. }))) {
+            for effect in effects {
+                if let Effect::Net(out) = effect {
+                    self.services.run_net(out);
+                }
+            }
+            return false;
+        }
+        // Reject a duplicate board before running net effects or rebinding so a second tab can
+        // never claim sync ownership or paint pixels for a board already live elsewhere.
+        if effects.iter().any(|e| matches!(e, Effect::BoardChanged)) && !self.record_board_identity(cx) {
+            if presented {
+                self.finish_edit(window, cx);
+                self.clear_board_thumbnails(window, cx);
+            }
+            self.scene.marquee = None;
+            self.scene.forget_extent();
+            cx.notify();
+            return true;
+        }
+        // A zoom or pan changes nothing to send; skip the sync and keeper checks on every wheel step.
+        if !self.core.last_event_view_only() {
+            self.send_edits(cx);
+        }
+        let mut need_view = false;
+        let mut board_changed = false;
+        let mut changed_ids: Vec<String> = Vec::new();
+        if editing_table_before.as_deref() != self.core.editing_table() {
+            if let Some(prev) = editing_table_before {
+                changed_ids.push(prev);
+            }
+            if let Some(next) = self.core.editing_table()
+                && !changed_ids.iter().any(|id| id == next)
+            {
+                changed_ids.push(next.to_owned());
+            }
+        }
+        let mut pending_edit: Option<String> = None;
+        let mut pending_end_edit = false;
+        let mut pending_focus: Option<Option<String>> = None;
+        let mut pending_pixel: Option<[u8; 4]> = None;
+        let mut pending_paste = false;
+        let mut pending_retry_startup = false;
+        let mut pending_media = Vec::new();
+        let mut pending_open_intents: Vec<ref_core::OpenIntent> = Vec::new();
+        let mut cancelled_import = false;
+        let mut need_all = self.mode_key() != mode_before;
+        for effect in effects {
+            match effect {
+                Effect::Perform(Action::EditText) => {
+                    if let Some(id) = self.core.selection().first().cloned() {
+                        pending_edit = Some(id);
+                    }
+                }
+                Effect::Perform(_) => {}
+                Effect::PickPixel { asset, uv } => pending_pixel = self.sample_asset_pixel(&asset, uv),
+                Effect::Window { always_on_top, transparent, click_through, opacity } => {
+                    if presented {
+                        platform::set_window_flags(window, always_on_top, transparent, click_through, opacity);
+                        platform::set_click_through_hotkey_for_window(window, click_through);
+                    }
+                    need_all = true;
+                }
+                Effect::ReleaseImageCache => {
+                    self.avatar_cache.clear();
+                    if let Some(renderer) = self.renderer() { renderer.release_images(); }
+                }
+                Effect::DragWindow => if presented { window.start_window_move(); },
+                Effect::Media { id, playing, time, seek, looping, muted, volume, speed } => {
+                    pending_media.push((id, ref_canvas::Media {
+                        id: String::new(), playing, time, seek, looping, muted, volume, speed,
+                    }));
+                }
+                Effect::Fetch { url, purpose } => {
+                    let board = self.core.board_id().map(str::to_owned);
+                    self.services.fetch(url, purpose, board);
+                }
+                Effect::RenderPng { name, rect, scale, items } => {
+                    let Some(frame) = self.png_frame(rect, scale, &items, false) else {
+                        self.set_error(ref_core::i18n::tr("Invalid PNG export bounds or scale").into_owned(), cx);
+                        continue;
+                    };
+                    if let Some(renderer) = self.renderer() {
+                        self.services.render_png(renderer, name, frame, window, cx);
+                    } else { self.set_error(ref_core::i18n::tr("Canvas renderer is unavailable").into_owned(), cx); }
+                }
+                Effect::CopyRich { text, render } => {
+                    // Desktop rasterizes with the same GPU path as Export selection as PNG; a failed
+                    // render falls back to the text payload inside the same clipboard item.
+                    let frame = render
+                        .as_ref()
+                        .and_then(|request| self.png_frame(request.rect, request.scale, &request.items, true));
+                    match (frame, self.renderer()) {
+                        (Some(frame), Some(renderer)) => self.services.copy_rich(renderer, text, frame, window, cx),
+                        _ => self.services.copy_rich_text(text, cx),
+                    }
+                }
+                Effect::SaveFiles { folder, files } => self.services.save_files(folder, files, window, cx),
+                // Screen captures stay offline and deterministic.
+                Effect::CheckUpdates if std::env::var_os("MIREF_SCREEN").is_some() => {}
+                Effect::CheckUpdates => self.services.check_updates(),
+                Effect::ApplyUpdate => {
+                    let tab = self.tab;
+                    cx.defer(move |cx| window_host::apply_update(tab, cx));
+                }
+                Effect::RetryStartup => {
+                    pending_retry_startup = true;
+                }
+                Effect::RunBoardImport { job_id, board_id, name, bytes } => {
+                    self.importing_board = Some(board_id.clone());
+                    self.services.run_board_import(job_id, board_id, name, bytes);
+                }
+                Effect::CancelBoardImport(job_id) => {
+                    self.importing_board = None;
+                    cancelled_import = true;
+                    self.services.cancel_board_import(job_id);
+                }
+                Effect::CaptureRegion => if presented { self.capture_region(window, cx); },
+                Effect::ComputeDominantColors { job_id, board_id, hashes } => {
+                    self.services.compute_dominant_colors(job_id, board_id, hashes);
+                }
+                Effect::View | Effect::Selection => need_view = true,
+                Effect::SettingsChanged => {
+                    // Theme/accent and canvas settings change per mutation, not per rendered frame.
+                    if appearance_before != (self.core.is_light_theme(), self.core.accent_palette()) {
+                        self.sync_theme(cx);
+                    }
+                    let budget = self.core.texture_budget_bytes();
+                    if budget != budget_before {
+                        window_host::texture_budget_changed(budget, cx);
+                    }
+                    self.sync_renderer_settings(cx);
+                    need_view = true;
+                }
+                Effect::Marquee(rect) => {
+                    self.scene.marquee = rect;
+                    need_view = true;
+                }
+                Effect::Items { changed, deleted } => {
+                    self.scene.forget_extent();
+                    if !deleted.is_empty() {
+                        need_all = true;
+                    } else {
+                        changed_ids.extend(changed);
+                    }
+                }
+                Effect::BeginEdit(id) => pending_edit = Some(id),
+                Effect::EndEdit => pending_end_edit = true,
+                Effect::FocusUi(target) => pending_focus = Some(target),
+                Effect::Error(msg) => {
+                    self.last_dispatch_error = Some(msg);
+                }
+                Effect::Notice(_) => {}
+                Effect::Fullscreen(stage) => if presented { self.sync_stage(stage, window); },
+                Effect::KeepAwake(_) | Effect::Title(_) => {}
+                Effect::BoardChanged => board_changed = true,
+                Effect::PickFile { purpose, extensions } => {
+                    self.services.pick_file(purpose, extensions, window, cx);
+                }
+                Effect::PickFolder { purpose } => {
+                    self.services.pick_folder(purpose, window, cx);
+                }
+                Effect::SwitchLibraryFolder { path, move_boards } => {
+                    self.services.switch_library_folder(path, move_boards, window, cx);
+                }
+                Effect::SaveFile { name, bytes } => {
+                    self.services.save_file(name, bytes, window, cx);
+                }
+                Effect::OpenUrl(url) => self.services.open_url(&url, cx),
+                Effect::RevealBoard(id) => reveal_board(&id, cx),
+                Effect::OpenIntent(intent) => {
+                    if self.tabs_enabled() {
+                        pending_open_intents.push(intent);
+                    } else {
+                        let _ = self.dispatch_event(Event::ExecuteOpen(intent.source), window, cx);
+                    }
+                }
+                Effect::Copy(text) => self.services.copy_text(text, cx),
+                Effect::CopyImage { png } => self.services.copy_image(png, cx),
+                Effect::ReadClipboard => pending_paste = true,
+                Effect::Net(out) => self.services.run_net(out),
+                Effect::Auth(out) => {
+                    if matches!(out, ref_core::auth::Out::Token { .. } | ref_core::auth::Out::SignIn) {
+                        self.last_dispatch_auth_requested = true;
+                    }
+                    self.services.run_auth(out);
+                }
+                Effect::FetchAvatar { url } => self.services.fetch_avatar(url),
+            }
+        }
+        let permission_changed = board_was_visible != self.core.board_visible();
+        if board_changed {
+            self.importing_board = None;
+            self.on_board_changed(window, cx);
+            if let Some(path) = self.dump.as_ref()
+                && let Some(board) = self.core.board()
+            {
+                let items: Vec<_> = board.items().into_iter().cloned().collect();
+                board::dump(path, &items);
+            }
+        } else if (was_import_finish_err || cancelled_import || was_auth_terminal)
+            && self.core.board_id().is_none()
+            && !self.core.waiting_for_access()
+            && !self.last_dispatch_auth_requested
+        {
+            // Release any placeholder `TabSlot::Live` back to `TabSlot::Home` when an async import
+            // cancels/errors or a pending link auth terminates without opening a board.
+            let _ = self.record_board_identity(cx);
+        } else if presented && permission_changed {
+            self.rebind_canvas(window);
+            self.sync_window_title(window);
+        }
+        open_routing::note_grant_transition(
+            self.tab,
+            waiting_before,
+            self.core.waiting_for_access(),
+            self.core.board_visible(),
+            kept_waiting_in_background,
+            cx,
+        );
+        if !pending_open_intents.is_empty() {
+            let tab = self.tab;
+            cx.defer(move |cx| open_routing::route_open_intents(tab, pending_open_intents, cx));
+        }
+        for (id, media) in pending_media {
+            if let Some(canvas) = self.canvas.clone().filter(|_| self.canvas_visible) {
+                self.apply_media(&canvas.renderer, &id, media.clone());
+            }
+            if self.core.board().is_some_and(|board| board.get(&id).is_some()) {
+                self.media_intent.insert(id, media);
+            } else {
+                self.media_intent.remove(&id);
+            }
+        }
+        if presented {
+            if pending_end_edit {
+                self.finish_edit(window, cx);
+            }
+            if let Some(id) = pending_edit {
+                self.begin_edit(id, window, cx);
+            }
+            if let Some(target) = pending_focus {
+                match target {
+                    Some(id) => {
+                        if let Some(input) = self.ui_inputs.get(&id).cloned() {
+                            self.shell_ui.pending_focus = None;
+                            input.update(cx, |s, cx| s.focus(window, cx));
+                        } else {
+                            self.shell_ui.pending_focus = Some(id);
+                        }
+                    }
+                    None => {
+                        self.shell_ui.pending_focus = None;
+                        self.focus.focus(window, cx);
+                    }
+                }
+            }
+        } else if need_all || need_view || !changed_ids.is_empty() {
+            self.dirty_view = true;
+        }
+        if let Some(rgba) = pending_pixel {
+            self.dispatch_event(Event::Pixel(rgba), window, cx);
+        }
+        if pending_paste
+            && let Some(ev) = self.services.read_clipboard()
+        {
+            match ev {
+                Event::Drop(payload) => self.dispatch_drop(payload, window, cx),
+                ev => {
+                    self.dispatch_event(ev, window, cx);
+                }
+            }
+        }
+        if pending_retry_startup {
+            let lib = self.library_root();
+            let outcome = store::FileStore::probe_library_root(&lib, lib == self.config_root)
+                .map_err(|e| e.to_string());
+            if outcome.is_ok() {
+                self.thumb_cache.clear();
+            }
+            self.dispatch_event(Event::StartupRetried(outcome), window, cx);
+        }
+        self.refresh_favicon(window, cx);
+        if presented && !board_changed && need_view {
+            self.sync_window_title(window);
+        }
+        if !board_changed && !permission_changed && self.sent {
+            if need_all || self.ids_changed() {
+                self.send_all();
+            } else if !changed_ids.is_empty() {
+                self.send_items(&changed_ids);
+            } else if need_view {
+                self.send_view();
+            }
+        }
+        if !self.core.last_event_view_only() || need_view || board_changed {
+            #[cfg(target_os = "macos")]
+            {
+                self.menu_dirty = true;
+            }
+            if presented { self.sync_native_menus(window, cx); }
+        }
+        cx.notify();
+        true
+    }
+
+    fn apply_media(&mut self, renderer: &Renderer, id: &str, mut media: ref_canvas::Media) {
+        if let Some(index) = self.core.board().and_then(|board| board.index_of(id)) {
+            media.id = (16 + index as u32 * 4).to_string();
+            self.media_nodes.insert(media.id.clone(), id.to_owned());
+            let _ = renderer.media_for(self.session.binding_gen, media);
+        }
+    }
+
+    fn restore_media(&mut self, renderer: &Renderer) {
+        self.media_nodes.clear();
+        let intents = std::mem::take(&mut self.media_intent);
+        for (id, intent) in &intents {
+            let mut command = intent.clone();
+            command.seek = Some(intent.seek.unwrap_or(intent.time));
+            self.apply_media(renderer, id, command);
+        }
+        self.media_intent = intents;
+    }
+
+    fn media_progress(&mut self, progress: ref_canvas::MediaProgress, window: &mut Window, cx: &mut Context<Self>) {
+        if progress.binding_gen != self.session.binding_gen || !self.canvas_visible { return; }
+        if let Some(id) = self.media_nodes.get(&progress.id).cloned() {
+            self.dispatch_event(Event::MediaProgress {
+                id, playing: progress.playing, time: progress.time, duration: progress.duration,
+            }, window, cx);
+        }
+    }
+
+    fn tabs_enabled(&self) -> bool {
+        self.core.capabilities().tabs && !self.bare && !self.gallery && std::env::var_os("MIREF_SCREEN").is_none()
+    }
+
+    fn text_focused(&self, window: &Window, cx: &App) -> bool {
+        self.editing.is_some()
+            || self.ui_inputs.values().any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn refresh_native_menus(&mut self, window: &Window, cx: &mut App) {
+        #[cfg(target_os = "macos")]
+        {
+            self.last_native_menu = None;
+            self.menu_dirty = true;
+        }
+        self.sync_native_menus(window, cx);
+    }
+
+    pub(crate) fn dispatch_menu_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch_event(
+            Event::Ui(ref_core::ui::Panel::MainMenu, id.to_owned(), ref_core::ui::Value::Click),
+            window,
+            cx,
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_native_menus(&mut self, window: &Window, cx: &mut App) {
+        if !window.is_window_active() { return; }
+        let editing_text = self.editing.is_some();
+        let text_focused = self.text_focused(window, cx);
+        let fullscreen = window.is_fullscreen();
+        let tabs_enabled = self.tabs_enabled();
+        let capturing_shortcut = self.core.is_capturing_shortcut();
+        let dirty = std::mem::take(&mut self.menu_dirty);
+        // Field-level split: the menu cache is window state, the core is session state.
+        native_menu::sync(
+            &self.session.core,
+            editing_text,
+            text_focused,
+            fullscreen,
+            tabs_enabled,
+            capturing_shortcut,
+            dirty,
+            &mut self.last_native_menu,
+            cx,
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn sync_native_menus(&mut self, _window: &Window, _cx: &mut App) {}
+}
+
+fn flush_for_close(
+    core: &mut ref_core::Core,
+    mut send: impl FnMut(ref_core::net::Out),
+) -> Result<(), String> {
+    let mut result = Ok(());
+    for effect in core.flush() {
+        match effect {
+            Effect::Error(error) => result = Err(error),
+            Effect::Net(out) => send(out),
+            _ => {}
+        }
+    }
+    result
+}
+
+impl Drop for Studio {
+    fn drop(&mut self) {
+        // Per-window native state (canvas, click-through claim, Escape hotkey refcount, cursor) is
+        // released by the window's own guard, so dropping one window never resets the others.
+        self.flush_before_quit();
+    }
+}
+
+static NAV_GAP: Mutex<Option<Instant>> = Mutex::new(None);
+static RENDER_GAP: Mutex<Option<Instant>> = Mutex::new(None);
+
+const MODAL_PANELS: [ref_core::ui::Panel; 9] = [
+    ref_core::ui::Panel::Settings,
+    ref_core::ui::Panel::Shortcuts,
+    ref_core::ui::Panel::About,
+    ref_core::ui::Panel::Versions,
+    ref_core::ui::Panel::Share,
+    ref_core::ui::Panel::Lan,
+    ref_core::ui::Panel::ImportMedia,
+    ref_core::ui::Panel::ImportProgress,
+    ref_core::ui::Panel::Library,
+];
+
+fn canvas_bounds(window: &Window) -> CanvasBounds {
+    let size = window.viewport_size();
+    CanvasBounds {
+        width: f64::from(size.width),
+        height: f64::from(size.height),
+        dpr: f64::from(window.scale_factor()),
+    }
+}
+
+impl Render for Studio {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        ref_canvas::timing::frame::interval("h.render_gap", &RENDER_GAP);
+        let render_start = ref_canvas::timing::frame::enabled().then(Instant::now);
+        let _span = ref_canvas::timing::frame::span("h.render");
+        self.shell_ui.overlay_rects.borrow_mut().clear();
+        let hide_buttons = self.hides_window_buttons();
+        if hide_buttons != self.buttons_hidden {
+            self.buttons_hidden = hide_buttons;
+            platform::set_window_buttons(window, hide_buttons);
+        }
+        // Native traffic lights are absent in macOS fullscreen: reserve their space only while shown.
+        self.core.set_traffic_lights_shown(!window.is_fullscreen() && !hide_buttons);
+        self.sync_native_menus(window, cx);
+        let bounds = canvas_bounds(window);
+        let (size, dpr) = ([bounds.width as f32, bounds.height as f32], bounds.dpr as f32);
+        let strip_now = self.session.strip_visible();
+        if size != self.size || dpr != self.dpr || strip_now != self.strip_viewport_active {
+            (self.size, self.dpr, self.strip_viewport_active) = (size, dpr, strip_now);
+            platform::sync_canvas_bounds(window);
+            platform::log_window_dpi(window, "viewport");
+            if let Some(renderer) = self.renderer() { renderer.bounds(bounds); }
+            let state = self.ui_state();
+            let _ = self.session.resize_canvas(bounds, &state);
+            if self.core.board_visible() {
+                let _ = self.session.fit_canvas_once(&state);
+                if self.sent { self.send_view(); } else { self.send_all(); }
+            } else if self.core.waiting_for_access() {
+                self.send_all();
+            }
+        }
+        let has_board = self.core.board().is_some();
+        let board_visible = self.core.board_visible();
+        let waiting = self.core.waiting_for_access();
+        let cam = self.core.camera();
+        let editor = if board_visible {
+            self.editing.as_ref().and_then(|edit| {
+                let item = self.core.board()?.get(&edit.id)?;
+                let place = board::edit_box(&ref_core::text::on_screen(item, cam.zoom), cam);
+                // The kit's text area keeps 10 by 8 pixels of inner padding; the box grows by that so the text lands on the canvas text.
+                Some(div().absolute().left(px(place.at[0] as f32 - 10.)).top(px(place.at[1] as f32 - 8.)).w(px(place.size[0] as f32 + 20.)).h(px(place.size[1] as f32 + 16.))
+                    .opacity(0.).occlude().font_family("Open Sans").font_weight(FontWeight(place.weight as f32)).text_color(rgba(place.ink))
+                    .child(Textarea::new(&edit.state).appearance(false).size_full().p_0().text_size(px(place.font)).line_height(px(place.line))))
+            })
+        } else {
+            None
+        };
+        let gallery_page = if self.gallery {
+            self.core.panel(ref_core::ui::Panel::Gallery).map(|node| {
+                ui_view::render_page(self, &node, ref_core::ui::Panel::Gallery, window, cx)
+            })
+        } else {
+            None
+        };
+        let canvas_overlays = if !self.gallery && board_visible {
+            let mut overlays = self.canvas_selection_overlays();
+            overlays.extend(self.media_badges());
+            // `.miref-overlay-win`: the overlay window's own dashed edge over a faint wash.
+            if self.core.modes().overlay {
+                overlays.push(ui_custom::dashed_box(theme::OVERLAY_FRAME_R, 1., theme::OVERLAY_FRAME_LINE, theme::OVERLAY_FRAME_BG)
+                    .absolute().inset_0().into_any_element());
+            }
+            overlays.extend(self.comment_highlights());
+            overlays.extend(self.drag_overlays());
+            overlays.extend(self.peer_selections());
+            overlays.extend(self.peer_cursors());
+            overlays
+        } else {
+            Vec::new()
+        };
+        if let Some(enabled) = &self.drop_enabled {
+            enabled.store(
+                self.canvas_visible && !self.gallery && !self.bare && !waiting && self.core.modes().slideshow.is_none(),
+                Ordering::Relaxed,
+            );
+        }
+        if !self.bare && !self.gallery {
+            self.sync_file_drag(cx);
+        }
+        let shell = if !self.gallery && (board_visible || waiting) { self.shell(window, cx) } else { Vec::new() };
+        let selection_bar = if !self.gallery && board_visible { self.selection_bar(window, cx) } else { Vec::new() };
+        let library_page = if !self.gallery && !has_board && !waiting {
+            self.core.panel(ref_core::ui::Panel::Library).map(|node| {
+                ui_view::render_page(self, &node, ref_core::ui::Panel::Library, window, cx)
+            })
+        } else {
+            None
+        };
+        let home_drop_overlay = if !self.gallery && !self.bare && !has_board && !waiting
+            && let Some(empty) = self.core.panel(ref_core::ui::Panel::Empty)
+        {
+            self.render_empty_panel(&empty, window, cx)
+        } else {
+            Vec::new()
+        };
+        let file_drop_target = (!self.gallery && !self.bare && !waiting && !self.core.modes().hides_chrome()).then(|| {
+            div()
+                .id("window-file-drop")
+                .absolute()
+                .inset_0()
+                .on_drag_move::<ExternalPaths>(cx.listener(
+                    |this, e: &DragMoveEvent<ExternalPaths>, _, cx| {
+                        let paths = e.drag(cx).paths();
+                        let preview = paths
+                            .first()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            .map(|first| (first.to_owned(), paths.len().saturating_sub(1)));
+                        if !this.core.set_dragging_files(true, preview).is_empty() {
+                            cx.notify();
+                        }
+                    },
+                ))
+                .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                    if this.core.dragging_files() {
+                        this.dispatch_event(Event::DragFiles(false), window, cx);
+                    }
+                    let dropped = paths.paths().to_vec();
+                    if !dropped.is_empty() {
+                        // One payload for the whole batch: one preparation pass, one shared scale, one
+                        // undo step, and read errors travel with it.
+                        this.drop_paths(dropped, window, cx);
+                    }
+                }))
+                .into_any_element()
+        });
+        let modal_candidates = if board_visible {
+            &MODAL_PANELS[..]
+        } else {
+            &MODAL_PANELS[..MODAL_PANELS.len() - 1]
+        };
+        let modal = if self.gallery {
+            None
+        } else {
+            modal_candidates.iter().find_map(|&panel| {
+                let node = self.core.panel(panel)?;
+                Some(ui_view::render_modal(self, &node, panel, window, cx))
+            })
+        };
+        let toast_bottom = theme::TITLEBAR_H + theme::SPACE_22;
+        let mut toast_alerts: Vec<AnyElement> = Vec::new();
+        let mut toast_stack: Vec<AnyElement> = Vec::new();
+        if !self.gallery
+            && let Some(node) = self.core.panel(ref_core::ui::Panel::Toasts)
+        {
+            if node.id == "toasts" {
+                for child in &node.children {
+                    let content = ui_view::render(self, child, ref_core::ui::Panel::Toasts, window, cx);
+                    if child.id == "toasts:alerts" {
+                        toast_alerts.push(
+                            div()
+                                .absolute()
+                                .top(px(toast_bottom))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(content)
+                                .into_any_element(),
+                        );
+                    } else if child.id == "toasts:stack" {
+                        toast_stack.push(
+                            div()
+                                .absolute()
+                                .right(px(theme::SPACE_16))
+                                .bottom(px(toast_bottom))
+                                .w(px(theme::TOAST_W))
+                                .child(content)
+                                .into_any_element(),
+                        );
+                    } else {
+                        toast_alerts.push(
+                            div()
+                                .absolute()
+                                .right(px(theme::SPACE_16))
+                                .bottom(px(toast_bottom))
+                                .w(px(theme::TOAST_W))
+                                .child(content)
+                                .into_any_element(),
+                        );
+                    }
+                }
+            } else {
+                let content = ui_view::render(self, &node, ref_core::ui::Panel::Toasts, window, cx);
+                toast_stack.push(
+                    div()
+                        .absolute()
+                        .right(px(theme::SPACE_16))
+                        .bottom(px(toast_bottom))
+                        .w(px(theme::TOAST_W))
+                        .child(content)
+                        .into_any_element(),
+                );
+            }
+        }
+        let color_drag_capture = {
+            let move_entity = cx.entity().downgrade();
+            let up_entity = cx.entity().downgrade();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let move_studio = move_entity.clone();
+                    window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        let _ = move_studio.update(cx, |this, cx| {
+                            if let Some(drag) = this.shell_ui.dragging_table_resize {
+                                if e.pressed_button != Some(MouseButton::Left) {
+                                    this.shell_ui.dragging_table_resize = None;
+                                    this.dispatch_event(
+                                        Event::Ui(ref_core::ui::Panel::Table, "table:resize-commit".into(), ref_core::ui::Value::Click),
+                                        window,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                let pos = if drag.is_row { f32::from(e.position.y) } else { f32::from(e.position.x) };
+                                let delta = f64::from(pos - drag.start_pos);
+                                let id = if drag.is_row {
+                                    format!("table:row-resize:{}", drag.index)
+                                } else {
+                                    format!("table:col-resize:{}", drag.index)
+                                };
+                                this.dispatch_event(
+                                    Event::Ui(ref_core::ui::Panel::Table, id, ref_core::ui::Value::Number(delta)),
+                                    window,
+                                    cx,
+                                );
+                                return;
+                            }
+                            if let Some(drag) = this.shell_ui.dragging_color.clone() {
+                                if e.pressed_button != Some(MouseButton::Left) {
+                                    this.shell_ui.dragging_color = None;
+                                    this.dispatch_event(
+                                        Event::Ui(drag.panel, format!("{}:commit", drag.base_id), ref_core::ui::Value::Click),
+                                        window,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                this.apply_color_drag(&drag, e.position, window, cx);
+                                return;
+                            }
+                            if let Some(drag) = this.shell_ui.dragging_minimap.clone() {
+                                if e.pressed_button != Some(MouseButton::Left) {
+                                    this.shell_ui.dragging_minimap = None;
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                this.apply_minimap_drag(&drag, e.position, window, cx);
+                                return;
+                            }
+                            if let Some(drag) = this.shell_ui.dragging_slider.clone() {
+                                if e.pressed_button != Some(MouseButton::Left) {
+                                    this.shell_ui.dragging_slider = None;
+                                    this.dispatch_event(
+                                        Event::Ui(drag.panel, drag.id, ref_core::ui::Value::Click),
+                                        window,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                this.apply_slider_drag(&drag, e.position, window, cx);
+                                return;
+                            }
+                            if item_drag::handle_window_mouse_move(this, e, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        });
+                    });
+                    let up_studio = up_entity.clone();
+                    window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble {
+                            let _ = up_studio.update(cx, |this, cx| {
+                                if this.core.gesture_active() {
+                                    let btn = pointer_button(e.button);
+                                    if this.core.active_gesture_button().is_none_or(|active| active == btn) {
+                                        let pointer = this.pointer_from_up(e);
+                                        this.pointer_at = Some(pointer.at);
+                                        this.dispatch_event(Event::PointerUp(pointer), window, cx);
+                                        if this.sync_cursor(window) {
+                                            cx.notify();
+                                        }
+                                    }
+                                }
+                            });
+                            return;
+                        }
+                        if phase != DispatchPhase::Capture || e.button != MouseButton::Left {
+                            return;
+                        }
+                        let _ = up_studio.update(cx, |this, cx| {
+                            if item_drag::handle_window_mouse_up(this, e, window, cx) {
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if this.shell_ui.dragging_table_resize.take().is_some() {
+                                cx.stop_propagation();
+                                this.dispatch_event(
+                                    Event::Ui(ref_core::ui::Panel::Table, "table:resize-commit".into(), ref_core::ui::Value::Click),
+                                    window,
+                                    cx,
+                                );
+                                return;
+                            }
+                            if let Some(drag) = this.shell_ui.dragging_color.take() {
+                                cx.stop_propagation();
+                                this.dispatch_event(
+                                    Event::Ui(drag.panel, format!("{}:commit", drag.base_id), ref_core::ui::Value::Click),
+                                    window,
+                                    cx,
+                                );
+                            }
+                            if this.shell_ui.dragging_minimap.take().is_some() {
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if let Some(drag) = this.shell_ui.dragging_slider.take() {
+                                cx.stop_propagation();
+                                this.dispatch_event(
+                                    Event::Ui(drag.panel, drag.id, ref_core::ui::Value::Click),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        });
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+        };
+        let window_controls = if self.bare || shell::tab_strip::visible(self) {
+            None
+        } else {
+            platform::render_window_controls(window, hide_buttons)
+        };
+        let item_drag_overlay = item_drag::render_overlay(self, cx);
+        let _ = self.sync_cursor(window);
+        let cursor = shell::canvas_cursor(self.canvas_cursor);
+        let root = div()
+            .key_context("Studio")
+            .track_focus(&self.focus)
+            .size_full()
+            .relative()
+            .font_family(theme::FONT_SANS)
+            .text_color(col(theme::INK))
+            .text_size(px(theme::TEXT_BASE))
+            .child(color_drag_capture)
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| this.key(e, window, cx)))
+            .on_key_up(cx.listener(|this, e: &KeyUpEvent, _, cx| this.key_up(e, cx)));
+        #[cfg(target_os = "macos")]
+        let root = root
+            .on_action(cx.listener(|this, cmd: &MenuCommand, window, cx| {
+                this.dispatch_menu_command(&cmd.id, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &gpui_kit::component::input::Undo, window, cx| {
+                this.dispatch_menu_command("menu:edit:undo", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &gpui_kit::component::input::Redo, window, cx| {
+                this.dispatch_menu_command("menu:edit:redo", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &gpui_kit::component::input::Cut, window, cx| {
+                this.dispatch_menu_command("menu:edit:cut", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &gpui_kit::component::input::Copy, window, cx| {
+                this.dispatch_menu_command("menu:edit:copy", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &gpui_kit::component::input::Paste, window, cx| {
+                this.dispatch_menu_command("menu:edit:paste", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &gpui_kit::component::input::SelectAll, window, cx| {
+                this.dispatch_menu_command("menu:edit:select-all", window, cx);
+            }));
+        root
+            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                let ch = chord(&e.keystroke);
+                if ref_core::keys::is_cancel_chord(&ch) && item_drag::handle_escape(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.core.is_capturing_shortcut()
+                    || (this.core.adjust_pick_generation().is_some() && ref_core::keys::is_cancel_chord(&ch))
+                {
+                    this.dispatch_event(Event::Key(ch), window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.editing.is_some()
+                    && this.dispatch_event(Event::TextKey(ch), window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(div().id("canvas").absolute().inset_0()
+                .cursor(cursor)
+                .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                    this.canvas_hovered = *hovered;
+                    if !hovered && !this.core.rotating() {
+                        this.pointer_at = None;
+                    }
+                    if this.sync_cursor(window) {
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                .on_mouse_down(MouseButton::Middle, cx.listener(Self::mouse_down))
+                .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
+                .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(Self::mouse_down))
+                .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(Self::mouse_down))
+                .on_mouse_move(cx.listener(Self::mouse_move))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+                .on_mouse_up(MouseButton::Middle, cx.listener(Self::mouse_up))
+                .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
+                .on_mouse_up(MouseButton::Navigate(NavigationDirection::Back), cx.listener(Self::mouse_up))
+                .on_mouse_up(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(Self::mouse_up))
+                .on_mouse_pressure(cx.listener(Self::mouse_pressure))
+                .on_scroll(cx.listener(|this, e: &ScrollEvent, window, cx| {
+                    let at = [f64::from(f32::from(e.position.x)), f64::from(f32::from(e.position.y))];
+                    this.dispatch_event(Event::Wheel(wheel_input(e, at)), window, cx);
+                }))
+                .on_pinch(cx.listener(|this, e: &PinchEvent, window, cx| {
+                    let at = [f64::from(f32::from(e.position.x)), f64::from(f32::from(e.position.y))];
+                    this.dispatch_event(Event::Pinch { at, delta: f64::from(e.delta), alt: e.modifiers.alt }, window, cx);
+                })))
+            .children(canvas_overlays)
+            .children(editor)
+            .children(shell)
+            .children(selection_bar)
+            .children(library_page)
+            .children(home_drop_overlay)
+            .children(gallery_page)
+            .children(toast_alerts)
+            .children(modal)
+            .children(window_controls)
+            .children(item_drag_overlay)
+            .children(toast_stack)
+            .children(file_drop_target)
+            .when(self.core.modes().overlay && self.core.modes().click_through, |root| {
+                let rects = self.shell_ui.overlay_rects.clone();
+                root.child(
+                    canvas(
+                        move |_, window, _| {
+                            platform::set_overlay_interactive_rects(window, rects.borrow().clone());
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_0(),
+                )
+            })
+            // Frame log: render start to the paint of this last element = build + layout + prepaint + paint.
+            .when_some(render_start, |root, render_start| root.child(canvas(|_, _, _| {}, move |_, _, _, _| {
+                ref_canvas::timing::frame::record("h.ui_frame", render_start.elapsed().as_secs_f64() * 1000.);
+            }).absolute().size_0()))
+    }
+}
+
+/// A gpui scroll as core input. Pixel deltas come from a trackpad or Magic Mouse (precise, so
+/// they pan); line deltas from a notched wheel. Cmd+scroll zooms on macOS like Ctrl+scroll.
+pub(crate) fn wheel_input(e: &ScrollEvent, at: [f64; 2]) -> Wheel {
+    let (dx, dy, lines) = match e.delta {
+        ScrollDelta::Pixels(p) => (-f64::from(f32::from(p.x)), -f64::from(f32::from(p.y)), false),
+        ScrollDelta::Lines(p) => (-f64::from(p.x), -f64::from(p.y), true),
+    };
+    Wheel {
+        at,
+        dx,
+        dy,
+        ctrl: e.modifiers.control || (cfg!(target_os = "macos") && e.modifiers.platform),
+        shift: e.modifiers.shift,
+        alt: e.modifiers.alt,
+        lines,
+        precise: !lines,
+    }
+}
+
+/// Normalize only file targets for handoff to a primary with a different working directory.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn warm_activation_targets(
+    targets: &[open_routing::ExternalTarget],
+) -> std::io::Result<Vec<String>> {
+    use open_routing::ExternalTarget;
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for target in targets {
+        let target = match target {
+            ExternalTarget::BoardId(target) | ExternalTarget::Link(target) => target.clone(),
+            ExternalTarget::File(path) if path.is_absolute() => path.to_string_lossy().into_owned(),
+            ExternalTarget::File(path) => std::path::absolute(path)?.to_string_lossy().into_owned(),
+        };
+        if seen.insert(target.clone()) {
+            items.push(target);
+        }
+    }
+    Ok(items)
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn drain_warm_activations(cx: &mut App) {
+    let platform::PendingActivations { items, activate } = platform::take_warm_activations();
+    let targets: Vec<String> = items.into_iter().map(|activation| activation.target).collect();
+    if !targets.is_empty() {
+        open_routing::route_warm_activations(targets, cx);
+    } else if activate {
+        // A plain second launch (no file, no link): bring the running window to the front.
+        open_routing::activate_running_instance(cx);
+    }
+}
+
+fn main() {
+    ref_canvas::timing::start();
+    ref_canvas::timing::frame::start();
+    platform::init_process();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let first = raw_args.first().cloned();
+    let second = raw_args.get(1).cloned();
+    // PureRef shows file colours as they are, so this trial does too.
+    ref_canvas::use_display_values(true);
+    // Text comes from the font files through the Rust core, the same on every platform.
+    ref_canvas::use_rust_text(true);
+    let live_stats = std::env::var_os("MIREF_QUIET").is_none();
+    let gallery = std::env::var_os("MIREF_GALLERY").is_some_and(|v| v == "1");
+    let path = |name: &str| std::env::var_os(name).map(std::path::PathBuf::from);
+    let check = std::env::var("MIREF_CHECK_SIZE").ok().and_then(|v| {
+        let (w, h) = v.split_once('x')?;
+        Some(Check { size: [w.parse().ok()?, h.parse().ok()?], camera: path("MIREF_CHECK_CAMERA"), dump: path("MIREF_CHECK_DUMP") })
+    });
+    let source = classify_source(first.as_deref(), second.as_deref(), check.is_some());
+    let cli_targets = open_routing::parse_cli_targets(&raw_args, check.is_some());
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let warm_activation_guard = if ["MIREF_SCREEN", "MIREF_CHECK_SIZE", "MIREF_GALLERY"]
+        .into_iter()
+        .any(|name| std::env::var_os(name).is_some())
+    {
+        None
+    } else {
+        // CLI classification has already decoded file URLs. The platform encodes the complete
+        // batch and checks the wire limits before opening the pipe or taking the instance mutex.
+        let items = warm_activation_targets(&cli_targets).and_then(|targets| {
+            targets
+                .into_iter()
+                .map(|target| {
+                    platform::WarmActivation::new(target)
+                        .ok_or_else(|| std::io::Error::other("invalid warm activation target"))
+                })
+                .collect::<std::io::Result<Vec<_>>>()
+        });
+        match items {
+            Ok(items) => match platform::begin_warm_activation(&items) {
+                platform::WarmStart::Forwarded => return,
+                platform::WarmStart::Primary(guard) => Some(guard),
+                platform::WarmStart::Unavailable => None,
+            },
+            Err(error) => {
+                eprintln!("miref: opening activation targets locally: {error}");
+                None
+            }
+        }
+    };
+    // Keep the primary guard in main for the lifetime of the application event loop.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let listen_for_warm_activations = warm_activation_guard.is_some();
+    let (open_urls_tx, open_urls_rx) = async_channel::unbounded::<Vec<String>>();
+    let app = gpui_kit::application().with_quit_mode(QuitMode::Explicit);
+    app.on_open_urls(move |urls| {
+        let _ = open_urls_tx.try_send(urls);
+    });
+    app.with_assets(Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        ref_canvas::set_memory_release(|| unsafe { mi_collect(false) });
+        DesktopWorkspace::init(cx);
+        open_routing::init(live_stats, cx);
+        item_drag::init(cx);
+        // Studio UI fonts (Plus Jakarta Sans variable + IBM Plex Mono) plus Open Sans for inline canvas text editing.
+        let fonts = [
+            include_bytes!("../assets/fonts/PlusJakartaSans-Regular.ttf").as_slice(),
+            include_bytes!("../assets/fonts/PlusJakartaSans-Medium.ttf").as_slice(),
+            include_bytes!("../assets/fonts/PlusJakartaSans-SemiBold.ttf").as_slice(),
+            include_bytes!("../assets/fonts/PlusJakartaSans-Bold.ttf").as_slice(),
+            include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf").as_slice(),
+            include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf").as_slice(),
+            include_bytes!("../../../crates/ref-text/fonts/OpenSans-Regular.ttf").as_slice(),
+            include_bytes!("../../../crates/ref-text/fonts/OpenSans-Bold.ttf").as_slice(),
+        ];
+        // Canvas labels (frame headings, swatches, chips) use the same UI faces.
+        for font in &fonts[..6] { ref_text::add_font(font.to_vec()); }
+        // Windows' system emoji font uses COLR. The canvas needs a PNG-strike face. Its OFL text travels inside
+        // MiRef.exe (the font's own name table and the string below), not as a ZIP entry: the updater of every
+        // installed build accepts only MiRef.exe, MiRefUpdater.exe and miref_thumbs_win.dll.
+        #[cfg(target_os = "windows")]
+        {
+            #[used]
+            static NOTO_LICENSE: &str = include_str!("../assets/fonts/NotoColorEmoji-LICENSE.txt");
+            ref_text::add_font(include_bytes!("../assets/fonts/NotoColorEmoji.ttf").to_vec());
+        }
+        cx.text_system().add_fonts(fonts.into_iter().map(Cow::Borrowed).collect()).expect("fonts load");
+        #[cfg(target_os = "windows")]
+        eprintln!(
+            "miref: registered {} bundled font faces (UI={}, Mono={}, Canvas=Open Sans)",
+            fonts.len(),
+            theme::FONT_SANS,
+            theme::FONT_MONO
+        );
+        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+        ui_view::configure_kit_theme(cx);
+        // Tab must stay inside a comment composer and never reach the board title editor.
+        ui_view::init_keys(cx);
+        #[cfg(target_os = "macos")]
+        {
+            native_menu::register_global_actions(cx);
+            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.set_menus(vec![Menu::new("MiRef").items([MenuItem::action(
+                ref_core::i18n::tr("Quit MiRef"),
+                Quit,
+            )])]);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            cx.on_action(|_: &Quit, cx| cx.defer(window_host::request_quit));
+        }
+        let is_screen = std::env::var_os("MIREF_SCREEN").is_some();
+        let bypass_restore = check.is_some() || is_screen || gallery;
+        if bypass_restore {
+            let wanted = check.as_ref().map_or([theme::WINDOW_DEFAULT_W, theme::WINDOW_DEFAULT_H], |c| c.size);
+            let (window_bounds, display_id) = if check.is_none() && !is_screen {
+                platform::load_window_bounds(&store::FileStore::default_root(), wanted, cx)
+            } else {
+                (WindowBounds::Windowed(Bounds::centered(None, size(px(wanted[0]), px(wanted[1])), cx)), None)
+            };
+            window_host::open_window(
+                Some((source, check, gallery)), window_bounds, display_id, live_stats, live_stats, cx,
+            ).expect("window opens");
+        } else {
+            let mut cold_urls = Vec::new();
+            while let Ok(batch) = open_urls_rx.try_recv() {
+                cold_urls.extend(batch);
+            }
+            open_routing::startup_restore_or_open(cli_targets, cold_urls, live_stats, cx);
+        }
+        DesktopWorkspace::finish_startup(cx);
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if listen_for_warm_activations {
+            let wake = platform::warm_activation_wake();
+            drain_warm_activations(cx);
+            cx.spawn(async move |cx| {
+                while wake.recv().await.is_ok() {
+                    cx.update(drain_warm_activations);
+                }
+            }).detach();
+        }
+        cx.spawn(async move |cx| {
+            while let Ok(urls) = open_urls_rx.recv().await {
+                cx.update(|cx| {
+                    if bypass_restore {
+                        window_host::deliver_external_urls(urls, cx);
+                    } else {
+                        open_routing::route_external_urls(urls, cx);
+                    }
+                });
+            }
+        }).detach();
+        if live_stats { cx.activate(true); }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[std::prelude::v1::test]
+    fn a_minimized_window_keeps_its_textures_instead_of_releasing_them() {
+        // Windows: a minimized window never arms the hidden-window release, so restore is instant.
+        assert_eq!(hidden_suspend_after(true, true), None);
+        assert_eq!(hidden_suspend_after(false, true), Some(HIDDEN_CANVAS_SUSPEND_AFTER));
+        // macOS keeps the existing 120 s policy for hidden and minimized windows alike.
+        assert_eq!(hidden_suspend_after(true, false), Some(HIDDEN_CANVAS_SUSPEND_AFTER));
+        assert_eq!(hidden_suspend_after(false, false), Some(HIDDEN_CANVAS_SUSPEND_AFTER));
+    }
+
+    #[std::prelude::v1::test]
+    fn tab_change_detach_parks_a_visible_canvas_and_releases_a_hidden_one() {
+        assert!(matches!(CanvasDetach::for_tab_change(true), CanvasDetach::Park));
+        assert!(matches!(CanvasDetach::for_tab_change(false), CanvasDetach::Release));
+    }
+
+    #[std::prelude::v1::test]
+    fn current_session_location_follows_an_inactive_tab_after_its_source_closes() {
+        let mut tabs = workspace::Workspace::new();
+        let source = tabs.create_window();
+        let destination = tabs.create_window();
+        let session = tabs.new_session();
+        let tab = tabs
+            .add_tab(source, workspace::TabSlot::Live {
+                board: BoardKey::new("library", "board"),
+                session,
+                handle: session,
+            })
+            .unwrap();
+        let home = tabs.add_tab(destination, workspace::TabSlot::Home).unwrap();
+
+        tabs.move_tab(tab, destination, 1).unwrap();
+        tabs.close_window_if_empty(source).unwrap();
+        tabs.set_active(destination, home).unwrap();
+
+        let current = |tabs: &workspace::Workspace<SessionId>| {
+            current_session_location(tabs, tab, &session, || None).map(|location| location.window)
+        };
+        assert_eq!(current(&tabs), Some(destination));
+        tabs.close_tab(tab).unwrap();
+        assert_eq!(current(&tabs), None);
+    }
+
+    #[std::prelude::v1::test]
+    fn current_session_location_accepts_the_home_view_before_a_live_slot_exists() {
+        let mut tabs = workspace::Workspace::new();
+        let window = tabs.create_window();
+        let session = tabs.new_session();
+        let tab = tabs.add_tab(window, workspace::TabSlot::Home).unwrap();
+
+        let location = current_session_location(&tabs, tab, &session, || Some(session)).unwrap();
+        assert_eq!(location.window, window);
+        assert!(current_session_location(&tabs, tab, &session, || None).is_none());
+    }
+
+    #[std::prelude::v1::test]
+    fn current_session_location_rejects_the_replaced_session_under_the_same_tab() {
+        let mut tabs = workspace::Workspace::new();
+        let window = tabs.create_window();
+        let original = tabs.new_session();
+        let replacement = tabs.new_session();
+        let live = |session| workspace::TabSlot::Live {
+            board: BoardKey::new("library", "board"),
+            session,
+            handle: session,
+        };
+        let tab = tabs.add_tab(window, live(original)).unwrap();
+        tabs.replace_slot(tab, live(replacement)).unwrap();
+
+        assert!(current_session_location(&tabs, tab, &original, || Some(original)).is_none());
+        assert!(current_session_location(&tabs, tab, &replacement, || None).is_some());
+    }
+
+    #[std::prelude::v1::test]
+    fn send_timer_clears_the_throttle_for_a_current_session_without_a_native_window() {
+        let root = tempfile::tempdir().unwrap();
+        let core = ref_core::Core::new(Box::new(store::FileStore::with_root(root.path().into())), 1);
+        let mut session = BoardSession::init(core, 1);
+        let mut tabs = workspace::Workspace::new();
+        let window = tabs.create_window();
+        let tab = tabs.add_tab(window, workspace::TabSlot::Home).unwrap();
+        let view = tabs.new_session();
+        let is_current = || current_session_location(&tabs, tab, &view, || Some(view)).is_some();
+
+        session.send_timer = true;
+        assert!(finish_send_timer(&mut session, is_current));
+        assert!(!session.send_timer);
+
+        session.send_timer = true;
+        assert!(!finish_send_timer(&mut session, || false));
+        assert!(!session.send_timer);
+        session.close_final();
+        assert!(!finish_send_timer(&mut session, is_current));
+    }
+
+    #[std::prelude::v1::test]
+    fn windows_warm_activation_preserves_bare_board_ids() {
+        use open_routing::{ExternalTarget, parse_cli_targets, parse_warm_activation_targets};
+        let targets = parse_cli_targets(&["-board_id".into()], false);
+        let items = warm_activation_targets(&targets).unwrap();
+        assert_eq!(items, ["-board_id"]);
+        assert_eq!(
+            parse_warm_activation_targets(&items),
+            [ExternalTarget::BoardId("-board_id".into())],
+        );
+    }
+
+    #[std::prelude::v1::test]
+    fn windows_warm_activation_keeps_mixed_targets_ordered_and_deduplicated() {
+        use open_routing::{ExternalTarget, parse_cli_targets, parse_warm_activation_targets};
+        let cwd = std::env::current_dir().unwrap();
+        let relative_file = cwd.join("relative board.mir");
+        let absolute_file = cwd.join("another board.pur");
+        let url_path = absolute_file.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+        let file_url = format!("file:///{}", url_path.trim_start_matches('/'));
+        let link = "miref://example/board#t=abc";
+        let args = [
+            "board_id".into(),
+            "relative board.mir".into(),
+            link.into(),
+            file_url,
+            relative_file.to_string_lossy().into_owned(),
+            "board_id".into(),
+        ];
+
+        let targets = parse_cli_targets(&args, false);
+        let items = warm_activation_targets(&targets).unwrap();
+        assert_eq!(
+            parse_warm_activation_targets(&items),
+            [
+                ExternalTarget::BoardId("board_id".into()),
+                ExternalTarget::File(relative_file),
+                ExternalTarget::Link(link.into()),
+                ExternalTarget::File(absolute_file),
+            ],
+        );
+    }
+
+    #[std::prelude::v1::test]
+    fn dropping_a_canvas_host_stops_the_renderer_before_releasing_its_surface() {
+        struct DropProbe<'a>(&'static str, &'a std::cell::RefCell<Vec<&'static str>>);
+
+        impl Drop for DropProbe<'_> {
+            fn drop(&mut self) { self.1.borrow_mut().push(self.0); }
+        }
+
+        let order = std::cell::RefCell::new(Vec::new());
+        drop(CanvasHost {
+            renderer: DropProbe("renderer", &order),
+            _surface: DropProbe("surface", &order),
+            stats: Default::default(),
+        });
+        assert_eq!(order.into_inner(), ["renderer", "surface"]);
+    }
+
+    #[std::prelude::v1::test]
+    fn classify_source_distinguishes_board_files_links_flags_and_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mir_path = dir.path().join("Moodboard.mir");
+        let pur_path = dir.path().join("Legacy.PUR");
+        std::fs::write(&mir_path, b"mir").unwrap();
+        std::fs::write(&pur_path, b"pur").unwrap();
+
+        assert_eq!(classify_source(None, None, false), Source::Library);
+        assert_eq!(classify_source(Some("--pur"), Some("a/b.pur"), false), Source::File("a/b.pur".into()));
+        assert_eq!(classify_source(Some("miref://board/123"), None, false), Source::Link("miref://board/123".into()));
+        assert_eq!(classify_source(Some(concat!("https://app.miref.", "studio", "/b/1")), None, false), Source::Link(concat!("https://app.miref.", "studio", "/b/1").into()));
+        assert_eq!(classify_source(Some("abc-123"), None, false), Source::BoardId("abc-123".into()));
+        assert_eq!(
+            classify_source(Some(mir_path.to_str().unwrap()), None, false),
+            Source::File(mir_path.clone())
+        );
+        assert_eq!(
+            classify_source(Some(pur_path.to_str().unwrap()), None, false),
+            Source::File(pur_path)
+        );
+        // Non-existent .mir path is not treated as an existing file.
+        let missing = dir.path().join("Missing.mir");
+        assert_eq!(
+            classify_source(Some(missing.to_str().unwrap()), None, false),
+            Source::BoardId(missing.to_str().unwrap().to_owned())
+        );
+        assert_eq!(classify_source(Some("abc"), None, true), Source::CheckBoard(Some("abc".into())));
+        assert_eq!(classify_source(None, None, true), Source::CheckBoard(None));
+    }
+
+    #[std::prelude::v1::test]
+    fn file_url_to_path_decodes_percent_encoded_file_urls() {
+        assert_eq!(
+            file_url_to_path("file:///Users/me/My%20Board.mir"),
+            Some(std::path::PathBuf::from("/Users/me/My Board.mir"))
+        );
+        assert_eq!(
+            file_url_to_path("file://localhost/tmp/test.pur"),
+            Some(std::path::PathBuf::from("/tmp/test.pur"))
+        );
+        assert_eq!(file_url_to_path("miref://board/123"), None);
+    }
+}

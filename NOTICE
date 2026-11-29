@@ -1,0 +1,33 @@
+Required Notice: Copyright 2026 Wayne (https://github.com/waynedevvn/MiRef)
+Required Notice: Based on MiRef by Wayne - https://github.com/waynedevvn/MiRef
+Required Notice: Licensed under PolyForm Noncommercial 1.0.0 with the MiRef attribution condition (LICENSE-ATTRIBUTION.md): any published build or work based on MiRef must show "Based on MiRef by Wayne - https://github.com/waynedevvn/MiRef" in the product and on its store or download page.
+
+MiRef is licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE) on the
+additional attribution condition in LICENSE-ATTRIBUTION.md.
+
+Free uses: personal use with no anticipated commercial application (including
+study, hobby projects and personal research), and any use by charities, schools
+and universities, public research organizations, public safety and health
+services, and government institutions, regardless of funding, as the license
+describes.
+
+Commercial use is not licensed. Selling MiRef or a product built from it,
+offering it as a paid service, or using it inside a company or for any other
+commercial purpose requires a separate commercial license from Wayne.
+Request one at https://miref.e18.us/licence
+
+Every copy of this software, and every copy of a work made from it, must keep
+all three "Required Notice:" lines above, unindented and exactly as written. They
+identify the original work and its author (PolyForm Noncommercial 1.0.0,
+"Notices"). A modified version keeps all three lines too, without suggesting that
+your changes are the original MiRef.
+
+Project guidance, not a license condition: when you share a modified version,
+also note which files you changed, so recipients can see what differs.
+
+The names "MiRef" and "Eighteen Studio" and the MiRef logos are not licensed.
+See TRADEMARKS.md.
+
+Bundled third-party code (for example the vendored GPUI crates) and fonts keep
+their own licenses, stated in their folders. See THIRD_PARTY_NOTICES.md for the
+components shipped with MiRef.

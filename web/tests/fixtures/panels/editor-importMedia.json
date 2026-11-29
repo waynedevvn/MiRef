@@ -1,0 +1,129 @@
+{
+  "id": "import-media",
+  "widget": {
+    "type": "dialog",
+    "title": "Import media"
+  },
+  "children": [
+    {
+      "id": "import-media:subtitle",
+      "widget": {
+        "type": "text",
+        "text": "Add images, GIFs, videos, or web links.",
+        "tone": "muted"
+      },
+      "children": []
+    },
+    {
+      "id": "import-media:files",
+      "widget": {
+        "type": "card",
+        "title": "Files",
+        "subtitle": "Images, GIFs, and videos from your device",
+        "selected": false
+      },
+      "children": [
+        {
+          "id": "import-media:files:decor",
+          "widget": {
+            "type": "row",
+            "gap": 8.0
+          },
+          "children": [
+            {
+              "id": "import-media:files:icon",
+              "widget": {
+                "type": "badge",
+                "label": "",
+                "tone": "neutral",
+                "icon": "import-media.svg",
+                "dot": false
+              },
+              "children": []
+            },
+            {
+              "id": "import-media:files:chevron",
+              "widget": {
+                "type": "badge",
+                "label": "",
+                "tone": "neutral",
+                "icon": "chevron-right.svg",
+                "dot": false
+              },
+              "children": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "import-media:url",
+      "widget": {
+        "type": "card",
+        "title": "URL",
+        "subtitle": "A media link, YouTube, or Vimeo",
+        "selected": false
+      },
+      "children": [
+        {
+          "id": "import-media:url:decor",
+          "widget": {
+            "type": "row",
+            "gap": 8.0
+          },
+          "children": [
+            {
+              "id": "import-media:url:icon",
+              "widget": {
+                "type": "badge",
+                "label": "",
+                "tone": "neutral",
+                "icon": "external-link.svg",
+                "dot": false
+              },
+              "children": []
+            },
+            {
+              "id": "import-media:url:chevron",
+              "widget": {
+                "type": "badge",
+                "label": "",
+                "tone": "neutral",
+                "icon": "chevron-right.svg",
+                "dot": false
+              },
+              "children": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "import-media:formats",
+      "widget": {
+        "type": "stack",
+        "gap": 3.0
+      },
+      "children": [
+        {
+          "id": "import-media:formats:title",
+          "widget": {
+            "type": "text",
+            "text": "Supported local formats",
+            "tone": "muted"
+          },
+          "children": []
+        },
+        {
+          "id": "import-media:formats:body",
+          "widget": {
+            "type": "text",
+            "text": "PNG, JPEG, WebP, GIF, AVIF, BMP, TIFF, QOI, MP4, WebM. You can also drag files directly onto the board.",
+            "tone": "muted"
+          },
+          "children": []
+        }
+      ]
+    }
+  ]
+}

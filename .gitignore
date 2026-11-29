@@ -1,0 +1,14 @@
+target/
+.DS_Store
+secrets/
+dist/
+node_modules/
+
+/studio/artifacts/
+
+/web/.build/
+/dist/web/
+/web/src/wasm/
+/web/test-results/
+__pycache__/
+*.pyc

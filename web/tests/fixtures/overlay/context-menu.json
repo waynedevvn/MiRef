@@ -1,0 +1,31 @@
+{
+  "cursor": "default",
+  "selectionBox": [
+    454.0,
+    171.1,
+    536.0,
+    314.0
+  ],
+  "topLabelLift": 25.0,
+  "contextMenuAt": [
+    520.0,
+    310.0
+  ],
+  "parts": [
+    {
+      "kind": "label",
+      "key": "sel-dims",
+      "at": [
+        980.0,
+        475.1
+      ],
+      "anchor": "bottomRight",
+      "style": "badge",
+      "text": "838 × 491",
+      "bg": "rgba(24, 21, 18, 0.839)",
+      "border": "rgba(124, 156, 255, 0.341)",
+      "color": "#7c9cff",
+      "opacity": 1.0
+    }
+  ]
+}

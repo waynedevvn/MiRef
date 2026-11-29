@@ -1,0 +1,25 @@
+{
+  "cursor": "default",
+  "selectionBox": [
+    56.0,
+    522.4,
+    342.0,
+    83.400024
+  ],
+  "topLabelLift": 0.0,
+  "contextMenuAt": null,
+  "parts": [
+    {
+      "kind": "caret",
+      "key": "caret",
+      "rect": [
+        144.97803,
+        575.55457,
+        1.5,
+        11.5
+      ],
+      "color": "#1a140c",
+      "collapsed": true
+    }
+  ]
+}

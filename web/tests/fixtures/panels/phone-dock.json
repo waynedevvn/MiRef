@@ -1,0 +1,242 @@
+{
+  "id": "dock",
+  "widget": {
+    "type": "dock",
+    "vertical": false
+  },
+  "children": [
+    {
+      "id": "dock:select",
+      "widget": {
+        "type": "iconButton",
+        "icon": "tool-select.svg",
+        "tooltip": "Select",
+        "selected": true,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:text",
+      "widget": {
+        "type": "iconButton",
+        "icon": "tool-text.svg",
+        "tooltip": "Text",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:note",
+      "widget": {
+        "type": "iconButton",
+        "icon": "tool-note.svg",
+        "tooltip": "Sticky note",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:shapes",
+      "widget": {
+        "type": "popover",
+        "trigger": {
+          "id": "dock:shapes:trigger",
+          "widget": {
+            "type": "iconButton",
+            "icon": "tool-rectangle.svg",
+            "tooltip": "Shapes",
+            "selected": false,
+            "disabled": false
+          },
+          "children": []
+        },
+        "open": false
+      },
+      "children": [
+        {
+          "id": "dock:shapes:menu",
+          "widget": {
+            "type": "menu"
+          },
+          "children": [
+            {
+              "id": "dock:rectangle",
+              "widget": {
+                "type": "button",
+                "label": "Rectangle",
+                "icon": "tool-rectangle.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "dock:ellipse",
+              "widget": {
+                "type": "button",
+                "label": "Ellipse",
+                "icon": "tool-ellipse.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "dock:connector",
+              "widget": {
+                "type": "button",
+                "label": "Connector",
+                "icon": "tool-connector.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dock:draw",
+      "widget": {
+        "type": "iconButton",
+        "icon": "tool-draw.svg",
+        "tooltip": "Draw",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:import",
+      "widget": {
+        "type": "iconButton",
+        "icon": "import-media.svg",
+        "tooltip": "Import media",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:more",
+      "widget": {
+        "type": "popover",
+        "trigger": {
+          "id": "dock:more:trigger",
+          "widget": {
+            "type": "iconButton",
+            "icon": "more.svg",
+            "tooltip": "More tools",
+            "selected": false,
+            "disabled": false
+          },
+          "children": []
+        },
+        "open": false
+      },
+      "children": [
+        {
+          "id": "dock:more:title",
+          "widget": {
+            "type": "text",
+            "text": "More tools",
+            "tone": "muted"
+          },
+          "children": []
+        },
+        {
+          "id": "dock:more:grid",
+          "widget": {
+            "type": "grid",
+            "minWidth": 72.0
+          },
+          "children": [
+            {
+              "id": "dock:swatch",
+              "widget": {
+                "type": "button",
+                "label": "Colour swatch",
+                "icon": "tool-swatch.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "dock:chip",
+              "widget": {
+                "type": "button",
+                "label": "Tag chip",
+                "icon": "tool-chip.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "dock:sticker",
+              "widget": {
+                "type": "button",
+                "label": "Reaction sticker",
+                "icon": "tool-sticker.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "dock:frame",
+              "widget": {
+                "type": "button",
+                "label": "Frame",
+                "icon": "tool-frame.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "dock:page",
+              "widget": {
+                "type": "button",
+                "label": "Page",
+                "icon": "tool-page.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

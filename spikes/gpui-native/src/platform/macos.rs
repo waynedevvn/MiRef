@@ -1,0 +1,2368 @@
+//! macOS platform implementation: Metal canvas host, AppKit window flags, Carbon hotkey,
+//! custom rotate cursor, NSOpenPanel, drag-and-drop & pasteboard, bundle updater, and local time.
+mod drag;
+pub mod tab_pointer;
+pub mod activation;
+
+pub use drag::DragHookGuard;
+
+use super::SyncSnapshot;
+use anyhow::{Context, Result, ensure};
+use block2::RcBlock;
+use gpui_kit::Window;
+use objc2::rc::{Retained, Weak};
+use objc2::runtime::{AnyClass, AnyObject, Bool};
+use objc2::{MainThreadMarker, MainThreadOnly, class, define_class, msg_send};
+use objc2_app_kit::{
+    NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSView, NSWindow, NSWindowOrderingMode,
+};
+use objc2_foundation::{NSArray, NSData, NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_quartz_core::CAMetalLayer;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use ref_core::theme;
+use ref_core::update::{self, VerifiedRelease};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+pub type CanvasSurface = Retained<CAMetalLayer>;
+
+pub const UPDATE_FEED: &str = update::FEED_MACOS;
+pub const UPDATE_PLATFORM: &str = update::PLATFORM_MACOS;
+
+const STATE_FILE: &str = "window.json";
+const MAX_WINDOW_DIM: f32 = 16384.0;
+const NS_WINDOW_STYLE_MASK_FULL_SCREEN: usize = 1 << 14;
+
+// ---------------------------------------------------------------------------
+// Canvas host & window chrome
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" {
+    fn gpui_macos_set_custom_cursor(cursor: *mut AnyObject);
+    fn gpui_macos_set_custom_cursor_for_window(window: *mut AnyObject, cursor: *mut AnyObject);
+    fn gpui_macos_set_window_closed_hook(
+        hook: Option<extern "C" fn(*mut AnyObject, *mut std::ffi::c_void)>,
+        ctx: *mut std::ffi::c_void,
+    );
+}
+
+pub(crate) fn ns_window_from_window(window: &Window) -> Option<Retained<NSWindow>> {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return None };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return None };
+    // SAFETY: gpui's handle is its live content view, and this runs on the main thread.
+    let content = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    content.window()
+}
+
+pub(crate) fn ns_window_key(window: &Window) -> Option<usize> {
+    ns_window_from_window(window).map(|w| Retained::as_ptr(&w) as usize)
+}
+
+pub(crate) fn ns_view_from_window(window: &Window) -> Option<Retained<NSView>> {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return None };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return None };
+    // SAFETY: gpui's handle is its live content view, and this runs on the main thread.
+    unsafe { Retained::retain(handle.ns_view.as_ptr().cast::<NSView>()) }
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    struct CanvasView;
+    impl CanvasView {
+        // Every click belongs to gpui.
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView { std::ptr::null_mut() }
+    }
+);
+
+struct CanvasLayerEntry {
+    layer: Retained<CAMetalLayer>,
+    canvas_view: Option<Weak<NSView>>,
+    owner_window: Option<Weak<NSWindow>>,
+}
+
+thread_local! {
+    static LAYERS: std::cell::RefCell<HashMap<usize, CanvasLayerEntry>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn prune_dead_layers(map: &mut HashMap<usize, CanvasLayerEntry>) {
+    map.retain(|_, entry| {
+        entry
+            .owner_window
+            .as_ref()
+            .is_none_or(|w| w.load().is_some())
+    });
+}
+
+pub fn attach_canvas(window: &Window) -> Result<Retained<CAMetalLayer>, String> {
+    let mtm = MainThreadMarker::new().ok_or("The canvas view needs the main thread")?;
+    let handle = HasWindowHandle::window_handle(window).map_err(|e| e.to_string())?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return Err("Not an AppKit window".into()) };
+    // SAFETY: gpui's handle is its live content view, and this runs on the main thread.
+    let content = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let ns_window = content.window().ok_or("The content view has no window")?;
+    let key = Retained::as_ptr(&ns_window) as usize;
+    let parent = unsafe { content.superview() }.ok_or("The content view has no parent")?;
+    let view: Retained<CanvasView> = unsafe { msg_send![CanvasView::alloc(mtm), initWithFrame: parent.bounds()] };
+    let layer = CAMetalLayer::layer();
+    layer.setOpaque(true);
+    layer.setFramebufferOnly(true);
+    layer.setDisplaySyncEnabled(true);
+    layer.setMaximumDrawableCount(2);
+    view.setLayer(Some(&layer));
+    view.setWantsLayer(true);
+    view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+    parent.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Below, Some(content));
+    let view_weak = unsafe { Retained::retain(Retained::as_ptr(&view) as *mut NSView) }
+        .map(|r| Weak::from_retained(&r));
+    let old_view = LAYERS.with(|l| {
+        let mut map = l.borrow_mut();
+        prune_dead_layers(&mut map);
+        map.insert(
+            key,
+            CanvasLayerEntry {
+                layer: layer.clone(),
+                canvas_view: view_weak,
+                owner_window: Some(Weak::from_retained(&ns_window)),
+            },
+        )
+        .and_then(|old| old.canvas_view)
+        .and_then(|w| w.load())
+    });
+    if let Some(old_view) = old_view {
+        old_view.removeFromSuperview();
+    }
+    Ok(layer)
+}
+
+fn detach_canvas_key(key: usize) {
+    let old_view = LAYERS.with(|l| {
+        let mut map = l.borrow_mut();
+        prune_dead_layers(&mut map);
+        map.remove(&key)
+            .and_then(|entry| entry.canvas_view)
+            .and_then(|w| w.load())
+    });
+    if let Some(old_view) = old_view {
+        old_view.removeFromSuperview();
+    }
+}
+
+/// Remove the canvas `CAMetalLayer` registration and backing `CanvasView` for `window`,
+/// leaving all other windows' surfaces intact.
+#[allow(dead_code)]
+pub fn detach_canvas(window: &Window) {
+    if let Some(key) = ns_window_key(window) {
+        detach_canvas_key(key);
+    }
+}
+
+/// Look up the registered `CAMetalLayer` for `window`, if any.
+#[allow(dead_code)]
+pub fn layer_for_window(window: &Window) -> Option<Retained<CAMetalLayer>> {
+    let key = ns_window_key(window)?;
+    LAYERS.with(|l| l.borrow().get(&key).map(|e| e.layer.clone()))
+}
+
+/// RAII guard cleaning up per-window macOS platform state (canvas layer, click-through state,
+/// restored bounds cache, custom cursor, and Escape hotkey refcount) when dropped.
+#[allow(dead_code)]
+pub struct WindowSurfaceGuard {
+    window_key: usize,
+    window: Weak<NSWindow>,
+}
+
+impl Drop for WindowSurfaceGuard {
+    fn drop(&mut self) {
+        unregister_window_key(self.window_key, self.window.load());
+    }
+}
+
+/// Create an RAII [`WindowSurfaceGuard`] bound to `window`'s owning `NSWindow`.
+#[allow(dead_code)]
+pub fn register_window(window: &Window) -> Option<WindowSurfaceGuard> {
+    let ns_window = ns_window_from_window(window)?;
+    let window_key = Retained::as_ptr(&ns_window) as usize;
+    Some(WindowSurfaceGuard {
+        window_key,
+        window: Weak::from_retained(&ns_window),
+    })
+}
+
+/// Tear down all per-window macOS surface registrations (layer, click-through state,
+/// restored bounds cache, and custom cursor) for `window`, leaving every other window intact.
+#[allow(dead_code)]
+pub fn unregister_window(window: &Window) {
+    if let Some(ns_window) = ns_window_from_window(window) {
+        let key = Retained::as_ptr(&ns_window) as usize;
+        unregister_window_key(key, Some(ns_window));
+    }
+}
+
+fn unregister_window_key(key: usize, live_window: Option<Retained<NSWindow>>) {
+    tab_pointer::on_ns_window_closed(key);
+    detach_canvas_key(key);
+    LAST_RESTORED_BOUNDS.with(|cache| {
+        cache.borrow_mut().remove(&key);
+    });
+    let (reset_window, hotkey_desired) = CLICK_THROUGH.with(|cell| {
+        let mut mgr = cell.borrow_mut();
+        mgr.prune_dead();
+        let reset = mgr.unregister_window(key);
+        sync_click_through_monitors(&mut mgr);
+        (reset, mgr.should_hotkey_be_registered())
+    });
+    if let Some(win) = reset_window {
+        win.setIgnoresMouseEvents(false);
+    }
+    sync_carbon_hotkey(hotkey_desired);
+    if let Some(win) = live_window {
+        unsafe {
+            gpui_macos_set_custom_cursor_for_window(
+                Retained::as_ptr(&win) as *mut AnyObject,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+}
+
+/// Cocoa handles Retina DPI scaling automatically; register the window-close teardown hook.
+pub fn init_process() {
+    // SAFETY: Called on the main thread before any window is created. The hook function is a
+    // static `extern "C"` callback and carries no context.
+    unsafe {
+        gpui_macos_set_window_closed_hook(Some(on_gpui_window_closed), std::ptr::null_mut());
+    }
+}
+
+/// Tear down a window's macOS surface registrations as soon as AppKit closes it.
+///
+/// `setReleasedWhenClosed: NO` keeps the closed `NSWindow` alive, so pruning dead weak references
+/// would alone leave the window's click-through state (and the global Escape hotkey) and canvas
+/// layer registered after the window is gone.
+extern "C" fn on_gpui_window_closed(window: *mut AnyObject, _ctx: *mut std::ffi::c_void) {
+    if window.is_null() {
+        return;
+    }
+    unregister_window_key(window as usize, None);
+}
+
+/// No-op on macOS: diagnostic DPI logging is Windows-only.
+pub fn log_window_dpi(_window: &Window, _reason: &str) {}
+
+/// macOS uses native traffic lights rather than custom caption buttons.
+pub fn render_window_controls(_window: &Window, _hidden: bool) -> Option<gpui_kit::AnyElement> {
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Window bounds query & connected-display clamping
+// ---------------------------------------------------------------------------
+
+/// Persisted/restored logical window bounds in unified global top-left coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RestoredWindowBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+/// Logical rectangle in unified global top-left desktop coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Connected display geometry in unified global top-left coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayWorkArea {
+    pub display_id: Option<gpui_kit::DisplayId>,
+    pub frame: DisplayRect,
+    pub visible: DisplayRect,
+}
+
+thread_local! {
+    // Keyed by owning `NSWindow`; the weak guard keeps a recycled `NSWindow` address from
+    // inheriting a dead window's cached geometry.
+    static LAST_RESTORED_BOUNDS: std::cell::RefCell<HashMap<usize, (Weak<NSWindow>, RestoredWindowBounds)>> =
+        std::cell::RefCell::new(HashMap::new());
+    static LAST_SAVED_BOUNDS: std::cell::Cell<Option<RestoredWindowBounds>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn remember_restored_bounds(
+    key: usize,
+    ns_window: &Retained<NSWindow>,
+    bounds: RestoredWindowBounds,
+) {
+    LAST_RESTORED_BOUNDS.with(|cache| {
+        cache
+            .borrow_mut()
+            .insert(key, (Weak::from_retained(ns_window), bounds));
+    });
+}
+
+fn cached_restored_bounds(key: usize, ns_window: &NSWindow) -> Option<RestoredWindowBounds> {
+    LAST_RESTORED_BOUNDS.with(|cache| {
+        let (weak, bounds) = cache.borrow().get(&key).cloned()?;
+        // A dead (or deallocating) `NSWindow`'s weak reference loads as `None`, and a reused
+        // address cannot revive it, so the cached geometry can never cross windows.
+        let live = weak.load()?;
+        std::ptr::eq(&*live, ns_window).then_some(bounds)
+    })
+}
+
+/// Convert an AppKit global bottom-left `NSRect` into unified global top-left coordinates
+/// using the primary screen's height (`[NSScreen screens][0].frame.size.height`).
+pub fn appkit_frame_to_global_top_left(frame: NSRect, primary_screen_height: f64) -> DisplayRect {
+    DisplayRect {
+        x: frame.origin.x as f32,
+        y: (primary_screen_height - (frame.origin.y + frame.size.height)) as f32,
+        width: frame.size.width as f32,
+        height: frame.size.height as f32,
+    }
+}
+
+/// Convert GPUI window bounds (display-local top-left, as reported by `MacWindow::bounds`) into
+/// unified global top-left coordinates using that window's screen frame.
+fn local_bounds_to_global(
+    local: gpui_kit::Bounds<gpui_kit::Pixels>,
+    screen_frame: NSRect,
+    primary_screen_height: f64,
+) -> DisplayRect {
+    let screen = appkit_frame_to_global_top_left(screen_frame, primary_screen_height);
+    DisplayRect {
+        x: screen.x + f32::from(local.origin.x),
+        y: screen.y + f32::from(local.origin.y),
+        width: f32::from(local.size.width),
+        height: f32::from(local.size.height),
+    }
+}
+
+fn sanitize_restored_bounds(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    maximized: bool,
+) -> Option<RestoredWindowBounds> {
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return None;
+    }
+    if width < theme::WINDOW_MIN_W || height < theme::WINDOW_MIN_H {
+        return None;
+    }
+    Some(RestoredWindowBounds {
+        x: x.round(),
+        y: y.round(),
+        width: width.clamp(theme::WINDOW_MIN_W, MAX_WINDOW_DIM).round(),
+        height: height.clamp(theme::WINDOW_MIN_H, MAX_WINDOW_DIM).round(),
+        maximized,
+    })
+}
+
+pub(crate) fn primary_screen_height() -> Option<f64> {
+    unsafe {
+        let screens: Option<Retained<NSArray<AnyObject>>> = msg_send![class!(NSScreen), screens];
+        let screens = screens?;
+        if screens.is_empty() {
+            return None;
+        }
+        let primary: Option<Retained<AnyObject>> = msg_send![&*screens, objectAtIndex: 0usize];
+        let primary = primary?;
+        let frame: NSRect = msg_send![&*primary, frame];
+        (frame.size.height.is_finite() && frame.size.height > 0.0).then_some(frame.size.height)
+    }
+}
+
+pub(crate) fn screen_display_number(screen: &AnyObject) -> Option<u32> {
+    unsafe {
+        let desc: Option<Retained<AnyObject>> = msg_send![screen, deviceDescription];
+        let desc = desc?;
+        let key = NSString::from_str("NSScreenNumber");
+        let num: Option<Retained<AnyObject>> = msg_send![&*desc, objectForKey: &*key];
+        let num = num?;
+        let id: u32 = msg_send![&*num, unsignedIntValue];
+        Some(id)
+    }
+}
+
+/// Query all currently connected macOS displays and their visible work areas in unified
+/// global top-left coordinates.
+pub fn connected_display_work_areas(cx: &gpui_kit::App) -> Vec<DisplayWorkArea> {
+    let gpui_displays = cx.displays();
+    let mut areas = Vec::new();
+    unsafe {
+        let screens: Option<Retained<NSArray<AnyObject>>> = msg_send![class!(NSScreen), screens];
+        if let Some(screens) = screens
+            && !screens.is_empty()
+        {
+            let primary_h = primary_screen_height().unwrap_or(0.0);
+            if primary_h > 0.0 {
+                for i in 0..screens.len() {
+                    let screen: Option<Retained<AnyObject>> = msg_send![&*screens, objectAtIndex: i];
+                    let Some(screen) = screen else { continue };
+                    let raw_frame: NSRect = msg_send![&*screen, frame];
+                    let raw_visible: NSRect = msg_send![&*screen, visibleFrame];
+                    let screen_num = screen_display_number(&screen);
+                    let display_id = screen_num.and_then(|num| {
+                        let expected = gpui_kit::DisplayId::from(num as u64);
+                        gpui_displays
+                            .iter()
+                            .find(|d| d.id() == expected)
+                            .map(|d| d.id())
+                    });
+                    areas.push(DisplayWorkArea {
+                        display_id,
+                        frame: appkit_frame_to_global_top_left(raw_frame, primary_h),
+                        visible: appkit_frame_to_global_top_left(raw_visible, primary_h),
+                    });
+                }
+            }
+        }
+    }
+    if areas.is_empty() {
+        // `MacDisplay::bounds()` reports a `(0, 0)` origin, so only the primary display's
+        // display-local geometry matches global top-left coordinates. With `[NSScreen screens]`
+        // empty during a reconfiguration, clamping secondary displays onto `(0, 0)` would shift
+        // every window by the missing screen origin.
+        if let Some(display) = gpui_displays.first() {
+            let b = display.bounds();
+            let v = display.visible_bounds();
+            areas.push(DisplayWorkArea {
+                display_id: Some(display.id()),
+                frame: DisplayRect {
+                    x: f32::from(b.origin.x),
+                    y: f32::from(b.origin.y),
+                    width: f32::from(b.size.width),
+                    height: f32::from(b.size.height),
+                },
+                visible: DisplayRect {
+                    x: f32::from(v.origin.x),
+                    y: f32::from(v.origin.y),
+                    width: f32::from(v.size.width),
+                    height: f32::from(v.size.height),
+                },
+            });
+        }
+    }
+    areas
+}
+
+/// Query the real `NSWindow` restored bounds (global top-left coordinates) and maximized flag.
+///
+/// While a window is zoomed or in native fullscreen, returns its last recorded non-zoomed
+/// windowed bounds so clean-quit session restore preserves the true restored geometry rather than
+/// the fullscreen/zoomed frame.
+pub fn query_window_bounds(window: &Window) -> Option<RestoredWindowBounds> {
+    let ns_window = ns_window_from_window(window)?;
+    let key = Retained::as_ptr(&ns_window) as usize;
+    let style_mask: usize = unsafe { msg_send![&*ns_window, styleMask] };
+    let is_fullscreen = (style_mask & NS_WINDOW_STYLE_MASK_FULL_SCREEN) != 0;
+    let is_zoomed: Bool = unsafe { msg_send![&*ns_window, isZoomed] };
+    let maximized = is_zoomed.as_bool() || window.is_maximized();
+
+    if is_fullscreen {
+        if let Some(cached) = cached_restored_bounds(key, &ns_window) {
+            return Some(RestoredWindowBounds { maximized: false, ..cached });
+        }
+        if let gpui_kit::WindowBounds::Fullscreen(b) = window.window_bounds()
+            && let Some(primary_h) = primary_screen_height()
+        {
+            let g = window_screen_local_to_global(&ns_window, b, primary_h);
+            return sanitize_restored_bounds(g.x, g.y, g.width, g.height, false);
+        }
+        return None;
+    }
+
+    let current = if let Some(primary_h) = primary_screen_height() {
+        let tl = appkit_frame_to_global_top_left(ns_window.frame(), primary_h);
+        sanitize_restored_bounds(tl.x, tl.y, tl.width, tl.height, maximized)
+    } else {
+        match window.window_bounds() {
+            gpui_kit::WindowBounds::Windowed(b) | gpui_kit::WindowBounds::Maximized(b) => {
+                sanitize_restored_bounds(
+                    f32::from(b.origin.x),
+                    f32::from(b.origin.y),
+                    f32::from(b.size.width),
+                    f32::from(b.size.height),
+                    maximized,
+                )
+            }
+            gpui_kit::WindowBounds::Fullscreen(_) => None,
+        }
+    };
+
+    if maximized {
+        // The platform's pre-zoom frame is authoritative: `gpui-fast-macos` updates it on every
+        // un-zoomed move/resize, so a resize between two saves can never report stale geometry.
+        if let Some(primary_h) = primary_screen_height()
+            && let gpui_kit::WindowBounds::Maximized(b) = window.window_bounds()
+        {
+            let g = window_screen_local_to_global(&ns_window, b, primary_h);
+            if let Some(bounds) = sanitize_restored_bounds(g.x, g.y, g.width, g.height, true) {
+                let windowed = RestoredWindowBounds { maximized: false, ..bounds };
+                remember_restored_bounds(key, &ns_window, windowed);
+                return Some(bounds);
+            }
+        }
+        // A window sized to the work area without AppKit's zoom has no platform restore frame;
+        // fall back to the last windowed frame this process saw.
+        if let Some(cached) = cached_restored_bounds(key, &ns_window) {
+            return Some(RestoredWindowBounds { maximized: true, ..cached });
+        }
+        return current;
+    }
+
+    if let Some(bounds) = current {
+        remember_restored_bounds(key, &ns_window, bounds);
+    }
+    current
+}
+
+/// Convert display-local GPUI bounds reported for `ns_window` into unified global top-left
+/// coordinates using the frame of the screen the window currently sits on.
+fn window_screen_local_to_global(
+    ns_window: &NSWindow,
+    local: gpui_kit::Bounds<gpui_kit::Pixels>,
+    primary_screen_height: f64,
+) -> DisplayRect {
+    let screen: Option<Retained<AnyObject>> = unsafe { msg_send![ns_window, screen] };
+    let screen_frame = screen.map_or(NSRect::ZERO, |s| unsafe { msg_send![&*s, frame] });
+    local_bounds_to_global(local, screen_frame, primary_screen_height)
+}
+
+fn rect_intersection_area(ax: f32, ay: f32, aw: f32, ah: f32, b: DisplayRect) -> f32 {
+    let x0 = ax.max(b.x);
+    let y0 = ay.max(b.y);
+    let x1 = (ax + aw).min(b.x + b.width);
+    let y1 = (ay + ah).min(b.y + b.height);
+    (x1 - x0).max(0.0) * (y1 - y0).max(0.0)
+}
+
+fn rect_center_dist_sq(cx: f32, cy: f32, r: DisplayRect) -> f32 {
+    let nx = cx.clamp(r.x, r.x + r.width);
+    let ny = cy.clamp(r.y, r.y + r.height);
+    let dx = cx - nx;
+    let dy = cy - ny;
+    dx * dx + dy * dy
+}
+
+/// Clamp restored global top-left window bounds onto the best-matching connected display's
+/// visible work area and return display-local GPUI [`gpui_kit::WindowBounds`] + target [`gpui_kit::DisplayId`].
+pub fn clamp_bounds_to_displays(
+    bounds: RestoredWindowBounds,
+    displays: &[DisplayWorkArea],
+    default_size: [f32; 2],
+) -> (gpui_kit::WindowBounds, Option<gpui_kit::DisplayId>) {
+    let valid_inputs = bounds.x.is_finite()
+        && bounds.y.is_finite()
+        && bounds.width.is_finite()
+        && bounds.height.is_finite();
+    let default_w = default_size[0].clamp(theme::WINDOW_MIN_W, MAX_WINDOW_DIM);
+    let default_h = default_size[1].clamp(theme::WINDOW_MIN_H, MAX_WINDOW_DIM);
+
+    let Some(primary) = displays.first().copied() else {
+        let (x, y, w, h, max) = if valid_inputs {
+            (
+                bounds.x,
+                bounds.y,
+                bounds.width.clamp(theme::WINDOW_MIN_W, MAX_WINDOW_DIM),
+                bounds.height.clamp(theme::WINDOW_MIN_H, MAX_WINDOW_DIM),
+                bounds.maximized,
+            )
+        } else {
+            (0.0, 0.0, default_w, default_h, false)
+        };
+        let b = gpui_kit::Bounds {
+            origin: gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y)),
+            size: gpui_kit::size(gpui_kit::px(w), gpui_kit::px(h)),
+        };
+        let wb = if max {
+            gpui_kit::WindowBounds::Maximized(b)
+        } else {
+            gpui_kit::WindowBounds::Windowed(b)
+        };
+        return (wb, None);
+    };
+
+    if !valid_inputs {
+        let vis = primary.visible;
+        let w = default_w.min(vis.width.max(1.0));
+        let h = default_h.min(vis.height.max(1.0));
+        let gx = vis.x + ((vis.width - w) * 0.5).max(0.0);
+        let gy = vis.y + ((vis.height - h) * 0.5).max(0.0);
+        let b = gpui_kit::Bounds {
+            origin: gpui_kit::point(gpui_kit::px(gx - primary.frame.x), gpui_kit::px(gy - primary.frame.y)),
+            size: gpui_kit::size(gpui_kit::px(w), gpui_kit::px(h)),
+        };
+        return (gpui_kit::WindowBounds::Windowed(b), primary.display_id);
+    }
+
+    let raw_w = bounds.width.clamp(theme::WINDOW_MIN_W, MAX_WINDOW_DIM);
+    let raw_h = bounds.height.clamp(theme::WINDOW_MIN_H, MAX_WINDOW_DIM);
+
+    // Prefer the connected display with the largest visible overlap; otherwise pick the nearest display.
+    let mut target = primary;
+    let mut best_overlap = 0.0f32;
+    for &display in displays {
+        let overlap = rect_intersection_area(bounds.x, bounds.y, raw_w, raw_h, display.visible);
+        if overlap > best_overlap {
+            best_overlap = overlap;
+            target = display;
+        }
+    }
+    if best_overlap <= 0.0 {
+        let cx = bounds.x + raw_w * 0.5;
+        let cy = bounds.y + raw_h * 0.5;
+        let mut best_dist = f32::INFINITY;
+        for &display in displays {
+            let d = rect_center_dist_sq(cx, cy, display.visible);
+            if d < best_dist {
+                best_dist = d;
+                target = display;
+            }
+        }
+    }
+
+    let vis = target.visible;
+    let max_w = vis.width.max(1.0);
+    let max_h = vis.height.max(1.0);
+    let w = raw_w.min(max_w);
+    let h = raw_h.min(max_h);
+    let max_x = (vis.x + vis.width - w).max(vis.x);
+    let max_y = (vis.y + vis.height - h).max(vis.y);
+    let gx = bounds.x.clamp(vis.x, max_x);
+    let gy = bounds.y.clamp(vis.y, max_y);
+
+    // GPUI calls `zoom()` right after opening a `WindowBounds::Maximized` window. Opening it
+    // already at the full work area leaves AppKit no smaller user frame to un-zoom to, so start
+    // from the centered default size and let `zoom()` maximize it (and remember it for un-zoom).
+    let fills_visible = (w - vis.width).abs() < 0.5 && (h - vis.height).abs() < 0.5;
+    let (local_x, local_y, local_w, local_h) = if bounds.maximized && fills_visible {
+        let cw = default_w.min(max_w);
+        let ch = default_h.min(max_h);
+        let cgx = vis.x + ((vis.width - cw) * 0.5).max(0.0);
+        let cgy = vis.y + ((vis.height - ch) * 0.5).max(0.0);
+        (
+            (cgx - target.frame.x).round(),
+            (cgy - target.frame.y).round(),
+            cw.round(),
+            ch.round(),
+        )
+    } else {
+        ((gx - target.frame.x).round(), (gy - target.frame.y).round(), w.round(), h.round())
+    };
+
+    let local_bounds = gpui_kit::Bounds {
+        origin: gpui_kit::point(gpui_kit::px(local_x), gpui_kit::px(local_y)),
+        size: gpui_kit::size(gpui_kit::px(local_w), gpui_kit::px(local_h)),
+    };
+    let wb = if bounds.maximized {
+        gpui_kit::WindowBounds::Maximized(local_bounds)
+    } else {
+        gpui_kit::WindowBounds::Windowed(local_bounds)
+    };
+    (wb, target.display_id)
+}
+
+/// Clamp `bounds` against currently connected macOS displays via `cx`.
+pub fn clamp_window_bounds(
+    bounds: RestoredWindowBounds,
+    default_size: [f32; 2],
+    cx: &gpui_kit::App,
+) -> (gpui_kit::WindowBounds, Option<gpui_kit::DisplayId>) {
+    let areas = connected_display_work_areas(cx);
+    clamp_bounds_to_displays(bounds, &areas, default_size)
+}
+
+/// Load persisted window bounds clamped to connected displays, or center at `default_size`.
+pub fn load_window_bounds(
+    root: &Path,
+    default_size: [f32; 2],
+    cx: &gpui_kit::App,
+) -> (gpui_kit::WindowBounds, Option<gpui_kit::DisplayId>) {
+    let fallback = || {
+        (
+            gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::centered(
+                None,
+                gpui_kit::size(gpui_kit::px(default_size[0]), gpui_kit::px(default_size[1])),
+                cx,
+            )),
+            None,
+        )
+    };
+    let path = root.join(STATE_FILE);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return fallback();
+    };
+    let Ok(saved) = serde_json::from_str::<RestoredWindowBounds>(&raw) else {
+        eprintln!("miref: ignoring unreadable window state at {}", path.display());
+        return fallback();
+    };
+    if !saved.x.is_finite()
+        || !saved.y.is_finite()
+        || !saved.width.is_finite()
+        || !saved.height.is_finite()
+    {
+        return fallback();
+    }
+    clamp_window_bounds(saved, default_size, cx)
+}
+
+/// Persist the window's restored size, position, and maximized flag to `<root>/window.json`.
+pub fn save_window_bounds(root: &Path, window: &Window) {
+    let Some(state) = query_window_bounds(window) else {
+        return;
+    };
+    if LAST_SAVED_BOUNDS.with(|slot| slot.get() == Some(state)) {
+        return;
+    }
+    let path = root.join(STATE_FILE);
+    if fs::create_dir_all(root).is_err() {
+        return;
+    }
+    let Ok(json) = serde_json::to_string_pretty(&state) else {
+        return;
+    };
+    let tmp = root.join(format!(".{STATE_FILE}.{}.tmp", std::process::id()));
+    if fs::write(&tmp, &json).is_err() {
+        return;
+    }
+    if fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        if fs::write(&path, &json).is_err() {
+            return;
+        }
+    }
+    LAST_SAVED_BOUNDS.with(|slot| slot.set(Some(state)));
+}
+
+/// No-op on macOS: `CanvasView` uses AppKit's autoresizing mask to track the parent view bounds.
+pub fn sync_canvas_bounds(_window: &Window) {}
+
+/// Whether the window is miniaturized (`NSWindow.isMiniaturized`).
+pub fn window_minimized(window: &Window) -> bool {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return false };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return false };
+    // SAFETY: gpui's handle is its live content view, and this runs on the main thread.
+    let content = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    content.window().is_some_and(|ns_window| ns_window.isMiniaturized())
+}
+
+/// Shows or hides the macOS window buttons: overlay, focus and slideshow show none (13, 12, 14 demos).
+pub fn set_window_buttons(window: &Window, hidden: bool) {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return };
+    // SAFETY: gpui's handle is its live content view, and this runs on the main thread.
+    let content = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let Some(ns_window) = content.window() else { return };
+    for button in [objc2_app_kit::NSWindowButton::CloseButton, objc2_app_kit::NSWindowButton::MiniaturizeButton,
+        objc2_app_kit::NSWindowButton::ZoomButton] {
+        if let Some(b) = ns_window.standardWindowButton(button) { b.setHidden(hidden); }
+    }
+}
+
+/// Applies the core's window flags: level, see-through background, click-through, shadow and opacity.
+pub fn set_window_flags(window: &Window, on_top: bool, transparent: bool, click_through: bool, opacity: f64) {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return };
+    // SAFETY: gpui's handle is its live content view, and this runs on the main thread.
+    let content = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let Some(ns_window) = content.window() else { return };
+    let key = Retained::as_ptr(&ns_window) as usize;
+    ns_window.setLevel(if on_top { objc2_app_kit::NSFloatingWindowLevel } else { objc2_app_kit::NSNormalWindowLevel });
+    ns_window.setOpaque(!transparent);
+    let clear = objc2_app_kit::NSColor::clearColor();
+    let normal = objc2_app_kit::NSColor::windowBackgroundColor();
+    ns_window.setBackgroundColor(Some(if transparent { &clear } else { &normal }));
+    ns_window.setHasShadow(!transparent);
+    ns_window.setAlphaValue(if opacity.is_finite() { opacity.clamp(0.05, 1.) } else { 1. });
+    LAYERS.with(|l| {
+        if let Some(entry) = l.borrow().get(&key) {
+            entry.layer.setOpaque(!transparent);
+        }
+    });
+    update_click_through_monitoring(&ns_window, content, click_through);
+}
+
+#[derive(Default)]
+struct MacClickThroughState {
+    active: bool,
+    rects: Vec<super::InteractiveRect>,
+    window: Option<Weak<NSWindow>>,
+    view: Option<Weak<NSView>>,
+    last_ignores: Option<bool>,
+}
+
+#[derive(Default)]
+struct ClickThroughManager {
+    windows: HashMap<usize, MacClickThroughState>,
+    legacy_hotkey_active: bool,
+    global_monitor: Option<Retained<AnyObject>>,
+    local_monitor: Option<Retained<AnyObject>>,
+}
+
+impl ClickThroughManager {
+    fn prune_dead(&mut self) {
+        self.windows.retain(|_, state| {
+            state.window.as_ref().is_none_or(|w| w.load().is_some())
+        });
+    }
+
+    fn any_window_click_through(&self) -> bool {
+        self.windows.values().any(|s| s.active)
+    }
+
+    fn should_hotkey_be_registered(&self) -> bool {
+        self.legacy_hotkey_active || self.any_window_click_through()
+    }
+
+    fn set_window_active(
+        &mut self,
+        key: usize,
+        active: bool,
+        window: Option<Weak<NSWindow>>,
+        view: Option<Weak<NSView>>,
+    ) {
+        let state = self.windows.entry(key).or_default();
+        state.active = active;
+        if let Some(w) = window {
+            state.window = Some(w);
+        }
+        if let Some(v) = view {
+            state.view = Some(v);
+        }
+        if !active {
+            state.rects.clear();
+        }
+    }
+
+    fn set_window_rects(
+        &mut self,
+        key: usize,
+        rects: Vec<super::InteractiveRect>,
+        window: Option<Weak<NSWindow>>,
+        view: Option<Weak<NSView>>,
+    ) -> bool {
+        let state = self.windows.entry(key).or_default();
+        state.rects = rects;
+        if let Some(w) = window {
+            state.window = Some(w);
+        }
+        if let Some(v) = view {
+            state.view = Some(v);
+        }
+        state.active
+    }
+
+    fn unregister_window(&mut self, key: usize) -> Option<Retained<NSWindow>> {
+        let removed = self.windows.remove(&key)?;
+        if removed.last_ignores == Some(true) {
+            removed.window.and_then(|w| w.load())
+        } else {
+            None
+        }
+    }
+}
+
+thread_local! {
+    static CLICK_THROUGH: std::cell::RefCell<ClickThroughManager> =
+        std::cell::RefCell::new(ClickThroughManager::default());
+}
+
+fn remove_click_through_monitors(mgr: &mut ClickThroughManager) {
+    if let Some(monitor) = mgr.global_monitor.take() {
+        // SAFETY: `monitor` was returned by `NSEvent::addGlobalMonitorForEventsMatchingMask_handler` on main thread.
+        unsafe { NSEvent::removeMonitor(&monitor) };
+    }
+    if let Some(monitor) = mgr.local_monitor.take() {
+        // SAFETY: `monitor` was returned by `NSEvent::addLocalMonitorForEventsMatchingMask_handler` on main thread.
+        unsafe { NSEvent::removeMonitor(&monitor) };
+    }
+}
+
+fn sync_click_through_monitors(mgr: &mut ClickThroughManager) {
+    if mgr.any_window_click_through() {
+        if mgr.global_monitor.is_none() {
+            let block = RcBlock::new(|_event: std::ptr::NonNull<NSEvent>| {
+                sync_macos_click_through();
+            });
+            mgr.global_monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+                NSEventMask::MouseMoved,
+                &block,
+            );
+        }
+        if mgr.local_monitor.is_none() {
+            let block = RcBlock::new(|event: std::ptr::NonNull<NSEvent>| -> *mut NSEvent {
+                sync_macos_click_through();
+                event.as_ptr()
+            });
+            // SAFETY: Local monitor returns the original event pointer unchanged.
+            mgr.local_monitor = unsafe {
+                NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                    NSEventMask::MouseMoved
+                        | NSEventMask::LeftMouseDragged
+                        | NSEventMask::LeftMouseUp,
+                    &block,
+                )
+            };
+        }
+    } else {
+        remove_click_through_monitors(mgr);
+    }
+}
+
+fn sync_macos_click_through() {
+    let screen_pt = NSEvent::mouseLocation();
+    let pressed = NSEvent::pressedMouseButtons();
+    let (decisions, hotkey_desired) = CLICK_THROUGH.with(|cell| {
+        let mut mgr = cell.borrow_mut();
+        mgr.prune_dead();
+        let mut updates: Vec<(Retained<NSWindow>, bool)> = Vec::new();
+        for state in mgr.windows.values_mut() {
+            if !state.active {
+                if state.last_ignores != Some(false)
+                    && let Some(win) = state.window.as_ref().and_then(Weak::load)
+                {
+                    state.last_ignores = Some(false);
+                    updates.push((win, false));
+                }
+                continue;
+            }
+            // Keep mouse events active while a button is held (e.g. dragging slider or overlay bar).
+            if state.last_ignores == Some(false) && pressed != 0 {
+                continue;
+            }
+            let Some(win) = state.window.as_ref().and_then(Weak::load) else {
+                continue;
+            };
+            let Some(view) = state.view.as_ref().and_then(Weak::load) else {
+                continue;
+            };
+            let win_pt = win.convertPointFromScreen(screen_pt);
+            let view_pt = view.convertPoint_fromView(win_pt, None);
+            let view_bounds = view.bounds();
+            let lx = view_pt.x as f32;
+            let ly = if view.isFlipped() {
+                view_pt.y as f32
+            } else {
+                (view_bounds.size.height - view_pt.y) as f32
+            };
+            let ignores = super::should_pass_through(true, &state.rects, lx, ly);
+            if state.last_ignores != Some(ignores) {
+                state.last_ignores = Some(ignores);
+                updates.push((win, ignores));
+            }
+        }
+        sync_click_through_monitors(&mut mgr);
+        (updates, mgr.should_hotkey_be_registered())
+    });
+    for (win, ignores) in decisions {
+        win.setIgnoresMouseEvents(ignores);
+    }
+    sync_carbon_hotkey(hotkey_desired);
+}
+
+fn update_click_through_monitoring(ns_window: &Retained<NSWindow>, content: &NSView, active: bool) {
+    let key = Retained::as_ptr(ns_window) as usize;
+    let win_weak = Weak::from_retained(ns_window);
+    // SAFETY: `content` is a live NSView on the main thread.
+    let view_weak = unsafe { Retained::retain(content as *const NSView as *mut NSView) }
+        .map(|r| Weak::from_retained(&r));
+    let hotkey_desired = CLICK_THROUGH.with(|cell| {
+        let mut mgr = cell.borrow_mut();
+        mgr.prune_dead();
+        mgr.set_window_active(key, active, Some(win_weak), view_weak);
+        sync_click_through_monitors(&mut mgr);
+        mgr.should_hotkey_be_registered()
+    });
+    sync_carbon_hotkey(hotkey_desired);
+    sync_macos_click_through();
+}
+
+/// Update interactive overlay control rects (logical window coordinates) that stay clickable
+/// while click-through is enabled.
+pub fn set_overlay_interactive_rects(window: &Window, rects: Vec<super::InteractiveRect>) {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return };
+    // SAFETY: gpui's handle is its live content view, and this runs on the main thread.
+    let content = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let Some(ns_window) = content.window() else { return };
+    let key = Retained::as_ptr(&ns_window) as usize;
+    let win_weak = Weak::from_retained(&ns_window);
+    let view_weak = unsafe { Retained::retain(content as *const NSView as *mut NSView) }
+        .map(|r| Weak::from_retained(&r));
+    let active = CLICK_THROUGH.with(|cell| {
+        let mut mgr = cell.borrow_mut();
+        mgr.prune_dead();
+        mgr.set_window_rects(key, rects, Some(win_weak), view_weak)
+    });
+    if active {
+        sync_macos_click_through();
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EventTypeSpec {
+    event_class: u32,
+    event_kind: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EventHotKeyID {
+    signature: u32,
+    id: u32,
+}
+
+type EventTargetRef = *mut std::ffi::c_void;
+type EventHandlerCallRef = *mut std::ffi::c_void;
+type EventRef = *mut std::ffi::c_void;
+type EventHandlerRef = *mut std::ffi::c_void;
+type EventHotKeyRef = *mut std::ffi::c_void;
+type EventHandlerUPP = unsafe extern "C" fn(EventHandlerCallRef, EventRef, *mut std::ffi::c_void) -> i32;
+
+const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
+const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
+const K_VK_ANSI_O: u32 = 0x1F;
+const CONTROL_KEY: u32 = 1 << 12;
+const OPTION_KEY: u32 = 1 << 11;
+const HOTKEY_SIGNATURE: u32 = u32::from_be_bytes(*b"MREF");
+const HOTKEY_ID_CLICK_THROUGH: u32 = 1;
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn GetApplicationEventTarget() -> EventTargetRef;
+    fn InstallEventHandler(
+        in_target: EventTargetRef,
+        in_handler: EventHandlerUPP,
+        in_num_types: u32,
+        in_list: *const EventTypeSpec,
+        in_user_data: *mut std::ffi::c_void,
+        out_ref: *mut EventHandlerRef,
+    ) -> i32;
+    fn RegisterEventHotKey(
+        in_hot_key_code: u32,
+        in_hot_key_modifiers: u32,
+        in_hot_key_id: EventHotKeyID,
+        in_target: EventTargetRef,
+        in_options: u32,
+        out_ref: *mut EventHotKeyRef,
+    ) -> i32;
+    fn UnregisterEventHotKey(in_hot_key: EventHotKeyRef) -> i32;
+}
+
+static HOTKEY_TX: std::sync::Mutex<Option<async_channel::Sender<()>>> = std::sync::Mutex::new(None);
+
+thread_local! {
+    static HOTKEY_HANDLER: std::cell::Cell<EventHandlerRef> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+    static HOTKEY_REF: std::cell::Cell<EventHotKeyRef> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+unsafe extern "C" fn on_carbon_hotkey(
+    _next_handler: EventHandlerCallRef,
+    _event: EventRef,
+    _user_data: *mut std::ffi::c_void,
+) -> i32 {
+    if let Ok(guard) = HOTKEY_TX.lock()
+        && let Some(tx) = guard.as_ref()
+    {
+        let _ = tx.try_send(());
+    }
+    0
+}
+
+/// Bind the channel notified when the macOS global click-through escape hotkey (`⌃⌥O`) fires.
+pub fn init_click_through_hotkey(tx: async_channel::Sender<()>) {
+    if let Ok(mut guard) = HOTKEY_TX.lock() {
+        *guard = Some(tx);
+    }
+    HOTKEY_HANDLER.with(|slot| {
+        if !slot.get().is_null() {
+            return;
+        }
+        let spec = EventTypeSpec {
+            event_class: K_EVENT_CLASS_KEYBOARD,
+            event_kind: K_EVENT_HOT_KEY_PRESSED,
+        };
+        let mut handler_ref: EventHandlerRef = std::ptr::null_mut();
+        // SAFETY: Called on the main thread with a valid static callback and event type spec.
+        let status = unsafe {
+            InstallEventHandler(
+                GetApplicationEventTarget(),
+                on_carbon_hotkey,
+                1,
+                &spec,
+                std::ptr::null_mut(),
+                &mut handler_ref,
+            )
+        };
+        if status == 0 {
+            slot.set(handler_ref);
+        }
+    });
+}
+
+/// Sync the Carbon global `⌃⌥O` hotkey registration to `active`.
+fn sync_carbon_hotkey(active: bool) {
+    HOTKEY_REF.with(|slot| {
+        let current = slot.get();
+        if active {
+            if !current.is_null() {
+                return;
+            }
+            let mut hk_ref: EventHotKeyRef = std::ptr::null_mut();
+            let hk_id = EventHotKeyID {
+                signature: HOTKEY_SIGNATURE,
+                id: HOTKEY_ID_CLICK_THROUGH,
+            };
+            // SAFETY: Called on the main thread against the application Carbon event target.
+            let status = unsafe {
+                RegisterEventHotKey(
+                    K_VK_ANSI_O,
+                    CONTROL_KEY | OPTION_KEY,
+                    hk_id,
+                    GetApplicationEventTarget(),
+                    0,
+                    &mut hk_ref,
+                )
+            };
+            if status == 0 {
+                slot.set(hk_ref);
+            }
+        } else if !current.is_null() {
+            // SAFETY: `current` was returned by `RegisterEventHotKey` on this thread.
+            unsafe {
+                let _ = UnregisterEventHotKey(current);
+            }
+            slot.set(std::ptr::null_mut());
+        }
+    });
+}
+
+/// Register (`active == true`) or unregister (`active == false`) the legacy global `⌃⌥O` hotkey
+/// request. The hotkey remains registered as long as any registered window still has
+/// `click_through == true`.
+pub fn set_click_through_hotkey(active: bool) {
+    let desired = CLICK_THROUGH.with(|cell| {
+        let mut mgr = cell.borrow_mut();
+        mgr.prune_dead();
+        mgr.legacy_hotkey_active = active;
+        mgr.should_hotkey_be_registered()
+    });
+    sync_carbon_hotkey(desired);
+}
+
+/// Update the click-through Escape hotkey contribution for a specific `window`, keeping the
+/// global hotkey registered while *any* registered window has `click_through == true`.
+#[allow(dead_code)]
+pub fn set_click_through_hotkey_for_window(window: &Window, active: bool) {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return };
+    // SAFETY: gpui's handle is its live content view, and this runs on the main thread.
+    let content = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let Some(ns_window) = content.window() else { return };
+    update_click_through_monitoring(&ns_window, content, active);
+}
+
+const ROTATE_CURSOR_STEPS: usize = 24;
+const ROTATE_CURSOR_PX: usize = 48;
+const ROTATE_CURSOR_PT: f64 = 24.0;
+
+thread_local! {
+    static ROTATE_CURSORS: std::cell::RefCell<Option<[*mut AnyObject; ROTATE_CURSOR_STEPS]>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn rotate_cursor_ptr(angle_deg: Option<f64>) -> *mut AnyObject {
+    let Some(angle) = angle_deg else {
+        return std::ptr::null_mut();
+    };
+    let step = ((angle.rem_euclid(360.0) / 15.0).round() as usize) % ROTATE_CURSOR_STEPS;
+    ROTATE_CURSORS.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        let table = slot.get_or_insert_with(|| {
+            std::array::from_fn(|i| build_rotate_cursor((i as f64) * 15.0))
+        });
+        table[step]
+    })
+}
+
+/// Show a Photoshop-style curved double-arrow rotate cursor oriented at `angle_deg` clockwise
+/// from the top edge on the active GPUI window, or pass `None` to restore GPUI's standard `CursorStyle`.
+pub fn set_rotate_cursor(angle_deg: Option<f64>) {
+    let cursor = rotate_cursor_ptr(angle_deg);
+    unsafe { gpui_macos_set_custom_cursor(cursor) };
+}
+
+/// Window-scoped variant of [`set_rotate_cursor`]: sets or clears the custom rotate cursor
+/// exclusively for `window` without disturbing sibling windows.
+#[allow(dead_code)]
+pub fn set_rotate_cursor_for_window(window: &Window, angle_deg: Option<f64>) {
+    let Some(ns_window) = ns_window_from_window(window) else { return };
+    let cursor = rotate_cursor_ptr(angle_deg);
+    unsafe {
+        gpui_macos_set_custom_cursor_for_window(Retained::as_ptr(&ns_window) as *mut AnyObject, cursor);
+    }
+}
+
+fn build_rotate_cursor(angle_deg: f64) -> *mut AnyObject {
+    let mut pixels = [0u8; ROTATE_CURSOR_PX * ROTATE_CURSOR_PX * 4];
+    rasterize_rotate_cursor(angle_deg, &mut pixels);
+    unsafe {
+        let rep: *mut AnyObject = msg_send![class!(NSBitmapImageRep), alloc];
+        let color_space: *mut AnyObject =
+            msg_send![class!(NSString), stringWithUTF8String: c"NSCalibratedRGBColorSpace".as_ptr()];
+        let rep: *mut AnyObject = msg_send![
+            rep,
+            initWithBitmapDataPlanes: std::ptr::null_mut::<*mut u8>(),
+            pixelsWide: ROTATE_CURSOR_PX as isize,
+            pixelsHigh: ROTATE_CURSOR_PX as isize,
+            bitsPerSample: 8isize,
+            samplesPerPixel: 4isize,
+            hasAlpha: Bool::YES,
+            isPlanar: Bool::NO,
+            colorSpaceName: color_space,
+            bytesPerRow: (ROTATE_CURSOR_PX * 4) as isize,
+            bitsPerPixel: 32isize
+        ];
+        if rep.is_null() {
+            return std::ptr::null_mut();
+        }
+        let dst: *mut u8 = msg_send![rep, bitmapData];
+        if !dst.is_null() {
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), dst, pixels.len());
+        }
+        let img: *mut AnyObject = msg_send![class!(NSImage), alloc];
+        let img: *mut AnyObject = msg_send![img, initWithSize: NSSize::new(ROTATE_CURSOR_PT, ROTATE_CURSOR_PT)];
+        let _: () = msg_send![img, addRepresentation: rep];
+        let _: () = msg_send![rep, release];
+        let cursor: *mut AnyObject = msg_send![class!(NSCursor), alloc];
+        let cursor: *mut AnyObject =
+            msg_send![cursor, initWithImage: img, hotSpot: NSPoint::new(ROTATE_CURSOR_PT / 2.0, ROTATE_CURSOR_PT / 2.0)];
+        let _: () = msg_send![img, release];
+        cursor
+    }
+}
+
+fn rasterize_rotate_cursor(angle_deg: f64, out: &mut [u8]) {
+    let (sa, ca) = (-angle_deg).to_radians().sin_cos();
+    let smoothstep = |edge0: f64, edge1: f64, x: f64| -> f64 {
+        let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let rotate_pt = |x: f64, y: f64| [x * ca - y * sa, x * sa + y * ca];
+    let half = ROTATE_CURSOR_PT / 2.0;
+    let step = ROTATE_CURSOR_PT / (ROTATE_CURSOR_PX as f64);
+
+    for py in 0..ROTATE_CURSOR_PX {
+        let sy = (py as f64 + 0.5) * step - half;
+        for px in 0..ROTATE_CURSOR_PX {
+            let sx = (px as f64 + 0.5) * step - half;
+            let p = rotate_pt(sx, sy);
+            let ps = rotate_pt(sx, sy - 0.7);
+            let d = sd_rotate_arrow(p);
+            let ds = sd_rotate_arrow(ps);
+            let a_sh = smoothstep(2.3, 0.7, ds) * 0.30;
+            let a_wh = smoothstep(1.45, 0.75, d);
+            let a_in = smoothstep(0.35, -0.35, d);
+
+            let c_wh = a_wh;
+            let a_wo = a_wh + a_sh * (1.0 - a_wh);
+            let c_final = 0.08 * a_in + c_wh * (1.0 - a_in);
+            let a_final = a_in + a_wo * (1.0 - a_in);
+            let c_u8 = (c_final.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let a_u8 = (a_final.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let idx = (py * ROTATE_CURSOR_PX + px) * 4;
+            out[idx] = c_u8;
+            out[idx + 1] = c_u8;
+            out[idx + 2] = c_u8;
+            out[idx + 3] = a_u8;
+        }
+    }
+}
+
+fn sd_rotate_arrow(p: [f64; 2]) -> f64 {
+    const CY: f64 = 7.2;
+    const R: f64 = 8.4;
+    const ALPHA: f64 = 40.0 * std::f64::consts::PI / 180.0;
+    let vx = p[0];
+    let vy = p[1] - CY;
+    let phi = vx.atan2(-vy).clamp(-ALPHA, ALPHA);
+    let qx = R * phi.sin();
+    let qy = CY - R * phi.cos();
+    let d_arc = (p[0] - qx).hypot(p[1] - qy) - 0.95;
+
+    let (sa, ca) = ALPHA.sin_cos();
+    let px = R * sa;
+    let py = CY - R * ca;
+    let tx = ca;
+    let ty = sa;
+    let nx = sa;
+    let ny = -ca;
+    let tip = [px + 3.0 * tx, py + 3.0 * ty];
+    let outer = [px - 1.3 * tx + 2.8 * nx, py - 1.3 * ty + 2.8 * ny];
+    let inner = [px - 1.3 * tx - 2.8 * nx, py - 1.3 * ty - 2.8 * ny];
+    let d_right = sd_triangle(p, tip, outer, inner);
+    let d_left = sd_triangle([-p[0], p[1]], tip, outer, inner);
+    d_arc.min(d_right).min(d_left)
+}
+
+fn sd_triangle(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    let e0 = [b[0] - a[0], b[1] - a[1]];
+    let e1 = [c[0] - b[0], c[1] - b[1]];
+    let e2 = [a[0] - c[0], a[1] - c[1]];
+    let v0 = [p[0] - a[0], p[1] - a[1]];
+    let v1 = [p[0] - b[0], p[1] - b[1]];
+    let v2 = [p[0] - c[0], p[1] - c[1]];
+    let dot = |u: [f64; 2], v: [f64; 2]| u[0] * v[0] + u[1] * v[1];
+    let cross = |u: [f64; 2], v: [f64; 2]| u[0] * v[1] - u[1] * v[0];
+    let seg = |e: [f64; 2], v: [f64; 2]| {
+        let t = (dot(v, e) / dot(e, e)).clamp(0.0, 1.0);
+        let q = [v[0] - e[0] * t, v[1] - e[1] * t];
+        dot(q, q)
+    };
+    let dist = seg(e0, v0).min(seg(e1, v1)).min(seg(e2, v2)).sqrt();
+    let s = cross(e0, e2).signum();
+    let inside = (s * cross(v0, e0)).min(s * cross(v1, e1)).min(s * cross(v2, e2));
+    if inside > 0.0 { -dist } else { dist }
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard, reveal path & file dialogs
+// ---------------------------------------------------------------------------
+
+pub fn read_clipboard() -> SyncSnapshot {
+    drag::read_general_pasteboard()
+}
+
+pub fn write_clipboard_text(text: String, cx: &mut gpui_kit::Context<crate::Studio>) {
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+}
+
+pub fn write_clipboard_png(png: Vec<u8>, cx: &mut gpui_kit::Context<crate::Studio>) {
+    let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png);
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&image));
+}
+
+/// Write `public.utf8-plain-text` and `public.png` into ONE NSPasteboard item.
+///
+/// `gpui`'s own writer keeps only the string when an item has several entries, so this talks to AppKit
+/// directly; `clearContents` then two typed writes is how one pasteboard item carries both flavours.
+pub fn write_clipboard_rich(text: String, png: Option<Vec<u8>>, _cx: &mut gpui_kit::Context<crate::Studio>) {
+    if text.is_empty() && png.is_none() {
+        return;
+    }
+    unsafe {
+        let pasteboard: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+        if pasteboard.is_null() {
+            return;
+        }
+        let _: isize = msg_send![pasteboard, clearContents];
+        if !text.is_empty() {
+            let value = NSString::from_str(&text);
+            let kind = NSString::from_str("public.utf8-plain-text");
+            let _: Bool = msg_send![pasteboard, setString: &*value, forType: &*kind];
+        }
+        if let Some(png) = png {
+            let value = NSData::with_bytes(&png);
+            let kind = NSString::from_str("public.png");
+            let _: Bool = msg_send![pasteboard, setData: &*value, forType: &*kind];
+        }
+    }
+}
+
+const SCREEN_RECORDING_NOTICE: &str =
+    ref_core::i18n::tr_key("Allow MiRef in System Settings → Privacy & Security → Screen Recording, then try again.");
+
+/// Hide the host window before interactive capture unless it is in native fullscreen.
+pub fn hide_for_capture(window: &Window) -> bool {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return false };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return false };
+    // SAFETY: gpui's handle is its live content view, and this runs on the main thread.
+    let content = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let Some(ns_window) = content.window() else { return false };
+    let mask: usize = unsafe { msg_send![&*ns_window, styleMask] };
+    if mask & NS_WINDOW_STYLE_MASK_FULL_SCREEN != 0 {
+        return false;
+    }
+    let _: () = unsafe { msg_send![&*ns_window, orderOut: std::ptr::null::<AnyObject>()] };
+    true
+}
+
+/// Bring the host window back to the front after interactive capture finishes.
+pub fn restore_after_capture(window: &Window, was_hidden: bool) {
+    if !was_hidden {
+        return;
+    }
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return };
+    // SAFETY: gpui's handle is its live content view, and this runs on the main thread.
+    let content = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let Some(ns_window) = content.window() else { return };
+    let _: () = unsafe { msg_send![&*ns_window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()] };
+    let app: *mut AnyObject = unsafe { msg_send![class!(NSApplication), sharedApplication] };
+    if !app.is_null() {
+        let _: () = unsafe { msg_send![app, activateIgnoringOtherApps: Bool::YES] };
+    }
+}
+
+/// Capture an interactive screen region on macOS using `/usr/sbin/screencapture -i -x -t png`.
+pub fn capture_screen_region() -> Result<Option<Vec<u8>>, String> {
+    let dir = tempfile::Builder::new()
+        .prefix("miref-capture-")
+        .tempdir()
+        .map_err(|e| format!("Could not prepare screen capture: {e}"))?;
+    let path = dir.path().join("capture.png");
+    let output = Command::new("/usr/sbin/screencapture")
+        .args(["-i", "-x", "-t", "png"])
+        .arg(&path)
+        .output()
+        .map_err(|e| format!("Could not run screen capture: {e}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lower = stderr.to_ascii_lowercase();
+    let permission_err = lower.contains("could not create image")
+        || lower.contains("permission")
+        || lower.contains("not permitted")
+        || lower.contains("denied")
+        || lower.contains("screen recording");
+    if !path.exists() {
+        if permission_err {
+            return Err(ref_core::i18n::tr(SCREEN_RECORDING_NOTICE).into_owned());
+        }
+        if !output.status.success() && !stderr.trim().is_empty() {
+            return Err(ref_core::i18n::trf("Screen capture failed: {error}", &[("error", stderr.trim())]));
+        }
+        return Ok(None);
+    }
+    let bytes = fs::read(&path)
+        .map_err(|e| ref_core::i18n::trf("Could not read captured image: {error}", &[("error", &e.to_string())]))?;
+    if permission_err || is_empty_or_black_png(&bytes) {
+        return Err(ref_core::i18n::tr(SCREEN_RECORDING_NOTICE).into_owned());
+    }
+    Ok(Some(bytes))
+}
+
+fn is_empty_or_black_png(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let Ok(mut reader) = decoder.read_info() else {
+        return true;
+    };
+    let Some(buf_size) = reader.output_buffer_size() else {
+        return true;
+    };
+    if buf_size == 0 {
+        return true;
+    }
+    let mut buf = vec![0u8; buf_size];
+    let Ok(info) = reader.next_frame(&mut buf) else {
+        return true;
+    };
+    if info.width == 0 || info.height == 0 {
+        return true;
+    }
+    let data = &buf[..info.buffer_size()];
+    match info.color_type {
+        png::ColorType::Rgba => {
+            let all_transparent = data.chunks_exact(4).all(|px| px[3] == 0);
+            let all_black = data.chunks_exact(4).all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0);
+            all_transparent || all_black
+        }
+        png::ColorType::Rgb => data.chunks_exact(3).all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0),
+        png::ColorType::GrayscaleAlpha => {
+            let all_transparent = data.chunks_exact(2).all(|px| px[1] == 0);
+            let all_black = data.chunks_exact(2).all(|px| px[0] == 0);
+            all_transparent || all_black
+        }
+        png::ColorType::Grayscale | png::ColorType::Indexed => data.iter().all(|&v| v == 0),
+    }
+}
+
+pub fn open_url(url: &str, cx: &mut gpui_kit::Context<crate::Studio>) {
+    cx.open_url(url);
+}
+
+#[allow(dead_code)]
+pub fn reveal_path(path: &Path) {
+    let _ = Command::new("/usr/bin/open").arg("-R").arg(path).spawn();
+}
+
+pub fn open_file_dialog(
+    extensions: &[String],
+    multiple: bool,
+    start: Option<PathBuf>,
+) -> async_channel::Receiver<Option<Vec<PathBuf>>> {
+    let (tx, rx) = async_channel::bounded(1);
+    unsafe {
+        let panel: Option<Retained<AnyObject>> = msg_send![class!(NSOpenPanel), openPanel];
+        let Some(panel) = panel else {
+            let _ = tx.try_send(None);
+            return rx;
+        };
+        let _: () = msg_send![&*panel, setCanChooseDirectories: Bool::NO];
+        let _: () = msg_send![&*panel, setCanChooseFiles: Bool::YES];
+        let _: () = msg_send![&*panel, setAllowsMultipleSelection: Bool::new(multiple)];
+        let _: () = msg_send![&*panel, setCanCreateDirectories: Bool::YES];
+        let _: () = msg_send![&*panel, setResolvesAliases: Bool::NO];
+        if let Some(url) = start.and_then(|d| NSURL::from_directory_path(d)) {
+            let _: () = msg_send![&*panel, setDirectoryURL: &*url];
+        }
+
+        let mut applied = false;
+        if let Some(ut_type_cls) = AnyClass::get(c"UTType") {
+            let mut ut_types: Vec<Retained<AnyObject>> = Vec::new();
+            for ext in extensions {
+                let clean = ext.trim().trim_start_matches('.');
+                if clean.is_empty() {
+                    continue;
+                }
+                let ns_ext = NSString::from_str(clean);
+                let ut: Option<Retained<AnyObject>> =
+                    msg_send![ut_type_cls, typeWithFilenameExtension: &*ns_ext];
+                if let Some(ut) = ut {
+                    ut_types.push(ut);
+                }
+            }
+            if !ut_types.is_empty() {
+                let refs: Vec<&AnyObject> = ut_types.iter().map(|u| &**u).collect();
+                let arr = NSArray::from_slice(&refs);
+                let _: () = msg_send![&*panel, setAllowedContentTypes: &*arr];
+                applied = true;
+            }
+        }
+        if !applied {
+            let ns_exts: Vec<Retained<NSString>> = extensions
+                .iter()
+                .map(|e| e.trim().trim_start_matches('.'))
+                .filter(|e| !e.is_empty())
+                .map(NSString::from_str)
+                .collect();
+            if !ns_exts.is_empty() {
+                let refs: Vec<&NSString> = ns_exts.iter().map(|s| &**s).collect();
+                let arr = NSArray::from_slice(&refs);
+                let _: () = msg_send![&*panel, setAllowedFileTypes: &*arr];
+            }
+        }
+
+        let panel_for_cb = panel.clone();
+        let tx_cell = std::cell::Cell::new(Some(tx));
+        let handler = RcBlock::new(move |response: isize| {
+            let Some(tx) = tx_cell.take() else {
+                return;
+            };
+            // NSModalResponseOK == 1
+            let paths = (response == 1).then(|| {
+                let urls: Retained<NSArray<NSURL>> = msg_send![&*panel_for_cb, URLs];
+                urls.iter()
+                    .filter(|url| url.isFileURL())
+                    .filter_map(|url| url.to_file_path())
+                    .collect::<Vec<_>>()
+            });
+            let _ = tx.try_send(paths);
+        });
+        let _: () = msg_send![&*panel, beginWithCompletionHandler: &*handler];
+    }
+    rx
+}
+
+pub fn open_folder_dialog() -> async_channel::Receiver<Option<PathBuf>> {
+    let (tx, rx) = async_channel::bounded(1);
+    unsafe {
+        let panel: Option<Retained<AnyObject>> = msg_send![class!(NSOpenPanel), openPanel];
+        let Some(panel) = panel else {
+            let _ = tx.try_send(None);
+            return rx;
+        };
+        let _: () = msg_send![&*panel, setCanChooseDirectories: Bool::YES];
+        let _: () = msg_send![&*panel, setCanChooseFiles: Bool::NO];
+        let _: () = msg_send![&*panel, setAllowsMultipleSelection: Bool::NO];
+        let _: () = msg_send![&*panel, setCanCreateDirectories: Bool::YES];
+        let _: () = msg_send![&*panel, setResolvesAliases: Bool::YES];
+
+        let panel_for_cb = panel.clone();
+        let tx_cell = std::cell::Cell::new(Some(tx));
+        let handler = RcBlock::new(move |response: isize| {
+            let Some(tx) = tx_cell.take() else {
+                return;
+            };
+            // NSModalResponseOK == 1
+            let path = (response == 1).then(|| {
+                let urls: Retained<NSArray<NSURL>> = msg_send![&*panel_for_cb, URLs];
+                urls.iter()
+                    .filter(|url| url.isFileURL())
+                    .find_map(|url| url.to_file_path())
+            }).flatten();
+            let _ = tx.try_send(path);
+        });
+        let _: () = msg_send![&*panel, beginWithCompletionHandler: &*handler];
+    }
+    rx
+}
+
+// ---------------------------------------------------------------------------
+// Updater host integration (macOS app bundle swap via MiRefUpdater)
+// ---------------------------------------------------------------------------
+
+pub fn report_update_health() {
+    let _ = std::thread::Builder::new()
+        .name("miref-updater-health".into())
+        .spawn(|| {
+            let _ = miref_updater::macos::report_health();
+        });
+}
+
+fn installed_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let macos = exe.parent()?;
+    if macos.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents = macos.parent()?;
+    if contents.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let app = contents.parent()?;
+    if app.file_name().and_then(|n| n.to_str()) != Some("MiRef.app") {
+        return None;
+    }
+    if app.to_string_lossy().contains("AppTranslocation") {
+        return None;
+    }
+    Some(app.to_path_buf())
+}
+
+pub fn can_install_update_in_place() -> bool {
+    let Some(app) = installed_app_bundle() else {
+        return false;
+    };
+    let Some(parent) = app.parent() else {
+        return false;
+    };
+    if miref_updater::macos::verify_bundle(&app, None, None).is_err() {
+        return false;
+    }
+    tempfile::Builder::new().prefix(".MiRef-write-check-").tempdir_in(parent).is_ok()
+}
+
+pub fn stage_update(
+    root: &Path,
+    release: &VerifiedRelease,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<tempfile::TempDir> {
+    ensure!(release.platform == update::PLATFORM_MACOS, "Release is for another platform");
+    ensure!(update::is_allowed_release_url(&release.url), "Unsafe release download URL");
+    ensure!(
+        release.size > 0 && release.size <= update::MAX_ARCHIVE_BYTES,
+        "Invalid release archive size"
+    );
+    fs::create_dir_all(root)?;
+    ensure!(!fs::symlink_metadata(root)?.file_type().is_symlink(), "Invalid update directory");
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let stage = tempfile::Builder::new()
+        .prefix("stage-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(root.canonicalize()?)?;
+    let archive = stage.path().join("archive.dmg");
+    let mut file = fs::File::options().write(true).create_new(true).open(&archive)?;
+    let mut response = crate::updater::http_client(None)?
+        .get(&release.url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .with_context(|| ref_core::i18n::tr("Could not download the update archive.").into_owned())?;
+    if let Some(len) = response.content_length() {
+        ensure!(len == release.size, "Download length mismatch");
+    }
+    let mut received = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = response.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        received += n as u64;
+        ensure!(received <= release.size, "Download exceeds declared size");
+        file.write_all(&buf[..n])?;
+        on_progress(received, release.size);
+    }
+    ensure!(received == release.size, "Incomplete update download");
+    file.sync_all()?;
+    drop(file);
+    verify_archive_digest(&archive, release)?;
+    stage_macos_disk_image(stage, &archive, release)
+}
+
+fn verify_archive_digest(path: &Path, release: &VerifiedRelease) -> Result<()> {
+    let mut file = fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    ensure!(
+        length == release.size && length > 0 && length <= update::MAX_ARCHIVE_BYTES,
+        "Archive size mismatch"
+    );
+    let mut hash = Sha256::new();
+    let count = std::io::copy(&mut (&mut file).take(length + 1), &mut hash)?;
+    ensure!(
+        count == length && <[u8; 32]>::from(hash.finalize()) == release.sha256,
+        "Archive SHA-256 mismatch"
+    );
+    Ok(())
+}
+
+fn detach_mount(mount: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(mount) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(meta.is_dir() && !meta.file_type().is_symlink(), "Invalid mount directory");
+    if meta.dev() == fs::metadata(mount.parent().context("mount has no parent")?)?.dev() {
+        return Ok(());
+    }
+    if Command::new("/usr/bin/hdiutil").arg("detach").arg(mount).output()?.status.success() {
+        return Ok(());
+    }
+    ensure!(
+        Command::new("/usr/bin/hdiutil")
+            .args(["detach", "-force"])
+            .arg(mount)
+            .output()?
+            .status
+            .success(),
+        "Could not unmount update disk image"
+    );
+    Ok(())
+}
+
+fn stage_macos_disk_image(
+    stage: tempfile::TempDir,
+    archive: &Path,
+    release: &VerifiedRelease,
+) -> Result<tempfile::TempDir> {
+    let mount = stage.path().join("mount");
+    fs::create_dir(&mount)?;
+    let attached = Command::new("/usr/bin/hdiutil")
+        .args([
+            "attach",
+            "-readonly",
+            "-nobrowse",
+            "-noautoopen",
+            "-owners",
+            "off",
+            "-mountpoint",
+        ])
+        .arg(&mount)
+        .arg(archive.canonicalize()?)
+        .output();
+    if !attached.is_ok_and(|o| o.status.success()) {
+        if detach_mount(&mount).is_err() {
+            let _ = stage.keep();
+        }
+        anyhow::bail!("Could not mount update disk image");
+    }
+    let copied = (|| -> Result<()> {
+        let source = mount.join("MiRef.app");
+        miref_updater::macos::verify_bundle(&source, Some(&release.version), Some(release.build))?;
+        let app = stage.path().join("MiRef.app");
+        ensure!(
+            Command::new("/usr/bin/ditto").arg(&source).arg(&app).output()?.status.success(),
+            "Could not stage update app"
+        );
+        miref_updater::macos::verify_bundle(&app, Some(&release.version), Some(release.build))?;
+        Ok(())
+    })();
+    if detach_mount(&mount).is_err() {
+        let _ = stage.keep();
+        anyhow::bail!("Could not unmount update disk image");
+    }
+    copied?;
+    fs::remove_dir(&mount)?;
+    fs::remove_file(archive)?;
+    fs::write(stage.path().join("release.version"), &release.version)?;
+    fs::write(stage.path().join("release.build"), release.build.to_string())?;
+    Ok(stage)
+}
+
+pub fn apply_staged_update(stage: &Path, release: &VerifiedRelease) -> Result<()> {
+    let target = installed_app_bundle()
+        .with_context(|| ref_core::i18n::tr("Move MiRef.app to Applications, then try again").into_owned())?;
+    let parent = target
+        .parent()
+        .with_context(|| ref_core::i18n::tr("Move MiRef.app to Applications, then try again").into_owned())?;
+    let probe = tempfile::Builder::new()
+        .prefix(".MiRef-write-check-")
+        .tempdir_in(parent)
+        .with_context(|| ref_core::i18n::tr("Installation folder is not writable").into_owned())?;
+    drop(probe);
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random).map_err(|_| anyhow::anyhow!("Secure random unavailable"))?;
+    let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(stage.join("handoff.token"), &token)?;
+    let mut child = Command::new(stage.join("MiRef.app/Contents/Helpers/MiRefUpdater"))
+        .arg("--pid")
+        .arg(std::process::id().to_string())
+        .arg("--target")
+        .arg(&target)
+        .arg("--staged")
+        .arg(stage)
+        .arg("--version")
+        .arg(&release.version)
+        .arg("--build")
+        .arg(release.build.to_string())
+        .arg("--token")
+        .arg(&token)
+        .spawn()
+        .with_context(|| ref_core::i18n::tr("Could not start MiRefUpdater").into_owned())?;
+    let start = std::time::Instant::now();
+    let result = (|| -> Result<()> {
+        while start.elapsed() < Duration::from_secs(120) {
+            if fs::read_to_string(stage.join("handoff.ready")).is_ok_and(|s| s == token) {
+                return Ok(());
+            }
+            ensure!(child.try_wait()?.is_none(), "MiRefUpdater exited before handoff");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        anyhow::bail!("MiRefUpdater did not acknowledge handoff in time")
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+pub fn cleanup_stale_update_mount(stage_dir: &Path) -> Result<()> {
+    let mount = stage_dir.join("mount");
+    if mount.exists() {
+        detach_mount(&mount)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Device local time offset
+// ---------------------------------------------------------------------------
+
+pub fn local_utc_offset_ms(now_secs: i64) -> i64 {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `localtime_r` only writes the `tm` we own.
+    if unsafe { libc::localtime_r(&now_secs, &mut tm) }.is_null() {
+        return 0;
+    }
+    tm.tm_gmtoff * 1000
+}
+
+// ---------------------------------------------------------------------------
+// Single-instance warm handoff (Unix socket + lock in the config root)
+// ---------------------------------------------------------------------------
+
+pub use activation::{PendingActivations, WarmActivation, WarmStart};
+
+/// Forward this launch's file/link targets (or a plain activate) to a MiRef already running on the
+/// same config root, or become the primary that listens for later launches. Keep the
+/// [`WarmStart::Primary`] guard for the process lifetime; exit on [`WarmStart::Forwarded`].
+pub fn begin_warm_activation(items: &[WarmActivation]) -> WarmStart {
+    activation::begin(items, &crate::store::FileStore::config_root())
+}
+
+/// What a secondary launch left for this instance; drain on [`warm_activation_wake`].
+pub fn take_warm_activations() -> PendingActivations {
+    activation::take_pending()
+}
+
+/// Wake signal fired when a secondary launch queued activations.
+pub fn warm_activation_wake() -> async_channel::Receiver<()> {
+    activation::wake_receiver()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::InteractiveRect;
+    use gpui_kit::WindowBounds;
+
+    #[test]
+    fn closing_either_window_keeps_survivor_layer_click_through_and_escape_hotkey_intact() {
+        let win_a = 0x5100usize;
+        let win_b = 0x5200usize;
+        let layer_a = CAMetalLayer::layer();
+        let layer_b = CAMetalLayer::layer();
+        let ptr_a = Retained::as_ptr(&layer_a);
+        let ptr_b = Retained::as_ptr(&layer_b);
+
+        // Register two windows' CAMetalLayers independently.
+        LAYERS.with(|l| {
+            let mut map = l.borrow_mut();
+            map.insert(
+                win_a,
+                CanvasLayerEntry { layer: layer_a.clone(), canvas_view: None, owner_window: None },
+            );
+            map.insert(
+                win_b,
+                CanvasLayerEntry { layer: layer_b.clone(), canvas_view: None, owner_window: None },
+            );
+        });
+
+        // Mutating Window A's opacity only affects Window A's layer.
+        LAYERS.with(|l| {
+            if let Some(entry) = l.borrow().get(&win_a) {
+                entry.layer.setOpaque(false);
+            }
+            if let Some(entry) = l.borrow().get(&win_b) {
+                entry.layer.setOpaque(true);
+            }
+        });
+        assert!(!layer_a.isOpaque());
+        assert!(layer_b.isOpaque());
+
+        // Register both windows with click-through and distinct interactive rects.
+        let mut mgr = ClickThroughManager::default();
+        let rect_a = InteractiveRect { x: 10.0, y: 10.0, width: 100.0, height: 30.0 };
+        let rect_b = InteractiveRect { x: 200.0, y: 20.0, width: 140.0, height: 40.0 };
+        mgr.set_window_active(win_a, true, None, None);
+        mgr.set_window_rects(win_a, vec![rect_a], None, None);
+        mgr.set_window_active(win_b, true, None, None);
+        mgr.set_window_rects(win_b, vec![rect_b], None, None);
+        assert!(mgr.any_window_click_through());
+        assert!(mgr.should_hotkey_be_registered());
+
+        // Close Window A: detach its layer and unregister its click-through state.
+        detach_canvas_key(win_a);
+        mgr.unregister_window(win_a);
+
+        // Survivor Window B's layer, click-through rects, and global Escape hotkey stay intact.
+        LAYERS.with(|l| {
+            let map = l.borrow();
+            assert!(!map.contains_key(&win_a));
+            let survivor = map.get(&win_b).expect("Window B layer must survive");
+            assert_eq!(Retained::as_ptr(&survivor.layer), ptr_b);
+            assert_ne!(ptr_a, ptr_b);
+            assert!(survivor.layer.isOpaque());
+        });
+        assert!(mgr.any_window_click_through());
+        assert!(mgr.should_hotkey_be_registered());
+        assert_eq!(mgr.windows.get(&win_b).unwrap().rects, vec![rect_b]);
+
+        // Even a legacy windowless `set_click_through_hotkey(false)` must not drop the hotkey
+        // while Window B still has click_through == true.
+        mgr.legacy_hotkey_active = false;
+        assert!(mgr.should_hotkey_be_registered());
+
+        // Closing survivor Window B drops the layer and releases the global Escape hotkey.
+        detach_canvas_key(win_b);
+        mgr.unregister_window(win_b);
+        LAYERS.with(|l| assert!(!l.borrow().contains_key(&win_b)));
+        assert!(!mgr.any_window_click_through());
+        assert!(!mgr.should_hotkey_be_registered());
+
+        // Reverse order: closing a non-click-through window first leaves the click-through
+        // survivor registered and keeps its global Escape hotkey.
+        let win_c = 0x5300usize;
+        let win_d = 0x5400usize;
+        mgr.set_window_active(win_c, true, None, None);
+        mgr.set_window_active(win_d, false, None, None);
+        assert!(mgr.should_hotkey_be_registered());
+        mgr.unregister_window(win_d);
+        assert!(mgr.windows.contains_key(&win_c));
+        assert!(
+            mgr.should_hotkey_be_registered(),
+            "closing a non-click-through window must keep the survivor's hotkey"
+        );
+        mgr.set_window_active(win_c, false, None, None);
+        assert!(!mgr.should_hotkey_be_registered());
+    }
+
+    #[test]
+    fn appkit_frame_converts_accurately_across_primary_and_secondary_displays() {
+        // Primary display 1440x900 (origin 0,0), menu bar 25px, Dock 70px at bottom.
+        let primary_h = 900.0;
+        let vis_primary = appkit_frame_to_global_top_left(
+            NSRect::new(NSPoint::new(0.0, 70.0), NSSize::new(1440.0, 805.0)),
+            primary_h,
+        );
+        assert_eq!(vis_primary, DisplayRect { x: 0.0, y: 25.0, width: 1440.0, height: 805.0 });
+
+        // Secondary 1920x1080 display to the right, bottom-aligned (AppKit origin = (1440, 0)).
+        let sec_frame = appkit_frame_to_global_top_left(
+            NSRect::new(NSPoint::new(1440.0, 0.0), NSSize::new(1920.0, 1080.0)),
+            primary_h,
+        );
+        assert_eq!(sec_frame, DisplayRect { x: 1440.0, y: -180.0, width: 1920.0, height: 1080.0 });
+
+        // Window on secondary display at AppKit (1540, 200) size 1000x700 -> top is 900 -> global y = 0.
+        let win_tl = appkit_frame_to_global_top_left(
+            NSRect::new(NSPoint::new(1540.0, 200.0), NSSize::new(1000.0, 700.0)),
+            primary_h,
+        );
+        assert_eq!(win_tl, DisplayRect { x: 1540.0, y: 0.0, width: 1000.0, height: 700.0 });
+    }
+
+    #[test]
+    fn clamp_bounds_preserves_visible_multi_monitor_and_clamps_disconnected_or_oversized() {
+        let primary_id = gpui_kit::DisplayId::from(1u64);
+        let secondary_id = gpui_kit::DisplayId::from(2u64);
+        let primary = DisplayWorkArea {
+            display_id: Some(primary_id),
+            frame: DisplayRect { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 },
+            visible: DisplayRect { x: 0.0, y: 25.0, width: 1440.0, height: 805.0 },
+        };
+        let secondary = DisplayWorkArea {
+            display_id: Some(secondary_id),
+            frame: DisplayRect { x: 1440.0, y: -180.0, width: 1920.0, height: 1080.0 },
+            visible: DisplayRect { x: 1440.0, y: -155.0, width: 1920.0, height: 1055.0 },
+        };
+
+        // 1. Window comfortably on secondary display preserves exact display-local coords & display ID.
+        let on_sec = RestoredWindowBounds { x: 1540.0, y: 0.0, width: 1000.0, height: 700.0, maximized: false };
+        let (wb, disp) = clamp_bounds_to_displays(on_sec, &[primary, secondary], [1200.0, 800.0]);
+        assert_eq!(disp, Some(secondary_id));
+        match wb {
+            WindowBounds::Windowed(b) => {
+                assert_eq!(f32::from(b.origin.x), 100.0);
+                assert_eq!(f32::from(b.origin.y), 180.0);
+                assert_eq!(f32::from(b.size.width), 1000.0);
+                assert_eq!(f32::from(b.size.height), 700.0);
+            }
+            other => panic!("expected Windowed, got {other:?}"),
+        }
+
+        // 2. Secondary display unplugged: off-screen window clamps cleanly into primary visible work area.
+        let (wb, disp) = clamp_bounds_to_displays(on_sec, &[primary], [1200.0, 800.0]);
+        assert_eq!(disp, Some(primary_id));
+        match wb {
+            WindowBounds::Windowed(b) => {
+                assert_eq!(f32::from(b.origin.x), 440.0); // 1440 - 1000
+                assert_eq!(f32::from(b.origin.y), 25.0);  // clamped below 25px menu bar
+                assert_eq!(f32::from(b.size.width), 1000.0);
+                assert_eq!(f32::from(b.size.height), 700.0);
+            }
+            other => panic!("expected Windowed, got {other:?}"),
+        }
+
+        // 3. Oversized maximized window opens at the centered default size so AppKit has a smaller
+        //    user frame to un-zoom to before GPUI zooms it, and keeps the maximized flag.
+        let huge = RestoredWindowBounds { x: -500.0, y: -200.0, width: 3000.0, height: 2000.0, maximized: true };
+        let (wb, disp) = clamp_bounds_to_displays(huge, &[primary], [1200.0, 800.0]);
+        assert_eq!(disp, Some(primary_id));
+        match wb {
+            WindowBounds::Maximized(b) => {
+                assert_eq!(f32::from(b.origin.x), 120.0);
+                assert_eq!(f32::from(b.origin.y), 28.0);
+                assert_eq!(f32::from(b.size.width), 1200.0);
+                assert_eq!(f32::from(b.size.height), 800.0);
+            }
+            other => panic!("expected Maximized, got {other:?}"),
+        }
+
+        // 4. Non-finite bounds fall back to centered default size on primary display.
+        let bad = RestoredWindowBounds { x: f32::NAN, y: 0.0, width: 1000.0, height: 700.0, maximized: true };
+        let (wb, disp) = clamp_bounds_to_displays(bad, &[primary], [1000.0, 700.0]);
+        assert_eq!(disp, Some(primary_id));
+        match wb {
+            WindowBounds::Windowed(b) => {
+                assert_eq!(f32::from(b.origin.x), 220.0);
+                assert_eq!(f32::from(b.origin.y), 77.5);
+                assert_eq!(f32::from(b.size.width), 1000.0);
+                assert_eq!(f32::from(b.size.height), 700.0);
+            }
+            other => panic!("expected Windowed fallback, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn closed_window_hook_releases_layer_click_through_and_escape_hotkey() {
+        let win = 0x7100usize;
+        LAYERS.with(|l| {
+            l.borrow_mut().insert(
+                win,
+                CanvasLayerEntry {
+                    layer: CAMetalLayer::layer(),
+                    canvas_view: None,
+                    owner_window: None,
+                },
+            );
+        });
+        LAST_RESTORED_BOUNDS.with(|cache| {
+            cache.borrow_mut().insert(
+                win,
+                (
+                    Weak::<NSWindow>::default(),
+                    RestoredWindowBounds { x: 100.0, y: 50.0, width: 1000.0, height: 700.0, maximized: true },
+                ),
+            );
+        });
+        CLICK_THROUGH.with(|cell| {
+            let mut mgr = cell.borrow_mut();
+            mgr.set_window_active(win, true, None, None);
+            mgr.set_window_rects(
+                win,
+                vec![InteractiveRect { x: 10.0, y: 10.0, width: 100.0, height: 30.0 }],
+                None,
+                None,
+            );
+            assert!(mgr.should_hotkey_be_registered());
+        });
+
+        // `setReleasedWhenClosed: NO` keeps a closed `NSWindow` alive, so pruning dead weak
+        // references alone would keep the layer, click-through state and global Escape hotkey
+        // registered; the AppKit close notification must tear them down.
+        on_gpui_window_closed(win as *mut AnyObject, std::ptr::null_mut());
+
+        LAYERS.with(|l| assert!(!l.borrow().contains_key(&win)));
+        LAST_RESTORED_BOUNDS.with(|c| assert!(!c.borrow().contains_key(&win)));
+        CLICK_THROUGH.with(|cell| {
+            let mgr = cell.borrow();
+            assert!(!mgr.windows.contains_key(&win));
+            assert!(!mgr.should_hotkey_be_registered());
+        });
+    }
+
+    #[test]
+    fn maximized_bounds_round_trip_preserves_pre_zoom_geometry() {
+        let primary_id = gpui_kit::DisplayId::from(1u64);
+        let secondary_id = gpui_kit::DisplayId::from(2u64);
+        let primary = DisplayWorkArea {
+            display_id: Some(primary_id),
+            frame: DisplayRect { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 },
+            visible: DisplayRect { x: 0.0, y: 25.0, width: 1440.0, height: 805.0 },
+        };
+        let secondary = DisplayWorkArea {
+            display_id: Some(secondary_id),
+            frame: DisplayRect { x: 1440.0, y: -180.0, width: 1920.0, height: 1080.0 },
+            visible: DisplayRect { x: 1440.0, y: -155.0, width: 1920.0, height: 1055.0 },
+        };
+
+        // A zoomed window on the secondary display reports its pre-zoom 1000x700 frame in
+        // display-local coordinates; it must convert back to the same global geometry.
+        let local = gpui_kit::Bounds {
+            origin: gpui_kit::point(gpui_kit::px(100.0), gpui_kit::px(180.0)),
+            size: gpui_kit::size(gpui_kit::px(1000.0), gpui_kit::px(700.0)),
+        };
+        let global = local_bounds_to_global(
+            local,
+            NSRect::new(NSPoint::new(1440.0, 0.0), NSSize::new(1920.0, 1080.0)),
+            900.0,
+        );
+        assert_eq!(global, DisplayRect { x: 1540.0, y: 0.0, width: 1000.0, height: 700.0 });
+
+        // Restoring that saved maximized window keeps the pre-zoom size it had on that display.
+        let saved = RestoredWindowBounds { x: global.x, y: global.y, width: global.width, height: global.height, maximized: true };
+        let (wb, disp) = clamp_bounds_to_displays(saved, &[primary, secondary], [1200.0, 800.0]);
+        assert_eq!(disp, Some(secondary_id));
+        match wb {
+            WindowBounds::Maximized(b) => {
+                assert_eq!(f32::from(b.origin.x), 100.0);
+                assert_eq!(f32::from(b.origin.y), 180.0);
+                assert_eq!(f32::from(b.size.width), 1000.0);
+                assert_eq!(f32::from(b.size.height), 700.0);
+            }
+            other => panic!("expected Maximized, got {other:?}"),
+        }
+
+        // A saved maximized window larger than the work area would otherwise open at the full
+        // visible area; it opens at the centered default size so `zoom()` has a frame to return to.
+        let (wb, _) = clamp_bounds_to_displays(
+            RestoredWindowBounds { x: 1540.0, y: 0.0, width: 3000.0, height: 2000.0, maximized: true },
+            &[primary, secondary],
+            [1200.0, 800.0],
+        );
+        match wb {
+            WindowBounds::Maximized(b) => {
+                assert_eq!(f32::from(b.size.width), 1200.0);
+                assert_eq!(f32::from(b.size.height), 800.0);
+                assert!(f32::from(b.size.width) < secondary.visible.width);
+            }
+            other => panic!("expected Maximized, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gpui_fast_macos_per_window_hooks_cursor_and_internal_drag_classification() {
+        use objc2::runtime::{ClassBuilder, Sel};
+        use objc2::sel;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        unsafe extern "C" {
+            fn gpui_macos_has_external_drag_hooks_for_window(window: *mut AnyObject) -> bool;
+            fn gpui_macos_clear_external_drag_hooks_for_window(
+                window: *mut AnyObject,
+                ctx: *mut std::ffi::c_void,
+            );
+            fn gpui_macos_custom_cursor_for_window(window: *mut AnyObject) -> *mut AnyObject;
+            fn gpui_macos_clear_custom_cursors() -> usize;
+            fn gpui_macos_is_internal_drag(
+                window: *mut AnyObject,
+                dragging_info: *mut AnyObject,
+            ) -> bool;
+        }
+
+        extern "C" fn mock_dragging_source(info: &AnyObject, _: Sel) -> *mut AnyObject {
+            unsafe {
+                *info
+                    .class()
+                    .instance_variable(c"mirefTestSource")
+                    .expect("mirefTestSource ivar")
+                    .load::<*mut AnyObject>(info)
+            }
+        }
+
+        extern "C" fn mock_is_kind_of_class(
+            proxy: &AnyObject,
+            _: Sel,
+            cls: *const AnyClass,
+        ) -> Bool {
+            unsafe {
+                let target = *proxy
+                    .class()
+                    .instance_variable(c"mirefPretendClass")
+                    .expect("mirefPretendClass ivar")
+                    .load::<*const AnyClass>(proxy);
+                Bool::new(!target.is_null() && std::ptr::eq(cls, target))
+            }
+        }
+
+        // 1. Per-window DragHookGuard isolation in the linked gpui-fast-macos crate; the install/drop
+        //    halves are covered by `drag::tests::dropping_one_window_drag_guard_leaves_sibling_...`.
+        let win_a_obj: Retained<AnyObject> = unsafe { msg_send![class!(NSObject), new] };
+        let win_b_obj: Retained<AnyObject> = unsafe { msg_send![class!(NSObject), new] };
+        let win_a_ptr = Retained::as_ptr(&win_a_obj).cast_mut();
+        let win_b_ptr = Retained::as_ptr(&win_b_obj).cast_mut();
+
+        // A replaced guard's stale clear must not wipe the newer registration for the same window.
+        let guard_a2 = DragHookGuard::install_for_window_key(
+            win_a_ptr as usize,
+            Arc::new(AtomicBool::new(true)),
+            |_| {},
+        );
+        unsafe {
+            gpui_macos_clear_external_drag_hooks_for_window(
+                win_a_ptr,
+                std::ptr::without_provenance_mut::<std::ffi::c_void>(0xDEAD_BEEF),
+            );
+            assert!(
+                gpui_macos_has_external_drag_hooks_for_window(win_a_ptr),
+                "a stale ctx must not clear the newer window's hooks"
+            );
+        }
+        drop(guard_a2);
+        unsafe {
+            assert!(!gpui_macos_has_external_drag_hooks_for_window(win_a_ptr));
+        }
+
+        // 2. Per-window CUSTOM_CURSOR isolation in the linked gpui-fast-macos crate.
+        let cursor_a = 0xC001usize as *mut AnyObject;
+        let cursor_b = 0xC002usize as *mut AnyObject;
+        unsafe {
+            gpui_macos_set_custom_cursor_for_window(win_a_ptr, cursor_a);
+            gpui_macos_set_custom_cursor_for_window(win_b_ptr, cursor_b);
+            assert_eq!(gpui_macos_custom_cursor_for_window(win_a_ptr), cursor_a);
+            assert_eq!(gpui_macos_custom_cursor_for_window(win_b_ptr), cursor_b);
+
+            // Clearing Window A's cursor leaves Window B's cursor intact.
+            gpui_macos_set_custom_cursor_for_window(win_a_ptr, std::ptr::null_mut());
+            assert!(gpui_macos_custom_cursor_for_window(win_a_ptr).is_null());
+            assert_eq!(gpui_macos_custom_cursor_for_window(win_b_ptr), cursor_b);
+
+            gpui_macos_set_custom_cursor_for_window(win_b_ptr, std::ptr::null_mut());
+            assert!(gpui_macos_custom_cursor_for_window(win_b_ptr).is_null());
+
+            // Legacy `gpui_macos_set_custom_cursor(None)` while no GPUI window is key/main drains
+            // every window's cursor, so a stale rotate cursor cannot reappear when a window is
+            // refocused with the pointer over its chrome.
+            gpui_macos_set_custom_cursor_for_window(win_a_ptr, cursor_a);
+            gpui_macos_set_custom_cursor_for_window(win_b_ptr, cursor_b);
+            assert_eq!(gpui_macos_clear_custom_cursors(), 2);
+            assert!(gpui_macos_custom_cursor_for_window(win_a_ptr).is_null());
+            assert!(gpui_macos_custom_cursor_for_window(win_b_ptr).is_null());
+        }
+
+        // 3. Cross-window GPUI drag classification (Window A -> Window B is internal; OS/external is not).
+        unsafe {
+            let gpui_win_cls = AnyClass::get(c"GPUIWindow").expect("GPUIWindow registered by ctor");
+            let gpui_panel_cls = AnyClass::get(c"GPUIPanel").expect("GPUIPanel registered by ctor");
+
+            let info_cls = AnyClass::get(c"MiRefTestDraggingInfo").unwrap_or_else(|| {
+                let mut b = ClassBuilder::new(c"MiRefTestDraggingInfo", class!(NSObject)).unwrap();
+                b.add_ivar::<*mut AnyObject>(c"mirefTestSource");
+                b.add_method(
+                    sel!(draggingSource),
+                    mock_dragging_source as extern "C" fn(_, Sel) -> *mut AnyObject,
+                );
+                b.register()
+            });
+            let proxy_cls = AnyClass::get(c"MiRefTestWindowProxy").unwrap_or_else(|| {
+                let mut b = ClassBuilder::new(c"MiRefTestWindowProxy", class!(NSObject)).unwrap();
+                b.add_ivar::<*const AnyClass>(c"mirefPretendClass");
+                b.add_method(
+                    sel!(isKindOfClass:),
+                    mock_is_kind_of_class as extern "C" fn(_, Sel, *const AnyClass) -> Bool,
+                );
+                b.register()
+            });
+
+            let info: Retained<AnyObject> = msg_send![info_cls, new];
+            let source_slot = info
+                .class()
+                .instance_variable(c"mirefTestSource")
+                .unwrap()
+                .load_ptr::<*mut AnyObject>(&info);
+            let info_ptr = Retained::as_ptr(&info).cast_mut();
+
+            let proxy_win_a: Retained<AnyObject> = msg_send![proxy_cls, new];
+            proxy_win_a
+                .class()
+                .instance_variable(c"mirefPretendClass")
+                .unwrap()
+                .load_ptr::<*const AnyClass>(&proxy_win_a)
+                .write(gpui_win_cls as *const AnyClass);
+
+            let proxy_panel_a: Retained<AnyObject> = msg_send![proxy_cls, new];
+            proxy_panel_a
+                .class()
+                .instance_variable(c"mirefPretendClass")
+                .unwrap()
+                .load_ptr::<*const AnyClass>(&proxy_panel_a)
+                .write(gpui_panel_cls as *const AnyClass);
+
+            // External OS drag (draggingSource == nil) -> external.
+            source_slot.write(std::ptr::null_mut());
+            assert!(!gpui_macos_is_internal_drag(win_b_ptr, info_ptr));
+
+            // Arbitrary non-GPUI object -> external.
+            source_slot.write(win_a_ptr);
+            assert!(!gpui_macos_is_internal_drag(win_b_ptr, info_ptr));
+
+            // Same window -> internal.
+            source_slot.write(win_b_ptr);
+            assert!(gpui_macos_is_internal_drag(win_b_ptr, info_ptr));
+
+            // Different in-process GPUIWindow (Window A -> Window B) -> internal!
+            source_slot.write(Retained::as_ptr(&proxy_win_a).cast_mut());
+            assert!(gpui_macos_is_internal_drag(win_b_ptr, info_ptr));
+
+            // Different in-process GPUIPanel -> Window B -> internal!
+            source_slot.write(Retained::as_ptr(&proxy_panel_a).cast_mut());
+            assert!(gpui_macos_is_internal_drag(win_b_ptr, info_ptr));
+        }
+    }
+}

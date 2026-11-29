@@ -1,0 +1,184 @@
+{
+  "id": "dock",
+  "widget": {
+    "type": "dock",
+    "vertical": false
+  },
+  "children": [
+    {
+      "id": "dock:select",
+      "widget": {
+        "type": "iconButton",
+        "icon": "tool-select.svg",
+        "tooltip": "Select (V)",
+        "selected": true,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:hand",
+      "widget": {
+        "type": "iconButton",
+        "icon": "tool-hand.svg",
+        "tooltip": "Hand (H)",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:sep-1",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "dock:text",
+      "widget": {
+        "type": "iconButton",
+        "icon": "tool-text.svg",
+        "tooltip": "Text (T)",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:note",
+      "widget": {
+        "type": "iconButton",
+        "icon": "tool-note.svg",
+        "tooltip": "Sticky note (N)",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:swatch",
+      "widget": {
+        "type": "iconButton",
+        "icon": "tool-swatch.svg",
+        "tooltip": "Colour swatch (S)",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:chip",
+      "widget": {
+        "type": "iconButton",
+        "icon": "tool-chip.svg",
+        "tooltip": "Tag chip (K)",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:sticker",
+      "widget": {
+        "type": "iconButton",
+        "icon": "tool-sticker.svg",
+        "tooltip": "Reaction sticker (E)",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:sep-2",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "dock:rectangle",
+      "widget": {
+        "type": "iconButton",
+        "icon": "tool-rectangle.svg",
+        "tooltip": "Rectangle (R)",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:ellipse",
+      "widget": {
+        "type": "iconButton",
+        "icon": "tool-ellipse.svg",
+        "tooltip": "Ellipse (O)",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:draw",
+      "widget": {
+        "type": "iconButton",
+        "icon": "tool-draw.svg",
+        "tooltip": "Draw (P)",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:connector",
+      "widget": {
+        "type": "iconButton",
+        "icon": "tool-connector.svg",
+        "tooltip": "Connector (C)",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:sep-3",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "dock:frame",
+      "widget": {
+        "type": "iconButton",
+        "icon": "tool-frame.svg",
+        "tooltip": "Frame (F)",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:page",
+      "widget": {
+        "type": "iconButton",
+        "icon": "tool-page.svg",
+        "tooltip": "Page (A)",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "dock:import",
+      "widget": {
+        "type": "iconButton",
+        "icon": "import-media.svg",
+        "tooltip": "Import media",
+        "selected": false,
+        "disabled": false
+      },
+      "children": []
+    }
+  ]
+}

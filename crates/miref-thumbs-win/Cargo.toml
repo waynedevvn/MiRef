@@ -1,0 +1,23 @@
+[package]
+name = "miref-thumbs-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "miref_thumbs_win"
+crate-type = ["cdylib"]
+
+[dependencies]
+png = "0.18"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+windows-core = "0.62"

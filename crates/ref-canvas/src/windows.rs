@@ -1,0 +1,359 @@
+//! Windows DX12 canvas renderer: wgpu lives on the render thread; the child HWND stays on the UI thread.
+pub(crate) mod raster;
+pub(crate) mod video;
+
+pub use crate::media::set_memory_release;
+pub use crate::types::{
+    Board, Bounds, Media, MediaProgress, RenderedImage, Stats, TextMode,
+    sample_pixel, use_display_values, use_rust_text, use_text_mode,
+};
+
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use crate::{gpu, mailbox::{Mailbox, Receive}, media, protocol, scene::Scene};
+
+/// Native Windows child HWND surface handed by the shell host.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Surface {
+    pub hwnd: isize,
+    pub hinstance: isize,
+    pub width: u32,
+    pub height: u32,
+}
+
+type ExportReply = Box<dyn FnOnce(Result<RenderedImage, String>) + Send>;
+struct Export { frame: Vec<u8>, board: Board, reply: ExportReply }
+struct Shared {
+    binding_gen: u64,
+    bounds: Bounds,
+    board: Board,
+    rebound: bool,
+    suspended: bool,
+    detach: Option<gpu::Detach>,
+    purge: bool,
+    budget: Option<u64>,
+    text_mode: Option<TextMode>,
+    media: Vec<(u64, Media)>,
+    exports: Vec<Export>,
+}
+
+pub struct Renderer {
+    renderer_id: u64,
+    mailbox: Arc<Mailbox>,
+    shared: Arc<Mutex<Shared>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Renderer {
+    pub fn start(
+        surface: Surface,
+        report: impl Fn(Stats) + Send + 'static,
+    ) -> Result<Self, String> {
+        Self::start_with_callbacks(surface, report, |_| {})
+    }
+
+    pub fn start_with_callbacks(
+        surface: Surface,
+        report: impl Fn(Stats) + Send + 'static,
+        media_report: impl Fn(MediaProgress) + Send + 'static,
+    ) -> Result<Self, String> {
+        let renderer_id = media::next_renderer_id();
+        let mailbox = Arc::new(Mailbox::default());
+        let shared = Arc::new(Mutex::new(Shared {
+            binding_gen: 0,
+            bounds: Bounds::default(),
+            board: Board::default(),
+            rebound: false,
+            suspended: false,
+            detach: None,
+            purge: false,
+            budget: None,
+            text_mode: None,
+            media: Vec::new(),
+            exports: Vec::new(),
+        }));
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let worker_mailbox = mailbox.clone();
+        let worker_shared = shared.clone();
+        let thread = std::thread::Builder::new().name("ref-canvas-render".into()).spawn(move || {
+            let _com = video::ComGuard::new();
+            let mut gpu = match gpu::Gpu::new_for_renderer(Some(surface), renderer_id, Some(worker_mailbox.clone())) {
+                Ok(gpu) => { let _ = ready_tx.send(Ok(())); gpu }
+                Err(error) => {
+                    eprintln!("ref-canvas: failed to start Windows DX12 renderer: {error}");
+                    let _ = ready_tx.send(Err(error));
+                    return;
+                }
+            };
+            let mut scene = Scene::default();
+            let mut active_gen = 0u64;
+            let mut is_suspended = false;
+            let mut last_draw = Instant::now();
+            let mut last_report = Instant::now();
+            let mut released = false;
+            let mut active = false;
+            let mut retry = false;
+            loop {
+                let timeout = if is_suspended { None }
+                    else if active { Some(Duration::from_millis(if gpu.animating() { 8 } else { 16 })) }
+                    else if !released { Some(Duration::from_secs(1).saturating_sub(last_draw.elapsed())) } else { None };
+                let incoming = worker_mailbox.receive(timeout);
+                if matches!(incoming, Receive::Closed) { break; }
+                let (binding_gen, bounds, board, rebound, suspended, detach, purge, budget, text_mode, media_cmds, exports) = {
+                    let mut shared = worker_shared.lock().unwrap();
+                    (
+                        shared.binding_gen,
+                        shared.bounds,
+                        shared.board.clone(),
+                        std::mem::take(&mut shared.rebound),
+                        shared.suspended,
+                        shared.detach.take(),
+                        std::mem::take(&mut shared.purge),
+                        shared.budget.take(),
+                        shared.text_mode.take(),
+                        std::mem::take(&mut shared.media),
+                        std::mem::take(&mut shared.exports),
+                    )
+                };
+                if let Some(mode) = text_mode { gpu.set_text_mode(mode); }
+                for export in exports {
+                    let result = (|| {
+                        let mut scene = Scene::default();
+                        let frame = protocol::decode(&export.frame).map_err(|e| e.to_string())?;
+                        scene.apply(frame).map_err(|e| e.to_string())?;
+                        // Independent caches and bounds keep exports separate from the live canvas.
+                        let mut offscreen = gpu::Gpu::new(None)?;
+                        offscreen.set_text_mode(gpu.text_mode());
+                        offscreen.export(&scene, &export.board)
+                    })();
+                    (export.reply)(result);
+                }
+                if let Some(bytes) = budget { gpu.set_texture_budget(bytes); }
+                let mut changed = text_mode.is_some() || budget.is_some();
+                // Apply detach even when a rebind was queued before this wakeup.
+                match detach {
+                    Some(gpu::Detach::Park) => gpu.park(binding_gen),
+                    Some(gpu::Detach::Release) => gpu.suspend(binding_gen),
+                    None => {}
+                }
+                if suspended {
+                    if detach.is_some() {
+                        scene = Scene::default();
+                        active_gen = binding_gen;
+                        is_suspended = true;
+                        released = true;
+                        retry = false;
+                        active = false;
+                    }
+                    if purge { gpu.purge_images(); media::release_memory(); }
+                    if detach.is_some() || changed || purge {
+                        report(gpu.stats());
+                        last_report = Instant::now();
+                    }
+                    continue;
+                }
+                if rebound || is_suspended || active_gen != binding_gen {
+                    scene = Scene::default();
+                    gpu.rebind(&board);
+                    active_gen = binding_gen;
+                    is_suspended = false;
+                    retry = false;
+                    changed = true;
+                }
+                if let Receive::Packets(packets) = incoming {
+                    for packet in packets.into_iter().filter(|p| p.binding_gen == active_gen) {
+                        match protocol::decode(&packet.bytes).and_then(|frame| scene.apply(frame)) {
+                            Ok(()) => changed = true,
+                            Err(error) => eprintln!("Native canvas rejected a frame: {error}"),
+                        }
+                    }
+                }
+                let media_cmds: Vec<Media> = media_cmds
+                    .into_iter()
+                    .filter(|(g, _)| *g == active_gen)
+                    .map(|(_, m)| m)
+                    .collect();
+                gpu.set_media(media_cmds);
+                if purge { gpu.purge_images(); media::release_memory(); changed = true; }
+                changed |= gpu.set_bounds(bounds);
+                let (media_changed, progress) = gpu.update_media(&scene, &board, worker_mailbox.clone());
+                changed |= media_changed;
+                if !progress.is_empty() && worker_mailbox.binding_gen() == active_gen && !worker_mailbox.is_suspended() {
+                    for progress in progress {
+                        if progress.binding_gen == active_gen {
+                            media_report(progress);
+                        }
+                    }
+                }
+                // Waiting for media or a decode needs a tick, not a new frame on screen.
+                if changed || retry || gpu.animating() {
+                    let start = Instant::now();
+                    retry = gpu.draw(&scene);
+                    last_draw = Instant::now(); released = false;
+                    if last_report.elapsed() >= Duration::from_secs(1) {
+                        let mut stats = gpu.stats();
+                        stats.frame_ms = start.elapsed().as_secs_f64() * 1000.;
+                        stats.nodes = scene.nodes.len();
+                        eprintln!(
+                            "ref-canvas: stats frame_ms={:.2} nodes={} textures={} gpu_bytes={} decode_queue={}",
+                            stats.frame_ms, stats.nodes, stats.textures, stats.gpu_bytes, stats.decode_queue
+                        );
+                        report(stats);
+                        last_report = Instant::now();
+                    }
+                } else if !released && last_draw.elapsed() >= Duration::from_secs(1) {
+                    gpu.release_idle(); released = true;
+                }
+                active = retry || gpu.busy() || gpu.animating();
+            }
+            drop(gpu);
+            worker_mailbox.close();
+        }).map_err(|e| e.to_string())?;
+        match ready_rx.recv().map_err(|e| e.to_string())? {
+            Ok(()) => Ok(Self { renderer_id, mailbox, shared, thread: Some(thread) }),
+            Err(error) => { let _ = thread.join(); Err(error) }
+        }
+    }
+
+    pub fn binding_gen(&self) -> u64 { self.shared.lock().unwrap().binding_gen }
+
+    /// Atomically binds the renderer to a new board/session generation, dropping queued stale
+    /// frames, media commands and decode completions while keeping `render_image` exports intact.
+    pub fn rebind(&self, board: Board, bounds: Bounds) -> u64 {
+        // No frame to validate, so the rebind always commits.
+        self.bind(board, bounds, None).unwrap_or_else(|_| self.binding_gen())
+    }
+
+    /// Rebinds and queues `frame` as the first frame of the new generation in one wakeup, so the
+    /// render thread never presents an empty scene (black on an opaque DX12 swapchain) between tabs.
+    pub fn rebind_with_frame(&self, board: Board, bounds: Bounds, frame: Option<Vec<u8>>) -> Result<u64, String> {
+        self.bind(board, bounds, frame)
+    }
+
+    fn bind(&self, mut board: Board, bounds: Bounds, frame: Option<Vec<u8>>) -> Result<u64, String> {
+        let mut shared = self.shared.lock().unwrap();
+        let next = board.binding_gen.max(shared.binding_gen.saturating_add(1));
+        // The mailbox is advanced with the frame already queued: a rejected frame leaves the old
+        // binding untouched, so the window keeps showing the board it is actually bound to.
+        let next = match frame {
+            Some(bytes) => self.mailbox.rebind_with(next, bytes).map_err(|error| error.to_string())?,
+            None => self.mailbox.rebind(next),
+        };
+        board.binding_gen = next;
+        shared.binding_gen = next;
+        shared.board = board;
+        shared.bounds = bounds;
+        shared.rebound = true;
+        shared.suspended = false;
+        shared.media.clear();
+        media::rebind_renderer(self.renderer_id, next);
+        Ok(next)
+    }
+
+    /// Suspends live rendering for a hidden/minimized window, advancing `binding_gen`, draining
+    /// queued frames/media/decodes and purging GPU textures until the next `rebind`.
+    pub fn suspend(&self) -> u64 {
+        self.detach(gpu::Detach::Release)
+    }
+
+    /// Detaches the current tab and keeps its decoded images in this renderer's cache.
+    pub fn park(&self) -> u64 {
+        self.detach(gpu::Detach::Park)
+    }
+
+    fn detach(&self, detach: gpu::Detach) -> u64 {
+        let mut shared = self.shared.lock().unwrap();
+        let next = shared.binding_gen.saturating_add(1);
+        shared.binding_gen = next;
+        shared.board.binding_gen = next;
+        shared.suspended = true;
+        // A later park or rebind cannot undo a pending full suspend.
+        if shared.detach != Some(gpu::Detach::Release) {
+            shared.detach = Some(detach);
+        }
+        shared.media.clear();
+        self.mailbox.suspend(next);
+        media::rebind_renderer(self.renderer_id, next);
+        next
+    }
+
+    pub fn frame(&self, bytes: Vec<u8>) -> Result<(), String> { self.mailbox.send(bytes).map_err(|e| e.to_string()) }
+
+    pub fn frame_for(&self, binding_gen: u64, bytes: Vec<u8>) -> Result<bool, String> {
+        self.mailbox.send_for(binding_gen, bytes).map_err(|e| e.to_string())
+    }
+
+    /// Queues a complete export frame; the callback runs on the render thread.
+    pub fn render_image(&self, frame: Vec<u8>, reply: impl FnOnce(Result<RenderedImage, String>) + Send + 'static) {
+        let mut shared = self.shared.lock().unwrap();
+        let board = shared.board.clone();
+        shared.exports.push(Export { frame, board, reply: Box::new(reply) });
+        drop(shared);
+        self.mailbox.wake();
+    }
+
+    /// Queues a complete export frame for an explicit board, independent of the live binding.
+    pub fn render_image_for(&self, board: Board, frame: Vec<u8>, reply: impl FnOnce(Result<RenderedImage, String>) + Send + 'static) {
+        self.shared.lock().unwrap().exports.push(Export { frame, board, reply: Box::new(reply) });
+        self.mailbox.wake();
+    }
+
+    pub fn bounds(&self, bounds: Bounds) { self.shared.lock().unwrap().bounds = bounds; self.mailbox.wake(); }
+
+    pub fn board(&self, mut board: Board) {
+        let mut shared = self.shared.lock().unwrap();
+        if board.needs_rebind(&shared.board, shared.suspended) {
+            // A host that passes the default `binding_gen: 0` still gets a fresh generation when the
+            // root or board changed, so stale decodes and media from the old board are dropped and an
+            // in-flight decode from the old root cannot blacklist an image on the new one.
+            let next = board.binding_gen.max(shared.binding_gen.saturating_add(1));
+            let next = self.mailbox.rebind(next);
+            board.binding_gen = next;
+            shared.binding_gen = next;
+            shared.board = board;
+            shared.rebound = true;
+            shared.suspended = false;
+            shared.media.clear();
+            media::rebind_renderer(self.renderer_id, next);
+        } else {
+            board.binding_gen = shared.binding_gen;
+            shared.board = board;
+            self.mailbox.wake();
+        }
+    }
+
+    pub fn media(&self, media: Media) {
+        let mut shared = self.shared.lock().unwrap();
+        if !shared.suspended {
+            let binding_gen = shared.binding_gen;
+            shared.media.push((binding_gen, media));
+            self.mailbox.wake();
+        }
+    }
+
+    pub fn media_for(&self, binding_gen: u64, media: Media) -> bool {
+        let mut shared = self.shared.lock().unwrap();
+        if !shared.suspended && shared.binding_gen == binding_gen {
+            shared.media.push((binding_gen, media));
+            self.mailbox.wake();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Releases image textures and decoded memory; visible images reload on demand.
+    pub fn release_images(&self) { self.shared.lock().unwrap().purge = true; self.mailbox.wake(); }
+    /// Updates the GPU texture cache budget in bytes; excess off-screen textures are evicted immediately.
+    pub fn set_texture_budget(&self, bytes: u64) { self.shared.lock().unwrap().budget = Some(bytes); self.mailbox.wake(); }
+    /// Switches canvas text rendering mode (ignored when `MIREF_TEXT` is set).
+    pub fn set_text_mode(&self, mode: TextMode) { self.shared.lock().unwrap().text_mode = Some(mode); self.mailbox.wake(); }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        self.mailbox.close();
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
+}

@@ -1,0 +1,110 @@
+{
+  "id": "pages",
+  "widget": {
+    "type": "row",
+    "gap": 0.0
+  },
+  "children": [
+    {
+      "id": "pages:sheet",
+      "widget": {
+        "type": "popover",
+        "trigger": {
+          "id": "pages:chip",
+          "widget": {
+            "type": "actionButton",
+            "label": "Concept BG",
+            "icon": "chevron-down.svg",
+            "shortcut": null,
+            "kind": "surface",
+            "disabled": false
+          },
+          "children": []
+        },
+        "open": false
+      },
+      "children": [
+        {
+          "id": "pages:sheet:title",
+          "widget": {
+            "type": "text",
+            "text": "Pages",
+            "tone": "muted"
+          },
+          "children": []
+        },
+        {
+          "id": "pages:list",
+          "widget": {
+            "type": "menu"
+          },
+          "children": [
+            {
+              "id": "pages:go:page-1",
+              "widget": {
+                "type": "button",
+                "label": "Concept BG",
+                "icon": "tool-page.svg",
+                "shortcut": null,
+                "selected": true,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "pages:go:page-2",
+              "widget": {
+                "type": "button",
+                "label": "Symbols",
+                "icon": "tool-page.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "pages:go:page-3",
+              "widget": {
+                "type": "button",
+                "label": "UI & HUD",
+                "icon": "tool-page.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "pages:sheet:sep",
+              "widget": {
+                "type": "divider"
+              },
+              "children": []
+            },
+            {
+              "id": "pages:add",
+              "widget": {
+                "type": "button",
+                "label": "Add page",
+                "icon": "plus.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+# x y premultiplied R G B A (device pixels), or x scan-start scan-end expected first ink y.
+# 16 ppem: unoverlapped letter, CBDT's red and translucent green over the letter,
+# and the sbix glyph's four asymmetric texels.
+both 12 14 13 77 51 102
+field 10 17 110 46 31 163
+raster 10 17 102 0 0 102
+field 11 17 10 102 43 133
+raster 11 17 6 78 28 102
+both 38 21 102 0 0 102
+both 39 21 0 40 2 51
+both 38 22 0 0 0 0
+both 39 22 2 6 102 102
+baseline 38 16 24 21
+# 32 ppem: the large strike has different bearings and a single row of dark art.
+field 18 50 12 54 43 163
+raster 18 50 4 8 12 102
+both 76 51 4 8 12 102
+baseline 76 47 56 51
+# 64 ppem: the large strike is scaled 2x. Its one row filters into the gutter.
+field 29 96 12 60 45 148
+raster 29 96 6 25 22 102
+both 144 98 3 6 9 77
+baseline 144 94 106 98
+# Unsupported COLR v1 glyphs: one empty base, one drawable base outline.
+both 58 15 0 0 0 0
+both 70 15 51 51 13 102

@@ -1,0 +1,4575 @@
+//! Board sessions and document exchange through the shell's transport port.
+use crate::i18n::{tr, trf};
+use crate::{access, doc::Board, keep, net, Core, Effect};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Persisted LAN settings, using Studio's `studio-sync.json` board map.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BoardSyncConfig {
+    /// Automatically host this board on the LAN.
+    pub lan: bool,
+    /// Optional relay preference retained for the transport adapter.
+    pub relay_url: String,
+}
+
+#[derive(Default)]
+pub(crate) struct Session {
+    pub(crate) peers: BTreeMap<String, net::PeerUser>,
+    pub(crate) presence: BTreeMap<String, net::Presence>,
+    pub(crate) progress: BTreeMap<String, (u64, u64)>,
+    sent: Vec<u8>,
+    /// Version vector last known to have been confirmed by at least one peer (persisted in `boards/<id>/synced-version.bin`).
+    synced: Option<Vec<u8>>,
+    /// Version vector last moved by a remote import or confirmed by a peer (`boards/<id>/remote-version.bin`).
+    /// Never advanced on local send, so a demotion/removal after `DocHello` still knows whether local edits went unaccepted.
+    remote_synced: Option<Vec<u8>>,
+    /// Latest document version vector reported by each connected peer via `DocHello`.
+    peer_versions: BTreeMap<String, Vec<u8>>,
+    pub(crate) have: BTreeSet<String>,
+    pub(crate) want: BTreeSet<String>,
+    /// Wanted on-screen blobs last sent with `PrioritizeBlobs`.
+    prioritized: Vec<String>,
+}
+
+/// A planned D8 probe: since, the link's `k=`, the link's ticket node.
+type KeepProbe = (u64, Option<[u8; 16]>, Option<String>);
+
+/// Active transport sessions, peer identities, versions and blob progress.
+#[derive(Default)]
+pub struct State {
+    pub(crate) ticket: String,
+    /// Per-board dial tickets reported by `net::In::Started { board, .. }`.
+    pub(crate) tickets: BTreeMap<String, String>,
+    pub(crate) sessions: BTreeMap<String, Session>,
+    /// Locally added blobs on shared boards awaiting peer download confirmation (`boards/<id>/pending-blobs.json`).
+    pub(crate) pending_blobs: BTreeMap<String, BTreeSet<String>>,
+    /// Blobs already confirmed on at least one peer (`BlobServed`, peer `Have`, or `BlobReady`) so re-pasting them
+    /// never re-arms `"Sending N images…"`.
+    pub(crate) confirmed_blobs: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) join_link: String,
+    pub(crate) toasts: crate::panels::toasts::State,
+    pub(crate) import_media: crate::panels::import_media::State,
+    pub(crate) import_progress: Option<crate::panels::import_progress::Progress>,
+    pub(crate) auto_host_failed: BTreeSet<String>,
+    pub(crate) local_cursor: Option<[f64; 2]>,
+    pub(crate) local_drag_rect: Option<[f64; 4]>,
+    pub(crate) following: Option<String>,
+    pub(crate) started_relay: Option<String>,
+    /// Per-board relay URL last requested via `net::Out::Start { board, .. }`.
+    pub(crate) started_relays: BTreeMap<String, Option<String>>,
+    pub(crate) relay_draft: Option<String>,
+    pub(crate) relay_error: String,
+    pub(crate) last_error: String,
+    /// Per-board transport errors reported by `net::In::BoardError { board, .. }`.
+    pub(crate) board_errors: BTreeMap<String, String>,
+    /// D8 probe waiting for a ticket peer answer, by board.
+    keep_probe: BTreeMap<String, KeepProbe>,
+    /// Boards probed at the keeper in this session (once per board).
+    keep_probed: BTreeSet<String>,
+    pub(crate) firewall_blocked: bool,
+    pub(crate) started: bool,
+    /// Synced / remote markers ([0] / [1]) of imports whose board file is not saved yet (keeper catch-up, a
+    /// board locked by another machine): read before the files, written with the board file (`doc_saved`).
+    unsaved_versions: std::cell::RefCell<BTreeMap<String, [Option<Vec<u8>>; 2]>>,
+}
+
+pub(crate) fn valid_board_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The Internet relay setting used when no relay URL is configured. A paid n0 key selects the
+/// authenticated n0 map, while builds without it retain the existing relay override or public map.
+pub const DEFAULT_RELAY: &str = select_default_relay(option_env!("MIREF_N0_API_KEY"), option_env!("MIREF_DEFAULT_RELAY"));
+
+const fn nonblank_build_value(value: Option<&str>) -> Option<&str> {
+    match value {
+        Some(value) if !value.trim_ascii().is_empty() => Some(value.trim_ascii()),
+        _ => None,
+    }
+}
+
+const fn select_default_relay<'a>(api_key: Option<&str>, default_relay: Option<&'a str>) -> &'a str {
+    match (nonblank_build_value(api_key), nonblank_build_value(default_relay)) {
+        (None, Some(relay)) => relay,
+        _ => "n0",
+    }
+}
+
+/// Optional board keeper (`"<node id>@<relay url>"`) injected by an official build.
+/// Public source builds leave this unset so a user must configure or receive a keeper address.
+pub const DEFAULT_KEEPER: Option<&str> = nonblank_build_value(option_env!("MIREF_DEFAULT_KEEPER"));
+
+/// The keeper to use when none was set: `MIREF_KEEPER`, else the one saved from a link, else the one a
+/// trusted keep record names, else the build-time [`DEFAULT_KEEPER`].
+pub(crate) fn default_keeper(core: &Core) -> Option<String> {
+    std::env::var("MIREF_KEEPER").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+        .or_else(|| keep::link_keeper(core))
+        .or_else(|| keep::record_keeper(core))
+        .or_else(|| DEFAULT_KEEPER.map(str::to_owned))
+}
+
+/// Web address every board link points at; the page hands the link to the installed app.
+pub const LINK_BASE: &str = "https://miref.e18.us/b/";
+
+/// Create a board link. The fragment never reaches the web server.
+pub fn make_link(board: &str, peer: Option<&str>) -> String {
+    match peer {
+        Some(peer) => format!("{LINK_BASE}{board}#t={peer}"),
+        None => format!("{LINK_BASE}{board}"),
+    }
+}
+
+/// Create a guest link: anyone holding it may join with the link's permission.
+pub fn make_grant_link(board: &str, peer: &str, link: &str, secret: &str) -> String {
+    make_kept_grant_link(board, peer, link, secret, None)
+}
+
+/// [`make_grant_link`] with the keep id (`&k=`) of a kept board, so the link opens while every member is offline.
+pub fn make_kept_grant_link(board: &str, peer: &str, link: &str, secret: &str, keep: Option<[u8; 16]>) -> String {
+    let base = format!("{LINK_BASE}{board}#t={peer}&l={link}&s={secret}");
+    match keep {
+        Some(k) => format!("{base}&k={}", ref_keep::encode_hex(&k)),
+        None => base,
+    }
+}
+
+/// A parsed board link: board id, inviter ticket, a guest grant (link id, secret), and the keeper parts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardLink {
+    pub board: String,
+    pub peer: Option<String>,
+    pub grant: Option<(String, String)>,
+    /// Keep id of a kept board (`k=`, 32 hex).
+    pub keep: Option<[u8; 16]>,
+    /// Test keeper address (`keeper=<node>@<relay>`), read only for dev links.
+    pub keeper: Option<String>,
+}
+
+#[cfg(all(not(debug_assertions), feature = "dev-links"))]
+compile_error!("feature `dev-links` must not be enabled in release builds");
+
+#[cfg(debug_assertions)]
+static DEV_LINKS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(cfg!(feature = "dev-links"));
+
+/// Local testing (debug builds only): accept `http(s)://localhost|127.0.0.1|[::1]/b/…` links
+/// and loopback `http://` relays from tickets. Release builds always keep https-only real hosts.
+pub fn set_dev_links(on: bool) {
+    #[cfg(debug_assertions)]
+    DEV_LINKS.store(on, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(debug_assertions))]
+    let _ = on;
+}
+
+/// Whether local testing origins and loopback `http://` ticket relays are allowed.
+/// Always `false` in release builds.
+pub fn dev_links() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        DEV_LINKS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+/// Parse a board link in the web form or the older `miref://board/<id>?peer=` form.
+pub fn parse_board_link(link: &str) -> Result<BoardLink> {
+    parse_board_link_in(link, dev_links())
+}
+
+/// Verify `<loopback>[:port]` authority at the start of `rest` (after scheme `://`) and return the tail.
+fn loopback_tail(rest: &str) -> Option<&str> {
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (auth, tail) = rest.split_at(end);
+    let (host, port) = match auth.strip_prefix('[') {
+        Some(v6) => {
+            let (h, after) = v6.split_once(']')?;
+            match after {
+                "" => (h, None),
+                s => (h, Some(s.strip_prefix(':')?)),
+            }
+        }
+        None => match auth.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (auth, None),
+        },
+    };
+    let port_ok = match port {
+        None => true,
+        Some(p) => !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()),
+    };
+    let loopback = ["localhost", "127.0.0.1", "::1"].iter().any(|h| host.eq_ignore_ascii_case(h));
+    (loopback && port_ok).then_some(tail)
+}
+
+/// `http(s)://<loopback>[:port]/b/` prefix stripped, for local web viewer and host tests.
+fn strip_local_origin(link: &str) -> Option<&str> {
+    let rest = link.strip_prefix("http://").or_else(|| link.strip_prefix("https://"))?;
+    loopback_tail(rest)?.strip_prefix("/b/")
+}
+
+fn parse_board_link_in(link: &str, dev: bool) -> Result<BoardLink> {
+    let link = link.trim();
+    let rest = ["https://miref.e18.us/b/", "http://miref.e18.us/b/", "miref://b/", "miref://board/"].iter()
+        .find_map(|p| link.strip_prefix(p))
+        .or_else(|| if dev { strip_local_origin(link) } else { None })
+        .context("not a miref board link")?;
+    let cut = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (id, params) = (rest[..cut].trim_end_matches('/'), rest.get(cut + 1..).unwrap_or(""));
+    ensure!(valid_board_id(id), "bad board id in link");
+    let get = |key: &str| params.split(['&', '#', '?']).find_map(|p| p.strip_prefix(key))
+        .filter(|v| !v.is_empty() && v.len() <= 4096).map(str::to_owned);
+    let peer = get("t=").or_else(|| get("peer="));
+    let grant = get("l=").zip(get("s="))
+        .filter(|(l, s)| [l, s].iter().all(|v| v.len() <= 128 && v.bytes().all(|b| b.is_ascii_alphanumeric())));
+    let keep = get("k=").and_then(|k| ref_keep::decode_hex_exact::<16>(&k.to_ascii_lowercase()).ok());
+    let keeper = if dev { get("keeper=").filter(|k| k.split_once('@').is_some_and(|(n, r)| !n.is_empty() && !r.is_empty())) } else { None };
+    Ok(BoardLink { board: id.into(), peer, grant, keep, keeper })
+}
+
+/// Parse a board link into its board id and inviter ticket.
+pub fn parse_link(link: &str) -> Result<(String, Option<String>)> {
+    let parsed = parse_board_link(link)?;
+    Ok((parsed.board, parsed.peer))
+}
+
+pub(crate) fn peer_node(peer: &str) -> Option<String> {
+    let peer = peer.trim();
+    // EndpointAddr's postcard representation starts with the raw 32-byte public key.
+    // PublicKey serializes as a fixed array for binary serializers (no length prefix).
+    if peer.len() > 64 {
+        if peer.len() > 4096 || !peer.len().is_multiple_of(2) || !peer.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+    }
+    let node = if peer.len() == 52 || peer.len() == 64 { peer } else { peer.get(..64)? };
+    // Check a real curve point rather than trusting a ticket's arbitrary leading bytes.
+    if node.len() == 64 {
+        let bytes: Option<Vec<_>> = (0..64).step_by(2)
+            .map(|i| u8::from_str_radix(node.get(i..i + 2)?, 16).ok()).collect();
+        let bytes: [u8; 32] = bytes?.try_into().ok()?;
+        ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok()?;
+        Some(node.to_lowercase())
+    } else {
+        // Base32 ids are accepted by the transport; normalize so the pinned owner matches its events.
+        let mut bytes = Vec::new();
+        let (mut acc, mut bits) = (0u32, 0u32);
+        for b in node.bytes() {
+            let v = match b.to_ascii_uppercase() {
+                b'A'..=b'Z' => b.to_ascii_uppercase() - b'A', b'2'..=b'7' => b - b'2' + 26, _ => return None,
+            };
+            acc = (acc << 5) | u32::from(v);
+            bits += 5;
+            if bits >= 8 { bits -= 8; bytes.push((acc >> bits) as u8); }
+            acc &= (1 << bits) - 1;
+        }
+        if acc != 0 { return None; }
+        let bytes: [u8; 32] = bytes.try_into().ok()?;
+        ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok()?;
+        Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    }
+}
+
+fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<usize> {
+    let mut out = 0usize;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let b = *bytes.get(*pos)?;
+        *pos += 1;
+        out |= usize::from(b & 0x7f).checked_shl(shift)?;
+        if b & 0x80 == 0 { return Some(out); }
+        shift += 7;
+    }
+    None
+}
+
+/// Extract a relay URL embedded in a hex-encoded postcard `EndpointAddr` ticket, if present.
+pub fn peer_ticket_relay(peer: &str) -> Option<String> {
+    let peer = peer.trim();
+    if peer.len() <= 64 || peer.len() > 4096 || !peer.len().is_multiple_of(2) { return None; }
+    let bytes: Option<Vec<u8>> = (0..peer.len()).step_by(2)
+        .map(|i| u8::from_str_radix(peer.get(i..i + 2)?, 16).ok()).collect();
+    let bytes = bytes?;
+    let mut pos = 32;
+    let count = read_varint(&bytes, &mut pos)?;
+    if count == 0 { return None; }
+    // `BTreeSet<TransportAddr>` sorts `TransportAddr::Relay` (variant 0) before `Ip` (1) and `Custom` (2).
+    if read_varint(&bytes, &mut pos)? != 0 { return None; }
+    let len = read_varint(&bytes, &mut pos)?;
+    let url = std::str::from_utf8(bytes.get(pos..pos.checked_add(len)?)?).ok()?;
+    validate_relay_url(url).ok().filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("n0"))
+}
+
+/// Read the board's LAN configuration while ignoring obsolete settings.
+pub fn config(core: &Core, board: &str) -> BoardSyncConfig {
+    core.store.read("studio-sync.json").and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| serde_json::from_value(v.get("boards")?.get(board)?.clone()).ok()).unwrap_or_default()
+}
+
+/// Persist one board's LAN configuration, preserving Studio's other settings and recents.
+pub fn set_config(core: &Core, board: &str, config: &BoardSyncConfig) -> Result<()> {
+    ensure!(valid_board_id(board), "Invalid board id");
+    let mut settings = core.store.read("studio-sync.json")
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let object = settings.as_object_mut().context("Invalid sync settings")?;
+    let boards = object.entry("boards").or_insert_with(|| serde_json::json!({}));
+    boards.as_object_mut().context("Invalid board settings")?.insert(board.into(), serde_json::to_value(config)?);
+    core.store.write("studio-sync.json", &serde_json::to_vec(&settings)?)?;
+    Ok(())
+}
+
+pub(crate) fn local_peer_user(core: &Core) -> net::PeerUser {
+    let color = core.user_color();
+    // Presence, cursors and comment authors all come from this one name, so a guest never shows up
+    // as "Me" on someone else's screen (see `identity`).
+    let name = crate::identity::author_name(core);
+    core.auth
+        .user
+        .as_ref()
+        .map(|u| net::PeerUser {
+            name: name.clone(),
+            email: u.email.clone(),
+            color: color.clone(),
+            picture: u.picture.clone(),
+        })
+        .or_else(|| {
+            core.board_id
+                .as_deref()
+                .and_then(|board| access::device_peer_user(core, board))
+                .map(|mut u| {
+                    u.name = name.clone();
+                    u.color = color.clone();
+                    u
+                })
+        })
+        .unwrap_or_else(|| net::PeerUser {
+            name,
+            color,
+            ..Default::default()
+        })
+}
+
+/// Push updated local profile settings (`displayName` / `userColor`) to an active transport.
+pub(crate) fn update_user(core: &Core) -> Vec<Effect> {
+    if !core.sync.started {
+        return Vec::new();
+    }
+    vec![Effect::Net(net::Out::UpdateUser { user: local_peer_user(core) })]
+}
+
+/// Validate a custom relay URL for cross-network sync; empty string clears the override.
+pub fn validate_relay_url(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().count() > 512 {
+        return Err(tr("Relay URL is too long (maximum 512 characters).").into_owned());
+    }
+    if trimmed.eq_ignore_ascii_case("n0") {
+        return Ok("n0".into());
+    }
+    // Accept iroh's FQDN relay URLs whose hostname ends with a single dot (e.g. `https://relay.example.com./`).
+    let normalized = strip_fqdn_dot(trimmed);
+    let _ = crate::media::validate_http_url(normalized.as_deref().unwrap_or(trimmed)).map_err(|_| {
+        tr("Enter a valid https:// or http:// relay URL, or leave blank for default.").into_owned()
+    })?;
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err(tr("Relay URL cannot include query parameters or fragments.").into_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn strip_fqdn_dot(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    let scheme_len = if lower.starts_with("https://") { 8 } else if lower.starts_with("http://") { 7 } else { return None };
+    let rest = &url[scheme_len..];
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (auth, tail) = rest.split_at(auth_end);
+    if auth.starts_with('[') { return None; }
+    let (host, port) = auth.split_once(':').map_or((auth, ""), |(h, p)| (h, p));
+    let host_no_dot = host.strip_suffix('.')?;
+    if host_no_dot.ends_with('.') { return None; }
+    let port_part = if port.is_empty() { String::new() } else { format!(":{port}") };
+    Some(format!("{}{}{}{}", &url[..scheme_len], host_no_dot, port_part, tail))
+}
+
+/// Whether global sync settings enable Internet relay connections.
+pub fn internet_mode(core: &Core) -> bool {
+    matches!(core.settings.get("syncConnection"), Some(crate::settings::Value::Text(v)) if v == "internet")
+}
+
+/// Global custom relay URL configured in Settings → Advanced (empty = default public relays in Internet mode).
+pub fn configured_relay_url(core: &Core) -> &str {
+    match core.settings.get("syncRelayUrl") {
+        Some(crate::settings::Value::Text(url)) => url.trim(),
+        _ => "",
+    }
+}
+
+/// Resolved relay URL for `board`, combining per-board override and global Connection / Relay URL settings.
+pub fn effective_relay(core: &Core, board: Option<&str>) -> Option<String> {
+    effective_relay_with_default(core, board, DEFAULT_RELAY)
+}
+
+fn effective_relay_with_default(core: &Core, board: Option<&str>, build_default: &str) -> Option<String> {
+    let per_board = board.map(|id| config(core, id).relay_url).unwrap_or_default();
+    let per_board = per_board.trim();
+    if !per_board.is_empty() {
+        return Some(per_board.to_owned());
+    }
+    if internet_mode(core) {
+        let custom = configured_relay_url(core);
+        Some(if custom.is_empty() { build_default.into() } else { custom.to_owned() })
+    } else {
+        None
+    }
+}
+
+/// Whether `board` currently uses an internet relay rather than LAN-only sync.
+pub fn uses_relay(core: &Core, board: Option<&str>) -> bool {
+    effective_relay(core, board).is_some()
+}
+
+/// Dial ticket reported for `board` (falling back to the open board's legacy ticket field).
+/// Strips any embedded relay URL when `board` is configured for LAN-only sync.
+pub fn ticket_for<'a>(core: &'a Core, board: &str) -> Option<&'a str> {
+    let raw = core.sync
+        .tickets
+        .get(board)
+        .filter(|t| !t.is_empty())
+        .map(String::as_str)
+        .or_else(|| {
+            (core.board_id.as_deref() == Some(board) && !core.sync.ticket.is_empty())
+                .then_some(core.sync.ticket.as_str())
+        })?;
+    if !uses_relay(core, Some(board)) && peer_ticket_relay(raw).is_some() {
+        raw.trim().get(..64)
+    } else {
+        Some(raw)
+    }
+}
+
+fn scrub_ticket_for_board(core: &Core, board: &str, ticket: &str) -> String {
+    if !uses_relay(core, Some(board)) && peer_ticket_relay(ticket).is_some() {
+        core.device.node_id()
+    } else {
+        ticket.to_owned()
+    }
+}
+
+fn scrub_lan_ticket(core: &mut Core, board: &str) {
+    if uses_relay(core, Some(board)) {
+        return;
+    }
+    let node = core.device.node_id();
+    if let Some(ticket) = core.sync.tickets.get_mut(board)
+        && peer_ticket_relay(ticket).is_some()
+    {
+        *ticket = node.clone();
+    }
+    if core.board_id.as_deref() == Some(board) && peer_ticket_relay(&core.sync.ticket).is_some() {
+        core.sync.ticket = node;
+    }
+}
+
+/// Board-scoped transport error currently recorded for `board`, if any.
+pub fn board_error<'a>(core: &'a Core, board: &str) -> Option<&'a str> {
+    core.sync
+        .board_errors
+        .get(board)
+        .filter(|e| !e.is_empty())
+        .map(String::as_str)
+        .or_else(|| {
+            (core.board_id.as_deref() == Some(board) && !core.sync.last_error.is_empty())
+                .then_some(core.sync.last_error.as_str())
+        })
+}
+
+pub(crate) fn board_started(core: &Core, board: &str) -> bool {
+    core.sync.started_relays.contains_key(board)
+        || (core.sync.started && core.sync.started_relays.is_empty())
+}
+
+fn sync_active_board_views(core: &mut Core, board: &str) {
+    core.sync.ticket = core.sync
+        .tickets
+        .get(board)
+        .filter(|t| !t.is_empty())
+        .map(|t| scrub_ticket_for_board(core, board, t))
+        .unwrap_or_default();
+    core.sync.last_error = core.sync.board_errors.get(board).cloned().unwrap_or_default();
+    core.sync.started_relay = core.sync.started_relays.get(board).cloned().flatten();
+}
+
+fn start_for(core: &mut Core, board: Option<&str>) -> Vec<Effect> {
+    start_for_inner(core, board, false)
+}
+
+fn start_for_inner(core: &mut Core, board: Option<&str>, restart_keeper: bool) -> Vec<Effect> {
+    let relay_url = effective_relay(core, board);
+    let board_id = board.map(str::to_owned).or_else(|| core.board_id.clone()).unwrap_or_default();
+    let already_same = if !board_id.is_empty() {
+        core.sync.started_relays.get(&board_id) == Some(&relay_url)
+    } else {
+        core.sync.started && core.sync.started_relay == relay_url
+    };
+    if already_same {
+        return vec![];
+    }
+    let was_started = core.sync.started;
+    let restarting = if !board_id.is_empty() {
+        core.sync.started_relays.contains_key(&board_id)
+    } else {
+        was_started
+    };
+    let has_other_boards = !board_id.is_empty()
+        && core.sync.started_relays.keys().any(|b| b != &board_id);
+    core.sync.started = true;
+    if !board_id.is_empty() {
+        core.sync.started_relays.insert(board_id.clone(), relay_url.clone());
+        core.sync.board_errors.remove(&board_id);
+        if restarting {
+            core.sync.tickets.remove(&board_id);
+        }
+        if core.board_id.as_deref() == Some(board_id.as_str()) {
+            core.sync.started_relay = relay_url.clone();
+            core.sync.last_error.clear();
+            if restarting {
+                core.sync.ticket.clear();
+            }
+        }
+    } else {
+        core.sync.started_relay = relay_url.clone();
+        core.sync.last_error.clear();
+        if restarting {
+            core.sync.ticket.clear();
+        }
+    }
+    let user = local_peer_user(core);
+    let mut effects = vec![Effect::Net(net::Out::Start { board: board_id.clone(), user, relay_url })];
+    if keep::keeper(core).is_none()
+        && let Some(addr) = default_keeper(core)
+    {
+        effects.extend(keep::set_keeper(core, Some(addr)));
+    } else if let Some(addr) = keep::keeper(core) {
+        effects.push(Effect::Net(net::Out::Keeper { addr: Some(addr.to_owned()) }));
+    }
+    // A fresh endpoint knows no keeper boards yet. When starting an additional board on an
+    // already-live transport, leave sibling boards' keeper state untouched (the caller opens
+    // `board_id` via `keep_open`). When restarting one board while siblings stay live, close
+    // and reopen only `board_id` if kept rather than resetting sibling boards in `keep.run`.
+    if !was_started || board_id.is_empty() {
+        effects.extend(keep::restarted(core));
+    } else if restart_keeper || restarting {
+        if has_other_boards && keep::is_kept(core, &board_id) {
+            let closed = keep::close(core, &board_id);
+            if !closed.is_empty() {
+                effects.extend(closed);
+                effects.extend(keep::open(core, &board_id, None, None));
+            }
+        } else if !has_other_boards {
+            effects.extend(keep::restarted(core));
+        }
+    }
+    effects
+}
+
+/// Apply changes to global `syncConnection` or `syncRelayUrl` immediately on active sessions.
+pub(crate) fn on_sync_settings_changed(core: &mut Core) -> Vec<Effect> {
+    let mut effects = restart_for_settings(core);
+    let known: Vec<String> = core.sync.tickets.keys().cloned().chain(core.board_id.clone()).collect();
+    for board in known {
+        scrub_lan_ticket(core, &board);
+    }
+    effects.extend(keep::gate_changed(core));
+    effects
+}
+
+fn restart_for_settings(core: &mut Core) -> Vec<Effect> {
+    if !core.sync.started && core.sync.sessions.is_empty() && core.sync.started_relays.is_empty() {
+        return Vec::new();
+    }
+    let mut boards: Vec<String> = core.sync.sessions.keys().cloned().collect();
+    if boards.is_empty()
+        && let Some(active) = core.board_id.clone()
+    {
+        boards.push(active);
+    }
+    let mut effects = Vec::new();
+    for board in boards {
+        let desired = effective_relay(core, Some(&board));
+        if core.sync.started_relays.get(&board) == Some(&desired) {
+            continue;
+        }
+        core.sync.started_relays.remove(&board);
+        core.sync.tickets.remove(&board);
+        core.sync.board_errors.remove(&board);
+        if core.board_id.as_deref() == Some(board.as_str()) {
+            core.sync.started_relay = None;
+            core.sync.last_error.clear();
+            core.sync.ticket.clear();
+            core.sync.following = None;
+        }
+        if let Some(session) = core.sync.sessions.get_mut(&board) {
+            session.peers.clear();
+            session.presence.clear();
+            session.progress.clear();
+            session.peer_versions.clear();
+            session.have.clear();
+            session.want.clear();
+        }
+        effects.extend(start_for_inner(core, Some(&board), true));
+        if core.sync.sessions.contains_key(&board) {
+            let version = if core.board_id.as_deref() == Some(board.as_str()) {
+                core.board.as_ref().map(Board::version).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            effects.push(access::allow(core, &board));
+            effects.push(Effect::Net(net::Out::Join {
+                board: board.clone(),
+                version,
+                peers: access::dial_peers(core, &board),
+            }));
+            effects.extend(blobs(core, &board));
+        }
+    }
+    effects
+}
+
+fn restart_board_transport(core: &mut Core, board: &str) -> Vec<Effect> {
+    core.sync.started_relays.remove(board);
+    core.sync.tickets.remove(board);
+    core.sync.board_errors.remove(board);
+    if core.board_id.as_deref() == Some(board) {
+        core.sync.started_relay = None;
+        core.sync.last_error.clear();
+        core.sync.ticket.clear();
+        core.sync.following = None;
+    }
+    if let Some(session) = core.sync.sessions.get_mut(board) {
+        session.peers.clear();
+        session.presence.clear();
+        session.progress.clear();
+        session.peer_versions.clear();
+        session.have.clear();
+        session.want.clear();
+    }
+    let version = if core.board_id.as_deref() == Some(board) {
+        core.board.as_ref().map(Board::version).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut effects = start_for_inner(core, Some(board), true);
+    effects.push(access::allow(core, board));
+    effects.push(Effect::Net(net::Out::Join {
+        board: board.into(),
+        version,
+        peers: access::dial_peers(core, board),
+    }));
+    effects.extend(blobs(core, board));
+    effects.push(Effect::View);
+    effects
+}
+
+/// Retry starting the sync transport for `board` using its saved relay configuration.
+pub fn retry_connect(core: &mut Core, board: &str) -> Vec<Effect> {
+    core.sync.board_errors.remove(board);
+    if core.board_id.as_deref() == Some(board) {
+        core.sync.last_error.clear();
+    }
+    core.sync.auto_host_failed.remove(board);
+    if core.sync.sessions.contains_key(board) {
+        return restart_board_transport(core, board);
+    }
+    if core.board_id.as_deref() == Some(board) && core.board.is_some() {
+        return host(core, board);
+    }
+    Vec::new()
+}
+
+/// Validate, save, and apply a custom relay URL for `board`, restarting active sync if needed.
+pub fn set_relay_url(core: &mut Core, board: &str, raw: &str) -> Vec<Effect> {
+    let clean = match validate_relay_url(raw) {
+        Ok(url) => url,
+        Err(message) => {
+            core.sync.relay_draft = Some(raw.chars().take(512).collect());
+            core.sync.relay_error = message;
+            return vec![Effect::View];
+        }
+    };
+    core.sync.relay_draft = None;
+    core.sync.relay_error.clear();
+    core.sync.board_errors.remove(board);
+    if core.board_id.as_deref() == Some(board) {
+        core.sync.last_error.clear();
+    }
+    let mut cfg = config(core, board);
+    cfg.relay_url = clean.clone();
+    if let Err(error) = set_config(core, board, &cfg) {
+        return vec![Effect::Error(error.to_string()), Effect::View];
+    }
+    let desired = effective_relay(core, Some(board));
+    let mut effects = if core.sync.sessions.contains_key(board)
+        && core.sync.started_relays.get(board) != Some(&desired)
+    {
+        restart_board_transport(core, board)
+    } else {
+        scrub_lan_ticket(core, board);
+        vec![Effect::View]
+    };
+    effects.extend(keep::gate_changed(core));
+    effects
+}
+
+/// Host the open board, using a valid stored access record when present or requesting Google sign-in.
+pub fn host(core: &mut Core, board: &str) -> Vec<Effect> {
+    if !valid_board_id(board) || core.board_id.as_deref() != Some(board) || core.board.is_none() {
+        return vec![Effect::Error(tr("Open a library board before sharing it.").into_owned())];
+    }
+    if access::record(core, board).is_none() {
+        // A guest not admitted yet (say it only reached the board through the keeper) opens its link again.
+        if let Some(link) = access::join_link(core, board) {
+            return open_link(core, &link);
+        }
+        if keep::holds(core, board) {
+            return vec![Effect::Error(tr("Ask the board owner for a new invite link.").into_owned())];
+        }
+    }
+    let has_access = access::has_device_access(core, board);
+    if !has_access && access::record(core, board).is_none() && core.access.token.is_none() {
+        core.access.resume_host = Some(board.into());
+        core.access.resume_link = None;
+        return access::require_token(core);
+    }
+    let result = (|| -> Result<Vec<Effect>> {
+        let access_effects = access::prepare_host(core, board)?;
+        let version = core.board.as_ref().context("No board open")?.version();
+        let mut cfg = config(core, board);
+        cfg.lan = true;
+        set_config(core, board, &cfg)?;
+        core.sync.auto_host_failed.remove(board);
+        core.auth.error.clear();
+        core.auth.error_dismissed = false;
+        core.auth.retry = None;
+        let prev_synced = read_synced_version(core, board);
+        let prev_remote = read_remote_version(core, board);
+        let write_synced = prev_synced.is_none();
+        let write_remote = if prev_remote.is_none() {
+            Some(prev_synced.clone().unwrap_or_else(|| version.clone()))
+        } else {
+            None
+        };
+        let was_live = core.sync.sessions.contains_key(board);
+        if !was_live {
+            core.sync.started_relays.remove(board);
+            core.sync.tickets.remove(board);
+            if core.board_id.as_deref() == Some(board) {
+                core.sync.ticket.clear();
+                core.sync.started_relay = None;
+            }
+        }
+        {
+            let session = core.sync.sessions.entry(board.into()).or_default();
+            if let Some(synced) = prev_synced {
+                session.sent = synced.clone();
+                session.synced = Some(synced);
+            } else {
+                session.sent = version.clone();
+                session.synced = Some(version.clone());
+            }
+            if let Some(remote) = prev_remote {
+                session.remote_synced = Some(remote);
+            } else if let Some(initial) = &write_remote {
+                session.remote_synced = Some(initial.clone());
+            }
+        }
+        if write_synced {
+            write_synced_version(core, board, &version);
+        }
+        if let Some(initial) = write_remote {
+            write_remote_version(core, board, &initial);
+        }
+        load_pending_uploads(core, board);
+        let mut effects = start_for(core, Some(board));
+        effects.extend(access_effects);
+        effects.push(Effect::Net(net::Out::Join {
+            board: board.into(),
+            version,
+            peers: access::dial_peers(core, board),
+        }));
+        effects.extend(keep_open(core, board, None, None));
+        effects.extend(blobs(core, board));
+        effects.push(Effect::View);
+        Ok(effects)
+    })();
+    result.unwrap_or_else(|e| vec![Effect::Error(e.to_string())])
+}
+
+/// Open a kept board at the keeper, or plan the D8 probe (spec 8.6) for a board not known to be kept: it runs from
+/// [`tick`] when no peer answered within `KEEP_PROBE_WAIT_MS`, once per board and session.
+fn keep_open(core: &mut Core, board: &str, hint: Option<[u8; 16]>, ticket_node: Option<String>) -> Vec<Effect> {
+    if keep::is_kept(core, board) || keep::pending_off(core, board).is_some() {
+        return keep::open(core, board, None, None);
+    }
+    // A link with `k=` says the board is kept: open it at the keeper now, next to the ticket peer, instead of
+    // after `KEEP_PROBE_WAIT_MS` with nobody answering (a kept board is opened at once on every later join too).
+    if hint.is_some() && !core.sync.keep_probed.contains(board) && keep::keeper(core).is_some()
+        && keep::allowed(core, board)
+    {
+        core.sync.keep_probe.remove(board);
+        core.sync.keep_probed.insert(board.into());
+        return keep::open(core, board, hint, ticket_node.as_deref());
+    }
+    if !core.sync.keep_probed.contains(board) {
+        let now = core.device.now_ms();
+        let probe = core.sync.keep_probe.entry(board.into()).or_insert((now, None, None));
+        probe.1 = hint.or(probe.1);
+        probe.2 = ticket_node.or(probe.2.take());
+    }
+    Vec::new()
+}
+
+/// A peer of `board` answered: no probe needed.
+fn keep_answered(core: &mut Core, board: &str) {
+    core.sync.keep_probe.remove(board);
+}
+
+/// The D8 probes that are due. Never while the Internet gate is closed (they wait for it).
+fn keep_probe_tick(core: &mut Core) -> Vec<Effect> {
+    if core.sync.keep_probe.is_empty() { return Vec::new(); }
+    let now = core.device.now_ms();
+    let due: Vec<String> = core.sync.keep_probe.iter()
+        .filter(|(_, (since, _, _))| now.saturating_sub(*since) >= keep::KEEP_PROBE_WAIT_MS)
+        .map(|(b, _)| b.clone()).collect();
+    let mut effects = Vec::new();
+    for board in due {
+        let answered = core.sync.sessions.get(&board).is_some_and(|s| !s.peers.is_empty());
+        if answered || keep::is_kept(core, &board) || !core.sync.sessions.contains_key(&board) {
+            core.sync.keep_probe.remove(&board);
+            continue;
+        }
+        if keep::keeper(core).is_none() || !keep::allowed(core, &board) { continue; }
+        let Some((_, hint, node)) = core.sync.keep_probe.remove(&board) else { continue };
+        core.sync.keep_probed.insert(board.clone());
+        effects.extend(keep::open(core, &board, hint, node.as_deref()));
+    }
+    effects
+}
+
+pub(crate) fn refresh_join(core: &mut Core, board: &str) -> Vec<Effect> {
+    if !core.sync.sessions.contains_key(board) { return vec![]; }
+    let version = if core.board_id.as_deref() == Some(board) {
+        core.board.as_ref().map(Board::version).unwrap_or_default()
+    } else { vec![] };
+    vec![Effect::Net(net::Out::Join { board: board.into(), version, peers: access::dial_peers(core, board) })]
+}
+
+/// Leave a session and disable its automatic LAN setting.
+pub fn leave(core: &mut Core, board: &str) -> Vec<Effect> {
+    core.sync.sessions.remove(board);
+    core.sync.started_relays.remove(board);
+    core.sync.tickets.remove(board);
+    core.sync.board_errors.remove(board);
+    core.sync.keep_probe.remove(board);
+    core.sync.confirmed_blobs.remove(board);
+    core.sync.auto_host_failed.remove(board);
+    core.access.pending.remove(board);
+    access::drop_peer_ticket(core, board);
+    if core.sync.started_relays.is_empty() && core.sync.sessions.is_empty() {
+        core.sync.started = false;
+        core.sync.started_relay = None;
+    }
+    if core.board_id.as_deref() == Some(board) {
+        core.sync.following = None;
+        core.sync.last_error.clear();
+        core.sync.ticket.clear();
+    }
+    core.access.auto_open.remove(board);
+    if matches!(&core.auth.retry, Some(crate::auth::RetryAction::Host(b)) if b == board) {
+        core.auth.retry = None;
+        core.auth.error.clear();
+    }
+    let mut cfg = config(core, board);
+    cfg.lan = false;
+    let mut effects = vec![Effect::Net(net::Out::Leave { board: board.into() }), Effect::View];
+    effects.extend(keep::close(core, board));
+    if let Err(error) = set_config(core, board, &cfg) { effects.push(Effect::Error(error.to_string())); }
+    effects
+}
+
+pub(crate) fn build_presence(core: &Core) -> net::Presence {
+    let zoom = core.camera.zoom.max(1e-6);
+    let a = core.camera.to_world([core.viewport[0], core.viewport[1]]);
+    let b = core.camera.to_world([core.viewport[0] + core.viewport[2], core.viewport[1] + core.viewport[3]]);
+    let top_left = [a[0].min(b[0]), a[1].min(b[1])];
+    net::Presence {
+        cursor: core.sync.local_cursor,
+        drag_rect: core.sync.local_drag_rect,
+        selection: core.selection.clone(),
+        viewport: [top_left[0], top_left[1], core.viewport[2] / zoom, core.viewport[3] / zoom],
+    }
+}
+
+pub(crate) fn presence_effect(core: &Core) -> Option<Effect> {
+    if core.waiting_for_access() || core.board.is_none() {
+        return None;
+    }
+    let id = core.board_id.as_deref()?;
+    if !board_started(core, id) || !core.sync.sessions.contains_key(id) {
+        return None;
+    }
+    Some(Effect::Net(net::Out::Presence { board: id.into(), presence: build_presence(core) }))
+}
+
+/// Stop following a teammate; returns `true` when follow mode was active.
+pub fn stop_following(core: &mut Core) -> bool {
+    core.sync.following.take().is_some()
+}
+
+fn follow_camera(core: &mut Core, board: &str, node: &str) -> bool {
+    if crate::modes::camera_locked(core) || core.modes.slideshow.is_some() || core.waiting_for_access() {
+        return false;
+    }
+    if core.viewport[2] <= 0.0 || core.viewport[3] <= 0.0 {
+        return false;
+    }
+    let Some(presence) = core.sync.sessions.get(board).and_then(|s| s.presence.get(node)).cloned() else {
+        return false;
+    };
+    let [vx, vy, vw, vh] = presence.viewport;
+    let flip_x = core.camera.flip_x;
+    let target = if vx.is_finite() && vy.is_finite() && vw.is_finite() && vh.is_finite() && vw > 1.0 && vh > 1.0 {
+        let zoom = (core.viewport[2] / vw)
+            .min(core.viewport[3] / vh)
+            .clamp(crate::camera::ZOOM_MIN, crate::camera::ZOOM_MAX);
+        let cx = vx + vw / 2.0;
+        let cy = vy + vh / 2.0;
+        let vc = core.viewport_center();
+        let sx = if flip_x { -zoom } else { zoom };
+        crate::camera::Camera { x: vc[0] - cx * sx, y: vc[1] - cy * zoom, zoom, flip_x }
+    } else if let Some([cx, cy]) = presence.cursor.filter(|p| p[0].is_finite() && p[1].is_finite()) {
+        let zoom = core.camera.zoom;
+        let vc = core.viewport_center();
+        let sx = if flip_x { -zoom } else { zoom };
+        crate::camera::Camera { x: vc[0] - cx * sx, y: vc[1] - cy * zoom, zoom, flip_x }
+    } else if !presence.selection.is_empty()
+        && let Some(doc) = core.board.as_ref()
+    {
+        let items: Vec<_> = presence
+            .selection
+            .iter()
+            .filter_map(|id| doc.get(id))
+            .filter(|item| core.modes.shows(item))
+            .collect();
+        let Some(ext) = crate::camera::extent(&items) else { return false };
+        crate::camera::Camera::fit_flipped(ext, core.viewport, flip_x)
+    } else {
+        return false;
+    };
+    if target != core.camera {
+        core.camera = target;
+        true
+    } else {
+        false
+    }
+}
+
+/// Click a peer avatar: jump to their viewport/cursor and toggle live follow mode.
+pub fn jump_or_follow(core: &mut Core, node: &str) -> Vec<Effect> {
+    if core.modes.slideshow.is_some() || core.waiting_for_access() {
+        return Vec::new();
+    }
+    if core.sync.following.as_deref() == Some(node) {
+        core.sync.following = None;
+        return vec![Effect::View];
+    }
+    if crate::modes::camera_locked(core) {
+        return vec![Effect::Notice(tr("Unlock the canvas to follow a teammate.").into_owned()), Effect::View];
+    }
+    let Some(board) = core.board_id.clone() else { return Vec::new() };
+    let exists = core.sync.sessions.get(&board).is_some_and(|s| s.peers.contains_key(node));
+    if !exists {
+        return Vec::new();
+    }
+    core.sync.following = Some(node.to_owned());
+    let moved = follow_camera(core, &board, node);
+    let mut effects = vec![Effect::View];
+    if moved && let Some(presence) = presence_effect(core) {
+        effects.push(presence);
+    }
+    effects
+}
+
+/// Flush local updates and announce the current view, without echoing imported remote operations.
+pub fn tick(core: &mut Core) -> Vec<Effect> {
+    let mut effects = crate::panels::toasts::tick(core);
+    effects.extend(crate::panels::import_progress::tick(core));
+    // Catch-up entries whose last one did not come: import them before the keep state is saved.
+    for entry in keep::take_held(core) {
+        match import_kept(core, entry) {
+            Ok(fx) => effects.extend(fx),
+            Err(error) => effects.push(Effect::Error(format!("{error:#}"))),
+        }
+    }
+    effects.extend(keep::tick(core));
+    effects.extend(keep_probe_tick(core));
+    effects.extend(access::tick_pending(core));
+    if core.access.pending.keys().any(|id| Some(id.as_str()) != core.board_id.as_deref()) {
+        effects.push(Effect::View);
+    }
+    let Some(id) = core.board_id.clone() else { return effects; };
+    if !core.sync.sessions.contains_key(&id) {
+        if config(core, &id).lan
+            && !core.sync.auto_host_failed.contains(&id)
+            && !core.auth.busy
+            && (access::has_device_access(core, &id) || core.auth.user.is_some())
+        {
+            effects.extend(host(core, &id));
+        }
+        return effects;
+    }
+    if !board_started(core, &id) {
+        if access::waiting_text(core, &id).is_some() { effects.push(Effect::View); }
+        return effects;
+    }
+    let Some(board) = core.board.as_ref() else {
+        if access::waiting_text(core, &id).is_some() { effects.push(Effect::View); }
+        return effects;
+    };
+    let version = board.version();
+    if core.caps.edit
+        && !core.access.pending.contains_key(&id)
+        && access::can_write(core, &id, &core.device.node_id())
+    {
+        let send_since = {
+            let session = core.sync.sessions.get(&id).unwrap();
+            if !same_version(&session.sent, &version) {
+                Some(session.sent.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(since) = send_since {
+            match core.board.as_ref().unwrap().updates_since(&since) {
+                Ok(bytes) => {
+                    let session = core.sync.sessions.get_mut(&id).unwrap();
+                    session.sent = version.clone();
+                    effects.push(Effect::Net(net::Out::Doc { board: id.clone(), to: None, bytes }));
+                }
+                Err(error) => {
+                    if let Some(session) = core.sync.sessions.get_mut(&id) {
+                        session.sent = version.clone();
+                    }
+                    effects.push(Effect::Error(error.to_string()));
+                }
+            }
+        }
+    } else {
+        // A viewer must never flush local edits after a later promotion, while preserving
+        // any persisted unsent-edits marker until the access discard rule runs.
+        let session = core.sync.sessions.get_mut(&id).unwrap();
+        if session.synced.as_deref().is_none_or(|s| same_version(s, &version)) {
+            session.sent = version;
+        }
+    }
+    effects.push(Effect::Net(net::Out::Presence { board: id.clone(), presence: build_presence(core) }));
+    effects.extend(blobs(core, &id));
+    if access::waiting_text(core, &id).is_some() { effects.push(Effect::View); }
+    effects
+}
+
+/// Waiting devices, viewers, and boards locked by another machine cannot change the board.
+pub fn read_only(core: &Core) -> bool {
+    if core.library.locked_by.is_some() {
+        return true;
+    }
+    let Some(board) = core.board_id.as_deref() else { return false; };
+    if !core.sync.sessions.contains_key(board) { return false; }
+    if core.access.pending.contains_key(board) {
+        // A first-time guest of an edit link may edit the copy it opened from the keeper (spec 8.2).
+        return keep::link_role(core, board) != Some(access::Role::Editor);
+    }
+    !access::can_write(core, board, &core.device.node_id())
+}
+
+/// Join a Studio share link, pinning the owner's key before accepting a record or document.
+pub fn open_link(core: &mut Core, link: &str) -> Vec<Effect> {
+    open_link_in(core, link, dev_links())
+}
+
+fn open_link_in(core: &mut Core, link: &str, dev: bool) -> Vec<Effect> {
+    let result = (|| -> Result<Vec<Effect>> {
+        let BoardLink { board: id, peer, grant, keep: keep_hint, keeper } = parse_board_link_in(link, dev)?;
+        let current = access::record(core, &id);
+        let me = core.device.node_id();
+        let role = current.as_ref().and_then(|r| access::role_of(r, &me));
+        let admitted = role.is_some();
+        let recovering = core.access.recovery_key.as_ref().is_some_and(|(b, _)| *b == id);
+        // A guest not admitted yet opened the board with no link (say the web page `/b/<board>`): its saved link.
+        if !admitted && peer.is_none() && grant.is_none() && !recovering
+            && let Some(saved) = access::join_link(core, &id).filter(|l| l != link)
+        {
+            return Ok(open_link_in(core, &saved, dev));
+        }
+        if !admitted && grant.is_none() && !recovering && core.access.token.is_none() {
+            core.access.resume_link = Some(link.into());
+            core.access.resume_host = None;
+            return Ok(access::require_token(core));
+        }
+        let owner = current.as_ref().map(|r| r.body.owner_node.clone())
+            .or_else(|| peer.as_deref().and_then(peer_node)).context(tr("Ask the board owner for a new invite link."))?;
+        ensure!(admitted || owner != me, "{}", tr("This board has no access list on this device."));
+        let mut effects = Vec::new();
+        if core.board_id.as_deref() != Some(&id) {
+            if core.store.read(&format!("boards/{id}/doc.loro")).is_some() {
+                effects.extend(crate::library::open(core, &id));
+            } else {
+                effects.extend(crate::library::close_board(core));
+                core.board = None;
+                core.selection.clear();
+                core.board_id = Some(id.clone());
+                crate::library::reset_state_keeping_session(core);
+                effects.push(Effect::BoardChanged);
+            }
+            sync_active_board_views(core, &id);
+        }
+        if !admitted {
+            if grant.is_some() {
+                access::save_join_link(core, &id, link);
+            }
+            core.access.pending.insert(id.clone(), access::Pending {
+                owner, since: core.device.now_ms(), asked_at: None, approval_confirmed: false, retried: false, grant,
+            });
+            core.selection.clear();
+            core.popover = None;
+            core.dialog = Some(crate::ui::Panel::Share);
+        }
+        core.access.notice.remove(&id);
+        load_pending_uploads(core, &id);
+        let mut version = core.board.as_ref().map(Board::version).unwrap_or_default();
+        let prev_synced = read_synced_version(core, &id);
+        let prev_remote = read_remote_version(core, &id);
+        let has_board = core.board.is_some();
+        let write_synced = has_board && prev_synced.is_none();
+        let write_remote = if has_board && prev_remote.is_none() {
+            Some(prev_synced.clone().unwrap_or_else(|| version.clone()))
+        } else {
+            None
+        };
+        let was_live = core.sync.sessions.contains_key(&id);
+        if !was_live {
+            core.sync.started_relays.remove(&id);
+            core.sync.tickets.remove(&id);
+            if core.board_id.as_deref() == Some(id.as_str()) {
+                core.sync.ticket.clear();
+                core.sync.started_relay = None;
+            }
+        }
+        {
+            let session = core.sync.sessions.entry(id.clone()).or_default();
+            if has_board {
+                if let Some(synced) = prev_synced {
+                    session.sent = synced.clone();
+                    session.synced = Some(synced);
+                } else {
+                    session.sent = version.clone();
+                    session.synced = Some(version.clone());
+                }
+                if let Some(remote) = prev_remote {
+                    session.remote_synced = Some(remote);
+                } else if let Some(initial) = &write_remote {
+                    session.remote_synced = Some(initial.clone());
+                }
+            } else {
+                session.sent.clear();
+                session.synced = None;
+                session.remote_synced = None;
+            }
+        }
+        if write_synced {
+            write_synced_version(core, &id, &version);
+        }
+        if let Some(initial) = write_remote {
+            write_remote_version(core, &id, &initial);
+        }
+        if admitted && !access::can_write(core, &id, &core.device.node_id()) && unsent_changes_for(core, &id) {
+            effects.extend(discard_unsent_for_viewer_inner(core, &id, false, true));
+            version.clear();
+        }
+        let members = access::dial_nodes(core, &id);
+        let peer = peer.filter(|ticket| {
+            !admitted || peer_node(ticket).is_some_and(|node| members.contains(&node))
+        });
+        // A later relaunch with no link rejoins through these addresses (see `access::dial_peers`),
+        // saved only once a signed record admits this device and lists the ticket's node. A bare node id
+        // (say a replayed `.join` link) carries no address and must not replace a held ticket.
+        if let Some(ticket) = peer.as_deref()
+            && ticket.trim().len() > 64
+            && peer_node(ticket).is_some_and(|node| node != me)
+        {
+            access::offer_peer_ticket(core, &id, ticket);
+        }
+        let mut cfg = config(core, &id);
+        cfg.lan = true;
+        // A fresh ticket from an inviter can replace or clear a guest's saved board relay.
+        if role != Some(access::Role::Owner) && let Some(ticket) = peer.as_deref() {
+            match peer_ticket_relay(ticket) {
+                Some(url) if ticket_relay_allowed(&url, dev) => {
+                    cfg.relay_url = if is_n0_ticket_relay(&url) { "n0".into() } else { url };
+                }
+                None => cfg.relay_url.clear(),
+                Some(_) => {}
+            }
+        }
+        set_config(core, &id, &cfg)?;
+        let mut transport = start_for(core, Some(&id));
+        transport.append(&mut effects);
+        effects = transport;
+        if let Some(addr) = keeper {
+            effects.extend(keep::set_link_keeper(core, addr));
+        }
+        effects.push(access::allow(core, &id));
+        let mut peers: Vec<String> = peer.iter().cloned().collect();
+        let ticket_node = peer.as_deref().and_then(peer_node);
+        for node in members {
+            if ticket_node.as_deref() != Some(node.as_str()) && !peers.contains(&node) {
+                peers.push(node);
+            }
+        }
+        effects.push(Effect::Net(net::Out::Join { board: id.clone(), version, peers }));
+        effects.extend(keep_open(core, &id, keep_hint, ticket_node));
+        effects.push(Effect::View);
+        Ok(effects)
+    })();
+    result.unwrap_or_else(|e| vec![Effect::Error(e.to_string())])
+}
+
+/// Relays from a ticket: https only, plus loopback plain http (e.g. `iroh-relay --dev`) when testing locally.
+fn ticket_relay_allowed(url: &str, dev: bool) -> bool {
+    let url = url.to_ascii_lowercase();
+    url.starts_with("https://")
+        || (dev && url.strip_prefix("http://").and_then(loopback_tail).is_some())
+}
+
+/// The ticket has already passed relay URL validation, so its authority has no userinfo.
+fn is_n0_ticket_relay(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else { return false };
+    let host = rest.split(['/', ':']).next().unwrap_or_default();
+    host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase().ends_with(".relay.n0.iroh.link")
+}
+
+fn authorized(core: &Core, board: &str, node: &str) -> bool {
+    core.sync.sessions.contains_key(board) && !core.access.pending.contains_key(board)
+        && access::record(core, board).is_some_and(|r| {
+            access::role_of(&r, node).is_some()
+                && access::role_of(&r, &core.device.node_id()).is_some()
+        })
+}
+
+/// Handle transport events; peers never acquire write access through their announced identity.
+pub fn on_net(core: &mut Core, incoming: net::In) -> Vec<Effect> {
+    let result = on_net_inner(core, incoming);
+    result.unwrap_or_else(|error| vec![Effect::Error(error.to_string())])
+}
+
+fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
+    match incoming {
+        net::In::Started { board, node, ticket } => {
+            ensure!(node == core.device.node_id(), "Transport device key does not match core device key");
+            if !board.is_empty() {
+                let known = core.sync.started_relays.contains_key(&board)
+                    || core.sync.sessions.contains_key(&board)
+                    || core.board_id.as_deref() == Some(board.as_str());
+                if !known {
+                    return Ok(vec![]);
+                }
+                // Never leak an internet relay URL into a LAN-only board's ticket/share link.
+                let clean_ticket = if !uses_relay(core, Some(&board)) && peer_ticket_relay(&ticket).is_some() {
+                    node
+                } else {
+                    ticket
+                };
+                core.sync.tickets.insert(board.clone(), clean_ticket.clone());
+                core.sync.board_errors.remove(&board);
+                if core.board_id.as_deref() == Some(board.as_str()) {
+                    core.sync.ticket = clean_ticket;
+                    core.sync.last_error.clear();
+                }
+            } else {
+                let clean_ticket = if let Some(active) = core.board_id.as_deref()
+                    && !uses_relay(core, Some(active))
+                    && peer_ticket_relay(&ticket).is_some()
+                {
+                    node
+                } else {
+                    ticket
+                };
+                if let Some(active) = core.board_id.clone() {
+                    core.sync.tickets.insert(active.clone(), clean_ticket.clone());
+                    core.sync.board_errors.remove(&active);
+                }
+                core.sync.ticket = clean_ticket;
+                core.sync.last_error.clear();
+            }
+            Ok(vec![Effect::View])
+        }
+        net::In::FirewallBlocked(blocked) => {
+            if core.sync.firewall_blocked != blocked {
+                core.sync.firewall_blocked = blocked;
+                Ok(vec![Effect::View])
+            } else {
+                Ok(vec![])
+            }
+        }
+        net::In::BoardError { board, message } => {
+            core.sync.auto_host_failed.insert(board.clone());
+            core.sync.sessions.remove(&board);
+            core.sync.started_relays.remove(&board);
+            core.sync.tickets.remove(&board);
+            core.sync.keep_probe.remove(&board);
+            core.sync.board_errors.insert(board.clone(), message.clone());
+            if core.sync.started_relays.is_empty() && core.sync.sessions.is_empty() {
+                core.sync.started = false;
+                core.sync.started_relay = None;
+            }
+            if core.board_id.as_deref() == Some(board.as_str()) {
+                core.sync.following = None;
+                core.sync.ticket.clear();
+                core.sync.last_error = message.clone();
+                crate::panels::toasts::push_error(core, tr("LAN sync error"), message.clone());
+                Ok(vec![Effect::Error(message), Effect::View])
+            } else {
+                Ok(vec![Effect::View])
+            }
+        }
+        net::In::Error(error) => {
+            for board_id in core.sync.sessions.keys() {
+                core.sync.auto_host_failed.insert(board_id.clone());
+            }
+            if let Some(board_id) = &core.board_id {
+                core.sync.auto_host_failed.insert(board_id.clone());
+            }
+            core.sync.sessions.clear();
+            core.sync.started_relays.clear();
+            core.sync.tickets.clear();
+            core.sync.board_errors.clear();
+            core.sync.keep_probe.clear();
+            core.sync.following = None;
+            core.sync.ticket.clear();
+            core.sync.started = false;
+            core.sync.started_relay = None;
+            core.sync.last_error = error.clone();
+            crate::panels::toasts::push_error(core, tr("LAN sync error"), error.clone());
+            Ok(vec![Effect::Error(error), Effect::View])
+        }
+        net::In::Access { board, node, bytes } => {
+            if !core.sync.sessions.contains_key(&board) { return Ok(vec![]); }
+            let effects = access::on_message(core, &board, &node, &bytes);
+            access::confirm_peer_ticket(core, &board);
+            effects
+        }
+        net::In::PeerSeen { board, node } => {
+            if !core.sync.sessions.contains_key(&board) { return Ok(vec![]); }
+            keep_answered(core, &board);
+            let mut effects = access::peer_seen(core, &board, &node);
+            if !effects.is_empty() && core.access.pending.contains_key(&board) {
+                effects.push(Effect::View);
+            }
+            Ok(effects)
+        }
+        net::In::PeerUp { board, node, user: announced } => {
+            if !authorized(core, &board, &node) { return Ok(vec![]); }
+            let record = access::record(core, &board).context("no access record")?;
+            // Guests from a guest link are admitted too; they have a name but no account.
+            let (recorded, email, picture) = access::identity(&record, &node).context("unknown peer")?;
+            // A peer's own announcement is the same identity its comments carry. Old builds
+            // announce the placeholder "Me"/"You" for unsigned guests; those keep the admitted name.
+            let announced_name = announced.name.trim();
+            let name = if announced_name.is_empty() || crate::identity::is_self_alias(announced_name) {
+                recorded
+            } else {
+                announced_name.to_owned()
+            };
+            let color = if crate::theme::parse_hex_rgba(&announced.color).is_some() {
+                announced.color
+            } else {
+                "#2458d3".into()
+            };
+            let user = net::PeerUser { name, email, picture: picture.clone(), color };
+            let Some(session) = core.sync.sessions.get_mut(&board) else { return Ok(vec![]) };
+            session.peers.insert(node.clone(), user);
+            keep_answered(core, &board);
+            let mut effects = access::peer_seen(core, &board, &node);
+            core.queue_avatar_fetch(&picture, &mut effects);
+            // Spec 6.4: a peer that connects learns the keep record.
+            effects.extend(keep::share_record(core, &board));
+            effects.push(Effect::View);
+            Ok(effects)
+        }
+        net::In::PeerDown { board, node } => {
+            access::peer_down(core, &board, &node);
+            if let Some(session) = core.sync.sessions.get_mut(&board) {
+                session.peers.remove(&node);
+                session.presence.remove(&node);
+                session.peer_versions.remove(&node);
+                if session.peers.is_empty()
+                    && let Some(synced) = session.synced.clone()
+                {
+                    session.sent = synced;
+                }
+            }
+            if core.board_id.as_deref() == Some(&board) && core.sync.following.as_deref() == Some(&node) {
+                core.sync.following = None;
+            }
+            Ok(vec![Effect::View])
+        }
+        net::In::DocHello { board, node, version } => {
+            if !authorized(core, &board, &node) { return Ok(vec![]); }
+            let prev_peer_ver = core
+                .sync
+                .sessions
+                .get_mut(&board)
+                .and_then(|s| s.peer_versions.insert(node.clone(), version.clone()));
+            let loaded_board = if core.board_id.as_deref() == Some(&board) {
+                None
+            } else {
+                core.store.read(&format!("boards/{board}/doc.loro"))
+                    .map(|bytes| Board::from_snapshot(&bytes, core.seed)).transpose()?
+            };
+            let target = if core.board_id.as_deref() == Some(&board) {
+                core.board.as_ref()
+            } else {
+                loaded_board.as_ref()
+            };
+            let cur_version = target.map(Board::version);
+            let peer_matches = cur_version.as_deref().is_some_and(|cur| same_version(&version, cur));
+            let should_send = !peer_matches && (version.is_empty() || prev_peer_ver.is_none());
+            // The reply to this peer is computed first: it is the step that can fail, and nothing may be marked
+            // sent before it succeeds.
+            let reply = match target {
+                Some(b) if should_send => Some(b.updates_since(&version)?),
+                _ => None,
+            };
+            let mut effects = Vec::new();
+            // Local edits nobody has been sent yet go to everybody: the reply reaches only this peer, and `sent`
+            // is advanced to the current version below (with several peers the others would never get them).
+            if core.board_id.as_deref() == Some(&board)
+                && core.caps.edit
+                && access::can_write(core, &board, &core.device.node_id())
+                && let (Some(b), Some(session)) = (core.board.as_ref(), core.sync.sessions.get_mut(&board))
+                && !same_version(&session.sent, &b.version())
+            {
+                let bytes = b.updates_since(&session.sent)?;
+                session.sent = b.version();
+                effects.push(Effect::Net(net::Out::Doc { board: board.clone(), to: None, bytes }));
+            }
+            if let Some(bytes) = reply {
+                effects.push(Effect::Net(net::Out::Doc { board: board.clone(), to: Some(node), bytes }));
+            }
+            if let Some(cur) = cur_version {
+                if peer_matches {
+                    let was_unsent = unsent_changes_for(core, &board);
+                    if let Some(session) = core.sync.sessions.get_mut(&board) {
+                        session.sent = cur.clone();
+                        session.synced = Some(cur.clone());
+                        session.remote_synced = Some(cur.clone());
+                    }
+                    write_synced_version(core, &board, &cur);
+                    write_remote_version(core, &board, &cur);
+                    if was_unsent {
+                        effects.push(Effect::View);
+                    }
+                } else if should_send
+                    && core.caps.edit
+                    && access::can_write(core, &board, &core.device.node_id())
+                    && let Some(session) = core.sync.sessions.get_mut(&board)
+                {
+                    session.sent = cur;
+                }
+            }
+            effects.extend(blobs(core, &board));
+            Ok(effects)
+        }
+        net::In::DocUpdate { board, node, bytes } => {
+            if !authorized(core, &board, &node) || !access::can_write(core, &board, &node) { return Ok(vec![]); }
+            apply_update(core, &board, &node, &bytes)
+        }
+        net::In::Presence { board, node, presence } => {
+            if authorized(core, &board, &node) {
+                core.sync.sessions.get_mut(&board).unwrap().presence.insert(node.clone(), presence);
+                if core.board_id.as_deref() == Some(&board)
+                    && core.sync.following.as_deref() == Some(node.as_str())
+                {
+                    follow_camera(core, &board, &node);
+                }
+                Ok(vec![Effect::View])
+            } else { Ok(vec![]) }
+        }
+        net::In::BlobProgress { board, hash, done, total } => {
+            if let Some(session) = core.sync.sessions.get_mut(&board) && session.want.contains(&hash) {
+                session.progress.insert(hash, (done.min(total), total));
+            }
+            Ok(vec![Effect::View])
+        }
+        net::In::BlobReady { board, hash } => {
+            if let Some(session) = core.sync.sessions.get_mut(&board) {
+                session.progress.remove(&hash);
+                session.want.remove(&hash);
+            }
+            confirm_pending_upload(core, &board, &hash);
+            let is_open = core.board_id.as_deref() == Some(&board);
+            if is_open {
+                core.invalidate_adjust_histogram(&hash);
+            }
+            let mut effects = blobs(core, &board);
+            effects.push(Effect::View);
+            if is_open { effects.push(Effect::BoardChanged); }
+            Ok(effects)
+        }
+        net::In::BlobServed { board, hash, node: _ } => {
+            if confirm_pending_upload(core, &board, &hash) {
+                Ok(vec![Effect::View])
+            } else {
+                Ok(vec![])
+            }
+        }
+        // Keeper events: nothing from here reaches the access store (spec section 18).
+        incoming @ (net::In::KeeperUp { .. } | net::In::KeeperDown { .. } | net::In::KeeperFrame { .. }
+        | net::In::KeepRecord { .. } | net::In::KeptBlob { .. }) => {
+            // A keeper Ack can clear "Not synced yet" or change the keep status (spec 12): redraw when it does.
+            let shown = |core: &Core| {
+                (status_note(core), core.board_id.as_deref().map(|b| keep::status(core, b)))
+            };
+            let before = shown(core);
+            // An image that went up (or was refused) changes the image counts of the Share dialog.
+            let image_done = matches!(&incoming, net::In::KeptBlob { board, .. } if core.board_id.as_deref() == Some(board));
+            if let net::In::KeptBlob { board, hash, ok: true, .. } = &incoming {
+                confirm_pending_upload(core, board, hash);
+            }
+            let outcome = keep::on_net(core, incoming);
+            let mut effects = outcome.effects;
+            for entry in outcome.accepted {
+                effects.extend(import_kept(core, entry)?);
+            }
+            if (image_done || shown(core) != before) && !effects.contains(&Effect::View) {
+                effects.push(Effect::View);
+            }
+            Ok(effects)
+        }
+    }
+}
+
+/// Order-independent equality for encoded Loro version vectors.
+pub fn same_version(a: &[u8], b: &[u8]) -> bool {
+    ref_editor::versions_equal(a, b).unwrap_or(false)
+}
+
+/// True only when both version vectors decode and represent different versions.
+/// Undecodable vectors are treated as not-unsent so a decode failure never triggers a false discard.
+fn versions_differ(a: &[u8], b: &[u8]) -> bool {
+    matches!(ref_editor::versions_equal(a, b), Some(false))
+}
+
+fn synced_version_path(board: &str) -> String {
+    format!("boards/{board}/synced-version.bin")
+}
+
+/// A marker not written yet, else none (`unsaved_versions`).
+fn unsaved_version(core: &Core, board: &str, which: usize) -> Option<Vec<u8>> {
+    core.sync.unsaved_versions.borrow().get(board).and_then(|v| v[which].clone())
+}
+
+/// Forget a marker not written yet (the file is written or cleared).
+fn drop_unsaved_version(core: &Core, board: &str, which: usize) {
+    let mut all = core.sync.unsaved_versions.borrow_mut();
+    if let Some(v) = all.get_mut(board) {
+        v[which] = None;
+        if v.iter().all(Option::is_none) {
+            all.remove(board);
+        }
+    }
+}
+
+/// The board file was written (`library::persist`): write the markers of the imports it holds.
+pub(crate) fn doc_saved(core: &Core, board: &str) {
+    let Some([synced, remote]) = core.sync.unsaved_versions.borrow_mut().remove(board) else { return };
+    if let Some(v) = synced {
+        write_synced_version(core, board, &v);
+    }
+    if let Some(v) = remote {
+        write_remote_version(core, board, &v);
+    }
+}
+
+fn read_synced_version(core: &Core, board: &str) -> Option<Vec<u8>> {
+    if !valid_board_id(board) {
+        return None;
+    }
+    if let Some(v) = unsaved_version(core, board, 0) {
+        return Some(v);
+    }
+    let path = synced_version_path(board);
+    let bytes = core.store.read(&path)?;
+    if ref_editor::is_valid_version(&bytes) {
+        Some(bytes)
+    } else {
+        let _ = core.store.remove(&path);
+        None
+    }
+}
+
+fn write_synced_version(core: &Core, board: &str, version: &[u8]) {
+    drop_unsaved_version(core, board, 0);
+    if valid_board_id(board) {
+        let _ = core.store.write(&synced_version_path(board), version);
+    }
+}
+
+pub(crate) fn clear_synced_version(core: &Core, board: &str) {
+    drop_unsaved_version(core, board, 0);
+    if valid_board_id(board) {
+        let _ = core.store.remove(&synced_version_path(board));
+    }
+}
+
+fn remote_version_path(board: &str) -> String {
+    format!("boards/{board}/remote-version.bin")
+}
+
+fn read_remote_version(core: &Core, board: &str) -> Option<Vec<u8>> {
+    if !valid_board_id(board) {
+        return None;
+    }
+    if let Some(v) = unsaved_version(core, board, 1) {
+        return Some(v);
+    }
+    let path = remote_version_path(board);
+    let bytes = core.store.read(&path)?;
+    if ref_editor::is_valid_version(&bytes) {
+        Some(bytes)
+    } else {
+        let _ = core.store.remove(&path);
+        None
+    }
+}
+
+fn write_remote_version(core: &Core, board: &str, version: &[u8]) {
+    drop_unsaved_version(core, board, 1);
+    if valid_board_id(board) {
+        let _ = core.store.write(&remote_version_path(board), version);
+    }
+}
+
+pub(crate) fn clear_remote_version(core: &Core, board: &str) {
+    drop_unsaved_version(core, board, 1);
+    if valid_board_id(board) {
+        let _ = core.store.remove(&remote_version_path(board));
+    }
+}
+
+fn pending_blobs_path(board: &str) -> String {
+    format!("boards/{board}/pending-blobs.json")
+}
+
+fn read_pending_uploads(core: &Core, board: &str) -> BTreeSet<String> {
+    if !valid_board_id(board) {
+        return BTreeSet::new();
+    }
+    core.store
+        .read(&pending_blobs_path(board))
+        .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+        .map(|list| list.into_iter().filter(|h| crate::library::valid_blob_hash(h)).collect())
+        .unwrap_or_default()
+}
+
+fn write_pending_uploads(core: &Core, board: &str, set: &BTreeSet<String>) {
+    if !valid_board_id(board) {
+        return;
+    }
+    if set.is_empty() {
+        let _ = core.store.remove(&pending_blobs_path(board));
+    } else if let Ok(bytes) = serde_json::to_vec(&set.iter().collect::<Vec<_>>()) {
+        let _ = core.store.write(&pending_blobs_path(board), &bytes);
+    }
+}
+
+/// Whether `board` is shared (active session or stored access record).
+pub(crate) fn is_shared_board(core: &Core, board: &str) -> bool {
+    core.sync.sessions.contains_key(board) || access::record(core, board).is_some()
+}
+
+fn load_pending_uploads_only(core: &mut Core, board: &str) {
+    if !valid_board_id(board) {
+        return;
+    }
+    let set = read_pending_uploads(core, board);
+    core.sync.pending_blobs.insert(board.to_owned(), set);
+}
+
+/// Load a board's persisted `pending-blobs.json` into memory so `pending_uploads` and `status_note` are O(1),
+/// and refresh active-board ticket/error views when opening `board`.
+pub(crate) fn load_pending_uploads(core: &mut Core, board: &str) {
+    load_pending_uploads_only(core, board);
+    if core.board_id.as_deref() == Some(board) {
+        sync_active_board_views(core, board);
+    }
+}
+
+/// Record a locally stored blob hash on a shared board as awaiting peer download confirmation.
+pub(crate) fn note_pending_upload(core: &mut Core, board: &str, hash: &str) {
+    if !valid_board_id(board) || !crate::library::valid_blob_hash(hash) {
+        return;
+    }
+    if core.sync.confirmed_blobs.get(board).is_some_and(|s| s.contains(hash)) {
+        return;
+    }
+    if !core.sync.pending_blobs.contains_key(board) {
+        load_pending_uploads_only(core, board);
+    }
+    let set = core.sync.pending_blobs.entry(board.to_owned()).or_default();
+    if set.insert(hash.to_owned()) {
+        let snapshot = set.clone();
+        write_pending_uploads(core, board, &snapshot);
+    }
+}
+
+fn confirm_pending_upload(core: &mut Core, board: &str, hash: &str) -> bool {
+    if !valid_board_id(board) || !crate::library::valid_blob_hash(hash) {
+        return false;
+    }
+    core.sync.confirmed_blobs.entry(board.to_owned()).or_default().insert(hash.to_owned());
+    if !core.sync.pending_blobs.contains_key(board) {
+        load_pending_uploads_only(core, board);
+    }
+    let Some(set) = core.sync.pending_blobs.get_mut(board) else {
+        return false;
+    };
+    if !set.remove(hash) {
+        return false;
+    }
+    let snapshot = set.clone();
+    write_pending_uploads(core, board, &snapshot);
+    true
+}
+
+/// Remove pending upload hashes that no item (or its asset poster) on `board` currently references.
+/// Returns `true` when at least one unreferenced hash was pruned.
+pub(crate) fn prune_pending_uploads(core: &mut Core, board: &str) -> bool {
+    if !valid_board_id(board) || core.board_id.as_deref() != Some(board) || core.board.is_none() {
+        return false;
+    }
+    if !core.sync.pending_blobs.contains_key(board) {
+        load_pending_uploads(core, board);
+    }
+    if core.sync.pending_blobs.get(board).is_none_or(BTreeSet::is_empty) {
+        return false;
+    }
+    let Some(doc) = core.board.as_ref() else {
+        return false;
+    };
+    let mut referenced = BTreeSet::new();
+    for item in doc.items() {
+        if let Some(asset_id) = item.asset.as_deref()
+            && crate::library::valid_blob_hash(asset_id)
+        {
+            referenced.insert(asset_id.to_owned());
+            if let Some(poster) = core.library.assets.get(asset_id).and_then(|a| a.poster.as_deref())
+                && crate::library::valid_blob_hash(poster)
+            {
+                referenced.insert(poster.to_owned());
+            }
+        }
+    }
+    let Some(set) = core.sync.pending_blobs.get_mut(board) else {
+        return false;
+    };
+    let before = set.len();
+    set.retain(|h| referenced.contains(h));
+    if set.len() == before {
+        return false;
+    }
+    let snapshot = set.clone();
+    write_pending_uploads(core, board, &snapshot);
+    true
+}
+
+pub(crate) fn clear_pending_uploads(core: &mut Core, board: &str) {
+    core.sync.pending_blobs.remove(board);
+    if valid_board_id(board) {
+        let _ = core.store.remove(&pending_blobs_path(board));
+    }
+}
+
+pub(crate) fn pending_uploads_for(core: &Core, board: &str) -> Vec<String> {
+    if let Some(set) = core.sync.pending_blobs.get(board) {
+        set.iter().cloned().collect()
+    } else {
+        read_pending_uploads(core, board).into_iter().collect()
+    }
+}
+
+/// Persist any dirty board snapshot and emit pending `net::Out::Doc` updates immediately,
+/// without waiting for the next `Event::Tick`.
+///
+/// Contract (spec 6.9, E4): saves via `library::save_result` when dirty and emits pending
+/// `net::Out::Doc` updates only when this device can write (`caps.edit && access::can_write`).
+pub fn flush(core: &mut Core) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    if !read_only(core) && crate::library::needs_save(core) {
+        if let Err(error) = crate::library::save_result(core) {
+            core.library.save_failed = true;
+            effects.push(Effect::Error(error.to_string()));
+            effects.push(Effect::View);
+        }
+        if core.library.locked_by.is_some() {
+            return vec![Effect::View];
+        }
+    }
+    effects.extend(send_pending(core));
+    // A kept board sends what the keeper lacks at once (spec 8.1).
+    effects.extend(keep::flush(core));
+    effects
+}
+
+/// [`send_pending`] once the session has started (nothing goes out before, as on `Event::Tick`).
+/// A kept board with no live peer also sends the edit to the keeper now, not on a later tick (spec 8.1).
+pub fn send_pending_started(core: &mut Core) -> Vec<Effect> {
+    let started = core.board_id.as_deref().is_some_and(|id| board_started(core, id));
+    let mut effects = if started { send_pending(core) } else { Vec::new() };
+    effects.extend(keep::send_now(core));
+    effects
+}
+
+/// Emit the open board's unsent local edits as one `net::Out::Doc` now, without saving.
+///
+/// The web shell calls this right after an edit so peers see it within a frame instead of on the next
+/// 1 Hz `Event::Tick`. Same rule as [`flush`]: only when this device can write the board; imported
+/// remote operations are never echoed (`apply_update` advances `sent` past them).
+pub fn send_pending(core: &mut Core) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    if let Some(id) = core.board_id.clone()
+        && let Some(board) = core.board.as_ref()
+        && core.sync.sessions.contains_key(&id)
+        && core.caps.edit
+        && !core.access.pending.contains_key(&id)
+        && access::can_write(core, &id, &core.device.node_id())
+    {
+        let version = board.version();
+        let send_since = {
+            let session = core.sync.sessions.get(&id).unwrap();
+            if !same_version(&session.sent, &version) {
+                Some(session.sent.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(since) = send_since {
+            match core.board.as_ref().unwrap().updates_since(&since) {
+                Ok(bytes) => {
+                    let session = core.sync.sessions.get_mut(&id).unwrap();
+                    session.sent = version.clone();
+                    effects.push(Effect::Net(net::Out::Doc { board: id.clone(), to: None, bytes }));
+                    // A dropped or pasted image goes with its `Have`, so peers can fetch it at once.
+                    effects.extend(blobs(core, &id));
+                }
+                Err(error) => {
+                    if let Some(session) = core.sync.sessions.get_mut(&id) {
+                        session.sent = version.clone();
+                    }
+                    effects.push(Effect::Error(error.to_string()));
+                }
+            }
+        }
+    }
+    effects
+}
+
+/// Whether `board` holds local edits that no peer has received yet (checking both in-memory
+/// session state and the persisted `synced-version.bin` vector across reloads).
+pub(crate) fn unsent_changes_for(core: &Core, board: &str) -> bool {
+    if core.board_id.as_deref() != Some(board) {
+        let Some(synced) = read_synced_version(core, board) else {
+            return false;
+        };
+        let Some(bytes) = core.store.read(&format!("boards/{board}/doc.loro")) else {
+            return false;
+        };
+        let Ok(doc) = Board::from_snapshot(&bytes, core.seed) else {
+            return false;
+        };
+        return versions_differ(&doc.version(), &synced);
+    }
+    let Some(doc) = core.board.as_ref() else {
+        return false;
+    };
+    let version = doc.version();
+    if let Some(session) = core.sync.sessions.get(board) {
+        if let Some(synced) = session.synced.as_ref() {
+            return versions_differ(&version, synced);
+        }
+        return !session.sent.is_empty() && versions_differ(&version, &session.sent);
+    }
+    read_synced_version(core, board).is_some_and(|synced| versions_differ(&version, &synced))
+}
+
+/// Whether `board` differs from the version vector last moved by a remote import (`apply_update`).
+/// Unlike [`unsent_changes_for`], this marker is never moved by local sends (`DocHello`, `tick`, `flush`),
+/// so a demotion or removal arriving after `DocHello` still knows whether local edits may have been dropped.
+pub(crate) fn unconfirmed_local_changes_for(core: &Core, board: &str) -> bool {
+    if core.board_id.as_deref() != Some(board) {
+        let Some(remote) = read_remote_version(core, board) else {
+            return false;
+        };
+        let Some(bytes) = core.store.read(&format!("boards/{board}/doc.loro")) else {
+            return false;
+        };
+        let Ok(doc) = Board::from_snapshot(&bytes, core.seed) else {
+            return false;
+        };
+        return versions_differ(&doc.version(), &remote);
+    }
+    let Some(doc) = core.board.as_ref() else {
+        return false;
+    };
+    let version = doc.version();
+    if let Some(remote) = core
+        .sync
+        .sessions
+        .get(board)
+        .and_then(|s| s.remote_synced.as_ref())
+    {
+        return versions_differ(&version, remote);
+    }
+    read_remote_version(core, board).is_some_and(|remote| versions_differ(&version, &remote))
+}
+
+/// Whether the open board holds local edits that no peer has received yet.
+///
+/// Contract (spec 6.9, E4): true when the local board version differs from `session.sent`,
+/// or when there is no connected peer and the board changed since it last synced.
+pub fn unsent_changes(core: &Core) -> bool {
+    let Some(id) = core.board_id.as_deref() else {
+        return false;
+    };
+    // The keeper having every edit counts as "a peer has my changes".
+    unsent_changes_for(core, id) && !keep::acked(core, id)
+}
+
+/// Content hashes of locally added blobs on the open shared board awaiting peer confirmation.
+///
+/// Contract (spec 6.6, E4): `library::store_blob` on a shared board records each hash in
+/// `boards/<id>/pending-blobs.json`, and `net::In::BlobServed` removes it.
+pub fn pending_uploads(core: &Core) -> Vec<String> {
+    let Some(id) = core.board_id.as_deref() else {
+        return Vec::new();
+    };
+    pending_uploads_for(core, id)
+}
+
+/// Short sync or upload status note for the top bar, or `None` when synced.
+///
+/// Contract (spec 6.6, 6.9, E1, E4): returns translated `"Sending 1 image…"` / `"Sending {count} images…"`
+/// while [`pending_uploads`] is non-empty, or `"Not synced yet"` while [`unsent_changes`] is true.
+pub fn status_note(core: &Core) -> Option<String> {
+    let uploads = pending_uploads(core).len();
+    if uploads == 1 {
+        return Some(tr("Sending 1 image…").into_owned());
+    }
+    if uploads > 1 {
+        let count = uploads.to_string();
+        return Some(trf("Sending {count} images…", &[("count", &count)]));
+    }
+    if unsent_changes(core) {
+        return Some(tr("Not synced yet").into_owned());
+    }
+    None
+}
+
+/// Discard local edits when this device was demoted to Viewer, request the authoritative
+/// document from peers with an empty version vector, and optionally raise the access-changed notice.
+pub(crate) fn discard_unsent_for_viewer(core: &mut Core, board: &str, show_notice: bool) -> Vec<Effect> {
+    discard_unsent_for_viewer_inner(core, board, true, show_notice)
+}
+
+fn discard_unsent_for_viewer_inner(
+    core: &mut Core,
+    board: &str,
+    emit_join: bool,
+    show_notice: bool,
+) -> Vec<Effect> {
+    let _ = core.store.remove(&format!("boards/{board}/doc.loro"));
+    clear_synced_version(core, board);
+    clear_remote_version(core, board);
+    clear_pending_uploads(core, board);
+    core.sync.confirmed_blobs.remove(board);
+    crate::library::invalidate_cache(core);
+    let mut effects = Vec::new();
+    if core.board_id.as_deref() == Some(board) {
+        crate::library::release_writer(core, board);
+        core.board = None;
+        core.selection.clear();
+        core.popover = None;
+        crate::library::clear_open_persistence(core);
+        effects.push(Effect::BoardChanged);
+    }
+    if let Some(session) = core.sync.sessions.get_mut(board) {
+        session.sent.clear();
+        session.synced = None;
+        session.remote_synced = None;
+        session.peer_versions.clear();
+        session.have.clear();
+        session.want.clear();
+        session.progress.clear();
+        session.prioritized.clear();
+    }
+    if emit_join && core.sync.sessions.contains_key(board) {
+        effects.push(Effect::Net(net::Out::Join {
+            board: board.into(),
+            version: Vec::new(),
+            peers: access::dial_peers(core, board),
+        }));
+    }
+    if show_notice {
+        effects.push(Effect::Notice(
+            tr("Your changes made offline were not saved because your access changed.").into_owned(),
+        ));
+    }
+    effects.push(Effect::View);
+    effects
+}
+
+/// Remove the local document, pending blobs, and version markers when a non-library device with
+/// unsent offline edits is removed from the board's access record.
+pub(crate) fn discard_removed_board(core: &mut Core, board: &str) {
+    let _ = core.store.remove(&format!("boards/{board}/doc.loro"));
+    for hash in pending_uploads_for(core, board) {
+        if let Some(path) = crate::library::blob_path(Some(board), &hash) {
+            let _ = core.store.remove(&path);
+        }
+    }
+    clear_pending_uploads(core, board);
+    core.sync.confirmed_blobs.remove(board);
+    clear_synced_version(core, board);
+    clear_remote_version(core, board);
+    if core.board_id.as_deref() == Some(board) {
+        crate::library::clear_open_persistence(core);
+    }
+    crate::library::invalidate_cache(core);
+}
+
+/// Forward newly imported remote operations to every other connected, authorized peer that has
+/// completed its initial `DocHello` and is not already confirmed at `version`.
+/// Only verified member writers forward (never guests or viewers), avoiding mesh amplification
+/// and preventing a guest with a stale access record from relaying edits.
+fn forward_imported(
+    core: &Core,
+    board: &Board,
+    id: &str,
+    from: &str,
+    pre_version: &[u8],
+    version: &[u8],
+) -> Result<Vec<Effect>> {
+    let me = core.device.node_id();
+    if !core.caps.edit || !access::is_member(core, id, &me) || !access::can_write(core, id, &me) {
+        return Ok(Vec::new());
+    }
+    let Some(session) = core.sync.sessions.get(id) else {
+        return Ok(Vec::new());
+    };
+    let recipients: Vec<String> = session
+        .peers
+        .keys()
+        .filter(|peer| {
+            peer.as_str() != from
+                && authorized(core, id, peer)
+                && session
+                    .peer_versions
+                    .get(peer.as_str())
+                    .is_some_and(|pv| !same_version(pv, version))
+        })
+        .cloned()
+        .collect();
+    if recipients.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = board.updates_since(pre_version)?;
+    Ok(recipients
+        .into_iter()
+        .map(|peer| Effect::Net(net::Out::Doc { board: id.into(), to: Some(peer), bytes: bytes.clone() }))
+        .collect())
+}
+
+/// Import an entry from the keeper (spec 8.2). The author is the person of the access record, or the name in the
+/// payload, or "Someone".
+fn import_kept(core: &mut Core, entry: keep::Accepted) -> Result<Vec<Effect>> {
+    let Ok(key) = ref_keep::decode_hex_exact::<32>(&entry.author) else { return Ok(Vec::new()) };
+    if !keep::may_write(core, &entry.board, &key) { return Ok(Vec::new()); }
+    let board = entry.board.clone();
+    // The access record may print the node in another case; match it so `person` finds it.
+    let node = access::record(core, &board).and_then(|r| {
+        r.body.members.iter().flat_map(|m| m.nodes.iter()).chain(r.body.guests.iter().map(|g| &g.node))
+            .find(|n| n.eq_ignore_ascii_case(&entry.author)).cloned()
+    }).unwrap_or(entry.author);
+    let name = Some(entry.name.trim().to_owned()).filter(|n| !n.is_empty());
+    let was_visible = core.board.is_some();
+    let mut docs = entry.earlier;
+    docs.push(entry.doc);
+    let mut effects = import_updates(core, &board, &node, &docs, name, entry.persist)?;
+    // A first-time link guest (spec 8.2): the kept copy opens the board; `pending` stays and the device keeps
+    // dialling the inviter.
+    if core.board_id.as_deref() == Some(board.as_str())
+        && core.access.pending.contains_key(&board)
+        && core.board.is_some()
+        && keep::link_role(core, &board).is_some()
+    {
+        if core.dialog == Some(crate::ui::Panel::Share) {
+            core.dialog = None;
+            core.access.share_board = None;
+        }
+        if !was_visible && !effects.iter().any(|e| matches!(e, Effect::BoardChanged)) {
+            effects.push(Effect::BoardChanged);
+        }
+        effects.push(Effect::View);
+    }
+    Ok(effects)
+}
+
+fn apply_update(core: &mut Core, id: &str, node: &str, bytes: &[u8]) -> Result<Vec<Effect>> {
+    import_updates(core, id, node, std::slice::from_ref(&bytes.to_vec()), None, true)
+}
+
+/// Move the synced and remote markers after a remote import: in the live session when there is one, and on disk
+/// (`saved`: the board file holds the import), else in `unsaved_versions` until the board file is written.
+fn note_imported(core: &mut Core, id: &str, had_local: bool, pre_version: &[u8], version: &[u8], saved: bool) {
+    let (update_synced, update_remote) = match core.sync.sessions.get_mut(id) {
+        Some(session) => {
+            session.sent = version.to_vec();
+            let peer_confirms = session.peer_versions.values().any(|pv| same_version(pv, version));
+            let update_synced = !had_local
+                || session.synced.as_deref().is_none_or(|s| same_version(s, pre_version))
+                || peer_confirms;
+            if update_synced {
+                session.synced = Some(version.to_vec());
+            }
+            let update_remote = !had_local
+                || session.remote_synced.as_deref().is_none_or(|r| same_version(r, pre_version))
+                || peer_confirms;
+            if update_remote {
+                session.remote_synced = Some(version.to_vec());
+            }
+            (update_synced, update_remote)
+        }
+        None => (
+            !had_local || read_synced_version(core, id).is_none_or(|s| same_version(&s, pre_version)),
+            !had_local || read_remote_version(core, id).is_none_or(|r| same_version(&r, pre_version)),
+        ),
+    };
+    if saved {
+        if update_synced {
+            write_synced_version(core, id, version);
+        }
+        if update_remote {
+            write_remote_version(core, id, version);
+        }
+    } else if update_synced || update_remote {
+        let mut all = core.sync.unsaved_versions.borrow_mut();
+        let v = all.entry(id.to_owned()).or_default();
+        if update_synced {
+            v[0] = Some(version.to_vec());
+        }
+        if update_remote {
+            v[1] = Some(version.to_vec());
+        }
+    }
+}
+
+/// Import `bytes` from `node` (a peer, or the author of a kept entry). Works without a live session.
+/// `persist: false` leaves the open board unsaved: `library::tick` saves it (more keeper catch-up follows).
+/// Import remote updates (or snapshots), oldest first, with one view rebuild for all of them.
+fn import_updates(
+    core: &mut Core, id: &str, node: &str, docs: &[Vec<u8>], name: Option<String>, persist: bool,
+) -> Result<Vec<Effect>> {
+    let Some((first, rest)) = docs.split_first() else { return Ok(Vec::new()) };
+    let active = core.board_id.as_deref() == Some(id);
+    let someone = || tr("Someone").into_owned();
+    let author = access::person(core, id, node).or_else(|| name.clone()).unwrap_or_else(someone);
+    let live = core.sync.sessions.contains_key(id);
+    let mut effects = Vec::new();
+    if active && core.board.is_some() {
+        let was_unsent = unsent_changes_for(core, id);
+        let pre_version = core.board.as_ref().unwrap().version();
+        // Flush unsent local edits first. Advancing the sent vector after importing must not lose them.
+        let mut flushed_local = false;
+        if core.caps.edit && access::can_write(core, id, &core.device.node_id()) {
+            let board = core.board.as_ref().unwrap();
+            let cur = board.version();
+            if let Some(session) = core.sync.sessions.get(id)
+                && !same_version(&session.sent, &cur)
+            {
+                effects.push(Effect::Net(net::Out::Doc {
+                    board: id.into(), to: None, bytes: board.updates_since(&session.sent)?,
+                }));
+                flushed_local = true;
+            }
+        }
+        let change = core.board.as_mut().unwrap().import_batch(docs)?;
+        let version = core.board.as_ref().unwrap().version();
+        let imported_remote = !same_version(&pre_version, &version);
+        let was_writable = core.library.locked_by.is_none();
+        let save = persist && crate::library::can_save_board(core, id);
+        if was_writable && core.library.locked_by.is_some() {
+            effects.push(Effect::View);
+        }
+        if !imported_remote {
+            if flushed_local
+                && let Some(session) = core.sync.sessions.get_mut(id)
+            {
+                session.sent = version;
+            }
+            // The end of a catch-up whose last entries were here already: save the ones imported before it.
+            if save {
+                if core.library.dirty {
+                    let board = core.board.as_ref().unwrap();
+                    let (title, snap) = (board.title().to_owned(), board.snapshot()?);
+                    crate::library::persist_snapshot(core, id, &title, &snap)?;
+                    crate::library::mark_synced_snapshot(core, snap);
+                } else {
+                    keep::doc_current(core, id);
+                }
+            }
+            return Ok(effects);
+        }
+        core.library.dirty = true;
+        if core.caps.library {
+            let version_effects = crate::versions::note_remote(core, &author);
+            if version_effects.iter().any(|e| matches!(e, Effect::Notice(_))) {
+                let name = access::person_name(core, id, node).or(name).unwrap_or_else(someone);
+                crate::panels::toasts::set_version_alert(core, name, change.deleted.len().max(1));
+            }
+            effects.extend(version_effects);
+        }
+        if save {
+            let board = core.board.as_ref().unwrap();
+            let title = board.title().to_owned();
+            let snap = board.snapshot()?;
+            crate::library::persist_snapshot(core, id, &title, &snap)?;
+            crate::library::mark_synced_snapshot(core, snap);
+        }
+        note_imported(core, id, true, &pre_version, &version, save);
+        effects.extend(forward_imported(
+            core,
+            core.board.as_ref().unwrap(),
+            id,
+            node,
+            &pre_version,
+            &version,
+        )?);
+        if live && !version.is_empty() {
+            effects.push(Effect::Net(net::Out::Join {
+                board: id.into(),
+                version,
+                peers: vec![],
+            }));
+        }
+        if prune_pending_uploads(core, id) || (was_unsent && !unsent_changes_for(core, id)) {
+            effects.push(Effect::View);
+        }
+        let before = core.selection.len();
+        core.selection.retain(|id| !change.deleted.contains(id));
+        // A peer deleted a selected item: its style-bar sheet, table or context menu would act on what is left.
+        if core.selection.len() != before
+            && core.popover.as_deref().is_some_and(|p| p.starts_with("sel:") || p.starts_with("table:") || p.starts_with("ctx:"))
+        {
+            core.popover = None;
+            effects.push(Effect::View);
+        }
+        effects.push(Effect::Items { changed: change.changed, deleted: change.deleted });
+        effects.push(Effect::Selection);
+    } else {
+        let mut had_local = false;
+        let mut pre_version = Vec::new();
+        let mut board = if let Some(snapshot) = core.store.read(&format!("boards/{id}/doc.loro")) {
+            let mut board = Board::from_snapshot(&snapshot, core.seed)?;
+            had_local = true;
+            pre_version = board.version();
+            board.import_batch(docs)?;
+            board
+        } else {
+            let mut board = Board::from_snapshot(first, core.seed)?;
+            if !rest.is_empty() {
+                board.import_batch(rest)?;
+            }
+            board
+        };
+        let version = board.version();
+        let imported_remote = !had_local || !same_version(&pre_version, &version);
+        let pending_auto_open = !active && core.access.auto_open.contains(id);
+        if !imported_remote {
+            // The board file holds every entry already.
+            keep::doc_current(core, id);
+            if !active && !pending_auto_open {
+                return Ok(effects);
+            }
+        }
+        // Validate snapshot compatibility even on first receipt, then persist with board.json metadata.
+        board.clear_preview();
+        let title = board.title().to_owned();
+        let snap = board.snapshot()?;
+        if imported_remote {
+            crate::library::persist_snapshot(core, id, &title, &snap)?;
+            note_imported(core, id, had_local, &pre_version, &version, true);
+            // Skip forwarding on first receipt (`!had_local`): `pre_version` is empty so
+            // `updates_since(&[])` would re-send the whole board snapshot.
+            if had_local {
+                effects.extend(forward_imported(core, &board, id, node, &pre_version, &version)?);
+            }
+            if live && !version.is_empty() {
+                effects.push(Effect::Net(net::Out::Join {
+                    board: id.into(),
+                    version,
+                    peers: vec![],
+                }));
+            }
+        }
+        let should_auto_open = !active && core.access.auto_open.remove(id);
+        if active {
+            crate::library::claim_open_board(core, id);
+            effects.extend(core.dispatch(crate::Event::Open(board), &Default::default()));
+            crate::library::mark_synced_snapshot(core, snap);
+            if core.caps.library {
+                effects.extend(crate::versions::note_remote(core, &author));
+            }
+            effects.push(Effect::BoardChanged);
+        } else if should_auto_open {
+            if core.board.is_some() && core.library.dirty {
+                effects.extend(crate::library::save(core));
+            }
+            core.dialog = None;
+            core.access.share_board = None;
+            core.popover = None;
+            effects.extend(crate::library::open(core, id));
+            if core.caps.library {
+                effects.extend(crate::versions::note_remote(core, &author));
+            }
+        }
+    }
+    effects.extend(blobs(core, id));
+    Ok(effects)
+}
+
+fn blobs(core: &mut Core, id: &str) -> Vec<Effect> {
+    if core.board_id.as_deref() != Some(id) { return vec![]; }
+    // The keeper's image list goes next to `WantBlobs` / `HaveBlobs` (kept boards that pass the gate only).
+    let mut effects = keep::blobs(core, id);
+    effects.extend(peer_blobs(core, id));
+    effects
+}
+
+fn peer_blobs(core: &mut Core, id: &str) -> Vec<Effect> {
+    let pruned = prune_pending_uploads(core, id);
+    let Some(board) = core.board.as_ref() else { return vec![]; };
+    let hashes: BTreeSet<_> = board.items().iter().filter_map(|item| item.asset.clone())
+        .filter(|h| crate::library::valid_blob_hash(h)).collect();
+    let present: BTreeSet<_> = hashes.iter()
+        .filter(|hash| crate::library::has_blob(core, Some(id), hash))
+        .cloned()
+        .collect();
+    let Some(session) = core.sync.sessions.get_mut(id) else { return vec![]; };
+    let (mut have, mut want) = (Vec::new(), Vec::new());
+    for hash in hashes {
+        if present.contains(&hash) {
+            session.want.remove(&hash);
+            session.progress.remove(&hash);
+            if session.have.insert(hash.clone()) { have.push(hash); }
+        } else if session.want.insert(hash.clone()) { want.push(hash); }
+    }
+    let mut effects = Vec::new();
+    if !have.is_empty() { effects.push(Effect::Net(net::Out::HaveBlobs { board: id.into(), hashes: have })); }
+    if !want.is_empty() { effects.push(Effect::Net(net::Out::WantBlobs { board: id.into(), hashes: want })); }
+    effects.extend(prioritize(core, id, true));
+    if pruned {
+        effects.push(Effect::View);
+    }
+    effects
+}
+
+/// Wanted blobs of items on screen, in draw order without repeats.
+fn visible_wanted(core: &Core, id: &str) -> Vec<String> {
+    let (Some(board), Some(session)) = (core.board.as_ref(), core.sync.sessions.get(id)) else { return vec![] };
+    let [vx, vy, vw, vh] = core.viewport;
+    let mut out: Vec<String> = Vec::new();
+    for item in board.items() {
+        if !core.modes.shows(item) { continue; }
+        let Some(hash) = item.asset.as_ref().filter(|h| session.want.contains(*h)) else { continue };
+        let r = core.camera.rect_to_screen([item.x, item.y, item.width, item.height]);
+        if r[0] + r[2] >= vx && r[1] + r[3] >= vy && r[0] <= vx + vw && r[1] <= vy + vh && !out.contains(hash) {
+            out.push(hash.clone());
+        }
+    }
+    out
+}
+
+/// Send the on-screen wanted blobs; an empty list (nothing wanted on screen) drops off-screen requests.
+/// `always` re-sends an unchanged non-empty list (after sync events); camera moves send only changes.
+fn prioritize(core: &mut Core, id: &str, always: bool) -> Vec<Effect> {
+    let visible = visible_wanted(core, id);
+    let Some(session) = core.sync.sessions.get_mut(id) else { return vec![] };
+    let changed = session.prioritized != visible;
+    if !changed && !(always && !visible.is_empty()) { return vec![]; }
+    session.prioritized = visible.clone();
+    vec![Effect::Net(net::Out::PrioritizeBlobs { board: id.into(), hashes: visible })]
+}
+
+/// After the camera or viewport moved (fit, pan, zoom, resize): re-rank downloads for what is now on screen.
+pub(crate) fn prioritize_visible(core: &mut Core) -> Vec<Effect> {
+    let Some(id) = core.board_id.clone() else { return vec![] };
+    if core.board.is_none() || !core.sync.sessions.contains_key(&id) { return vec![]; }
+    prioritize(core, &id, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::{tests::{core, shared}, Role};
+    use ref_editor::Command;
+
+    fn board() -> Board { Board::from_items("Shared", vec![], 1).unwrap() }
+
+    #[test]
+    fn internet_blank_relay_uses_n0_or_the_build_override() {
+        const API_KEY: &str = "secret-test-key";
+        let mut core = core(7);
+        core.settings.set("syncConnection", crate::settings::Value::Text("internet".into())).unwrap();
+        let override_url = "https://relay.example.org";
+        for (api_key, paid) in [(None, false), (Some(""), false), (Some(" \n"), false), (Some(API_KEY), true)] {
+            for (override_setting, fallback) in [
+                (None, "n0"),
+                (Some(""), "n0"),
+                (Some(" \t"), "n0"),
+                (Some(" https://relay.example.org\n"), override_url),
+            ] {
+                let expected = if paid { "n0" } else { fallback };
+                let selected = select_default_relay(api_key, override_setting);
+                assert_eq!(selected, expected);
+                let effective = effective_relay_with_default(&core, None, selected).unwrap();
+                assert_eq!(effective, expected);
+                assert!(!effective.contains(API_KEY));
+            }
+        }
+        set_relay_url(&mut core, "board-1", "n0");
+        assert_eq!(effective_relay_with_default(&core, Some("board-1"), override_url).as_deref(), Some("n0"));
+    }
+
+    #[test]
+    fn user_relay_url_wins_over_the_build_default() {
+        let mut core = core(7);
+        core.settings.set("syncConnection", crate::settings::Value::Text("internet".into())).unwrap();
+        core.settings.set("syncRelayUrl", crate::settings::Value::Text("https://user.example/relay".into())).unwrap();
+        assert_eq!(effective_relay(&core, None).as_deref(), Some("https://user.example/relay"));
+    }
+
+    #[test]
+    fn the_copied_https_link_is_only_board_ticket_link_secret_and_keep() {
+        // The transport proves tickets never hold the relay key (ref-sync); the link Share copies must add nothing else.
+        let node = core(7).device.node_id();
+        let ticket = encode_relay_ticket(&node, "https://aps1-1.relay.n0.iroh.link./");
+        let link = make_kept_grant_link("board-net", &ticket, "link1", "secret1", Some([7; 16]));
+        let keep = ref_keep::encode_hex(&[7; 16]);
+        assert_eq!(link, format!("{LINK_BASE}board-net#t={ticket}&l=link1&s=secret1&k={keep}"));
+        assert!(!link.to_ascii_lowercase().contains("token"));
+    }
+
+    #[test]
+    fn board_links_round_trip_the_home_relay_and_join_through_it() {
+        let node = core(7).device.node_id();
+        for (relay, setting) in [
+            ("https://aps1-1.relay.n0.iroh.link./", "n0"),
+            ("https://USE1-1.relay.n0.iroh.link/", "n0"),
+            ("https://relay.miref.e18.us:8443/", "https://relay.miref.e18.us:8443/"),
+            ("https://other.test/aps1-1.relay.n0.iroh.link/", "https://other.test/aps1-1.relay.n0.iroh.link/"),
+        ] {
+            let ticket = encode_relay_ticket(&node, relay);
+            let link = make_grant_link("board-net", &ticket, "link1", "secret1");
+            let parsed = parse_board_link(&link).unwrap();
+            assert_eq!(parsed.peer.as_deref().and_then(peer_ticket_relay).as_deref(), Some(relay));
+
+            let mut guest = core(8);
+            let effects = open_link_in(&mut guest, &link, false);
+            assert_eq!(config(&guest, "board-net").relay_url, setting);
+            assert!(effects.iter().any(|e| matches!(
+                e, Effect::Net(net::Out::Start { relay_url: Some(url), .. }) if url == setting
+            )), "{effects:?}");
+            assert!(effects.iter().any(|e| matches!(
+                e, Effect::Net(net::Out::Join { peers, .. }) if peers.contains(&ticket)
+            )), "{effects:?}");
+        }
+    }
+
+    #[test]
+    fn viewer_updates_are_dropped() {
+        let mut owner = core(7);
+        let viewer = core(8).device.node_id();
+        shared(&mut owner, &viewer, Role::Viewer);
+        owner.board_id = Some("board-1".into());
+        owner.board = Some(board());
+        owner.sync.sessions.insert("board-1".into(), Session::default());
+        let before = owner.board.as_ref().unwrap().version();
+        let mut remote = Board::from_snapshot(&owner.board.as_ref().unwrap().snapshot().unwrap(), 2).unwrap();
+        remote.commit(Command::Rename { title: "Unauthorized".into() }).unwrap();
+        let effects = on_net(&mut owner, net::In::DocUpdate {
+            board: "board-1".into(), node: viewer, bytes: remote.snapshot().unwrap(),
+        });
+        assert!(effects.is_empty());
+        assert_eq!(owner.board.as_ref().unwrap().version(), before);
+        assert_eq!(owner.board.as_ref().unwrap().title(), "Shared");
+    }
+
+    #[test]
+    fn admitted_link_guest_coming_up_is_listed_by_its_guest_name() {
+        let mut owner = core(7);
+        shared(&mut owner, "peer", Role::Viewer);
+        owner.board_id = Some("board-1".into());
+        owner.board = Some(board());
+        owner.sync.sessions.insert("board-1".into(), Session::default());
+        access::create_link(&mut owner, "board-1", Role::Viewer, false).unwrap();
+        let link = access::record(&owner, "board-1").unwrap().body.links[0].id.clone();
+        let secret = owner.access.link_secrets["board-1"][&link].clone();
+        let guest = core(8).device.node_id();
+        let join = serde_json::json!({ "linkJoin": { "link": link, "secret": secret, "name": "Guest B" } });
+        access::on_message(&mut owner, "board-1", &guest, &serde_json::to_vec(&join).unwrap()).unwrap();
+        assert_eq!(access::role_of(&access::record(&owner, "board-1").unwrap(), &guest), Some(Role::Viewer));
+        let effects = on_net(&mut owner, net::In::PeerUp {
+            board: "board-1".into(), node: guest.clone(), user: net::PeerUser::default(),
+        });
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Error(_))), "{effects:?}");
+        let user = &owner.sync.sessions["board-1"].peers[&guest];
+        assert_eq!((user.name.as_str(), user.email.as_str()), ("Guest B", ""));
+    }
+
+    /// Owner (seed 7) plus four link guests: me (8, editor), `ed` (9, editor), `vw` (10, viewer), `rm` (11, editor).
+    /// `me` holds the signed record and has an open session; the guests' nodes are returned in that order.
+    struct Mesh { owner: Core, me: Core, ed: String, vw: String, rm: String }
+
+    fn guest_mesh() -> Mesh {
+        let mut owner = core(7);
+        shared(&mut owner, "peer", Role::Viewer);
+        owner.board_id = Some("board-1".into());
+        owner.board = Some(board());
+        owner.sync.sessions.insert("board-1".into(), Session::default());
+        let (mut me, ed, vw, rm) = (core(8), core(9).device.node_id(), core(10).device.node_id(), core(11).device.node_id());
+        access::create_link(&mut owner, "board-1", Role::Editor, false).unwrap();
+        access::create_link(&mut owner, "board-1", Role::Viewer, false).unwrap();
+        let links = access::record(&owner, "board-1").unwrap().body.links;
+        for (node, name, link) in [
+            (me.device.node_id(), "Me", &links[0]), (ed.clone(), "Ed", &links[0]),
+            (vw.clone(), "Vw", &links[1]), (rm.clone(), "Rm", &links[0]),
+        ] {
+            let secret = owner.access.link_secrets["board-1"][&link.id].clone();
+            let join = serde_json::json!({ "linkJoin": { "link": link.id, "secret": secret, "name": name } });
+            access::on_message(&mut owner, "board-1", &node, &serde_json::to_vec(&join).unwrap()).unwrap();
+        }
+        let owner_node = owner.device.node_id();
+        me.access.token = Some(access::tests::token(&owner, &me.device.node_id()));
+        open_link(&mut me, &make_link("board-1", Some(&owner_node)));
+        let record = serde_json::to_vec(&serde_json::json!({ "record": access::record(&owner, "board-1").unwrap() })).unwrap();
+        on_net(&mut me, net::In::Access { board: "board-1".into(), node: owner_node, bytes: record });
+        me.board_id = Some("board-1".into());
+        me.board = Some(board());
+        let sent = me.board.as_ref().unwrap().version();
+        me.sync.sessions.insert("board-1".into(), Session { sent, ..Session::default() });
+        Mesh { owner, me, ed, vw, rm }
+    }
+
+    fn peer_up(core: &mut Core, node: &str) {
+        on_net(core, net::In::PeerUp { board: "board-1".into(), node: node.into(), user: net::PeerUser::default() });
+    }
+
+    fn renamed(core: &Core, title: &str) -> Vec<u8> {
+        let mut remote = Board::from_snapshot(&core.board.as_ref().unwrap().snapshot().unwrap(), 2).unwrap();
+        remote.commit(Command::Rename { title: title.into() }).unwrap();
+        remote.snapshot().unwrap()
+    }
+
+    #[test]
+    fn a_guest_accepts_another_guest_as_a_peer() {
+        let mut m = guest_mesh();
+        peer_up(&mut m.me, &m.ed);
+        assert_eq!(m.me.sync.sessions["board-1"].peers[&m.ed].name, "Ed");
+    }
+
+    #[test]
+    fn a_guest_takes_edits_from_an_editor_guest_and_not_from_a_viewer_guest() {
+        let mut m = guest_mesh();
+        let bytes = renamed(&m.me, "From viewer");
+        on_net(&mut m.me, net::In::DocUpdate { board: "board-1".into(), node: m.vw.clone(), bytes });
+        assert_eq!(m.me.board.as_ref().unwrap().title(), "Shared");
+        let bytes = renamed(&m.me, "From editor");
+        on_net(&mut m.me, net::In::DocUpdate { board: "board-1".into(), node: m.ed.clone(), bytes });
+        assert_eq!(m.me.board.as_ref().unwrap().title(), "From editor");
+    }
+
+    #[test]
+    fn a_hello_from_a_new_peer_does_not_swallow_unsent_local_edits() {
+        // A local edit not yet broadcast, then a new peer says hello: the edit must still go to everybody,
+        // not only to the newcomer (which is all the reply to the hello carries).
+        let mut m = guest_mesh();
+        peer_up(&mut m.me, &m.ed);
+        let mut other = Board::from_snapshot(&m.me.board.as_ref().unwrap().snapshot().unwrap(), 5).unwrap();
+        m.me.board.as_mut().unwrap().commit(Command::Rename { title: "Local".into() }).unwrap();
+        let effects = on_net(&mut m.me, net::In::DocHello { board: "board-1".into(), node: m.ed.clone(), version: Vec::new() });
+        let broadcast = effects.iter().find_map(|e| match e {
+            Effect::Net(net::Out::Doc { to: None, bytes, .. }) => Some(bytes.clone()),
+            _ => None,
+        });
+        let bytes = broadcast.unwrap_or_else(|| panic!("unsent edit not broadcast: {effects:?}"));
+        other.import(&bytes).unwrap();
+        assert_eq!(other.title(), "Local");
+    }
+
+    #[test]
+    fn a_viewer_does_not_broadcast_on_a_hello() {
+        let mut m = guest_mesh();
+        let me_node = m.me.device.node_id();
+        let demote = access::set_guest_role(&mut m.owner, "board-1", &me_node, Role::Viewer).unwrap();
+        let bytes = demote.iter().find_map(|e| match e {
+            Effect::Net(net::Out::Access { node, bytes, .. }) if *node == me_node => Some(bytes.clone()),
+            _ => None,
+        }).unwrap();
+        on_net(&mut m.me, net::In::Access { board: "board-1".into(), node: m.owner.device.node_id(), bytes });
+        assert!(!access::can_write(&m.me, "board-1", &me_node));
+        m.me.board = Some(board());
+        let sent = m.me.board.as_ref().unwrap().version();
+        m.me.sync.sessions.get_mut("board-1").unwrap().sent = sent;
+        m.me.board.as_mut().unwrap().commit(Command::Rename { title: "Local".into() }).unwrap();
+        peer_up(&mut m.me, &m.ed);
+        let effects = on_net(&mut m.me, net::In::DocHello {
+            board: "board-1".into(), node: m.ed.clone(), version: Vec::new(),
+        });
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Net(net::Out::Doc { to: None, .. }))), "{effects:?}");
+        assert!(effects.iter().any(|e| matches!(e, Effect::Net(net::Out::Doc { to: Some(n), .. }) if *n == m.ed)), "{effects:?}");
+    }
+
+    #[test]
+    fn after_a_hello_flush_the_next_send_has_nothing_left() {
+        let mut m = guest_mesh();
+        peer_up(&mut m.me, &m.ed);
+        m.me.board.as_mut().unwrap().commit(Command::Rename { title: "Local".into() }).unwrap();
+        let effects = on_net(&mut m.me, net::In::DocHello {
+            board: "board-1".into(), node: m.ed.clone(), version: Vec::new(),
+        });
+        assert!(effects.iter().any(|e| matches!(e, Effect::Net(net::Out::Doc { to: None, .. }))), "{effects:?}");
+        let next = send_pending(&mut m.me);
+        assert!(!next.iter().any(|e| matches!(e, Effect::Net(net::Out::Doc { .. }))), "{next:?}");
+    }
+
+    #[test]
+    fn a_link_guest_gets_every_member_device_when_its_record_arrives() {
+        let mut owner = core(7);
+        let owner_node = owner.device.node_id();
+        let second_member = core(12).device.node_id();
+        shared(&mut owner, &second_member, Role::Editor);
+        owner.board_id = Some("board-1".into());
+        owner.board = Some(board());
+        owner.sync.sessions.insert("board-1".into(), Session::default());
+        access::create_link(&mut owner, "board-1", Role::Editor, false).unwrap();
+        let link = access::record(&owner, "board-1").unwrap().body.links[0].id.clone();
+        let secret = owner.access.link_secrets["board-1"][&link].clone();
+        let other_guest = core(9).device.node_id();
+        let mut guest = core(8);
+        let guest_node = guest.device.node_id();
+        for (node, name) in [(&other_guest, "Other"), (&guest_node, "Guest")] {
+            let join = serde_json::json!({ "linkJoin": { "link": link, "secret": secret, "name": name } });
+            access::on_message(&mut owner, "board-1", node, &serde_json::to_vec(&join).unwrap()).unwrap();
+        }
+        open_link(&mut guest, &make_grant_link("board-1", &owner_node, &link, &secret));
+        let rec_bytes = serde_json::to_vec(&serde_json::json!({
+            "record": access::record(&owner, "board-1").unwrap()
+        })).unwrap();
+        let effects = on_net(&mut guest, net::In::Access {
+            board: "board-1".into(), node: owner_node.clone(), bytes: rec_bytes,
+        });
+        let peers = effects.iter().find_map(|e| match e {
+            Effect::Net(net::Out::Join { board, peers, .. }) if board == "board-1" => Some(peers.clone()),
+            _ => None,
+        }).expect("Out::Join in effects");
+        assert!(peers.contains(&owner_node), "{peers:?}");
+        assert!(peers.contains(&second_member), "{peers:?}");
+        assert!(!peers.contains(&other_guest), "{peers:?}");
+        assert!(!peers.contains(&guest_node), "{peers:?}");
+    }
+
+    #[test]
+    fn an_admitted_editor_only_uses_reinvite_tickets_from_board_members() {
+        let board = "board-1";
+        let mut owner = core(7);
+        let owner_node = owner.device.node_id();
+        let mut guest = core(8);
+        let guest_node = guest.device.node_id();
+        let record = shared(&mut owner, &guest_node, Role::Editor);
+        guest.access.token = Some("fixture-token".into());
+        let link = |ticket: &str| format!("https://miref.e18.us/b/{board}#t={ticket}");
+        open_link_in(&mut guest, &link(&owner_node), false);
+        let bytes = serde_json::to_vec(&serde_json::json!({ "record": record })).unwrap();
+        on_net(&mut guest, net::In::Access { board: board.into(), node: owner_node.clone(), bytes });
+        assert_eq!(access::role_of(&access::record(&guest, board).unwrap(), &guest_node), Some(Role::Editor));
+
+        let attacker = core(9).device.node_id();
+        let untrusted = encode_relay_ticket(&attacker, "https://attacker.example/");
+        let effects = open_link_in(&mut guest, &link(&untrusted), false);
+        assert!(!uses_relay(&guest, Some(board)));
+        assert!(effects.iter().any(|e| matches!(e,
+            Effect::Net(net::Out::Join { peers, .. }) if peers == std::slice::from_ref(&owner_node)
+        )), "{effects:?}");
+
+        let old = "https://old.relay.test/";
+        set_relay_url(&mut guest, board, old);
+        assert_eq!(effective_relay(&guest, Some(board)).as_deref(), Some(old));
+        let effects = open_link_in(&mut guest, &link(&owner_node), false);
+        assert!(!uses_relay(&guest, Some(board)));
+        assert!(effects.iter().any(|e| matches!(e,
+            Effect::Net(net::Out::Start { relay_url: None, .. })
+        )), "{effects:?}");
+    }
+
+    #[test]
+    fn approving_a_member_device_makes_the_signer_dial_it() {
+        let mut owner = core(7);
+        shared(&mut owner, "existing-member", Role::Editor);
+        owner.board_id = Some("board-1".into());
+        owner.board = Some(board());
+        owner.sync.sessions.insert("board-1".into(), Session::default());
+        let new_member = core(8).device.node_id();
+        let tok = access::tests::token(&owner, &new_member);
+        let req = serde_json::to_vec(&serde_json::json!({ "request": { "token": tok } })).unwrap();
+        access::on_message(&mut owner, "board-1", &new_member, &req).unwrap();
+        let effects = access::approve(&mut owner, "board-1", &new_member, Role::Editor).unwrap();
+        let allow_idx = effects.iter().position(|e| matches!(
+            e, Effect::Net(net::Out::Allow { board, .. }) if board == "board-1"
+        )).expect("Out::Allow in effects");
+        let (join_idx, peers) = effects.iter().enumerate().find_map(|(i, e)| match e {
+            Effect::Net(net::Out::Join { board, peers, .. }) if board == "board-1" => Some((i, peers.clone())),
+            _ => None,
+        }).expect("Out::Join in effects");
+        assert!(join_idx > allow_idx, "Join must follow Allow: {effects:?}");
+        assert!(peers.contains(&new_member), "{peers:?}");
+    }
+
+    #[test]
+    fn removing_a_member_device_makes_the_signer_rejoin_without_it() {
+        // The transport replaces its ticket peers with a non-empty join list, so a removed (or demoted) member
+        // device stops being trusted as a hub on the signer too, not only on the devices that receive the record.
+        let mut owner = core(7);
+        let gone = core(8).device.node_id();
+        shared(&mut owner, &gone, Role::Editor);
+        owner.board_id = Some("board-1".into());
+        owner.board = Some(board());
+        owner.sync.sessions.insert("board-1".into(), Session::default());
+        let effects = access::remove(&mut owner, "board-1", "peer@example.com").unwrap();
+        let peers = effects.iter().find_map(|e| match e {
+            Effect::Net(net::Out::Join { board, peers, .. }) if board == "board-1" => Some(peers.clone()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("no Join after removing a member: {effects:?}"));
+        assert!(!peers.contains(&gone), "{peers:?}");
+    }
+
+    #[test]
+    fn admitting_a_guest_sends_no_join_from_the_signer() {
+        let mut owner = core(7);
+        shared(&mut owner, "existing-member", Role::Editor);
+        owner.board_id = Some("board-1".into());
+        owner.board = Some(board());
+        owner.sync.sessions.insert("board-1".into(), Session::default());
+        access::create_link(&mut owner, "board-1", Role::Editor, false).unwrap();
+        let link = access::record(&owner, "board-1").unwrap().body.links[0].id.clone();
+        let secret = owner.access.link_secrets["board-1"][&link].clone();
+        let guest = core(8).device.node_id();
+        let join = serde_json::json!({ "linkJoin": { "link": link, "secret": secret, "name": "Guest" } });
+        let effects = access::on_message(&mut owner, "board-1", &guest, &serde_json::to_vec(&join).unwrap()).unwrap();
+        assert_eq!(access::role_of(&access::record(&owner, "board-1").unwrap(), &guest), Some(Role::Editor));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Net(net::Out::Join { .. }))), "{effects:?}");
+    }
+
+    #[test]
+    fn a_hello_from_a_peer_that_already_has_an_edit_still_sends_it_to_the_others() {
+        // The peer got the edit earlier as a reply; the others never did. Its matching hello must not mark it sent.
+        let mut m = guest_mesh();
+        peer_up(&mut m.me, &m.ed);
+        let mut other = Board::from_snapshot(&m.me.board.as_ref().unwrap().snapshot().unwrap(), 5).unwrap();
+        m.me.board.as_mut().unwrap().commit(Command::Rename { title: "Local".into() }).unwrap();
+        let version = m.me.board.as_ref().unwrap().version();
+        let effects = on_net(&mut m.me, net::In::DocHello { board: "board-1".into(), node: m.ed.clone(), version });
+        let bytes = effects.iter().find_map(|e| match e {
+            Effect::Net(net::Out::Doc { to: None, bytes, .. }) => Some(bytes.clone()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("unsent edit not broadcast: {effects:?}"));
+        other.import(&bytes).unwrap();
+        assert_eq!(other.title(), "Local");
+    }
+
+    #[test]
+    fn a_guest_does_not_forward_what_it_imports() {
+        let mut m = guest_mesh();
+        peer_up(&mut m.me, &m.ed);
+        peer_up(&mut m.me, &m.rm);
+        m.me.sync.sessions.get_mut("board-1").unwrap().peer_versions.insert(m.rm.clone(), Vec::new());
+        let bytes = renamed(&m.me, "Imported");
+        let effects = on_net(&mut m.me, net::In::DocUpdate { board: "board-1".into(), node: m.ed.clone(), bytes });
+        assert_eq!(m.me.board.as_ref().unwrap().title(), "Imported");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Net(net::Out::Doc { .. }))), "{effects:?}");
+    }
+
+    #[test]
+    fn a_guest_drops_a_guest_removed_by_a_record_that_came_from_another_guest() {
+        let mut m = guest_mesh();
+        peer_up(&mut m.me, &m.rm);
+        let me_node = m.me.device.node_id();
+        let removal = access::remove_guest(&mut m.owner, "board-1", &m.rm).unwrap();
+        let bytes = removal.iter().find_map(|e| match e {
+            Effect::Net(net::Out::Access { node, bytes, .. }) if *node == me_node => Some(bytes.clone()),
+            _ => None,
+        }).unwrap();
+        let rev = access::record(&m.owner, "board-1").unwrap().body.rev;
+        let effects = on_net(&mut m.me, net::In::Access { board: "board-1".into(), node: m.ed.clone(), bytes: bytes.clone() });
+        assert_eq!(access::record(&m.me, "board-1").unwrap().body.rev, rev);
+        let allowed = effects.iter().find_map(|e| match e {
+            Effect::Net(net::Out::Allow { nodes: Some(nodes), .. }) => Some(nodes.clone()),
+            _ => None,
+        }).expect("Allow");
+        assert!(!allowed.contains(&m.rm) && allowed.contains(&m.ed), "{allowed:?}");
+        let mut told: Vec<String> = effects.iter().filter_map(|e| match e {
+            Effect::Net(net::Out::Access { node, bytes: b, .. }) if *b == bytes => Some(node.clone()),
+            _ => None,
+        }).collect();
+        told.sort();
+        let mut expected: Vec<String> = allowed.iter().chain([&m.rm]).filter(|n| **n != me_node && **n != m.ed).cloned().collect();
+        expected.sort();
+        assert_eq!(told, expected);
+        assert!(told.contains(&m.rm));
+        let bytes = renamed(&m.me, "From removed");
+        assert!(on_net(&mut m.me, net::In::DocUpdate { board: "board-1".into(), node: m.rm.clone(), bytes }).is_empty());
+        let presence = net::Presence { cursor: Some([1., 2.]), ..Default::default() };
+        on_net(&mut m.me, net::In::Presence { board: "board-1".into(), node: m.rm.clone(), presence });
+        assert_eq!(m.me.board.as_ref().unwrap().title(), "Shared");
+        assert!(!m.me.sync.sessions["board-1"].presence.contains_key(&m.rm));
+    }
+
+    #[test]
+    fn a_guest_shows_another_guests_presence() {
+        let mut m = guest_mesh();
+        peer_up(&mut m.me, &m.ed);
+        let presence = net::Presence { cursor: Some([10., 20.]), ..Default::default() };
+        on_net(&mut m.me, net::In::Presence { board: "board-1".into(), node: m.ed.clone(), presence });
+        let cursors = m.me.peer_cursors();
+        assert_eq!(cursors.len(), 1);
+        assert_eq!(cursors[0].name, "Ed");
+    }
+
+    #[test]
+    fn local_origins_and_http_relays_only_when_testing_locally() {
+        for link in ["http://localhost:8080/b/board-1#t=abc", "http://127.0.0.1/b/board-1", "https://[::1]:5173/b/board-1?x"] {
+            assert_eq!(parse_board_link_in(link, true).unwrap().board, "board-1", "{link}");
+            assert!(parse_board_link_in(link, false).is_err(), "{link}");
+        }
+        for link in ["http://evil.com/b/board-1", "http://localhost.evil.com/b/board-1", "http://127.0.0.1:99999x/b/board-1",
+            "http://localhost/c/board-1", "http://[::2]/b/board-1"] {
+            assert!(parse_board_link_in(link, true).is_err(), "{link}");
+        }
+        assert_eq!(parse_board_link_in("https://miref.e18.us/b/board-1", false).unwrap().board, "board-1");
+        assert!(ticket_relay_allowed("https://relay.example.com/", false));
+        assert!(!ticket_relay_allowed("http://127.0.0.1:3340/", false));
+        assert!(ticket_relay_allowed("http://127.0.0.1:3340/", true));
+        assert!(ticket_relay_allowed("http://localhost:3340/", true));
+        assert!(ticket_relay_allowed("http://[::1]:3340/", true));
+        for bad in [
+            "http://evil.example.com/",
+            "http://evil.example.com:3340/",
+            "http://127.0.0.1@evil.example.com/",
+            "http://localhost.evil.com:3340/",
+            "http://192.168.1.5:3340/",
+            "http://127.0.0.1:/",
+            "http://[::1]evil/",
+        ] {
+            assert!(!ticket_relay_allowed(bad, true), "must reject non-loopback or malformed http relay {bad}");
+        }
+    }
+
+    #[test]
+    fn visible_wanted_skips_hidden_and_non_current_slideshow_items() {
+        let mut core = core(7);
+        let h_visible = "11".repeat(32);
+        let h_hidden = "22".repeat(32);
+        let h_other = "33".repeat(32);
+        let mk = |id: &str, hash: &str, hidden: bool| -> ref_editor::Node {
+            let mut n: ref_editor::Node = serde_json::from_value(serde_json::json!({
+                "id": id, "kind": "image", "x": 0, "y": 0, "width": 100, "height": 100,
+                "rotation": 0, "opacity": 1, "z": 1, "locked": false, "name": "", "fill": "transparent",
+                "stroke": "transparent", "strokeWidth": 0, "text": "", "fontSize": 16, "points": [],
+                "asset": hash, "url": null, "comment": ""
+            })).unwrap();
+            n.hidden = hidden;
+            n
+        };
+        core.board_id = Some("board-vis".into());
+        core.board = Some(Board::from_items("B", vec![
+            mk("i1", &h_visible, false),
+            mk("i2", &h_hidden, true),
+            mk("i3", &h_other, false),
+        ], 1).unwrap());
+        core.viewport = [0., 0., 800., 600.];
+        core.camera = crate::camera::Camera { x: 0., y: 0., zoom: 1., flip_x: false };
+        let mut session = Session::default();
+        session.want.insert(h_visible.clone());
+        session.want.insert(h_hidden.clone());
+        session.want.insert(h_other.clone());
+        core.sync.sessions.insert("board-vis".into(), session);
+
+        // Hidden item is excluded even though its rect overlaps the viewport.
+        assert_eq!(visible_wanted(&core, "board-vis"), vec![h_visible.clone(), h_other.clone()]);
+
+        // During slideshow on i1, overlapping non-current i3 is excluded.
+        core.selection = vec!["i1".into()];
+        let _ = crate::modes::run(&mut core, crate::action::Action::Slideshow);
+        assert!(core.modes.slideshow.is_some());
+        assert_eq!(visible_wanted(&core, "board-vis"), vec![h_visible]);
+    }
+
+    #[test]
+    fn camera_moves_reprioritize_on_screen_blobs_and_clear_when_none_are_visible() {
+        let mut core = core(7);
+        let hash = "ab".repeat(32);
+        let image: ref_editor::Node = serde_json::from_value(serde_json::json!({
+            "id": "img", "kind": "image", "x": 0, "y": 0, "width": 100, "height": 100,
+            "rotation": 0, "opacity": 1, "z": 1, "locked": false, "name": "", "fill": "transparent",
+            "stroke": "transparent", "strokeWidth": 0, "text": "", "fontSize": 16, "points": [],
+            "asset": hash, "url": null, "comment": ""
+        })).unwrap();
+        core.board_id = Some("board-1".into());
+        core.board = Some(Board::from_items("Shared", vec![image], 1).unwrap());
+        core.sync.sessions.insert("board-1".into(), Session::default());
+        core.dispatch(crate::Event::Viewport([0., 0., 800., 600.]), &Default::default());
+        let prioritized = |fx: &[Effect]| fx.iter().find_map(|e| match e {
+            Effect::Net(net::Out::PrioritizeBlobs { hashes, .. }) => Some(hashes.clone()),
+            _ => None,
+        });
+        let fx = blobs(&mut core, "board-1");
+        assert_eq!(prioritized(&fx), Some(vec![hash.clone()]));
+        // Same view, same list: nothing to send.
+        let fx = core.dispatch(crate::Event::Viewport([0., 0., 800., 600.]), &Default::default());
+        assert_eq!(prioritized(&fx), None);
+        // Image scrolled off screen: an empty list drops the request.
+        core.camera.x = -5000.;
+        let fx = core.dispatch(crate::Event::Viewport([0., 0., 801., 600.]), &Default::default());
+        assert_eq!(prioritized(&fx), Some(vec![]));
+        // Fit brings it back.
+        let fx = core.dispatch(crate::Event::Run(crate::action::Action::FitAll), &Default::default());
+        assert_eq!(prioritized(&fx), Some(vec![hash]));
+    }
+
+    #[test]
+    fn link_guest_is_named_in_history_and_toasts() {
+        let mut owner = core(7);
+        shared(&mut owner, "peer", Role::Viewer);
+        access::create_link(&mut owner, "board-1", Role::Viewer, false).unwrap();
+        let link = access::record(&owner, "board-1").unwrap().body.links[0].id.clone();
+        let secret = owner.access.link_secrets["board-1"][&link].clone();
+        let guest = core(8).device.node_id();
+        let join = serde_json::json!({ "linkJoin": { "link": link, "secret": secret, "name": "Guest B" } });
+        access::on_message(&mut owner, "board-1", &guest, &serde_json::to_vec(&join).unwrap()).unwrap();
+        assert_eq!(access::person(&owner, "board-1", &guest).as_deref(), Some("Guest B"));
+        assert_eq!(access::person_name(&owner, "board-1", &guest).as_deref(), Some("Guest B"));
+        assert_eq!(access::person(&owner, "board-1", "stranger"), None);
+        // The guest device itself, holding the owner's record, announces its typed name.
+        let record = access::record(&owner, "board-1").unwrap();
+        assert_eq!(access::identity(&record, &guest).map(|i| i.0).as_deref(), Some("Guest B"));
+    }
+
+    #[test]
+    fn hello_answers_missing_updates() {
+        let mut owner = core(7);
+        let peer = crate::access::tests::core(8).device.node_id();
+        shared(&mut owner, &peer, Role::Viewer);
+        owner.board_id = Some("board-1".into());
+        owner.board = Some(board());
+        owner.sync.sessions.insert("board-1".into(), Session::default());
+        let mut remote = Board::from_snapshot(&owner.board.as_ref().unwrap().snapshot().unwrap(), 2).unwrap();
+        let version = remote.version();
+        owner.board.as_mut().unwrap().commit(Command::Rename { title: "New title".into() }).unwrap();
+        let effects = on_net(&mut owner, net::In::DocHello {
+            board: "board-1".into(), node: peer.clone(), version,
+        });
+        let bytes = effects.into_iter().find_map(|e| match e {
+            Effect::Net(net::Out::Doc { to: Some(node), bytes, .. }) if node == peer => Some(bytes),
+            _ => None,
+        }).unwrap();
+        remote.import(&bytes).unwrap();
+        assert_eq!(remote.title(), "New title");
+        assert_eq!(remote.version(), owner.board.as_ref().unwrap().version());
+    }
+
+    #[test]
+    fn link_open_resets_history() {
+        let mut core = core(7);
+        let _ = crate::library::create(&mut core, "Board A", "");
+        let board_a = core.board_id.clone().unwrap();
+        let a_versions = core.store.list(&format!("boards/{board_a}/versions")).len();
+        let board_b = "board-b";
+        let snapshot = Board::from_items("Board B", vec![], core.seed).unwrap().snapshot().unwrap();
+        core.store.write("boards/board-b/doc.loro", &snapshot).unwrap();
+        let peer = crate::access::tests::core(8).device.node_id();
+        core.access.token = Some("token".into());
+        let effects = open_link(&mut core, &make_link(board_b, Some(&peer)));
+        assert!(effects.iter().all(|e| !matches!(e, Effect::Error(_))));
+        assert_eq!(core.board_id.as_deref(), Some(board_b));
+        core.board.as_mut().unwrap().commit(Command::Rename { title: "Saved B".into() }).unwrap();
+        core.library.dirty = true;
+        let _ = crate::library::save(&mut core);
+        let _ = crate::versions::note_saved(&mut core);
+        assert!(!crate::versions::list(&core).is_empty());
+        assert_eq!(core.store.list(&format!("boards/{board_a}/versions")).len(), a_versions);
+    }
+
+    #[test]
+    fn blob_ready_announces_have_clears_want_and_reads_legacy_blobs() {
+        let mut core = core(7);
+        let board_id = "board-blobs";
+        let hash_new = "a".repeat(64);
+        let hash_legacy = "b".repeat(64);
+        let mut item_a = crate::library::item("i1", ref_editor::Kind::Image, 0., 0.);
+        item_a.asset = Some(hash_new.clone());
+        let mut item_b = crate::library::item("i2", ref_editor::Kind::Image, 100., 0.);
+        item_b.asset = Some(hash_legacy.clone());
+        core.board_id = Some(board_id.into());
+        core.board = Some(Board::from_items("Blobs", vec![item_a, item_b], 1).unwrap());
+        core.sync.sessions.insert(board_id.into(), Session::default());
+        // Legacy blob at blobs/{hash} is still recognized as present.
+        core.store.write(&format!("blobs/{hash_legacy}"), b"legacy-img").unwrap();
+
+        let initial = blobs(&mut core, board_id);
+        assert!(initial.contains(&Effect::Net(net::Out::HaveBlobs {
+            board: board_id.into(), hashes: vec![hash_legacy.clone()],
+        })));
+        assert!(initial.contains(&Effect::Net(net::Out::WantBlobs {
+            board: board_id.into(), hashes: vec![hash_new.clone()],
+        })));
+        core.sync.sessions.get_mut(board_id).unwrap().progress.insert(hash_new.clone(), (50, 100));
+
+        // Transport saves received blob to canonical boards/{board}/blobs/{hash} and fires BlobReady.
+        core.store.write(&format!("boards/{board_id}/blobs/{hash_new}"), b"new-img").unwrap();
+        let ready = on_net(&mut core, net::In::BlobReady {
+            board: board_id.into(), hash: hash_new.clone(),
+        });
+        assert!(ready.contains(&Effect::Net(net::Out::HaveBlobs {
+            board: board_id.into(), hashes: vec![hash_new.clone()],
+        })));
+        assert!(!ready.iter().any(|e| matches!(e, Effect::Net(net::Out::WantBlobs { .. }))));
+        let sess = core.sync.sessions.get(board_id).unwrap();
+        assert!(sess.want.is_empty());
+        assert!(sess.progress.is_empty());
+        assert!(sess.have.contains(&hash_new));
+        assert!(sess.have.contains(&hash_legacy));
+        // Subsequent ticks do not re-request already-received blobs.
+        assert!(!blobs(&mut core, board_id).iter().any(|e| matches!(e, Effect::Net(net::Out::WantBlobs { .. }))));
+    }
+
+    #[test]
+    fn auto_host_uses_stored_access_record_without_google_token() {
+        let mut owner = core(7);
+        shared(&mut owner, "peer-a", Role::Editor);
+        owner.board_id = Some("board-1".into());
+        owner.board = Some(board());
+        owner.access.token = None;
+        owner.auth.user = None;
+        set_config(&owner, "board-1", &BoardSyncConfig { lan: true, relay_url: String::new() }).unwrap();
+
+        let effects = owner.dispatch(crate::Event::Tick, &Default::default());
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Auth(_))));
+        assert!(effects.iter().any(|e| matches!(e, Effect::Net(net::Out::Join { board, .. }) if board == "board-1")));
+        assert!(owner.sync.sessions.contains_key("board-1"));
+    }
+
+    #[test]
+    fn failed_sign_in_stops_auto_host_ticks_until_retry() {
+        let mut owner = core(7);
+        owner.board_id = Some("board-new".into());
+        owner.board = Some(board());
+        owner.access.token = None;
+        set_config(&owner, "board-new", &BoardSyncConfig { lan: true, relay_url: String::new() }).unwrap();
+
+        // First tick asks for a token once.
+        let first = owner.dispatch(crate::Event::Tick, &Default::default());
+        assert!(first.iter().any(|e| matches!(e, Effect::Auth(crate::auth::Out::Token { .. }))));
+        // While sign-in is in flight, ticks do not launch another sign-in.
+        assert!(!owner.dispatch(crate::Event::Tick, &Default::default())
+            .iter().any(|e| matches!(e, Effect::Auth(_))));
+
+        // Offline / cancelled sign-in fails -> stops auto-retry and exposes Retry action.
+        let _ = owner.dispatch(crate::Event::Auth(crate::auth::In::Failed("Sign-in cancelled".into())), &Default::default());
+        for _ in 0..3 {
+            let later = owner.dispatch(crate::Event::Tick, &Default::default());
+            assert!(!later.iter().any(|e| matches!(e, Effect::Auth(_))));
+        }
+        assert!(owner.panel(crate::ui::Panel::Toasts).unwrap().find("toasts:auth-error:retry").is_some());
+        owner.dialog = Some(crate::ui::Panel::Lan);
+        assert!(owner.panel(crate::ui::Panel::Lan).unwrap().find("lan:retry").is_some());
+
+        // Explicit Retry starts sign-in again once.
+        let retried = owner.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Toasts, "toasts:auth-error:retry".into(), crate::ui::Value::Click),
+            &Default::default(),
+        );
+        assert!(retried.iter().any(|e| matches!(e, Effect::Auth(crate::auth::Out::Token { .. }))));
+    }
+
+    #[test]
+    fn presence_transmits_cursor_drag_and_selections_and_follows_peer() {
+        let mut owner = core(7);
+        let peer_node = core(8).device.node_id();
+        shared(&mut owner, &peer_node, Role::Editor);
+        let mut item = crate::library::item("item-1", ref_editor::Kind::Rectangle, 400., 300.);
+        item.width = 200.;
+        item.height = 120.;
+        owner.board_id = Some("board-1".into());
+        owner.board = Some(Board::from_items("Shared", vec![item], 1).unwrap());
+        owner.dispatch(crate::Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        owner.sync.started = true;
+        owner.sync.sessions.insert("board-1".into(), Session::default());
+
+        // Pointer move and marquee drag populate local presence immediately and on tick.
+        let ptr = crate::gesture::Pointer {
+            at: [100., 80.], button: crate::gesture::Button::Left,
+            shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false,
+                                                                          pressure: None,
+        };
+        let moved = owner.dispatch(crate::Event::PointerMove(ptr), &Default::default());
+        assert!(moved.iter().any(|e| matches!(
+            e,
+            Effect::Net(net::Out::Presence { presence, .. })
+                if presence.cursor == Some([100., 80.])
+        )));
+        owner.dispatch(crate::Event::PointerDown(ptr), &Default::default());
+        let dragged = owner.dispatch(crate::Event::PointerMove(crate::gesture::Pointer {
+            at: [180., 160.], ..ptr
+        }), &Default::default());
+        assert!(dragged.iter().any(|e| matches!(
+            e,
+            Effect::Net(net::Out::Presence { presence, .. })
+                if presence.drag_rect == Some([100., 80., 80., 80.])
+        )));
+        owner.dispatch(crate::Event::PointerUp(crate::gesture::Pointer { at: [180., 160.], ..ptr }), &Default::default());
+        assert_eq!(owner.sync.local_drag_rect, None);
+
+        // Remote peer connects and announces selection + viewport + cursor.
+        on_net(&mut owner, net::In::PeerUp {
+            board: "board-1".into(), node: peer_node.clone(), user: net::PeerUser::default(),
+        });
+        on_net(&mut owner, net::In::Presence {
+            board: "board-1".into(),
+            node: peer_node.clone(),
+            presence: net::Presence {
+                cursor: Some([500., 360.]),
+                drag_rect: Some([350., 250., 100., 50.]),
+                selection: vec!["item-1".into()],
+                viewport: [200., 100., 600., 400.],
+            },
+        });
+        let sels = owner.peer_selections();
+        assert_eq!(sels.len(), 2);
+        assert!(sels.iter().any(|s| !s.marquee && (s.rect[0] - 400.).abs() < 1e-6 && (s.rect[2] - 200.).abs() < 1e-6));
+        assert!(sels.iter().any(|s| s.marquee && (s.rect[0] - 350.).abs() < 1e-6 && (s.rect[2] - 100.).abs() < 1e-6));
+
+        // Clicking peer avatar jumps camera to peer viewport and enables live follow.
+        owner.dispatch(
+            crate::Event::Ui(crate::ui::Panel::TopBar, "topbar:peers".into(), crate::ui::Value::Text(peer_node.clone())),
+            &Default::default(),
+        );
+        assert_eq!(owner.sync.following.as_deref(), Some(peer_node.as_str()));
+        assert!((owner.camera.zoom - 2.0).abs() < 1e-6);
+        let center_screen = owner.camera.to_screen([500., 300.]);
+        assert!((center_screen[0] - 600.).abs() < 1e-6 && (center_screen[1] - 400.).abs() < 1e-6);
+        assert!(owner.panel(crate::ui::Panel::TopBar).unwrap().find("topbar:following").is_some());
+
+        // Subsequent peer viewport updates move our camera automatically while following.
+        on_net(&mut owner, net::In::Presence {
+            board: "board-1".into(),
+            node: peer_node.clone(),
+            presence: net::Presence {
+                cursor: Some([900., 700.]),
+                drag_rect: None,
+                selection: vec![],
+                viewport: [600., 500., 1200., 800.],
+            },
+        });
+        assert!((owner.camera.zoom - 1.0).abs() < 1e-6);
+        assert!((owner.camera.x - (-600.)).abs() < 1e-6);
+
+        // Manual zoom/wheel disengages follow mode.
+        owner.dispatch(crate::Event::Wheel(crate::gesture::Wheel {
+            at: [600., 400.], dx: 0., dy: -120., ctrl: false, shift: false, alt: false, lines: false, precise: false,
+        }), &Default::default());
+        assert_eq!(owner.sync.following, None);
+    }
+
+    #[test]
+    fn relay_url_validates_restarts_transport_and_surfaces_connect_errors() {
+        let mut owner = core(7);
+        shared(&mut owner, "peer-a", Role::Editor);
+        owner.board_id = Some("board-1".into());
+        owner.board = Some(board());
+        owner.dialog = Some(crate::ui::Panel::Lan);
+        let _ = host(&mut owner, "board-1");
+
+        // Invalid relay URL is rejected without overwriting saved config.
+        let _ = owner.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Lan, "lan:relay-url".into(), crate::ui::Value::Text("ftp://bad".into())),
+            &Default::default(),
+        );
+        assert!(config(&owner, "board-1").relay_url.is_empty());
+        assert!(!owner.sync.relay_error.is_empty());
+        let tree = owner.panel(crate::ui::Panel::Lan).unwrap();
+        assert!(matches!(
+            &tree.find("lan:relay-url").unwrap().widget,
+            crate::ui::Widget::Field { error, .. } if !error.is_empty()
+        ));
+
+        // Valid relay URL saves and restarts transport with the relay URL.
+        let effects = owner.dispatch(
+            crate::Event::Ui(
+                crate::ui::Panel::Lan,
+                "lan:relay-url".into(),
+                crate::ui::Value::Text("https://relay.example.com".into()),
+            ),
+            &Default::default(),
+        );
+        assert!(owner.sync.relay_error.is_empty());
+        assert_eq!(config(&owner, "board-1").relay_url, "https://relay.example.com");
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Net(net::Out::Start { relay_url: Some(url), .. }) if url == "https://relay.example.com"
+        )));
+
+        // Transport connect failure clears sessions, surfaces in LAN dialog, suppresses presence ticks, and offers Retry.
+        let _ = on_net(&mut owner, net::In::Error("Could not connect to relay.".into()));
+        assert!(owner.sync.sessions.is_empty());
+        let after_err_tick = tick(&mut owner);
+        assert!(!after_err_tick.iter().any(|e| matches!(e, Effect::Net(net::Out::Presence { .. }))));
+        let tree = owner.panel(crate::ui::Panel::Lan).unwrap();
+        assert!(matches!(
+            &tree.find("lan:enabled").unwrap().widget,
+            crate::ui::Widget::Toggle { value: false, .. }
+        ));
+        assert!(matches!(
+            &tree.find("lan:net-error").unwrap().widget,
+            crate::ui::Widget::Text { text, tone: crate::ui::Tone::Error } if text == "Could not connect to relay."
+        ));
+        assert!(matches!(
+            &tree.find("lan:state").unwrap().widget,
+            crate::ui::Widget::Badge { tone: crate::ui::BadgeTone::Danger, .. }
+        ));
+        assert!(matches!(
+            &tree.find("lan:foot-status").unwrap().widget,
+            crate::ui::Widget::Badge { label, tone: crate::ui::BadgeTone::Danger, .. } if label == "Connection error"
+        ));
+        let retried = owner.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Lan, "lan:retry-connect".into(), crate::ui::Value::Click),
+            &Default::default(),
+        );
+        assert!(retried.iter().any(|e| matches!(
+            e,
+            Effect::Net(net::Out::Start { relay_url: Some(url), .. }) if url == "https://relay.example.com"
+        )));
+        let node = owner.device.node_id();
+        let _ = on_net(&mut owner, net::In::Started { board: "board-1".into(), node, ticket: "abc".into() });
+        assert!(owner.panel(crate::ui::Panel::Lan).unwrap().find("lan:net-error").is_none());
+    }
+
+    #[test]
+    fn first_time_synced_guest_board_writes_board_json_metadata() {
+        let mut owner = core(7);
+        let mut guest = core(8);
+        let owner_node = owner.device.node_id();
+        let guest_node = guest.device.node_id();
+        owner.board_id = Some("board-1".into());
+        owner.board = Some(Board::from_items("Synced Board", vec![], 1).unwrap());
+        crate::access::tests::shared(&mut owner, "peer-other", crate::access::Role::Viewer);
+        owner.sync.sessions.insert("board-1".into(), Session::default());
+
+        let tok = crate::access::tests::token(&owner, &guest_node);
+        guest.access.token = Some(tok.clone());
+        let link = make_link("board-1", Some(&owner_node));
+        let _ = open_link(&mut guest, &link);
+        let req = serde_json::to_vec(&serde_json::json!({ "request": { "token": tok } })).unwrap();
+        crate::access::on_message(&mut owner, "board-1", &guest_node, &req).unwrap();
+        let approve_fx = crate::access::approve(&mut owner, "board-1", &guest_node, crate::access::Role::Editor).unwrap();
+        let rec_bytes = approve_fx.iter().find_map(|e| match e {
+            Effect::Net(net::Out::Access { node, bytes, .. }) if node == &guest_node => Some(bytes.clone()),
+            _ => None,
+        }).unwrap();
+        let _ = on_net(&mut guest, net::In::Access {
+            board: "board-1".into(), node: owner_node.clone(), bytes: rec_bytes,
+        });
+
+        let snap = owner.board.as_ref().unwrap().snapshot().unwrap();
+        let fx = on_net(&mut guest, net::In::DocUpdate {
+            board: "board-1".into(),
+            node: owner_node,
+            bytes: snap,
+        });
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Error(_))), "{fx:?}");
+        let meta_bytes = guest.store.read("boards/board-1/board.json").expect("board.json written");
+        let meta: serde_json::Value = serde_json::from_slice(&meta_bytes).unwrap();
+        assert_eq!(meta["title"], "Synced Board");
+        assert!(meta["updated"].as_u64().unwrap_or(0) > 0);
+        let boards = crate::library::list(&guest);
+        assert_eq!(boards.len(), 1);
+        assert_eq!(boards[0].title, "Synced Board");
+        assert!(boards[0].updated > 0);
+    }
+
+    #[test]
+    fn guest_keep_waiting_auto_opens_board_when_approved_and_doc_arrives() {
+        let mut owner = core(7);
+        let mut guest = core(8);
+        let owner_node = owner.device.node_id();
+        let guest_node = guest.device.node_id();
+        owner.board_id = Some("board-1".into());
+        owner.board = Some(Board::from_items("Shared Board", vec![], 1).unwrap());
+        crate::access::tests::shared(&mut owner, "peer-other", crate::access::Role::Viewer);
+        owner.sync.sessions.insert("board-1".into(), Session::default());
+
+        // Guest joins board-1 and clicks "Keep waiting in background".
+        let tok = crate::access::tests::token(&owner, &guest_node);
+        guest.access.token = Some(tok.clone());
+        let link = make_link("board-1", Some(&owner_node));
+        let join_fx = open_link(&mut guest, &link);
+        assert!(!join_fx.iter().any(|e| matches!(e, Effect::Error(_))), "{join_fx:?}");
+        assert_eq!(guest.dialog, Some(crate::ui::Panel::Share));
+        assert!(guest.waiting_for_access());
+
+        let wait_fx = crate::panels::share::handle(&mut guest, "share:keep-waiting", crate::ui::Value::Click);
+        assert!(wait_fx.contains(&Effect::BoardChanged));
+        assert!(guest.board().is_none());
+        assert!(guest.dialog.is_none());
+        assert!(guest.access.auto_open.contains("board-1"));
+
+        // Guest works on another local board while waiting.
+        let _ = crate::library::create(&mut guest, "Other Local Board", "");
+        let other_id = guest.board_id().unwrap().to_owned();
+        assert_eq!(other_id.is_empty(), false);
+
+        // Owner receives guest request and approves them.
+        let req = serde_json::to_vec(&serde_json::json!({ "request": { "token": tok } })).unwrap();
+        crate::access::on_message(&mut owner, "board-1", &guest_node, &req).unwrap();
+        let approve_fx = crate::access::approve(&mut owner, "board-1", &guest_node, crate::access::Role::Editor).unwrap();
+        let rec_bytes = approve_fx.iter().find_map(|e| match e {
+            Effect::Net(net::Out::Access { node, bytes, .. }) if node == &guest_node => Some(bytes.clone()),
+            _ => None,
+        }).unwrap();
+
+        // Guest receives admission record (doc not yet on disk -> stays in auto_open and refreshes join).
+        let admit_fx = on_net(&mut guest, net::In::Access {
+            board: "board-1".into(), node: owner_node.clone(), bytes: rec_bytes,
+        });
+        assert!(admit_fx.iter().any(|e| matches!(e, Effect::Net(net::Out::Join { board, .. }) if board == "board-1")));
+        assert!(guest.access.auto_open.contains("board-1"));
+
+        // Owner sends the board snapshot; guest auto-opens board-1.
+        let snap = owner.board.as_ref().unwrap().snapshot().unwrap();
+        let doc_fx = on_net(&mut guest, net::In::DocUpdate {
+            board: "board-1".into(), node: owner_node, bytes: snap,
+        });
+        assert!(doc_fx.contains(&Effect::BoardChanged));
+        assert_eq!(guest.board_id(), Some("board-1"));
+        assert_eq!(guest.board().unwrap().title(), "Shared Board");
+        assert!(!guest.access.auto_open.contains("board-1"));
+    }
+
+    fn encode_relay_ticket(node_hex: &str, relay_url: &str) -> String {
+        // Matches postcard::to_stdvec(&EndpointAddr { id, addrs: [TransportAddr::Relay(url)] }).
+        let mut bytes: Vec<u8> = (0..64).step_by(2)
+            .map(|i| u8::from_str_radix(&node_hex[i..i + 2], 16).unwrap()).collect();
+        bytes.push(1); // BTreeSet len = 1
+        bytes.push(0); // TransportAddr::Relay variant = 0
+        let mut len = relay_url.len();
+        loop {
+            let mut b = (len & 0x7f) as u8;
+            len >>= 7;
+            if len != 0 { b |= 0x80; }
+            bytes.push(b);
+            if len == 0 { break; }
+        }
+        bytes.extend_from_slice(relay_url.as_bytes());
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn internet_setting_enables_relay_fallback_custom_url_and_share_join_flow() {
+        let mut owner = core(7);
+        let mut guest = core(8);
+        let owner_node = owner.device.node_id();
+        let guest_node = guest.device.node_id();
+        owner.board_id = Some("board-net".into());
+        owner.board = Some(Board::from_items("Remote Board", vec![], 1).unwrap());
+        owner.access.token = Some("owner-tok".into());
+
+        // Default Connection is LAN only -> Start uses relay_url: None.
+        let lan_fx = host(&mut owner, "board-net");
+        assert!(lan_fx.iter().any(|e| matches!(e, Effect::Net(net::Out::Start { relay_url: None, .. }))));
+
+        // Switching Connection to Internet with empty Relay URL uses the n0 map or build override.
+        let net_fx = owner.dispatch(
+            crate::Event::Set("syncConnection".into(), crate::settings::Value::Text("internet".into())),
+            &Default::default(),
+        );
+        assert!(net_fx.iter().any(|e| matches!(
+            e,
+            Effect::Net(net::Out::Start { relay_url: Some(url), .. }) if url == DEFAULT_RELAY
+        )));
+
+        // Setting a custom Relay URL (including iroh FQDN trailing dot) restarts transport with that URL.
+        let custom_fx = owner.dispatch(
+            crate::Event::Set("syncRelayUrl".into(), crate::settings::Value::Text("https://relay.e18.us.".into())),
+            &Default::default(),
+        );
+        assert!(custom_fx.iter().any(|e| matches!(
+            e,
+            Effect::Net(net::Out::Start { relay_url: Some(url), .. }) if url == "https://relay.e18.us."
+        )));
+
+        // Invalid Relay URL is rejected without overwriting the saved setting.
+        let bad_fx = owner.dispatch(
+            crate::Event::Set("syncRelayUrl".into(), crate::settings::Value::Text("ftp://bad".into())),
+            &Default::default(),
+        );
+        assert!(bad_fx.iter().any(|e| matches!(e, Effect::Error(_))));
+        assert_eq!(configured_relay_url(&owner), "https://relay.e18.us.");
+
+        // Share dialog disables copy until transport reports its relay ticket, then copies link with relay ticket.
+        owner.dialog = Some(crate::ui::Panel::Share);
+        let pending_share = crate::panels::share::build(&owner).unwrap();
+        assert!(matches!(
+            pending_share.find("share:copy").unwrap().widget,
+            crate::ui::Widget::ActionButton { disabled: true, .. }
+        ));
+        let ticket = encode_relay_ticket(&owner_node, "https://relay.e18.us./");
+        assert_eq!(peer_ticket_relay(&ticket).as_deref(), Some("https://relay.e18.us./"));
+        let _ = on_net(&mut owner, net::In::Started { board: "board-net".into(), node: owner_node.clone(), ticket: ticket.clone() });
+        let copy_fx = crate::panels::share::handle(&mut owner, "share:copy", crate::ui::Value::Click);
+        let copied_link = copy_fx.iter().find_map(|e| match e {
+            Effect::Copy(link) => Some(link.clone()),
+            _ => None,
+        }).expect("invite link copied");
+        assert_eq!(copied_link, make_link("board-net", Some(&ticket)));
+
+        // Guest (still in default LAN-only global setting) opens the invite link:
+        // adopts the https:// relay for this board, pins owner, and starts transport with that relay.
+        let tok = crate::access::tests::token(&owner, &guest_node);
+        guest.access.token = Some(tok.clone());
+        let join_fx = open_link(&mut guest, &copied_link);
+        assert!(!internet_mode(&guest), "global setting stays LAN only");
+        assert!(join_fx.iter().any(|e| matches!(
+            e,
+            Effect::Net(net::Out::Start { relay_url: Some(url), .. }) if url == "https://relay.e18.us./"
+        )));
+        assert!(join_fx.iter().any(|e| matches!(
+            e,
+            Effect::Net(net::Out::Join { board, peers, .. }) if board == "board-net" && peers == &vec![ticket.clone()]
+        )));
+
+        // Uninvited edits are dropped before owner approval.
+        let mut fake = Board::from_items("Hijack", vec![], 9).unwrap();
+        fake.commit(Command::Rename { title: "Tampered".into() }).unwrap();
+        assert!(on_net(&mut owner, net::In::DocUpdate {
+            board: "board-net".into(), node: guest_node.clone(), bytes: fake.snapshot().unwrap(),
+        }).is_empty());
+
+        // Owner verifies Google token, approves guest, and both exchange a live doc edit.
+        let req = serde_json::to_vec(&serde_json::json!({ "request": { "token": tok } })).unwrap();
+        crate::access::on_message(&mut owner, "board-net", &guest_node, &req).unwrap();
+        let approve_fx = crate::access::approve(&mut owner, "board-net", &guest_node, crate::access::Role::Editor).unwrap();
+        let rec_bytes = approve_fx.iter().find_map(|e| match e {
+            Effect::Net(net::Out::Access { node, bytes, .. }) if node == &guest_node => Some(bytes.clone()),
+            _ => None,
+        }).unwrap();
+        let _ = on_net(&mut guest, net::In::Access {
+            board: "board-net".into(), node: owner_node.clone(), bytes: rec_bytes.clone(),
+        });
+        // Re-delivering the same access revision is ignored (no re-broadcast amplification).
+        let dup_fx = on_net(&mut guest, net::In::Access {
+            board: "board-net".into(), node: owner_node.clone(), bytes: rec_bytes,
+        });
+        assert!(dup_fx.is_empty());
+
+        let snap = owner.board.as_ref().unwrap().snapshot().unwrap();
+        let _ = on_net(&mut guest, net::In::DocUpdate { board: "board-net".into(), node: owner_node.clone(), bytes: snap });
+        assert_eq!(guest.board().unwrap().title(), "Remote Board");
+
+        // Untrusted http:// relay inside a ticket is not auto-adopted in LAN-only mode, and malformed hex is rejected.
+        let mut other = core(9);
+        other.access.token = Some("t".into());
+        let http_ticket = encode_relay_ticket(&owner_node, "http://127.0.0.1:3340/");
+        let http_fx = open_link(&mut other, &make_link("board-http", Some(&http_ticket)));
+        #[cfg(not(feature = "dev-links"))]
+        assert!(!dev_links(), "dev_links must default to false in unit tests");
+        let expected = dev_links().then(|| "http://127.0.0.1:3340/".to_owned());
+        assert!(http_fx.iter().any(|e| matches!(e, Effect::Net(net::Out::Start { relay_url, .. }) if *relay_url == expected)));
+        assert!(peer_node(&format!("{owner_node}zzzz")).is_none());
+
+        // Internet mode still dials the inviter through the relay its ticket names.
+        let mut roaming = core(10);
+        roaming.access.token = Some("t".into());
+        roaming.dispatch(crate::Event::Set("syncConnection".into(), crate::settings::Value::Text("internet".into())), &Default::default());
+        assert!(internet_mode(&roaming));
+        let fx = open_link(&mut roaming, &make_link("board-roam", Some(&ticket)));
+        assert!(fx.iter().any(|e| matches!(
+            e, Effect::Net(net::Out::Start { relay_url: Some(url), .. }) if url == "https://relay.e18.us./"
+        )), "{fx:?}");
+    }
+
+    /// K5: the keeper hooks (spec `docs/specs/2026-11-23-board-keeper.md`, plan section K5).
+    mod keeper {
+        use super::*;
+        use crate::access::Pending;
+        use crate::keep::tests::{appends, head, id, keeper_bound, Dev, Memory, KEEPER};
+        use crate::settings::Value;
+        use crate::{Event, Store};
+        use ed25519_dalek::SigningKey;
+        use ref_keep::entry::Entry;
+        use ref_keep::record::SignedKeep;
+        use ref_keep::wire::{self, FromKeeper};
+        use std::{cell::Cell, rc::Rc};
+
+        const B: &str = "board-1";
+
+        fn keeper_addr() -> String { format!("{}@https://relay.test", id(KEEPER)) }
+
+        struct Node { core: Core, clock: Rc<Cell<u64>>, store: Memory }
+        impl Node {
+            /// A device in Internet mode with a keeper set up.
+            fn new(seed: u8) -> Self { Self::with_store(seed, Memory::default()) }
+            /// The same device started again on what it saved.
+            fn with_store(seed: u8, store: Memory) -> Self {
+                let clock = Rc::new(Cell::new(1_000_100_000));
+                let mut core = Core::new(Box::new(store.clone()), seed as u64);
+                core.set_device(Box::new(Dev { key: SigningKey::from_bytes(&[seed; 32]), clock: clock.clone() }));
+                core.access.client_id = "app".into();
+                core.settings.set("syncConnection", Value::Text("internet".into())).unwrap();
+                keep::set_keeper(&mut core, Some(keeper_addr()));
+                keep::hello_came(&mut core);
+                Node { core, clock, store }
+            }
+            fn id(&self) -> String { self.core.device.node_id() }
+            fn set(&mut self, key: &str, value: &str) -> Vec<Effect> {
+                self.core.dispatch(Event::Set(key.into(), Value::Text(value.into())), &Default::default())
+            }
+            /// `sync::tick` every 500 ms for `ms`; every effect.
+            fn ticks(&mut self, ms: u64) -> Vec<Effect> {
+                let mut fx = Vec::new();
+                for _ in 0..ms / 500 {
+                    self.clock.set(self.clock.get() + 500);
+                    fx.extend(tick(&mut self.core));
+                }
+                fx
+            }
+            fn frame(&mut self, msg: FromKeeper) -> Vec<Effect> {
+                on_net(&mut self.core, net::In::KeeperFrame { board: B.into(), bytes: wire::encode(&msg).unwrap() })
+            }
+            fn edit(&mut self, title: &str) {
+                self.core.board.as_mut().unwrap().commit(Command::Rename { title: title.into() }).unwrap();
+            }
+            fn title(&self) -> String { self.core.board.as_ref().unwrap().title().to_owned() }
+            /// Take the access record of `from` the way a device being admitted does.
+            fn admit(&mut self, from: &Node) {
+                self.core.access.pending.insert(B.into(), Pending { owner: from.id(), since: 0, asked_at: Some(0), approval_confirmed: false, retried: false, grant: None });
+                let msg = serde_json::to_vec(&serde_json::json!({ "record": access::record(&from.core, B).unwrap() })).unwrap();
+                access::on_message(&mut self.core, B, &from.id(), &msg).unwrap();
+            }
+        }
+
+        fn puts(fx: &[Effect]) -> Vec<(u32, SignedKeep, Option<Entry>)> {
+            crate::keep::tests::puts(fx).into_iter().map(|(tag, _, rec, snap)| (tag, rec, snap)).collect()
+        }
+        fn opens(fx: &[Effect]) -> Vec<[u8; 16]> {
+            crate::keep::tests::opens(fx).into_iter().map(|(keep, _, _)| keep).collect()
+        }
+        fn any_keep(fx: &[Effect]) -> bool {
+            keeper_bound(fx) || fx.iter().any(|e| matches!(e, Effect::Net(net::Out::KeepClose { .. } | net::Out::KeepRecord { .. })))
+        }
+        fn kstate(head: u64) -> wire::State {
+            wire::State { rev: 1, epoch: 1, snap_seq: 1, head_seq: head, log_bytes: 0, blob_bytes: 0 }
+        }
+
+        /// Owner (seed 7) hosting board-1 with "Ana Nguyen" (seed 8) as an editor.
+        fn owner() -> Node {
+            let mut o = Node::new(7);
+            o.core.board_id = Some(B.into());
+            o.core.board = Some(board());
+            access::fixture_owner(&mut o.core, B, &[("Ana Nguyen", id(8))]).unwrap();
+            host(&mut o.core, B);
+            o
+        }
+
+        /// Turn keeping on and let the keeper accept it with `head_seq`: record 1 and its snapshot entry.
+        fn keep_on(o: &mut Node, head_seq: u64) -> (SignedKeep, Entry) {
+            let fx = keep::turn_on(&mut o.core, B).unwrap();
+            let (tag, rec, snap) = puts(&fx).remove(0);
+            o.frame(FromKeeper::Ack { tag, seq: 1, state: kstate(head_seq) });
+            assert!(keep::is_kept(&o.core, B));
+            (rec, snap.unwrap())
+        }
+
+        fn create_link(o: &mut Node, role: access::Role) -> (String, Vec<Effect>) {
+            let fx = access::create_link(&mut o.core, B, role, false).unwrap();
+            let link = access::record(&o.core, B).unwrap().body.links.last().unwrap().id.clone();
+            (link, fx)
+        }
+
+        /// A first-time guest (seed 9) of a link of a kept board, its link opened, nobody answering.
+        struct Guest { o: Node, g: Node, rec: SignedKeep, snap: Entry, link: String, joined: Vec<Effect> }
+
+        fn link_guest(role: access::Role) -> Guest {
+            let mut o = owner();
+            let (link, _) = create_link(&mut o, role);
+            let (rec, snap) = keep_on(&mut o, 1);
+            let url = access::guest_link_url(&mut o.core, B, &link).unwrap();
+            let mut g = Node::new(9);
+            let joined = open_link_in(&mut g.core, &url, false);
+            Guest { o, g, rec, snap, link, joined }
+        }
+
+        impl Guest {
+            /// The open at the keeper (with the link), then the keeper's record and the kept snapshot.
+            fn load(&mut self) -> Vec<Effect> {
+                assert_eq!(opens(&self.joined), vec![head(&self.rec).keep_id]);
+                let keep = head(&self.rec).keep_id;
+                let mut fx = self.g.frame(FromKeeper::Opened { keep, record: self.rec.clone(), state: kstate(1) });
+                fx.extend(self.g.frame(FromKeeper::Entry { keep, seq: 1, entry: self.snap.clone() }));
+                fx
+            }
+
+            /// The guest joins through its link at the owner: the owner's record that admits it, as sent to it.
+            fn inviter_record(&mut self) -> Vec<u8> {
+                let secret = self.o.core.access.link_secrets[B][&self.link].clone();
+                let join = serde_json::json!({ "linkJoin": { "link": self.link, "secret": secret, "name": "Gina" } });
+                let fx = access::on_message(&mut self.o.core, B, &self.g.id(), &serde_json::to_vec(&join).unwrap()).unwrap();
+                fx.iter().find_map(|e| match e {
+                    Effect::Net(net::Out::Access { node, bytes, .. }) if *node == self.g.id() => Some(bytes.clone()),
+                    _ => None,
+                }).unwrap()
+            }
+        }
+
+        /// An editor device (seed 8) with the access record and the keep record, editing its copy of the board.
+        fn editor_entry(o: &Node, rec: &SignedKeep, title: &str) -> Entry {
+            let mut e = Node::new(8);
+            e.admit(o);
+            on_net(&mut e.core, net::In::KeepRecord { board: B.into(), node: o.id(), bytes: wire::encode(rec).unwrap() });
+            assert!(keep::is_kept(&e.core, B));
+            let snap = o.core.board.as_ref().unwrap().snapshot().unwrap();
+            e.core.board_id = Some(B.into());
+            e.core.board = Some(Board::from_snapshot(&snap, 8).unwrap());
+            e.edit(title);
+            appends(&flush(&mut e.core)).remove(0).1
+        }
+
+        // 1
+        #[test]
+        fn a_link_of_a_kept_board_carries_the_keep_id() {
+            let mut o = owner();
+            let (rec, _) = keep_on(&mut o, 1);
+            let (_, fx) = create_link(&mut o, access::Role::Editor);
+            let url = fx.iter().find_map(|e| match e { Effect::Copy(u) => Some(u.clone()), _ => None }).unwrap();
+            let keep = head(&rec).keep_id;
+            assert!(url.ends_with(&format!("&k={}", ref_keep::encode_hex(&keep))), "{url}");
+            assert_eq!(parse_board_link(&url).unwrap().keep, Some(keep));
+            let plain = parse_board_link("https://miref.e18.us/b/board-1#t=abc&l=l1&s=s1").unwrap();
+            assert_eq!((plain.keep, plain.grant), (None, Some(("l1".into(), "s1".into()))));
+            let old = parse_board_link("miref://board/board-1?peer=abc").unwrap();
+            assert_eq!(old, BoardLink { board: B.into(), peer: Some("abc".into()), grant: None, keep: None, keeper: None });
+        }
+
+        // 2
+        #[test]
+        fn a_link_with_k_opens_the_keeper_at_once_and_one_without_k_probes_after_four_seconds() {
+            let mut t = link_guest(access::Role::Editor);
+            let keep = head(&t.rec).keep_id;
+            // `k=` says the board is kept: no wait for the ticket peer (plan Q2: open within 3 s).
+            assert_eq!(opens(&t.joined), vec![keep]);
+            assert!(opens(&t.g.ticks(10_000)).is_empty());
+            // The keeper does not know it: nothing more in this session, also after the link is opened again.
+            t.g.frame(FromKeeper::Refused { keep, why: wire::REASON_NOT_KEPT });
+            let url = access::guest_link_url(&mut t.o.core, B, &t.link).unwrap();
+            assert!(opens(&open_link_in(&mut t.g.core, &url, false)).is_empty());
+            assert!(opens(&t.g.ticks(10_000)).is_empty());
+            // Without `k=`: the id comes from the ticket node.
+            let mut g = Node::new(10);
+            assert!(opens(&open_link_in(&mut g.core, url.split("&k=").next().unwrap(), false)).is_empty());
+            assert!(opens(&g.ticks(3_500)).is_empty());
+            let salt = ref_keep::keys::keep_salt(B);
+            let from_ticket = ref_keep::keys::keep_id(&salt, &ref_keep::decode_hex_exact::<32>(&t.o.id()).unwrap());
+            assert_eq!(opens(&g.ticks(500)), vec![from_ticket]);
+        }
+
+        // 3
+        #[test]
+        fn a_first_time_edit_link_guest_opens_the_kept_copy() {
+            let mut t = link_guest(access::Role::Editor);
+            // Before the snapshot: today's waiting state.
+            assert!(!t.g.core.board_visible());
+            assert_eq!(t.g.core.dialog, Some(crate::ui::Panel::Share));
+            assert!(access::waiting_text(&t.g.core, B).is_some());
+            assert!(read_only(&t.g.core));
+            let fx = t.load();
+            assert!(fx.iter().any(|e| matches!(e, Effect::BoardChanged)), "{fx:?}");
+            assert!(t.g.core.board_visible());
+            assert_eq!(t.g.core.dialog, None);
+            assert_eq!(access::waiting_text(&t.g.core, B), None);
+            assert!(t.g.core.access.pending.contains_key(B));
+            assert!(!read_only(&t.g.core));
+            t.g.edit("By guest");
+            assert_eq!(appends(&flush(&mut t.g.core)).len(), 1);
+        }
+
+        // 3 (view link)
+        #[test]
+        fn a_first_time_view_link_guest_is_read_only() {
+            let mut t = link_guest(access::Role::Viewer);
+            t.load();
+            assert!(t.g.core.board_visible());
+            assert!(read_only(&t.g.core));
+        }
+
+        // 4b (K8 bug 3): a guest that only reached the board through the keeper is reopened without its link.
+        #[test]
+        fn a_reopened_keeper_link_guest_stays_a_guest() {
+            let mut t = link_guest(access::Role::Editor);
+            t.load();
+            let snap = t.g.core.board.as_ref().unwrap().snapshot().unwrap();
+            let reopen = |store: Memory, signed_in: bool| {
+                let mut g = Node::with_store(9, store);
+                g.core.board_id = Some(B.into());
+                g.core.board = Some(Board::from_snapshot(&snap, 9).unwrap());
+                if signed_in {
+                    g.core.auth.user = Some(crate::auth::User { email: "gina@example.com".into(), name: "Gina".into(), ..Default::default() });
+                    g.core.access.token = Some("token".into());
+                }
+                let fx = host(&mut g.core, B);
+                (g, fx)
+            };
+            let (g, fx) = reopen(t.g.store.clone(), true);
+            assert!(access::record(&g.core, B).is_none(), "it made itself owner");
+            assert!(g.core.access.pending.get(B).is_some_and(|p| p.grant.is_some()), "it waits as a link guest");
+            let proof = fx.iter().any(|e| matches!(e, Effect::Net(net::Out::KeepOpen { proof: Some(_), .. })));
+            assert!(proof, "it opens the keeper with the link: {fx:?}");
+            assert!(g.core.board_visible() && !read_only(&g.core));
+
+            // Keeper state but no saved link (say from an older build): still no record of its own.
+            let store = t.g.store.clone();
+            store.0.borrow_mut().retain(|n, _| !n.ends_with(".join"));
+            let (g, _) = reopen(store, true);
+            assert!(access::record(&g.core, B).is_none(), "it made itself owner");
+
+            // Admitted: the saved link is gone.
+            let bytes = t.inviter_record();
+            on_net(&mut t.g.core, net::In::Access { board: B.into(), node: t.o.id(), bytes });
+            assert!(!t.g.store.0.borrow().keys().any(|n| n.ends_with(".join")));
+        }
+
+        // 4c: the web page opens `/b/<board>` with no link in the address; the saved guest link is used.
+        #[test]
+        fn a_keeper_link_guest_opened_without_its_link_uses_the_saved_link() {
+            let mut t = link_guest(access::Role::Editor);
+            t.load();
+            let mut g = Node::with_store(9, t.g.store.clone());
+            let fx = open_link_in(&mut g.core, "https://miref.e18.us/b/board-1", false);
+            assert!(g.core.access.resume_link.is_none(), "no sign-in asked: {fx:?}");
+            assert!(g.core.access.pending.get(B).is_some_and(|p| p.grant.is_some()), "it waits as a link guest");
+            assert!(access::record(&g.core, B).is_none());
+            assert!(g.core.board_visible() && !read_only(&g.core));
+        }
+
+        // 4
+        #[test]
+        fn the_inviters_record_then_makes_the_guest_a_normal_guest() {
+            let mut t = link_guest(access::Role::Editor);
+            t.load();
+            let bytes = t.inviter_record();
+            let version = t.g.core.board.as_ref().unwrap().version();
+            let fx = on_net(&mut t.g.core, net::In::Access { board: B.into(), node: t.o.id(), bytes });
+            assert!(!t.g.core.access.pending.contains_key(B));
+            assert_eq!(access::role_of(&access::record(&t.g.core, B).unwrap(), &t.g.id()), Some(access::Role::Editor));
+            assert!(t.g.core.board_visible() && !read_only(&t.g.core));
+            // Nothing is downloaded again: the board stays, and it joins with the version it has.
+            assert_eq!(t.g.core.board.as_ref().unwrap().version(), version);
+            assert!(fx.iter().all(|e| !matches!(e, Effect::Net(net::Out::Join { version, .. }) if version.is_empty())), "{fx:?}");
+        }
+
+        // 5
+        #[test]
+        fn removing_reseals_after_the_catch_up_and_admitting_keeps_the_epoch() {
+            let mut o = owner();
+            let (rec, snap) = keep_on(&mut o, 3);
+            // Admitting someone: a Put in the same epoch.
+            let (_, fx) = create_link(&mut o, access::Role::Editor);
+            let (tag, next, _) = puts(&fx).remove(0);
+            assert_eq!(head(&next).epoch, 1);
+            o.frame(FromKeeper::Ack { tag, seq: 1, state: kstate(3) });
+            // Removing Ana: re-seal waits until this device has the keeper's log (head 3, seen 1).
+            let fx = access::remove(&mut o.core, B, "ana.nguyen@example.com").unwrap();
+            assert!(puts(&fx).is_empty());
+            assert_eq!(keep::status(&o.core, B), keep::KeepStatus::Pending);
+            let keep = head(&rec).keep_id;
+            let fx = o.frame(FromKeeper::Entry { keep, seq: 3, entry: snap });
+            let (_, resealed, _) = puts(&fx).remove(0);
+            assert_eq!(head(&resealed).epoch, 2);
+        }
+
+        // 6
+        #[test]
+        fn a_keeper_ack_with_no_peer_clears_the_status_note() {
+            let mut o = owner();
+            keep_on(&mut o, 1);
+            o.edit("Edited");
+            assert!(unsent_changes(&o.core) && status_note(&o.core).is_some());
+            let (tag, _) = appends(&o.ticks(1_000)).remove(0);
+            let fx = o.frame(FromKeeper::Ack { tag, seq: 2, state: kstate(2) });
+            assert!(!unsent_changes(&o.core));
+            assert_eq!(status_note(&o.core), None);
+            assert!(fx.contains(&Effect::View), "{fx:?}");
+        }
+
+        // 7
+        #[test]
+        fn a_kept_update_for_a_closed_board_without_a_session_is_saved() {
+            let mut o = owner();
+            let (rec, _) = keep_on(&mut o, 1);
+            let entry = editor_entry(&o, &rec, "From Ana");
+            let snap = o.core.board.as_ref().unwrap().snapshot().unwrap();
+            crate::library::persist_snapshot(&o.core, B, "Shared", &snap).unwrap();
+            o.core.board = None;
+            o.core.board_id = None;
+            o.core.sync.sessions.clear();
+            o.frame(FromKeeper::Entry { keep: head(&rec).keep_id, seq: 2, entry });
+            let saved = o.core.store.read(&format!("boards/{B}/doc.loro")).unwrap();
+            assert_eq!(Board::from_snapshot(&saved, 1).unwrap().title(), "From Ana");
+        }
+
+        // 13
+        #[test]
+        fn a_kept_update_for_the_open_board_without_a_session_is_imported() {
+            let mut o = owner();
+            let (rec, _) = keep_on(&mut o, 1);
+            let entry = editor_entry(&o, &rec, "From Ana");
+            o.core.sync.sessions.clear();
+            o.frame(FromKeeper::Entry { keep: head(&rec).keep_id, seq: 2, entry });
+            assert_eq!(o.title(), "From Ana");
+        }
+
+        // 8
+        #[test]
+        fn a_board_that_is_not_kept_never_talks_to_the_keeper() {
+            let mut o = owner();
+            let fx = on_net(&mut o.core, net::In::PeerUp { board: B.into(), node: id(8), user: net::PeerUser::default() });
+            let mut all = fx;
+            o.edit("Edited");
+            all.extend(o.ticks(10_000));
+            all.extend(flush(&mut o.core));
+            assert!(!any_keep(&all), "{all:?}");
+        }
+
+        // 10
+        #[test]
+        fn an_entry_by_a_viewer_is_not_imported_even_when_the_keep_record_says_write() {
+            let mut o = owner();
+            let (rec, _) = keep_on(&mut o, 1);
+            let entry = editor_entry(&o, &rec, "From Ana");
+            // Ana becomes a viewer; the keep record still lists her as a writer until the re-seal is acked.
+            access::set_role(&mut o.core, B, "ana.nguyen@example.com", access::Role::Viewer).unwrap();
+            o.frame(FromKeeper::Entry { keep: head(&rec).keep_id, seq: 2, entry });
+            assert_eq!(o.title(), "Shared");
+        }
+
+        // 11
+        #[test]
+        fn an_expired_edit_link_entry_is_imported_and_the_owner_reseals_without_the_link() {
+            let mut t = link_guest(access::Role::Editor);
+            t.load();
+            t.g.edit("By guest");
+            let (_, entry) = appends(&flush(&mut t.g.core)).remove(0);
+            t.o.clock.set(t.o.clock.get() + 8 * 24 * 3_600_000);
+            t.o.frame(FromKeeper::Entry { keep: head(&t.rec).keep_id, seq: 2, entry });
+            assert_eq!(t.o.title(), "By guest");
+            let fx = t.o.ticks(500);
+            let (_, resealed, _) = puts(&fx).remove(0);
+            let (h, acl) = ref_keep::record::verify(&resealed).unwrap();
+            assert_eq!((h.epoch, acl.links.len()), (2, 0));
+        }
+
+        // 12
+        #[test]
+        fn records_from_a_third_device_or_from_the_keeper_never_reach_the_access_store() {
+            let mut t = link_guest(access::Role::Editor);
+            t.load();
+            let third = id(12);
+            let forged = access::tests::forged_owner_record(12, &t.o.id());
+            let msg = serde_json::to_vec(&serde_json::json!({ "record": forged })).unwrap();
+            let fx = on_net(&mut t.g.core, net::In::Access { board: B.into(), node: third.clone(), bytes: msg });
+            assert!(fx.iter().all(|e| !matches!(e, Effect::Net(net::Out::Access { node, .. }) if *node == third)), "{fx:?}");
+            let json = serde_json::to_vec(&forged).unwrap();
+            on_net(&mut t.g.core, net::In::KeepRecord { board: B.into(), node: third.clone(), bytes: json.clone() });
+            on_net(&mut t.g.core, net::In::KeeperFrame { board: B.into(), bytes: json });
+            assert!(access::record(&t.g.core, B).is_none());
+            assert!(t.g.core.access.pending.contains_key(B));
+            assert!(!authorized(&t.g.core, B, &third));
+            // The inviter's own record is accepted as today.
+            let bytes = t.inviter_record();
+            on_net(&mut t.g.core, net::In::Access { board: B.into(), node: t.o.id(), bytes });
+            assert!(!t.g.core.access.pending.contains_key(B));
+        }
+
+        // 14
+        #[test]
+        fn flush_sends_an_unsent_edit_of_a_kept_board_at_once() {
+            let mut o = owner();
+            keep_on(&mut o, 1);
+            o.edit("Edited");
+            assert_eq!(appends(&flush(&mut o.core)).len(), 1);
+        }
+
+        // keeper-perf: the shells' send-now path (`Core::send_pending`) reaches the keeper too, not only the tick.
+        #[test]
+        fn send_pending_sends_an_edit_of_a_kept_board_to_the_keeper() {
+            let mut o = owner();
+            keep_on(&mut o, 1);
+            o.edit("Edited");
+            assert_eq!(appends(&o.core.send_pending()).len(), 1);
+        }
+
+        // 15
+        #[test]
+        fn lan_only_never_reaches_the_keeper() {
+            let mut o = owner();
+            keep_on(&mut o, 1);
+            let url = {
+                let (link, _) = create_link(&mut o, access::Role::Editor);
+                access::guest_link_url(&mut o.core, B, &link).unwrap()
+            };
+            let fx = o.set("syncConnection", "lan");
+            assert!(fx.iter().any(|e| matches!(e, Effect::Net(net::Out::KeepClose { .. }))), "{fx:?}");
+            let mut all = host(&mut o.core, B);
+            o.edit("Edited");
+            all.extend(o.ticks(10_000));
+            all.extend(flush(&mut o.core));
+            let mut g = Node::new(9);
+            g.set("syncConnection", "lan");
+            all.extend(open_link_in(&mut g.core, &url, false));
+            all.extend(g.ticks(10_000));
+            all.extend(flush(&mut g.core));
+            assert!(!keeper_bound(&all), "{all:?}");
+            assert!(g.core.sync.keep_probed.is_empty());
+            assert_eq!(opens(&o.set("syncConnection", "internet")).len(), 1);
+            let fx = o.set("syncConnection", "lan");
+            assert!(fx.iter().any(|e| matches!(e, Effect::Net(net::Out::KeepClose { .. }))), "{fx:?}");
+        }
+
+        // 16
+        #[test]
+        fn a_keeper_in_a_link_is_read_only_for_dev_links() {
+            let o = Node::new(7);
+            let link = format!("https://miref.e18.us/b/board-1#t={}&l=l1&s=s1&keeper={}", o.id(), keeper_addr());
+            assert_eq!(parse_board_link_in(&link, true).unwrap().keeper, Some(keeper_addr()));
+            assert_eq!(parse_board_link_in(&link, false).unwrap().keeper, None);
+            let is_keeper = |e: &Effect| matches!(e, Effect::Net(net::Out::Keeper { addr: Some(a) }) if *a == keeper_addr());
+            let mut g = Node::new(9);
+            keep::set_keeper(&mut g.core, None);
+            assert!(open_link_in(&mut g.core, &link, true).iter().any(is_keeper));
+            let mut g = Node::new(10);
+            keep::set_keeper(&mut g.core, None);
+            assert!(!open_link_in(&mut g.core, &link, false).iter().any(is_keeper));
+        }
+
+        #[test]
+        fn a_keeper_from_a_link_is_used_again_after_a_restart() {
+            let o = Node::new(7);
+            let link = format!("https://miref.e18.us/b/board-1#t={}&l=l1&s=s1&keeper={}", o.id(), keeper_addr());
+            let mut g = Node::new(9);
+            keep::set_keeper(&mut g.core, None);
+            open_link_in(&mut g.core, &link, true);
+            let cold = Core::new(Box::new(g.store.clone()), 9);
+            // Nothing is cached before a board opens; Share still knows a keeper can be used.
+            assert_eq!(keep::keeper(&cold), None);
+            assert!(keep::keeper_available(&cold));
+            let mut again = Node::with_store(9, g.store.clone());
+            keep::set_keeper(&mut again.core, None);
+            let fx = start_for(&mut again.core, Some(B));
+            assert!(fx.iter().any(|e| matches!(e, Effect::Net(net::Out::Keeper { addr: Some(a) }) if *a == keeper_addr())), "{fx:?}");
+            assert_eq!(keep::keeper(&again.core), Some(keeper_addr().as_str()));
+        }
+
+        #[test]
+        fn a_start_with_no_keeper_set_uses_the_keep_records_keeper() {
+            let mut o = owner();
+            keep::turn_on(&mut o.core, B).unwrap();
+            let mut again = Node::with_store(7, o.store.clone());
+            keep::set_keeper(&mut again.core, None);
+            let fx = start_for(&mut again.core, Some(B));
+            assert!(fx.iter().any(|e| matches!(e, Effect::Net(net::Out::Keeper { addr: Some(a) }) if *a == keeper_addr())), "{fx:?}");
+        }
+
+        /// The owner admits guest `g` that opened its link `link`: the guest receives the signed record.
+        fn admit_link_guest(o: &mut Node, g: &mut Node, link: &str) {
+            let secret = o.core.access.link_secrets[B][link].clone();
+            let join = serde_json::json!({ "linkJoin": { "link": link, "secret": secret, "name": "Gina" } });
+            let fx = access::on_message(&mut o.core, B, &g.id(), &serde_json::to_vec(&join).unwrap()).unwrap();
+            let record = fx.iter().find_map(|e| match e {
+                Effect::Net(net::Out::Access { node, bytes, .. }) if *node == g.id() => Some(bytes.clone()),
+                _ => None,
+            }).unwrap();
+            on_net(&mut g.core, net::In::Access { board: B.into(), node: o.id(), bytes: record });
+        }
+
+        fn join_peers(fx: &[Effect]) -> Option<Vec<String>> {
+            fx.iter().find_map(|e| match e {
+                Effect::Net(net::Out::Join { board, peers, .. }) if board == B => Some(peers.clone()),
+                _ => None,
+            })
+        }
+
+        /// N1 (re-QA 29/11): a guest admitted through a link, restarted with no link, rejoins the owner on
+        /// the restored tab (library open, then `tick` auto-hosts) on LAN-only and internet boards alike.
+        #[test]
+        fn a_restored_link_guest_rejoins_the_owner_after_relaunch() {
+            for internet in [false, true] {
+                let mut o = owner();
+                if !internet {
+                    o.set("syncConnection", "lan");
+                }
+                let (link, _) = create_link(&mut o, access::Role::Editor);
+                // The owner's dial ticket: its LAN address (192.168.1.20:54321) or its relay.
+                let ticket = if internet {
+                    encode_relay_ticket(&o.id(), "https://relay.test/")
+                } else {
+                    format!("{}010100c0a80114b1a803", o.id())
+                };
+                o.core.sync.ticket = ticket.clone();
+                let url = access::guest_link_url(&mut o.core, B, &link).unwrap();
+                let mut g = Node::new(9);
+                keep::set_keeper(&mut g.core, None);
+                if !internet {
+                    g.set("syncConnection", "lan");
+                }
+                open_link_in(&mut g.core, &url, false);
+                // Not admitted yet: the link's ticket is used for this dial and a transport retry, not saved.
+                let fx = retry_connect(&mut g.core, B);
+                assert!(join_peers(&fx).is_some_and(|p| p.contains(&ticket)), "internet={internet} {fx:?}");
+                assert!(!g.store.exists(&format!("access/{B}.peer")), "internet={internet}");
+                admit_link_guest(&mut o, &mut g, &link);
+                assert!(access::has_device_access(&g.core, B));
+                let snap = o.core.board.as_ref().unwrap().snapshot().unwrap();
+                on_net(&mut g.core, net::In::DocUpdate { board: B.into(), node: o.id(), bytes: snap });
+                g.ticks(1_000);
+                crate::library::save(&mut g.core);
+                assert!(g.store.exists(&format!("boards/{B}/doc.loro")), "internet={internet}");
+                // Cmd-Q: the app leaves its sessions.
+                crate::library::close_board(&mut g.core);
+
+                let mut again = Node::with_store(9, g.store.clone());
+                keep::set_keeper(&mut again.core, None);
+                if !internet {
+                    again.set("syncConnection", "lan");
+                }
+                let mut fx = crate::library::open(&mut again.core, B);
+                fx.extend(again.ticks(1_000));
+                let started = fx.iter().any(|e| matches!(e, Effect::Net(net::Out::Start { .. })));
+                let joined = join_peers(&fx);
+                // A bare node id is not enough: a LAN-only owner without a beacon is only found at its address.
+                assert!(started && joined.as_ref().is_some_and(|p| p.contains(&ticket) && !p.contains(&o.id())), "internet={internet} {fx:?}");
+
+                // Leave drops the saved ticket.
+                leave(&mut again.core, B);
+                assert!(!again.store.exists(&format!("access/{B}.peer")), "internet={internet}");
+            }
+        }
+
+        /// Sign-out drops the saved inviter ticket even of a board whose session already ended (BoardError).
+        #[test]
+        fn sign_out_drops_the_saved_ticket_of_a_board_with_no_session() {
+            let mut o = owner();
+            let (link, _) = create_link(&mut o, access::Role::Editor);
+            o.core.sync.ticket = encode_relay_ticket(&o.id(), "https://relay.test/");
+            let url = access::guest_link_url(&mut o.core, B, &link).unwrap();
+            let mut g = Node::new(9);
+            keep::set_keeper(&mut g.core, None);
+            open_link_in(&mut g.core, &url, false);
+            admit_link_guest(&mut o, &mut g, &link);
+            assert!(g.store.exists(&format!("access/{B}.peer")));
+            on_net(&mut g.core, net::In::BoardError { board: B.into(), message: "down".into() });
+            assert!(!g.core.sync.sessions.contains_key(B));
+            crate::auth::sign_out(&mut g.core);
+            assert!(!g.store.exists(&format!("access/{B}.peer")));
+        }
+
+        /// A link whose ticket was swapped for a non-member's never saves or replays that ticket: the
+        /// saved `.join` keeps only its node id, and the owner's record names no member at that node.
+        #[test]
+        fn a_modified_link_ticket_is_never_saved() {
+            let mut o = owner();
+            let (link, _) = create_link(&mut o, access::Role::Editor);
+            let ticket = encode_relay_ticket(&o.id(), "https://relay.test/");
+            o.core.sync.ticket = ticket.clone();
+            let url = access::guest_link_url(&mut o.core, B, &link).unwrap();
+            assert!(url.contains(&ticket), "{url}");
+            let swapped = encode_relay_ticket(&Node::new(5).id(), "https://relay.test/");
+            let url = url.replace(&ticket, &swapped);
+            let mut g = Node::new(9);
+            keep::set_keeper(&mut g.core, None);
+            open_link_in(&mut g.core, &url, false);
+            let saved = access::join_link(&g.core, B).unwrap();
+            assert!(!saved.contains(&swapped) && saved.contains(&Node::new(5).id()), "{saved}");
+            // Reopening the bare board link replays the saved grant without the unverified addresses.
+            let mut again = Node::with_store(9, g.store.clone());
+            keep::set_keeper(&mut again.core, None);
+            let fx = open_link_in(&mut again.core, &format!("miref://b/{B}"), false);
+            let peers = join_peers(&fx).unwrap_or_else(|| panic!("{fx:?}"));
+            assert!(!peers.contains(&swapped), "{peers:?}");
+            admit_link_guest(&mut o, &mut g, &link);
+            assert!(!g.store.exists(&format!("access/{B}.peer")));
+        }
+
+        // K6b note: a browser never sets "Internet"; the link ticket's relay opens the gate for that board.
+        #[test]
+        fn a_guest_on_default_settings_joins_through_the_invite_relay() {
+            let mut t = link_guest(access::Role::Editor);
+            let relay = "https://relay.test/";
+            let ticket = encode_relay_ticket(&t.o.id(), relay);
+            t.o.core.sync.ticket = ticket.clone();
+            let url = access::guest_link_url(&mut t.o.core, B, &t.link).unwrap();
+            for previous_relay in ["", "https://old.relay.test/"] {
+                let mut g = access::tests::core(10);
+                keep::set_keeper(&mut g, Some(keeper_addr()));
+                keep::hello_came(&mut g);
+                assert!(!internet_mode(&g));
+                if !previous_relay.is_empty() {
+                    set_config(&g, B, &BoardSyncConfig { lan: true, relay_url: previous_relay.into() }).unwrap();
+                }
+
+                let fx = g.execute_open(crate::OpenSource::Link(url.clone()));
+                assert!(fx.iter().any(|e| matches!(e,
+                    Effect::Net(net::Out::Start { board, relay_url: Some(url), .. }) if board == B && url == relay
+                )), "{fx:?}");
+                assert!(fx.iter().any(|e| matches!(e,
+                    Effect::Net(net::Out::Join { board, peers, .. }) if board == B && peers.as_slice() == std::slice::from_ref(&ticket)
+                )), "{fx:?}");
+                assert_eq!(opens(&fx), vec![head(&t.rec).keep_id]);
+                assert_eq!(effective_relay(&g, Some("unrelated-board")), None);
+            }
+
+            let mut guest = access::tests::core(10);
+            set_config(&guest, B, &BoardSyncConfig { lan: true, relay_url: relay.into() }).unwrap();
+            t.o.core.sync.ticket = t.o.id();
+            set_config(&t.o.core, B, &BoardSyncConfig { lan: true, relay_url: String::new() }).unwrap();
+            let url = access::guest_link_url(&mut t.o.core, B, &t.link).unwrap();
+            let effects = open_link_in(&mut guest, &url, false);
+            assert!(effects.iter().any(|e| matches!(e,
+                Effect::Net(net::Out::Start { board, relay_url: None, .. }) if board == B
+            )), "{effects:?}");
+            assert!(config(&guest, B).relay_url.is_empty());
+        }
+
+        // K2 fix: frames sent before the keeper connection came up are sent again by the core.
+        #[test]
+        fn keeper_up_sends_the_first_put_again() {
+            let mut o = owner();
+            let fx = keep::turn_on(&mut o.core, B).unwrap();
+            assert_eq!(puts(&fx).len(), 1);
+            let fx = on_net(&mut o.core, net::In::KeeperUp { board: B.into() });
+            assert_eq!(puts(&fx).len(), 1, "{fx:?}");
+        }
+
+        // K6b note: a new endpoint (relay change) opens the kept board at the keeper again.
+        #[test]
+        fn a_transport_restart_opens_the_kept_board_again() {
+            let mut o = owner();
+            keep_on(&mut o, 1);
+            let fx = set_relay_url(&mut o.core, B, "https://relay.other.test");
+            assert_eq!(opens(&fx).len(), 1, "{fx:?}");
+        }
+
+        // R3-5
+        #[test]
+        fn kept_blob_ok_clears_pending_upload_status_note() {
+            let mut o = owner();
+            keep_on(&mut o, 1);
+            let hash = ref_keep::encode_hex(blake3::hash(b"img").as_bytes());
+            note_pending_upload(&mut o.core, B, &hash);
+            assert!(status_note(&o.core).is_some());
+            let fx = on_net(&mut o.core, net::In::KeptBlob {
+                board: B.into(), hash, ok: true, ct_hash: [1; 32],
+            });
+            assert!(pending_uploads(&o.core).is_empty());
+            assert_eq!(status_note(&o.core), None);
+            assert!(fx.contains(&Effect::View), "{fx:?}");
+        }
+
+        // R3-8
+        #[test]
+        fn inviter_record_without_guest_keeps_active_keeper_state_and_leave_closes_keeper() {
+            let mut t = link_guest(access::Role::Editor);
+            t.load();
+            assert!(keep::is_kept(&t.g.core, B) && t.g.core.board_visible());
+            // Inviter sends an access record that does not list the guest yet (before LinkJoin is processed).
+            let pre_join = serde_json::to_vec(&serde_json::json!({
+                "record": access::record(&t.o.core, B).unwrap(),
+            })).unwrap();
+            on_net(&mut t.g.core, net::In::Access { board: B.into(), node: t.o.id(), bytes: pre_join });
+            assert!(keep::is_kept(&t.g.core, B), "forget_record must not wipe keeper state");
+            assert!(t.g.core.board_visible());
+            assert!(t.g.store.read(&format!("keep/{B}.json")).is_some());
+
+            // Leaving a session with an open keeper board emits Out::KeepClose.
+            let fx = leave(&mut t.g.core, B);
+            assert!(fx.iter().any(|e| matches!(e, Effect::Net(net::Out::KeepClose { board }) if board == B)), "{fx:?}");
+        }
+    }
+
+    #[test]
+    fn board_scoped_start_started_and_errors_isolate_lan_and_relay_boards() {
+        let mut owner = core(7);
+        let me = owner.device.node_id();
+        owner.access.token = Some("tok".into());
+        owner.board_id = Some("board-lan".into());
+        owner.board = Some(board());
+
+        // Host LAN-only board-lan: Start carries board-lan and relay_url: None.
+        let fx_lan = host(&mut owner, "board-lan");
+        assert!(fx_lan.iter().any(|e| matches!(
+            e,
+            Effect::Net(net::Out::Start { board, relay_url: None, .. }) if board == "board-lan"
+        )), "{fx_lan:?}");
+
+        // Delivering Started for board-lan stores its LAN ticket; a leaked relay ticket on a LAN-only
+        // board is scrubbed down to the bare node id so an internet relay never enters a LAN link.
+        let relay_ticket = encode_relay_ticket(&me, "https://relay.example:8443/");
+        let _ = on_net(&mut owner, net::In::Started {
+            board: "board-lan".into(),
+            node: me.clone(),
+            ticket: relay_ticket.clone(),
+        });
+        assert_eq!(ticket_for(&owner, "board-lan"), Some(me.as_str()));
+        assert_eq!(owner.sync.ticket, me);
+
+        // Configure a second board with a custom relay and start it while board-lan stays open.
+        set_config(&owner, "board-net", &BoardSyncConfig {
+            lan: true,
+            relay_url: "https://relay.example:8443/".into(),
+        }).unwrap();
+        owner.sync.sessions.insert("board-net".into(), Session::default());
+        let fx_net = start_for(&mut owner, Some("board-net"));
+        assert!(fx_net.iter().any(|e| matches!(
+            e,
+            Effect::Net(net::Out::Start { board, relay_url: Some(url), .. })
+                if board == "board-net" && url == "https://relay.example:8443/"
+        )), "{fx_net:?}");
+
+        // Started for board-net stores board-net's relay ticket without overwriting open board-lan's ticket.
+        let _ = on_net(&mut owner, net::In::Started {
+            board: "board-net".into(),
+            node: me.clone(),
+            ticket: relay_ticket.clone(),
+        });
+        assert_eq!(ticket_for(&owner, "board-net"), Some(relay_ticket.as_str()));
+        assert_eq!(ticket_for(&owner, "board-lan"), Some(me.as_str()));
+        assert_eq!(owner.sync.ticket, me, "relayed board-net ticket must not leak into LAN-only board-lan");
+
+        // A board-scoped error on board-net fails only board-net and leaves board-lan's session,
+        // ticket and error state intact.
+        let err_fx = on_net(&mut owner, net::In::BoardError {
+            board: "board-net".into(),
+            message: "Could not connect to relay https://relay.example:8443/".into(),
+        });
+        assert!(!owner.sync.sessions.contains_key("board-net"));
+        assert_eq!(board_error(&owner, "board-net"), Some("Could not connect to relay https://relay.example:8443/"));
+        assert!(owner.sync.sessions.contains_key("board-lan"));
+        assert_eq!(ticket_for(&owner, "board-lan"), Some(me.as_str()));
+        assert!(owner.sync.last_error.is_empty());
+        assert!(!err_fx.iter().any(|e| matches!(e, Effect::Error(_))), "background board error must not overwrite active board error: {err_fx:?}");
+
+        // Switching to a failing active board surfaces its error via BoardError and clears on retry + Started.
+        owner.board_id = Some("board-net".into());
+        let active_err = on_net(&mut owner, net::In::BoardError {
+            board: "board-net".into(),
+            message: "Relay unreachable".into(),
+        });
+        assert_eq!(owner.sync.last_error, "Relay unreachable");
+        assert!(active_err.iter().any(|e| matches!(e, Effect::Error(m) if m == "Relay unreachable")));
+        assert!(owner.sync.sessions.contains_key("board-lan"), "board-lan still lives while board-net failed");
+
+        let retry_fx = retry_connect(&mut owner, "board-net");
+        assert!(retry_fx.iter().any(|e| matches!(
+            e,
+            Effect::Net(net::Out::Start { board, relay_url: Some(url), .. })
+                if board == "board-net" && url == "https://relay.example:8443/"
+        )), "{retry_fx:?}");
+        assert!(owner.sync.last_error.is_empty());
+
+        // Leaving board-net clears only board-net; board-lan stays started and keeps its ticket.
+        let leave_fx = leave(&mut owner, "board-net");
+        assert!(leave_fx.iter().any(|e| matches!(e, Effect::Net(net::Out::Leave { board }) if board == "board-net")));
+        assert!(owner.sync.sessions.contains_key("board-lan"));
+        assert!(board_started(&owner, "board-lan"));
+        assert_eq!(ticket_for(&owner, "board-lan"), Some(me.as_str()));
+    }
+
+    #[test]
+    fn rehost_and_rejoin_after_session_removal_emits_start_for_internet_board() {
+        let mut owner = core(11);
+        let me = owner.device.node_id();
+        owner.access.token = Some("tok".into());
+        owner.board_id = Some("board-net".into());
+        owner.board = Some(board());
+        let custom = "https://relay.example:8443/";
+        set_config(&owner, "board-net", &BoardSyncConfig {
+            lan: true,
+            relay_url: custom.into(),
+        }).unwrap();
+
+        let fx1 = host(&mut owner, "board-net");
+        assert!(fx1.iter().any(|e| matches!(
+            e,
+            Effect::Net(net::Out::Start { board, relay_url: Some(url), .. })
+                if board == "board-net" && url == custom
+        )), "{fx1:?}");
+        let relay_ticket = encode_relay_ticket(&me, custom);
+        let _ = on_net(&mut owner, net::In::Started {
+            board: "board-net".into(),
+            node: me.clone(),
+            ticket: relay_ticket.clone(),
+        });
+
+        // Simulate sign_out / access removal dropping the session directly without `sync::leave`.
+        owner.sync.sessions.remove("board-net");
+        assert!(owner.sync.started_relays.contains_key("board-net"));
+
+        // Re-hosting must clear stale started_relays and re-emit Out::Start with the internet relay.
+        let fx2 = host(&mut owner, "board-net");
+        assert!(fx2.iter().any(|e| matches!(
+            e,
+            Effect::Net(net::Out::Start { board, relay_url: Some(url), .. })
+                if board == "board-net" && url == custom
+        )), "re-host after session removal must re-emit Out::Start: {fx2:?}");
+
+        // Same for a guest re-joining via link after access removal removed the session.
+        let mut guest = core(12);
+        guest.access.token = Some("tok".into());
+        let link = make_link("board-net", Some(&relay_ticket));
+        let g1 = open_link_in(&mut guest, &link, false);
+        assert!(g1.iter().any(|e| matches!(
+            e,
+            Effect::Net(net::Out::Start { board, relay_url: Some(url), .. })
+                if board == "board-net" && url == custom
+        )), "{g1:?}");
+        guest.sync.sessions.remove("board-net");
+        let g2 = open_link_in(&mut guest, &link, false);
+        assert!(g2.iter().any(|e| matches!(
+            e,
+            Effect::Net(net::Out::Start { board, relay_url: Some(url), .. })
+                if board == "board-net" && url == custom
+        )), "re-join via open_link after session removal must re-emit Out::Start: {g2:?}");
+    }
+
+    #[test]
+    fn switching_boards_and_clearing_relay_never_leaks_relay_ticket_or_error() {
+        let mut owner = core(13);
+        let me = owner.device.node_id();
+        owner.access.token = Some("tok".into());
+        let custom = "https://private.relay:8443/";
+
+        // Create two real library boards: board-net (custom relay) and board-lan (LAN-only).
+        let _ = crate::library::create(&mut owner, "Net", "");
+        let board_net = owner.board_id.clone().unwrap();
+        let _ = crate::library::create(&mut owner, "Lan", "");
+        let board_lan = owner.board_id.clone().unwrap();
+
+        // Open board-net, host it with custom relay, populate relay ticket and an error.
+        let _ = crate::library::open(&mut owner, &board_net);
+        set_config(&owner, &board_net, &BoardSyncConfig {
+            lan: true,
+            relay_url: custom.into(),
+        }).unwrap();
+        let _ = host(&mut owner, &board_net);
+        let relay_ticket = encode_relay_ticket(&me, custom);
+        let _ = on_net(&mut owner, net::In::Started {
+            board: board_net.clone(),
+            node: me.clone(),
+            ticket: relay_ticket.clone(),
+        });
+        assert_eq!(owner.sync.ticket, relay_ticket);
+
+        // Open LAN-only board-lan via library::open (which calls load_pending_uploads):
+        // board-net's relay ticket and error must NOT leak onto board-lan.
+        owner.sync.board_errors.insert(board_net.clone(), "Relay down".into());
+        owner.sync.last_error = "Relay down".into();
+        let _ = crate::library::open(&mut owner, &board_lan);
+        assert!(owner.sync.ticket.is_empty(), "relay ticket leaked across library::open: {}", owner.sync.ticket);
+        assert!(owner.sync.last_error.is_empty(), "error leaked across library::open: {}", owner.sync.last_error);
+
+        // Clearing custom relay on an inactive board (not in sessions) must scrub its cached relay ticket.
+        owner.sync.sessions.remove(&board_net);
+        owner.sync.tickets.insert(board_net.clone(), relay_ticket.clone());
+        let _ = crate::library::open(&mut owner, &board_net);
+        assert_eq!(owner.sync.ticket, relay_ticket);
+        let _ = set_relay_url(&mut owner, &board_net, "");
+        assert_eq!(ticket_for(&owner, &board_net), Some(me.as_str()));
+        assert_eq!(owner.sync.ticket, me);
+        assert_eq!(peer_ticket_relay(&owner.sync.ticket), None);
+
+        // Guard in ticket_for strips relay URL even if a relay ticket is still stored on a LAN-only board.
+        owner.sync.tickets.insert(board_lan.clone(), relay_ticket.clone());
+        assert_eq!(ticket_for(&owner, &board_lan), Some(me.as_str()));
+
+        // Global switch from Internet to LAN-only scrubs relay tickets even for non-session boards.
+        let _ = owner.settings.set("syncConnection", crate::settings::Value::Text("internet".into()));
+        owner.sync.tickets.insert(board_lan.clone(), relay_ticket);
+        let _ = owner.settings.set("syncConnection", crate::settings::Value::Text("lan".into()));
+        let _ = on_sync_settings_changed(&mut owner);
+        assert_eq!(owner.sync.tickets.get(&board_lan).map(String::as_str), Some(me.as_str()));
+    }
+
+    #[test]
+    fn starting_or_restarting_one_board_preserves_sibling_keeper_state() {
+        let mut owner = core(14);
+        owner.access.token = Some("tok".into());
+        let _ = owner.settings.set("syncConnection", crate::settings::Value::Text("internet".into()));
+        let keeper = format!("{}@https://relay.example:8443", owner.device.node_id());
+        let _ = keep::set_keeper(&mut owner, Some(keeper));
+
+        // Open and keep board-a.
+        let _ = crate::library::create(&mut owner, "BoardA", "");
+        let board_a = owner.board_id.clone().unwrap();
+        let _ = host(&mut owner, &board_a);
+        let _ = keep::turn_on(&mut owner, &board_a).unwrap();
+
+        // Starting a second board-b on the same Core must NOT emit KeepOpen for untouched board-a.
+        let _ = crate::library::create(&mut owner, "BoardB", "");
+        let board_b = owner.board_id.clone().unwrap();
+        let fx_start_b = host(&mut owner, &board_b);
+        assert!(
+            !fx_start_b.iter().any(|e| matches!(e, Effect::Net(net::Out::KeepOpen { board, .. }) if board == &board_a)),
+            "starting board-b must not reset sibling board-a keeper: {fx_start_b:?}"
+        );
+
+        // Keep board-b too, then change board-b's relay: only board-b is closed and reopened.
+        let _ = keep::turn_on(&mut owner, &board_b).unwrap();
+        let fx_restart_b = set_relay_url(&mut owner, &board_b, "https://relay.other.test:8443");
+        assert!(
+            fx_restart_b.iter().any(|e| matches!(e, Effect::Net(net::Out::KeepClose { board }) if board == &board_b)),
+            "restarting board-b with sibling open must emit KeepClose for board-b: {fx_restart_b:?}"
+        );
+        assert!(
+            fx_restart_b.iter().any(|e| matches!(e, Effect::Net(net::Out::KeepOpen { board, .. }) if board == &board_b)),
+            "restarting board-b with sibling open must emit KeepOpen for board-b: {fx_restart_b:?}"
+        );
+        assert!(
+            !fx_restart_b.iter().any(|e| matches!(
+                e,
+                Effect::Net(net::Out::KeepOpen { board, .. } | net::Out::KeepClose { board }) if board == &board_a
+            )),
+            "restarting board-b must leave sibling board-a keeper untouched: {fx_restart_b:?}"
+        );
+    }
+}
+
+/// A collaborator's live pointer, placed on screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerCursor {
+    /// Name shown in the tag.
+    pub name: String,
+    /// Peer colour, the same as the peer's avatar.
+    pub color: u32,
+    /// Screen position of the arrow tip.
+    pub at: [f64; 2],
+    /// Dimmed while local chrome recedes during active drags (`11-board-working.html`).
+    pub receded: bool,
+}
+
+/// A collaborator's live selection frame or marquee rectangle, placed on screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerSelection {
+    /// Name shown on the frame's corner tag.
+    pub name: String,
+    /// Peer colour, the same as the peer's avatar and cursor.
+    pub color: u32,
+    /// Screen-space bounding box `[x, y, width, height]`.
+    pub rect: [f64; 4],
+    /// True when this box represents a live drag-marquee rather than selected items.
+    pub marquee: bool,
+}
+
+impl crate::Core {
+    /// Pointers of the peers on the open board, coloured like their avatars in the top bar.
+    pub fn peer_cursors(&self) -> Vec<PeerCursor> {
+        if self.waiting_for_access() || self.modes.slideshow.is_some() { return Vec::new(); }
+        let Some(board) = self.board_id.as_deref() else { return Vec::new() };
+        let Some(session) = self.sync.sessions.get(board) else { return Vec::new() };
+        let colors = crate::theme::PEER_COLORS;
+        let receded = self.chrome_receded();
+        session.peers.iter().enumerate().filter_map(|(index, (node, peer))| {
+            let cursor = session.presence.get(node)?.cursor?;
+            let name = if peer.name.trim().is_empty() { peer.email.trim() } else { peer.name.trim() };
+            let color = crate::theme::parse_hex_rgba(&peer.color)
+                .unwrap_or_else(|| colors[(index + 1) % colors.len()]);
+            Some(PeerCursor { name: name.into(), color, at: self.camera.to_screen(cursor), receded })
+        }).collect()
+    }
+
+    /// Selection frames and active marquee boxes of peers on the open board.
+    pub fn peer_selections(&self) -> Vec<PeerSelection> {
+        if self.waiting_for_access() || self.modes.slideshow.is_some() { return Vec::new(); }
+        let Some(board_id) = self.board_id.as_deref() else { return Vec::new() };
+        let Some(board) = self.board.as_ref() else { return Vec::new() };
+        let Some(session) = self.sync.sessions.get(board_id) else { return Vec::new() };
+        let colors = crate::theme::PEER_COLORS;
+        let mut out = Vec::new();
+        for (index, (node, peer)) in session.peers.iter().enumerate() {
+            let Some(presence) = session.presence.get(node) else { continue };
+            let name = if peer.name.trim().is_empty() { peer.email.trim() } else { peer.name.trim() };
+            let color = colors[(index + 1) % colors.len()];
+            if !presence.selection.is_empty() {
+                let items: Vec<_> = presence
+                    .selection
+                    .iter()
+                    .filter_map(|id| board.get(id))
+                    .filter(|item| self.modes.shows(item))
+                    .collect();
+                if let Some([x0, y0, x1, y1]) = crate::camera::extent(&items) {
+                    let r = self.camera.rect_to_screen([x0, y0, x1 - x0, y1 - y0]);
+                    out.push(PeerSelection {
+                        name: name.into(),
+                        color,
+                        rect: [r[0], r[1], r[2].max(1.0), r[3].max(1.0)],
+                        marquee: false,
+                    });
+                }
+            }
+            if let Some([x, y, w, h]) = presence.drag_rect
+                && x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && (w > 0.0 || h > 0.0)
+            {
+                let r = self.camera.rect_to_screen([x, y, w, h]);
+                out.push(PeerSelection {
+                    name: name.into(),
+                    color,
+                    rect: [r[0], r[1], r[2].max(1.0), r[3].max(1.0)],
+                    marquee: true,
+                });
+            }
+        }
+        out
+    }
+}

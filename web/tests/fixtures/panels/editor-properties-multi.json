@@ -1,0 +1,265 @@
+{
+  "id": "properties",
+  "widget": {
+    "type": "stack",
+    "gap": 0.0
+  },
+  "children": [
+    {
+      "id": "properties:title",
+      "widget": {
+        "type": "text",
+        "text": "2 selected",
+        "tone": "normal"
+      },
+      "children": []
+    },
+    {
+      "id": "properties:sec:align",
+      "widget": {
+        "type": "group",
+        "title": "Align & distribute"
+      },
+      "children": [
+        {
+          "id": "properties:align-grid",
+          "widget": {
+            "type": "row",
+            "gap": 4.0
+          },
+          "children": [
+            {
+              "id": "properties:align:left",
+              "widget": {
+                "type": "iconButton",
+                "icon": "align-left.svg",
+                "tooltip": "Align left",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "properties:align:center-h",
+              "widget": {
+                "type": "iconButton",
+                "icon": "align-center-h.svg",
+                "tooltip": "Centre horizontally",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "properties:align:right",
+              "widget": {
+                "type": "iconButton",
+                "icon": "align-right.svg",
+                "tooltip": "Align right",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "properties:align:dist-h",
+              "widget": {
+                "type": "iconButton",
+                "icon": "distribute-h.svg",
+                "tooltip": "Distribute horizontally",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "properties:align:top",
+              "widget": {
+                "type": "iconButton",
+                "icon": "align-top.svg",
+                "tooltip": "Align top",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "properties:align:center-v",
+              "widget": {
+                "type": "iconButton",
+                "icon": "align-center-v.svg",
+                "tooltip": "Centre vertically",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "properties:align:bottom",
+              "widget": {
+                "type": "iconButton",
+                "icon": "align-bottom.svg",
+                "tooltip": "Align bottom",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "properties:align:dist-v",
+              "widget": {
+                "type": "iconButton",
+                "icon": "distribute-v.svg",
+                "tooltip": "Distribute vertically",
+                "selected": false,
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "properties:sec:arrange",
+      "widget": {
+        "type": "group",
+        "title": "Arrange"
+      },
+      "children": [
+        {
+          "id": "properties:arrange-grid",
+          "widget": {
+            "type": "row",
+            "gap": 6.0
+          },
+          "children": [
+            {
+              "id": "properties:pack",
+              "widget": {
+                "type": "actionButton",
+                "label": "Pack",
+                "icon": "arrange-pack.svg",
+                "shortcut": null,
+                "kind": "surface",
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "properties:grid",
+              "widget": {
+                "type": "actionButton",
+                "label": "Grid",
+                "icon": "arrange-grid.svg",
+                "shortcut": null,
+                "kind": "surface",
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "properties:row",
+              "widget": {
+                "type": "actionButton",
+                "label": "Row",
+                "icon": "arrange-row.svg",
+                "shortcut": null,
+                "kind": "surface",
+                "disabled": false
+              },
+              "children": []
+            },
+            {
+              "id": "properties:column",
+              "widget": {
+                "type": "actionButton",
+                "label": "Column",
+                "icon": "arrange-column.svg",
+                "shortcut": null,
+                "kind": "surface",
+                "disabled": false
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "properties:fit",
+          "widget": {
+            "type": "actionButton",
+            "label": "Smart fit",
+            "icon": "arrange-fit.svg",
+            "shortcut": null,
+            "kind": "surface",
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "properties:justify",
+          "widget": {
+            "type": "actionButton",
+            "label": "Justified rows",
+            "icon": "arrange-justify.svg",
+            "shortcut": null,
+            "kind": "surface",
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "properties:reset-transform",
+          "widget": {
+            "type": "actionButton",
+            "label": "Reset transform",
+            "icon": "reset.svg",
+            "shortcut": null,
+            "kind": "surface",
+            "disabled": false
+          },
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "properties:sec:modes",
+      "widget": {
+        "type": "group",
+        "title": "Canvas view modes"
+      },
+      "children": [
+        {
+          "id": "properties:mode:snap",
+          "widget": {
+            "type": "toggle",
+            "label": "Snap to grid",
+            "value": false,
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "properties:mode:gray",
+          "widget": {
+            "type": "toggle",
+            "label": "Canvas grayscale",
+            "value": false,
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "properties:mode:lock-cam",
+          "widget": {
+            "type": "toggle",
+            "label": "Lock canvas camera",
+            "value": false,
+            "disabled": false
+          },
+          "children": []
+        }
+      ]
+    }
+  ]
+}

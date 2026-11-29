@@ -1,0 +1,180 @@
+//! Panel builders and their event handlers. One file per panel.
+use crate::ui::{Node, Panel, Value};
+use crate::{Core, Effect};
+
+/// The app menu.
+pub mod menu;
+/// Overlay HUD and focus exit hint.
+pub mod overlay;
+/// Slideshow navigation and status HUD.
+pub mod slideshow;
+/// The floating selection toolbar and Tool Options Bar.
+pub mod selection;
+/// The Settings dialog.
+pub mod settings;
+/// The home screen with the board library.
+pub mod library;
+/// The Version history dialog.
+pub mod versions;
+/// The Share dialog.
+pub mod share;
+/// The LAN sync dialog.
+pub mod lan;
+/// The debug widget gallery.
+pub mod gallery;
+/// The floating top-left and top-right islands over the board (title, menu, peers, mode buttons, Share).
+pub mod topbar;
+/// The bottom tool dock.
+pub mod dock;
+/// The bottom-right undo, redo and zoom island.
+pub mod camera;
+/// The bottom-right board navigator minimap.
+pub mod minimap;
+/// The bottom-left page bar.
+pub mod pages;
+/// The right-click menu for the canvas or the selection.
+pub mod context;
+/// The Keyboard shortcuts sheet.
+pub mod shortcuts;
+/// The About MiRef dialog with update status.
+pub mod about;
+/// Toasts and alerts stacked over the board (notices, errors, version and access alerts).
+pub mod toasts;
+/// The Import media and Add media URL dialogs.
+pub mod import_media;
+/// Progress and warnings of a running board import.
+pub mod import_progress;
+/// Properties inspector.
+pub mod properties;
+/// Layers and pages hierarchy.
+pub mod layers;
+/// Item and board comments.
+pub mod comments;
+/// Inline table editor.
+pub mod table;
+/// Floating media playback bar for GIFs and videos (`23-media-player.html`).
+pub mod player;
+/// Empty board stage and drag-over drop hint (`26-empty-board.html`).
+pub mod empty;
+
+
+/// Build the tree for one panel.
+pub fn build(core: &Core, panel: Panel) -> Option<Node> {
+    if core.waiting_for_access() {
+        return match panel {
+            Panel::Share => share::build(core),
+            Panel::TopBar => topbar::build(core),
+            Panel::Toasts => toasts::build(core),
+            _ => None,
+        };
+    }
+    match panel {
+        Panel::Overlay => return overlay::build(core),
+        Panel::Slideshow => return slideshow::build(core),
+        Panel::Player => return player::build(core),
+        _ if core.modes.hides_chrome() => return None,
+        _ => {}
+    }
+    match panel {
+        Panel::MainMenu => menu::build(core),
+        Panel::Settings => settings::build(core),
+        Panel::Selection => selection::build(core),
+        Panel::Library => library::build(core),
+        Panel::Versions => versions::build(core),
+        Panel::Share => share::build(core),
+        Panel::Lan => lan::build(core),
+        Panel::Gallery => gallery::build(core),
+        Panel::TopBar => topbar::build(core),
+        Panel::Dock => dock::build(core),
+        Panel::Camera => camera::build(core),
+        Panel::Minimap => minimap::build(core),
+        Panel::Pages => pages::build(core),
+        Panel::ContextMenu => context::build(core),
+        Panel::Shortcuts => shortcuts::build(core),
+        Panel::About => about::build(core),
+        Panel::Toasts => toasts::build(core),
+        Panel::Empty => empty::build(core),
+        Panel::ImportMedia => import_media::build(core),
+        Panel::ImportProgress => import_progress::build(core),
+        Panel::Properties => properties::build(core),
+        Panel::Layers => layers::build(core),
+        Panel::Comments => comments::build(core),
+        Panel::ItemComments => comments::build_item(core),
+        Panel::Table => table::build(core),
+        Panel::Overlay | Panel::Slideshow | Panel::Player => None,
+    }
+}
+
+/// Whether a panel's capability gate allows handling its events.
+fn panel_allowed(core: &Core, panel: Panel) -> bool {
+    match panel {
+        Panel::Library | Panel::Versions => core.caps.library,
+        Panel::Lan => core.caps.lan,
+        Panel::Shortcuts | Panel::About => core.caps.help_dialogs,
+        Panel::Comments | Panel::ItemComments => core.caps.comments,
+        Panel::Table => core.caps.tables,
+        _ => true,
+    }
+}
+
+/// Apply a change the user made to a node of a panel.
+pub fn handle(core: &mut Core, panel: Panel, id: &str, value: Value) -> Vec<Effect> {
+    if !panel_allowed(core, panel) {
+        return Vec::new();
+    }
+    match panel {
+        Panel::MainMenu => menu::handle(core, id, value),
+        Panel::Settings => settings::handle(core, id, value),
+        Panel::Selection => selection::handle(core, id, value),
+        Panel::Library => library::handle(core, id, value),
+        Panel::Versions => versions::handle(core, id, value),
+        Panel::Share => share::handle(core, id, value),
+        Panel::Lan => lan::handle(core, id, value),
+        Panel::Gallery => gallery::handle(core, id, value),
+        Panel::TopBar => topbar::handle(core, id, value),
+        Panel::Dock => dock::handle(core, id, value),
+        Panel::Camera => camera::handle(core, id, value),
+        Panel::Minimap => minimap::handle(core, id, value),
+        Panel::Pages => pages::handle(core, id, value),
+        Panel::ContextMenu => context::handle(core, id, value),
+        Panel::Shortcuts => shortcuts::handle(core, id, value),
+        Panel::About => about::handle(core, id, value),
+        Panel::Player => player::handle(core, id, value),
+        Panel::Empty => empty::handle(core, id, value),
+        Panel::Toasts => toasts::handle(core, id, value),
+        Panel::ImportMedia => import_media::handle(core, id, value),
+        Panel::ImportProgress => import_progress::handle(core, id, value),
+        Panel::Properties => properties::handle(core, id, value),
+        Panel::Layers => layers::handle(core, id, value),
+        Panel::Comments | Panel::ItemComments => comments::handle(core, id, value),
+        Panel::Table => table::handle(core, id, value),
+        Panel::Overlay => overlay::handle(core, id, value),
+        Panel::Slideshow => slideshow::handle(core, id, value),
+    }
+}
+
+/// Handle a key press inside a panel widget using the shared core keymap.
+pub fn handle_key(
+    core: &mut Core,
+    panel: Panel,
+    id: &str,
+    chord: &crate::keys::Chord,
+    text: String,
+) -> Vec<Effect> {
+    if !panel_allowed(core, panel) {
+        return Vec::new();
+    }
+    let effects = match panel {
+        Panel::Table => table::handle_key(core, id, chord, text),
+        Panel::Layers => layers::handle_key(core, id, chord, text),
+        Panel::Selection => selection::handle_key(core, id, chord, text),
+        Panel::Comments | Panel::ItemComments => comments::handle_key(core, id, chord, text),
+        _ => Vec::new(),
+    };
+    // Escape on a menu or popover control the panel left alone closes the open popover (phone menus and sheets,
+    // where focus sits on the trigger or inside the sheet; Android back arrives here too).
+    if effects.is_empty() && crate::keys::is_cancel_chord(chord) && core.popover.take().is_some() {
+        return vec![Effect::View];
+    }
+    effects
+}

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#16171a">
+  <meta name="robots" content="noindex">
+  <meta name="referrer" content="no-referrer">
+  <title>Open board in MiRef</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/miref-mark.svg?v=beta2">
+  <meta name="miref-web" content="" data-build="dev" data-entry="" data-css="">
+  <script src="/b/boot.js"></script>
+  <link rel="stylesheet" href="/styles.css?v=beta6">
+  <style>
+    .invite { min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; }
+    .invite-card {
+      width: min(460px, 100%); background: var(--surface); border: 1px solid var(--line);
+      border-radius: 14px; box-shadow: var(--shadow); padding: 28px 24px; display: grid; gap: 16px;
+    }
+    .invite-card h1 { font-size: 1.6rem; line-height: 1.2; letter-spacing: -.015em; margin: 0; }
+    .invite-card p { margin: 0; color: var(--muted); }
+    .invite-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+    .invite-link {
+      font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted);
+      background: var(--surface-2); border-radius: 8px; padding: 8px 10px; overflow-wrap: anywhere;
+      max-height: 4.4em; overflow: hidden;
+    }
+    .invite-note { font-size: 14px; }
+    .invite-error { color: #ff8a8a; }
+    .invite [hidden] { display: none !important; }
+    .invite-name { display: grid; gap: 8px; }
+    .invite-name label { font-weight: 600; }
+    .invite-name input {
+      font: inherit; color: var(--text, inherit); background: var(--surface-2); border: 1px solid var(--line);
+      border-radius: 8px; padding: 10px 12px; min-height: 44px;
+    }
+    .invite-privacy { font-size: 13px; color: var(--muted); }
+    .invite-busy::after {
+      content: ""; display: inline-block; width: .9em; height: .9em; margin-left: .5em; vertical-align: -.1em;
+      border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: invite-spin .8s linear infinite;
+    }
+    @keyframes invite-spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { .invite-busy::after { animation: none; } }
+  </style>
+</head>
+<body>
+  <main class="invite">
+    <section class="invite-card" aria-live="polite">
+      <a class="brand" href="/" aria-label="MiRef home">
+        <img class="for-dark" src="/assets/miref-wordmark.svg?v=beta2" alt="" width="122" height="36">
+        <img class="for-light" src="/assets/miref-wordmark-light.svg?v=beta2" alt="" width="122" height="36">
+      </a>
+      <h1 id="title">Opening the board in MiRef</h1>
+      <p id="lead">If MiRef does not open by itself, use the button below.</p>
+      <div class="invite-actions">
+        <a id="open" class="button button-primary" href="#">Open in MiRef</a>
+        <button id="view" class="button button-secondary" type="button" hidden>Open in browser</button>
+        <button id="copy" class="button button-secondary" type="button">Copy invite link</button>
+      </div>
+      <form id="name-form" class="invite-name" hidden>
+        <label for="guest-name">Your name</label>
+        <input id="guest-name" name="name" type="text" maxlength="64" autocomplete="nickname" value="Guest">
+        <div class="invite-actions"><button class="button button-primary" type="submit">Open board</button></div>
+      </form>
+      <p id="guest-note" class="invite-note" hidden>This link opens in the MiRef app. Ask for a guest link to open it in the browser.</p>
+      <p class="invite-note">No MiRef yet? <a href="/">Download it for Mac or Windows</a>, then open this link again or paste it into MiRef.</p>
+      <div id="link" class="invite-link" hidden></div>
+      <p class="invite-privacy">Your board is sent only between devices. This page is MiRef running in your browser.</p>
+    </section>
+  </main>
+</body>
+</html>
