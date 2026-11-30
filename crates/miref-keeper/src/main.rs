@@ -1,7 +1,7 @@
 //! `miref-keeper` CLI:
 //!   miref-keeper serve --data <dir> --key <file> [--relay <url>] [--bind-udp <port>]
 //!                      [--founders <file>] [--limits <file>] [--metrics 127.0.0.1:9091]
-//!                      [--accounts off|required] [--client-id <id>] [--account-key <file>]
+//!                      [--accounts off|required] [--client-id <id>[,<id>...]] [--account-key <file>]
 //!                      [--certs <file>] [--r2 <file>]
 //!   miref-keeper ls --data <dir>
 //!   miref-keeper rm <keep id> --data <dir>
@@ -9,7 +9,7 @@
 //!   miref-keeper unban <keep id or node id> --data <dir>
 
 use anyhow::{Context, Result, bail};
-use miref_keeper::account::AccountConfig;
+use miref_keeper::account::{AccountConfig, parse_client_ids};
 use miref_keeper::admin::{self, BanTarget};
 use miref_keeper::blob_r2::R2Config;
 use miref_keeper::limits::{AccountsMode, Founders, Limits};
@@ -22,7 +22,7 @@ use std::path::PathBuf;
 
 const USAGE: &str = "\
 usage:
-  miref-keeper serve --data <dir> --key <file> [--relay <url>] [--bind-udp <port>] [--founders <file>] [--limits <file>] [--metrics <addr>] [--accounts off|required] [--client-id <id>] [--account-key <file>] [--certs <file>] [--r2 <file>]
+  miref-keeper serve --data <dir> --key <file> [--relay <url>] [--bind-udp <port>] [--founders <file>] [--limits <file>] [--metrics <addr>] [--accounts off|required] [--client-id <id>[,<id>...]] [--account-key <file>] [--certs <file>] [--r2 <file>]
   miref-keeper ls --data <dir>
   miref-keeper rm <keep id> --data <dir>
   miref-keeper ban <keep id or node id> --data <dir>
@@ -45,7 +45,7 @@ struct ServeArgs {
     limits: Option<PathBuf>,
     metrics: Option<SocketAddr>,
     accounts: Option<AccountsMode>,
-    client_id: Option<String>,
+    client_ids: Vec<String>,
     account_key: Option<PathBuf>,
     certs: Option<PathBuf>,
     r2: Option<PathBuf>,
@@ -106,15 +106,14 @@ fn run_serve(args: ServeArgs) -> Result<()> {
     let account = match limits.accounts {
         AccountsMode::Off => None,
         AccountsMode::Required => {
-            let client_id = args
-                .client_id
-                .filter(|s| !s.trim().is_empty())
-                .with_context(|| format!("--client-id is required when --accounts required\n{USAGE}"))?;
+            if args.client_ids.is_empty() {
+                bail!("--client-id is required when --accounts required\n{USAGE}");
+            }
             let account_key_path = args
                 .account_key
                 .unwrap_or_else(|| args.data.join("account.key"));
             Some(AccountConfig {
-                client_id,
+                client_id: args.client_ids.join(","),
                 account_key_path,
                 certs_path: args.certs,
             })
@@ -232,7 +231,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cmd> {
             let mut limits = None;
             let mut metrics = None;
             let mut accounts = None;
-            let mut client_id = None;
+            let mut client_ids = Vec::new();
             let mut account_key = None;
             let mut certs = None;
             let mut r2 = None;
@@ -265,7 +264,13 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cmd> {
                             _ => bail!("bad --accounts {s:?} (expected off or required)\n{USAGE}"),
                         });
                     }
-                    "--client-id" => client_id = Some(val()?),
+                    "--client-id" => {
+                        for id in parse_client_ids(&val()?) {
+                            if !client_ids.contains(&id) {
+                                client_ids.push(id);
+                            }
+                        }
+                    }
                     "--account-key" => account_key = Some(PathBuf::from(val()?)),
                     "--certs" => certs = Some(PathBuf::from(val()?)),
                     "--r2" => r2 = Some(PathBuf::from(val()?)),
@@ -282,7 +287,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cmd> {
                 limits,
                 metrics,
                 accounts,
-                client_id,
+                client_ids,
                 account_key,
                 certs,
                 r2,
@@ -404,11 +409,34 @@ mod tests {
         match cmd {
             Cmd::Serve(s) => {
                 assert_eq!(s.accounts, Some(AccountsMode::Required));
-                assert_eq!(s.client_id.as_deref(), Some("cid.apps.googleusercontent.com"));
+                assert_eq!(s.client_ids, vec!["cid.apps.googleusercontent.com"]);
                 assert_eq!(s.account_key, Some(PathBuf::from("/tmp/account.key")));
                 assert_eq!(s.certs, Some(PathBuf::from("/tmp/certs.json")));
                 assert_eq!(s.r2, None);
             }
+            _ => panic!("expected Serve"),
+        }
+
+        // Repeatable --client-id and comma-separated values both work and deduplicate in order.
+        let multi = parse(&[
+            "serve",
+            "--data", "/tmp/d",
+            "--key", "/tmp/node.key",
+            "--accounts", "required",
+            "--client-id", "new.apps.googleusercontent.com, legacy.apps.googleusercontent.com",
+            "--client-id", "legacy.apps.googleusercontent.com",
+            "--client-id", "extra.apps.googleusercontent.com",
+        ])
+        .unwrap();
+        match multi {
+            Cmd::Serve(s) => assert_eq!(
+                s.client_ids,
+                vec![
+                    "new.apps.googleusercontent.com",
+                    "legacy.apps.googleusercontent.com",
+                    "extra.apps.googleusercontent.com",
+                ]
+            ),
             _ => panic!("expected Serve"),
         }
 

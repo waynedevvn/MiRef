@@ -859,11 +859,10 @@ mod g1_tests {
         assert_eq!(board.groups()[&g1].parent.as_deref(), Some(g2.as_str()));
         assert_eq!(board.groups()[&g2].parent, None);
 
-        // Clicking n0 selects all members of its outermost group (n0, n1, n2).
-        core.selection.clear();
-        let state = core.ui_state(false, false);
+        // An OS multi-click count can span nearby canvas targets. Re-entering
+        // the group after clicking empty space must still select the outer group.
         let click = crate::gesture::Pointer {
-            at: [10., 10.],
+            at: [0., 0.],
             button: crate::gesture::Button::Left,
             shift: false,
             alt: false,
@@ -873,11 +872,101 @@ mod g1_tests {
             space: false,
             pressure: None,
         };
-        core.dispatch(Event::PointerDown(click), &state);
-        core.dispatch(Event::PointerUp(click), &state);
-        let mut sel = core.selection.clone();
-        sel.sort();
-        assert_eq!(sel, vec!["n0", "n1", "n2"]);
+        for coarse in [false, true] {
+            core.selection.clear();
+            core.set_coarse_pointer(coarse);
+            let (inside, outside) = if coarse {
+                ([20., 15.], [-3., 23.])
+            } else {
+                ([10., 2.], [10., -2.])
+            };
+            let sibling_b = [110., 85.];
+            let sibling_b_far = [140., 85.];
+            for (at, clicks, expected) in [
+                (inside, 1, &["n0", "n1", "n2"][..]),
+                (sibling_b, 2, &["n0", "n1", "n2"][..]),
+                (sibling_b_far, 2, &["n0", "n1", "n2"][..]),
+                (outside, 1, &[][..]),
+                (inside, 2, &["n0", "n1", "n2"][..]),
+                (inside, 2, &["n0"][..]),
+                (outside, 1, &[][..]),
+                (inside, 1, &["n0", "n1", "n2"][..]),
+            ] {
+                let state = core.ui_state(false, false);
+                let press = crate::gesture::Pointer { at, clicks, ..click };
+                core.dispatch(Event::PointerDown(press), &state);
+                core.dispatch(Event::PointerUp(press), &state);
+                let mut sel = core.selection.clone();
+                sel.sort();
+                assert_eq!(sel, expected, "at {at:?}, click count {clicks}, coarse {coarse}");
+            }
+
+            // Wheel / pinch between clicks cancels a pending group double-click.
+            for (kind, nav) in [
+                ("wheel", Event::Wheel(crate::gesture::Wheel {
+                    at: inside, dx: 0., dy: 0., ctrl: false, shift: false, alt: false, lines: false, precise: false,
+                })),
+                ("pinch", Event::Pinch { at: inside, delta: 0.0, alt: false }),
+            ] {
+                let state = core.ui_state(false, false);
+                let p1 = crate::gesture::Pointer { at: inside, clicks: 1, ..click };
+                core.dispatch(Event::PointerDown(p1), &state);
+                core.dispatch(Event::PointerUp(p1), &state);
+                core.dispatch(nav, &state);
+                let p2 = crate::gesture::Pointer { at: inside, clicks: 2, ..click };
+                core.dispatch(Event::PointerDown(p2), &state);
+                core.dispatch(Event::PointerUp(p2), &state);
+                let mut sel = core.selection.clone();
+                sel.sort();
+                assert_eq!(sel, vec!["n0", "n1", "n2"], "{kind} must clear group_click (coarse {coarse})");
+            }
+
+            // On desktop, pressing the group's 8px corner handle with clicks=2 resizes instead of editing.
+            if !coarse {
+                core.selection.clear();
+                let corner = [2., 2.];
+                let state = core.ui_state(false, false);
+                let first = crate::gesture::Pointer { at: corner, clicks: 1, ..click };
+                core.dispatch(Event::PointerDown(first), &state);
+                core.dispatch(Event::PointerUp(first), &state);
+                let state = core.ui_state(false, false);
+                let second = crate::gesture::Pointer { at: corner, clicks: 2, ..click };
+                let fx = core.dispatch(Event::PointerDown(second), &state);
+                assert!(!fx.iter().any(|e| matches!(e, Effect::BeginEdit(_))), "corner handle should resize, not edit");
+                let dragged = crate::gesture::Pointer { at: [-18., -8.], clicks: 2, ..click };
+                core.dispatch(Event::PointerMove(dragged), &state);
+                core.dispatch(Event::PointerUp(dragged), &state);
+                assert!(core.board().unwrap().get("n0").unwrap().width > 40.);
+                run(&mut core, Action::Undo);
+            }
+        }
+        core.set_coarse_pointer(false);
+
+        // Double-clicking a grouped video after selecting the group opens the player.
+        let mut vid = library::item("v0", Kind::Video, 500., 100.);
+        vid.width = 100.;
+        vid.height = 80.;
+        let mut cap = library::item("v1", Kind::Rectangle, 500., 200.);
+        cap.width = 100.;
+        cap.height = 40.;
+        core.commit_board(Command::Put { items: vec![vid, cap] });
+        core.selection = vec!["v0".into(), "v1".into()];
+        run(&mut core, Action::Group);
+        core.selection.clear();
+        let v_at = [550., 140.];
+        let state = core.ui_state(false, false);
+        let p1 = crate::gesture::Pointer { at: v_at, clicks: 1, ..click };
+        core.dispatch(Event::PointerDown(p1), &state);
+        core.dispatch(Event::PointerUp(p1), &state);
+        assert_eq!(core.active_media(), None);
+        let state = core.ui_state(false, false);
+        let p2 = crate::gesture::Pointer { at: v_at, clicks: 2, ..click };
+        core.dispatch(Event::PointerDown(p2), &state);
+        core.dispatch(Event::PointerUp(p2), &state);
+        assert_eq!(core.active_media(), Some("v0"));
+        core.media.active = None;
+        core.commit_board(Command::Delete { ids: vec!["v0".into(), "v1".into()] });
+        core.selection = vec!["n0".into(), "n1".into(), "n2".into()];
 
         // First Ungroup peels g2 only: n0+n1 stay in g1, n2 becomes ungrouped.
         run(&mut core, Action::Ungroup);

@@ -2382,7 +2382,12 @@ impl Studio {
         if matches!(&event, Event::Ui(ref_core::ui::Panel::Selection, id, _) if id == "sel:done") {
             self.finish_edit(window, cx);
         }
-        let state = self.ui_state();
+        let state = match &event {
+            Event::Wheel(_) | Event::Pinch { .. } | Event::PointerMove(_) | Event::PointerHold(_) => {
+                action::State { editing_text: self.editing.is_some(), ..Default::default() }
+            }
+            _ => self.ui_state(),
+        };
         let mode_before = self.mode_key();
         let board_was_visible = self.core.board_visible();
         let waiting_before = self.core.waiting_for_access();
@@ -2437,11 +2442,13 @@ impl Studio {
             return true;
         }
         // A zoom or pan changes nothing to send; skip the sync and keeper checks on every wheel step.
-        if !self.core.last_event_view_only() {
+        let view_only = self.core.last_event_view_only();
+        if !view_only {
             self.send_edits(cx);
         }
         let mut need_view = false;
         let mut board_changed = false;
+        let mut title_changed = false;
         let mut changed_ids: Vec<String> = Vec::new();
         if editing_table_before.as_deref() != self.core.editing_table() {
             if let Some(prev) = editing_table_before {
@@ -2573,7 +2580,8 @@ impl Studio {
                 }
                 Effect::Notice(_) => {}
                 Effect::Fullscreen(stage) => if presented { self.sync_stage(stage, window); },
-                Effect::KeepAwake(_) | Effect::Title(_) => {}
+                Effect::KeepAwake(_) => {}
+                Effect::Title(_) => title_changed = true,
                 Effect::BoardChanged => board_changed = true,
                 Effect::PickFile { purpose, extensions } => {
                     self.services.pick_file(purpose, extensions, window, cx);
@@ -2702,7 +2710,7 @@ impl Studio {
             self.dispatch_event(Event::StartupRetried(outcome), window, cx);
         }
         self.refresh_favicon(window, cx);
-        if presented && !board_changed && need_view {
+        if presented && !board_changed && (title_changed || need_view && !view_only) {
             self.sync_window_title(window);
         }
         if !board_changed && !permission_changed && self.sent {
@@ -2714,7 +2722,7 @@ impl Studio {
                 self.send_view();
             }
         }
-        if !self.core.last_event_view_only() || need_view || board_changed {
+        if !view_only || board_changed {
             #[cfg(target_os = "macos")]
             {
                 self.menu_dirty = true;

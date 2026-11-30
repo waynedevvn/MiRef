@@ -18,7 +18,7 @@ const SCREEN_NAMES: &[&str] = &[
     "23-markup-adjust", "23-media-player",
     "24-crop-rotate", "24-rotate", "25-arrange", "26-empty-board",
     "27-busy-update", "30-versions", "31-share-signed-out", "32-share-owner", "33-share-guest-waiting",
-    "34-access-alerts", "35-lan", "36-import-media", "37-import-pur", "38-toasts",
+    "34-access-alerts", "35-lan", "36-import-media", "37-import-pur", "38-toasts", "39-share-guest-link",
 ];
 
 fn ui_state(studio: &Studio) -> ref_core::action::State { studio.core.ui_state(false, false) }
@@ -460,7 +460,7 @@ pub(crate) fn apply(studio: &mut Studio, screen: &str, window: &mut Window, cx: 
                         let state = ui_state(studio);
                         let _ = studio.core.dispatch(Event::Auth(auth::In::Status {
                             user: Some(auth::User {
-                                sub: "demo-wayne".into(), email: "wayne@example.com".into(), name: "Wayne Tran".into(),
+                                sub: "demo-wayne".into(), email: "mai@example.com".into(), name: "Mai Tran".into(),
                                 picture: String::new(),
                             }), client_id: "demo-client".into(),
                         }), &state);
@@ -470,6 +470,7 @@ pub(crate) fn apply(studio: &mut Studio, screen: &str, window: &mut Window, cx: 
                     }
                     remote(studio, screen);
                 }
+                "39-share-guest-link" => { run(studio, Action::Share); ref_core::fixtures::share_guest_link(&mut studio.core); }
                 "34-access-alerts" => { ref_core::fixtures::share_access_alerts(&mut studio.core); remote(studio, screen); }
                 "35-lan" => { run(studio, Action::LanSync); ref_core::fixtures::lan_session(&mut studio.core); remote(studio, screen); }
                 "38-toasts" => {

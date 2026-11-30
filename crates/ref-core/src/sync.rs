@@ -99,7 +99,7 @@ const fn select_default_relay<'a>(api_key: Option<&str>, default_relay: Option<&
 }
 
 /// Optional board keeper (`"<node id>@<relay url>"`) injected by an official build.
-/// Public source builds leave this unset so a user must configure or receive a keeper address.
+/// Open-source builds leave this unset so a user must configure or receive a keeper address.
 pub const DEFAULT_KEEPER: Option<&str> = nonblank_build_value(option_env!("MIREF_DEFAULT_KEEPER"));
 
 /// The keeper to use when none was set: `MIREF_KEEPER`, else the one saved from a link, else the one a
@@ -3826,7 +3826,7 @@ mod tests {
             assert_eq!(head(&next).epoch, 1);
             o.frame(FromKeeper::Ack { tag, seq: 1, state: kstate(3) });
             // Removing Ana: re-seal waits until this device has the keeper's log (head 3, seen 1).
-            let fx = access::remove(&mut o.core, B, "ana.nguyen@example.com").unwrap();
+            let fx = access::remove(&mut o.core, B, "ana@example.com").unwrap();
             assert!(puts(&fx).is_empty());
             assert_eq!(keep::status(&o.core, B), keep::KeepStatus::Pending);
             let keep = head(&rec).keep_id;
@@ -3895,7 +3895,7 @@ mod tests {
             let (rec, _) = keep_on(&mut o, 1);
             let entry = editor_entry(&o, &rec, "From Ana");
             // Ana becomes a viewer; the keep record still lists her as a writer until the re-seal is acked.
-            access::set_role(&mut o.core, B, "ana.nguyen@example.com", access::Role::Viewer).unwrap();
+            access::set_role(&mut o.core, B, "ana@example.com", access::Role::Viewer).unwrap();
             o.frame(FromKeeper::Entry { keep: head(&rec).keep_id, seq: 2, entry });
             assert_eq!(o.title(), "Shared");
         }

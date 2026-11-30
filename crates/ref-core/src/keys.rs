@@ -872,6 +872,7 @@ mod tests {
             let state = State {
                 has_selection: bits & 1 != 0,
                 locked: bits & 2 != 0,
+                group_locked: None,
                 is_media: bits & 4 != 0,
                 is_text: bits & 8 != 0,
                 popover_open: bits & 16 != 0,

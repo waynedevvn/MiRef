@@ -441,6 +441,8 @@ pub struct State {
     pub has_selection: bool,
     /// Whether the selected item is locked.
     pub locked: bool,
+    /// Whether a complete selected group has a locked member, when a group is selected.
+    pub group_locked: Option<bool>,
     /// Whether the selection is an image, GIF, or video.
     pub is_media: bool,
     /// Whether the selected item supports text editing.
@@ -963,10 +965,17 @@ pub fn enabled(action: Action, state: &State) -> bool {
         Action::Redo => state.can_redo,
         Action::SelectAll => state.has_items,
         Action::SelectDuplicates => state.has_items && !state.editing_text,
-        Action::FlipHorizontal | Action::FlipVertical | Action::Crop | Action::ResetCrop | Action::CropShape(_)
-        | Action::ResetTransform | Action::RawSize | Action::ToggleRatio => state.has_selection && !state.locked,
-        Action::RotateLeft | Action::RotateRight | Action::ResetRotation
-        | Action::MatchWidth | Action::MatchHeight | Action::MatchArea => {
+        Action::FlipHorizontal | Action::FlipVertical | Action::ResetTransform => {
+            state.has_selection && !state.group_locked.unwrap_or(state.locked)
+        }
+        Action::Crop | Action::ResetCrop | Action::CropShape(_) | Action::RawSize | Action::ToggleRatio => {
+            state.has_selection && !state.locked
+        }
+        Action::RotateLeft | Action::RotateRight | Action::ResetRotation => {
+            state.has_selection && state.group_locked.map_or(state.is_media && !state.locked, |locked| !locked)
+                && !state.editing_text
+        }
+        Action::MatchWidth | Action::MatchHeight | Action::MatchArea => {
             state.has_selection && state.is_media && !state.locked && !state.editing_text
         }
     }

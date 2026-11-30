@@ -77,6 +77,8 @@ pub struct Wheel {
 pub struct Ctx<'a> {
     /// Current board items in draw order.
     pub items: &'a [&'a Node],
+    /// Members of the selected outermost group outside the current view, for group transforms.
+    pub unshown_group_members: &'a [&'a Node],
     /// Board group hierarchy map (group ID -> name and optional parent).
     pub groups: &'a BTreeMap<String, Group>,
     /// Currently selected item identifiers.
@@ -179,6 +181,48 @@ pub(crate) enum TapTarget {
     Item { id: String, group_ids: Vec<String> },
 }
 
+pub(crate) enum TransformTarget {
+    Item(Node),
+    Group { frame: Node, members: Vec<Node> },
+}
+
+impl TransformTarget {
+    pub(crate) fn frame(&self) -> &Node {
+        match self {
+            Self::Item(item) => item,
+            Self::Group { frame, .. } => frame,
+        }
+    }
+
+    fn resize(&self, handle: Handle, start: [f64; 2], end: [f64; 2], shift: bool) -> Vec<Node> {
+        match self {
+            Self::Item(item) => vec![resize::resize(item, handle, start, end, shift)],
+            Self::Group { frame, members } => resize::resize_group(frame, members, handle, start, end),
+        }
+    }
+
+    fn rotate(&self, rotation: f64) -> Vec<Node> {
+        match self {
+            Self::Item(item) => {
+                let mut next = item.clone();
+                next.rotation = rotation;
+                vec![next]
+            }
+            Self::Group { frame, members } => {
+                let pivot = transform::center(frame);
+                members.iter().map(|item| transform::rotate_about(item, pivot, rotation)).collect()
+            }
+        }
+    }
+
+    fn originals(&self) -> &[Node] {
+        match self {
+            Self::Item(item) => std::slice::from_ref(item),
+            Self::Group { members, .. } => members,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) enum State {
     #[default]
@@ -208,7 +252,7 @@ pub(crate) enum State {
         dragged: bool,
     },
     Resize {
-        original: Node,
+        target: TransformTarget,
         handle: Handle,
         start: [f64; 2],
         had_preview: bool,
@@ -220,9 +264,10 @@ pub(crate) enum State {
         had_preview: bool,
     },
     Rotate {
-        original: Node,
+        target: TransformTarget,
         edge: RotateEdge,
         start_angle: f64,
+        rotation: f64,
         pointer: [f64; 2],
         had_preview: bool,
     },
@@ -270,6 +315,7 @@ pub(crate) const PREVIEW_CREATE_ID: &str = "__preview_create";
 pub struct Gesture {
     pub(crate) state: State,
     active_button: Option<Button>,
+    group_click: Option<(String, [f64; 2])>,
 }
 
 impl Gesture {
@@ -286,6 +332,7 @@ impl Gesture {
     }
 
     fn down_inner(&mut self, p: &Pointer, ctx: &Ctx) -> Vec<Outcome> {
+        let last_group_click = self.group_click.take().filter(|_| self.active_button.is_none());
         self.state = State::Idle;
         self.active_button = None;
         let act = ctx.nav.preset.act(p.button, crate::nav::mods(p.shift, p.alt, p.ctrl, p.cmd));
@@ -376,16 +423,33 @@ impl Gesture {
                 }
             }
         }
-        if ctx.coarse && p.clicks >= 2 && !p.shift && !ctx.crop_mode && !ctx.editing_text {
-            if let Some(idx) = select::hit_at(ctx.items, world, ctx.camera.zoom) {
-                let item = ctx.items[idx];
-                if matches!(item.kind, Kind::Text | Kind::Note | Kind::Table | Kind::Rectangle | Kind::Ellipse) {
-                    return vec![Outcome::BeginEdit(item.id.clone())];
-                }
-                if matches!(item.kind, Kind::Gif | Kind::Video | Kind::Embed) {
-                    return vec![Outcome::OpenPlayer(item.id.clone())];
-                }
+        // Cross-board copy can hit a locked item above an unlocked one on fine pointers.
+        let hit = if ctx.drag_copy && !ctx.coarse {
+            select::hit_any_at(ctx.items, world, ctx.camera.zoom)
+        } else {
+            select::hit_at(ctx.items, world, ctx.camera.zoom)
+        }
+        .map(|idx| ctx.items[idx]);
+        let slop = if ctx.coarse { TOUCH_DRAG_PX } else { MOUSE_DRAG_PX };
+        let double_click = |item: &Node| {
+            // The platform counts nearby presses, including presses on other canvas targets.
+            // Enter a grouped item only after a completed click on that same item near the same point.
+            let same_group_member = last_group_click
+                .as_ref()
+                .is_some_and(|(id, start)| id == &item.id && screen_dist(p.at, *start) <= slop)
+                && ctx.selection.contains(&item.id);
+            if p.clicks >= 2 && !p.shift && !item.locked && (item.group.is_none() || same_group_member) {
+                double_click_outcome(item)
+            } else {
+                None
             }
+        };
+        if !ctx.crop_mode && !ctx.editing_text
+            && let Some(item) = hit
+            && ctx.coarse
+            && let Some(outcome) = double_click(item)
+        {
+            return vec![outcome];
         }
         if ctx.selection.len() == 1 {
             if let Some(item) = ctx.items.iter().copied().find(|i| i.id == ctx.selection[0] && !i.locked) {
@@ -444,7 +508,7 @@ impl Gesture {
                         }
                         Some(HandleHit::Resize(handle)) => {
                             self.state = State::Resize {
-                                original: item.clone(),
+                                target: TransformTarget::Item(item.clone()),
                                 handle,
                                 start: world,
                                 had_preview: false,
@@ -454,29 +518,43 @@ impl Gesture {
                         None => {}
                     }
                     if let Some(edge) = select::rotate_zone_at_with(item, &ctx.camera, p.at, metrics) {
-                        let center = [item.x + item.width / 2.0, item.y + item.height / 2.0];
-                        self.state = State::Rotate {
-                            original: item.clone(),
-                            edge,
-                            start_angle: (world[1] - center[1]).atan2(world[0] - center[0]),
-                            pointer: p.at,
-                            had_preview: false,
-                        };
+                        self.state = rotate_state(TransformTarget::Item(item.clone()), edge, world, p.at);
                         return Vec::new();
                     }
                 }
             }
         }
+        if !ctx.crop_mode && !ctx.editing_text
+            && let Some(members) = crate::doc::selected_group(
+                ctx.groups, ctx.items, ctx.unshown_group_members, ctx.selection,
+            )
+        {
+            let mut frame = transform::group_frame(members.iter().copied());
+            frame.locked |= ctx.unshown_group_members.iter().any(|item| item.locked);
+            let metrics = select::handle_metrics(ctx.coarse);
+            let handle = select::handle_at_with(&frame, &ctx.camera, p.at, metrics);
+            let edge = select::rotate_zone_at_with(&frame, &ctx.camera, p.at, metrics);
+            if handle.is_some() || edge.is_some() {
+                let members = members.into_iter()
+                    .chain(ctx.unshown_group_members.iter().copied())
+                    .cloned()
+                    .collect();
+                let target = TransformTarget::Group { frame, members };
+                self.state = match (handle, edge) {
+                    (Some(handle), _) => State::Resize { target, handle, start: world, had_preview: false },
+                    (None, Some(edge)) => rotate_state(target, edge, world, p.at),
+                    _ => unreachable!(),
+                };
+                return Vec::new();
+            }
+        }
         if ctx.coarse {
-            if let Some(idx) = select::hit_at(ctx.items, world, ctx.camera.zoom) {
-                let item = ctx.items[idx];
-                if p.clicks >= 2 && !p.shift {
-                    if matches!(item.kind, Kind::Text | Kind::Note | Kind::Table | Kind::Rectangle | Kind::Ellipse) {
-                        return vec![Outcome::BeginEdit(item.id.clone())];
-                    }
-                    if matches!(item.kind, Kind::Gif | Kind::Video | Kind::Embed) {
-                        return vec![Outcome::OpenPlayer(item.id.clone())];
-                    }
+            if let Some(item) = hit {
+                if let Some(outcome) = double_click(item) {
+                    return vec![outcome];
+                }
+                if !p.shift && item.group.is_some() {
+                    self.group_click = Some((item.id.clone(), p.at));
                 }
                 if !p.shift && ctx.selection.iter().any(|id| id == &item.id) {
                     let originals = unlocked_originals(ctx.selection, ctx);
@@ -509,16 +587,7 @@ impl Gesture {
             };
             return Vec::new();
         }
-        // One lock-inclusive hit test when cross-board copy is allowed, so a locked item lying above
-        // an unlocked one wins and starts a copy instead of moving the item underneath it. Otherwise
-        // the hit test stays unlocked-only (the legacy single-window behaviour).
-        let hit = if ctx.drag_copy {
-            select::hit_any_at(ctx.items, world, ctx.camera.zoom)
-        } else {
-            select::hit_at(ctx.items, world, ctx.camera.zoom)
-        };
-        if let Some(idx) = hit {
-            let item = ctx.items[idx];
+        if let Some(item) = hit {
             if item.locked {
                 let (next_selection, outcomes) = select_for_press(item, p.shift, ctx);
                 if !next_selection.is_empty() {
@@ -529,13 +598,11 @@ impl Gesture {
                 }
                 return outcomes;
             }
-            if p.clicks >= 2 && !p.shift {
-                if matches!(item.kind, Kind::Text | Kind::Note | Kind::Table | Kind::Rectangle | Kind::Ellipse) {
-                    return vec![Outcome::BeginEdit(item.id.clone())];
-                }
-                if matches!(item.kind, Kind::Gif | Kind::Video | Kind::Embed) {
-                    return vec![Outcome::OpenPlayer(item.id.clone())];
-                }
+            if let Some(outcome) = double_click(item) {
+                return vec![outcome];
+            }
+            if !p.shift && item.group.is_some() {
+                self.group_click = Some((item.id.clone(), p.at));
             }
             let (next_selection, outcomes) = select_for_press(item, p.shift, ctx);
             let originals = unlocked_originals(&next_selection, ctx);
@@ -572,6 +639,7 @@ impl Gesture {
 
     /// Update an active gesture as the pointer moves.
     pub fn moved(&mut self, p: &Pointer, ctx: &Ctx) -> Vec<Outcome> {
+        self.clear_dragged_group_click(p, ctx);
         let world = ctx.camera.to_world(p.at);
         match &mut self.state {
             State::Idle => Vec::new(),
@@ -615,12 +683,12 @@ impl Gesture {
                 }
                 Vec::new()
             }
-            State::Resize { original, handle, start, had_preview } => {
+            State::Resize { target, handle, start, had_preview } => {
                 if world == *start && !*had_preview {
                     return Vec::new();
                 }
                 *had_preview = true;
-                vec![Outcome::Preview(vec![resize::resize(original, *handle, *start, world, p.shift)])]
+                vec![Outcome::Preview(target.resize(*handle, *start, world, p.shift))]
             }
             State::ParamHandle { original, kind, start, had_preview } => {
                 if world == *start && !*had_preview {
@@ -632,12 +700,11 @@ impl Gesture {
                 crate::markup::apply_param_handle_drag(&mut next, *kind, local);
                 vec![Outcome::Preview(vec![next])]
             }
-            State::Rotate { original, start_angle, pointer, had_preview, .. } => {
-                let center = [original.x + original.width / 2.0, original.y + original.height / 2.0];
-                let angle = (world[1] - center[1]).atan2(world[0] - center[0]);
+            State::Rotate { target, start_angle, rotation, pointer, had_preview, .. } => {
+                *rotation = drag_rotation(target.frame(), *start_angle, world, p.shift);
                 *pointer = p.at;
                 *had_preview = true;
-                vec![Outcome::Preview(vec![transform::rotate(original, (angle - *start_angle).to_degrees(), p.shift)])]
+                vec![Outcome::Preview(target.rotate(*rotation))]
             }
             State::Crop { original, edge, start, had_preview } => {
                 *had_preview = true;
@@ -720,6 +787,7 @@ impl Gesture {
         {
             return Vec::new();
         }
+        self.clear_dragged_group_click(p, ctx);
         self.active_button = None;
         let world = ctx.camera.to_world(p.at);
         match std::mem::take(&mut self.state) {
@@ -743,15 +811,15 @@ impl Gesture {
                 }
                 vec![Outcome::Commit(shifted(&originals, dx, dy))]
             }
-            State::Resize { original, handle, start, had_preview } => {
+            State::Resize { target, handle, start, had_preview } => {
                 if world == start {
                     return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
                 }
-                let next = resize::resize(&original, handle, start, world, p.shift);
-                if next == original {
+                let next = target.resize(handle, start, world, p.shift);
+                if next == target.originals() {
                     return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
                 }
-                vec![Outcome::Commit(vec![next])]
+                vec![Outcome::Commit(next)]
             }
             State::ParamHandle { original, kind, start, had_preview } => {
                 if world == start {
@@ -765,11 +833,15 @@ impl Gesture {
                 }
                 vec![Outcome::Commit(vec![next])]
             }
-            State::Rotate { original, start_angle, had_preview, .. } => {
-                let center = [original.x + original.width / 2.0, original.y + original.height / 2.0];
-                let angle = (world[1] - center[1]).atan2(world[0] - center[0]);
+            State::Rotate { target, start_angle, had_preview, .. } => {
+                let frame = target.frame();
+                let angle = angle_to(frame, world);
                 if !had_preview && angle == start_angle { return Vec::new(); }
-                vec![Outcome::Commit(vec![transform::rotate(&original, (angle - start_angle).to_degrees(), p.shift)])]
+                let next = target.rotate(drag_rotation(frame, start_angle, world, p.shift));
+                if matches!(target, TransformTarget::Group { .. }) && next == target.originals() {
+                    return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
+                }
+                vec![Outcome::Commit(next)]
             }
             State::Crop { original, edge, start, had_preview } => {
                 if !had_preview { return Vec::new(); }
@@ -896,6 +968,7 @@ impl Gesture {
         if !can_hold {
             return Vec::new();
         }
+        self.group_click = None;
         let world = ctx.camera.to_world(p.at);
         if let Some(idx) = select::hit_at(ctx.items, world, ctx.camera.zoom) {
             let item = ctx.items[idx];
@@ -931,6 +1004,7 @@ impl Gesture {
     /// Abort the active gesture and drop any live preview or marquee.
     pub fn cancel(&mut self) -> Vec<Outcome> {
         self.active_button = None;
+        self.group_click = None;
         match std::mem::take(&mut self.state) {
             State::Idle | State::DragCopyOnly { .. } => Vec::new(),
             State::Pan { .. } | State::Zoom { .. } | State::Move { .. } | State::Resize { .. }
@@ -979,8 +1053,22 @@ impl Gesture {
         }
     }
 
-    pub(crate) fn is_resizing(&self) -> bool {
-        matches!(self.state, State::Resize { .. })
+    /// Single-item resize post-processing snaps and refits an individual item.
+    pub(crate) fn is_resizing_item(&self) -> bool {
+        matches!(self.state, State::Resize { target: TransformTarget::Item(_), .. })
+    }
+
+    pub(crate) fn clear_group_click(&mut self) {
+        self.group_click = None;
+    }
+
+    fn clear_dragged_group_click(&mut self, p: &Pointer, ctx: &Ctx) {
+        let slop = if ctx.coarse { TOUCH_DRAG_PX } else { MOUSE_DRAG_PX };
+        if self.active_button.is_some()
+            && self.group_click.as_ref().is_some_and(|(_, start)| screen_dist(p.at, *start) > slop)
+        {
+            self.group_click = None;
+        }
     }
 
     pub(crate) fn is_rotating(&self) -> bool {
@@ -993,6 +1081,27 @@ impl Gesture {
             _ => None,
         }
     }
+}
+
+fn rotate_state(target: TransformTarget, edge: RotateEdge, world: [f64; 2], pointer: [f64; 2]) -> State {
+    State::Rotate {
+        start_angle: angle_to(target.frame(), world),
+        rotation: target.frame().rotation,
+        target,
+        edge,
+        pointer,
+        had_preview: false,
+    }
+}
+
+fn angle_to(frame: &Node, world: [f64; 2]) -> f64 {
+    let [cx, cy] = transform::center(frame);
+    (world[1] - cy).atan2(world[0] - cx)
+}
+
+fn drag_rotation(frame: &Node, start_angle: f64, world: [f64; 2], snap: bool) -> f64 {
+    let rotation = frame.rotation + (angle_to(frame, world) - start_angle).to_degrees();
+    if snap { (rotation / 15.).round() * 15. } else { rotation }
 }
 
 /// Apply wheel zoom or pan using `scene.ts` and `navigation.ts::wheelIntent` rules.
@@ -1378,6 +1487,16 @@ fn screen_dist(a: [f64; 2], b: [f64; 2]) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
+fn double_click_outcome(item: &Node) -> Option<Outcome> {
+    match item.kind {
+        Kind::Text | Kind::Note | Kind::Table | Kind::Rectangle | Kind::Ellipse => {
+            Some(Outcome::BeginEdit(item.id.clone()))
+        }
+        Kind::Gif | Kind::Video | Kind::Embed => Some(Outcome::OpenPlayer(item.id.clone())),
+        _ => None,
+    }
+}
+
 fn group_ids_for(item: &Node, ctx: &Ctx) -> Vec<String> {
     if let Some(g) = item.group.as_deref() {
         let root = crate::doc::outermost_group_id(ctx.groups, g);
@@ -1504,6 +1623,7 @@ mod tests {
             std::sync::OnceLock::new();
         Ctx {
             items,
+            unshown_group_members: &[],
             groups: EMPTY.get_or_init(BTreeMap::new),
             selection,
             camera: Camera::default(),
@@ -1572,7 +1692,7 @@ mod tests {
 
         // Dragging the edge midpoint itself resizes instead of rotating.
         assert!(g.down(&pointer([340., 180.]), &c).is_empty());
-        assert!(g.is_resizing());
+        assert!(g.is_resizing_item());
         g.cancel();
 
         // Cropping and text editing disable rotate zones.

@@ -1550,6 +1550,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn guest_link_fixture_shows_approval_and_link_controls() {
+        let mut core = access_core(7);
+        let _ = crate::fixtures::open_board(&mut core);
+        core.dialog = Some(Panel::Share);
+        crate::fixtures::share_guest_link(&mut core);
+        let board = core.board_id().unwrap();
+        let record = access::record(&core, board).unwrap();
+        assert_eq!(record.body.members.len(), 1);
+        assert_eq!(record.body.links.len(), 1);
+        assert!(record.body.links[0].approval);
+        let tree = build(&core).unwrap();
+        for id in ["share:request:guest-node:name", "share:request:guest-node:email", "share:request:guest-node:deny", "share:request:guest-node:approve", "share:links", "share:link-create", "share:stop"] {
+            assert!(tree.find(id).is_some(), "missing {id}");
+        }
+        let link = &record.body.links[0].id;
+        for action in ["copy", "revoke"] {
+            assert!(tree.find(&format!("share:link:{link}:{action}")).is_some());
+        }
+        assert!(core.popover.is_none());
+    }
+
+    #[test]
     fn share_owner_fixture_reflects_viewer_role_and_two_connected_peers() {
         let mut core = access_core(7);
         let _ = crate::fixtures::open_board(&mut core);
@@ -1562,23 +1584,23 @@ pub(crate) mod tests {
                 if label == "Sharing is on. 2 other people are connected."
         ));
         assert!(matches!(
-            &tree.find("share:member:ana.nguyen@example.com:role").unwrap().widget,
+            &tree.find("share:member:ana@example.com:role").unwrap().widget,
             Widget::Select { value, .. } if value == "editor"
         ));
         assert!(matches!(
-            &tree.find("share:member:minh.le@example.com:role").unwrap().widget,
+            &tree.find("share:member:minh@example.com:role").unwrap().widget,
             Widget::Select { value, .. } if value == "editor"
         ));
         assert!(matches!(
-            &tree.find("share:member:linh.vo@example.com:role").unwrap().widget,
+            &tree.find("share:member:linh@example.com:role").unwrap().widget,
             Widget::Select { value, .. } if value == "viewer"
         ));
         assert!(matches!(
-            tree.find("share:member:ana.nguyen@example.com:avatar").unwrap().widget,
+            tree.find("share:member:ana@example.com:avatar").unwrap().widget,
             Widget::Avatar { online: Some(true), .. }
         ));
         assert!(matches!(
-            tree.find("share:member:linh.vo@example.com:avatar").unwrap().widget,
+            tree.find("share:member:linh@example.com:avatar").unwrap().widget,
             Widget::Avatar { online: Some(false), .. }
         ));
     }

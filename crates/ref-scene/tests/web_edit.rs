@@ -624,3 +624,71 @@ fn overlay_omits_caret_and_text_sel_when_not_editing() {
     assert!(!ov.parts.iter().any(|p| matches!(p, Part::Caret { .. })));
     assert!(!ov.parts.iter().any(|p| matches!(p, Part::Rect { key, .. } if key.starts_with("text-sel-"))));
 }
+
+#[test]
+fn group_selection_zoom_draws_only_the_group_outline_and_handles() {
+    use ref_canvas::protocol::{Content, Geometry};
+    use ref_core::gesture::Wheel;
+    use ref_core::tool::{Tool, place};
+    use ref_scene::board::SELECTION;
+
+    let mut core = Core::new(Box::new(MemStore::default()), 1);
+    core.set_capabilities(Capabilities::macos());
+    let items = [("a", [300., 250.]), ("b", [600., 450.])].map(|(id, at)| {
+        let mut item = place(Tool::Rectangle, at, 1., 0).unwrap();
+        item.id = id.into();
+        item
+    });
+    let board = ref_core::doc::Board::from_items("Zoom group", items.into(), 1).unwrap();
+    core.dispatch(Event::Open(board), &Default::default());
+    core.dispatch(Event::Viewport([0., 0., SIZE[0] as f64, SIZE[1] as f64]), &Default::default());
+    for action in [Action::SelectAll, Action::Group] {
+        core.dispatch(Event::Run(action), &core.ui_state(false, false));
+    }
+    let mut scene = SceneBuilder::new(SIZE, 2.);
+    let _ = scene.all(&core);
+
+    let zoom_before = core.camera().zoom;
+    let effects = core.dispatch(
+        Event::Wheel(Wheel {
+            at: [640., 400.],
+            dx: 0.,
+            dy: -2.,
+            ctrl: true,
+            shift: false,
+            alt: false,
+            lines: false,
+            precise: true,
+        }),
+        &Default::default(),
+    );
+    assert_eq!(effects, vec![Effect::View]);
+    assert_ne!(core.camera().zoom, zoom_before);
+    let overlay = core.group_selection_overlay().unwrap();
+    assert_eq!(overlay.handles.len(), 8);
+    let decoded = protocol::decode(&scene.view(&core)).expect("valid view frame");
+    let mut selection_graphics = decoded.ops.iter().filter_map(|op| match op {
+        Op::Content(SELECTION, Content::Graphics(draws)) => Some(draws),
+        _ => None,
+    });
+    let draws = selection_graphics.next().expect("selection graphics");
+    assert!(selection_graphics.next().is_none());
+
+    assert_eq!(draws.len(), 1 + overlay.handles.len());
+    let [tl, tr, br, bl] = overlay.corners;
+    assert_eq!(
+        draws[0].geometry,
+        Geometry::Path {
+            holes: false,
+            paths: vec![protocol::Subpath {
+                closed: false,
+                points: [tl, tr, br, bl, tl].map(|pt| pt.map(|v| v as f32)).into(),
+            }],
+        }
+    );
+    let size = core.handle_metrics().drawn_size;
+    for (draw, [x, y]) in draws[1..].iter().zip(overlay.handles) {
+        let bounds = [x as f32 - size / 2., y as f32 - size / 2., size, size];
+        assert_eq!(draw.geometry, Geometry::RoundRect(bounds, 2.));
+    }
+}

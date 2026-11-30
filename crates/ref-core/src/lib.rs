@@ -725,6 +725,23 @@ struct ShellState {
     viewport: [f64; 4],
 }
 
+#[derive(Clone)]
+struct SelectedGroupCache {
+    board_rev: (u64, u64),
+    overlay: bool,
+    slide_id: Option<String>,
+    selection: Vec<String>,
+    group: Option<CachedGroup>,
+}
+
+#[derive(Clone)]
+struct CachedGroup {
+    locked: bool,
+    zoom_dependent: bool,
+    frame_zoom: f64,
+    frame: ref_editor::Node,
+}
+
 /// Shared application logic, open board state, camera, selection, and settings.
 pub struct Core {
     pub(crate) platform: Platform,
@@ -756,6 +773,10 @@ pub struct Core {
     /// Top bar built since the last event that was more than a view change (zoom, pan). The shells rebuild every
     /// panel on each frame, and the top bar of a kept board walks every image and reads sync settings from disk.
     topbar_cache: std::cell::RefCell<Option<Option<ui::Node>>>,
+    /// Cached selected-group membership lock and world frame, invalidated on board/visibility/selection changes.
+    selected_group_cache: std::cell::RefCell<Option<SelectedGroupCache>>,
+    /// Diagnostic counter of world-space group frame computations (for zoom/render perf tests).
+    group_frame_recomputes: std::cell::Cell<u64>,
     /// The last event only changed the view; any other event clears `topbar_cache`.
     view_only: bool,
     pub(crate) crop_mode: bool,
@@ -870,6 +891,8 @@ impl Core {
             working: false,
             connector_hint_shown: false,
             topbar_cache: std::cell::RefCell::new(None),
+            selected_group_cache: std::cell::RefCell::new(None),
+            group_frame_recomputes: std::cell::Cell::new(0),
             view_only: false,
             crop_mode: false,
             crop_shape: CropShape::default(),
@@ -895,7 +918,7 @@ impl Core {
             board_id: None,
             library: library::State::default(),
             versions: versions::State::default(),
-            access: access::State::default(),
+            access: access::State::new(),
             auth: auth::State::default(),
             avatars: std::collections::HashMap::new(),
             avatar_requested: std::collections::HashSet::new(),
@@ -1774,6 +1797,146 @@ impl Core {
         self.gesture.connector_hover_target()
     }
 
+    /// Number of times the selected outermost group's world frame has been computed.
+    #[doc(hidden)]
+    pub fn group_frame_recomputes(&self) -> u64 {
+        self.group_frame_recomputes.get()
+    }
+
+    fn selected_group_members(&self) -> Option<Vec<&ref_editor::Node>> {
+        if self.selection.len() < 2 { return None; }
+        let board = self.board.as_ref()?;
+        let root = board.item_outermost_group(board.get(&self.selection[0])?)?;
+        let ids: std::collections::HashSet<&str> = self.selection.iter().map(String::as_str).collect();
+        let mut members = Vec::with_capacity(self.selection.len());
+        let mut selected_in_group = 0usize;
+        let mut has_visible = false;
+        for item in board.items() {
+            if board.item_outermost_group(item) == Some(root) {
+                let in_sel = ids.contains(item.id.as_str());
+                if self.modes.shows(item) {
+                    if !in_sel {
+                        return None;
+                    }
+                    has_visible = true;
+                    selected_in_group += 1;
+                } else if in_sel {
+                    selected_in_group += 1;
+                }
+                members.push(item);
+            }
+        }
+        (has_visible && selected_in_group == self.selection.len()).then_some(members)
+    }
+
+    fn cached_selected_group(&self, need_frame: bool) -> Option<CachedGroup> {
+        if self.selection.len() < 2 {
+            return None;
+        }
+        let board = self.board.as_ref()?;
+        let board_rev = board.revision();
+        let overlay = self.modes.overlay;
+        let slide_id = self.modes.slideshow.as_ref().and_then(|s| s.ids.get(s.index).map(String::as_str));
+        let zoom = self.camera.zoom;
+
+        let zoom_stale = {
+            let borrowed = self.selected_group_cache.borrow();
+            match borrowed.as_ref() {
+                Some(cached)
+                    if cached.board_rev == board_rev
+                        && cached.overlay == overlay
+                        && cached.slide_id.as_deref() == slide_id
+                        && cached.selection == self.selection =>
+                {
+                    match &cached.group {
+                        None => return None,
+                        Some(group) if !need_frame || !group.zoom_dependent || group.frame_zoom == zoom => {
+                            return Some(group.clone());
+                        }
+                        Some(_) => true,
+                    }
+                }
+                _ => false,
+            }
+        };
+
+        let group = self.compute_cached_group(board, zoom);
+        if zoom_stale {
+            if let Some(entry) = self.selected_group_cache.borrow_mut().as_mut() {
+                entry.group = group.clone();
+            }
+        } else {
+            *self.selected_group_cache.borrow_mut() = Some(SelectedGroupCache {
+                board_rev,
+                overlay,
+                slide_id: slide_id.map(str::to_owned),
+                selection: self.selection.clone(),
+                group: group.clone(),
+            });
+        }
+        group
+    }
+
+    fn compute_cached_group(&self, board: &Board, zoom: f64) -> Option<CachedGroup> {
+        let members = self.selected_group_members()?;
+        self.group_frame_recomputes.set(self.group_frame_recomputes.get() + 1);
+        let mut zoom_dependent = false;
+        let mut locked = false;
+        let mut visible = Vec::with_capacity(members.len());
+        for item in &members {
+            locked |= item.locked;
+            if self.modes.shows(item) {
+                zoom_dependent |= item.keep_screen_size
+                    || (item.kind == Kind::Connector
+                        && (item.start_binding.is_some() || item.end_binding.is_some()));
+                visible.push(resolve_item_for_view(board, item, zoom));
+            }
+        }
+        let mut frame = transform::group_frame(visible.iter().map(|item| item.as_ref()));
+        frame.locked |= locked;
+        Some(CachedGroup { locked, zoom_dependent, frame_zoom: zoom, frame })
+    }
+
+    fn selected_group_locked(&self) -> Option<bool> {
+        if self.selection.len() < 2 {
+            return None;
+        }
+        let board = self.board.as_ref()?;
+        let board_rev = board.revision();
+        let overlay = self.modes.overlay;
+        let slide_id = self.modes.slideshow.as_ref().and_then(|s| s.ids.get(s.index).map(String::as_str));
+        if let Some(cached) = self.selected_group_cache.borrow().as_ref()
+            && cached.board_rev == board_rev
+            && cached.overlay == overlay
+            && cached.slide_id.as_deref() == slide_id
+            && cached.selection == self.selection
+        {
+            return cached.group.as_ref().map(|g| g.locked);
+        }
+        self.cached_selected_group(false).map(|group| group.locked)
+    }
+
+    fn selected_group_frame(&self) -> Option<ref_editor::Node> {
+        self.cached_selected_group(true).map(|group| group.frame)
+    }
+
+    /// The transform outline and handles for a selected outermost group.
+    pub fn group_selection_overlay(&self) -> Option<select::SelectionOverlay> {
+        if !self.caps.edit || self.waiting_for_access() || self.crop_mode || self.editing_text {
+            return None;
+        }
+        let mut frame = match &self.gesture.state {
+            gesture::State::Rotate { target: gesture::TransformTarget::Group { frame, .. }, rotation, .. } => {
+                let mut frame = frame.clone();
+                frame.rotation = *rotation;
+                frame
+            }
+            _ => self.selected_group_frame()?,
+        };
+        frame.locked |= sync::read_only(self);
+        Some(select::overlay_with(&frame, &self.camera, None, self.handle_metrics()))
+    }
+
     /// Decide the platform-neutral canvas cursor for the current tool, gesture, and hover point.
     pub fn canvas_cursor(&self, screen: Option<[f64; 2]>, space: bool) -> select::CanvasCursor {
         use select::CanvasCursor;
@@ -1787,21 +1950,11 @@ impl Core {
             | gesture::State::CropPan { .. }
             | gesture::State::ParamHandle { .. }
             | gesture::State::Reconnect { .. } => return CanvasCursor::Grabbing,
-            gesture::State::Rotate { original, edge, .. } => {
-                let rotation = self
-                    .board
-                    .as_ref()
-                    .and_then(|b| b.get(&original.id))
-                    .map_or(original.rotation, |n| n.rotation);
+            gesture::State::Rotate { rotation, edge, .. } => {
                 return CanvasCursor::Rotate(orient(rotation + edge.angle_offset()));
             }
-            gesture::State::Resize { original, handle, .. } => {
-                let rotation = self
-                    .board
-                    .as_ref()
-                    .and_then(|b| b.get(&original.id))
-                    .map_or(original.rotation, |n| n.rotation);
-                return CanvasCursor::Resize(orient(rotation + handle.angle_offset()));
+            gesture::State::Resize { target, handle, .. } => {
+                return CanvasCursor::Resize(orient(target.frame().rotation + handle.angle_offset()));
             }
             gesture::State::CropRegion { .. } | gesture::State::Connect { .. } => {
                 return CanvasCursor::Crosshair;
@@ -1823,6 +1976,16 @@ impl Core {
         }
         let Some(at) = screen else { return CanvasCursor::Default };
         if self.editing_text || self.modes.slideshow.is_some() || !self.caps.edit {
+            return CanvasCursor::Default;
+        }
+        let metrics = self.handle_metrics();
+        if !self.crop_mode && !sync::read_only(self) && let Some(frame) = self.selected_group_frame() {
+            if let Some(handle) = select::handle_at_with(&frame, &self.camera, at, metrics) {
+                return CanvasCursor::Resize(orient(handle.angle_offset()));
+            }
+            if let Some(edge) = select::rotate_zone_at_with(&frame, &self.camera, at, metrics) {
+                return CanvasCursor::Rotate(orient(edge.angle_offset()));
+            }
             return CanvasCursor::Default;
         }
         let [selected_id] = self.selection.as_slice() else { return CanvasCursor::Default };
@@ -1856,7 +2019,6 @@ impl Core {
             }
             return CanvasCursor::Default;
         }
-        let metrics = self.handle_metrics();
         if select::connector_end_at(item, &self.camera, at, metrics).is_some() {
             return CanvasCursor::Grab;
         }
@@ -1956,6 +2118,7 @@ impl Core {
         action::State {
             has_selection,
             locked: has_selection && selected.iter().all(|item| item.locked),
+            group_locked: self.selected_group_locked(),
             is_media: selected
                 .iter()
                 .any(|item| matches!(item.kind, Kind::Image | Kind::Gif | Kind::Video | Kind::Embed)),
@@ -2152,6 +2315,7 @@ impl Core {
             Event::PointerHold(pointer) => self.handle_pointer(pointer, PointerPhase::Hold, state.editing_text),
             Event::PointerCancel => self.cancel_gesture(),
             Event::Wheel(wheel) => {
+                self.gesture.clear_group_click();
                 if self.modes.slideshow.is_some() || self.waiting_for_access() { return Vec::new(); }
                 if wheel.alt {
                     if let Some(target) = self.crop_scale_target(wheel.at, true) {
@@ -2181,6 +2345,7 @@ impl Core {
                 }
             }
             Event::Pinch { at, delta, alt } => {
+                self.gesture.clear_group_click();
                 if self.modes.slideshow.is_some()
                     || self.waiting_for_access()
                     || !delta.is_finite()
@@ -2723,7 +2888,7 @@ impl Core {
             closed_menu = true;
         }
         let was_hover = self.gesture.connector_hover_target().map(str::to_owned);
-        let resizing = matches!(phase, PointerPhase::Move | PointerPhase::Up) && self.gesture.is_resizing();
+        let resizing = matches!(phase, PointerPhase::Move | PointerPhase::Up) && self.gesture.is_resizing_item();
         let moving = matches!(phase, PointerPhase::Move | PointerPhase::Up) && self.gesture.is_moving();
         let snap_disabled = match self.platform {
             Platform::Mac => pointer.cmd,
@@ -2742,15 +2907,27 @@ impl Core {
                 }
                 return effects;
             };
-            let shown: Vec<_> = board
-                .items()
-                .into_iter()
+            let board_items = board.items();
+            let shown: Vec<_> = board_items
+                .iter()
+                .copied()
                 .filter(|node| node.id != gesture::PREVIEW_CREATE_ID && self.modes.shows(node))
                 .map(|node| resolve_item_for_view(board, node, self.camera.zoom))
                 .collect();
             let items: Vec<&ref_editor::Node> = shown.iter().map(|n| n.as_ref()).collect();
+            let unshown: Vec<_> = if matches!(phase, PointerPhase::Down) && self.selection.len() > 1
+                && let Some(root) = board.get(&self.selection[0]).and_then(|item| board.item_outermost_group(item))
+            {
+                board_items.into_iter().filter(|item| {
+                    !self.modes.shows(item) && board.item_outermost_group(item) == Some(root)
+                }).map(|item| resolve_item_for_view(board, item, self.camera.zoom)).collect()
+            } else {
+                Vec::new()
+            };
+            let unshown_group_members: Vec<_> = unshown.iter().map(|node| node.as_ref()).collect();
             let ctx = Ctx {
                 items: &items,
+                unshown_group_members: &unshown_group_members,
                 groups: board.groups(),
                 selection: &self.selection,
                 camera: self.camera,
@@ -3368,12 +3545,8 @@ impl Core {
                 }
             }
             Action::SelectDuplicates => dedup::select_duplicates(self),
-            Action::FlipHorizontal => self.transform_selected(|item| transform::flip(item, true)),
-            Action::FlipVertical => self.transform_selected(|item| transform::flip(item, false)),
-            Action::RotateLeft => self.ops_cmd(|board, ids| ops::rotate_images(board, ids, -90.0)),
-            Action::RotateRight => self.ops_cmd(|board, ids| ops::rotate_images(board, ids, 90.0)),
-            Action::ResetRotation => self.ops_cmd(ops::reset_rotation),
-            Action::ResetTransform => self.transform_selected(transform::reset_transform),
+            Action::FlipHorizontal | Action::FlipVertical | Action::RotateLeft | Action::RotateRight
+            | Action::ResetRotation | Action::ResetTransform => self.transform_selection(action),
             Action::ResetCrop => {
                 let mut effects = self.cancel_gesture();
                 effects.extend(self.ops_cmd(ops::reset_crop));
@@ -3559,6 +3732,52 @@ impl Core {
                 vec![Effect::Perform(action)]
             }
         }
+    }
+
+    fn transform_selection(&mut self, action: Action) -> Vec<Effect> {
+        let Some(members) = self.selected_group_members() else {
+            return match action {
+                Action::FlipHorizontal | Action::FlipVertical => {
+                    self.transform_selected(|item| transform::flip(item, action == Action::FlipHorizontal))
+                }
+                Action::RotateLeft | Action::RotateRight => self.ops_cmd(|board, ids| {
+                    ops::rotate_images(board, ids, if action == Action::RotateLeft { -90. } else { 90. })
+                }),
+                Action::ResetRotation => self.ops_cmd(ops::reset_rotation),
+                Action::ResetTransform => self.transform_selected(transform::reset_transform),
+                _ => unreachable!(),
+            };
+        };
+        if members.iter().any(|item| item.locked) {
+            return Vec::new();
+        }
+        let Some(board) = &self.board else { return Vec::new() };
+        let zoom = self.camera.zoom;
+        let shown: Vec<_> = members.iter().map(|item| resolve_item_for_view(board, item, zoom)).collect();
+        let frame = transform::group_frame(shown.iter().map(|item| item.as_ref()).filter(|item| self.modes.shows(item)));
+        let pivot = transform::center(&frame);
+        let mut items: Vec<_> = members.into_iter().zip(shown).filter_map(|(item, shown)| {
+            let next = match action {
+                Action::FlipHorizontal | Action::FlipVertical => {
+                    text::from_screen(transform::flip_about(&shown, pivot, action == Action::FlipHorizontal), zoom)
+                }
+                Action::RotateLeft | Action::RotateRight => {
+                    let delta = if action == Action::RotateLeft { -90. } else { 90. };
+                    let mut next = transform::rotate_about(&shown, pivot, delta);
+                    next.rotation = transform::normalize_rotation(next.rotation);
+                    text::from_screen(next, zoom)
+                }
+                Action::ResetRotation => transform::reset_rotation(item),
+                Action::ResetTransform => transform::reset_transform(item),
+                _ => unreachable!(),
+            };
+            (&next != item).then_some(next)
+        }).collect();
+        if items.is_empty() {
+            return Vec::new();
+        }
+        follow_connectors_at(board, &mut items, zoom);
+        self.commit_board(Command::Put { items })
     }
 
     fn transform_selected<F>(&mut self, mut f: F) -> Vec<Effect>
@@ -5104,6 +5323,435 @@ mod tests {
         core.dispatch(Event::Run(action::Action::Undo), &state);
         assert!(!core.board().unwrap().get("r1").unwrap().flip_x);
         assert!(!core.board().unwrap().can_undo());
+    }
+
+    fn group_transform_board() -> Core {
+        let mut a = item("a", Kind::Rectangle, 100., 100.);
+        let mut b = item("b", Kind::Rectangle, 300., 160.);
+        a.width = 100.;
+        a.height = 80.;
+        b.width = 100.;
+        b.height = 80.;
+        b.rotation = 180.;
+        let mut core = markup_board(vec![a, b]);
+        core.selection = vec!["a".into(), "b".into()];
+        run_markup_action(&mut core, Action::Group);
+        core
+    }
+
+    #[test]
+    fn group_transform_handles_preview_and_commit_as_one_undo_step() {
+        use select::CanvasCursor;
+        let mut core = group_transform_board();
+        let original: Vec<_> = core.board().unwrap().items().into_iter().cloned().collect();
+        for (from, to, cursor, expected) in [
+            (
+                [400., 240.],
+                [700., 380.],
+                CanvasCursor::Resize(45.),
+                [[100., 100., 200., 160., 0.], [500., 220., 200., 160., 180.]],
+            ),
+            (
+                [250., 86.],
+                [334., 170.],
+                CanvasCursor::Rotate(0.),
+                [[230., 30., 100., 80., 90.], [170., 230., 100., 80., 270.]],
+            ),
+        ] {
+            let overlay = core.group_selection_overlay().unwrap();
+            assert_eq!(overlay.handles.len(), 8);
+            assert_eq!(overlay.screen_box, [100., 100., 300., 140.]);
+            assert_eq!(core.canvas_cursor(Some(from), false), cursor);
+            let state = core.ui_state(false, false);
+            core.dispatch(Event::PointerDown(pointer(from)), &state);
+            for event in [Event::PointerMove(pointer(to)), Event::PointerUp(pointer(to))] {
+                core.dispatch(event, &state);
+                for (n, want) in core.board().unwrap().items().into_iter().zip(expected) {
+                    for (actual, expected) in [n.x, n.y, n.width, n.height, n.rotation].into_iter().zip(want) {
+                        assert!((actual - expected).abs() < 1e-6, "{}: {actual} != {expected}", n.id);
+                    }
+                }
+            }
+            run_markup_action(&mut core, Action::Undo);
+            assert_eq!(core.board().unwrap().items(), original.iter().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn group_transform_actions_move_members_about_the_group_center() {
+        let mut core = group_transform_board();
+        let original: Vec<_> = core.board().unwrap().items().into_iter().cloned().collect();
+        for (event, expected, flips) in [
+            (
+                Event::Key(keys::parse("alt+]").unwrap()),
+                [[230., 30., 90.], [170., 230., -90.]],
+                (false, false),
+            ),
+            (Event::Ui(ui::Panel::MainMenu, "menu:img:rotate-left".into(), ui::Value::Click), [[170., 230., -90.], [230., 30., 90.]], (false, false)),
+            (Event::Ui(ui::Panel::ContextMenu, "ctx:flip-h".into(), ui::Value::Click), [[300., 100., 0.], [100., 160., 180.]], (true, false)),
+            (Event::Run(Action::FlipVertical), [[100., 160., 0.], [300., 100., 180.]], (false, true)),
+            (Event::Run(Action::ResetRotation), [[100., 100., 0.], [300., 160., 0.]], (false, false)),
+        ] {
+            let state = core.ui_state(false, false);
+            core.dispatch(event, &state);
+            for (n, [x, y, rotation]) in core.board().unwrap().items().into_iter().zip(expected) {
+                assert!((n.x - x).abs() < 1e-6 && (n.y - y).abs() < 1e-6, "{n:?}");
+                assert_eq!(n.rotation, rotation, "{}", n.id);
+                assert_eq!((n.flip_x, n.flip_y), flips, "{}", n.id);
+            }
+            run_markup_action(&mut core, Action::Undo);
+            assert_eq!(core.board().unwrap().items(), original.iter().collect::<Vec<_>>());
+        }
+        run_markup_action(&mut core, Action::FlipHorizontal);
+        let flipped: Vec<_> = core.board().unwrap().items().into_iter().cloned().collect();
+        run_markup_action(&mut core, Action::ResetTransform);
+        for (n, before) in core.board().unwrap().items().into_iter().zip(&flipped) {
+            assert_eq!((n.x, n.y), (before.x, before.y));
+            assert_eq!((n.rotation, n.flip_x, n.flip_y), (0., false, false));
+        }
+        run_markup_action(&mut core, Action::Undo);
+        assert_eq!(core.board().unwrap().items(), flipped.iter().collect::<Vec<_>>());
+
+        // Oblique angle (30°), pre-flipped and cropped image member: verifies flip_about
+        // negates non-180° rotations while preserving crop, and sel:reset-transform works.
+        let mut img = item("img", Kind::Image, 100., 100.);
+        img.width = 100.;
+        img.height = 80.;
+        img.rotation = 30.;
+        img.flip_x = true;
+        img.crop = Some([0.1, 0.2, 0.6, 0.5]);
+        let mut rect = item("rect", Kind::Rectangle, 300., 160.);
+        rect.width = 100.;
+        rect.height = 80.;
+        let mut oblique = markup_board(vec![img, rect]);
+        oblique.selection = vec!["img".into(), "rect".into()];
+        run_markup_action(&mut oblique, Action::Group);
+        let oblique_orig: Vec<_> = oblique.board().unwrap().items().into_iter().cloned().collect();
+        let pivot = transform::center(&transform::group_frame(oblique_orig.iter()));
+        for (event, want_rot, want_flips, want_center) in [
+            (
+                Event::Run(Action::FlipHorizontal),
+                -30.,
+                (false, false),
+                [2. * pivot[0] - 150., 140.],
+            ),
+            (
+                Event::Run(Action::FlipVertical),
+                -30.,
+                (true, true),
+                [150., 2. * pivot[1] - 140.],
+            ),
+            (
+                Event::Ui(ui::Panel::Selection, "sel:reset-transform".into(), ui::Value::Click),
+                0.,
+                (false, false),
+                [150., 140.],
+            ),
+        ] {
+            let state = oblique.ui_state(false, false);
+            oblique.dispatch(event, &state);
+            let after = oblique.board().unwrap().get("img").unwrap();
+            assert_eq!(after.rotation, want_rot);
+            assert_eq!((after.flip_x, after.flip_y), want_flips);
+            assert_eq!(after.crop, Some([0.1, 0.2, 0.6, 0.5]));
+            assert!((after.x + after.width / 2. - want_center[0]).abs() < 1e-6);
+            assert!((after.y + after.height / 2. - want_center[1]).abs() < 1e-6);
+            run_markup_action(&mut oblique, Action::Undo);
+            assert_eq!(oblique.board().unwrap().items(), oblique_orig.iter().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn group_transform_ui_states_and_read_only_guards() {
+        let is_disabled = |node: &ui::Node| match node.widget {
+            ui::Widget::IconButton { disabled, .. } | ui::Widget::Button { disabled, .. } => disabled,
+            ref other => panic!("expected button widget for {}, got {other:?}", node.id),
+        };
+        let image_submenu = |core: &Core| -> Option<(bool, Vec<(String, bool)>)> {
+            let menus = panels::menu::platform_menus(core, false, false);
+            let obj = menus.into_iter().find(|m| m.key == "object")?;
+            obj.items.into_iter().find_map(|item| match item {
+                panels::menu::PlatformMenuItem::Submenu { key, disabled, items, .. } if key == "image" => {
+                    let cmds = items.into_iter().filter_map(|sub| match sub {
+                        panels::menu::PlatformMenuItem::Command { id, disabled, .. } => Some((id, disabled)),
+                        _ => None,
+                    }).collect();
+                    Some((disabled, cmds))
+                }
+                _ => None,
+            })
+        };
+
+        // 1. Floating Selection Bar + Main Menu group transform controls across member combinations.
+        let sel_ids = [
+            "sel:flip-h", "sel:flip-v", "sel:rotate-left", "sel:rotate-right",
+            "sel:reset-rotation", "sel:reset-transform",
+        ];
+        let cases: &[(&str, &[(Kind, f64, bool, bool)], [bool; 6], bool)] = &[
+            // Two shapes (one rotated): all 6 group transform buttons appear and are enabled.
+            (
+                "shapes_rotated",
+                &[(Kind::Rectangle, 0., false, false), (Kind::Note, 45., false, false)],
+                [false, false, false, false, false, false],
+                false,
+            ),
+            // Unrotated image + rotated shape: sel:reset-rotation must be enabled.
+            (
+                "unrotated_image_rotated_shape",
+                &[(Kind::Image, 0., false, false), (Kind::Rectangle, 45., false, false)],
+                [false, false, false, false, false, false],
+                false,
+            ),
+            // Unlocked image + locked shape: group_locked == Some(true) disables all 6 + menu:sub:object:image.
+            (
+                "image_plus_locked_shape",
+                &[(Kind::Image, 30., false, false), (Kind::Rectangle, 0., true, false)],
+                [true, true, true, true, true, true],
+                true,
+            ),
+            // Unlocked image + unlocked shape + hidden locked member: group_locked == Some(true).
+            (
+                "hidden_locked_member",
+                &[
+                    (Kind::Image, 30., false, false),
+                    (Kind::Rectangle, 0., false, false),
+                    (Kind::Rectangle, 0., true, true),
+                ],
+                [true, true, true, true, true, true],
+                true,
+            ),
+        ];
+        for (name, specs, want_disabled, want_sub_disabled) in cases {
+            let mut nodes = Vec::new();
+            for (i, (kind, rot, _, _)) in specs.iter().enumerate() {
+                let mut n = item(&format!("m{i}"), *kind, 100. + i as f64 * 120., 100.);
+                n.width = 80.;
+                n.height = 60.;
+                n.rotation = *rot;
+                nodes.push(n);
+            }
+            let mut core = markup_board(nodes);
+            core.selection = (0..specs.len()).map(|i| format!("m{i}")).collect();
+            run_markup_action(&mut core, Action::Group);
+            let mut updates = Vec::new();
+            for (i, (_, _, locked, hidden)) in specs.iter().enumerate() {
+                if *locked || *hidden {
+                    let mut n = core.board().unwrap().get(&format!("m{i}")).unwrap().clone();
+                    n.locked = *locked;
+                    n.hidden = *hidden;
+                    updates.push(n);
+                }
+            }
+            if !updates.is_empty() {
+                core.commit_board(Command::Put { items: updates });
+            }
+            core.selection = specs.iter().enumerate()
+                .filter(|(_, (_, _, _, hidden))| !hidden)
+                .map(|(i, _)| format!("m{i}"))
+                .collect();
+            let tree = core.panel(ui::Panel::Selection).expect(name);
+            for (id, want) in sel_ids.into_iter().zip(*want_disabled) {
+                let node = tree.find(id).unwrap_or_else(|| panic!("{name}: missing {id}"));
+                assert_eq!(is_disabled(node), want, "{name}: {id} disabled mismatch");
+            }
+            let (sub_disabled, _) = image_submenu(&core).unwrap_or_else(|| panic!("{name}: missing image submenu"));
+            assert_eq!(sub_disabled, *want_sub_disabled, "{name}: menu:sub:object:image disabled mismatch");
+        }
+
+        // 2. Viewer (Capabilities::viewer) and desktop read-only (sync::read_only) guards.
+        let ctx_ids = [
+            "ctx:flip-h", "ctx:flip-v", "ctx:rotate-left", "ctx:rotate-right",
+            "ctx:reset-rotation", "ctx:reset-transform",
+        ];
+        let menu_ids = [
+            "menu:img:flip-h", "menu:img:flip-v", "menu:img:rotate-left", "menu:img:rotate-right",
+            "menu:img:reset-rotation", "menu:img:reset",
+        ];
+        for (mode, viewer) in [("viewer", true), ("read_only", false)] {
+            let mut core = group_transform_board();
+            if viewer {
+                core.set_capabilities(Capabilities::viewer());
+                core.selection = vec!["a".into(), "b".into()];
+                assert!(core.selected_group_members().is_some(), "{mode}: group must resolve");
+            } else {
+                core.library.locked_by = Some("other-device".into());
+                assert!(sync::read_only(&core));
+            }
+            let original: Vec<_> = core.board().unwrap().items().into_iter().cloned().collect();
+
+            // Handles hidden and handle drag blocked.
+            if viewer {
+                assert!(core.group_selection_overlay().is_none(), "{mode}: overlay should be None");
+            } else {
+                let overlay = core.group_selection_overlay().expect("read_only overlay");
+                assert!(overlay.handles.is_empty(), "{mode}: handles must be hidden");
+                assert!(overlay.rotate_zones.is_empty(), "{mode}: rotate zones must be hidden");
+            }
+            drag(&mut core, &[[400., 240.], [700., 380.]]);
+            assert_eq!(core.board().unwrap().items(), original.iter().collect::<Vec<_>>(), "{mode}: drag mutated");
+
+            // Selection bar disables all group transform controls.
+            let tree = core.panel(ui::Panel::Selection)
+                .unwrap_or_else(|| panic!("{mode}: selection bar must build"));
+            for id in sel_ids {
+                let node = tree.find(id).unwrap_or_else(|| panic!("{mode}: missing {id}"));
+                assert!(is_disabled(node), "{mode}: {id} must be disabled");
+            }
+
+            // Main menu omits Object (viewer) or keeps menu:sub:object:image reachable with editing rows disabled (read_only).
+            match image_submenu(&core) {
+                None => assert!(viewer, "{mode}: read_only desktop should still have Object menu"),
+                Some((sub_disabled, cmds)) => {
+                    assert!(!viewer, "viewer should omit Object menu");
+                    assert!(!sub_disabled, "{mode}: menu:sub:object:image must stay reachable");
+                    for id in menu_ids {
+                        let (_, disabled) = cmds.iter().find(|(cid, _)| cid == id)
+                            .unwrap_or_else(|| panic!("{mode}: missing {id}"));
+                        assert!(*disabled, "{mode}: {id} must be disabled");
+                    }
+                }
+            }
+
+            // Context menu omits transforms (viewer) or disables all transform rows (read_only).
+            let [sx, sy] = core.camera().to_screen([150., 140.]);
+            let state = core.ui_state(false, false);
+            core.dispatch(Event::Ui(ui::Panel::ContextMenu, format!("ctx:open:{sx:.0},{sy:.0}"), ui::Value::Click), &state);
+            match core.panel(ui::Panel::ContextMenu) {
+                None => assert!(viewer, "{mode}: read_only desktop should open context menu"),
+                Some(ctx) => {
+                    for id in ctx_ids {
+                        match ctx.find(id) {
+                            None => assert!(viewer, "{mode}: read_only desktop should render disabled {id}"),
+                            Some(node) => {
+                                assert!(!viewer, "viewer should omit {id}");
+                                assert!(is_disabled(node), "{mode}: {id} must be disabled");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn group_zoom_does_not_recompute_group_frame_per_tick() {
+        let mut core = group_transform_board();
+        // Warm initial group overlay, cursor, and UI state.
+        assert!(core.group_selection_overlay().is_some());
+        let _ = core.ui_state(false, false);
+        let _ = core.canvas_cursor(Some([400., 240.]), false);
+        let warm = core.group_frame_recomputes();
+        assert_eq!(warm, 1, "initial group lookup should compute the world frame once");
+
+        // 50 wheel ticks + 50 pinch ticks must reuse the cached group frame with zero recomputations.
+        for i in 0..50 {
+            let dy = if i % 2 == 0 { -2.0 } else { 2.0 };
+            let wheel_fx = core.dispatch(
+                Event::Wheel(gesture::Wheel {
+                    at: [250., 170.],
+                    dx: 0.,
+                    dy,
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                    lines: false,
+                    precise: true,
+                }),
+                &Default::default(),
+            );
+            assert_eq!(wheel_fx, vec![Effect::View]);
+            assert!(core.last_event_view_only());
+            assert!(core.ui_state(false, false).group_locked == Some(false));
+            assert!(core.group_selection_overlay().is_some());
+            let _ = core.canvas_cursor(Some([250., 170.]), false);
+
+            let pinch_fx = core.dispatch(
+                Event::Pinch { at: [250., 170.], delta: if i % 2 == 0 { 0.04 } else { -0.04 }, alt: false },
+                &Default::default(),
+            );
+            assert_eq!(pinch_fx, vec![Effect::View]);
+            assert!(core.last_event_view_only());
+            assert!(core.group_selection_overlay().is_some());
+        }
+        assert_eq!(
+            core.group_frame_recomputes(),
+            warm,
+            "100 wheel/pinch zoom steps must not recompute the selected group's world frame"
+        );
+
+        // Mutating a member (preview resize) invalidates the cache on board revision bump.
+        let state = core.ui_state(false, false);
+        let br = core.group_selection_overlay().unwrap().corners[2];
+        core.dispatch(Event::PointerDown(pointer(br)), &state);
+        core.dispatch(Event::PointerMove(pointer([br[0] + 40., br[1] + 20.])), &state);
+        let _ = core.group_selection_overlay().unwrap();
+        assert_eq!(core.group_frame_recomputes(), warm + 1, "preview edit must invalidate cached group frame");
+        core.dispatch(Event::PointerUp(pointer([br[0] + 40., br[1] + 20.])), &state);
+
+        // A group containing a keep-screen-size note DOES recompute its world frame when zoom changes.
+        let mut note = item("kss", Kind::Note, 100., 100.);
+        note.keep_screen_size = true;
+        note.group = core.board().unwrap().get("a").unwrap().group.clone();
+        core.commit_board(Command::Put { items: vec![note] });
+        core.selection.push("kss".into());
+        let ov_before = core.group_selection_overlay().unwrap();
+        let count_before = core.group_frame_recomputes();
+        core.dispatch(Event::Pinch { at: [250., 170.], delta: 0.5, alt: false }, &Default::default());
+        let ov_after = core.group_selection_overlay().unwrap();
+        assert_eq!(core.group_frame_recomputes(), count_before + 1, "keep_screen_size member must refresh on zoom");
+        assert_ne!(ov_before.screen_box, ov_after.screen_box);
+    }
+
+    #[test]
+    fn remote_batch_refreshes_selected_group_lock_and_frame() {
+        let mut core = group_transform_board();
+        let selection = core.selection().to_vec();
+        assert_eq!(core.ui_state(false, false).group_locked, Some(false));
+        let before = core.group_selection_overlay().unwrap();
+        assert_eq!(before.screen_box, [100., 100., 300., 140.]);
+        assert_eq!(before.handles.len(), 8);
+        assert_eq!(before.rotate_zones.len(), 4);
+
+        let board = core.board.as_mut().unwrap();
+        let version = board.version();
+        let mut remote = doc::Board::from_snapshot(&board.snapshot().unwrap(), 2).unwrap();
+        let mut member = remote.get("b").unwrap().clone();
+        member.locked = true;
+        member.x = 360.;
+        member.y = 240.;
+        remote.commit(Command::Put { items: vec![member] }).unwrap();
+        let update = remote.updates_since(&version).unwrap();
+        let change = board.import_batch(&[update]).unwrap();
+        assert_eq!(change.changed, ["b"]);
+
+        assert_eq!(core.selection(), selection);
+        assert_eq!(core.ui_state(false, false).group_locked, Some(true));
+        let after = core.group_selection_overlay().unwrap();
+        assert!(after.handles.is_empty());
+        assert!(after.rotate_zones.is_empty());
+        assert_eq!(after.screen_box, [100., 100., 360., 220.]);
+    }
+
+    #[test]
+    fn group_transform_includes_hidden_members() {
+        let mut core = group_transform_board();
+        let mut hidden = item("hidden", Kind::Rectangle, 500., 200.);
+        hidden.group = core.board().unwrap().get("a").unwrap().group.clone();
+        hidden.hidden = true;
+        core.commit_board(Command::Put { items: vec![hidden.clone()] });
+
+        drag(&mut core, &[[400., 240.], [700., 380.]]);
+        let scaled = core.board().unwrap().get("hidden").unwrap();
+        assert_eq!((scaled.x, scaled.y, scaled.width, scaled.height), (900., 300., 400., 200.));
+        run_markup_action(&mut core, Action::Undo);
+        assert_eq!(core.board().unwrap().get("hidden"), Some(&hidden));
+
+        run_markup_action(&mut core, Action::ClearSelection);
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Ui(ui::Panel::ContextMenu, "ctx:open:150,140".into(), ui::Value::Click), &state);
+        core.dispatch(Event::Ui(ui::Panel::ContextMenu, "ctx:flip-h".into(), ui::Value::Click), &state);
+        let flipped = core.board().unwrap().get("hidden").unwrap();
+        assert_eq!((flipped.x, flipped.y, flipped.flip_x), (-200., 200., true));
     }
 
     #[test]
@@ -6690,6 +7338,16 @@ mod viewer_tests {
         assert!(fx.contains(&Effect::Title("Moodboard".into())), "{fx:?}");
         let fx = core.dispatch(Event::Viewport([0., 0., 800., 600.]), &Default::default());
         assert!(!fx.iter().any(|e| matches!(e, Effect::Title(_))));
+
+        let fx = core.dispatch(
+            Event::Ui(ui::Panel::TopBar, "topbar:title".into(), ui::Value::Text("Renamed".into())),
+            &core.ui_state(false, false),
+        );
+        assert!(fx.contains(&Effect::Title("Renamed".into())), "{fx:?}");
+        let fx = core.dispatch(Event::Run(Action::Undo), &core.ui_state(false, false));
+        assert!(fx.contains(&Effect::Title("Moodboard".into())), "{fx:?}");
+        assert!(fx.iter().any(|e| matches!(e, Effect::Items { .. })), "{fx:?}");
+        assert!(!fx.contains(&Effect::View), "{fx:?}");
     }
 
     #[test]

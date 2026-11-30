@@ -216,6 +216,8 @@ pub struct State {
     pub(crate) requests: BTreeMap<String, BTreeMap<String, Request>>,
     pub(crate) notice: BTreeMap<String, String>,
     pub(crate) client_id: String,
+    /// Additional accepted peer ID token audiences baked via `MIREF_OAUTH_LEGACY_CLIENT_IDS`.
+    legacy_client_ids: Vec<String>,
     pub(crate) token: Option<String>,
     pub(crate) pending_token: Option<String>,
     pub(crate) resume_host: Option<String>,
@@ -247,7 +249,33 @@ pub struct State {
     verified: std::cell::RefCell<BTreeMap<String, VerifiedAccess>>,
 }
 
+/// Optional comma-separated list of legacy Google OAuth client ids baked at build time
+/// (`MIREF_OAUTH_LEGACY_CLIENT_IDS`). Accepted as peer ID token audiences alongside the app's
+/// own client id during an OAuth client switch; sign-in still uses only the primary client id.
+const COMPILED_LEGACY_CLIENT_IDS: Option<&str> = option_env!("MIREF_OAUTH_LEGACY_CLIENT_IDS");
+
+fn parse_client_ids(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for id in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !out.iter().any(|existing| existing == id) {
+            out.push(id.to_owned());
+        }
+    }
+    out
+}
+
+fn compiled_legacy_client_ids() -> Vec<String> {
+    COMPILED_LEGACY_CLIENT_IDS.map(parse_client_ids).unwrap_or_default()
+}
+
 impl State {
+    pub(crate) fn new() -> Self {
+        Self {
+            legacy_client_ids: compiled_legacy_client_ids(),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn clear_verified(&mut self) {
         self.verified.get_mut().clear();
     }
@@ -633,13 +661,13 @@ fn all_nodes(record: &SignedAccess) -> BTreeSet<String> {
 pub(crate) fn fixture_owner(core: &mut Core, board: &str, editors: &[(&str, String)]) -> Result<()> {
     let me = core.device.node_id();
     let mut members = vec![Member {
-        email: "wayne@example.com".into(), name: "Wayne Tran".into(), role: Role::Owner, nodes: vec![me.clone()], picture: String::new(),
+        email: "mai@example.com".into(), name: "Mai Tran".into(), role: Role::Owner, nodes: vec![me.clone()], picture: String::new(),
     }];
     for (name, node) in editors {
         let email = match *name {
-            "Ana Nguyen" => "ana.nguyen@example.com",
-            "Minh Le" => "minh.le@example.com",
-            "Linh Vo" => "linh.vo@example.com",
+            "Ana Nguyen" => "ana@example.com",
+            "Minh Le" => "minh@example.com",
+            "Linh Vo" => "linh@example.com",
             _ => "peer@example.com",
         }.into();
         members.push(Member { email, name: (*name).into(), role: Role::Editor, nodes: vec![node.clone()], picture: String::new() });
@@ -971,7 +999,7 @@ pub(crate) fn on_message(core: &mut Core, board: &str, node: &str, bytes: &[u8])
             let current = owner_record(core, board)?;
             let key = (board.to_string(), node.to_string());
             if rate_limited(core, board, node) { return Ok(vec![]); }
-            match verify_identity(core, &token, node) {
+            match verify_peer_identity(core, &token, node) {
                 Ok(user) => accept_request(core, board, node, user, &current, approval_status),
                 Err(error) => {
                     if error.to_string() == "Unknown Google signing key" {
@@ -1236,7 +1264,7 @@ fn link_join(core: &mut Core, board: &str, node: &str, current: &SignedAccess, l
     if role_of(current, node).is_some() {
         return Ok(vec![send(board, node, &Message::Record(current.clone()))]);
     }
-    let user = token.and_then(|t| verify_identity(core, &t, node).ok());
+    let user = token.and_then(|t| verify_peer_identity(core, &t, node).ok());
     let name: String = name.trim().chars().take(40).collect();
     let name = if !name.is_empty() { name } else if let Some(u) = &user { u.name.clone() } else { tr("Guest").into_owned() };
     let requester = user.clone().unwrap_or_else(|| auth::User { name: name.clone(), ..Default::default() });
@@ -1670,9 +1698,19 @@ struct Claims {
     sub: String,
 }
 
-fn check_claims(claims: Claims, audience: &str, nonce: &str, now: i64) -> Result<auth::User> {
+fn check_claims(
+    claims: Claims,
+    own_audience: &str,
+    legacy_audiences: &[String],
+    nonce: &str,
+    now: i64,
+) -> Result<auth::User> {
     ensure!(matches!(claims.iss.as_str(), "accounts.google.com" | "https://accounts.google.com"), "wrong issuer");
-    ensure!(!audience.is_empty() && claims.aud == audience, "token was issued for another app");
+    let aud_ok = !own_audience.trim().is_empty()
+        && !claims.aud.is_empty()
+        && (claims.aud == own_audience
+            || legacy_audiences.iter().any(|legacy| !legacy.is_empty() && claims.aud == *legacy));
+    ensure!(aud_ok, "token was issued for another app");
     ensure!(claims.nonce == nonce, "token belongs to another device");
     ensure!(claims.email_verified && !claims.email.is_empty(), "Google has not verified this email");
     ensure!(now < claims.exp && claims.iat <= claims.exp,
@@ -1691,7 +1729,15 @@ struct Jwk { kid: String, n: String, e: String }
 #[derive(Deserialize)]
 struct Jwks { keys: Vec<Jwk> }
 
-pub(crate) fn verify_identity(core: &Core, token: &str, node: &str) -> Result<auth::User> {
+pub(crate) fn verify_local_identity(core: &Core, token: &str) -> Result<auth::User> {
+    verify_identity(core, token, &core.device.node_id(), &[])
+}
+
+fn verify_peer_identity(core: &Core, token: &str, node: &str) -> Result<auth::User> {
+    verify_identity(core, token, node, &core.access.legacy_client_ids)
+}
+
+fn verify_identity(core: &Core, token: &str, node: &str, legacy_audiences: &[String]) -> Result<auth::User> {
     ensure!(token.len() <= 32 * 1024, "ID token too large");
     let parts: Vec<_> = token.split('.').collect();
     ensure!(parts.len() == 3, "not a Google ID token");
@@ -1709,7 +1755,13 @@ pub(crate) fn verify_identity(core: &Core, token: &str, node: &str) -> Result<au
     key.verify(rsa::Pkcs1v15Sign::new::<Sha256>(), &Sha256::digest(message.as_bytes()),
         &URL_SAFE_NO_PAD.decode(parts[2])?).map_err(|_| anyhow!("token signature is not valid"))?;
     let claims: Claims = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1])?)?;
-    check_claims(claims, &core.access.client_id, &identity_nonce(node), (core.device.now_ms() / 1000) as i64)
+    check_claims(
+        claims,
+        &core.access.client_id,
+        legacy_audiences,
+        &identity_nonce(node),
+        (core.device.now_ms() / 1000) as i64,
+    )
 }
 
 pub(crate) fn fetch_certs(core: &mut Core) -> Vec<Effect> {
@@ -1726,7 +1778,7 @@ pub(crate) fn receive_certs(core: &mut Core, bytes: &[u8]) -> Result<Vec<Effect>
     let deferred = std::mem::take(&mut core.access.deferred);
     let mut effects = Vec::new();
     for ((board, node), (token, approval_status)) in deferred {
-        if let Ok(user) = verify_identity(core, &token, &node)
+        if let Ok(user) = verify_peer_identity(core, &token, &node)
             && let Ok(current) = owner_record(core, &board) {
             effects.extend(accept_request(core, &board, &node, user, &current, approval_status)?);
         }
@@ -2024,7 +2076,7 @@ pub(crate) mod tests {
         let core = core(7);
         let node = core.device.node_id();
         let good = token(&core, &node);
-        assert_eq!(verify_identity(&core, &good, &node).unwrap().email, "guest@example.com");
+        assert_eq!(verify_local_identity(&core, &good).unwrap().email, "guest@example.com");
         let base = serde_json::json!({
             "iss": "https://accounts.google.com", "aud": "app", "iat": 1_000_000, "exp": 1_000_100_000,
             "nonce": identity_nonce(&node), "email": "a@example.com", "email_verified": true
@@ -2035,16 +2087,16 @@ pub(crate) mod tests {
             ("email_verified", serde_json::json!(false)), ("iss", serde_json::json!("evil"))] {
             let mut bad = base.clone();
             bad[key] = value;
-            assert!(verify_identity(&core, &token_claims(&core, bad), &node).is_err());
+            assert!(verify_local_identity(&core, &token_claims(&core, bad)).is_err());
         }
         let mut bad = base.clone();
         bad["iat"] = serde_json::json!(1_000_101);
         bad["exp"] = serde_json::json!(1_000_100);
-        assert!(verify_identity(&core, &token_claims(&core, bad), &node).is_err());
+        assert!(verify_local_identity(&core, &token_claims(&core, bad)).is_err());
         let mut tampered = good.into_bytes();
         let last = tampered.len() - 10;
         tampered[last] = if tampered[last] == b'A' { b'B' } else { b'A' };
-        assert!(verify_identity(&core, &String::from_utf8(tampered).unwrap(), &node).is_err());
+        assert!(verify_local_identity(&core, &String::from_utf8(tampered).unwrap()).is_err());
 
         // An unknown kid pauses authentication, fetches once and resumes after the certs arrive.
         let mut core = core;
@@ -2061,6 +2113,82 @@ pub(crate) mod tests {
             .any(|effect| matches!(effect, Effect::Error(_))));
         assert!(core.access.token.is_some());
         assert_eq!(core.auth.user.as_ref().unwrap().name, "Guest");
+    }
+
+    #[test]
+    fn accepted_audiences_include_own_and_legacy_ids() {
+        let mut core = core(7);
+        core.access.client_id = "new-client.apps.googleusercontent.com".into();
+        core.access.legacy_client_ids = parse_client_ids(
+            " legacy-a.apps.googleusercontent.com , , legacy-b.apps.googleusercontent.com , legacy-a.apps.googleusercontent.com ",
+        );
+        assert_eq!(
+            core.access.legacy_client_ids,
+            vec!["legacy-a.apps.googleusercontent.com", "legacy-b.apps.googleusercontent.com"]
+        );
+        let node = core.device.node_id();
+        let make = |core: &Core, aud: &str| {
+            token_claims(core, serde_json::json!({
+                "iss": "https://accounts.google.com", "aud": aud, "iat": 1_000_000, "exp": 1_000_100_000,
+                "nonce": identity_nonce(&node), "email": "peer@example.com", "email_verified": true,
+                "name": "Peer", "sub": "peer-sub"
+            }))
+        };
+        for (aud, expect_ok) in [
+            ("new-client.apps.googleusercontent.com", true),
+            ("legacy-a.apps.googleusercontent.com", true),
+            ("legacy-b.apps.googleusercontent.com", true),
+            ("unknown-client.apps.googleusercontent.com", false),
+            ("", false),
+        ] {
+            let res = verify_peer_identity(&core, &make(&core, aud), &node);
+            if expect_ok {
+                let user = res.unwrap_or_else(|e| panic!("expected aud {aud:?} to pass, got {e:#}"));
+                assert_eq!(user.sub, "peer-sub");
+                assert_eq!(user.email, "peer@example.com");
+            } else {
+                let err = res.expect_err(&format!("expected aud {aud:?} to fail"));
+                assert!(err.to_string().contains("token was issued for another app"), "unexpected error: {err:#}");
+            }
+        }
+        for (primary, aud) in [
+            ("", "legacy-a.apps.googleusercontent.com"),
+            (" ", "legacy-a.apps.googleusercontent.com"),
+            (" ", " "),
+        ] {
+            core.access.client_id = primary.into();
+            let error = verify_peer_identity(&core, &make(&core, aud), &node).unwrap_err();
+            assert_eq!(error.to_string(), "token was issued for another app");
+        }
+    }
+
+    #[test]
+    fn legacy_audience_authenticates_a_peer_but_not_the_local_session() {
+        let mut owner = core(7);
+        let mut guest = core(8);
+        owner.access.legacy_client_ids = vec!["legacy-app".into()];
+        guest.access.legacy_client_ids = owner.access.legacy_client_ids.clone();
+        guest.auth.user = None;
+        shared(&mut owner, "existing-peer", Role::Viewer);
+
+        let node = guest.device.node_id();
+        let nonce = identity_nonce(&node);
+        let token = token_claims(&owner, serde_json::json!({
+            "iss": "https://accounts.google.com", "aud": "legacy-app", "iat": 1_000_000, "exp": 1_000_100_000,
+            "nonce": nonce, "email": "guest@example.com", "email_verified": true
+        }));
+        let request = Message::Request { token: token.clone(), approval_status: false };
+        on_message(&mut owner, "board-1", &node, &serde_json::to_vec(&request).unwrap()).unwrap();
+        let accepted = &owner.access.requests["board-1"][&node];
+        assert!(accepted.verified);
+        assert_eq!(accepted.user.email, "guest@example.com");
+
+        let certs = owner.store.read("sync/google-certs.json").unwrap();
+        guest.store.write("sync/google-certs.json", &certs).unwrap();
+        let effects = auth::on_auth(&mut guest, auth::In::Token { nonce, token });
+        assert!(effects.contains(&Effect::Error("token was issued for another app".into())));
+        assert!(guest.auth.user.is_none());
+        assert!(guest.access.token.is_none());
     }
 
     #[test]

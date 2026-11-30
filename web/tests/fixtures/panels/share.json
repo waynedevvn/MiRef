@@ -59,7 +59,7 @@
                   "id": "share:waiting-detail",
                   "widget": {
                     "type": "text",
-                    "text": "The board opens here as soon as Wayne Tran approves your request.",
+                    "text": "The board opens here as soon as Mai Tran approves your request.",
                     "tone": "muted"
                   },
                   "children": []
@@ -137,7 +137,7 @@
               "id": "share:account:email",
               "widget": {
                 "type": "text",
-                "text": "kien.pham@example.com",
+                "text": "kien@example.com",
                 "tone": "muted"
               },
               "children": []
@@ -161,7 +161,7 @@
       "id": "share:wait-hint",
       "widget": {
         "type": "text",
-        "text": "Only Wayne Tran (wayne@example.com) can invite people or change access for this board. You can keep working on another board while waiting.",
+        "text": "Only Mai Tran (mai@example.com) can invite people or change access for this board. You can keep working on another board while waiting.",
         "tone": "muted"
       },
       "children": []

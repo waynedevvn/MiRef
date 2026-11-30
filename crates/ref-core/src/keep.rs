@@ -2203,7 +2203,7 @@ pub(crate) mod tests {
         access::fixture_owner(&mut o.core, B, &editors).unwrap();
         for (name, _, role) in people {
             if *role != Role::Editor {
-                let email = format!("{}@example.com", name.to_lowercase().replace(' ', "."));
+                let email = format!("{}@example.com", name.split_whitespace().next().unwrap().to_lowercase());
                 access::set_role(&mut o.core, B, &email, *role).unwrap();
             }
         }
@@ -2773,11 +2773,11 @@ pub(crate) mod tests {
     fn rule_4_a_signer_the_access_record_does_not_list_is_held() {
         let mut o = owner_with(&[("Ana Nguyen", 11, Role::Editor), ("Minh Le", 12, Role::Editor), ("Linh Vo", 13, Role::Editor)]);
         let rev1 = o.access();
-        access::set_role(&mut o.core, B, "ana.nguyen@example.com", Role::Manager).unwrap();
+        access::set_role(&mut o.core, B, "ana@example.com", Role::Manager).unwrap();
         let rev2 = o.access();
         let (rec1, _) = keep_on(&mut o);
         assert!(head(&rec1).signers.contains(&pk(11)));
-        access::set_role(&mut o.core, B, "ana.nguyen@example.com", Role::Editor).unwrap();
+        access::set_role(&mut o.core, B, "ana@example.com", Role::Editor).unwrap();
         let mut d = Node::new(12);
         d.copy_of(&o);
         d.give(&o.id(), &rev2);
@@ -2862,7 +2862,7 @@ pub(crate) mod tests {
     #[test]
     fn rule_6_two_keep_ids_converge_on_the_smaller_owner_founded_one() {
         let mut o = owner_with(&[("Ana Nguyen", 8, Role::Editor), ("Minh Le", 11, Role::Editor)]);
-        access::set_role(&mut o.core, B, "minh.le@example.com", Role::Manager).unwrap();
+        access::set_role(&mut o.core, B, "minh@example.com", Role::Manager).unwrap();
         let fx = access::create_recovery(&mut o.core, B).unwrap();
         let text = fx.iter().find_map(|e| match e { Effect::SaveFile { bytes, .. } => Some(String::from_utf8(bytes.clone()).unwrap()), _ => None }).unwrap();
         let recovery = SigningKey::from_bytes(&access::parse_recovery(&text).unwrap().1);
@@ -3078,7 +3078,7 @@ pub(crate) mod tests {
     #[test]
     fn a_link_made_on_another_device_is_matched_by_id_hash_and_revoked_by_reseal() {
         let mut o = owner_with(&[("Ana Nguyen", 11, Role::Editor)]);
-        access::set_role(&mut o.core, B, "ana.nguyen@example.com", Role::Manager).unwrap();
+        access::set_role(&mut o.core, B, "ana@example.com", Role::Manager).unwrap();
         let one = new_link(&mut o, Role::Editor, false);
         let two = new_link(&mut o, Role::Editor, false);
         let (rec1, _) = keep_on(&mut o);
@@ -3316,7 +3316,7 @@ pub(crate) mod tests {
     #[test]
     fn manager_cannot_hijack_or_found_unanchored_keep_record() {
         let mut o = owner_with(&[("Ana Nguyen", 8, Role::Editor), ("Minh Le", 11, Role::Editor)]);
-        access::set_role(&mut o.core, B, "minh.le@example.com", Role::Manager).unwrap();
+        access::set_role(&mut o.core, B, "minh@example.com", Role::Manager).unwrap();
         let (rec1, _) = keep_on(&mut o);
         let salt = keys::keep_salt(B);
 
@@ -3424,7 +3424,7 @@ pub(crate) mod tests {
 
         // Already caught up on reconnect: KeeperUp waits, then Opened immediately sends the pending re-seal.
         on_net(&mut o.core, net::In::KeeperDown { board: B.into() });
-        access::set_role(&mut o.core, B, "ana.nguyen@example.com", Role::Viewer).unwrap();
+        access::set_role(&mut o.core, B, "ana@example.com", Role::Viewer).unwrap();
         assert!(puts(&on_net(&mut o.core, net::In::KeeperUp { board: B.into() }).effects).is_empty());
         let fx = o.frame(FromKeeper::Opened { keep, record: rec3, state: kstate(7, 7) }).effects;
         let (_, _, rec4, snap) = puts(&fx).remove(0);
@@ -3435,7 +3435,7 @@ pub(crate) mod tests {
     #[test]
     fn approval_and_max_uses_links_are_stale_and_cannot_write() {
         let mut o = owner_with(&[("Ana Nguyen", 8, Role::Editor), ("Minh Le", 11, Role::Editor)]);
-        access::set_role(&mut o.core, B, "minh.le@example.com", Role::Manager).unwrap();
+        access::set_role(&mut o.core, B, "minh@example.com", Role::Manager).unwrap();
         let approval_link = new_link(&mut o, Role::Editor, true);
         let max_link = new_link(&mut o, Role::Editor, false);
         // Set max_uses = Some(1) on `max_link` in a valid owner-signed access record.
@@ -3507,7 +3507,7 @@ pub(crate) mod tests {
     fn blobs_frame_emits_keep_blobs_and_delayed_trust_asks_blobs() {
         let mut o = owner_with(&[("Ana Nguyen", 11, Role::Editor), ("Minh Le", 12, Role::Editor)]);
         let rev1 = o.access();
-        access::set_role(&mut o.core, B, "ana.nguyen@example.com", Role::Manager).unwrap();
+        access::set_role(&mut o.core, B, "ana@example.com", Role::Manager).unwrap();
         let rev2 = o.access();
         let (rec1, _) = keep_on(&mut o);
         let keep = head(&rec1).keep_id;

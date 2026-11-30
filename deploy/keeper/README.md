@@ -57,7 +57,8 @@ Before homepage downloads reopen (plan task O5), switch to per-account counting 
   nonce matches the caller's node id; boards are counted per Google account (20 per account across all of a person's
   devices) and `--founders` is ignored. Boards founded before accounts were turned on are bound to an account the
   first time an owner device opens them signed in, and accept no new images before that.
-- `--client-id <id>`: Google OAuth client id (`aud` claim). Required when `--accounts required`.
+- `--client-id <id>`: Google OAuth client id (`aud` claim). Required when `--accounts required`. May be repeated or
+  given as a comma-separated list to accept multiple audiences (for example during an OAuth client switch).
 - `--account-key <file>`: 32-byte random key for `blake3_keyed(account_key, sub)[..16]` (mode `0600`). Created on
   first start if missing (defaults to `<data>/account.key` when omitted). Because the unit sets `ProtectSystem=strict`
   with only `/var/lib/miref-keeper` writable, pre-create `/etc/miref-keeper/account.key` (`head -c 32 /dev/urandom`,

@@ -117,11 +117,16 @@ impl Core {
     /// Return the angle HUD once a rotate gesture has turned its item, clear of the pointer and dragged zone.
     pub fn rotate_view(&self) -> Option<RotateView> {
         if self.waiting_for_access() { return None; }
-        let State::Rotate { original, edge, pointer, had_preview: true, .. } = &self.gesture.state else {
+        let State::Rotate { target, rotation, edge, pointer, had_preview: true, .. } = &self.gesture.state else {
             return None;
         };
-        let item = self.board.as_ref()?.get(&original.id)?;
-        let ov = crate::select::overlay(&crate::text::on_screen(item, self.camera.zoom), &self.camera, None);
+        let ov = match target {
+            crate::gesture::TransformTarget::Item(original) => {
+                let item = self.board.as_ref()?.get(&original.id)?;
+                crate::select::overlay(&crate::text::on_screen(item, self.camera.zoom), &self.camera, None)
+            }
+            crate::gesture::TransformTarget::Group { .. } => self.group_selection_overlay()?,
+        };
         let [bx, by, bw, bh] = ov.screen_box;
         let cx = bx + bw / 2.;
         let cy = by + bh / 2.;
@@ -173,7 +178,7 @@ impl Core {
             .find(|&c| clear(c) && in_window(c))
             .or_else(|| candidates.iter().copied().find(|&c| clear(c)))
             .unwrap_or(candidates[0]);
-        let mut angle = item.rotation.rem_euclid(360.).round() as i64;
+        let mut angle = rotation.rem_euclid(360.).round() as i64;
         if angle > 180 { angle -= 360; }
         Some(RotateView {
             angle: format!("{angle}°"),

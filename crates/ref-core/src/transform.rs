@@ -2,6 +2,52 @@
 use crate::select::{self, Marquee};
 use ref_editor::{CropShape, Kind, Node};
 
+/// An ephemeral transform frame around the selection ink, used by handles and menu commands.
+pub(crate) fn group_frame<'a>(members: impl Iterator<Item = &'a Node>) -> Node {
+    // A sticker has a plain rectangular frame and uses proportional resize handles.
+    static TEMPLATE: std::sync::LazyLock<Node> = std::sync::LazyLock::new(|| {
+        crate::tool::place(crate::tool::Tool::Sticker, [0., 0.], 1., 0).unwrap()
+    });
+    let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut frame = TEMPLATE.clone();
+    for item in members {
+        let [x0, y0, x1, y1] = select::world_ink_bounds(item);
+        let [left, top, right, bottom] = bounds;
+        bounds = [left.min(x0), top.min(y0), right.max(x1), bottom.max(y1)];
+        frame.locked |= item.locked;
+    }
+    let [x0, y0, x1, y1] = bounds;
+    (frame.x, frame.y, frame.width, frame.height) = (x0, y0, x1 - x0, y1 - y0);
+    frame
+}
+
+pub(crate) fn center(item: &Node) -> [f64; 2] {
+    [item.x + item.width / 2., item.y + item.height / 2.]
+}
+
+/// Orbit each item about a shared pivot and turn its local axes by the same angle.
+pub(crate) fn rotate_about(item: &Node, pivot: [f64; 2], delta: f64) -> Node {
+    let [cx, cy] = center(item);
+    let (dx, dy) = (cx - pivot[0], cy - pivot[1]);
+    let (sin, cos) = delta.to_radians().sin_cos();
+    let mut next = rotate(item, delta, false);
+    next.x += dx * (cos - 1.) - dy * sin;
+    next.y += dx * sin + dy * (cos - 1.);
+    next
+}
+
+/// Reflect an item across a shared horizontal or vertical axis in board coordinates.
+pub(crate) fn flip_about(item: &Node, pivot: [f64; 2], horizontal: bool) -> Node {
+    let mut next = flip(item, horizontal);
+    next.rotation = normalize_rotation(-item.rotation);
+    if horizontal {
+        next.x += 2. * (pivot[0] - center(item)[0]);
+    } else {
+        next.y += 2. * (pivot[1] - center(item)[1]);
+    }
+    next
+}
+
 /// Rotate an item by `delta` degrees, optionally snapping to fifteen degrees.
 pub fn rotate(item: &Node, delta: f64, snap: bool) -> Node {
     let mut next = item.clone();
@@ -13,10 +59,14 @@ pub fn rotate(item: &Node, delta: f64, snap: bool) -> Node {
 /// Rotate an item by a fixed step in degrees, normalized into `(-180, 180]`.
 pub fn rotate_step(item: &Node, delta: f64) -> Node {
     let mut next = item.clone();
-    let mut angle = (item.rotation + delta + 180.0).rem_euclid(360.0) - 180.0;
-    if angle == -180.0 { angle = 180.0; }
-    next.rotation = if angle.abs() < 1e-9 { 0.0 } else { angle };
+    next.rotation = normalize_rotation(item.rotation + delta);
     next
+}
+
+pub(crate) fn normalize_rotation(degrees: f64) -> f64 {
+    let mut angle = (degrees + 180.0).rem_euclid(360.0) - 180.0;
+    if angle == -180.0 { angle = 180.0; }
+    if angle.abs() < 1e-9 { 0.0 } else { angle }
 }
 
 /// Reset rotation to zero while preserving mirroring, crop, and geometry.

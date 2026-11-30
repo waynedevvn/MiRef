@@ -6,7 +6,7 @@ use ref_editor::{Kind, Node};
 pub fn sign_in_demo(core: &mut Core) {
     let state = core.ui_state(false, false);
     let _ = core.dispatch(Event::Auth(crate::auth::In::Status {
-        user: Some(crate::auth::User { sub: "wayne".into(), email: "wayne@example.com".into(), name: "Wayne Tran".into(), picture: String::new() }),
+        user: Some(crate::auth::User { sub: "wayne".into(), email: "mai@example.com".into(), name: "Mai Tran".into(), picture: String::new() }),
         client_id: "demo-client".into(),
     }), &state);
 }
@@ -125,7 +125,7 @@ fn tracker() -> Node {
         ["Ghost galleon backdrop", "Ana Nguyen", "Approved", "Moonlight sail rim approved in v04"],
         ["Kraken chest symbol", "Minh Le", "In review", "Refining bevel specular on weathered gold"],
         ["Ghost compass wild", "Linh Vo", "Approved", "Exported 2× PNG sprite sheet"],
-        ["Free-spin HUD bar", "Wayne Tran", "Draft", "Verify readability at 720p portrait scale"],
+        ["Free-spin HUD bar", "Mai Tran", "Draft", "Verify readability at 720p portrait scale"],
         ["Crimson storm keyframe", "Ana Nguyen", "Queued", "Match lightning hue with kraken red swatch"],
     ];
     let heights: Vec<f64> = std::iter::once(39.3).chain(std::iter::repeat_n(40.9, 5)).map(z).collect();
@@ -461,7 +461,7 @@ fn thread(entries: &[(&str, &str, &str, bool, &str)]) -> String {
 /// The board thread of the approved comments demo.
 pub fn board_comments(core: &mut Core) -> Vec<Effect> {
     core.commit_board(ref_editor::Command::Comment { comment: thread(&[
-        ("Wayne Tran", "Nice to have", "11:05", false,
+        ("Mai Tran", "Nice to have", "11:05", false,
             "Palette and character silhouettes are locked for Milestone 04 review. Please keep high-pay symbol cards on the Symbols page."),
         ("Linh Vo", "Note", "13:40", false, "Added the updated compass wild export and HUD layout cards to page 3."),
     ]) })
@@ -494,9 +494,9 @@ pub fn peers(core: &mut Core, cursors: &[(usize, [f64; 2])]) {
     for (n, name) in PEERS.iter().enumerate() {
         let node = nodes[n].to_owned();
         let email = match *name {
-            "Ana Nguyen" => "ana.nguyen@example.com",
-            "Minh Le" => "minh.le@example.com",
-            "Linh Vo" => "linh.vo@example.com",
+            "Ana Nguyen" => "ana@example.com",
+            "Minh Le" => "minh@example.com",
+            "Linh Vo" => "linh@example.com",
             _ => "peer@example.com",
         }.into();
         session.peers.insert(node.clone(), crate::net::PeerUser {
@@ -521,7 +521,7 @@ pub fn peers(core: &mut Core, cursors: &[(usize, [f64; 2])]) {
 /// Seed the signed-in owner state through the normal host path for share demos.
 pub fn share_owner(core: &mut Core) {
     core.auth.user = Some(crate::auth::User {
-        sub: "demo-wayne".into(), email: "wayne@example.com".into(), name: "Wayne Tran".into(), picture: String::new(),
+        sub: "demo-wayne".into(), email: "mai@example.com".into(), name: "Mai Tran".into(), picture: String::new(),
     });
     core.auth.busy = false;
     core.access.token = Some("fixture-identity-token".into());
@@ -530,30 +530,50 @@ pub fn share_owner(core: &mut Core) {
     let _ = crate::sync::host(core, &board);
     peers(core, &[]);
     // Demo 32: Linh Vo has viewer access and is offline, so 2 other people are connected.
-    let _ = crate::access::set_role(core, &board, "linh.vo@example.com", crate::access::Role::Viewer);
+    let _ = crate::access::set_role(core, &board, "linh@example.com", crate::access::Role::Viewer);
     let state = core.ui_state(false, false);
     let _ = core.dispatch(
         Event::Net(crate::net::In::PeerDown { board: board.clone(), node: "7e4a2c9f1b6d0e33".into() }),
         &state,
     );
-    core.access.invite_email = "tuan.ho@example.com".into();
+    core.access.invite_email = "tuan@example.com".into();
     core.access.request_roles.insert("kien-node".into(), crate::access::Role::Editor);
     core.access.request_roles.insert("sofia-node".into(), crate::access::Role::Viewer);
     core.access.requests.entry(board).or_default().extend([
         ("kien-node".into(), crate::access::Request { node: "kien-node".into(), link: None, verified: true, user: crate::auth::User {
-            sub: "kien".into(), email: "kien.pham@example.com".into(), name: "Kien Pham".into(), picture: String::new(),
+            sub: "kien".into(), email: "kien@example.com".into(), name: "Kien Pham".into(), picture: String::new(),
         }}),
         ("sofia-node".into(), crate::access::Request { node: "sofia-node".into(), link: None, verified: true, user: crate::auth::User {
-            sub: "sofia".into(), email: "sofia.chen@example.com".into(), name: "Sofia Chen".into(), picture: String::new(),
+            sub: "sofia".into(), email: "sofia@example.com".into(), name: "Sofia Chen".into(), picture: String::new(),
         }}),
     ]);
-    core.popover = Some("share:member:linh.vo@example.com:role".into());
+    core.popover = Some("share:member:linh@example.com:role".into());
+}
+
+/// Owner share panel with one approval-required guest link and one waiting guest.
+pub fn share_guest_link(core: &mut Core) {
+    core.auth.user = Some(crate::auth::User {
+        sub: "demo-wayne".into(), email: "mai@example.com".into(), name: "Mai Tran".into(), picture: String::new(),
+    });
+    core.auth.busy = false;
+    core.access.token = Some("fixture-identity-token".into());
+    core.sync.ticket = "4f8a9c1b7e2d6f0a".into();
+    let Some(board) = core.board_id.clone() else { return };
+    let _ = crate::sync::host(core, &board);
+    crate::access::fixture_owner(core, &board, &[]).expect("fixture owner");
+    crate::access::create_link(core, &board, crate::access::Role::Viewer, true).expect("fixture guest link");
+    let link = crate::access::record(core, &board).expect("fixture access").body.links[0].id.clone();
+    core.access.requests.entry(board).or_default().insert("guest-node".into(), crate::access::Request {
+        node: "guest-node".into(), link: Some(link), verified: false,
+        user: crate::auth::User { sub: String::new(), email: String::new(), name: "An".into(), picture: String::new() },
+    });
+    core.popover = None;
 }
 
 /// Seed the guest's real waiting state and the owner's announced identity.
 pub fn share_guest_waiting(core: &mut Core) {
     core.auth.user = Some(crate::auth::User {
-        sub: "demo-kien".into(), email: "kien.pham@example.com".into(), name: "Kien Pham".into(), picture: String::new(),
+        sub: "demo-kien".into(), email: "kien@example.com".into(), name: "Kien Pham".into(), picture: String::new(),
     });
     core.auth.busy = false;
     core.access.token = Some("fixture-identity-token".into());
@@ -562,7 +582,7 @@ pub fn share_guest_waiting(core: &mut Core) {
         owner: "4f8a9c1b7e2d6f0a".into(), since: core.device.now_ms(), asked_at: Some(core.device.now_ms()), approval_confirmed: true, retried: false, grant: None,
     });
     core.sync.sessions.entry(board).or_default().peers.insert("4f8a9c1b7e2d6f0a".into(), crate::net::PeerUser {
-        name: "Wayne Tran".into(), email: "wayne@example.com".into(), color: String::new(), picture: String::new(),
+        name: "Mai Tran".into(), email: "mai@example.com".into(), color: String::new(), picture: String::new(),
     });
 }
 
@@ -579,7 +599,7 @@ pub fn share_access_alerts(core: &mut Core) {
 /// Seed the active LAN session used by the approved LAN dialog.
 pub fn lan_session(core: &mut Core) {
     core.auth.user = Some(crate::auth::User {
-        sub: "demo-wayne".into(), email: "wayne@example.com".into(), name: "Wayne Tran".into(), picture: String::new(),
+        sub: "demo-wayne".into(), email: "mai@example.com".into(), name: "Mai Tran".into(), picture: String::new(),
     });
     core.access.token = Some("fixture-identity-token".into());
     core.sync.ticket = "4f8a9c1b7e2d6f0a".into();

@@ -513,6 +513,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             "sel:raw-size" => Some(Action::RawSize),
             "sel:reset-crop" => Some(Action::ResetCrop),
             "sel:reset-rotation" => Some(Action::ResetRotation),
+            "sel:reset-transform" => Some(Action::ResetTransform),
             "sel:match-width" => Some(Action::MatchWidth),
             "sel:match-height" => Some(Action::MatchHeight),
             "sel:match-area" => Some(Action::MatchArea),
@@ -4987,7 +4988,8 @@ const SORT: [(&str, &str, crate::arrange::Layout); 5] = {
 };
 fn multi_controls(core: &Core) -> Node {
     let open = core.popover.as_deref() == Some("sel:arrange:popover");
-    let read_only = crate::sync::read_only(core);
+    let read_only = !core.caps.edit || crate::sync::read_only(core);
+    let group_locked = core.ui_state(false, false).group_locked;
     let items: Vec<&BoardNode> = core
         .board
         .as_ref()
@@ -5070,49 +5072,63 @@ fn multi_controls(core: &Core) -> Node {
             shortcut: None, selected: open, disabled: false, danger: false, swatch: None })), open,
     }, vec![Node::with("sel:arrange:menu", Widget::Menu, menu)]));
     let mut extra_more = Vec::new();
-    if !media_items.is_empty() {
-        let unlocked_media: Vec<&BoardNode> = media_items.iter().copied().filter(|n| !n.locked).collect();
-        let unlocked_images: Vec<&BoardNode> = images.iter().copied().filter(|n| !n.locked).collect();
-        let media_locked = read_only || unlocked_media.is_empty();
-        let images_locked = read_only || unlocked_images.is_empty();
-        let all_gray = !unlocked_media.is_empty() && unlocked_media.iter().all(|n| n.grayscale);
-        let all_nearest = !unlocked_media.is_empty() && unlocked_media.iter().all(|n| n.nearest);
-        let any_cropped = unlocked_media.iter().any(|n| crate::transform::has_crop(n));
-        let any_raw = unlocked_media.iter().any(|n| raw_dims(core, n).is_some());
-        let any_rotated = unlocked_images.iter().any(|n| n.rotation != 0.0);
-        let gray_tip = core.shortcut_tooltip("Grayscale", Action::ToggleGrayscale);
-        let sharp_tip = core.shortcut_tooltip("Pixel-art sharp", Action::PixelArtSharp);
+    if group_locked.is_some() || !media_items.is_empty() {
+        children.push(Node::leaf("sel:multi-img-sep", Widget::Divider));
+        if !media_items.is_empty() {
+            let unlocked_media: Vec<&BoardNode> = media_items.iter().copied().filter(|n| !n.locked).collect();
+            let media_locked = read_only || unlocked_media.is_empty();
+            let all_gray = !unlocked_media.is_empty() && unlocked_media.iter().all(|n| n.grayscale);
+            let all_nearest = !unlocked_media.is_empty() && unlocked_media.iter().all(|n| n.nearest);
+            let any_cropped = unlocked_media.iter().any(|n| crate::transform::has_crop(n));
+            let any_raw = unlocked_media.iter().any(|n| raw_dims(core, n).is_some());
+            let gray_tip = core.shortcut_tooltip("Grayscale", Action::ToggleGrayscale);
+            let sharp_tip = core.shortcut_tooltip("Pixel-art sharp", Action::PixelArtSharp);
+            children.extend([
+                icon_button("sel:grayscale", "grayscale.svg", &gray_tip, all_gray, media_locked),
+                icon_button("sel:pixel-sharp", "pixel-sharp.svg", &sharp_tip, all_nearest, media_locked),
+            ]);
+            extra_more.extend([
+                Node::leaf("sel:raw-size", Widget::Button {
+                    label: tr("Reset to raw size").into(), icon: Some("fit-all.svg".into()),
+                    shortcut: core.shortcut_display(Action::RawSize).or_else(|| Some("1:1".into())),
+                    selected: false, disabled: media_locked || !any_raw, danger: false, swatch: None,
+                }),
+                Node::leaf("sel:reset-crop", Widget::Button {
+                    label: tr("Reset crop").into(), icon: Some("crop.svg".into()),
+                    shortcut: core.shortcut_display(Action::ResetCrop),
+                    selected: false, disabled: media_locked || !any_cropped, danger: false, swatch: None,
+                }),
+            ]);
+        }
+        let transform_locked = read_only || group_locked.unwrap_or(all_locked);
         children.extend([
-            Node::leaf("sel:multi-img-sep", Widget::Divider),
-            icon_button("sel:grayscale", "grayscale.svg", &gray_tip, all_gray, media_locked),
-            icon_button("sel:pixel-sharp", "pixel-sharp.svg", &sharp_tip, all_nearest, media_locked),
-            icon_button("sel:flip-h", "flip-horizontal.svg", &tr("Flip horizontally"), false, read_only || all_locked),
-            icon_button("sel:flip-v", "flip-vertical.svg", &tr("Flip vertically"), false, read_only || all_locked),
+            icon_button("sel:flip-h", "flip-horizontal.svg", &tr("Flip horizontally"), false, transform_locked),
+            icon_button("sel:flip-v", "flip-vertical.svg", &tr("Flip vertically"), false, transform_locked),
         ]);
-        if !images.is_empty() {
+        if group_locked.is_some() || !images.is_empty() {
+            let unlocked_images: Vec<&BoardNode> = images.iter().copied().filter(|n| !n.locked).collect();
+            let rotate_locked = read_only || group_locked.unwrap_or(unlocked_images.is_empty());
+            let any_rotated = if group_locked.is_some() {
+                items.iter().any(|n| n.rotation != 0.0)
+            } else {
+                unlocked_images.iter().any(|n| n.rotation != 0.0)
+            };
             let rot_l = core.shortcut_tooltip("Rotate 90° left", Action::RotateLeft);
             let rot_r = core.shortcut_tooltip("Rotate 90° right", Action::RotateRight);
             children.extend([
-                icon_button("sel:rotate-left", "rotate-left.svg", &rot_l, false, images_locked),
-                icon_button("sel:rotate-right", "rotate-right.svg", &rot_r, false, images_locked),
+                icon_button("sel:rotate-left", "rotate-left.svg", &rot_l, false, rotate_locked),
+                icon_button("sel:rotate-right", "rotate-right.svg", &rot_r, false, rotate_locked),
             ]);
-        }
-        extra_more.extend([
-            Node::leaf("sel:raw-size", Widget::Button {
-                label: tr("Reset to raw size").into(), icon: Some("fit-all.svg".into()),
-                shortcut: core.shortcut_display(Action::RawSize).or_else(|| Some("1:1".into())),
-                selected: false, disabled: media_locked || !any_raw, danger: false, swatch: None,
-            }),
-            Node::leaf("sel:reset-crop", Widget::Button {
-                label: tr("Reset crop").into(), icon: Some("crop.svg".into()),
-                shortcut: core.shortcut_display(Action::ResetCrop),
-                selected: false, disabled: media_locked || !any_cropped, danger: false, swatch: None,
-            }),
-        ]);
-        if !images.is_empty() {
             extra_more.push(Node::leaf("sel:reset-rotation", Widget::Button {
                 label: tr("Reset rotation").into_owned(), icon: Some("reset.svg".into()), shortcut: None,
-                selected: false, disabled: images_locked || !any_rotated, danger: false, swatch: None,
+                selected: false, disabled: rotate_locked || !any_rotated, danger: false, swatch: None,
+            }));
+        }
+        if let Some(gl) = group_locked {
+            extra_more.push(Node::leaf("sel:reset-transform", Widget::Button {
+                label: tr("Reset transform").into_owned(), icon: Some("reset.svg".into()),
+                shortcut: core.shortcut_display(Action::ResetTransform),
+                selected: false, disabled: read_only || gl, danger: false, swatch: None,
             }));
         }
     }

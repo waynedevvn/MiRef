@@ -187,7 +187,7 @@ fn acceptance_b_c_d_f_fixture_frames_panels_pan_and_store_write() {
     let mock = make_mock_host(vec![]);
     let opts = make_options(&viewer_key, files);
     let app = App::new(mock.host.clone(), opts).expect("App::new");
-    app.set_viewport(1280.0, 800.0, 2.0);
+    app.set_viewport(1280.0, 800.0, 2.0, None, None, None, None);
     app.open_link(&link, "Ada");
 
     // (b) takeFrames returns valid protocol frames with expected node count.
@@ -221,9 +221,9 @@ fn acceptance_b_c_d_f_fixture_frames_panels_pan_and_store_write() {
     assert!(app.panel("nonexistentPanel").is_null());
 
     // (d) pointer drag on empty canvas yields a view frame with a moved world transform.
-    app.pointer("down", 1, 12.0, 12.0, 0, 0, "mouse", 1);
-    app.pointer("move", 1, 132.0, 72.0, 0, 0, "mouse", 1);
-    app.pointer("up", 1, 132.0, 72.0, 0, 0, "mouse", 1);
+    app.pointer("down", 1, 12.0, 12.0, 0, 0, "mouse", 1, 0.0);
+    app.pointer("move", 1, 132.0, 72.0, 0, 0, "mouse", 1, 0.0);
+    app.pointer("up", 1, 132.0, 72.0, 0, 0, "mouse", 1, 0.0);
     let drag_frames = app.take_frames();
     assert!(drag_frames.length() > 0, "pointer drag must emit view frame");
     let after_bytes = drag_frames
@@ -393,8 +393,8 @@ fn malformed_js_inputs_never_panic() {
     assert!(App::new(JsValue::NULL, make_options(&[5u8; 32], vec![])).is_err());
 
     // NaN / unknown inputs are safely ignored.
-    app.set_viewport(f64::NAN, -10.0, 0.0);
-    app.pointer("bogus", 0, f64::NAN, f64::INFINITY, 99, 0, "touch", 0);
+    app.set_viewport(f64::NAN, -10.0, 0.0, None, None, None, None);
+    app.pointer("bogus", 0, f64::NAN, f64::INFINITY, 99, 0, "touch", 0, 0.0);
     app.wheel(f64::NAN, 0.0, 1.0, 1.0, 0);
     app.pinch(0.0, 0.0, f64::NAN, f64::INFINITY, 0.0);
     app.ui("unknownPanel", "x", JsValue::from_str("val"));
@@ -515,7 +515,7 @@ fn edit_app(board: &str, items: Vec<ref_editor::Node>, role: Role) -> (App, Edit
     let (files, link) = seed_board_with_role(board, &owner_key, &me_key, items, role);
     let host = make_edit_host();
     let app = App::new(host.mock.host.clone(), make_options(&me_key, files)).expect("App::new");
-    app.set_viewport(1280.0, 800.0, 2.0);
+    app.set_viewport(1280.0, 800.0, 2.0, None, None, None, None);
     app.open_link(&link, "Ada");
     (app, host)
 }
@@ -548,9 +548,9 @@ fn effect_kinds(effects: &Array) -> Vec<String> {
 }
 
 fn drag(app: &App, from: [f64; 2], by: [f64; 2]) {
-    app.pointer("down", 1, from[0], from[1], 0, 0, "mouse", 1);
-    app.pointer("move", 1, from[0] + by[0] / 2.0, from[1] + by[1] / 2.0, 0, 0, "mouse", 1);
-    app.pointer("move", 1, from[0] + by[0], from[1] + by[1], 0, 0, "mouse", 1);
+    app.pointer("down", 1, from[0], from[1], 0, 0, "mouse", 1, 0.0);
+    app.pointer("move", 1, from[0] + by[0] / 2.0, from[1] + by[1] / 2.0, 0, 0, "mouse", 1, 0.0);
+    app.pointer("move", 1, from[0] + by[0], from[1] + by[1], 0, 0, "mouse", 1, 0.0);
 }
 
 #[wasm_bindgen_test]
@@ -564,10 +564,10 @@ fn edit_a_editor_record_gives_the_dock_an_items_frame_and_one_doc_viewer_neither
         app.take_frames();
         let at = center(&app, "img");
         // Select it, then drag the selected item.
-        app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", 1);
-        app.pointer("up", 1, at[0], at[1], 0, 0, "mouse", 1);
+        app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", 1, 0.0);
+        app.pointer("up", 1, at[0], at[1], 0, 0, "mouse", 1, 0.0);
         drag(&app, at, [80.0, 60.0]);
-        app.pointer("up", 1, at[0] + 80.0, at[1] + 60.0, 0, 0, "mouse", 1);
+        app.pointer("up", 1, at[0] + 80.0, at[1] + 60.0, 0, 0, "mouse", 1, 0.0);
         assert_eq!(has_item_frame(&app.take_frames()), editor, "items frame for {role:?}");
         app.tick(1_700_000_001_000.0);
         let docs = app.with_core(|c| c.sync_bridge().queued_docs()).unwrap();
@@ -583,7 +583,7 @@ fn edit_b_cancel_during_a_move_leaves_the_document_version() {
     let before = item_xy(&app, "img");
     let at = center(&app, "img");
     drag(&app, at, [90.0, 50.0]);
-    app.pointer("cancel", 1, at[0] + 90.0, at[1] + 50.0, 0, 0, "mouse", 0);
+    app.pointer("cancel", 1, at[0] + 90.0, at[1] + 50.0, 0, 0, "mouse", 0, 0.0);
     assert_eq!(app.with_core(|c| c.core().board().unwrap().version()).unwrap(), version);
     assert_eq!(item_xy(&app, "img"), before);
 }
@@ -631,8 +631,8 @@ fn edit_d_double_click_on_a_note_begins_an_edit_text_input_changes_it_blur_ends(
     app.take_effects();
     let at = center(&app, "note");
     for clicks in [1, 2] {
-        app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", clicks);
-        app.pointer("up", 1, at[0], at[1], 0, 0, "mouse", clicks);
+        app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", clicks, 0.0);
+        app.pointer("up", 1, at[0], at[1], 0, 0, "mouse", clicks, 0.0);
     }
     let effects = app.take_effects();
     let begin = (0..effects.length())
@@ -668,7 +668,7 @@ fn edit_e_overlay_during_a_drag_parses_and_holds_a_guide_or_the_xy_label() {
         "guide or X/Y label expected: {json}"
     );
     assert!(parsed["cursor"].is_string());
-    app.pointer("up", 1, at[0] + 60.0, at[1] + 3.0, 0, 0, "mouse", 1);
+    app.pointer("up", 1, at[0] + 60.0, at[1] + 3.0, 0, 0, "mouse", 1, 0.0);
 }
 
 #[wasm_bindgen_test]
@@ -692,7 +692,7 @@ fn edit_g_flush_writes_the_snapshot_through_store_write() {
     let (app, host) = edit_app("edit_g", items, Role::Editor);
     let at = center(&app, "img");
     drag(&app, at, [50.0, 50.0]);
-    app.pointer("up", 1, at[0] + 50.0, at[1] + 50.0, 0, 0, "mouse", 1);
+    app.pointer("up", 1, at[0] + 50.0, at[1] + 50.0, 0, 0, "mouse", 1, 0.0);
     host.mock.writes.borrow_mut().clear();
     app.flush();
     assert!(
@@ -762,7 +762,7 @@ fn re3_3_reentrant_host_wake_does_not_panic_in_drain_and_spawn() {
     let app = Rc::new(App::new(obj.into(), make_options(&me_key, files)).expect("App::new"));
     *app_slot.borrow_mut() = Some(app.clone());
 
-    app.set_viewport(1280.0, 800.0, 2.0);
+    app.set_viewport(1280.0, 800.0, 2.0, None, None, None, None);
     app.open_link(&link, "Ada");
     assert!(*entered.borrow() > 0, "wake callback must have re-entered App without panicking");
     *app_slot.borrow_mut() = None;
@@ -776,8 +776,8 @@ fn re3_4_wasm_backward_text_selection_sends_anchor_first() {
     app.take_effects();
     let at = center(&app, "note");
     for clicks in [1, 2] {
-        app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", clicks);
-        app.pointer("up", 1, at[0], at[1], 0, 0, "mouse", clicks);
+        app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", clicks, 0.0);
+        app.pointer("up", 1, at[0], at[1], 0, 0, "mouse", clicks, 0.0);
     }
     app.take_effects();
 

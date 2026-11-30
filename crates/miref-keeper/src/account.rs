@@ -39,10 +39,23 @@ const MISS_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 /// Configuration for per-account Google ID token checks (`--accounts required`).
 #[derive(Clone, Debug)]
 pub struct AccountConfig {
+    /// Accepted Google OAuth client id, or a comma-separated list of accepted client ids.
     pub client_id: String,
     pub account_key_path: PathBuf,
     /// Optional local JWKS file (`--certs`), for tests only. `None` fetches Google's URL.
     pub certs_path: Option<PathBuf>,
+}
+
+/// Split a comma-separated list of OAuth client ids, trimming whitespace, skipping empty entries,
+/// and removing duplicates while preserving order.
+pub fn parse_client_ids(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for id in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !out.iter().any(|existing| existing == id) {
+            out.push(id.to_owned());
+        }
+    }
+    out
 }
 
 /// Static failure reasons for token verification (carries no token or claim data).
@@ -234,7 +247,7 @@ struct JwtClaims {
 
 /// Verifies Google ID tokens against a cached JWKS and derives per-account hashes.
 pub struct AccountVerifier {
-    client_id: String,
+    client_ids: Vec<String>,
     account_key: [u8; 32],
     certs: RwLock<Jwks>,
     certs_url: Option<String>,
@@ -244,7 +257,7 @@ pub struct AccountVerifier {
 impl fmt::Debug for AccountVerifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AccountVerifier")
-            .field("client_id", &self.client_id)
+            .field("client_ids", &self.client_ids)
             .field("remote", &self.certs_url.is_some())
             .finish()
     }
@@ -252,10 +265,28 @@ impl fmt::Debug for AccountVerifier {
 
 impl AccountVerifier {
     /// Build a verifier from an in-memory JWKS (no remote refresh).
+    /// `client_id` may be a single OAuth client id or a comma-separated list.
     pub fn from_jwks(client_id: String, account_key: [u8; 32], jwks: Jwks) -> Result<Self> {
-        ensure!(!client_id.trim().is_empty(), "client_id must not be empty");
+        Self::from_jwks_many(parse_client_ids(&client_id), account_key, jwks)
+    }
+
+    /// Build a verifier from an explicit list of accepted OAuth client ids and an in-memory JWKS.
+    pub fn from_jwks_many(
+        client_ids: impl IntoIterator<Item = String>,
+        account_key: [u8; 32],
+        jwks: Jwks,
+    ) -> Result<Self> {
+        let mut parsed = Vec::new();
+        for raw in client_ids {
+            for id in parse_client_ids(&raw) {
+                if !parsed.contains(&id) {
+                    parsed.push(id);
+                }
+            }
+        }
+        ensure!(!parsed.is_empty(), "client_id must not be empty");
         Ok(Self {
-            client_id,
+            client_ids: parsed,
             account_key,
             certs: RwLock::new(jwks),
             certs_url: None,
@@ -265,14 +296,15 @@ impl AccountVerifier {
 
     /// Build a verifier from `--account-key`, `--client-id`, and optional `--certs`.
     pub fn from_config(cfg: &AccountConfig) -> Result<Self> {
-        ensure!(!cfg.client_id.trim().is_empty(), "--client-id must not be empty");
+        let client_ids = parse_client_ids(&cfg.client_id);
+        ensure!(!client_ids.is_empty(), "--client-id must not be empty");
         let account_key = load_or_create_account_key(&cfg.account_key_path)?;
         if let Some(path) = &cfg.certs_path {
             let jwks = Jwks::load_file(path)?;
-            Self::from_jwks(cfg.client_id.clone(), account_key, jwks)
+            Self::from_jwks_many(client_ids, account_key, jwks)
         } else {
             Ok(Self {
-                client_id: cfg.client_id.clone(),
+                client_ids,
                 account_key,
                 certs: RwLock::new(Jwks::default()),
                 certs_url: Some(GOOGLE_CERTS_URL.to_owned()),
@@ -381,7 +413,7 @@ impl AccountVerifier {
         ) {
             return Err(VerifyError::WrongIssuer);
         }
-        if self.client_id.is_empty() || claims.aud != self.client_id {
+        if claims.aud.is_empty() || !self.client_ids.iter().any(|id| id == &claims.aud) {
             return Err(VerifyError::WrongAudience);
         }
         let expected_nonce = identity_nonce_for_key(peer_node);
@@ -613,7 +645,7 @@ mod tests {
     #[tokio::test]
     async fn failed_certs_fetch_leaves_the_miss_refresh_open() {
         let verifier = AccountVerifier {
-            client_id: CLIENT_ID.into(),
+            client_ids: vec![CLIENT_ID.into()],
             account_key: [0; 32],
             certs: RwLock::new(Jwks::default()),
             certs_url: Some("https://127.0.0.1:1/certs".into()),
@@ -622,6 +654,44 @@ mod tests {
         assert!(verifier.refresh_certs().await.is_err());
         assert!(verifier.try_claim_miss_refresh());
         assert!(!verifier.try_claim_miss_refresh());
+    }
+
+    #[test]
+    fn verify_accepts_own_and_legacy_client_ids_and_rejects_unknown() {
+        const LEGACY_ID: &str = "legacy-client.apps.googleusercontent.com";
+        let key = test_rsa_key();
+        let jwks = Jwks::from_json(&test_jwks_json(key, KID)).unwrap();
+        let account_key = [0x55; 32];
+        let verifier = AccountVerifier::from_jwks(
+            format!(" {CLIENT_ID} , , {LEGACY_ID} , {CLIENT_ID} "),
+            account_key,
+            jwks.clone(),
+        )
+        .unwrap();
+        let node = SigningKey::from_bytes(&[7u8; 32]).verifying_key().to_bytes();
+        let expected_acct = account_id(&account_key, "google-sub-same");
+
+        for (aud, expected) in [
+            (CLIENT_ID, Ok(expected_acct)),
+            (LEGACY_ID, Ok(expected_acct)),
+            ("unknown-client.apps.googleusercontent.com", Err(VerifyError::WrongAudience)),
+            ("", Err(VerifyError::WrongAudience)),
+        ] {
+            let mut claims = valid_claims(&node, "google-sub-same");
+            claims["aud"] = serde_json::json!(aud);
+            let tok = sign_token(key, KID, "RS256", &claims);
+            assert_eq!(verifier.verify(&tok, &node, NOW), expected, "aud={aud:?}");
+        }
+
+        // Single-value config stays strict and blank config is refused.
+        let single = AccountVerifier::from_jwks(CLIENT_ID.into(), account_key, jwks.clone()).unwrap();
+        let mut legacy_claims = valid_claims(&node, "google-sub-same");
+        legacy_claims["aud"] = serde_json::json!(LEGACY_ID);
+        assert_eq!(
+            single.verify(&sign_token(key, KID, "RS256", &legacy_claims), &node, NOW),
+            Err(VerifyError::WrongAudience)
+        );
+        assert!(AccountVerifier::from_jwks(" , ".into(), account_key, jwks).is_err());
     }
 
     // Plan K12 test 2: same sub across two node ids gives the same account; another sub gives another.

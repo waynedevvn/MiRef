@@ -1,15 +1,27 @@
 //! Board document state with committed items and a non-history preview layer.
 use anyhow::{anyhow, Result};
 use ref_editor::{Command, Editor, Group, Node};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_BOARD_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Resolve the outermost ancestor group ID for `group_id` (missing entry = top-level group).
 pub(crate) fn outermost_group_id<'a>(groups: &'a BTreeMap<String, Group>, group_id: &'a str) -> &'a str {
-    let mut cur = group_id;
-    let mut seen = HashSet::from([cur]);
+    let Some(first) = groups.get(group_id).and_then(|g| g.parent.as_deref()) else {
+        return group_id;
+    };
+    if first == group_id {
+        return group_id;
+    }
+    let Some(second) = groups.get(first).and_then(|g| g.parent.as_deref()) else {
+        return first;
+    };
+    if second == first || second == group_id {
+        return first;
+    }
+    let mut cur = second;
+    let mut seen = HashSet::from([group_id, first, second]);
     while let Some(parent) = groups.get(cur).and_then(|g| g.parent.as_deref()) {
         if !seen.insert(parent) {
             break;
@@ -17,6 +29,36 @@ pub(crate) fn outermost_group_id<'a>(groups: &'a BTreeMap<String, Group>, group_
         cur = parent;
     }
     cur
+}
+
+/// Resolve a selection of one outermost group, with all visible members selected.
+///
+/// Requires `selection.len() >= 2` so a single-item selection (including drilling into a member or
+/// a 2-member group with one hidden member, consistent with `Move`) transforms as an individual item.
+pub(crate) fn selected_group<'a>(
+    groups: &BTreeMap<String, Group>,
+    visible: &[&'a Node],
+    unshown: &[&Node],
+    selection: &[String],
+) -> Option<Vec<&'a Node>> {
+    if selection.len() < 2 {
+        return None;
+    }
+    let first = visible.iter().chain(unshown).find(|item| item.id == selection[0])?;
+    let root = outermost_group_id(groups, first.group.as_deref()?);
+    let in_group = |item: &&Node| {
+        item.group.as_deref().is_some_and(|id| outermost_group_id(groups, id) == root)
+    };
+    let members: Vec<_> = visible.iter().copied().filter(in_group).collect();
+    let ids: HashSet<_> = selection.iter().collect();
+    if members.is_empty() || !members.iter().all(|item| ids.contains(&item.id)) {
+        return None;
+    }
+    let selected_unshown = unshown.iter().copied()
+        .filter(in_group)
+        .filter(|item| ids.contains(&item.id))
+        .count();
+    (members.len() + selected_unshown == selection.len()).then_some(members)
 }
 
 /// The item IDs affected by a committed editor command.
@@ -34,6 +76,7 @@ pub struct Board {
     title: String,
     comment: String,
     committed: Vec<Node>,
+    committed_index: HashMap<String, usize>,
     groups: BTreeMap<String, Group>,
     preview: BTreeMap<String, Node>,
     can_undo: bool,
@@ -44,16 +87,30 @@ pub struct Board {
     rev: u64,
 }
 
+fn index_by_id(items: &[Node]) -> HashMap<String, usize> {
+    items.iter().enumerate().map(|(i, item)| (item.id.clone(), i)).collect()
+}
+
 impl Board {
+    fn rebuild_index(&mut self) {
+        self.committed_index.clear();
+        self.committed_index.reserve(self.committed.len());
+        for (i, item) in self.committed.iter().enumerate() {
+            self.committed_index.insert(item.id.clone(), i);
+        }
+    }
+
     /// Open a board from an editor snapshot and initialize its ID generator.
     pub fn from_snapshot(bytes: &[u8], seed: u64) -> Result<Self> {
         let editor = Editor::from_snapshot(bytes)?;
         let view = editor.view()?;
+        let committed_index = index_by_id(&view.items);
         Ok(Self {
             editor,
             title: view.title,
             comment: view.comment,
             committed: view.items,
+            committed_index,
             groups: view.groups,
             preview: BTreeMap::new(),
             can_undo: view.undo,
@@ -74,11 +131,13 @@ impl Board {
         let snapshot = editor.snapshot()?;
         let editor = Editor::from_snapshot(&snapshot)?;
         let view = editor.view()?;
+        let committed_index = index_by_id(&view.items);
         Ok(Self {
             editor,
             title: view.title,
             comment: view.comment,
             committed: view.items,
+            committed_index,
             groups: view.groups,
             preview: BTreeMap::new(),
             can_undo: view.undo,
@@ -145,7 +204,7 @@ impl Board {
             .map(|item| self.preview.get(&item.id).unwrap_or(item))
             .collect();
         for (id, node) in &self.preview {
-            if !self.committed.iter().any(|c| &c.id == id) {
+            if !self.committed_index.contains_key(id) {
                 out.push(node);
             }
         }
@@ -156,12 +215,12 @@ impl Board {
     pub fn get(&self, id: &str) -> Option<&Node> {
         self.preview
             .get(id)
-            .or_else(|| self.committed.iter().find(|item| item.id == id))
+            .or_else(|| self.committed_index.get(id).and_then(|&i| self.committed.get(i)))
     }
 
     /// Look up an item ignoring transient previews.
     pub fn committed(&self, id: &str) -> Option<&Node> {
-        self.committed.iter().find(|item| item.id == id)
+        self.committed_index.get(id).and_then(|&i| self.committed.get(i))
     }
 
     /// Maximum `z` value among committed items (ignoring transient previews), or `0.0` when empty.
@@ -175,12 +234,12 @@ impl Board {
 
     /// Return the stable item index for an ID, including transient preview-only nodes.
     pub fn index_of(&self, id: &str) -> Option<usize> {
-        if let Some(pos) = self.committed.iter().position(|item| item.id == id) {
+        if let Some(&pos) = self.committed_index.get(id) {
             return Some(pos);
         }
         let mut extra = 0usize;
         for key in self.preview.keys() {
-            if !self.committed.iter().any(|c| &c.id == key) {
+            if !self.committed_index.contains_key(key) {
                 if key == id {
                     return Some(self.committed.len() + extra);
                 }
@@ -229,18 +288,20 @@ impl Board {
         self.rev = self.rev.wrapping_add(1);
         if let Some(view) = delta.board {
             let old = std::mem::replace(&mut self.committed, view.items);
+            self.rebuild_index();
             self.groups = view.groups;
             self.title = view.title;
             self.comment = view.comment;
+            let old_index = index_by_id(&old);
             let changed = self
                 .committed
                 .iter()
-                .filter(|item| old.iter().find(|prev| prev.id == item.id) != Some(*item))
+                .filter(|item| old_index.get(&item.id).and_then(|&i| old.get(i)) != Some(*item))
                 .map(|item| item.id.clone())
                 .collect();
             let deleted = old
                 .iter()
-                .filter(|item| !self.committed.iter().any(|cur| cur.id == item.id))
+                .filter(|item| !self.committed_index.contains_key(&item.id))
                 .map(|item| item.id.clone())
                 .collect();
             return Ok(Change { changed, deleted });
@@ -255,17 +316,21 @@ impl Board {
         }
         if !delta.deleted.is_empty() {
             self.committed.retain(|item| !delta.deleted.contains(&item.id));
+            self.rebuild_index();
         }
         let mut changed = Vec::with_capacity(delta.items.len());
         for node in delta.items {
             changed.push(node.id.clone());
-            if let Some(slot) = self.committed.iter_mut().find(|item| item.id == node.id) {
-                *slot = node;
+            if let Some(&idx) = self.committed_index.get(&node.id) {
+                self.committed[idx] = node;
             } else {
+                let idx = self.committed.len();
+                self.committed_index.insert(node.id.clone(), idx);
                 self.committed.push(node);
             }
         }
         self.committed.sort_by(|a, b| a.z.total_cmp(&b.z).then(a.id.cmp(&b.id)));
+        self.rebuild_index();
         Ok(Change { changed, deleted: delta.deleted })
     }
 
@@ -307,13 +372,15 @@ impl Board {
     /// Import several updates (or snapshots) with one view rebuild, e.g. a keeper catch-up.
     pub fn import_batch(&mut self, updates: &[Vec<u8>]) -> Result<Change> {
         let view = self.editor.import_updates_batch(updates)?;
+        let next_index = index_by_id(&view.items);
         let changed = view.items.iter()
-            .filter(|item| self.committed.iter().find(|old| old.id == item.id) != Some(*item))
+            .filter(|item| self.committed_index.get(&item.id).and_then(|&i| self.committed.get(i)) != Some(*item))
             .map(|item| item.id.clone()).collect();
         let deleted = self.committed.iter()
-            .filter(|old| !view.items.iter().any(|item| item.id == old.id))
+            .filter(|old| !next_index.contains_key(&old.id))
             .map(|item| item.id.clone()).collect();
         self.committed = view.items;
+        self.committed_index = next_index;
         self.groups = view.groups;
         self.title = view.title;
         self.comment = view.comment;
@@ -415,5 +482,54 @@ mod tests {
         known.merge(&loro::VersionVector::decode(&end_version(&update).unwrap()).unwrap());
         assert!(crate::sync::same_version(&known.encode(), &board.version()));
         assert!(end_version(b"not loro").is_err());
+    }
+
+    #[test]
+    fn outermost_group_id_handles_nesting_and_cycles() {
+        let mut groups = BTreeMap::new();
+        groups.insert("root".into(), Group { name: "Root".into(), parent: None });
+        groups.insert("mid".into(), Group { name: "Mid".into(), parent: Some("root".into()) });
+        groups.insert("leaf".into(), Group { name: "Leaf".into(), parent: Some("mid".into()) });
+        groups.insert("self".into(), Group { name: "Self".into(), parent: Some("self".into()) });
+        groups.insert("c1".into(), Group { name: "C1".into(), parent: Some("c2".into()) });
+        groups.insert("c2".into(), Group { name: "C2".into(), parent: Some("c1".into()) });
+        groups.insert("t1".into(), Group { name: "T1".into(), parent: Some("t2".into()) });
+        groups.insert("t2".into(), Group { name: "T2".into(), parent: Some("t3".into()) });
+        groups.insert("t3".into(), Group { name: "T3".into(), parent: Some("t1".into()) });
+
+        assert_eq!(outermost_group_id(&groups, "missing"), "missing");
+        assert_eq!(outermost_group_id(&groups, "root"), "root");
+        assert_eq!(outermost_group_id(&groups, "mid"), "root");
+        assert_eq!(outermost_group_id(&groups, "leaf"), "root");
+        assert_eq!(outermost_group_id(&groups, "self"), "self");
+        assert_eq!(outermost_group_id(&groups, "c1"), "c2");
+        assert_eq!(outermost_group_id(&groups, "t1"), "t3");
+    }
+
+    #[test]
+    fn board_index_stays_consistent_across_edits() {
+        let mut board = Board::from_items("A", vec![item("a", 0., 0.), item("b", 10., 0.)], 1).unwrap();
+        assert_eq!(board.index_of("a"), Some(0));
+        assert_eq!(board.index_of("b"), Some(1));
+
+        // Re-order via z-change, add a new item, delete one, and undo.
+        let mut a = board.get("a").unwrap().clone();
+        a.z = 5.;
+        let mut c = item("c", 20., 0.);
+        c.z = 2.;
+        board.commit(Command::Put { items: vec![a, c] }).unwrap();
+        assert_eq!(board.index_of("b"), Some(0));
+        assert_eq!(board.index_of("c"), Some(1));
+        assert_eq!(board.index_of("a"), Some(2));
+        assert_eq!(board.get("a").unwrap().z, 5.);
+
+        board.commit(Command::Delete { ids: vec!["c".into()] }).unwrap();
+        assert_eq!(board.get("c"), None);
+        assert_eq!(board.index_of("c"), None);
+        assert_eq!(board.index_of("a"), Some(1));
+
+        board.commit(Command::Undo).unwrap();
+        assert_eq!(board.index_of("c"), Some(1));
+        assert_eq!(board.index_of("a"), Some(2));
     }
 }

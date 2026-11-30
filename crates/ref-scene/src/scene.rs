@@ -293,7 +293,13 @@ impl SceneBuilder {
         let metrics = core.handle_metrics();
         // An item's open comment card shows its highlight ring instead of the selection frame (21-comments),
         // and the inline table editor carries its own gold edge (20-table).
-        let selected_items: Vec<std::borrow::Cow<Item>> = if !frame_covered(core) && !core.cropping() && core.modes().slideshow.is_none() {
+        let show_selection = !frame_covered(core) && !core.cropping() && core.modes().slideshow.is_none();
+        let group_ov = if show_selection && core.selection().len() > 1 {
+            core.group_selection_overlay()
+        } else {
+            None
+        };
+        let selected_items: Vec<std::borrow::Cow<Item>> = if show_selection && group_ov.is_none() {
             core
                 .board()
                 .map(|board| {
@@ -324,8 +330,13 @@ impl SceneBuilder {
             selected_items.as_slice(),
             [single] if single.kind == Kind::Connector && single.points.len() >= 2
         );
+        let group_path = group_ov.as_ref().map(|ov| {
+            let [tl, tr, br, bl] = ov.corners;
+            [tl, tr, br, bl, tl]
+        });
         let mut rotated_paths: Vec<Vec<[f64; 2]>> = Vec::new();
-        for item in &selected_items {
+        let item_outlines = if group_ov.is_some() { &[] } else { selected_items.as_slice() };
+        for item in item_outlines {
             if item.kind == Kind::Connector && item.points.len() >= 2 {
                 continue;
             }
@@ -345,7 +356,8 @@ impl SceneBuilder {
         } else {
             None
         };
-        let rot_stem: Option<[[f64; 2]; 2]> = single_ov.as_ref().and_then(|ov| {
+        let transform_ov = group_ov.as_ref().or(single_ov.as_ref());
+        let rot_stem: Option<[[f64; 2]; 2]> = transform_ov.and_then(|ov| {
             let top_mid = [
                 (ov.corners[0][0] + ov.corners[1][0]) * 0.5,
                 (ov.corners[0][1] + ov.corners[1][1]) * 0.5,
@@ -373,7 +385,9 @@ impl SceneBuilder {
             saved_crop.as_ref()
         };
         let outline_paths = outline.map(|m| marquee_subpaths(&cam, m)).unwrap_or_default();
-        if let Some(r) = core.multi_selection_box() {
+        if let Some(path) = &group_path {
+            draws.push(Draw { shape: Shape::Path(path), fill: 0, stroke: accent, width: 1.5 });
+        } else if let Some(r) = core.multi_selection_box() {
             let h = metrics.drawn_size;
             draws.push(Draw { shape: Shape::Round(r, theme::R_CHIP), fill: multi_fill, stroke: accent, width: theme::MULTI_STROKE });
             for (hx, hy) in [(0.,0.), (0.5,0.), (1.,0.), (1.,0.5), (1.,1.), (0.5,1.), (0.,1.), (0.,0.5)] {
@@ -390,7 +404,7 @@ impl SceneBuilder {
             });
         }
         let mut path_idx = 0;
-        for item in &selected_items {
+        for item in item_outlines {
             if item.kind == Kind::Connector && item.points.len() >= 2 {
                 continue;
             }
@@ -403,7 +417,7 @@ impl SceneBuilder {
                 path_idx += 1;
             }
         }
-        if let Some(ov) = &single_ov {
+        if let Some(ov) = transform_ov {
             if single_is_connector {
                 let r = (metrics.drawn_size * 0.5).max(4.5);
                 for pt in &ov.handles {

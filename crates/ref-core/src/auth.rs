@@ -23,7 +23,7 @@ pub enum In {
     Status {
         /// The account, `None` when signed out.
         user: Option<User>,
-        /// The OAuth client id, the audience every ID token must carry.
+        /// The OAuth client id used to validate local ID tokens.
         client_id: String,
     },
     /// An ID token whose nonce is the one asked for in `Out::Token`.
@@ -358,7 +358,7 @@ pub fn apply_shared(core: &mut Core, user: Option<User>, client_id: &str) -> Vec
 
 fn finish_token(core: &mut Core) -> anyhow::Result<Vec<Effect>> {
     let Some(token) = core.access.pending_token.clone() else { return Ok(vec![]); };
-    match crate::access::verify_identity(core, &token, &core.device.node_id()) {
+    match crate::access::verify_local_identity(core, &token) {
         Ok(user) => {
             if core.auth.user.as_ref().is_some_and(|u| u.email.to_lowercase() != user.email) {
                 anyhow::bail!("{}", tr("Google account changed; sign in again"));

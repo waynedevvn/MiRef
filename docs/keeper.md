@@ -48,6 +48,8 @@ The first two stdout lines are the node id and the address. `--relay none` runs 
 only). Point a client at it with `MIREF_KEEPER=<node id>@<relay url>` (desktop), `--keeper` (`miref-host`), or the
 `keeper=` page parameter (dev web builds with `dev-links`). Without `--founders`, any node may found a board.
 To test per-account limits locally, pass `--accounts required --client-id <id> --account-key <file> --certs <jwks>`
-(`--certs` is for tests only; production fetches Google's certs over HTTPS every hour).
+(`--certs` is for tests only; production fetches Google's certs over HTTPS every hour). `--client-id` accepts a
+comma-separated list and may be repeated (for example `--client-id <new-id> --client-id <legacy-id>` during an OAuth
+client switch; the account hash still depends only on `sub`).
 Admin: `miref-keeper ls|rm|ban|unban ... --data /tmp/keeper`. Integration tests start a keeper in-process
 (`crates/miref-keeper/tests`, K8).

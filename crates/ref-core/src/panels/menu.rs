@@ -709,7 +709,12 @@ fn object_items(core: &Core, state: &action::State, active_sub: Option<&str>) ->
         sub_item("menu:sub:object:align", &tr("Align & distribute"), active_sub == Some("align"), false),
         sub_item("menu:sub:object:equal", &tr("Equal size"), active_sub == Some("equal"), false),
         sub_item("menu:sub:object:sort", "Sort", active_sub == Some("sort"), false),
-        sub_item("menu:sub:object:image", &tr("Image & transform"), active_sub == Some("image"), empty || locked),
+        sub_item(
+            "menu:sub:object:image",
+            &tr("Image & transform"),
+            active_sub == Some("image"),
+            empty || state.group_locked.unwrap_or(locked),
+        ),
         Node::leaf("menu:obj:sep-3", Widget::Divider),
         item("menu:obj:front", &tr("Bring to front"), None, sc(core, Action::BringToFront).as_deref(), false, empty || locked, false),
         item("menu:obj:forward", &tr("Bring forward"), None, sc(core, Action::BringForward).as_deref(), false, empty || locked, false),
@@ -903,36 +908,42 @@ fn submenu_items(core: &Core, state: &action::State, cat: &str, sub: &str) -> Ve
             let gray = !unlocked_media.is_empty() && unlocked_media.iter().all(|i| i.grayscale);
             let nearest = !unlocked_media.is_empty() && unlocked_media.iter().all(|i| i.nearest);
             let any_cropped = unlocked_media.iter().any(|i| crate::transform::has_crop(i));
-            let any_rotated = unlocked_images.iter().any(|i| i.rotation != 0.0);
+            let any_rotated = if state.group_locked.is_some() {
+                selected.iter().any(|i| i.rotation != 0.0)
+            } else {
+                unlocked_images.iter().any(|i| i.rotation != 0.0)
+            };
+            let read_only = sync::read_only(core);
             let no_media = unlocked_media.is_empty();
-            let no_images = unlocked_images.is_empty();
+            let rotate_disabled = read_only || state.group_locked.unwrap_or(unlocked_images.is_empty());
             let can_match = images.len() >= 2 && images[1..].iter().any(|i| !i.locked);
             let no_replace = !is_replaceable || locked;
             let no_sel = !state.has_selection || locked;
+            let transform_disabled = read_only || state.group_locked.unwrap_or(no_sel);
             let mut rows = vec![
-                item("menu:img:raw", &tr("Reset to raw size (1:1)"), Some("fit-all.svg"), None, false, !can_raw, false),
+                item("menu:img:raw", &tr("Reset to raw size (1:1)"), Some("fit-all.svg"), None, false, read_only || !can_raw, false),
                 item(
                     "menu:img:ratio",
                     &tr("Keep aspect ratio"),
                     Some("aspect-ratio.svg"),
                     None,
                     keep_ratio,
-                    no_media,
+                    read_only || no_media,
                     false,
                 ),
-                item("menu:img:crop", &tr("Crop image"), Some("crop.svg"), sc(core, Action::Crop).as_deref(), core.crop_mode, !is_single_media || locked, false),
+                item("menu:img:crop", &tr("Crop image"), Some("crop.svg"), sc(core, Action::Crop).as_deref(), core.crop_mode, read_only || !is_single_media || locked, false),
                 item(
                     "menu:img:reset-crop",
                     &tr("Reset crop"),
                     None,
                     sc(core, Action::ResetCrop).as_deref(),
                     false,
-                    no_media || !any_cropped,
+                    read_only || no_media || !any_cropped,
                     false,
                 ),
             ];
             if core.caps.allows(Action::ReplaceMedia) {
-                rows.push(item("menu:img:replace", &tr("Replace media…"), Some("replace-media.svg"), None, false, no_replace, false));
+                rows.push(item("menu:img:replace", &tr("Replace media…"), Some("replace-media.svg"), None, false, read_only || no_replace, false));
             }
             rows.extend([
                 item(
@@ -951,7 +962,7 @@ fn submenu_items(core: &Core, state: &action::State, cat: &str, sub: &str) -> Ve
                     Some("grayscale.svg"),
                     sc(core, Action::ToggleGrayscale).as_deref(),
                     gray,
-                    no_media,
+                    read_only || no_media,
                     false,
                 ),
                 item(
@@ -960,20 +971,20 @@ fn submenu_items(core: &Core, state: &action::State, cat: &str, sub: &str) -> Ve
                     Some("pixel-sharp.svg"),
                     sc(core, Action::PixelArtSharp).as_deref(),
                     nearest,
-                    no_media,
+                    read_only || no_media,
                     false,
                 ),
-                item("menu:img:flip-h", &tr("Flip horizontally"), Some("flip-horizontal.svg"), sc(core, Action::FlipHorizontal).as_deref(), false, no_sel, false),
-                item("menu:img:flip-v", &tr("Flip vertically"), Some("flip-vertical.svg"), sc(core, Action::FlipVertical).as_deref(), false, no_sel, false),
-                item("menu:img:rotate-left", &tr("Rotate 90° left"), Some("rotate-left.svg"), sc(core, Action::RotateLeft).as_deref(), false, no_images, false),
-                item("menu:img:rotate-right", &tr("Rotate 90° right"), Some("rotate-right.svg"), sc(core, Action::RotateRight).as_deref(), false, no_images, false),
-                item("menu:img:reset-rotation", &tr("Reset rotation"), Some("reset.svg"), None, false, no_images || !any_rotated, false),
+                item("menu:img:flip-h", &tr("Flip horizontally"), Some("flip-horizontal.svg"), sc(core, Action::FlipHorizontal).as_deref(), false, transform_disabled, false),
+                item("menu:img:flip-v", &tr("Flip vertically"), Some("flip-vertical.svg"), sc(core, Action::FlipVertical).as_deref(), false, transform_disabled, false),
+                item("menu:img:rotate-left", &tr("Rotate 90° left"), Some("rotate-left.svg"), sc(core, Action::RotateLeft).as_deref(), false, rotate_disabled, false),
+                item("menu:img:rotate-right", &tr("Rotate 90° right"), Some("rotate-right.svg"), sc(core, Action::RotateRight).as_deref(), false, rotate_disabled, false),
+                item("menu:img:reset-rotation", &tr("Reset rotation"), Some("reset.svg"), None, false, rotate_disabled || !any_rotated, false),
                 Node::leaf("menu:img:sep-2", Widget::Divider),
-                item("menu:img:match-width", &tr("Match width"), Some("arrange-row.svg"), None, false, !can_match, false),
-                item("menu:img:match-height", &tr("Match height"), Some("arrange-column.svg"), None, false, !can_match, false),
-                item("menu:img:match-area", &tr("Match area"), Some("equal-size.svg"), None, false, !can_match, false),
+                item("menu:img:match-width", &tr("Match width"), Some("arrange-row.svg"), None, false, read_only || !can_match, false),
+                item("menu:img:match-height", &tr("Match height"), Some("arrange-column.svg"), None, false, read_only || !can_match, false),
+                item("menu:img:match-area", &tr("Match area"), Some("equal-size.svg"), None, false, read_only || !can_match, false),
                 Node::leaf("menu:img:sep-3", Widget::Divider),
-                item("menu:img:reset", &tr("Reset transform"), Some("reset.svg"), sc(core, Action::ResetTransform).as_deref(), false, no_sel, false),
+                item("menu:img:reset", &tr("Reset transform"), Some("reset.svg"), sc(core, Action::ResetTransform).as_deref(), false, transform_disabled, false),
             ]);
             rows
         }
@@ -1217,5 +1228,115 @@ mod tests {
             .filter(|(id, _)| !matches!(id.as_str(), "menu:file:settings" | "menu:help:updates" | "menu:help:about"))
             .collect();
         assert_eq!(mac_actual, mac_expected);
+    }
+
+    #[test]
+    fn image_submenu_states() {
+        const EDIT_ROWS: [&str; 16] = [
+            "menu:img:raw",
+            "menu:img:ratio",
+            "menu:img:crop",
+            "menu:img:reset-crop",
+            "menu:img:replace",
+            "menu:img:grayscale",
+            "menu:img:nearest",
+            "menu:img:flip-h",
+            "menu:img:flip-v",
+            "menu:img:rotate-left",
+            "menu:img:rotate-right",
+            "menu:img:reset-rotation",
+            "menu:img:match-width",
+            "menu:img:match-height",
+            "menu:img:match-area",
+            "menu:img:reset",
+        ];
+        let mut img_a = crate::fixtures::item("img-a", Kind::Image, 100., 100.);
+        img_a.url = Some("https://example.com/a.png".into());
+        let img_b = crate::fixtures::item("img-b", Kind::Image, 240., 100.);
+        let mut img_locked = crate::fixtures::item("img-locked", Kind::Image, 380., 100.);
+        img_locked.locked = true;
+        img_locked.url = Some("https://example.com/locked.png".into());
+        let mut shape_locked = crate::fixtures::item("shape-locked", Kind::Rectangle, 520., 100.);
+        shape_locked.locked = true;
+        shape_locked.group = Some("grp-1".into());
+        let mut img_in_grp = crate::fixtures::item("img-grp", Kind::Image, 660., 100.);
+        img_in_grp.group = Some("grp-1".into());
+
+        let nodes = vec![img_a, img_b, img_locked, shape_locked, img_in_grp];
+
+        let cases: &[(&str, &[&str], bool, bool, bool, &[&str])] = &[
+            // (name, selection, read_only, want_sub_disabled, want_source_disabled, want_enabled_edit_rows)
+            (
+                "editable_single_unlocked_image",
+                &["img-a"],
+                false,
+                false,
+                false,
+                &[
+                    "menu:img:ratio", "menu:img:crop", "menu:img:replace", "menu:img:grayscale",
+                    "menu:img:nearest", "menu:img:flip-h", "menu:img:flip-v",
+                    "menu:img:rotate-left", "menu:img:rotate-right", "menu:img:reset",
+                ],
+            ),
+            (
+                "read_only_with_source_url",
+                &["img-a"],
+                true,
+                false,
+                false,
+                &[],
+            ),
+            (
+                "read_only_without_source_url",
+                &["img-b"],
+                true,
+                false,
+                true,
+                &[],
+            ),
+            (
+                "locked_single_image",
+                &["img-locked"],
+                false,
+                true,
+                false,
+                &[],
+            ),
+            (
+                "locked_group_member",
+                &["img-grp", "shape-locked"],
+                false,
+                true,
+                true,
+                &["menu:img:ratio", "menu:img:grayscale", "menu:img:nearest"],
+            ),
+        ];
+
+        for (name, sel, read_only, want_sub_disabled, want_source_disabled, want_enabled) in cases {
+            let mut core = Core::new(Box::new(NullStore), 1);
+            let board = Board::from_items("Board", nodes.clone(), 1).unwrap();
+            core.dispatch(Event::Open(board), &Default::default());
+            core.selection = sel.iter().map(|s| (*s).to_owned()).collect();
+            if *read_only {
+                core.library.locked_by = Some("other-device".into());
+            }
+
+            let state = core.ui_state(false, false);
+            core.dispatch(Event::Ui(Panel::MainMenu, "menu:top:object".into(), Value::Click), &state);
+            core.dispatch(Event::Ui(Panel::MainMenu, "menu:sub:object:image".into(), Value::Click), &state);
+            let tree = core.panel(Panel::MainMenu).unwrap();
+
+            let is_disabled = |id: &str| match tree.find(id).unwrap_or_else(|| panic!("{name}: missing {id}")).widget {
+                Widget::Button { disabled, .. } => disabled,
+                ref other => panic!("{name}: unexpected widget for {id}: {other:?}"),
+            };
+
+            assert_eq!(is_disabled("menu:sub:object:image"), *want_sub_disabled, "{name}: parent submenu disabled mismatch");
+            assert_eq!(is_disabled("menu:img:source"), *want_source_disabled, "{name}: menu:img:source disabled mismatch");
+            for id in EDIT_ROWS {
+                let want_disabled = !want_enabled.contains(&id);
+                assert_eq!(is_disabled(id), want_disabled, "{name}: {id} disabled mismatch");
+            }
+        }
     }
 }

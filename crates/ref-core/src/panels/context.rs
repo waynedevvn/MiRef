@@ -64,6 +64,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         "ctx:rotate-left" => run(core, Action::RotateLeft, &state),
         "ctx:rotate-right" => run(core, Action::RotateRight, &state),
         "ctx:reset-rotation" => run(core, Action::ResetRotation, &state),
+        "ctx:reset-transform" => run(core, Action::ResetTransform, &state),
         "ctx:save-image" => run(core, Action::SaveImageAs, &state),
         "ctx:save-original" => run(core, Action::SaveOriginal, &state),
         "ctx:copy-image" => run(core, Action::CopyImage, &state),
@@ -307,32 +308,44 @@ fn build_item_menu(core: &Core, board: &crate::doc::Board, state: &action::State
         }
         rows.push(Node::leaf("ctx:sep-3", Widget::Divider));
     } else if single.is_none() && caps.edit {
+        let read_only = sync::read_only(core);
         let images: Vec<&BoardNode> = selected.iter().copied().filter(|n| crate::transform::is_image(n)).collect();
         let media_items: Vec<&BoardNode> = selected.iter().copied()
             .filter(|n| matches!(n.kind, Kind::Image | Kind::Gif | Kind::Video))
             .collect();
+        if state.group_locked.is_some() || !media_items.is_empty() {
+            let transform_locked = read_only || state.group_locked.unwrap_or(locked);
+            rows.extend([
+                Node::leaf("ctx:sec:transform", Widget::Text { text: tr("Transform").into(), tone: Tone::Muted }),
+                row("ctx:flip-h", &tr("Flip horizontally"), "flip-horizontal.svg", sc(Action::FlipHorizontal).as_deref(), false, transform_locked, false),
+                row("ctx:flip-v", &tr("Flip vertically"), "flip-vertical.svg", sc(Action::FlipVertical).as_deref(), false, transform_locked, false),
+            ]);
+            if state.group_locked.is_some() || !images.is_empty() {
+                let can_rotate = !read_only && state.group_locked.map_or_else(
+                    || images.iter().any(|n| !n.locked), |locked| !locked,
+                );
+                let any_rotated = if state.group_locked.is_some() {
+                    selected.iter().any(|n| n.rotation != 0.)
+                } else {
+                    images.iter().any(|n| !n.locked && n.rotation != 0.)
+                };
+                rows.extend([
+                    row("ctx:rotate-left", &tr("Rotate 90° left"), "rotate-left.svg", sc(Action::RotateLeft).as_deref(), false, !can_rotate, false),
+                    row("ctx:rotate-right", &tr("Rotate 90° right"), "rotate-right.svg", sc(Action::RotateRight).as_deref(), false, !can_rotate, false),
+                    row("ctx:reset-rotation", &tr("Reset rotation"), "reset.svg", None, false, !can_rotate || !any_rotated, false),
+                ]);
+            }
+            if let Some(group_locked) = state.group_locked {
+                rows.push(row("ctx:reset-transform", &tr("Reset transform"), "reset.svg", sc(Action::ResetTransform).as_deref(), false, read_only || group_locked, false));
+            }
+        }
         if !media_items.is_empty() {
             let unlocked_media: Vec<&BoardNode> = media_items.iter().copied().filter(|n| !n.locked).collect();
-            let unlocked_images: Vec<&BoardNode> = images.iter().copied().filter(|n| !n.locked).collect();
             let media_locked = unlocked_media.is_empty();
-            let images_locked = unlocked_images.is_empty();
             let all_gray = !media_locked && unlocked_media.iter().all(|n| n.grayscale);
             let all_nearest = !media_locked && unlocked_media.iter().all(|n| n.nearest);
             let any_cropped = unlocked_media.iter().any(|n| crate::transform::has_crop(n));
             let any_raw = unlocked_media.iter().any(|n| raw_dims(core, n).is_some());
-            let any_rotated = unlocked_images.iter().any(|n| n.rotation != 0.0);
-            rows.extend([
-                Node::leaf("ctx:sec:transform", Widget::Text { text: tr("Transform").into(), tone: Tone::Muted }),
-                row("ctx:flip-h", &tr("Flip horizontally"), "flip-horizontal.svg", sc(Action::FlipHorizontal).as_deref(), false, locked, false),
-                row("ctx:flip-v", &tr("Flip vertically"), "flip-vertical.svg", sc(Action::FlipVertical).as_deref(), false, locked, false),
-            ]);
-            if !images.is_empty() {
-                rows.extend([
-                    row("ctx:rotate-left", &tr("Rotate 90° left"), "rotate-left.svg", sc(Action::RotateLeft).as_deref(), false, images_locked, false),
-                    row("ctx:rotate-right", &tr("Rotate 90° right"), "rotate-right.svg", sc(Action::RotateRight).as_deref(), false, images_locked, false),
-                    row("ctx:reset-rotation", &tr("Reset rotation"), "reset.svg", None, false, images_locked || !any_rotated, false),
-                ]);
-            }
             rows.extend([
                 Node::leaf("ctx:sep-img", Widget::Divider),
                 Node::leaf("ctx:sec:image", Widget::Text { text: tr("Image").into(), tone: Tone::Muted }),
