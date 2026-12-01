@@ -504,7 +504,7 @@ pub fn peers(core: &mut Core, cursors: &[(usize, [f64; 2])]) {
         });
         if let Some((_, at)) = cursors.iter().find(|(peer, _)| *peer == n) {
             session.presence.insert(node.clone(), crate::net::Presence {
-                cursor: Some([at[0] / ZOOM, at[1] / ZOOM]), drag_rect: None, selection: Vec::new(), viewport: [0.; 4],
+                cursor: Some([at[0] / ZOOM, at[1] / ZOOM]), drag_rect: None, selection: Vec::new(), viewport: [0.; 4], live: Vec::new(),
             });
         }
         if let Some(presence) = session.presence.get_mut(&node) {

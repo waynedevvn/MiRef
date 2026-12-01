@@ -37,6 +37,7 @@ fn every_widget() -> Vec<(&'static str, Widget)> {
             paths: vec![vec![[0.0, 1.0], [2.0, 1.0]]], dots: vec![[1.0, 1.0, 2.0]], height: 32.0,
             color: "#2458d3".into(), arrow: "→".into(), selected: false, disabled: false,
         }),
+        ("dragHandle", Widget::DragHandle { tooltip: "t".into() }),
         ("swatchButton", Widget::SwatchButton {
             label: "l".into(), swatch: "#2458d3".into(), selected: true, disabled: false,
         }),
@@ -97,6 +98,7 @@ fn tag_of(widget: &Widget) -> &'static str {
         Widget::IconButton { .. } => "iconButton",
         Widget::StrokeRow { .. } => "strokeRow",
         Widget::StrokeButton { .. } => "strokeButton",
+        Widget::DragHandle { .. } => "dragHandle",
         Widget::SwatchButton { .. } => "swatchButton",
         Widget::Toggle { .. } => "toggle",
         Widget::Field { .. } => "field",
@@ -139,7 +141,7 @@ fn every_widget_variant_serialises_with_a_fixed_tag() {
         assert_eq!(json["children"][0]["widget"]["type"], "divider");
         assert_eq!(json["children"][0]["children"], json!([]));
     }
-    assert_eq!(seen.len(), 37);
+    assert_eq!(seen.len(), 38);
 }
 
 #[test]

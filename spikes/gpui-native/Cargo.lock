@@ -7436,6 +7436,7 @@ dependencies = [
  "image",
  "loro",
  "md5",
+ "postcard",
  "ref-editor",
  "ref-import",
  "ref-keep",

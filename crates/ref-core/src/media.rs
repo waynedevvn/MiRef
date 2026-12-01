@@ -234,6 +234,10 @@ pub struct State {
     pub startup_error: Option<(String, String)>,
     /// Whether the user dismissed the floating update banner with "Later".
     pub update_banner_dismissed: bool,
+    /// Whether an update check was triggered manually and should surface a result toast.
+    pub update_manual_check_pending: bool,
+    /// Toast id of the in-progress `"Checking for updates…"` toast to replace on completion.
+    pub update_checking_toast_id: Option<u64>,
     /// Device time of the next quiet automatic update check (`0` until the first tick).
     pub update_next_check_ms: u64,
 }
@@ -1889,12 +1893,12 @@ impl Core {
     /// Playback readouts for GIF and video items whose decoder has reported progress.
     pub fn media_badges(&self) -> Vec<Badge> {
         if self.waiting_for_access() { return Vec::new(); }
-        let Some(board) = self.board.as_ref() else { return Vec::new() };
+        if self.board.is_none() { return Vec::new(); }
         let mut out = Vec::new();
         for (id, pb) in &self.media.playback {
-            let Some(item) = board.get(id) else { continue };
-            if pb.duration <= 0.0 || !self.modes().shows(item) { continue }
-            let rect = self.screen_rect(item);
+            let Some(item) = self.render_item_by_id(id) else { continue };
+            if pb.duration <= 0.0 || !self.modes().shows(&item) { continue }
+            let rect = self.screen_rect(&item);
             if rect[2] < 120. || rect[3] < 60. { continue }
             match item.kind {
                 Kind::Video => out.push(Badge {

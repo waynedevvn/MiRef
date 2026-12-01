@@ -227,8 +227,6 @@ struct Studio {
     space: bool,
     canvas_hovered: bool,
     pointer_at: Option<[f64; 2]>,
-    /// Latest pen/trackpad pressure (`MousePressureEvent`), or `None` for a plain mouse.
-    pointer_pressure: Option<f32>,
     canvas_cursor: ref_core::select::CanvasCursor,
     editing: Option<Editing>,
     stats: Arc<Mutex<Stats>>,
@@ -618,7 +616,6 @@ impl Studio {
             space: false,
             canvas_hovered: false,
             pointer_at: None,
-            pointer_pressure: None,
             canvas_cursor: ref_core::select::CanvasCursor::Default,
             editing: None,
             stats,
@@ -652,9 +649,6 @@ impl Studio {
         let screen = std::env::var_os("MIREF_SCREEN");
         self.sync_theme(cx);
         window_host::texture_budget_changed(self.core.texture_budget_bytes(), cx);
-        if screen.is_none() && self.canvas.is_some() {
-            self.services.report_update_health();
-        }
         if let Some(screen) = screen.and_then(|v| v.into_string().ok()) {
             screens::apply(self, &screen, window, cx);
             self.sync_theme(cx);
@@ -981,7 +975,6 @@ impl Studio {
         self.held_file_drag = false;
         self.canvas_hovered = false;
         self.pointer_at = None;
-        self.pointer_pressure = None;
         self.canvas_cursor = ref_core::select::CanvasCursor::Default;
         platform::set_rotate_cursor_for_window(window, None);
         // A visible tab switch keeps the Home thumbnails so coming back does not reload them
@@ -1596,6 +1589,8 @@ impl Studio {
         cx.notify();
     }
 
+    // GPUI's MousePressureEvent measures macOS trackpad click force. Treat mouse and trackpad
+    // drawing as fixed-width input so the Pen keeps its chosen width through release.
     fn pointer_from_down(&self, e: &MouseDownEvent) -> Pointer {
         Pointer {
             at: [f64::from(f32::from(e.position.x)), f64::from(f32::from(e.position.y))],
@@ -1606,7 +1601,7 @@ impl Studio {
             ctrl: e.modifiers.control,
             clicks: e.click_count as u32,
             space: self.space,
-            pressure: self.pointer_pressure,
+            pressure: None,
         }
     }
     fn pointer_from_move(&self, e: &MouseMoveEvent) -> Pointer {
@@ -1619,7 +1614,7 @@ impl Studio {
             ctrl: e.modifiers.control,
             clicks: 0,
             space: self.space,
-            pressure: self.pointer_pressure,
+            pressure: None,
         }
     }
     fn pointer_from_up(&self, e: &MouseUpEvent) -> Pointer {
@@ -1632,14 +1627,8 @@ impl Studio {
             ctrl: e.modifiers.control,
             clicks: e.click_count as u32,
             space: self.space,
-            pressure: self.pointer_pressure,
+            pressure: None,
         }
-    }
-
-    /// Keep the latest pen/trackpad pressure for the next pointer move/up sample.
-    fn mouse_pressure(&mut self, e: &MousePressureEvent, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.pointer_pressure = (e.pressure.is_finite() && e.pressure > 0.0)
-            .then(|| e.pressure.clamp(0.0, 1.0));
     }
 
     fn sync_cursor(&mut self, window: &Window) -> bool {
@@ -1790,7 +1779,6 @@ impl Studio {
         let pointer = self.pointer_from_up(e);
         self.pointer_at = Some(pointer.at);
         self.dispatch_event(Event::PointerUp(pointer), window, cx);
-        self.pointer_pressure = None;
         if self.sync_cursor(window) {
             cx.notify();
         }
@@ -2876,6 +2864,14 @@ fn canvas_bounds(window: &Window) -> CanvasBounds {
     }
 }
 
+/// Set once the first healthy frame was reported to the update helper (once per process).
+static UPDATE_HEALTH_REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Health means "a window with a working canvas rendered a frame"; never under harness runs.
+fn should_report_update_health(bare: bool, gallery: bool, screen: bool, has_canvas: bool, reported: &AtomicBool) -> bool {
+    !bare && !gallery && !screen && has_canvas && !reported.swap(true, Ordering::Relaxed)
+}
+
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         ref_canvas::timing::frame::interval("h.render_gap", &RENDER_GAP);
@@ -2891,6 +2887,17 @@ impl Render for Studio {
         self.core.set_traffic_lights_shown(!window.is_fullscreen() && !hide_buttons);
         self.sync_native_menus(window, cx);
         let bounds = canvas_bounds(window);
+        static IS_SCREEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let is_screen = *IS_SCREEN.get_or_init(|| std::env::var_os("MIREF_SCREEN").is_some());
+        if should_report_update_health(
+            self.bare,
+            self.gallery,
+            is_screen,
+            self.canvas.is_some(),
+            &UPDATE_HEALTH_REPORTED,
+        ) {
+            self.services.report_update_health();
+        }
         let (size, dpr) = ([bounds.width as f32, bounds.height as f32], bounds.dpr as f32);
         let strip_now = self.session.strip_visible();
         if size != self.size || dpr != self.dpr || strip_now != self.strip_viewport_active {
@@ -3131,6 +3138,33 @@ impl Render for Studio {
                                 this.apply_minimap_drag(&drag, e.position, window, cx);
                                 return;
                             }
+                            if let Some(drag) = this.shell_ui.dragging_bar {
+                                if e.pressed_button != Some(MouseButton::Left)
+                                    || ref_core::bars::selection_panel_kind(&this.core) != drag.kind
+                                {
+                                    this.shell_ui.dragging_bar = None;
+                                    return;
+                                }
+                                cx.stop_propagation();
+                                let at = ref_core::bars::clamp(
+                                    [
+                                        drag.start_bar[0] + f32::from(e.position.x) - drag.start_mouse[0],
+                                        drag.start_bar[1] + f32::from(e.position.y) - drag.start_mouse[1],
+                                    ],
+                                    this.selection_ui.bar_size.get(),
+                                    ref_core::bars::bounds(this.size, shell::tab_strip::offset(this)),
+                                );
+                                this.dispatch_event(
+                                    Event::Ui(
+                                        ref_core::ui::Panel::Selection,
+                                        ref_core::bars::GRIP_ID.into(),
+                                        ref_core::ui::Value::Point(at[0], at[1]),
+                                    ),
+                                    window,
+                                    cx,
+                                );
+                                return;
+                            }
                             if let Some(drag) = this.shell_ui.dragging_slider.clone() {
                                 if e.pressed_button != Some(MouseButton::Left) {
                                     this.shell_ui.dragging_slider = None;
@@ -3197,6 +3231,10 @@ impl Render for Studio {
                                 cx.stop_propagation();
                                 return;
                             }
+                            if this.shell_ui.dragging_bar.take().is_some() {
+                                cx.stop_propagation();
+                                return;
+                            }
                             if let Some(drag) = this.shell_ui.dragging_slider.take() {
                                 cx.stop_propagation();
                                 this.dispatch_event(
@@ -3257,6 +3295,10 @@ impl Render for Studio {
         root
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 let ch = chord(&e.keystroke);
+                if ref_core::keys::is_cancel_chord(&ch) && this.shell_ui.dragging_bar.take().is_some() {
+                    cx.stop_propagation();
+                    return;
+                }
                 if ref_core::keys::is_cancel_chord(&ch) && item_drag::handle_escape(cx) {
                     cx.stop_propagation();
                     return;
@@ -3296,7 +3338,6 @@ impl Render for Studio {
                 .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
                 .on_mouse_up(MouseButton::Navigate(NavigationDirection::Back), cx.listener(Self::mouse_up))
                 .on_mouse_up(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(Self::mouse_up))
-                .on_mouse_pressure(cx.listener(Self::mouse_pressure))
                 .on_scroll(cx.listener(|this, e: &ScrollEvent, window, cx| {
                     let at = [f64::from(f32::from(e.position.x)), f64::from(f32::from(e.position.y))];
                     this.dispatch_event(Event::Wheel(wheel_input(e, at)), window, cx);
@@ -3584,6 +3625,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[std::prelude::v1::test]
+    fn update_health_reports_once_and_only_with_a_canvas_outside_harness_runs() {
+        let flag = AtomicBool::new(false);
+        // Harness runs and canvas-less windows never report and never consume the one-shot.
+        assert!(!should_report_update_health(true, false, false, true, &flag));
+        assert!(!should_report_update_health(false, true, false, true, &flag));
+        assert!(!should_report_update_health(false, false, true, true, &flag));
+        assert!(!should_report_update_health(false, false, false, false, &flag));
+        assert!(should_report_update_health(false, false, false, true, &flag));
+        assert!(!should_report_update_health(false, false, false, true, &flag));
+    }
 
     #[std::prelude::v1::test]
     fn a_minimized_window_keeps_its_textures_instead_of_releasing_them() {

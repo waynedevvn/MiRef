@@ -95,9 +95,60 @@ impl Camera {
 
 /// Measure the axis-aligned world bounds `[x0, y0, x1, y1]` covering `items`, including rotation.
 pub fn extent(items: &[&Node]) -> Option<[f64; 4]> {
-    extent_with_headings(items, |item| {
-        if item.kind == Kind::Page { 28. * item.text_scale } else { 0. }
-    })
+    extent_with_headings(items, default_heading_height)
+}
+
+fn default_heading_height(item: &Node) -> f64 {
+    if item.kind == Kind::Page { 28. * item.text_scale } else { 0. }
+}
+
+/// Measure the axis-aligned world bounds `[x0, y0, x1, y1]` of one item, including rotation and page heading.
+pub(crate) fn item_extent(item: &Node) -> [f64; 4] {
+    item_extent_with_heading(item, &default_heading_height)
+}
+
+fn item_extent_with_heading(item: &Node, heading_height: &impl Fn(&Node) -> f64) -> [f64; 4] {
+    // Open paths paint outside their centreline box (half the stroke and the line ends), so
+    // their extent follows the same selection ink rectangle as the frame and handles.
+    let open_path = crate::markup::is_open_path(item);
+    let mut box_rect = if open_path {
+        crate::select::world_ink_bounds(item)
+    } else {
+        let (s, c) = item.rotation.to_radians().sin_cos();
+        let w = (item.width * c).abs() + (item.height * s).abs();
+        let h = (item.width * s).abs() + (item.height * c).abs();
+        let x = item.x + (item.width - w) / 2.;
+        let y = item.y + (item.height - h) / 2.;
+        [x, y, x + w, y + h]
+    };
+    if !open_path {
+        if item.shape == Some(ref_editor::ShapeKind::SpeechBubble) {
+            let (s, c) = item.rotation.to_radians().sin_cos();
+            let tail = match item.tail {
+                Some([tx, ty]) if tx.is_finite() && ty.is_finite() => [tx, ty],
+                _ => crate::markup::DEFAULT_TAIL,
+            };
+            let lx = tail[0] * item.width;
+            let ly = tail[1] * item.height;
+            let cx = item.x + item.width / 2.;
+            let cy = item.y + item.height / 2.;
+            let dx = lx - item.width / 2.;
+            let dy = ly - item.height / 2.;
+            let wx = cx + dx * c - dy * s;
+            let wy = cy + dx * s + dy * c;
+            box_rect[0] = box_rect[0].min(wx);
+            box_rect[1] = box_rect[1].min(wy);
+            box_rect[2] = box_rect[2].max(wx);
+            box_rect[3] = box_rect[3].max(wy);
+        }
+        let pad = crate::markup::stroke_radius(item);
+        let top = box_rect[1];
+        box_rect[0] -= pad;
+        box_rect[1] = (top - pad).min(top - heading_height(item));
+        box_rect[2] += pad;
+        box_rect[3] += pad;
+    }
+    box_rect
 }
 
 pub(crate) fn extent_with_headings(
@@ -106,46 +157,7 @@ pub(crate) fn extent_with_headings(
 ) -> Option<[f64; 4]> {
     let mut out: Option<[f64; 4]> = None;
     for item in items {
-        // Open paths paint outside their centreline box (half the stroke and the line ends), so
-        // their extent follows the same selection ink rectangle as the frame and handles.
-        let open_path = crate::markup::is_open_path(item);
-        let mut box_rect = if open_path {
-            crate::select::world_ink_bounds(item)
-        } else {
-            let (s, c) = item.rotation.to_radians().sin_cos();
-            let w = (item.width * c).abs() + (item.height * s).abs();
-            let h = (item.width * s).abs() + (item.height * c).abs();
-            let x = item.x + (item.width - w) / 2.;
-            let y = item.y + (item.height - h) / 2.;
-            [x, y, x + w, y + h]
-        };
-        if !open_path {
-            if item.shape == Some(ref_editor::ShapeKind::SpeechBubble) {
-                let (s, c) = item.rotation.to_radians().sin_cos();
-                let tail = match item.tail {
-                    Some([tx, ty]) if tx.is_finite() && ty.is_finite() => [tx, ty],
-                    _ => crate::markup::DEFAULT_TAIL,
-                };
-                let lx = tail[0] * item.width;
-                let ly = tail[1] * item.height;
-                let cx = item.x + item.width / 2.;
-                let cy = item.y + item.height / 2.;
-                let dx = lx - item.width / 2.;
-                let dy = ly - item.height / 2.;
-                let wx = cx + dx * c - dy * s;
-                let wy = cy + dx * s + dy * c;
-                box_rect[0] = box_rect[0].min(wx);
-                box_rect[1] = box_rect[1].min(wy);
-                box_rect[2] = box_rect[2].max(wx);
-                box_rect[3] = box_rect[3].max(wy);
-            }
-            let pad = crate::markup::stroke_radius(item);
-            let top = box_rect[1];
-            box_rect[0] -= pad;
-            box_rect[1] = (top - pad).min(top - heading_height(item));
-            box_rect[2] += pad;
-            box_rect[3] += pad;
-        }
+        let box_rect = item_extent_with_heading(item, &heading_height);
         out = Some(out.map_or(box_rect, |cur| [
             cur[0].min(box_rect[0]),
             cur[1].min(box_rect[1]),

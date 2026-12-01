@@ -73,8 +73,8 @@ fn update_card(core: &Core) -> Node {
             let restart = Node::leaf(
                 "about:update:restart",
                 Widget::ActionButton {
-                    label: if restarting { tr("Restarting…") } else { tr("Restart to update") }.into_owned(),
-                    icon: Some("refresh.svg".into()),
+                    label: tr("Restart to update").into_owned(),
+                    icon: Some(if restarting { "spinner.svg" } else { "refresh.svg" }.into()),
                     shortcut: None,
                     kind: ButtonKind::Gold,
                     disabled: restarting,
@@ -143,7 +143,9 @@ fn update_card(core: &Core) -> Node {
                     dot: false,
                 },
             );
-            let progress_text = if *total > 0 {
+            let progress_text = if *total > 0 && *received >= *total {
+                tr("Verifying update…").into_owned()
+            } else if *total > 0 {
                 let received_s = crate::panels::import_progress::format_size(*received);
                 let total_s = crate::panels::import_progress::format_size(*total);
                 let pct_s = pct.to_string();
@@ -257,12 +259,19 @@ pub fn manual_check(core: &mut Core) -> Vec<Effect> {
     }
     core.settings.set_update_status(UpdateStatus::Checking);
     core.media.update_banner_dismissed = false;
-    vec![
-        Effect::CheckUpdates,
-        Effect::CheckNotices,
-        Effect::Notice(tr("Checking for updates…").into_owned()),
-        Effect::View,
-    ]
+    core.media.update_manual_check_pending = true;
+    if let Some(old_id) = core.media.update_checking_toast_id.take() {
+        crate::panels::toasts::dismiss(core, old_id);
+    }
+    let toast_id = crate::panels::toasts::push_with_ttl(
+        core,
+        tr("Checking for updates…"),
+        String::new(),
+        crate::ui::ToastTone::Progress,
+        Some(crate::panels::toasts::NOTICE_TTL_MS),
+    );
+    core.media.update_checking_toast_id = Some(toast_id);
+    vec![Effect::CheckUpdates, Effect::CheckNotices, Effect::View]
 }
 
 /// Licence notice and links (website, source, licence page, third-party notices).
@@ -441,10 +450,14 @@ mod tests {
             vec![
                 Effect::CheckUpdates,
                 Effect::CheckNotices,
-                Effect::Notice("Checking for updates…".into()),
                 Effect::View,
             ]
         );
+        assert_eq!(core.sync.toasts.items.len(), 1);
+        assert_eq!(core.sync.toasts.items[0].title, "Checking for updates…");
+        assert_eq!(core.sync.toasts.items[0].tone, crate::ui::ToastTone::Progress);
+        assert_eq!(action_core.sync.toasts.items.len(), 1);
+        assert_eq!(action_core.sync.toasts.items[0].tone, crate::ui::ToastTone::Progress);
         assert_eq!(*core.settings.update_status(), UpdateStatus::Checking);
         assert_eq!(*action_core.settings.update_status(), UpdateStatus::Checking);
 
@@ -471,7 +484,11 @@ mod tests {
             Widget::Badge { label, tone: BadgeTone::Live, dot: true, .. }
                 if label == "MiRef 0.2.0 Beta 21 is ready"
         ));
-        assert!(tree.find("about:update:restart").is_some());
+        assert!(matches!(
+            &tree.find("about:update:restart").unwrap().widget,
+            Widget::ActionButton { label, icon, disabled: false, .. }
+                if label == "Restart to update" && icon.as_deref() == Some("refresh.svg")
+        ));
         assert!(matches!(
             &tree.find("about:licence:text").unwrap().widget,
             Widget::Text { text, tone: Tone::Muted } if text.contains("internal company use")
@@ -492,7 +509,8 @@ mod tests {
         assert!(!handle(&mut core, "about:update:restart", Value::Click).contains(&Effect::ApplyUpdate));
         assert!(matches!(
             &build(&core).unwrap().find("about:update:restart").unwrap().widget,
-            Widget::ActionButton { label, disabled: true, .. } if label == "Restarting…"
+            Widget::ActionButton { label, icon, disabled: true, .. }
+                if label == "Restart to update" && icon.as_deref() == Some("spinner.svg")
         ));
         assert!(core.set_busy(None).contains(&Effect::ApplyUpdate));
         assert!(handle(&mut core, "about:update:restart", Value::Click).is_empty());
@@ -616,5 +634,102 @@ mod tests {
         assert!(handle(&mut core, "about:update:download", Value::Click).is_empty());
         assert!(handle(&mut core, "about:update:whats-new", Value::Click).is_empty());
         assert_eq!(*core.settings.update_status(), UpdateStatus::UpToDate);
+    }
+
+    #[test]
+    fn manual_check_reports_result_toasts_and_quiet_check_stays_silent() {
+        use crate::ui::ToastTone;
+
+        let (mut core, _, now) = setup();
+        let expected_latest = format!("MiRef {} is the latest version.", app_version());
+
+        // Manual check -> UpToDate replaces "Checking for updates…" with latest-version notice.
+        handle(&mut core, "about:update:check", Value::Click);
+        assert_eq!(core.sync.toasts.items.len(), 1);
+        assert_eq!(core.sync.toasts.items[0].tone, ToastTone::Progress);
+        core.dispatch(crate::Event::UpdateStatus(UpdateStatus::UpToDate), &Default::default());
+        assert_eq!(core.sync.toasts.items.len(), 1);
+        assert_eq!(core.sync.toasts.items[0].tone, ToastTone::Notice);
+        assert_eq!(core.sync.toasts.items[0].title, expected_latest);
+
+        // Manual check -> Available surfaces version + one-line notes summary.
+        core.sync.toasts.items.clear();
+        handle(&mut core, "about:update:check", Value::Click);
+        core.dispatch(
+            crate::Event::UpdateStatus(UpdateStatus::Available {
+                version: "0.2.0-beta.25".into(),
+                notes: "# Release\n- Fixed update flow.".into(),
+                download_url: "https://miref.e18.us/releases/MiRef.dmg".into(),
+                changelog_url: String::new(),
+            }),
+            &Default::default(),
+        );
+        assert_eq!(core.sync.toasts.items.len(), 1);
+        assert_eq!(core.sync.toasts.items[0].tone, ToastTone::Notice);
+        assert_eq!(core.sync.toasts.items[0].title, "MiRef 0.2.0 Beta 25 is available");
+        assert_eq!(core.sync.toasts.items[0].body, "Fixed update flow.");
+
+        // Manual check -> Failed surfaces an error toast with the reason.
+        core.sync.toasts.items.clear();
+        handle(&mut core, "about:update:check", Value::Click);
+        core.dispatch(
+            crate::Event::UpdateStatus(UpdateStatus::Failed("Connection timed out".into())),
+            &Default::default(),
+        );
+        assert_eq!(core.sync.toasts.items.len(), 1);
+        assert_eq!(core.sync.toasts.items[0].tone, ToastTone::Error);
+        assert_eq!(core.sync.toasts.items[0].title, "Update check failed");
+        assert_eq!(core.sync.toasts.items[0].body, "Connection timed out");
+
+        // Manual check -> Ready dismisses "Checking…" without duplicating the update banner.
+        core.sync.toasts.items.clear();
+        handle(&mut core, "about:update:check", Value::Click);
+        core.dispatch(
+            crate::Event::UpdateStatus(UpdateStatus::Ready {
+                version: "0.2.0-beta.25".into(),
+                notes: "Fixed update flow.".into(),
+            }),
+            &Default::default(),
+        );
+        assert!(core.sync.toasts.items.is_empty());
+
+        // Quiet auto check stays silent for UpToDate, Available, and Failed.
+        core.settings.set_update_status(UpdateStatus::UpToDate);
+        now.set(now.get() + AUTO_CHECK_FIRST_MS);
+        tick(&mut core);
+        assert!(core.sync.toasts.items.is_empty());
+        core.dispatch(crate::Event::UpdateStatus(UpdateStatus::UpToDate), &Default::default());
+        assert!(core.sync.toasts.items.is_empty());
+        core.dispatch(
+            crate::Event::UpdateStatus(UpdateStatus::Failed("offline".into())),
+            &Default::default(),
+        );
+        assert!(core.sync.toasts.items.is_empty());
+    }
+
+    #[test]
+    fn downloading_skips_unchanged_view_and_shows_verifying_at_100_percent() {
+        let (mut core, _, _) = setup();
+        core.dialog = Some(Panel::About);
+
+        let dl = |received: u64, total: u64| UpdateStatus::Downloading {
+            version: "0.2.0-beta.25".into(),
+            received,
+            total,
+        };
+        assert_eq!(core.apply_update_status(dl(100, 1000)), vec![Effect::View]);
+        // Same version and same whole percent (10%) -> no View rebuild.
+        assert!(core.apply_update_status(dl(105, 1000)).is_empty());
+        // Whole percent advances (11%) -> View rebuild.
+        assert_eq!(core.apply_update_status(dl(110, 1000)), vec![Effect::View]);
+        // Reaching 100% (received == total) -> View rebuild and "Verifying update…" copy.
+        assert_eq!(core.apply_update_status(dl(1000, 1000)), vec![Effect::View]);
+        let tree = build(&core).unwrap();
+        assert!(matches!(
+            &tree.find("about:update:progress-copy").unwrap().widget,
+            Widget::Text { text, tone: Tone::Muted } if text == "Verifying update…"
+        ));
+        // Duplicate 100% event -> no View rebuild.
+        assert!(core.apply_update_status(dl(1000, 1000)).is_empty());
     }
 }

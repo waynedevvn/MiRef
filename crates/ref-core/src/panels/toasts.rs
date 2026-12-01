@@ -538,8 +538,8 @@ fn build_update_banner(core: &Core) -> Option<Node> {
                 Node::leaf(
                     "toasts:update-banner:apply",
                     Widget::ActionButton {
-                        label: if restarting { tr("Restarting…") } else { tr("Save and update") }.into_owned(),
-                        icon: None,
+                        label: tr("Save and update").into_owned(),
+                        icon: Some(if restarting { "spinner.svg" } else { "refresh.svg" }.into()),
                         shortcut: None,
                         kind: ButtonKind::Gold,
                         disabled: restarting,
@@ -614,7 +614,9 @@ fn build_update_banner(core: &Core) -> Option<Node> {
             ],
         )),
         UpdateStatus::Downloading { version, received, total } => {
-            let label = if *total > 0 {
+            let label = if *total > 0 && *received >= *total {
+                tr("Verifying update…").into_owned()
+            } else if *total > 0 {
                 let pct = (*received * 100 / *total).min(100).to_string();
                 trf("Downloading MiRef {version} ({pct}%)…", &[("version", version), ("pct", &pct)])
             } else {
@@ -1178,6 +1180,11 @@ mod tests {
             vec![Effect::OpenUrl("https://github.com/waynedevvn/MiRef/releases/tag/v0.2.0-beta.21".into())]
         );
         assert!(core.dialog.is_none());
+        assert!(matches!(
+            &build(&core).unwrap().find("toasts:update-banner:apply").unwrap().widget,
+            Widget::ActionButton { label, icon, disabled: false, .. }
+                if label == "Save and update" && icon.as_deref() == Some("refresh.svg")
+        ));
         assert_eq!(
             handle(&mut core, "toasts:update-banner:apply", Value::Click),
             vec![Effect::ApplyUpdate, Effect::View]
@@ -1186,12 +1193,23 @@ mod tests {
         assert!(core.apply_update_status(ready).is_empty());
         assert!(matches!(
             &build(&core).unwrap().find("toasts:update-banner:apply").unwrap().widget,
-            Widget::ActionButton { label, disabled: true, .. } if label == "Restarting…"
+            Widget::ActionButton { label, icon, disabled: true, .. }
+                if label == "Save and update" && icon.as_deref() == Some("spinner.svg")
         ));
         let failed = UpdateStatus::Failed("Updater exited".into());
         let effects = core.dispatch(crate::Event::UpdateStatus(failed.clone()), &Default::default());
         assert!(effects.contains(&Effect::Error("Updater exited".into())));
         assert_eq!(core.settings.update_status(), &failed);
+        // Downloading at 100% shows "Verifying update…" in the banner badge.
+        core.settings.set_update_status(UpdateStatus::Downloading {
+            version: "0.2.0-beta.21".into(),
+            received: 1000,
+            total: 1000,
+        });
+        assert!(matches!(
+            &build(&core).unwrap().find("toasts:update-banner:badge").unwrap().widget,
+            Widget::Badge { label, .. } if label == "Verifying update…"
+        ));
     }
 
     #[test]

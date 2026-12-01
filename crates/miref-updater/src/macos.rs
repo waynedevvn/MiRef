@@ -497,9 +497,64 @@ pub fn run() -> Result<()> {
         !args.target.starts_with(&stage) && !stage.starts_with(&args.target),
         "overlapping stage and installation"
     );
+    let from = bundle_version(&args.target);
     let outcome = run_validated(&args, &stage, &staged_app);
     let _ = fs::remove_dir_all(&stage);
+    log_outcome(&from, &args.version, &outcome);
     outcome
+}
+
+/// Read `CFBundleShortVersionString` from a bundle's `Info.plist`, falling back to `"?"`.
+fn bundle_version(bundle: &Path) -> String {
+    plist(bundle, "CFBundleShortVersionString").unwrap_or_else(|_| "?".into())
+}
+
+/// One log line per update attempt: `<utc time> <from> -> <to> <success | rolled back | failed>[: error chain]`.
+fn outcome_line(now: u64, from: &str, to: &str, outcome: &Result<()>) -> String {
+    let (days, secs) = ((now / 86_400) as i64, now % 86_400);
+    // Civil-from-days (Howard Hinnant), UTC.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let stamp = format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    );
+    let result = match outcome {
+        Ok(()) => "success".to_string(),
+        Err(error) => {
+            let chain = format!("{error:#}").replace('\n', " ");
+            let kind = if chain.contains("update rolled back") { "rolled back" } else { "failed" };
+            format!("{kind}: {chain}")
+        }
+    };
+    format!("{stamp} {from} -> {to} {result}")
+}
+
+/// Append the outcome to `~/Library/Logs/MiRef/updater.log`; logging never affects the update.
+fn log_outcome(from: &str, to: &str, outcome: &Result<()>) {
+    let _ = (|| -> std::io::Result<()> {
+        let home = std::env::var_os("HOME").ok_or_else(|| std::io::Error::other("no HOME"))?;
+        let dir = PathBuf::from(home).join("Library/Logs/MiRef");
+        fs::create_dir_all(&dir)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.join("updater.log"))?;
+        writeln!(file, "{}", outcome_line(now, from, to, outcome))
+    })();
 }
 
 fn run_validated(args: &Args, stage: &Path, staged_app: &Path) -> Result<()> {
@@ -598,6 +653,31 @@ fn run_validated(args: &Args, stage: &Path, staged_app: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn outcome_line_names_versions_and_rollback() {
+        // 2026-11-30T12:34:56Z
+        let now = 1_796_042_096;
+        assert_eq!(
+            outcome_line(now, "0.9.20", "0.9.25", &Ok(())),
+            "2026-11-30T12:34:56Z 0.9.20 -> 0.9.25 success"
+        );
+        let rolled: Result<()> = Err(anyhow::anyhow!("did not confirm").context("update rolled back"));
+        assert_eq!(
+            outcome_line(now, "a", "b", &rolled),
+            "2026-11-30T12:34:56Z a -> b rolled back: update rolled back: did not confirm"
+        );
+        let failed: Result<()> = Err(anyhow::anyhow!("not writable"));
+        assert!(outcome_line(now, "a", "b", &failed).ends_with("failed: not writable"));
+    }
+
+    #[test]
+    fn bundle_version_reads_plist_or_falls_back() {
+        let d = stage();
+        let app = fake_bundle(d.path(), EXPECTED_BUNDLE);
+        assert_eq!(bundle_version(&app), "1.2.3");
+        assert_eq!(bundle_version(&d.path().join("missing.app")), "?");
+    }
+
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;

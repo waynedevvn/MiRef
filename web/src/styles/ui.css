@@ -455,6 +455,44 @@
   cursor: default;
 }
 
+/* Grip on the left edge of a floating bar: fixed slot, drag to move, double-click to reset. */
+.miref-drag-handle {
+  pointer-events: auto;
+  width: 16px;
+  height: var(--ctl-h);
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  flex: none;
+  touch-action: none;
+}
+
+.miref-drag-handle:hover {
+  background: var(--island-raised);
+  color: var(--ink-strong);
+}
+
+.miref-drag-handle:active {
+  cursor: grabbing;
+}
+
+.miref-drag-handle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* Touch: the grip gets a finger-sized hit target like its neighbours. */
+.miref-panels[data-touch="true"] .miref-drag-handle {
+  min-width: 28px;
+  min-height: 44px;
+}
+
 /* Toolbar line trigger: live stroke preview + current width + arrow glyph. */
 .miref-stroke-btn {
   pointer-events: auto;
@@ -485,11 +523,19 @@
   font-size: var(--text-sm);
   font-weight: 500;
   color: var(--ink-strong);
+  /* Fixed slot (theme::STROKE_VALUE_W) with tabular digits: a new width never resizes the bar. */
+  display: inline-block;
+  min-width: 48px;
+  font-variant-numeric: tabular-nums;
 }
 
 .miref-stroke-btn-arrow {
   font-size: var(--text-xs);
   color: var(--muted);
+  /* Fixed slot (theme::STROKE_ARROW_W), kept while the line has no arrow ends. */
+  display: inline-block;
+  min-width: 14px;
+  text-align: center;
 }
 
 .miref-stroke-btn:focus-visible,

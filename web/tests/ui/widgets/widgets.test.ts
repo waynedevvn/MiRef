@@ -482,6 +482,75 @@ describe('edit panel widgets (E10)', { timeout: 20000 }, () => {
     expect(await page.locator('[data-node-id="sel:draw-mode"] [data-option-value="pen"]').getAttribute('aria-label')).toBe('Pen');
   });
 
+  it('the line trigger keeps one width across values and arrow ends', async () => {
+    const trigger = (text: string, arrow: string) => leaf('sel:line:trigger', {
+      type: 'strokeButton', label: 'Line style', text, width: 4, length: 40,
+      paths: [[[8, 16], [32, 16]]], dots: [], height: 32, color: '#2458d3', arrow, selected: false, disabled: false,
+    });
+    const widthOf = async (text: string, arrow: string) => {
+      await mount({ selection: leaf('selection', { type: 'row', gap: 8 }, [trigger(text, arrow)]) });
+      return page.evaluate(() => document.querySelector('[data-node-id="sel:line:trigger"]')!.getBoundingClientRect().width);
+    };
+    const base = await widthOf('1 pt', '\u00a0');
+    expect(await widthOf('100 pt', '\u00a0')).toBe(base);
+    expect(await widthOf('4 pt', '→')).toBe(base);
+    expect(await widthOf('4 pt', '↔')).toBe(base);
+  });
+
+  it('the grip reports bar position + pointer delta, resets on double-click and stops canvas presses', async () => {
+    const tree = leaf('selection', { type: 'row', gap: 8 }, [
+      leaf('sel:bar-grip', { type: 'dragHandle', tooltip: 'Drag to move' }),
+    ]);
+    await mount({ selection: tree });
+    expect(await page.locator('[data-node-id="sel:bar-grip"]').getAttribute('aria-label')).toBe('Drag to move');
+    await page.evaluate(() => {
+      (window as any).__canvasDown = 0;
+      document.body.addEventListener('pointerdown', () => { (window as any).__canvasDown += 1; });
+    });
+    const slot = (await page.locator('[data-panel="selection"]').boundingBox())!;
+    const grip = (await page.locator('[data-node-id="sel:bar-grip"]').boundingBox())!;
+    const [gx, gy] = [grip.x + grip.width / 2, grip.y + grip.height / 2];
+    await page.mouse.move(gx, gy);
+    await page.mouse.down();
+    await page.mouse.move(gx + 40, gy + 30);
+    await page.mouse.up();
+    expect((await uiCalls()).at(-1)).toEqual({
+      panel: 'selection', id: 'sel:bar-grip', value: [Math.round(slot.x + 40) - 0, Math.round(slot.y + 30) - 0],
+    });
+    await page.locator('[data-node-id="sel:bar-grip"]').dblclick();
+    expect((await uiCalls()).at(-1)).toEqual({ panel: 'selection', id: 'sel:bar-grip', value: { type: 'doubleClick' } });
+    expect(await page.evaluate(() => (window as any).__canvasDown), 'grip presses stop at the bar').toBe(0);
+  });
+
+  it('an abandoned grip drag (Escape, lost capture) stops moving the bar', async () => {
+    const tree = leaf('selection', { type: 'row', gap: 8 }, [
+      leaf('sel:bar-grip', { type: 'dragHandle', tooltip: 'Drag to move' }),
+    ]);
+    await mount({ selection: tree });
+    const grip = (await page.locator('[data-node-id="sel:bar-grip"]').boundingBox())!;
+    const [gx, gy] = [grip.x + grip.width / 2, grip.y + grip.height / 2];
+    await page.mouse.move(gx, gy);
+    await page.mouse.down();
+    await page.mouse.move(gx + 20, gy + 10);
+    const before = (await uiCalls()).length;
+    expect(before).toBeGreaterThan(0);
+    await page.keyboard.press('Escape');
+    await page.mouse.move(gx + 60, gy + 30);
+    expect((await uiCalls()).length, 'Escape ends the drag').toBe(before);
+    await page.mouse.up();
+    // Capture lost without pointerup: the next move must not drag.
+    await page.mouse.down();
+    await page.mouse.move(gx + 20, gy + 10);
+    const mid = (await uiCalls()).length;
+    await page.locator('[data-node-id="sel:bar-grip"]').evaluate((el) => {
+      const id = 1;
+      if (el.hasPointerCapture(id)) el.releasePointerCapture(id);
+    });
+    await page.mouse.move(gx + 80, gy + 40);
+    expect((await uiCalls()).length, 'lost capture ends the drag').toBe(mid);
+    await page.mouse.up();
+  });
+
   it('line rows show a name, right-aligned value and fixed check column', async () => {
     const row = (
       id: string, label: string, text: string, value: string, width: number, selected: boolean,

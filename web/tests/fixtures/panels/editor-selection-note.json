@@ -2,17 +2,14 @@
   "id": "selection",
   "widget": {
     "type": "row",
-    "gap": 3.0
+    "gap": 8.0
   },
   "children": [
     {
-      "id": "sel:switch-type",
+      "id": "sel:bar-grip",
       "widget": {
-        "type": "iconButton",
-        "icon": "switch-type.svg",
-        "tooltip": "Switch type",
-        "selected": false,
-        "disabled": false
+        "type": "dragHandle",
+        "tooltip": "Drag to move"
       },
       "children": []
     },
@@ -23,14 +20,11 @@
         "trigger": {
           "id": "sel:color:text:trigger",
           "widget": {
-            "type": "button",
-            "label": "#241e12",
-            "icon": null,
-            "shortcut": null,
+            "type": "swatchButton",
+            "label": "Text colour",
+            "swatch": "#241e12",
             "selected": false,
-            "disabled": false,
-            "danger": false,
-            "swatch": "#241e12"
+            "disabled": false
           },
           "children": []
         },
@@ -190,14 +184,11 @@
         "trigger": {
           "id": "sel:color:box:trigger",
           "widget": {
-            "type": "button",
-            "label": "#ebd89c",
-            "icon": null,
-            "shortcut": null,
+            "type": "swatchButton",
+            "label": "Box fill",
+            "swatch": "#ebd89c",
             "selected": false,
-            "disabled": false,
-            "danger": false,
-            "swatch": "#ebd89c"
+            "disabled": false
           },
           "children": []
         },
@@ -604,7 +595,8 @@
                     "icon": "text-align-justify.svg"
                   }
                 ],
-                "value": "0"
+                "value": "0",
+                "showLabel": true
               },
               "children": []
             },
@@ -653,18 +645,6 @@
       "id": "sel:divider",
       "widget": {
         "type": "divider"
-      },
-      "children": []
-    },
-    {
-      "id": "sel:done",
-      "widget": {
-        "type": "actionButton",
-        "label": "Done",
-        "icon": "check.svg",
-        "shortcut": null,
-        "kind": "gold",
-        "disabled": false
       },
       "children": []
     },

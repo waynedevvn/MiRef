@@ -693,3 +693,56 @@ test('connector: empty start/end creates nothing, endpoints clip to shape outlin
     return ids.has(idA) && ids.has(idB) && ids.has(connItem.id);
   }, { message: 'one undo restores both A and the connector' }).toBe(true);
 });
+
+// ---------------------------------------------------------------- Beta 27: steady floating bars + grip drag
+
+test('floating bars: the tool bar keeps its width across Pen/Sketch/Highlighter; the selection grip moves the bar and nothing on the canvas', async ({ page, editHost, baseURL }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openLive(page, editHost.link, baseURL!);
+  const bar = page.locator('[data-panel="selection"]').first();
+  await pickDraw(page, 'pen');
+  await expect(bar).toBeVisible();
+  const widths: number[] = [];
+  for (const mode of ['pen', 'sketch', 'highlighter'] as const) {
+    if (mode !== 'pen') await pickDraw(page, mode);
+    await frames(page);
+    widths.push(Math.round((await bar.boundingBox())!.width));
+  }
+  expect(new Set(widths).size, `tool bar width per draw mode ${widths}`).toBe(1);
+
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('v');
+  await expect.poll(async () => (await imageRects(page)).length, { timeout: 30000 }).toBeGreaterThan(0);
+  const t = (await imageRects(page)).reduce((a, b) => (b.w * b.h > a.w * a.h ? b : a));
+  await page.mouse.click(t.x + t.w / 2, t.y + t.h / 2);
+  await expect.poll(() => selection(page)).not.toBeNull();
+  const grip = node(page, 'sel:bar-grip');
+  await expect(grip).toBeVisible();
+  const itemsBefore = JSON.stringify(await hostItems(editHost));
+  const selBefore = await selection(page);
+  const b0 = (await bar.boundingBox())!;
+  const g = (await grip.boundingBox())!;
+  const from = { x: g.x + g.width / 2, y: g.y + g.height / 2 };
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move(from.x - 120, from.y + 90, { steps: 8 });
+  await page.mouse.up();
+  await frames(page);
+  const b1 = (await bar.boundingBox())!;
+  // x is clamped to the viewport margin (the bar is wider than the room to its left); y follows the drag.
+  expect(Math.abs(b1.y - (b0.y + 90)) < 3 && b1.x >= 0 && b1.x <= b0.x, `bar moved by the drag: ${JSON.stringify(b0)} -> ${JSON.stringify(b1)}`).toBe(true);
+  expect(b1.width).toBeCloseTo(b0.width, 0);
+  expect(await selection(page), 'selection frame did not move').toEqual(selBefore);
+  expect(JSON.stringify(await hostItems(editHost)), 'no item moved').toBe(itemsBefore);
+  await shot(page, 'bar-dragged');
+  // Dragging far off-screen is clamped inside the viewport.
+  const g2 = (await grip.boundingBox())!;
+  await page.mouse.move(g2.x + g2.width / 2, g2.y + g2.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(-500, -500, { steps: 6 });
+  await page.mouse.up();
+  await frames(page);
+  const b2 = (await bar.boundingBox())!;
+  expect(b2.x).toBeGreaterThanOrEqual(-1);
+  expect(b2.y).toBeGreaterThanOrEqual(-1);
+});

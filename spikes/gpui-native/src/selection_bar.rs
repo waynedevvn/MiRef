@@ -10,9 +10,11 @@ const BAR_EST_H: f32 = 40.;
 
 /// Measured toolbar dimensions for placement around the selected item.
 pub struct SelectionUi {
-    bar_size: Rc<Cell<[f32; 2]>>,
+    pub(super) bar_size: Rc<Cell<[f32; 2]>>,
     pub(super) adjust_trigger_x: Rc<Cell<Option<f32>>>,
     pub(super) bar_x: f32,
+    /// Top of the bar as last placed (the grip's drag starts from `[bar_x, bar_y]`).
+    pub(super) bar_y: f32,
     last_key: Option<String>,
 }
 
@@ -22,6 +24,7 @@ impl Default for SelectionUi {
             bar_size: Rc::new(Cell::new([BAR_EST_W, BAR_EST_H])),
             adjust_trigger_x: Rc::new(Cell::new(None)),
             bar_x: 0.,
+            bar_y: 0.,
             last_key: None,
         }
     }
@@ -66,6 +69,7 @@ impl Studio {
             return Vec::new();
         };
         self.selection_ui.bar_x = pos[0];
+        self.selection_ui.bar_y = pos[1];
         let bar = [pos[0], pos[1], measured[0], measured[1]];
         let mut adjust_layout = None;
         // One rule for every popover opened from this bar (see `selection::popover_side`).
@@ -116,7 +120,18 @@ impl Studio {
                     selection::PopoverSide::Below => Anchor::TopLeft,
                 }
             }
-            None => Anchor::TopLeft,
+            None => {
+                // Tool Options Bar: no item to avoid; flip above when the bar was dragged near the bottom.
+                let open_id = self.core.open_popover().map(str::to_owned);
+                let size = selection::popover_size_estimate(open_id.as_deref());
+                let below = self.size[1] - (bar[1] + bar[3] + theme::SPACE_6);
+                let above = bar[1] - strip_offset;
+                if open_id.is_some() && below < size[1] && above > below {
+                    Anchor::BottomLeft
+                } else {
+                    Anchor::TopLeft
+                }
+            }
         };
         let content = ui_view::render_anchored(self, &node, Panel::Selection, anchor, window, cx);
         let size_cell = self.selection_ui.bar_size.clone();
@@ -141,7 +156,10 @@ impl Studio {
         // While the bar is not pushed against an edge, centre it by layout around the selection's
         // centre: its new width is laid out in the same frame, so a selection change that makes it
         // wider or narrower no longer shows one frame at the old width's x (a jump, 26/11).
-        let clamped = pos[0] <= area[0] + 0.5 || pos[0] + measured[0] >= area[0] + area[2] - 0.5;
+        let moved = self.core.bar_moved(ref_core::bars::selection_panel_kind(&self.core));
+        let clamped = moved
+            || pos[0] <= area[0] + 0.5
+            || pos[0] + measured[0] >= area[0] + area[2] - 0.5;
         let centre = pos[0] + measured[0] / 2.;
         let half = (centre - area[0]).min(area[0] + area[2] - centre).max(0.);
         let bar_el = div()

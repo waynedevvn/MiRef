@@ -2,13 +2,13 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#16171a">
   <meta name="description" content="MiRef is a reference board for artists on Mac and Windows. Collect images, GIFs and videos on one canvas and share it live with your team.">
   <title>MiRef: a reference board for artists</title>
   <link rel="icon" type="image/svg+xml" href="/assets/miref-mark.svg?v=beta2">
   <script>try{if(localStorage.getItem("miref:site-theme")==="light")document.documentElement.dataset.theme="light"}catch(e){}</script>
-  <link rel="stylesheet" href="/styles.css?v=beta16">
+  <link rel="stylesheet" href="/styles.css?v=beta24">
 </head>
 <body>
   <svg width="0" height="0" class="svg-defs" aria-hidden="true" focusable="false">
@@ -22,11 +22,15 @@
     </defs>
   </svg>
 
+  <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header">
     <a class="brand" href="/" aria-label="MiRef home">
       <img class="for-dark" src="/assets/miref-wordmark.svg?v=beta2" alt="" width="122" height="36">
       <img class="for-light" src="/assets/miref-wordmark-light.svg?v=beta2" alt="" width="122" height="36">
     </a>
+    <a class="header-cta button button-primary" href="#release">Download</a>
+    <button class="menu-toggle" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="header-panel"><span class="menu-icon" aria-hidden="true"></span></button>
+    <div class="header-panel" id="header-panel">
     <nav aria-label="Primary navigation">
       <a href="#features">Tools</a>
       <a href="#together">Share</a>
@@ -39,9 +43,10 @@
       <button class="theme-switch__option" type="button" role="radio" aria-checked="true" data-value="dark">Dark</button>
       <button class="theme-switch__option" type="button" role="radio" aria-checked="false" data-value="light">Light</button>
     </div>
+    </div>
   </header>
 
-  <main>
+  <main id="main" tabindex="-1">
     <section id="hero" class="hero" aria-labelledby="hero-title">
       <div class="sheet" data-board tabindex="-1" role="group" aria-label="Editable example board" aria-describedby="board-hint">
         <div class="board-stage" data-stage>
@@ -54,10 +59,11 @@
             </div>
             <div class="action-item board-item" data-item="downloads" data-label="Downloads">
               <div class="hero-actions" aria-label="Downloads">
-                <a id="windows-download" class="button button-primary" href="/releases/MiRef-0.1.0-build6-windows-x86_64.zip" download draggable="false">Download for Windows</a>
-                <a id="macos-download" class="button button-secondary" href="/releases/MiRef-0.1.0-build6-macos.dmg" download draggable="false">Download for macOS</a>
+                <a id="windows-download" class="button button-primary" href="https://dl.e18.us/miref/releases/MiRef-0.2.0-beta.23-windows-x86_64.zip" download draggable="false">Download for Windows</a>
+                <a id="macos-download" class="button button-secondary" href="https://dl.e18.us/miref/releases/MiRef-0.2.0-beta.23-macos.dmg" download draggable="false">Download for macOS</a>
               </div>
-              <p class="release-line"><span class="release-label">Latest release </span><strong id="hero-version">Checking availability…</strong></p>
+              <p class="mobile-share"><button class="text-button" type="button" data-mobile-share>On your phone? Send the link to your computer</button> <span data-mobile-share-status role="status" aria-live="polite"></span></p>
+              <p class="release-line"><span class="release-label">Latest release </span><strong id="hero-version">Checking availability…</strong>. <a class="guide-link" href="/guide">How to get started</a></p>
             </div>
           </div>
 
@@ -320,10 +326,10 @@
         <figure class="end-item end-photo" data-end style="--r:-4deg"><img src="/assets/study-landscape.svg?v=1" alt="" draggable="false"></figure>
         <div class="end-item end-get" data-end>
           <div class="hero-actions release-actions">
-            <a class="button button-primary" data-download="windows" href="/releases/MiRef-0.1.0-build6-windows-x86_64.zip" download draggable="false">Download for Windows</a>
-            <a class="button button-secondary" data-download="macos" href="/releases/MiRef-0.1.0-build6-macos.dmg" download draggable="false">Download for macOS</a>
+            <a class="button button-primary" data-download="windows" href="https://dl.e18.us/miref/releases/MiRef-0.2.0-beta.23-windows-x86_64.zip" download draggable="false">Download for Windows</a>
+            <a class="button button-secondary" data-download="macos" href="https://dl.e18.us/miref/releases/MiRef-0.2.0-beta.23-macos.dmg" download draggable="false">Download for macOS</a>
           </div>
-          <p class="release-licence">Free for personal and noncommercial use. Commercial use needs a <a href="#licence">licence</a>.</p>
+          <p class="release-licence">Free for personal, education and internal company use. Selling it needs a <a href="#licence">licence</a>. <a class="guide-link" href="/guide">How to get started</a>.</p>
           <p id="release-state" class="release-meta" aria-live="polite"><span id="changelog-list">Checking the latest release…</span></p>
         </div>
         <p class="end-item end-note" data-end style="--r:3deg">Mac and Windows</p>
@@ -335,45 +341,44 @@
     </section>
 
     <section id="licence" class="licence-section" aria-labelledby="licence-title">
-      <div class="section-head">
-        <h2 id="licence-title">Free for personal and noncommercial use</h2>
-        <p class="section-lede">MiRef is free for personal use with no anticipated commercial application, including study, hobby projects and personal research. Charities, schools and universities, public research organizations, public safety and health services, and government institutions can use it free, regardless of funding. Any other commercial use needs a commercial licence.</p>
-      </div>
-      <div class="licence-groups">
-        <div class="licence-group">
+      <h2 id="licence-title">Free unless you sell it</h2>
+      <div class="licence-board">
+        <div class="licence-note-card licence-free">
           <h3>Free</h3>
           <ul>
-            <li>Personal use with no anticipated commercial application</li>
-            <li>Study, hobby projects and personal research</li>
-            <li>Charities</li>
-            <li>Schools and universities</li>
-            <li>Public research organizations</li>
-            <li>Public safety and health services</li>
-            <li>Government institutions</li>
-            <li>Any use by these institutions, regardless of funding</li>
+            <li>Personal use, study and hobby projects</li>
+            <li>Schools, universities and public research</li>
+            <li>Charities, public health and government</li>
+            <li>Internal tools and forks inside your company</li>
           </ul>
         </div>
-        <div class="licence-group">
-          <h3>Commercial licence</h3>
+        <div class="licence-note-card licence-paid">
+          <h3>Needs a commercial licence</h3>
           <ul>
             <li>Selling MiRef or anything built from it</li>
-            <li>A paid service</li>
-            <li>Commercial research or product development</li>
-            <li>Any other commercial use, including use inside a company</li>
+            <li>Giving a build to people outside your company</li>
+            <li>Hosting it as a service for others</li>
           </ul>
+          <a class="button button-primary" href="/licence">Request a licence</a>
         </div>
       </div>
-      <p class="licence-note">MiRef's source is available under the PolyForm Noncommercial License 1.0.0. Anything built from it and published, in an app store, on a website or as a download, must show “Based on MiRef by Wayne” with a link to the source where users can see it, and use its own name and logo.</p>
-      <div class="licence-actions">
-        <a href="https://github.com/waynedevvn/MiRef/blob/main/LICENSE" rel="noopener">Read the licence</a>
-        <a href="https://github.com/waynedevvn/MiRef" rel="noopener">Source code</a>
-        <a class="button button-primary" href="/licence">Request a commercial licence</a>
-      </div>
+      <p class="licence-fine">You can use MiRef under the <a href="https://github.com/waynedevvn/MiRef/blob/main/LICENSE" rel="noopener">PolyForm Noncommercial License 1.0.0</a> or the <a href="https://github.com/waynedevvn/MiRef/blob/main/LICENSE-INTERNAL-USE" rel="noopener">PolyForm Internal Use License 1.0.0</a>. A published build must show “Based on MiRef by Wayne” with a link to the source, and use its own name and logo.</p>
+      <p class="licence-links"><a href="https://github.com/waynedevvn/MiRef/blob/main/LICENSE" rel="noopener">Read the licence</a> <a href="https://github.com/waynedevvn/MiRef" rel="noopener">Source code</a></p>
     </section>
   </main>
 
-  <footer class="site-footer"><span>MiRef by Eighteen Studio</span><span class="footer-licence"><a href="https://github.com/waynedevvn/MiRef" rel="noopener">Source on GitHub, free for personal and noncommercial use</a> <a href="/licence">Commercial licence</a></span><a href="#hero">Back to the board</a></footer>
+  <footer class="site-footer">
+    <span class="footer-brand"><img src="/assets/miref-mark.svg" alt="" width="22" height="22"><span>MiRef by Eighteen Studio</span><span class="footer-copy">© 2026 Wayne</span></span>
+    <nav class="footer-links" aria-label="Footer">
+      <a href="https://github.com/waynedevvn/MiRef" rel="noopener">Source</a>
+      <a href="#licence">Licence</a>
+      <a href="/licence">Commercial licence</a>
+      <a href="/privacy">Privacy</a>
+      <a href="/guide">Guide</a>
+    </nav>
+  </footer>
   <script src="/theme-switch.js?v=beta1" defer></script>
-  <script src="/app.js?v=beta15" defer></script>
+  <script src="/header.js?v=beta2" defer></script>
+  <script src="/app.js?v=beta17" defer></script>
 </body>
 </html>

@@ -482,6 +482,9 @@ impl WindowHost {
                     view.update(cx, |studio, cx| studio.refresh_native_menus(window, cx));
                 }
             } else {
+                if let Some((_, view)) = &host.mounted {
+                    view.update(cx, |studio, _| studio.shell_ui.dragging_bar = None);
+                }
                 #[cfg(target_os = "linux")]
                 tab_move::local_capture_lost(host.id, cx);
             }

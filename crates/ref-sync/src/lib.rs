@@ -56,6 +56,8 @@ pub const MAX_WEB_SERVES: usize = 2;
 /// Most keeper blob streams (uploads + downloads) running at once, as many as the keeper serves per connection.
 /// Pages too: 2 left a first open's images ~2 s later than 4 (keeper Q2 step 2, 50 images).
 pub const MAX_KEEPER_BLOBS: usize = 8;
+/// Largest ephemeral live-edit payload carried inside `Ctrl::PresenceLive`.
+pub const MAX_LIVE_PRESENCE_BYTES: usize = 64 * 1024;
 
 const LINK_PREFIX: &str = "miref://board/";
 
@@ -139,7 +141,7 @@ pub struct WebConfig {
     pub serve: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Presence {
     pub user: UserInfo,
     /// canvas (world) coordinates
@@ -149,6 +151,10 @@ pub struct Presence {
     pub selection: Vec<String>,
     /// x, y, w, h in canvas coordinates
     pub viewport: [f64; 4],
+    /// Optional versioned ephemeral live-edit payload (empty when idle).
+    /// Travels in `Ctrl::PresenceLive` (index 9) only to peers that advertised
+    /// `CAP_PRESENCE_LIVE`; v1 `Ctrl::Presence` (index 4) never carries it.
+    pub live: Vec<u8>,
 }
 
 /// One image entry known to the board keeper, for download or upload.

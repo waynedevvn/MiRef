@@ -219,6 +219,53 @@ describe('E11 PanelHost anchors, synchronous effects, uiKey, focusUi & keepTextF
     expect(standalone.focusedInputId).toBe('properties:name');
   });
 
+  it('the selection bar grip moves the bar, clamps it inside the window and resets on double-click', async () => {
+    const selection = loadFixture('editor-selection-image');
+    await page.evaluate(
+      ([tree]) => {
+        const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+        api.mount({
+          panels: { selection: tree },
+          overlays: [{ cursor: 'default', selectionBox: [500, 420, 200, 120], topLabelLift: 24, contextMenuAt: null, parts: [] }],
+          touch: false,
+        });
+      },
+      [selection] as const,
+    );
+    const frame = () => page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+    await frame();
+    const bar = page.locator('[data-panel="selection"]');
+    const home = (await bar.boundingBox())!;
+    const grip = (await page.locator('[data-node-id="sel:bar-grip"]').boundingBox())!;
+    const [gx, gy] = [grip.x + grip.width / 2, grip.y + grip.height / 2];
+    await page.mouse.move(gx, gy);
+    await page.mouse.down();
+    await page.mouse.move(gx - 120, gy + 60);
+    await frame();
+    const moved = (await bar.boundingBox())!;
+    expect(Math.abs(moved.x - (home.x - 120))).toBeLessThanOrEqual(1);
+    expect(Math.abs(moved.y - (home.y + 60))).toBeLessThanOrEqual(1);
+    await page.mouse.move(gx + 90000, gy + 90000);
+    await frame();
+    await page.mouse.up();
+    const far = (await bar.boundingBox())!;
+    expect(far.x + far.width).toBeLessThanOrEqual(1280);
+    expect(far.y + far.height).toBeLessThanOrEqual(800);
+    // A moved bar stays put when the item moves, until reset.
+    await page.evaluate(() => {
+      (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest.setAnchors({
+        selectionBox: [100, 100, 200, 120], topLabelLift: 0, contextMenuAt: null,
+      });
+    });
+    await frame();
+    expect(await bar.boundingBox()).toEqual(far);
+    await page.locator('[data-node-id="sel:bar-grip"]').dblclick();
+    await frame();
+    const reset = (await bar.boundingBox())!;
+    expect(reset.x).not.toBe(far.x);
+    expect(reset.y).toBeLessThan(far.y);
+  });
+
   it('keeps text-sink focus and selection when clicking formatting buttons in the selection bar (Finding 12)', async () => {
     const selNote = loadFixture('editor-selection-note');
     await page.evaluate(

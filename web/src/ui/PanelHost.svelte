@@ -177,7 +177,36 @@
     onEffects(drained);
   }
 
+  /** Where the user dragged each floating bar to (viewport px, top-left). Absent = the default place. */
+  let barPlaces = $state<{ selection?: [number, number]; toolOptions?: [number, number] }>({});
+  let barKindNow: 'selection' | 'toolOptions' = 'toolOptions';
+
+  /** The grip's events also update the place this host draws the bar at (the core keeps its own copy). */
+  function trackBarPlace(value: UiValue): void {
+    if (value && typeof value === 'object' && !Array.isArray(value) && value.type === 'doubleClick') {
+      barPlaces = { ...barPlaces, [barKindNow]: undefined };
+    } else if (Array.isArray(value) && value.every(Number.isFinite)) {
+      barPlaces = { ...barPlaces, [barKindNow]: [value[0], value[1]] };
+    }
+  }
+
+  /** Keep a dragged point inside the window so an overshooting pointer never stores an off-screen place. */
+  function clampBarPoint(value: UiValue): UiValue {
+    if (!Array.isArray(value) || !value.every(Number.isFinite)) return value;
+    const [barW, barH] = selectionSize;
+    const minLeft = safeInsets.left + POPOVER_MARGIN;
+    const minTop = safeInsets.top + POPOVER_MARGIN;
+    return [
+      clamp(value[0], minLeft, Math.max(minLeft, viewportWidth - safeInsets.right - POPOVER_MARGIN - barW)),
+      clamp(value[1], minTop, Math.max(minTop, viewportHeight - safeInsets.bottom - POPOVER_MARGIN - barH)),
+    ];
+  }
+
   function emitUi(panel: string, id: string, value: UiValue): void {
+    if (panel === 'selection' && id === 'sel:bar-grip') {
+      value = clampBarPoint(value);
+      trackBarPlace(value);
+    }
     const controller = activeInput;
     if (controller) {
       controller.ui(panel, id, value);
@@ -656,6 +685,7 @@
     void viewportHeight;
     void vvOffsetTop;
     void vvOffsetLeft;
+    void selectionPos;
     measureSafeInsets();
     queueMicrotask(() => repositionPopovers());
     const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(() => repositionPopovers()) : 0;
@@ -665,7 +695,26 @@
   });
 
   // Desktop/tablet selection toolbar position from E5 overlay anchors (`selectionBox`, `topLabelLift`).
+  const barKind = $derived<'selection' | 'toolOptions'>(resolvedAnchors?.selectionBox ? 'selection' : 'toolOptions');
+  $effect.pre(() => {
+    barKindNow = barKind;
+  });
+
   const selectionPos = $derived.by(() => {
+    const home = selectionHome;
+    const moved = barPlaces[barKind];
+    if (!moved) return home;
+    // A moved bar stays where the user put it, clamped inside the window (also after a resize).
+    const [barW, barH] = selectionSize;
+    const minLeft = safeInsets.left + POPOVER_MARGIN;
+    const minTop = safeInsets.top + POPOVER_MARGIN;
+    return {
+      left: Math.round(clamp(moved[0], minLeft, Math.max(minLeft, viewportWidth - safeInsets.right - POPOVER_MARGIN - barW))),
+      top: Math.round(clamp(moved[1], minTop, Math.max(minTop, viewportHeight - safeInsets.bottom - POPOVER_MARGIN - barH))),
+    };
+  });
+
+  const selectionHome = $derived.by(() => {
     const [barW, barH] = selectionSize;
     const minLeft = safeInsets.left + PANEL_MARGIN;
     const maxLeft = Math.max(minLeft, viewportWidth - safeInsets.right - PANEL_MARGIN - barW);

@@ -281,10 +281,10 @@ pub fn selection_anchor(core: &Core) -> Option<([f32; 4], f32)> {
         return None;
     }
     let board = core.board.as_ref()?;
-    let items: Vec<&BoardNode> = core
+    let items: Vec<std::borrow::Cow<'_, BoardNode>> = core
         .selection
         .iter()
-        .filter_map(|id| board.get(id))
+        .filter_map(|id| core.render_item_by_id(id))
         .filter(|i| core.modes().shows(i))
         .collect();
     if items.is_empty() {
@@ -297,8 +297,15 @@ pub fn selection_anchor(core: &Core) -> Option<([f32; 4], f32)> {
     let right = boxes.iter().map(|b| b[0] + b[2]).fold(f32::NEG_INFINITY, f32::max);
     let bottom = boxes.iter().map(|b| b[1] + b[3]).fold(f32::NEG_INFINITY, f32::max);
     let sel_box = core.multi_selection_box().unwrap_or([left, top, right - left, bottom - top]);
-    let visible: Vec<&BoardNode> = board.items().into_iter().filter(|i| core.modes().shows(i)).collect();
-    let lift = top_label_lift(&visible, &items, sel_box, cam);
+    let visible_owned: Vec<std::borrow::Cow<'_, BoardNode>> = board
+        .items()
+        .into_iter()
+        .filter(|i| core.modes().shows(i))
+        .map(|i| core.render_item(i))
+        .collect();
+    let visible: Vec<&BoardNode> = visible_owned.iter().map(|n| n.as_ref()).collect();
+    let item_refs: Vec<&BoardNode> = items.iter().map(|n| n.as_ref()).collect();
+    let lift = top_label_lift(&visible, &item_refs, sel_box, cam);
     Some((sel_box, lift))
 }
 
@@ -331,13 +338,16 @@ pub fn toolbar_position_with_top_offset(
         (window_size[0] - margin * 2.).max(48.),
         (window_size[1] - top_clear - bottom_clear).max(40.),
     ];
+    let bounds = crate::bars::bounds(window_size, extra_top);
     if let Some((sel_box, lift)) = selection_anchor(core) {
-        return Some((place(sel_box, lift, bar_size, area), area));
+        let at = crate::bars::place(core, crate::bars::BarKind::Selection, place(sel_box, lift, bar_size, area), bar_size, bounds);
+        return Some((at, area));
     }
     if core.selection.is_empty() && build(core).is_some() {
         let left = ((window_size[0] - bar_size[0]) * 0.5)
             .clamp(area[0], (area[0] + area[2] - bar_size[0]).max(area[0]));
-        return Some(([left, top_clear], area));
+        let at = crate::bars::place(core, crate::bars::BarKind::ToolOptions, [left, top_clear], bar_size, bounds);
+        return Some((at, area));
     }
     None
 }
@@ -353,8 +363,13 @@ pub fn screen_box(item: &BoardNode, camera: Camera) -> [f32; 4] {
 
 /// Build the selection toolbar tree, or `None` when not exactly one item is selected or while dragging.
 pub fn build(core: &Core) -> Option<Node> {
-    let tree = build_bar(core)?;
-    if !core.compact || core.crop_mode {
+    let mut tree = build_bar(core)?;
+    if !core.compact {
+        // One grip on every floating bar (phone style bars are sheets, not floating).
+        tree.children.insert(0, crate::bars::grip(crate::bars::GRIP_ID));
+        return Some(tree);
+    }
+    if core.crop_mode {
         return Some(tree);
     }
     Some(lead_with_done(tree))
@@ -481,6 +496,10 @@ pub fn handle_key(core: &mut Core, id: &str, chord: &keys::Chord, text: String) 
 /// Apply a user interaction from the selection toolbar (or Tool Options Bar) to the selected item(s),
 /// active tool defaults, or popover state.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    if id == crate::bars::GRIP_ID {
+        let kind = crate::bars::selection_panel_kind(core);
+        return crate::bars::handle_grip(core, kind, value);
+    }
     if core.selection.is_empty() {
         if id == "sel:done" && matches!(value, Value::Click) {
             close_popover(core);
@@ -1978,7 +1997,8 @@ fn arrow_glyph(heads: Option<(LineEnd, LineEnd)>) -> &'static str {
         (true, true) => "↔",
         (true, false) => "←",
         (false, true) => "→",
-        (false, false) => "",
+        // A no-break space keeps the trigger's arrow slot so the bar never resizes when arrows toggle.
+        (false, false) => "\u{a0}",
     }
 }
 
@@ -3578,6 +3598,133 @@ mod tests {
         core.dispatch(Event::Ui(Panel::Selection, id.into(), value), &state)
     }
 
+    fn grip_kind_ids(tree: &Node) -> Vec<String> {
+        tree.children.iter().map(|c| c.id.clone()).collect()
+    }
+
+    fn assert_grip_first(tree: &Node, what: &str) {
+        let first = tree.children.first().unwrap_or_else(|| panic!("{what}: empty bar"));
+        assert_eq!(first.id, crate::bars::GRIP_ID, "{what}: grip must lead the bar");
+        assert!(matches!(&first.widget, Widget::DragHandle { tooltip } if tooltip == "Drag to move"), "{what}");
+    }
+
+    #[test]
+    fn every_floating_bar_kind_leads_with_the_same_grip() {
+        // Tool Options Bar: draw, shape, text.
+        for (what, run) in [
+            ("draw", Action::Tool(Tool::Draw)),
+            ("rounded rect", Action::ShapeTool(ShapeTool::RoundedRect)),
+            ("text", Action::Tool(Tool::Text)),
+        ] {
+            let mut core = Core::new(Box::new(NullStore), 1);
+            core.dispatch(Event::Open(Board::from_items("Board", vec![], 1).unwrap()), &Default::default());
+            let state = core.ui_state(false, false);
+            core.dispatch(Event::Run(run), &state);
+            assert_grip_first(&core.panel(Panel::Selection).unwrap(), what);
+        }
+        // Selection Bar of one item per kind, a crop bar, and a group of two.
+        let mut image = make_item(Tool::Rectangle, "image");
+        image.kind = Kind::Image;
+        for (what, item) in [
+            ("shape", make_item(Tool::Rectangle, "r")),
+            ("text", make_item(Tool::Text, "t")),
+            ("image", image.clone()),
+            ("path", make_item(Tool::Draw, "p")),
+        ] {
+            let core = core_with(item);
+            assert_grip_first(&core.panel(Panel::Selection).unwrap(), what);
+        }
+        let mut crop = core_with(image);
+        crop.crop_mode = true;
+        assert_grip_first(&crop.panel(Panel::Selection).unwrap(), "crop");
+        let (a, b) = (make_item(Tool::Rectangle, "a"), make_item(Tool::Rectangle, "b"));
+        let mut multi = core_with(a.clone());
+        multi.board = Some(Board::from_items("Board", vec![a, b], 1).unwrap());
+        multi.selection = vec!["a".into(), "b".into()];
+        assert_grip_first(&multi.panel(Panel::Selection).unwrap(), "group");
+        // The phone style bar is a sheet, not a floating bar.
+        let mut phone = core_with(make_item(Tool::Rectangle, "r"));
+        phone.compact = true;
+        let tree = phone.panel(Panel::Selection).unwrap();
+        assert!(tree.find(crate::bars::GRIP_ID).is_none());
+    }
+
+    #[test]
+    fn tool_options_bar_keeps_its_structure_across_option_changes() {
+        let mut core = Core::new(Box::new(NullStore), 1);
+        core.dispatch(Event::Open(Board::from_items("Board", vec![], 1).unwrap()), &Default::default());
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Run(Action::Tool(Tool::Draw)), &state);
+        let before = grip_kind_ids(&core.panel(Panel::Selection).unwrap());
+        let arrow = |core: &Core| {
+            let tree = core.panel(Panel::Selection).unwrap();
+            match &tree.find("sel:line:popover").unwrap().widget {
+                Widget::Popover { trigger, .. } => match &trigger.widget {
+                    Widget::StrokeButton { arrow, .. } => arrow.clone(),
+                    other => panic!("trigger {other:?}"),
+                },
+                other => panic!("popover {other:?}"),
+            }
+        };
+        let none = arrow(&core);
+        assert!(!none.is_empty(), "the arrow slot is reserved while the line has no arrows");
+        for id in ["sel:line:width:1", "sel:line:width:9", "sel:line:style:dashed", "sel:line:heads:both"] {
+            send(&mut core, id, Value::Click);
+            assert_eq!(grip_kind_ids(&core.panel(Panel::Selection).unwrap()), before, "{id} changed the bar's parts");
+        }
+        assert_ne!(arrow(&core), none, "arrow glyph changes inside the same slot");
+    }
+
+    #[test]
+    fn grip_drags_clamps_and_resets_per_bar_kind() {
+        let window = [1440., 900.];
+        let bar = [360., 40.];
+        let grip = crate::bars::GRIP_ID;
+        // Tool Options Bar.
+        let mut core = Core::new(Box::new(NullStore), 1);
+        core.dispatch(Event::Open(Board::from_items("Board", vec![], 1).unwrap()), &Default::default());
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Run(Action::ShapeTool(ShapeTool::RoundedRect)), &state);
+        let (home, _) = toolbar_position(&core, bar, window).unwrap();
+        send(&mut core, grip, Value::Point(200., 300.));
+        assert_eq!(toolbar_position(&core, bar, window).unwrap().0, [200., 300.]);
+        // Clamped inside the window, also after the window shrinks.
+        send(&mut core, grip, Value::Point(9000., -50.));
+        let (far, _) = toolbar_position(&core, bar, window).unwrap();
+        assert_eq!(far, [window[0] - theme::SPACE_8 - bar[0], theme::SPACE_8]);
+        let (small, _) = toolbar_position(&core, bar, [500., 400.]).unwrap();
+        assert!(small[0] + bar[0] <= 500. - theme::SPACE_8 + 0.01);
+        send(&mut core, grip, Value::DoubleClick);
+        assert_eq!(toolbar_position(&core, bar, window).unwrap().0, home);
+
+        // Selection Bar: follows the item until moved, then stays; the tool bar's place is separate.
+        let mut item = make_item(Tool::Rectangle, "r");
+        item.x = 300.; item.y = 400.;
+        let mut core = core_with(item);
+        let (a, _) = toolbar_position(&core, bar, window).unwrap();
+        core.camera.x += 80.;
+        let (b, _) = toolbar_position(&core, bar, window).unwrap();
+        assert_ne!(a, b, "an unmoved bar follows its item");
+        send(&mut core, grip, Value::Point(100., 120.));
+        core.camera.x += 80.;
+        assert_eq!(toolbar_position(&core, bar, window).unwrap().0, [100., 120.], "a moved bar stays put");
+        assert!(core.bar_places.get(crate::bars::BarKind::ToolOptions).is_none());
+        send(&mut core, grip, Value::DoubleClick);
+        assert_ne!(toolbar_position(&core, bar, window).unwrap().0, [100., 120.], "reset follows the item again");
+    }
+
+    #[test]
+    fn grip_input_never_reaches_the_canvas() {
+        let mut core = core_with(make_item(Tool::Rectangle, "r"));
+        let (board, selection) = (core.board().unwrap().get("r").cloned(), core.selection().to_vec());
+        for value in [Value::Point(10., 10.), Value::Click, Value::DoubleClick] {
+            let effects = send(&mut core, crate::bars::GRIP_ID, value);
+            assert!(effects.iter().all(|e| matches!(e, Effect::View)), "{effects:?}");
+        }
+        assert!(core.board().unwrap().get("r").cloned() == board);
+        assert_eq!(core.selection(), selection.as_slice());
+    }
+
     #[test]
     fn font_step_rules() {
         let mut note = make_item(Tool::Note, "n1");
@@ -4612,7 +4759,7 @@ mod tests {
         let ids: Vec<_> = bar.children.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["sel:draw-mode", "sel:tool-divider-mode", "sel:line:popover", "sel:tool-divider-line", "sel:color:stroke:popover"]
+            ["sel:bar-grip", "sel:draw-mode", "sel:tool-divider-mode", "sel:line:popover", "sel:tool-divider-line", "sel:color:stroke:popover"]
         );
         assert!(matches!(
             tree.find("sel:line:trigger").unwrap().widget,
@@ -5221,13 +5368,13 @@ impl Core {
     /// Multi-selection bounding box in screen coordinates: the union of visible selected items' screen boxes.
     pub fn multi_selection_box(&self) -> Option<[f32; 4]> {
         if !self.caps.edit || self.waiting_for_access() || self.selection.len() < 2 { return None; }
-        let b = self.board.as_ref()?;
+        if self.board.is_none() { return None; }
         let boxes: Vec<_> = self
             .selection
             .iter()
-            .filter_map(|id| b.get(id))
+            .filter_map(|id| self.render_item_by_id(id))
             .filter(|n| self.modes().shows(n))
-            .map(|n| screen_box(n, self.camera))
+            .map(|n| screen_box(&n, self.camera))
             .collect();
         if boxes.len() < 2 { return None; }
         let l = boxes.iter().map(|b| b[0]).fold(f32::INFINITY, f32::min);
@@ -5238,14 +5385,13 @@ impl Core {
     }
     /// Equal horizontal gap labels between selected items; arbitrary spacing has no equal-gap badges.
     pub fn selection_gaps(&self) -> Vec<([f32; 2], String)> {
-        if self.waiting_for_access() { return Vec::new(); }
-        let Some(board) = self.board.as_ref() else { return Vec::new() };
+        if self.waiting_for_access() || self.board.is_none() { return Vec::new(); }
         let mut boxes: Vec<_> = self
             .selection
             .iter()
-            .filter_map(|id| board.get(id))
+            .filter_map(|id| self.render_item_by_id(id))
             .filter(|n| self.modes().shows(n))
-            .map(|n| screen_box(n, self.camera))
+            .map(|n| screen_box(&n, self.camera))
             .collect();
         if boxes.len() < 3 { return Vec::new(); }
         boxes.sort_by(|a,b| a[0].total_cmp(&b[0]));

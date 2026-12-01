@@ -2,7 +2,7 @@
 // relay, so each sees the other in the people row, the other's cursor and the other's edits; removing a guest from
 // the board drops it from the other guest too. Run with scripts/test_web_e2e.sh. Chromium only (mouse input).
 import type { BrowserContext, Page } from '@playwright/test';
-import { Host, configured, expect, openLive, test as base } from './harness';
+import { Host, configured, expect, images, openLive, test as base } from './harness';
 
 const test = base.extend<{ editHost: Host }>({
   editHost: async ({ relay }, use) => {
@@ -105,6 +105,102 @@ test('a removed guest disappears from the other guest', async ({ browser, editHo
     await editHost.cmd(`remove-guest ${bo!.node}`);
     await expect(jump(a, 'Bo'), "Ann's people row drops Bo").toHaveCount(0, { timeout: 10000 });
     await expect(b.locator('.miref-viewer')).toHaveAttribute('data-state', 'denied', { timeout: 30000 });
+  } finally {
+    await close();
+  }
+});
+
+/** Screen position of every image relative to `ref` (the camera does not matter), in units of `ref`'s scale. */
+function layout(page: Page, ref: string): Promise<Record<string, [number, number]>> {
+  return page.evaluate((r) => {
+    const all: { h: string; x: number; y: number; s: number }[] = [];
+    for (const n of window.__miref!.viewer!.player.scene.nodes.values()) {
+      const c = n.content as { op?: number; source?: string } | null;
+      if (c?.op === 4 && c.source) all.push({ h: c.source, x: n.world[4], y: n.world[5], s: Math.hypot(n.world[0], n.world[1]) });
+    }
+    const out: Record<string, [number, number]> = {};
+    const base = all.find((a) => a.h === r);
+    if (base) for (const a of all) out[a.h] = [(a.x - base.x) / base.s, (a.y - base.y) / base.s];
+    return out;
+  }, ref);
+}
+
+// Live peer previews: while A drags an item, B shows it moving before A lets go; after the release both boards match;
+// Esc during a drag puts it back on B.
+/** Like `meshed`, but waits for the host plus one other guest in each people row without relying on the names. */
+async function meshedAnyName(browser: import('@playwright/test').Browser, host: Host, baseURL: string) {
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const a = await named(ctxA, 'Ann');
+  const b = await named(ctxB, 'Bo');
+  await openLive(a, host.link, baseURL);
+  await openLive(b, host.link, baseURL);
+  const people = (p: Page) => p.locator('[data-panel="topBar"] [aria-label^="Jump to "]');
+  await expect(people(a)).toHaveCount(2, { timeout: MESH });
+  await expect(people(b)).toHaveCount(2, { timeout: MESH });
+  return { a, b, close: async () => { await ctxA.close(); await ctxB.close(); } };
+}
+
+test('a peer sees an item move while the other guest drags it, and back on Esc', async ({ browser, editHost, baseURL }) => {
+  const { a, b, close } = await meshedAnyName(browser, editHost, baseURL!);
+  try {
+    // `target` is the board's movable image (the host board's other images are locked plates, which nobody can
+    // drag); `ref` is any other unique image both pages draw and anchors the comparison.
+    const items = (await editHost.state()).items as { name: string; asset: string | null }[];
+    const target = items.find((i) => i.name === 'gems.png')?.asset ?? '';
+    expect(target, 'the host board has gems.png').not.toBe('');
+    let ref = '';
+    await expect.poll(async () => {
+      const bySrc = (l: Awaited<ReturnType<typeof images>>) => l.filter((i) => i.shown)
+        .map((i) => i.source).filter((s, n, all) => all.indexOf(s) === n && all.filter((x) => x === s).length === 1);
+      const onB = bySrc(await images(b));
+      const common = bySrc(await images(a)).filter((s) => onB.includes(s));
+      ref = common.find((s) => s !== target) ?? '';
+      return common.includes(target) && ref !== '';
+    }, { timeout: 30000, message: 'both pages draw the target and another image' }).toBe(true);
+
+    const centre = () => a.evaluate((h) => {
+      const v = window.__miref!.viewer!;
+      const rect = v.root.querySelector('.miref-canvas')!.getBoundingClientRect();
+      for (const n of v.player.scene.nodes.values()) {
+        const c = n.content as { op?: number; source?: string; width?: number; height?: number } | null;
+        if (c?.op === 4 && c.source === h) {
+          const w = n.world, cx = (c.width ?? 0) / 2, cy = (c.height ?? 0) / 2;
+          return { x: rect.left + w[0] * cx + w[2] * cy + w[4], y: rect.top + w[1] * cx + w[3] * cy + w[5] };
+        }
+      }
+      throw new Error('no node');
+    }, target);
+    const at = (p: Page) => layout(p, ref).then((l) => l[target]);
+    const dist = (p: [number, number], q: [number, number]) => Math.hypot(p[0] - q[0], p[1] - q[1]);
+
+    // Select, then drag.
+    const c0 = await centre();
+    await a.mouse.click(c0.x, c0.y);
+    const start = await at(b);
+    await a.mouse.move(c0.x, c0.y);
+    await a.mouse.down();
+    for (let i = 1; i <= 10; i++) await a.mouse.move(c0.x + 12 * i, c0.y + 6 * i);
+    await expect.poll(async () => dist(await at(b), start), { timeout: 5000, message: 'B shows the move before A releases' })
+      .toBeGreaterThan(0.05);
+    await a.mouse.up();
+    await expect.poll(async () => dist(await at(a), await at(b)), { timeout: 5000, message: 'after release both boards match' })
+      .toBeLessThan(0.01);
+    const moved = await at(b);
+    expect(dist(moved, start), 'the move stuck').toBeGreaterThan(0.05);
+
+    // Second drag, cancelled with Esc: B returns to where it was.
+    const c1 = await centre();
+    await a.mouse.move(c1.x, c1.y);
+    await a.mouse.down();
+    for (let i = 1; i <= 10; i++) await a.mouse.move(c1.x - 10 * i, c1.y + 10 * i);
+    await expect.poll(async () => dist(await at(b), moved), { timeout: 5000, message: 'B shows the second drag' })
+      .toBeGreaterThan(0.05);
+    await a.keyboard.press('Escape');
+    await expect.poll(async () => dist(await at(b), moved), { timeout: 5000, message: 'Esc restores the item on B' })
+      .toBeLessThan(0.01);
+    await a.mouse.up();
+    await expect.poll(async () => dist(await at(a), moved), { timeout: 5000, message: 'A is back too' }).toBeLessThan(0.01);
   } finally {
     await close();
   }

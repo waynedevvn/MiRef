@@ -4,7 +4,7 @@ export type Tone = 'normal' | 'muted' | 'error';
 export type TextStyle = 'captionWrap' | 'tabularValue';
 export type ButtonKind = 'surface' | 'ghost' | 'gold' | 'goldSoft' | 'dangerQuiet';
 export type BrandKind = 'mark' | 'wordmark';
-export type ToastTone = 'notice' | 'warn' | 'error';
+export type ToastTone = 'notice' | 'progress' | 'warn' | 'error';
 export type TabStyle = 'page' | 'panel' | 'sidebar';
 
 export type BadgeTone =
@@ -128,6 +128,12 @@ export interface StrokeRowWidget {
   disabled: boolean;
 }
 
+/** The grip on a floating bar's left edge: drag to move, double-click to reset. */
+export interface DragHandleWidget {
+  type: 'dragHandle';
+  tooltip: string;
+}
+
 export interface StrokeButtonWidget {
   type: 'strokeButton';
   label: string;
@@ -138,7 +144,7 @@ export interface StrokeButtonWidget {
   dots: [number, number, number][];
   height: number;
   color: string;
-  /** `→`, `←`, `↔`, or empty when the line has no arrow ends. */
+  /** `→`, `←`, `↔`; a no-break space when the line has none but could (slot kept); empty when it cannot. */
   arrow: string;
   selected: boolean;
   disabled: boolean;
@@ -350,6 +356,7 @@ export type KnownWidget =
   | IconButtonWidget
   | StrokeRowWidget
   | StrokeButtonWidget
+  | DragHandleWidget
   | SwatchButtonWidget
   | FieldWidget
   | IslandWidget

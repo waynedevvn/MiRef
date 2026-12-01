@@ -42,6 +42,7 @@ pub fn apply_net_out(handle: &SyncHandle, user: &UserInfo, out: net::Out) {
                 drag_rect: presence.drag_rect,
                 selection: presence.selection,
                 viewport: presence.viewport,
+                live: presence.live,
             },
         ),
         net::Out::HaveBlobs { board, hashes } => handle.have_blobs(&board, hashes),
@@ -85,6 +86,7 @@ pub fn map_sync_event(event: SyncEvent) -> Option<net::In> {
                 drag_rect: presence.drag_rect,
                 selection: presence.selection,
                 viewport: presence.viewport,
+                live: presence.live,
             },
         },
         SyncEvent::Access { board, node, bytes } => net::In::Access { board, node, bytes },
@@ -388,6 +390,15 @@ impl SyncBridge {
         match &self.state {
             SyncState::Starting { queued, .. } => queued.iter().filter(|o| matches!(o, net::Out::Doc { .. })).count(),
             _ => 0,
+        }
+    }
+
+    /// Every queued outgoing network effect in emission order (tests).
+    #[cfg(test)]
+    pub fn queued_out(&self) -> &[net::Out] {
+        match &self.state {
+            SyncState::Starting { queued, .. } => queued.as_slice(),
+            _ => &[],
         }
     }
 

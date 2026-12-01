@@ -320,6 +320,16 @@ impl AppCore {
         } else {
             clean_name.to_owned()
         };
+        if !clean_name.is_empty()
+            && !clean_name.eq_ignore_ascii_case("guest")
+            && !ref_core::identity::is_self_alias(clean_name)
+        {
+            let clipped: String = clean_name.chars().take(40).collect();
+            self.dispatch_event(Event::Set(
+                "displayName".into(),
+                ref_core::settings::Value::Text(clipped),
+            ));
+        }
         self.denied = false;
         self.dispatch_event(Event::OpenLink(href.to_owned()));
     }
@@ -3033,12 +3043,30 @@ mod tests {
                 continue;
             }
             // A second edit 10 ms later waits out the 50 ms gap, then goes out.
-            drag(&mut app, 60.0);
+            // Release must hold the live preview during the gap and emit Doc BEFORE idle Presence.
+            let at = screen_center(&app, "img");
+            app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", 1);
+            app.pointer("move", 1, at[0] + 60.0, at[1], 0, 0, "mouse", 1);
+            let before_up = app.sync.queued_out().len();
+            app.pointer("up", 1, at[0] + 60.0, at[1], 0, 0, "mouse", 1);
+            let after_up = &app.sync.queued_out()[before_up..];
+            assert!(
+                !after_up.iter().any(|o| matches!(o, net::Out::Presence { presence, .. } if presence.live.is_empty())),
+                "pointer-up during send gap must not emit idle Presence before Doc"
+            );
             let wait = app.send_now(1010.0);
             assert!(wait > 0.0 && wait <= SEND_GAP_MS, "wait {wait}");
             assert_eq!(app.sync.queued_docs(), base + 1);
+            let before_flush = app.sync.queued_out().len();
             assert_eq!(app.send_now(1010.0 + wait), 0.0);
             assert_eq!(app.sync.queued_docs(), base + 2);
+            let flushed = &app.sync.queued_out()[before_flush..];
+            let doc_idx = flushed.iter().position(|o| matches!(o, net::Out::Doc { .. })).expect("Doc flushed");
+            let idle_idx = flushed
+                .iter()
+                .position(|o| matches!(o, net::Out::Presence { presence, .. } if presence.live.is_empty()))
+                .expect("idle Presence emitted after Doc");
+            assert!(doc_idx < idle_idx, "Doc must precede idle Presence clear");
             // A remote edit changes the board too, but is never sent back.
             let mut peer = Board::from_snapshot(&app.core.board().unwrap().snapshot().unwrap(), 99).unwrap();
             peer.commit(ref_editor::Command::Put { items: vec![make_note_node("remote", 900.0, 0.0, "hi")] }).unwrap();
@@ -3719,5 +3747,37 @@ mod tests {
         files.insert("settings.json".into(), br#"{"sharpText":true}"#.to_vec());
         let seeded = bare_app([44u8; 32], files);
         assert!(seeded.sharp_text(), "sharpText loads true from persisted settings.json");
+    }
+
+    #[test]
+    fn open_link_carries_guest_name_to_core_identity_and_sync() {
+        let owner_key = [45u8; 32];
+        let viewer_key = [46u8; 32];
+        let fallback = {
+            let bare = bare_app(viewer_key, BTreeMap::new());
+            ref_core::identity::author_name(&bare.core)
+        };
+        assert!(fallback.starts_with("Guest "), "expected node nickname, got {fallback}");
+
+        let long_input = "A".repeat(50);
+        let long_expected = "A".repeat(40);
+        let cases: &[(&str, &str)] = &[
+            ("  Ann  ", "Ann"),
+            (&long_input, &long_expected),
+            ("Guest", &fallback),
+            ("", &fallback),
+            ("Me", &fallback),
+        ];
+
+        for (i, (input, expected)) in cases.iter().enumerate() {
+            let (files, link) = seed_admitted_fixture_files(&format!("name_board_{i}"), &owner_key, &viewer_key, vec![]);
+            let mut app = bare_app(viewer_key, files);
+            app.set_viewport(800.0, 600.0, 1.0);
+            app.open_link(&link, input);
+            assert_eq!(ref_core::identity::author_name(&app.core), *expected, "author_name for {input:?}");
+            let spawns = app.drain_pending_spawns();
+            assert!(!spawns.is_empty(), "expected SpawnRequest for {input:?}");
+            assert_eq!(spawns[0].2.name, *expected, "SpawnRequest user.name for {input:?}");
+        }
     }
 }

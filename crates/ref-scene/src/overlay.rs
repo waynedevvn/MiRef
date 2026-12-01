@@ -473,16 +473,17 @@ pub fn overlay_with(
     // 6. Crop frame, rule-of-thirds guides, handles and pixel badge; or captions & dimensions badge.
     if let Some(board) = core.board() {
         if core.cropping() {
-            if let Some(item) = core.selection().first().and_then(|id| board.get(id)) {
-                push_crop_overlay(&mut parts, core, item, &resolve);
+            if let Some(item) = core.selection().first().and_then(|id| core.render_item_by_id(id)) {
+                push_crop_overlay(&mut parts, core, &item, &resolve);
             }
         } else {
             let mut cap_idx = 0usize;
-            for item in board.items() {
-                if !core.modes().shows(item) {
+            for raw in board.items() {
+                if !core.modes().shows(raw) {
                     continue;
                 }
-                if let Some((sbox, caption)) = ref_core::select::media_caption(item, &cam) {
+                let item = core.render_item(raw);
+                if let Some((sbox, caption)) = ref_core::select::media_caption(&item, &cam) {
                     parts.push(Part::Label {
                         key: format!("caption-{cap_idx}"),
                         at: [
@@ -505,11 +506,11 @@ pub fn overlay_with(
             if !has_text_edit
                 && !frame_covered(core)
                 && let [selected_id] = core.selection()
-                && let Some(item) = board.get(selected_id)
-                && core.modes().shows(item)
+                && let Some(rendered) = core.render_item_by_id(selected_id)
+                && core.modes().shows(&rendered)
             {
-                let item = &*ref_core::text::on_screen(item, cam.zoom);
-                let ov = ref_core::select::overlay(item, &cam, core.source_size(item));
+                let item = ref_core::text::on_screen(&rendered, cam.zoom);
+                let ov = ref_core::select::overlay(&item, &cam, core.source_size(&item));
                 if let Some(dims) = ov.dimensions {
                     parts.push(Part::Label {
                         key: "sel-dims".into(),

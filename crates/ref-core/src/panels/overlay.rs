@@ -22,7 +22,7 @@ pub fn build(core: &Core) -> Option<Node> {
             if core.modes.click_through { "overlay:hud" } else { "overlay" },
             Widget::Island { solid: true, gap: theme::SPACE_3 },
             vec![
-                icon("overlay:drag", "grip-horizontal.svg", &tr("Drag overlay window"), false),
+                icon("overlay:drag", "grip-horizontal.svg", &tr("Drag to move"), false),
                 Node::leaf("overlay:sep-1", Widget::Divider),
                 button("overlay:fit", &tr("Fit assets"), "fit-all.svg", None, ButtonKind::Ghost),
                 icon("overlay:top", "pin.svg", &tr("Always on top"), core.modes.overlay_on_top),

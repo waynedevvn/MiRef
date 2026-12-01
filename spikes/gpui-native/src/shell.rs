@@ -94,6 +94,17 @@ pub(crate) struct SliderDrag {
     pub(crate) bounds: std::rc::Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
+/// Active drag of a floating bar's grip, tracked window-wide until mouse-up.
+#[derive(Clone, Copy)]
+pub(crate) struct BarDrag {
+    /// Pointer position at press time.
+    pub(crate) start_mouse: [f32; 2],
+    /// The bar's top-left at press time.
+    pub(crate) start_bar: [f32; 2],
+    /// The bar kind the drag started on; moves are ignored once the panel shows another kind.
+    pub(crate) kind: ref_core::bars::BarKind,
+}
+
 /// Active pointer drag inside the minimap navigator, tracked window-wide until mouse-up.
 #[derive(Clone)]
 pub(crate) struct MinimapDrag {
@@ -107,6 +118,8 @@ pub struct ShellUi {
     pub(super) right_down: Option<[f32; 2]>,
     /// Slider currently being dragged window-wide so cursor drift keeps tracking until mouse-up.
     pub(crate) dragging_slider: Option<SliderDrag>,
+    /// Floating bar being moved by its grip.
+    pub(crate) dragging_bar: Option<BarDrag>,
     /// Active colour picker spectrum/hue/channel drag.
     pub(crate) dragging_color: Option<ColorDrag>,
     /// Active table column/row drag-resize gesture.

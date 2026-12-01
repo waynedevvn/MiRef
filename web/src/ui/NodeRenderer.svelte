@@ -27,6 +27,7 @@
     StackWidget,
     StepperWidget,
     StrokeButtonWidget,
+    DragHandleWidget,
     StrokeRowWidget,
     SwatchButtonWidget,
     TabsWidget,
@@ -49,6 +50,7 @@
   import IconButton from './widgets/IconButton.svelte';
   import StrokeRow from './widgets/StrokeRow.svelte';
   import StrokeButton from './widgets/StrokeButton.svelte';
+  import DragHandle from './widgets/DragHandle.svelte';
   import SwatchButton from './widgets/SwatchButton.svelte';
   import Field from './widgets/Field.svelte';
   import Island from './widgets/Island.svelte';
@@ -76,6 +78,7 @@
   import ThumbnailCard from './widgets/ThumbnailCard.svelte';
 
   const KNOWN_TYPES = new Set([
+    'dragHandle',
     'stack',
     'row',
     'group',
@@ -161,6 +164,8 @@
   <StrokeRow {node} widget={cast<StrokeRowWidget>(node.widget)} {panel} />
 {:else if node.widget.type === 'strokeButton'}
   <StrokeButton {node} widget={cast<StrokeButtonWidget>(node.widget)} {panel} />
+{:else if node.widget.type === 'dragHandle'}
+  <DragHandle {node} widget={cast<DragHandleWidget>(node.widget)} {panel} />
 {:else if node.widget.type === 'swatchButton'}
   <SwatchButton {node} widget={cast<SwatchButtonWidget>(node.widget)} {panel} />
 {:else if node.widget.type === 'field'}

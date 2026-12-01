@@ -735,6 +735,7 @@ fn render_node(
         Widget::IconButton { icon, tooltip, selected, disabled } => {
             render_icon_button(&node.id, icon, tooltip, *selected, *disabled, ctx, cx)
         }
+        Widget::DragHandle { tooltip } => render_drag_handle(&node.id, tooltip, studio.shell_ui.dragging_bar.is_some(), ctx, cx),
         Widget::StrokeRow { label, text, value, width, length, paths, dots, height, color, selected, disabled } => {
             render_stroke_row(
                 &node.id, label, text, value, *width, *length, paths, dots, *height, color, *selected, *disabled,
@@ -5112,7 +5113,7 @@ fn render_text(id: &str, text: &str, tone: Tone, style: Option<UiTextStyle>, ctx
             .into_any_element();
     }
     if id == "about:update:progress-copy" {
-        return style_text(div(), theme::TYPE_CAPTION)
+        return style_tnum(div(), theme::TYPE_CAPTION)
             .w_full()
             .line_height(relative(1.45))
             .whitespace_nowrap()
@@ -6440,13 +6441,19 @@ fn render_stroke_button(
     }
     el.child(preview)
         .child(
+            // Fixed slot (like the web's tabular-nums min-width): a new width never resizes the bar.
             div()
+                .min_w(px(theme::STROKE_VALUE_W))
+                .font_features(tabular_nums())
                 .text_color(col(theme::INK_STRONG))
                 .child(text.to_owned()),
         )
         .when(!arrow.is_empty(), |d| {
             d.child(
                 style_text(div(), theme::TYPE_CAPTION_MEDIUM)
+                    .min_w(px(theme::STROKE_ARROW_W))
+                    .flex()
+                    .justify_center()
                     .text_color(col(theme::MUTED))
                     .child(arrow.to_owned()),
             )
@@ -6516,6 +6523,50 @@ fn render_swatch_button(
 /// Preview-style tiles with 20 px icons or sticker artwork.
 fn is_dock_palette_tile(panel: Panel, id: &str) -> bool {
     panel == Panel::Dock && ref_core::panels::dock::is_palette_tile(id)
+}
+
+/// Paint one [[Widget::DragHandle]]: the grip on a floating bar's left edge. Press and drag moves the bar
+/// (the shell reports the new top-left as `Value::Point`), double-click resets it; the press never reaches the canvas.
+fn render_drag_handle(id: &str, tooltip: &str, dragging: bool, ctx: RenderCtx, cx: &mut Context<Studio>) -> AnyElement {
+    let panel = ctx.panel;
+    let event_id = id.to_owned();
+    let tip = tooltip.to_owned();
+    let mut el = div()
+        .id(SharedString::from(format!("ui-drag-handle-{id}")))
+        .w(px(theme::BAR_GRIP_W))
+        .h(px(theme::CTL_H))
+        .rounded(px(theme::R_SM))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor(if dragging {
+            CursorStyle::ClosedHand
+        } else {
+            CursorStyle::OpenHand
+        })
+        .hover(|d| d.bg(col(theme::ISLAND_RAISED)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                if e.click_count >= 2 {
+                    this.shell_ui.dragging_bar = None;
+                    this.dispatch_event(Event::Ui(panel, event_id.clone(), Value::DoubleClick), window, cx);
+                    return;
+                }
+                this.shell_ui.dragging_bar = Some(shell::BarDrag {
+                    start_mouse: [f32::from(e.position.x), f32::from(e.position.y)],
+                    start_bar: [this.selection_ui.bar_x, this.selection_ui.bar_y],
+                    kind: ref_core::bars::selection_panel_kind(&this.core),
+                });
+            }),
+        );
+    if !tip.is_empty() {
+        el = el.tooltip(move |_, cx| build_tooltip(tip.clone(), None, cx));
+    }
+    el.child(svg().path("grip-horizontal.svg").size(px(theme::ICO_SM)).text_color(col(theme::MUTED)))
+        .into_any_element()
 }
 
 fn render_icon_button(
@@ -9215,6 +9266,7 @@ fn render_toast(
     let is_version_alert = matches!(node.id.as_str(), "toasts:version-alert" | "toasts:board-lock");
     let (ico_bg, ico_fg, icon_path, border) = match tone {
         ToastTone::Notice => (theme::LIVE_SOFT, theme::LIVE, "check.svg", theme::LINE_STRONG),
+        ToastTone::Progress => (theme::ISLAND_RAISED, theme::MUTED, "spinner.svg", theme::LINE_STRONG),
         ToastTone::Warn => (
             theme::WARN_SOFT,
             theme::WARN,
@@ -10234,7 +10286,9 @@ fn build_popover_trigger(
                 .gap(px(theme::SPACE_6))
                 .child(stroke_preview_canvas(*length, *height, *width, paths, dots, color))
                 .child(
-                    style_text(div(), theme::TYPE_CONTROL)
+                    // Fixed slots: a new width or arrow never resizes the bar.
+                    style_tnum(div(), theme::TYPE_CONTROL)
+                        .min_w(px(theme::STROKE_VALUE_W))
                         .text_color(col(theme::INK_STRONG))
                         .whitespace_nowrap()
                         .child(text.clone()),
@@ -10242,6 +10296,9 @@ fn build_popover_trigger(
                 .when(!arrow.is_empty(), |d| {
                     d.child(
                         style_text(div(), theme::TYPE_CAPTION_MEDIUM)
+                            .min_w(px(theme::STROKE_ARROW_W))
+                            .flex()
+                            .justify_center()
                             .text_color(col(theme::MUTED))
                             .child(arrow.clone()),
                     )

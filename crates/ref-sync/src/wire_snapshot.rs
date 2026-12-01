@@ -4,8 +4,8 @@
 //! and iroh versions (spec §6.7, plan W1 step 1).
 
 use crate::mesh::{FLAG_RELAY_ONLY, PeerEntry};
-use crate::wire::{BlobReq, BlobResp, Ctrl, LIVE_MAX, LiveFrame};
-use crate::{ALPN, Presence, UserInfo, decode_peer, encode_ticket};
+use crate::wire::{BlobReq, BlobResp, Ctrl, LIVE_MAX, LiveFrame, WirePresence};
+use crate::{ALPN, UserInfo, decode_peer, encode_ticket};
 use iroh::{EndpointAddr, SecretKey};
 use std::net::SocketAddr;
 
@@ -22,8 +22,8 @@ fn sample_user() -> UserInfo {
     UserInfo { user_id: "u-1".into(), name: "Ada".into(), color: [10, 20, 30] }
 }
 
-fn sample_presence() -> Presence {
-    Presence {
+fn sample_presence() -> WirePresence {
+    WirePresence {
         user: sample_user(),
         cursor: Some([12.5, -3.25]),
         drag_rect: Some([1.0, 2.0, 30.0, 40.0]),
@@ -41,6 +41,7 @@ const CTRL_HAVE: &str = "0507626f6172642d310140616161616161616161616161616161616
 const CTRL_ACCESS: &str = "0607626f6172642d310f7b226b696e64223a2270696e67227d";
 const CTRL_PEERS: &str = "0707626f6172642d3102111111111111111111111111111111111111111111111111111111111111111100222222222222222222222222222222222222222222222222222222222222222201";
 const CTRL_KEEP: &str = "0807626f6172642d310a6b6565702d6279746573";
+const CTRL_PRESENCE_LIVE: &str = "0907626f6172642d3103752d31034164610a141e0100000000000029400000000000000ac001000000000000f03f00000000000000400000000000003e40000000000000444002066974656d2d61066974656d2d6200000000000059c000000000000049c0000000000000944000000000008086400301ab02";
 
 const BLOB_REQ: &str = "07626f6172642d3140626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262628008";
 const BLOB_RESP_OK: &str = "0080208008";
@@ -125,14 +126,27 @@ fn ctrl_variants_match_wire_snapshot() {
         }
         other => panic!("unexpected variant: {other:?}"),
     }
+
+    let presence_live = Ctrl::PresenceLive {
+        board: "board-1".into(),
+        presence: sample_presence(),
+        live: vec![0x01, 0xab, 0x02],
+    };
+    assert_eq!(hex(&postcard::to_stdvec(&presence_live).unwrap()), CTRL_PRESENCE_LIVE);
+    match postcard::from_bytes::<Ctrl>(&unhex(CTRL_PRESENCE_LIVE)).unwrap() {
+        Ctrl::PresenceLive { board, presence: p, live } => {
+            assert_eq!((board.as_str(), p, live), ("board-1", sample_presence(), vec![0x01, 0xab, 0x02]));
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
 }
 
 /// A build only knows the variants it was compiled with: a later variant (index
-/// 9 here) fails to decode, which is why the control reader skips such frames
+/// 10 here) fails to decode, which is why the control reader skips such frames
 /// instead of ending the connection (spec 5.3).
 #[test]
 fn an_unknown_variant_is_not_decodable_but_the_next_frame_is() {
-    assert!(postcard::from_bytes::<Ctrl>(&unhex("0907626f6172642d3100")).is_err());
+    assert!(postcard::from_bytes::<Ctrl>(&unhex("0a07626f6172642d3100")).is_err());
     assert!(matches!(postcard::from_bytes::<Ctrl>(&unhex(CTRL_LEAVE)).unwrap(), Ctrl::Leave { .. }));
 }
 

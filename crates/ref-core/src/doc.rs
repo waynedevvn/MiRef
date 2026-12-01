@@ -85,6 +85,8 @@ pub struct Board {
     counter: u64,
     instance_id: u64,
     rev: u64,
+    commit_rev: u64,
+    preview_rev: u64,
 }
 
 fn index_by_id(items: &[Node]) -> HashMap<String, usize> {
@@ -119,6 +121,8 @@ impl Board {
             counter: 0,
             instance_id: NEXT_BOARD_ID.fetch_add(1, Ordering::Relaxed),
             rev: 0,
+            commit_rev: 0,
+            preview_rev: 0,
         })
     }
 
@@ -146,12 +150,19 @@ impl Board {
             counter: 0,
             instance_id: NEXT_BOARD_ID.fetch_add(1, Ordering::Relaxed),
             rev: 0,
+            commit_rev: 0,
+            preview_rev: 0,
         })
     }
 
     /// Monotonic `(board_instance, content_revision)` key bumped on item commits, imports and previews.
     pub fn revision(&self) -> (u64, u64) {
         (self.instance_id, self.rev)
+    }
+
+    /// Monotonic counter bumped only on local [`Board::commit`] calls (never on preview changes or imports).
+    pub(crate) fn commit_rev(&self) -> u64 {
+        self.commit_rev
     }
 
     /// Return the board title.
@@ -260,6 +271,7 @@ impl Board {
     pub fn preview(&mut self, nodes: Vec<Node>) {
         self.preview = nodes.into_iter().map(|item| (item.id.clone(), item)).collect();
         self.rev = self.rev.wrapping_add(1);
+        self.preview_rev = self.preview_rev.wrapping_add(1);
     }
 
     /// Drop all transient previews.
@@ -267,12 +279,28 @@ impl Board {
         if !self.preview.is_empty() {
             self.preview.clear();
             self.rev = self.rev.wrapping_add(1);
+            self.preview_rev = self.preview_rev.wrapping_add(1);
         }
     }
 
     /// Whether a live drag preview is changing any item.
     pub(crate) fn has_preview(&self) -> bool {
         !self.preview.is_empty()
+    }
+
+    /// Monotonic counter bumped whenever the transient preview overlay changes.
+    pub(crate) fn preview_rev(&self) -> u64 {
+        self.preview_rev
+    }
+
+    /// Whether the local user has an active preview for `id`.
+    pub(crate) fn has_local_preview(&self, id: &str) -> bool {
+        self.preview.contains_key(id)
+    }
+
+    /// Iterate all local transient preview nodes.
+    pub(crate) fn preview_nodes(&self) -> impl Iterator<Item = &Node> {
+        self.preview.values()
     }
 
     pub(crate) fn preview_ids(&self) -> Vec<String> {
@@ -284,8 +312,12 @@ impl Board {
         let delta = self.editor.execute_delta(command)?;
         self.can_undo = delta.undo;
         self.can_redo = delta.redo;
-        self.preview.clear();
+        if !self.preview.is_empty() {
+            self.preview.clear();
+            self.preview_rev = self.preview_rev.wrapping_add(1);
+        }
         self.rev = self.rev.wrapping_add(1);
+        self.commit_rev = self.commit_rev.wrapping_add(1);
         if let Some(view) = delta.board {
             let old = std::mem::replace(&mut self.committed, view.items);
             self.rebuild_index();
@@ -386,7 +418,10 @@ impl Board {
         self.comment = view.comment;
         self.can_undo = view.undo;
         self.can_redo = view.redo;
-        self.preview.clear();
+        if !self.preview.is_empty() {
+            self.preview.clear();
+            self.preview_rev = self.preview_rev.wrapping_add(1);
+        }
         self.rev = self.rev.wrapping_add(1);
         Ok(Change { changed, deleted })
     }

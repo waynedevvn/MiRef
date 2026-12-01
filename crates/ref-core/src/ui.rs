@@ -206,6 +206,8 @@ pub enum BrandKind {
 pub enum ToastTone {
     /// Positive or informational notice (`--live`).
     Notice,
+    /// Neutral in-progress notice (spinner, `--muted`).
+    Progress,
     /// Warning or protected-version alert (`--warn`).
     Warn,
     /// Error toast (`--danger`).
@@ -330,6 +332,14 @@ pub enum Widget {
         selected: bool,
         /// Not clickable.
         disabled: bool,
+    },
+    /// The grip on a floating bar's left edge. Pressing it never reaches the canvas. The shell
+    /// reports `Value::Point(x, y)` while it is dragged (`x`, `y` = the bar's new top-left in window
+    /// pixels, from the bar's position at press time plus the pointer delta) and `Value::DoubleClick`
+    /// to reset the bar to its default place.
+    DragHandle {
+        /// Tooltip and accessible name.
+        tooltip: String,
     },
     /// A full-width selectable row that previews a stroke at its real thickness, like the line
     /// menu in macOS Preview. The core expands the stroke geometry; shells only draw it.

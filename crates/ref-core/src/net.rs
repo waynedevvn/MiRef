@@ -27,6 +27,8 @@ pub struct Presence {
     pub selection: Vec<String>,
     /// Visible board area `[x, y, w, h]`.
     pub viewport: [f64; 4],
+    /// Versioned ephemeral live-edit preview / draft payload (empty when idle).
+    pub live: Vec<u8>,
 }
 
 /// Something the transport reports to the core.

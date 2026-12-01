@@ -67,12 +67,16 @@ pub mod theme;
 pub mod tool;
 /// Rotation, crop, mirror, and transform helpers.
 pub mod transform;
+/// Shared behaviour of the floating bars: grip, drag, clamp, reset.
+pub mod bars;
 /// Platform-neutral panel and dialog descriptions.
 pub mod ui;
 /// Builders and event handlers for each panel.
 pub mod panels;
 /// Board library: list, create, open, save, rename, delete, recents, blobs, import and export.
 pub mod last_dirs;
+/// Ephemeral live-edit previews and drafts carried inside peer presence.
+pub mod live;
 pub mod library;
 /// External drag-and-drop and clipboard paste resolution.
 pub mod drop;
@@ -780,6 +784,8 @@ pub struct Core {
     /// The last event only changed the view; any other event clears `topbar_cache`.
     view_only: bool,
     pub(crate) crop_mode: bool,
+    /// Where the user dragged each floating bar to (window pixels, top-left); absent = default place.
+    pub(crate) bar_places: bars::BarPlaces,
     crop_shape: CropShape,
     crop_outline: Option<select::Marquee>,
     /// Active `(item_id, touched_since_tick)` undo group for consecutive wheel/pinch crop-scale events.
@@ -895,6 +901,7 @@ impl Core {
             group_frame_recomputes: std::cell::Cell::new(0),
             view_only: false,
             crop_mode: false,
+            bar_places: bars::BarPlaces::default(),
             crop_shape: CropShape::default(),
             crop_outline: None,
             crop_scale_group: None,
@@ -1446,8 +1453,65 @@ impl Core {
             }
             _ => None,
         };
+        let manual_pending = self.media.update_manual_check_pending
+            && !matches!(status, settings::UpdateStatus::Checking);
+        if manual_pending {
+            self.media.update_manual_check_pending = false;
+            if let Some(id) = self.media.update_checking_toast_id.take() {
+                panels::toasts::dismiss(self, id);
+            }
+            match &status {
+                settings::UpdateStatus::UpToDate => {
+                    let version = panels::library::app_version();
+                    panels::toasts::push_notice(
+                        self,
+                        i18n::trf("MiRef {version} is the latest version.", &[("version", &version)]),
+                        String::new(),
+                    );
+                }
+                settings::UpdateStatus::Available { version, notes, .. } => {
+                    let version = update::version_label(version);
+                    let summary = update::summary_line(notes);
+                    panels::toasts::push_notice(
+                        self,
+                        i18n::trf("MiRef {version} is available", &[("version", &version)]),
+                        summary,
+                    );
+                }
+                settings::UpdateStatus::Failed(reason) if error.is_none() => {
+                    panels::toasts::push_error(
+                        self,
+                        i18n::tr("Update check failed"),
+                        reason.clone(),
+                    );
+                }
+                // Downloading shows progress in About / update banner; Ready shows the update banner.
+                settings::UpdateStatus::Downloading { .. }
+                | settings::UpdateStatus::Ready { .. }
+                | settings::UpdateStatus::Restarting { .. }
+                | settings::UpdateStatus::Checking
+                | settings::UpdateStatus::Failed(_) => {}
+            }
+        }
+        let unchanged_download = match (self.settings.update_status(), &status) {
+            (
+                settings::UpdateStatus::Downloading { version: pv, received: pr, total: pt },
+                settings::UpdateStatus::Downloading { version: nv, received: nr, total: nt },
+            ) => {
+                let pct = |r: u64, t: u64| if t > 0 { (r * 100 / t).min(100) } else { 0 };
+                let verifying = |r: u64, t: u64| t > 0 && r >= t;
+                pv == nv
+                    && (*pt > 0) == (*nt > 0)
+                    && (*nt == 0 || (pct(*pr, *pt) == pct(*nr, *nt) && verifying(*pr, *pt) == verifying(*nr, *nt)))
+            }
+            _ => false,
+        };
         self.settings.set_update_status(status);
-        let mut effects = vec![Effect::View];
+        let mut effects = if unchanged_download && !manual_pending {
+            Vec::new()
+        } else {
+            vec![Effect::View]
+        };
         if let Some(reason) = error {
             effects.push(Effect::Error(reason));
         }
@@ -1829,15 +1893,31 @@ impl Core {
         (has_visible && selected_in_group == self.selection.len()).then_some(members)
     }
 
+    fn has_remote_previews(&self) -> bool {
+        self.board_id
+            .as_deref()
+            .and_then(|id| self.sync.sessions.get(id))
+            .is_some_and(|s| !s.remote_previews.is_empty())
+    }
+
+    fn has_local_live(&self) -> bool {
+        self.board.as_ref().is_some_and(Board::has_preview)
+            || self.crop_outline().is_some()
+            || self.shaped_marquee().is_some_and(|m| !matches!(m, select::Marquee::Rect(_)))
+    }
+
     fn cached_selected_group(&self, need_frame: bool) -> Option<CachedGroup> {
         if self.selection.len() < 2 {
             return None;
         }
         let board = self.board.as_ref()?;
+        let zoom = self.camera.zoom;
+        if self.has_remote_previews() {
+            return self.compute_cached_group(zoom);
+        }
         let board_rev = board.revision();
         let overlay = self.modes.overlay;
         let slide_id = self.modes.slideshow.as_ref().and_then(|s| s.ids.get(s.index).map(String::as_str));
-        let zoom = self.camera.zoom;
 
         let zoom_stale = {
             let borrowed = self.selected_group_cache.borrow();
@@ -1860,7 +1940,7 @@ impl Core {
             }
         };
 
-        let group = self.compute_cached_group(board, zoom);
+        let group = self.compute_cached_group(zoom);
         if zoom_stale {
             if let Some(entry) = self.selected_group_cache.borrow_mut().as_mut() {
                 entry.group = group.clone();
@@ -1877,7 +1957,7 @@ impl Core {
         group
     }
 
-    fn compute_cached_group(&self, board: &Board, zoom: f64) -> Option<CachedGroup> {
+    fn compute_cached_group(&self, zoom: f64) -> Option<CachedGroup> {
         let members = self.selected_group_members()?;
         self.group_frame_recomputes.set(self.group_frame_recomputes.get() + 1);
         let mut zoom_dependent = false;
@@ -1889,7 +1969,34 @@ impl Core {
                 zoom_dependent |= item.keep_screen_size
                     || (item.kind == Kind::Connector
                         && (item.start_binding.is_some() || item.end_binding.is_some()));
-                visible.push(resolve_item_for_view(board, item, zoom));
+                let rendered = self.render_item(item);
+                let resolved = if rendered.kind == Kind::Connector
+                    && (rendered.start_binding.is_some() || rendered.end_binding.is_some())
+                {
+                    let from = rendered
+                        .start_binding
+                        .as_deref()
+                        .and_then(|id| self.render_item_by_id(id))
+                        .map(|n| text::on_screen(&n, zoom).into_owned());
+                    let to = rendered
+                        .end_binding
+                        .as_deref()
+                        .and_then(|id| self.render_item_by_id(id))
+                        .map(|n| text::on_screen(&n, zoom).into_owned());
+                    let gap = markup::connector_gap(zoom);
+                    std::borrow::Cow::Owned(markup::resolve_connector_node(
+                        &rendered,
+                        from.as_ref(),
+                        to.as_ref(),
+                        gap,
+                    ))
+                } else {
+                    match rendered {
+                        std::borrow::Cow::Borrowed(b) => text::on_screen(b, zoom),
+                        std::borrow::Cow::Owned(o) => std::borrow::Cow::Owned(text::on_screen(&o, zoom).into_owned()),
+                    }
+                };
+                visible.push(resolved);
             }
         }
         let mut frame = transform::group_frame(visible.iter().map(|item| item.as_ref()));
@@ -1912,6 +2019,9 @@ impl Core {
             && cached.selection == self.selection
         {
             return cached.group.as_ref().map(|g| g.locked);
+        }
+        if self.has_remote_previews() {
+            return self.selected_group_members().map(|members| members.iter().any(|item| item.locked));
         }
         self.cached_selected_group(false).map(|group| group.locked)
     }
@@ -2144,11 +2254,32 @@ impl Core {
         );
         let (dirty_before, working_before) = (self.library.dirty, self.working);
         let following_before = self.sync.following.clone();
+        let pre_board_id = self.board_id.clone();
+        let pre_live = if self.has_local_live() { live::build_local(self) } else { None };
+        let pre_commit_rev = self.board.as_ref().map(Board::commit_rev);
+        let preview_rev_before = self.board.as_ref().map(Board::preview_rev);
+        let crop_before = self.crop_outline().cloned();
+        let shaped_before = self.shaped_marquee.clone();
         let mut effects = self.dispatch_inner(event, state);
         // Closing the Adjust Color popover mid-drag (Escape, its trigger, a sheet close) must not leave an
         // uncommitted `board.preview` behind: settle the drag at the end of that same event.
         if self.adjust_preview && !self.adjust_popover_open() {
             effects.extend(self.commit_image_adjust());
+        }
+        let post_live_active = self.has_local_live();
+        let committed_local = self.board_id == pre_board_id
+            && self.board.as_ref().map(Board::commit_rev) != pre_commit_rev;
+        let held_changed = sync::reconcile_held_live(self, pre_live, post_live_active, committed_local);
+        let preview_changed = self.board.as_ref().map(Board::preview_rev) != preview_rev_before;
+        let draft_changed = self.crop_outline() != crop_before.as_ref() || self.shaped_marquee != shaped_before;
+        if (preview_changed || draft_changed || held_changed)
+            && let Some(presence) = sync::presence_effect(self)
+        {
+            if let Some(slot) = effects.iter_mut().rev().find(|e| matches!(e, Effect::Net(net::Out::Presence { .. }))) {
+                *slot = presence;
+            } else {
+                effects.push(presence);
+            }
         }
         effects.extend(self.shell_changes(before));
         self.view_only = view_event
@@ -3241,10 +3372,15 @@ impl Core {
             Ok(change) => {
                 self.library.dirty = true;
                 let added = change.changed.clone();
-                let mut effects = vec![Effect::Items { changed: change.changed, deleted: change.deleted }];
+                let mut changed = change.changed;
                 let before = self.selection.len();
                 self.selection.retain(|id| board.get(id).is_some());
-                if self.selection.len() != before {
+                let sel_changed = self.selection.len() != before;
+                if let Some(board_ref) = self.board.as_ref() {
+                    sync::append_bound_connectors_for_remote_previews(self, board_ref, &mut changed);
+                }
+                let mut effects = vec![Effect::Items { changed, deleted: change.deleted }];
+                if sel_changed {
                     if self.close_properties_if_unselected() {
                         effects.push(Effect::View);
                     }
@@ -5123,17 +5259,33 @@ mod tests {
     }
 
     #[test]
-    fn mouse_release_does_not_add_pressure_variation() {
-        let mut core = markup_board(vec![]);
-        run_markup_action(&mut core, Action::DrawMode(DrawMode::Pen));
-        let state = Default::default();
-        let sample = |x, pressure| Pointer { pressure: Some(pressure), ..pointer([x, 0.0]) };
-        core.dispatch(Event::PointerDown(sample(0.0, 0.5)), &state);
-        core.dispatch(Event::PointerMove(sample(20.0, 0.5)), &state);
-        core.dispatch(Event::PointerUp(sample(40.0, 0.0)), &state);
-        let items = core.board().unwrap().items();
-        assert_eq!(items[0].points.last(), Some(&[40., 0.]));
-        assert!(items[0].pressures.is_none());
+    fn mouse_pen_commit_matches_preview_ink() {
+        for zoom in [0.5, 1.0, 2.0] {
+            for (held, released) in [(None, None), (Some(0.5), Some(0.0))] {
+                let mut core = markup_board(vec![]);
+                core.set_camera(Camera { x: 0., y: 0., zoom, flip_x: false });
+                run_markup_action(&mut core, Action::DrawMode(DrawMode::Pen));
+                let state = Default::default();
+                let sample = |x, pressure| Pointer { pressure, ..pointer([x, 0.0]) };
+                core.dispatch(Event::PointerDown(sample(0.0, held)), &state);
+                core.dispatch(Event::PointerMove(sample(20.0, held)), &state);
+                core.dispatch(Event::PointerMove(sample(40.0, held)), &state);
+                let preview = core.board().unwrap().get(gesture::PREVIEW_CREATE_ID).unwrap().clone();
+
+                core.dispatch(Event::PointerUp(sample(60.0, released)), &state);
+                let items = core.board().unwrap().items();
+                assert_eq!(items.len(), 1);
+                let committed = items[0];
+                assert_eq!(committed.stroke_width, preview.stroke_width);
+                assert_eq!(committed.stroke, preview.stroke);
+                assert_eq!(committed.opacity, preview.opacity);
+                assert_eq!(committed.pressures, preview.pressures);
+                assert!(committed.pressures.is_none());
+                assert_eq!(preview.points, [[0., 0.], [20. / zoom, 0.], [40. / zoom, 0.]]);
+                // Commit simplifies the collinear points and includes the release position.
+                assert_eq!(committed.points, [[0., 0.], [60. / zoom, 0.]]);
+            }
+        }
     }
 
     #[test]

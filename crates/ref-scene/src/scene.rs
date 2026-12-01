@@ -87,27 +87,31 @@ fn item_local_transformed(item: &Item, local: [f64; 2]) -> [f64; 2] {
     item_corner(item, [x, y])
 }
 
-fn resolve_item<'a>(board: &'a ref_core::doc::Board, item: &'a Item, zoom: f64) -> std::borrow::Cow<'a, Item> {
+fn resolve_item<'a>(core: &'a Core, item: &'a Item, zoom: f64) -> std::borrow::Cow<'a, Item> {
+    let item = core.render_item(item);
     if item.kind == Kind::Connector && (item.start_binding.is_some() || item.end_binding.is_some()) {
         let from = item
             .start_binding
             .as_deref()
-            .and_then(|id| board.get(id))
-            .map(|n| ref_core::text::on_screen(n, zoom));
+            .and_then(|id| core.render_item_by_id(id))
+            .map(|n| ref_core::text::on_screen(n.as_ref(), zoom).into_owned());
         let to = item
             .end_binding
             .as_deref()
-            .and_then(|id| board.get(id))
-            .map(|n| ref_core::text::on_screen(n, zoom));
+            .and_then(|id| core.render_item_by_id(id))
+            .map(|n| ref_core::text::on_screen(n.as_ref(), zoom).into_owned());
         let gap = ref_core::markup::connector_gap(zoom);
         return std::borrow::Cow::Owned(ref_core::markup::resolve_connector_node(
-            item,
-            from.as_deref(),
-            to.as_deref(),
+            item.as_ref(),
+            from.as_ref(),
+            to.as_ref(),
             gap,
         ));
     }
-    ref_core::text::on_screen(item, zoom)
+    match item {
+        std::borrow::Cow::Borrowed(b) => ref_core::text::on_screen(b, zoom),
+        std::borrow::Cow::Owned(o) => std::borrow::Cow::Owned(ref_core::text::on_screen(&o, zoom).into_owned()),
+    }
 }
 
 fn connector_hover_subpaths(cam: &Camera, item: &Item) -> Vec<(bool, Vec<[f64; 2]>)> {
@@ -198,8 +202,9 @@ impl SceneBuilder {
     /// The board's item extent (cached).
     pub fn work(&self, core: &Core) -> Option<[f64; 4]> {
         let value = self.extent.get().unwrap_or_else(|| {
-            let items = core.board()?.items();
-            ref_core::camera::extent(&items)
+            let items: Vec<_> = core.board()?.items().into_iter().map(|i| core.render_item(i)).collect();
+            let refs: Vec<&Item> = items.iter().map(|i| i.as_ref()).collect();
+            ref_core::camera::extent(&refs)
         });
         self.extent.set(Some(value));
         value
@@ -260,7 +265,7 @@ impl SceneBuilder {
                 i.keep_screen_size
                     || (i.kind == Kind::Connector && (i.start_binding.is_some() || i.end_binding.is_some()))
             }) {
-                let item = &*resolve_item(board, item, cam.zoom);
+                let item = &*resolve_item(core, item, cam.zoom);
                 let hide = hidden_text(&item.id);
                 let cropping = core.cropping() && core.selection().contains(&item.id);
                 board::place(f, index, item, core.modes().shows(item), cropping);
@@ -308,7 +313,7 @@ impl SceneBuilder {
                         .iter()
                         .filter_map(|id| board.get(id))
                         .filter(|item| core.modes().shows(item))
-                        .map(|item| resolve_item(board, item, cam.zoom))
+                        .map(|item| resolve_item(core, item, cam.zoom))
                         .collect()
                 })
                 .unwrap_or_default()
@@ -321,7 +326,7 @@ impl SceneBuilder {
                 let board = core.board()?;
                 let item = board.get(id)?;
                 core.modes().shows(item).then(|| {
-                    let resolved = resolve_item(board, item, cam.zoom);
+                    let resolved = resolve_item(core, item, cam.zoom);
                     connector_hover_subpaths(&cam, &resolved)
                 })
             })
@@ -445,6 +450,69 @@ impl SceneBuilder {
         if let Some(shape) = outline.and_then(|m| marquee_shape(&cam, m, &outline_paths)) {
             draws.push(Draw { shape, fill: 0, stroke: accent, width: 1.5 });
         }
+        let peer_drafts = core.peer_drafts();
+        enum PeerDraftBuf {
+            Stroke { pts: Vec<[f64; 2]>, color: u32, width: f32 },
+            Connector { pts: [[f64; 2]; 2], color: u32 },
+            Marquee { marquee: Marquee, paths: Vec<(bool, Vec<[f64; 2]>)>, fill: u32, stroke: u32 },
+            GhostBox { rect: [f32; 4], fill: u32, stroke: u32 },
+        }
+        let peer_draft_bufs: Vec<PeerDraftBuf> = peer_drafts
+            .into_iter()
+            .map(|draft| {
+                let color = draft.color;
+                match draft.kind {
+                    ref_core::sync::PeerDraftKind::Stroke { points, width, highlighter } => {
+                        let pts = points.into_iter().map(|p| cam.to_screen(p)).collect();
+                        let stroke = if highlighter { (color & 0xffff_ff00) | 0x66 } else { color };
+                        let w = (width * cam.zoom as f32).clamp(1.5, 64.0);
+                        PeerDraftBuf::Stroke { pts, color: stroke, width: w }
+                    }
+                    ref_core::sync::PeerDraftKind::Connector { from, to } => {
+                        PeerDraftBuf::Connector { pts: [cam.to_screen(from), cam.to_screen(to)], color }
+                    }
+                    ref_core::sync::PeerDraftKind::Crop(marquee) => {
+                        let paths = marquee_subpaths(&cam, &marquee);
+                        PeerDraftBuf::Marquee { marquee, paths, fill: 0, stroke: color }
+                    }
+                    ref_core::sync::PeerDraftKind::Marquee(marquee) => {
+                        let paths = marquee_subpaths(&cam, &marquee);
+                        let fill = (color & 0xffff_ff00) | theme::PEER_MARQUEE_ALPHA;
+                        PeerDraftBuf::Marquee { marquee, paths, fill, stroke: color }
+                    }
+                    ref_core::sync::PeerDraftKind::GhostBox(rect) => {
+                        let r = cam.rect_to_screen(rect).map(|v| v as f32);
+                        let fill = (color & 0xffff_ff00) | theme::PEER_MARQUEE_ALPHA;
+                        PeerDraftBuf::GhostBox { rect: r, fill, stroke: color }
+                    }
+                }
+            })
+            .collect();
+        for buf in &peer_draft_bufs {
+            match buf {
+                PeerDraftBuf::Stroke { pts, color, width } if pts.len() >= 2 => {
+                    draws.push(Draw { shape: Shape::Path(pts), fill: 0, stroke: *color, width: *width });
+                }
+                PeerDraftBuf::Connector { pts, color } => {
+                    draws.push(Draw { shape: Shape::Path(pts), fill: 0, stroke: *color, width: 2.0 });
+                    draws.push(Draw {
+                        shape: Shape::Ellipse([pts[1][0] as f32, pts[1][1] as f32, 4.0, 4.0]),
+                        fill: *color,
+                        stroke: 0,
+                        width: 0.0,
+                    });
+                }
+                PeerDraftBuf::Marquee { marquee, paths, fill, stroke } => {
+                    if let Some(shape) = marquee_shape(&cam, marquee, paths) {
+                        draws.push(Draw { shape, fill: *fill, stroke: *stroke, width: 1.5 });
+                    }
+                }
+                PeerDraftBuf::GhostBox { rect, fill, stroke } => {
+                    draws.push(Draw { shape: Shape::Rect(*rect), fill: *fill, stroke: *stroke, width: 1.5 });
+                }
+                PeerDraftBuf::Stroke { .. } => {}
+            }
+        }
         f.node(&Node { id: SELECTION, parent: ROOT, kind: 1, visible: !draws.is_empty(), z: 2., order: 0, m: [1., 0., 0., 1., 0., 0.], alpha: 1. });
         if !draws.is_empty() {
             f.graphics(SELECTION, &draws);
@@ -477,7 +545,7 @@ impl SceneBuilder {
         hashes.clear();
         let zoom = core.camera().zoom;
         for (index, item) in items.iter().enumerate() {
-            let item = &*resolve_item(board, item, zoom);
+            let item = &*resolve_item(core, item, zoom);
             let hide = hidden_text(&item.id);
             let cropping = core.cropping() && core.selection().contains(&item.id);
             board::place(&mut f, index, item, core.modes().shows(item) && !hidden_editing_table(core, item), cropping);
@@ -501,7 +569,7 @@ impl SceneBuilder {
             let zoom = core.camera().zoom;
             for id in ids {
                 if let (Some(index), Some(item)) = (board.index_of(id), board.get(id)) {
-                    let item = &*resolve_item(board, item, zoom);
+                    let item = &*resolve_item(core, item, zoom);
                     let hide = hidden_text(id);
                     let cropping = core.cropping() && core.selection().contains(id);
                     board::place(&mut f, index, item, core.modes().shows(item) && !hidden_editing_table(core, item), cropping);
@@ -943,17 +1011,11 @@ mod tests {
     fn selection_frame_of_a_highlighter_covers_its_ink() {
         use ref_canvas::protocol::{Content, Geometry, Op, decode};
         use ref_core::{
-            Event, Store,
+            Event,
             doc::Board,
             gesture::{Button, Pointer},
             tool::{Tool, place},
         };
-
-        struct NullStore;
-        impl Store for NullStore {
-            fn read(&self, _: &str) -> Option<Vec<u8>> { None }
-            fn write(&self, _: &str, _: &[u8]) -> std::io::Result<()> { Ok(()) }
-        }
 
         let mut highlighter = place(Tool::Draw, [0., 0.], 1., 0).unwrap();
         highlighter.id = "h1".into();
@@ -966,7 +1028,7 @@ mod tests {
         highlighter.stroke_width = 22.;
         highlighter.highlighter = true;
 
-        let mut core = Core::new(Box::new(NullStore), 1);
+        let mut core = Core::new(Box::new(MemStore::default()), 1);
         core.dispatch(Event::Open(Board::from_items("B", vec![highlighter], 1).unwrap()), &Default::default());
         let p = |at| Pointer {
             at,
@@ -1031,13 +1093,7 @@ mod tests {
     fn moving_strokes_keep_their_ink_inside_the_drag_ring() {
         use crate::overlay::Part;
         use ref_canvas::{protocol::{Content, Geometry, decode}, scene::Scene};
-        use ref_core::{Event, Store, doc::Board, gesture::{Button, Pointer}, tool::{Tool, place}};
-
-        struct NullStore;
-        impl Store for NullStore {
-            fn read(&self, _: &str) -> Option<Vec<u8>> { None }
-            fn write(&self, _: &str, _: &[u8]) -> std::io::Result<()> { Ok(()) }
-        }
+        use ref_core::{Event, doc::Board, gesture::{Button, Pointer}, tool::{Tool, place}};
 
         for (highlighter, width, pressures) in [
             (false, 4., None),
@@ -1056,7 +1112,7 @@ mod tests {
             stroke.pressures = pressures;
             stroke.highlighter = highlighter;
 
-            let mut core = Core::new(Box::new(NullStore), 1);
+            let mut core = Core::new(Box::new(MemStore::default()), 1);
             let state = Default::default();
             core.dispatch(Event::Open(Board::from_items("B", vec![stroke], 1).unwrap()), &state);
             let pointer = |at| Pointer {
@@ -1107,16 +1163,39 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct MemStore(std::cell::RefCell<std::collections::HashMap<String, Vec<u8>>>);
+    impl ref_core::Store for MemStore {
+        fn read(&self, path: &str) -> Option<Vec<u8>> { self.0.borrow().get(path).cloned() }
+        fn write(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+            self.0.borrow_mut().insert(path.into(), data.to_vec());
+            Ok(())
+        }
+        fn remove(&self, path: &str) -> std::io::Result<()> {
+            self.0.borrow_mut().remove(path);
+            Ok(())
+        }
+    }
+
+    fn fixed_device(seed: u8) -> Box<dyn ref_core::Device> {
+        use ed25519_dalek::{Signer, SigningKey};
+        struct FixedDevice(SigningKey);
+        impl ref_core::Device for FixedDevice {
+            fn node_id(&self) -> String {
+                self.0.verifying_key().to_bytes().iter().map(|b| format!("{b:02x}")).collect()
+            }
+            fn sign(&self, message: &[u8]) -> String {
+                self.0.sign(message).to_bytes().iter().map(|b| format!("{b:02x}")).collect()
+            }
+            fn now_ms(&self) -> u64 { 1_700_000_000_000 }
+        }
+        Box::new(FixedDevice(SigningKey::from_bytes(&[seed; 32])))
+    }
+
     #[test]
     fn scene_renders_clipped_bound_connectors_hover_ring_and_legacy_unbound() {
         use ref_canvas::protocol::{Content, Geometry, Op, decode};
-        use ref_core::{Event, Store, doc::Board, gesture::{Button, Pointer}, tool::{Tool, place}};
-
-        struct NullStore;
-        impl Store for NullStore {
-            fn read(&self, _: &str) -> Option<Vec<u8>> { None }
-            fn write(&self, _: &str, _: &[u8]) -> std::io::Result<()> { Ok(()) }
-        }
+        use ref_core::{Event, doc::Board, gesture::{Button, Pointer}, tool::{Tool, place}};
 
         let mut a = place(Tool::Rectangle, [100., 50.], 1., 0).unwrap();
         a.id = "a".into();
@@ -1136,7 +1215,7 @@ mod tests {
         legacy.x = 20.; legacy.y = 220.; legacy.width = 80.; legacy.height = 1.;
         legacy.points = vec![[0., 0.], [80., 0.]];
 
-        let mut core = Core::new(Box::new(NullStore), 1);
+        let mut core = Core::new(Box::new(MemStore::default()), 1);
         core.dispatch(Event::Open(Board::from_items("B", vec![a, b, bound, legacy], 1).unwrap()), &Default::default());
         let mut sb = SceneBuilder::new([1280., 800.], 1.);
         let bytes = sb.all(&core).unwrap();
@@ -1170,5 +1249,123 @@ mod tests {
             Op::Content(SELECTION, Content::Graphics(draws)) if draws.iter().any(|d| matches!(d.geometry, Geometry::Path { .. }))
         ));
         assert!(has_hover_path, "hover target ring drawn in SELECTION layer");
+    }
+
+    #[test]
+    fn scene_renders_remote_peer_live_preview_and_ephemeral_drafts() {
+        use ref_canvas::protocol::{Content, Geometry, Op, decode};
+        use ref_core::{
+            Event, fixtures,
+            live::{LiveDraft, LiveMarquee, LivePresence, LivePreview, encode},
+            net,
+        };
+
+        let mut core = Core::new(Box::new(MemStore::default()), 1);
+        core.set_device(fixed_device(7));
+        fixtures::open_board(&mut core);
+        fixtures::peers(&mut core, &[]);
+        let board_id = core.board_id().unwrap().to_owned();
+        let peer_node = "1b2e1d7a0c4f8e11".to_owned();
+        let item_a = core.board().unwrap().get("plate-2").unwrap().clone();
+        let orig_x = item_a.x;
+        let orig_y = item_a.y;
+        let orig_screen = core.screen_rect(&item_a);
+        // Click plate-2 so selection overlay (`selection_box`, `sel-dims`) tracks it while remote peer drags it.
+        let click_at = [orig_screen[0] + orig_screen[2] * 0.5, orig_screen[1] + orig_screen[3] * 0.5];
+        let p = ref_core::gesture::Pointer {
+            at: click_at,
+            button: ref_core::gesture::Button::Left,
+            shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, pressure: None,
+        };
+        core.dispatch(Event::PointerDown(p), &Default::default());
+        core.dispatch(Event::PointerUp(p), &Default::default());
+        assert_eq!(core.selection(), ["plate-2"]);
+        let orig_ov = crate::overlay::overlay_with(&core, Some([1280., 800.]), None, false);
+        let orig_box = orig_ov.selection_box.unwrap();
+
+        let mut sb = SceneBuilder::new([1280., 800.], 1.);
+        let _ = sb.all(&core).unwrap();
+        let nid = sb.node_id_for_item("plate-2").unwrap();
+
+        // Peer sends live Move + Stroke draft -> SceneBuilder::items renders item `plate-2` at shifted position
+        // and draws the peer's stroke polyline into SELECTION.
+        let payload = encode(&LivePresence {
+            preview: Some(LivePreview::Move {
+                ids: vec!["plate-2".into()],
+                delta: [80., 45.],
+                base_first: [orig_x, orig_y],
+            }),
+            draft: Some(LiveDraft::Stroke {
+                points: vec![[10., 10.], [60., 30.], [90., 70.]],
+                width: 4.0,
+                highlighter: false,
+            }),
+        });
+        let fx = core.dispatch(
+            Event::Net(net::In::Presence {
+                board: board_id.clone(),
+                node: peer_node.clone(),
+                presence: net::Presence { live: payload, ..Default::default() },
+            }),
+            &Default::default(),
+        );
+        let changed = fx.iter().find_map(|e| match e {
+            ref_core::Effect::Items { changed, .. } => Some(changed.clone()),
+            _ => None,
+        }).expect("remote preview triggers Effect::Items");
+        assert!(changed.contains(&"plate-2".to_owned()));
+
+        let moved_frame = decode(&sb.items(&core, &changed)).unwrap();
+        let moved_tx = moved_frame.ops.iter().find_map(|op| match op {
+            Op::Node(n) if n.id == nid => Some([n.transform.0[4], n.transform.0[5]]),
+            _ => None,
+        }).expect("item node updated");
+        assert!((moved_tx[0] - (orig_x + 80.)).abs() < 1e-3 && (moved_tx[1] - (orig_y + 45.)).abs() < 1e-3);
+        assert!(moved_frame.ops.iter().any(|op| matches!(
+            op,
+            Op::Content(SELECTION, Content::Graphics(draws)) if draws.iter().any(|d| matches!(d.geometry, Geometry::Path { .. }))
+        )), "peer stroke draft drawn in SELECTION");
+        // Selection overlay (`selection_box` and `sel-dims` / captions) follows the remote preview geometry.
+        let moved_ov = crate::overlay::overlay_with(&core, Some([1280., 800.]), None, false);
+        let moved_box = moved_ov.selection_box.unwrap();
+        let expected_dx = (80.0 * core.camera().zoom) as f32;
+        let expected_dy = (45.0 * core.camera().zoom) as f32;
+        assert!(
+            (moved_box[0] - (orig_box[0] + expected_dx)).abs() < 2.0
+                && (moved_box[1] - (orig_box[1] + expected_dy)).abs() < 2.0,
+            "overlay selection_box must follow remote preview: orig={orig_box:?} moved={moved_box:?}"
+        );
+
+        // Peer switches to Crop ellipse draft + clears item preview -> item snaps back & ellipse drawn.
+        let crop_payload = encode(&LivePresence {
+            preview: None,
+            draft: Some(LiveDraft::Crop(LiveMarquee::Ellipse {
+                center: [200., 200.],
+                radii: [50., 30.],
+                rotation: 0.0,
+            })),
+        });
+        let fx2 = core.dispatch(
+            Event::Net(net::In::Presence {
+                board: board_id,
+                node: peer_node,
+                presence: net::Presence { live: crop_payload, ..Default::default() },
+            }),
+            &Default::default(),
+        );
+        let changed2 = fx2.iter().find_map(|e| match e {
+            ref_core::Effect::Items { changed, .. } => Some(changed.clone()),
+            _ => None,
+        }).expect("cleared preview triggers Effect::Items to snap back");
+        let reverted = decode(&sb.items(&core, &changed2)).unwrap();
+        let rev_tx = reverted.ops.iter().find_map(|op| match op {
+            Op::Node(n) if n.id == nid => Some([n.transform.0[4], n.transform.0[5]]),
+            _ => None,
+        }).unwrap();
+        assert!((rev_tx[0] - orig_x).abs() < 1e-3 && (rev_tx[1] - orig_y).abs() < 1e-3);
+        assert!(reverted.ops.iter().any(|op| matches!(
+            op,
+            Op::Content(SELECTION, Content::Graphics(draws)) if draws.iter().any(|d| matches!(d.geometry, Geometry::Ellipse { .. }))
+        )), "peer crop ellipse draft drawn in SELECTION");
     }
 }

@@ -166,8 +166,11 @@ fn clear_signed_out_session(core: &mut Core) -> (Vec<Effect>, bool) {
     crate::access::drop_all_peer_tickets(core);
     let mut effects = Vec::new();
     for board in active_boards {
-        core.sync.sessions.remove(&board);
+        let removed = core.sync.sessions.remove(&board);
         core.sync.auto_host_failed.remove(&board);
+        if let Some(items_fx) = crate::sync::invalidate_removed_session_live(core, &board, removed) {
+            effects.push(items_fx);
+        }
         effects.push(Effect::Net(crate::net::Out::Leave { board }));
     }
     if was_waiting {

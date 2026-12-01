@@ -19,10 +19,10 @@ use crate::board_policy::{self, BoardRelay, RelayBook, RelayPlan};
 use crate::keeper::{self, KeeperClient};
 use crate::mesh::{self, PeerEntry};
 use crate::rt::{self, Instant, MissedTickBehavior};
-use crate::wire::{self, Ctrl, LiveFrame};
+use crate::wire::{self, Ctrl, LiveFrame, WirePresence};
 use crate::{
-    BlobPolicy, Command, EpSlot, Events, KeptBlob, MAX_KEEPER_BLOBS, MAX_PARALLEL_BLOBS, Presence, SyncEvent, UserInfo, board_tag, decode_peer,
-    lod, valid_board_id, valid_hash,
+    BlobPolicy, Command, EpSlot, Events, KeptBlob, MAX_KEEPER_BLOBS, MAX_LIVE_PRESENCE_BYTES, MAX_PARALLEL_BLOBS, Presence, SyncEvent, UserInfo,
+    board_tag, decode_peer, lod, valid_board_id, valid_hash,
 };
 use iroh::endpoint::{Connection, PathList};
 #[cfg(not(target_arch = "wasm32"))]
@@ -43,6 +43,8 @@ type Tag = [u8; 16];
 const PRESENCE_EVERY: Duration = Duration::from_millis(33);
 /// Timer jitter must not push a due update to the next tick.
 const PRESENCE_SLACK: Duration = Duration::from_millis(8);
+/// Keep an unchanged active live-preview presence alive on the wire so the receiver's timeout never expires mid-hold.
+const LIVE_HEARTBEAT: Duration = Duration::from_secs(2);
 const MAX_PRIORITY_BLOBS: usize = 64;
 #[cfg(not(target_arch = "wasm32"))]
 const DIAL_TIMEOUT: Duration = Duration::from_secs(8);
@@ -181,6 +183,8 @@ struct Peer {
     mesh: PeerMesh,
     /// latest `Hello` carried `CAP_KEEP`
     keep_cap: bool,
+    /// latest `Hello` carried `CAP_PRESENCE_LIVE`
+    live_cap: bool,
     /// The selected path has a local-network remote address.
     lan: bool,
 }
@@ -282,6 +286,10 @@ fn cap_keep() -> Tag {
     ref_keep::cap_keep()
 }
 
+fn cap_presence_live() -> Tag {
+    mesh::cap_tag("presence-live-1")
+}
+
 /// Tags of our `Hello`: the joined boards, then the capability tags (spec 5.1, keeper §13).
 /// The LAN beacon carries board tags only.
 fn hello_tags(boards: impl Iterator<Item = Tag>, policy: &mesh::Policy) -> Vec<Tag> {
@@ -293,7 +301,71 @@ fn hello_tags(boards: impl Iterator<Item = Tag>, policy: &mesh::Policy) -> Vec<T
         tags.push(cap_relay_only());
     }
     tags.push(cap_keep());
+    tags.push(cap_presence_live());
     tags
+}
+
+struct PresencePeer<'a> {
+    live_cap: bool,
+    views: &'a HashMap<String, [f64; 4]>,
+    presence_sent: &'a mut HashMap<String, (Instant, Presence)>,
+    out: &'a mpsc::UnboundedSender<Ctrl>,
+}
+
+fn flush_board_presence<'a>(
+    now: Instant,
+    name: &str,
+    b: &mut Board,
+    policy: &mesh::Policy,
+    peers: impl IntoIterator<Item = PresencePeer<'a>>,
+) {
+    let Some(p) = &b.presence else { return };
+    let live_active = !p.live.is_empty();
+    if !b.presence_dirty && !live_active {
+        return;
+    }
+    let mut peers: Vec<PresencePeer<'a>> = peers.into_iter().collect();
+    let crowd = crowd_gap(policy, peers.len());
+    let mut waiting = false;
+    for peer in &mut peers {
+        let due = match peer.presence_sent.get(name) {
+            Some((at, last)) if last == p => {
+                if peer.live_cap && live_active && now.saturating_duration_since(*at) >= LIVE_HEARTBEAT {
+                    true
+                } else {
+                    continue;
+                }
+            }
+            Some((at, last)) => {
+                lod::presence_urgent(last, p)
+                    || (now + PRESENCE_SLACK).saturating_duration_since(*at)
+                        >= lod::presence_gap(p, peer.views.get(name).copied()).max(crowd)
+            }
+            None => true,
+        };
+        if due {
+            let _ = peer.out.send(build_presence_ctrl(peer.live_cap, name.to_owned(), p));
+            peer.presence_sent.insert(name.to_owned(), (now, p.clone()));
+        } else {
+            waiting = true;
+        }
+    }
+    // Slowed peers still get the final state on a later tick.
+    b.presence_dirty = waiting;
+}
+
+/// Choose v2 `Ctrl::PresenceLive` only for peers that advertised `CAP_PRESENCE_LIVE` and when `live` is non-empty.
+fn build_presence_ctrl(live_cap: bool, board: String, p: &Presence) -> Ctrl {
+    if live_cap && !p.live.is_empty() && p.live.len() <= MAX_LIVE_PRESENCE_BYTES {
+        Ctrl::PresenceLive { board, presence: WirePresence::from(p), live: p.live.clone() }
+    } else {
+        Ctrl::Presence { board, presence: WirePresence::from(p) }
+    }
+}
+
+/// `Ctrl::PresenceLive` is accepted only from a confirmed peer within the payload limit.
+fn accepts_presence_live(confirmed: bool, len: usize) -> bool {
+    confirmed && len <= MAX_LIVE_PRESENCE_BYTES
 }
 
 /// `Ctrl::Keep` is sent only to peers that advertised `CAP_KEEP` and are confirmed on the board.
@@ -1883,6 +1955,7 @@ impl Node {
             presence_sent: HashMap::new(),
             mesh: PeerMesh { mesh_opened: mesh_dial.then(Instant::now), ..PeerMesh::default() },
             keep_cap: false,
+            live_cap: false,
             lan,
         };
         peer.send(self.hello(lan));
@@ -2294,6 +2367,7 @@ impl Node {
                 p.mesh.cap = p.tags.contains(&cap_mesh());
                 p.mesh.relay_only = p.tags.contains(&cap_relay_only());
                 p.keep_cap = p.tags.contains(&cap_keep());
+                p.live_cap = p.tags.contains(&cap_presence_live());
                 let peer_relay_only = p.mesh.relay_only;
                 note_relay_proven(&mut self.relay_ever_online, peer_relay_only);
                 if changed {
@@ -2365,7 +2439,7 @@ impl Node {
                         p.send(Ctrl::Have { board: board.clone(), hashes: h.iter().cloned().collect() });
                     }
                     if let Some(pr) = self.boards.get(&board).and_then(|b| b.presence.clone()) {
-                        p.send(Ctrl::Presence { board: board.clone(), presence: pr });
+                        p.send(build_presence_ctrl(p.live_cap, board.clone(), &pr));
                     }
                     self.events.send(SyncEvent::PeerUp { board: board.clone(), node: node.clone(), user });
                 }
@@ -2400,7 +2474,26 @@ impl Node {
                     if let Some(peer) = self.peers.get_mut(&id) {
                         peer.views.insert(board.clone(), presence.viewport);
                     }
-                    self.events.send(SyncEvent::Presence { board, node, presence });
+                    self.events.send(SyncEvent::Presence {
+                        board,
+                        node,
+                        presence: presence.into_presence(Vec::new()),
+                    });
+                }
+            }
+            Ctrl::PresenceLive { board, presence, live } => {
+                if accepts_presence_live(
+                    self.confirmed(&id, &board) && self.board_path_ok(&id, &board),
+                    live.len(),
+                ) {
+                    if let Some(peer) = self.peers.get_mut(&id) {
+                        peer.views.insert(board.clone(), presence.viewport);
+                    }
+                    self.events.send(SyncEvent::Presence {
+                        board,
+                        node,
+                        presence: presence.into_presence(live),
+                    });
                 }
             }
             Ctrl::Have { board, hashes } => {
@@ -2448,41 +2541,27 @@ impl Node {
     }
 
     fn flush_presence(&mut self) {
-        let now = Instant::now();
+        self.flush_presence_at(Instant::now());
+    }
+
+    fn flush_presence_at(&mut self, now: Instant) {
         let lan_boards: HashSet<String> = {
             let policies = self.ep_slot.policies.lock().expect("board policy lock");
             self.boards.keys().filter(|name| policies.is_lan_only(name)).cloned().collect()
         };
         for (name, b) in self.boards.iter_mut() {
-            if !b.presence_dirty {
-                continue;
-            }
-            let Some(p) = &b.presence else { continue };
-            let mut waiting = false;
             let lan_only = lan_boards.contains(name);
-            let crowd = crowd_gap(
-                &self.policy,
-                self.peers.values().filter(|x| x.boards.contains(name) && (!lan_only || x.lan)).count(),
-            );
-            for peer in self.peers.values_mut().filter(|x| x.boards.contains(name) && (!lan_only || x.lan)) {
-                let due = match peer.presence_sent.get(name) {
-                    Some((_, last)) if last == p => continue,
-                    Some((at, last)) => {
-                        lod::presence_urgent(last, p)
-                            || (now + PRESENCE_SLACK).saturating_duration_since(*at)
-                                >= lod::presence_gap(p, peer.views.get(name).copied()).max(crowd)
-                    }
-                    None => true,
-                };
-                if due {
-                    peer.send(Ctrl::Presence { board: name.clone(), presence: p.clone() });
-                    peer.presence_sent.insert(name.clone(), (now, p.clone()));
-                } else {
-                    waiting = true;
-                }
-            }
-            // Slowed peers still get the final state on a later tick.
-            b.presence_dirty = waiting;
+            let peers = self
+                .peers
+                .values_mut()
+                .filter(|x| x.boards.contains(name) && (!lan_only || x.lan))
+                .map(|peer| PresencePeer {
+                    live_cap: peer.live_cap,
+                    views: &peer.views,
+                    presence_sent: &mut peer.presence_sent,
+                    out: &peer.out,
+                });
+            flush_board_presence(now, name, b, &self.policy, peers);
         }
     }
 
@@ -2939,7 +3018,7 @@ fn spawn_conn_tasks(
         rt::spawn(async move {
             if let Ok(mut s) = conn.accept_uni().await {
                 // A frame from a newer build that does not decode is skipped (spec 5.3).
-                while let Ok(frame) = wire::read_or_skip::<Ctrl>(&mut s).await {
+                while let Ok(frame) = wire::read_ctrl_or_skip(&mut s).await {
                     let Some(ctrl) = frame else { continue };
                     if tx.send(Msg::Frame { id, sid, ctrl }).is_err() {
                         return;
@@ -3113,12 +3192,109 @@ mod tests {
         let board = board_tag("b1");
         let off = mesh::Policy { enabled: false, native_pairs: false, relay_only: false };
         let native = mesh::Policy { enabled: true, native_pairs: false, relay_only: false };
-        assert_eq!(hello_tags([board].into_iter(), &off), vec![board, cap_keep()]);
-        assert_eq!(hello_tags([board].into_iter(), &native), vec![board, cap_mesh(), cap_keep()]);
+        assert_eq!(hello_tags([board].into_iter(), &off), vec![board, cap_keep(), cap_presence_live()]);
+        assert_eq!(hello_tags([board].into_iter(), &native), vec![board, cap_mesh(), cap_keep(), cap_presence_live()]);
         assert_eq!(
             hello_tags([board].into_iter(), &RELAY_ONLY),
-            vec![board, cap_mesh(), cap_relay_only(), cap_keep()]
+            vec![board, cap_mesh(), cap_relay_only(), cap_keep(), cap_presence_live()]
         );
+    }
+
+    #[test]
+    fn presence_live_respects_capability_and_size_limit() {
+        let base = Presence {
+            user: UserInfo { user_id: "u".into(), name: "A".into(), color: [1, 2, 3] },
+            cursor: Some([5.0, 6.0]),
+            drag_rect: None,
+            selection: vec!["i1".into()],
+            viewport: [0.0, 0.0, 800.0, 600.0],
+            live: vec![1, 2, 3],
+        };
+        assert!(matches!(
+            build_presence_ctrl(true, "b".into(), &base),
+            Ctrl::PresenceLive { ref live, .. } if live == &[1, 2, 3]
+        ));
+        assert!(
+            matches!(build_presence_ctrl(false, "b".into(), &base), Ctrl::Presence { .. }),
+            "old peer without CAP_PRESENCE_LIVE receives v1 Ctrl::Presence"
+        );
+        let idle = Presence { live: vec![], ..base.clone() };
+        assert!(matches!(build_presence_ctrl(true, "b".into(), &idle), Ctrl::Presence { .. }));
+        let huge = Presence { live: vec![0; MAX_LIVE_PRESENCE_BYTES + 1], ..base };
+        assert!(matches!(build_presence_ctrl(true, "b".into(), &huge), Ctrl::Presence { .. }));
+        assert!(accepts_presence_live(true, MAX_LIVE_PRESENCE_BYTES));
+        assert!(!accepts_presence_live(true, MAX_LIVE_PRESENCE_BYTES + 1));
+        assert!(!accepts_presence_live(false, 16));
+    }
+
+    #[test]
+    fn flush_board_presence_handles_mixed_live_caps_and_heartbeat() {
+        let t0 = Instant::now();
+        let policy = mesh::Policy { enabled: true, native_pairs: false, relay_only: false };
+        let live_presence = Presence {
+            user: UserInfo { user_id: "me".into(), name: "Me".into(), color: [1, 2, 3] },
+            cursor: Some([10.0, 20.0]),
+            drag_rect: None,
+            selection: vec!["r1".into()],
+            viewport: [0.0, 0.0, 800.0, 600.0],
+            live: vec![1, 9, 8],
+        };
+        let mut board = Board {
+            tag: board_tag("b1"),
+            version: vec![1],
+            presence: Some(live_presence.clone()),
+            presence_dirty: true,
+            ticket_peers: HashSet::new(),
+            members_first: false,
+        };
+        let (cap_tx, mut cap_rx) = mpsc::unbounded_channel();
+        let (old_tx, mut old_rx) = mpsc::unbounded_channel();
+        let views = HashMap::new();
+        let mut cap_sent = HashMap::new();
+        let mut old_sent = HashMap::new();
+
+        let run = |now: Instant,
+                   board: &mut Board,
+                   cap_sent: &mut HashMap<String, (Instant, Presence)>,
+                   old_sent: &mut HashMap<String, (Instant, Presence)>| {
+            flush_board_presence(
+                now,
+                "b1",
+                board,
+                &policy,
+                [
+                    PresencePeer { live_cap: true, views: &views, presence_sent: cap_sent, out: &cap_tx },
+                    PresencePeer { live_cap: false, views: &views, presence_sent: old_sent, out: &old_tx },
+                ],
+            );
+        };
+
+        // Initial flush sends PresenceLive to live_cap peer and v1 Presence to legacy peer, clearing dirty.
+        run(t0, &mut board, &mut cap_sent, &mut old_sent);
+        assert!(!board.presence_dirty);
+        assert!(matches!(cap_rx.try_recv().unwrap(), Ctrl::PresenceLive { ref live, .. } if live == &[1, 9, 8]));
+        assert!(matches!(old_rx.try_recv().unwrap(), Ctrl::Presence { .. }));
+
+        // Before LIVE_HEARTBEAT (1 s): unchanged presence emits nothing to either peer.
+        run(t0 + Duration::from_secs(1), &mut board, &mut cap_sent, &mut old_sent);
+        assert!(cap_rx.try_recv().is_err());
+        assert!(old_rx.try_recv().is_err());
+
+        // At LIVE_HEARTBEAT (2 s) with presence_dirty == false: live_cap peer receives heartbeat; legacy stays quiet.
+        run(t0 + LIVE_HEARTBEAT, &mut board, &mut cap_sent, &mut old_sent);
+        assert!(matches!(cap_rx.try_recv().unwrap(), Ctrl::PresenceLive { ref live, .. } if live == &[1, 9, 8]));
+        assert!(old_rx.try_recv().is_err());
+
+        // Idle presence clears live and emits v1 Ctrl::Presence to both peers, with no further heartbeats.
+        board.presence = Some(Presence { live: Vec::new(), ..live_presence });
+        board.presence_dirty = true;
+        let t_idle = t0 + LIVE_HEARTBEAT + Duration::from_secs(1);
+        run(t_idle, &mut board, &mut cap_sent, &mut old_sent);
+        assert!(matches!(cap_rx.try_recv().unwrap(), Ctrl::Presence { .. }));
+        assert!(matches!(old_rx.try_recv().unwrap(), Ctrl::Presence { .. }));
+        run(t_idle + LIVE_HEARTBEAT + Duration::from_secs(1), &mut board, &mut cap_sent, &mut old_sent);
+        assert!(cap_rx.try_recv().is_err());
+        assert!(old_rx.try_recv().is_err());
     }
 
     #[test]
@@ -3631,6 +3807,7 @@ mod tests {
                     presence_sent: HashMap::new(),
                     mesh: PeerMesh::default(),
                     keep_cap: true,
+                    live_cap: true,
                     lan,
                 },
             );
@@ -3810,6 +3987,7 @@ mod tests {
                         drag_rect: None,
                         selection: vec![],
                         viewport: [0.0; 4],
+                        live: vec![],
                     },
                 ),
             );
@@ -4103,5 +4281,123 @@ mod tests {
 
         a.shutdown();
         b.shutdown();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn node_ctrl_presence_live_and_flush_heartbeat() {
+        let mut h = NodeHarness::new(None, true);
+        let rt_handle = h.rt.handle().clone();
+        let _rt = rt_handle.enter();
+        let cap_id = h.peer_id;
+        let legacy_id = key(77);
+        let (legacy_tx, mut legacy_rx) = mpsc::unbounded_channel();
+        let conn_clone = h.node.peers.get(&cap_id).unwrap().conn.clone();
+        h.node.peers.insert(
+            legacy_id,
+            Peer {
+                conn: conn_clone,
+                sid: h.peer_sid + 1,
+                outgoing: true,
+                out: legacy_tx,
+                user: None,
+                tags: HashSet::new(),
+                seen_boards: HashSet::new(),
+                sent_join: HashSet::new(),
+                boards: HashSet::new(),
+                haves: HashMap::new(),
+                views: HashMap::new(),
+                presence_sent: HashMap::new(),
+                mesh: PeerMesh::default(),
+                keep_cap: false,
+                live_cap: false,
+                lan: true,
+            },
+        );
+
+        let board = "b-live";
+        h.node.handle(Msg::Cmd(Command::Join { board: board.into(), version: vec![1], peers: vec![] }));
+        let _ = h.drain_ctrl();
+        while legacy_rx.try_recv().is_ok() {}
+
+        let sample = WirePresence {
+            user: UserInfo { user_id: "u".into(), name: "Peer".into(), color: [1, 2, 3] },
+            cursor: Some([5.0, 6.0]),
+            drag_rect: None,
+            selection: vec!["r1".into()],
+            viewport: [0.0, 0.0, 800.0, 600.0],
+        };
+
+        // Unconfirmed Ctrl::PresenceLive is ignored.
+        h.node.frame(
+            cap_id,
+            Ctrl::PresenceLive { board: board.into(), presence: sample.clone(), live: vec![1, 2] },
+        );
+        assert!(h.drain_events().is_empty());
+
+        // Confirm both peers: cap_id advertises CAP_PRESENCE_LIVE, legacy_id does not.
+        h.node.frame(
+            cap_id,
+            Ctrl::Hello {
+                user: UserInfo { user_id: "c".into(), name: "Cap".into(), color: [1, 2, 3] },
+                tags: vec![board_tag(board), cap_presence_live()],
+            },
+        );
+        h.node.frame(cap_id, Ctrl::Join { board: board.into(), version: vec![1] });
+        h.node.frame(
+            legacy_id,
+            Ctrl::Hello {
+                user: UserInfo { user_id: "l".into(), name: "Legacy".into(), color: [4, 5, 6] },
+                tags: vec![board_tag(board)],
+            },
+        );
+        h.node.frame(legacy_id, Ctrl::Join { board: board.into(), version: vec![1] });
+        assert!(h.node.confirmed(&cap_id, board));
+        assert!(h.node.confirmed(&legacy_id, board));
+        assert!(h.node.peers[&cap_id].live_cap);
+        assert!(!h.node.peers[&legacy_id].live_cap);
+        let _ = h.drain_events();
+        let _ = h.drain_ctrl();
+        while legacy_rx.try_recv().is_ok() {}
+
+        // Confirmed Ctrl::PresenceLive within limit emits SyncEvent::Presence with live bytes; oversized is dropped.
+        h.node.frame(
+            cap_id,
+            Ctrl::PresenceLive { board: board.into(), presence: sample.clone(), live: vec![1, 7, 9] },
+        );
+        let evs = h.drain_events();
+        assert!(evs.iter().any(|e| matches!(e, SyncEvent::Presence { board: b, presence, .. } if b == board && presence.live == [1, 7, 9])));
+
+        h.node.frame(
+            cap_id,
+            Ctrl::PresenceLive {
+                board: board.into(),
+                presence: sample.clone(),
+                live: vec![0; MAX_LIVE_PRESENCE_BYTES + 1],
+            },
+        );
+        assert!(h.drain_events().is_empty());
+
+        // Outgoing Presence with non-empty live flushes PresenceLive to cap_id and v1 Presence to legacy_id
+        // (quiet interval and 2 s heartbeat timing are covered by the socketless flush_board_presence test).
+        let t0 = Instant::now();
+        let local = Presence {
+            user: UserInfo { user_id: "me".into(), name: "Me".into(), color: [1, 2, 3] },
+            cursor: Some([12.0, 34.0]),
+            drag_rect: None,
+            selection: vec!["r1".into()],
+            viewport: [0.0, 0.0, 800.0, 600.0],
+            live: vec![1, 42],
+        };
+        if let Some(b) = h.node.boards.get_mut(board) {
+            b.presence = Some(local);
+            b.presence_dirty = true;
+        }
+        h.node.flush_presence_at(t0);
+        assert!(!h.node.boards[board].presence_dirty);
+        assert!(h.drain_ctrl().iter().any(|c| matches!(c, Ctrl::PresenceLive { live, .. } if live == &[1, 42])));
+        assert!(matches!(legacy_rx.try_recv().unwrap(), Ctrl::Presence { .. }));
+
+        h.shutdown();
     }
 }

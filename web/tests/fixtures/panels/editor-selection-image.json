@@ -2,9 +2,17 @@
   "id": "selection",
   "widget": {
     "type": "row",
-    "gap": 3.0
+    "gap": 8.0
   },
   "children": [
+    {
+      "id": "sel:bar-grip",
+      "widget": {
+        "type": "dragHandle",
+        "tooltip": "Drag to move"
+      },
+      "children": []
+    },
     {
       "id": "sel:media-name",
       "widget": {
@@ -134,6 +142,25 @@
         "tooltip": "Flip vertically",
         "selected": false,
         "disabled": false
+      },
+      "children": []
+    },
+    {
+      "id": "sel:adjust:popover",
+      "widget": {
+        "type": "popover",
+        "trigger": {
+          "id": "sel:adjust",
+          "widget": {
+            "type": "iconButton",
+            "icon": "adjust-color.svg",
+            "tooltip": "Adjust Color",
+            "selected": false,
+            "disabled": false
+          },
+          "children": []
+        },
+        "open": false
       },
       "children": []
     },

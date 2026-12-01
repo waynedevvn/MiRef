@@ -41,6 +41,9 @@ pub(crate) fn live_wanted(kind: u8, seq: u16, area: Option<[f32; 4]>, view: Opti
 
 /// How often this person's cursor is worth sending to a peer looking at `view`.
 pub(crate) fn presence_gap(mine: &Presence, view: Option<[f64; 4]>) -> Duration {
+    if !mine.live.is_empty() {
+        return CURSOR_NEAR;
+    }
     let Some(view) = view.filter(usable) else { return CURSOR_NEAR };
     let Some([x, y]) = mine.cursor else { return CURSOR_NEAR };
     let (mx, my) = (view[2] * 0.1, view[3] * 0.1);
@@ -71,6 +74,7 @@ pub(crate) fn presence_urgent(last: &Presence, now: &Presence) -> bool {
         || last.selection != now.selection
         || last.drag_rect != now.drag_rect
         || last.cursor.is_some() != now.cursor.is_some()
+        || last.live.is_empty() != now.live.is_empty()
     {
         return true;
     }
@@ -98,6 +102,7 @@ mod tests {
             drag_rect: None,
             selection: vec![],
             viewport,
+            live: vec![],
         }
     }
 
@@ -144,6 +149,16 @@ mod tests {
         assert!(presence_urgent(&base, &selected));
         assert!(presence_urgent(&base, &presence(Some([1.0, 1.0]), [300.0, 0.0, 1000.0, 1000.0])));
         assert!(!presence_urgent(&base, &presence(Some([1.0, 1.0]), [100.0, 0.0, 1000.0, 1000.0])));
+        let mut live = base.clone();
+        live.live = vec![1, 2];
+        assert!(presence_urgent(&base, &live));
+        assert!(presence_urgent(&live, &base));
+        let mut live2 = live.clone();
+        live2.live = vec![1, 3];
+        assert!(!presence_urgent(&live, &live2));
+        let mut far_live = presence(Some([5000.0, 0.0]), VIEW);
+        far_live.live = vec![1, 2];
+        assert_eq!(presence_gap(&far_live, Some(VIEW)), CURSOR_NEAR);
     }
 
     #[test]

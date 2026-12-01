@@ -13,6 +13,29 @@ use std::{
     sync::Mutex,
 };
 
+/// Decides which download progress reads reach the UI: a change of whole percent, or 250 ms since the
+/// last one, and always the final 100% (the core reads received == total as "verifying").
+#[cfg(any(not(target_os = "linux"), test))]
+#[derive(Default)]
+struct ProgressThrottle {
+    last: Option<(u64, std::time::Instant)>,
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl ProgressThrottle {
+    fn admit(&mut self, received: u64, total: u64, now: std::time::Instant) -> bool {
+        let percent = if total == 0 { 0 } else { received.saturating_mul(100) / total };
+        let send = received >= total
+            || self.last.is_none_or(|(last, at)| {
+                percent != last || now.duration_since(at) >= Duration::from_millis(250)
+            });
+        if send {
+            self.last = Some((percent, now));
+        }
+        send
+    }
+}
+
 /// Result of invoking `ApplyUpdate` from the core.
 pub enum ApplyOutcome {
     /// Native updater helper accepted handoff; the shell must flush boards and quit so it can swap files.
@@ -164,12 +187,15 @@ impl Updater {
         let notes = fetch_release_notes(&release).unwrap_or_else(|| release.notes.clone());
 
         if crate::platform::can_install_update_in_place() {
+            let mut throttle = ProgressThrottle::default();
             let stage = crate::platform::stage_update(&self.root, &release, |received, total| {
-                report(UpdateStatus::Downloading {
-                    version: update::version_label(&release.version),
-                    received,
-                    total,
-                });
+                if throttle.admit(received, total, std::time::Instant::now()) {
+                    report(UpdateStatus::Downloading {
+                        version: update::version_label(&release.version),
+                        received,
+                        total,
+                    });
+                }
             })?;
             let version = update::version_label(&release.version);
             *self.prepared.lock().unwrap() = Some(Prepared {
@@ -299,4 +325,21 @@ fn cleanup_stale_stages(root: &Path) -> Result<()> {
         let _ = fs::remove_dir_all(entry.path());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::ProgressThrottle;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn progress_is_sent_on_new_percent_or_after_250ms_and_always_at_the_end() {
+        let (mut t, t0) = (ProgressThrottle::default(), Instant::now());
+        assert!(t.admit(0, 1000, t0));
+        assert!(!t.admit(5, 1000, t0 + Duration::from_millis(10)));
+        assert!(t.admit(10, 1000, t0 + Duration::from_millis(20))); // 1%
+        assert!(!t.admit(11, 1000, t0 + Duration::from_millis(30)));
+        assert!(t.admit(11, 1000, t0 + Duration::from_millis(300))); // 250 ms passed
+        assert!(t.admit(1000, 1000, t0 + Duration::from_millis(301))); // final 100%
+    }
 }

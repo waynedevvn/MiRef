@@ -78,8 +78,14 @@ fn two_nodes_exchange_doc_presence_and_blob() {
     b.send_doc_to(board, &a.node_id(), b"back".to_vec());
     wait(&arx, 10, |e| matches!(e, SyncEvent::DocUpdate { bytes, .. } if bytes == b"back").then_some(()));
 
-    let p =
-        Presence { user: a_cfg.user.clone(), cursor: Some([1.0, 2.0]), drag_rect: None, selection: vec!["x".into()], viewport: [0.0; 4] };
+    let p = Presence {
+        user: a_cfg.user.clone(),
+        cursor: Some([1.0, 2.0]),
+        drag_rect: None,
+        selection: vec!["x".into()],
+        viewport: [0.0; 4],
+        live: vec![],
+    };
     a.send_presence(board, p.clone());
     wait(&brx, 10, |e| matches!(e, SyncEvent::Presence { presence, .. } if presence == &p).then_some(()));
 
@@ -143,7 +149,7 @@ fn live_frames_skip_a_peer_looking_elsewhere_but_the_end_arrives() {
     a.join(board, vec![9], vec![]);
     b.join(board, vec![1], vec![a.ticket()]);
     wait(&brx, 20, |e| matches!(e, SyncEvent::DocHello { board: x, .. } if x == board).then_some(()));
-    let far = Presence { user, cursor: None, drag_rect: None, selection: vec![], viewport: [90_000.0, 90_000.0, 1000.0, 1000.0] };
+    let far = Presence { user, cursor: None, drag_rect: None, selection: vec![], viewport: [90_000.0, 90_000.0, 1000.0, 1000.0], live: vec![] };
     b.send_presence(board, far.clone());
     wait(&arx, 10, |e| matches!(e, SyncEvent::Presence { presence, .. } if presence == &far).then_some(()));
 

@@ -19,6 +19,15 @@ pub struct BoardSyncConfig {
 pub(crate) struct Session {
     pub(crate) peers: BTreeMap<String, net::PeerUser>,
     pub(crate) presence: BTreeMap<String, net::Presence>,
+    /// Decoded, validated live previews/drafts per peer node: `(arrival_seq, received_at_ms, live)`.
+    pub(crate) peer_live: BTreeMap<String, (u64, u64, crate::live::LivePresence)>,
+    peer_live_seq: u64,
+    /// Merged remote item previews across all active peers (last presence wins).
+    pub(crate) remote_previews: BTreeMap<String, crate::live::ResolvedItemPreview>,
+    /// Structured pre-commit live previews/drafts held after local commits until the matching `Out::Doc`
+    /// is flushed, so receivers never see an idle clear before the commit arrives (cancellation clears
+    /// immediately; overlapping gestures inside the send gap merge on top without dropping earlier commits).
+    held_live: Option<crate::live::LivePresence>,
     pub(crate) progress: BTreeMap<String, (u64, u64)>,
     sent: Vec<u8>,
     /// Version vector last known to have been confirmed by at least one peer (persisted in `boards/<id>/synced-version.bin`).
@@ -617,13 +626,32 @@ fn restart_for_settings(core: &mut Core) -> Vec<Effect> {
             core.sync.ticket.clear();
             core.sync.following = None;
         }
+        let mut had_live = false;
+        let mut stale_previews = Vec::new();
         if let Some(session) = core.sync.sessions.get_mut(&board) {
             session.peers.clear();
             session.presence.clear();
+            had_live = !session.peer_live.is_empty();
+            session.peer_live.clear();
+            session.held_live = None;
+            if !session.remote_previews.is_empty() {
+                stale_previews = std::mem::take(&mut session.remote_previews).into_keys().collect();
+            }
             session.progress.clear();
             session.peer_versions.clear();
             session.have.clear();
             session.want.clear();
+        }
+        if core.board_id.as_deref() == Some(board.as_str()) {
+            if !stale_previews.is_empty() {
+                if let Some(doc) = core.board.as_ref() {
+                    append_bound_connectors(doc, &mut stale_previews);
+                }
+                effects.push(Effect::Items { changed: stale_previews, deleted: Vec::new() });
+            }
+            if had_live {
+                effects.push(Effect::View);
+            }
         }
         effects.extend(start_for_inner(core, Some(&board), true));
         if core.sync.sessions.contains_key(&board) {
@@ -654,9 +682,15 @@ fn restart_board_transport(core: &mut Core, board: &str) -> Vec<Effect> {
         core.sync.ticket.clear();
         core.sync.following = None;
     }
+    let mut stale_previews = Vec::new();
     if let Some(session) = core.sync.sessions.get_mut(board) {
         session.peers.clear();
         session.presence.clear();
+        session.peer_live.clear();
+        session.held_live = None;
+        if !session.remote_previews.is_empty() {
+            stale_previews = std::mem::take(&mut session.remote_previews).into_keys().collect();
+        }
         session.progress.clear();
         session.peer_versions.clear();
         session.have.clear();
@@ -668,6 +702,12 @@ fn restart_board_transport(core: &mut Core, board: &str) -> Vec<Effect> {
         Vec::new()
     };
     let mut effects = start_for_inner(core, Some(board), true);
+    if core.board_id.as_deref() == Some(board) && !stale_previews.is_empty() {
+        if let Some(doc) = core.board.as_ref() {
+            append_bound_connectors(doc, &mut stale_previews);
+        }
+        effects.push(Effect::Items { changed: stale_previews, deleted: Vec::new() });
+    }
     effects.push(access::allow(core, board));
     effects.push(Effect::Net(net::Out::Join {
         board: board.into(),
@@ -874,7 +914,7 @@ pub(crate) fn refresh_join(core: &mut Core, board: &str) -> Vec<Effect> {
 
 /// Leave a session and disable its automatic LAN setting.
 pub fn leave(core: &mut Core, board: &str) -> Vec<Effect> {
-    core.sync.sessions.remove(board);
+    let removed = core.sync.sessions.remove(board);
     core.sync.started_relays.remove(board);
     core.sync.tickets.remove(board);
     core.sync.board_errors.remove(board);
@@ -900,9 +940,155 @@ pub fn leave(core: &mut Core, board: &str) -> Vec<Effect> {
     let mut cfg = config(core, board);
     cfg.lan = false;
     let mut effects = vec![Effect::Net(net::Out::Leave { board: board.into() }), Effect::View];
+    if let Some(items_fx) = invalidate_removed_session_live(core, board, removed) {
+        effects.push(items_fx);
+    }
     effects.extend(keep::close(core, board));
     if let Err(error) = set_config(core, board, &cfg) { effects.push(Effect::Error(error.to_string())); }
     effects
+}
+
+/// Emit an `Effect::Items` invalidation (including bound connectors) when a torn-down session
+/// held active remote live previews on the currently open board.
+pub(crate) fn invalidate_removed_session_live(core: &Core, board: &str, removed: Option<Session>) -> Option<Effect> {
+    if core.board_id.as_deref() != Some(board) {
+        return None;
+    }
+    let session = removed?;
+    if session.remote_previews.is_empty() {
+        return None;
+    }
+    let mut changed: Vec<String> = session.remote_previews.into_keys().collect();
+    if let Some(doc) = core.board.as_ref() {
+        append_bound_connectors(doc, &mut changed);
+    }
+    Some(Effect::Items { changed, deleted: Vec::new() })
+}
+
+/// Drop remote live previews/drafts belonging to peers that can no longer write `board`
+/// (e.g. after Editor→Viewer demotion or revocation) and invalidate affected open-board items.
+pub(crate) fn prune_unwritable_live(core: &mut Core, board: &str) -> Vec<Effect> {
+    let unwritable: Vec<String> = core
+        .sync
+        .sessions
+        .get(board)
+        .map(|s| {
+            s.peer_live
+                .keys()
+                .filter(|node| !access::can_write(core, board, node))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if unwritable.is_empty() {
+        return Vec::new();
+    }
+    let is_open = core.board_id.as_deref() == Some(board);
+    let active_board = is_open.then(|| core.board.as_ref()).flatten();
+    let Some(session) = core.sync.sessions.get_mut(board) else { return Vec::new() };
+    for node in unwritable {
+        session.peer_live.remove(&node);
+    }
+    let changed = rebuild_remote_previews(session, active_board);
+    if is_open && !changed.is_empty() {
+        vec![Effect::Items { changed, deleted: Vec::new() }]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Append bound connectors for any committed item in `changed` that currently has an active remote preview
+/// (e.g. locking an item locally snaps it and its bound connectors back immediately).
+pub(crate) fn append_bound_connectors_for_remote_previews(core: &Core, board: &Board, changed: &mut Vec<String>) {
+    let Some(board_id) = core.board_id.as_deref() else { return };
+    let Some(session) = core.sync.sessions.get(board_id) else { return };
+    if session.remote_previews.is_empty() {
+        return;
+    }
+    if changed.iter().any(|id| session.remote_previews.contains_key(id)) {
+        append_bound_connectors(board, changed);
+    }
+}
+
+/// Hold committed local live previews across the send-gap until `Out::Doc` is flushed, while
+/// clearing cancelled gestures immediately and preserving earlier held commits across overlapping
+/// local gestures.
+pub(crate) fn reconcile_held_live(
+    core: &mut Core,
+    pre_live: Option<crate::live::LivePresence>,
+    post_live_active: bool,
+    committed_local: bool,
+) -> bool {
+    let Some(id) = core.board_id.as_deref() else { return false };
+    let Some(board) = core.board.as_ref() else { return false };
+    let version = board.version();
+    let can_write = core.caps.edit
+        && core.library.locked_by.is_none()
+        && !core.access.pending.contains_key(id)
+        && access::can_write(core, id, &core.device.node_id());
+    let Some(session) = core.sync.sessions.get_mut(id) else { return false };
+    let has_unsent = can_write && !same_version(&session.sent, &version);
+    if !has_unsent {
+        return session.held_live.take().is_some();
+    }
+    if let Some(pre) = pre_live {
+        if !post_live_active && committed_local {
+            let next = match session.held_live.as_ref() {
+                Some(existing) => crate::live::merge_live_presence(existing, &pre, board, false),
+                None => pre,
+            };
+            let changed = session.held_live.as_ref() != Some(&next);
+            session.held_live = Some(next);
+            return changed;
+        }
+        return false;
+    }
+    if committed_local {
+        return crate::live::prune_held_for_board(&mut session.held_live, board);
+    }
+    false
+}
+
+fn append_bound_connectors(board: &Board, changed: &mut Vec<String>) {
+    if changed.is_empty() {
+        return;
+    }
+    let snapshot: BTreeSet<String> = changed.iter().cloned().collect();
+    for item in board.items() {
+        if item.kind == ref_editor::Kind::Connector
+            && (item.start_binding.as_deref().is_some_and(|id| snapshot.contains(id))
+                || item.end_binding.as_deref().is_some_and(|id| snapshot.contains(id)))
+            && !changed.contains(&item.id)
+        {
+            changed.push(item.id.clone());
+        }
+    }
+}
+
+fn rebuild_remote_previews(session: &mut Session, board: Option<&Board>) -> Vec<String> {
+    let mut ordered: Vec<(u64, &crate::live::LivePreview)> = session
+        .peer_live
+        .values()
+        .filter_map(|(seq, _, live)| live.preview.as_ref().map(|p| (*seq, p)))
+        .collect();
+    ordered.sort_by_key(|(seq, _)| *seq);
+    let next = crate::live::merge_peer_previews(ordered.into_iter().map(|(_, p)| p));
+    let mut changed = Vec::new();
+    for (id, prev) in &session.remote_previews {
+        if next.get(id) != Some(prev) {
+            changed.push(id.clone());
+        }
+    }
+    for (id, cur) in &next {
+        if session.remote_previews.get(id) != Some(cur) && !changed.contains(id) {
+            changed.push(id.clone());
+        }
+    }
+    session.remote_previews = next;
+    if let Some(board) = board {
+        append_bound_connectors(board, &mut changed);
+    }
+    changed
 }
 
 pub(crate) fn build_presence(core: &Core) -> net::Presence {
@@ -910,11 +1096,30 @@ pub(crate) fn build_presence(core: &Core) -> net::Presence {
     let a = core.camera.to_world([core.viewport[0], core.viewport[1]]);
     let b = core.camera.to_world([core.viewport[0] + core.viewport[2], core.viewport[1] + core.viewport[3]]);
     let top_left = [a[0].min(b[0]), a[1].min(b[1])];
+    let live = if core.waiting_for_access() || core.modes.slideshow.is_some() {
+        Vec::new()
+    } else {
+        let local = crate::live::build_local(core);
+        let held = core
+            .board_id
+            .as_deref()
+            .and_then(|id| core.sync.sessions.get(id))
+            .and_then(|s| s.held_live.as_ref());
+        match (held, local, core.board.as_ref()) {
+            (Some(h), Some(l), Some(board)) => {
+                crate::live::encode(&crate::live::merge_live_presence(h, &l, board, true))
+            }
+            (_, Some(l), _) => crate::live::encode(&l),
+            (Some(h), None, _) => crate::live::encode(h),
+            (None, None, _) => Vec::new(),
+        }
+    };
     net::Presence {
         cursor: core.sync.local_cursor,
         drag_rect: core.sync.local_drag_rect,
-        selection: core.selection.clone(),
+        selection: core.selection.iter().take(crate::live::MAX_PEER_SELECTION_IDS).cloned().collect(),
         viewport: [top_left[0], top_left[1], core.viewport[2] / zoom, core.viewport[3] / zoom],
+        live,
     }
 }
 
@@ -1062,25 +1267,51 @@ pub fn tick(core: &mut Core) -> Vec<Effect> {
                 Ok(bytes) => {
                     let session = core.sync.sessions.get_mut(&id).unwrap();
                     session.sent = version.clone();
+                    session.held_live = None;
                     effects.push(Effect::Net(net::Out::Doc { board: id.clone(), to: None, bytes }));
                 }
                 Err(error) => {
                     if let Some(session) = core.sync.sessions.get_mut(&id) {
                         session.sent = version.clone();
+                        session.held_live = None;
                     }
                     effects.push(Effect::Error(error.to_string()));
                 }
             }
+        } else if let Some(session) = core.sync.sessions.get_mut(&id) {
+            session.held_live = None;
         }
     } else {
         // A viewer must never flush local edits after a later promotion, while preserving
         // any persisted unsent-edits marker until the access discard rule runs.
         let session = core.sync.sessions.get_mut(&id).unwrap();
+        session.held_live = None;
         if session.synced.as_deref().is_none_or(|s| same_version(s, &version)) {
             session.sent = version;
         }
     }
     effects.push(Effect::Net(net::Out::Presence { board: id.clone(), presence: build_presence(core) }));
+    // Drop remote live previews/drafts from peers whose presence went silent (hang / network stall).
+    let now_ms = core.device.now_ms();
+    let expired_changed = if let Some(session) = core.sync.sessions.get_mut(&id) {
+        let before = session.peer_live.len();
+        session.peer_live.retain(|_, (_, at, _)| {
+            now_ms.saturating_sub(*at) < crate::live::PEER_PREVIEW_TIMEOUT_MS
+        });
+        if session.peer_live.len() != before {
+            Some(rebuild_remote_previews(session, core.board.as_ref()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(changed) = expired_changed {
+        if !changed.is_empty() {
+            effects.push(Effect::Items { changed, deleted: Vec::new() });
+        }
+        effects.push(Effect::View);
+    }
     effects.extend(blobs(core, &id));
     if access::waiting_text(core, &id).is_some() { effects.push(Effect::View); }
     effects
@@ -1331,7 +1562,7 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
         }
         net::In::BoardError { board, message } => {
             core.sync.auto_host_failed.insert(board.clone());
-            core.sync.sessions.remove(&board);
+            let removed = core.sync.sessions.remove(&board);
             core.sync.started_relays.remove(&board);
             core.sync.tickets.remove(&board);
             core.sync.keep_probe.remove(&board);
@@ -1345,7 +1576,15 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
                 core.sync.ticket.clear();
                 core.sync.last_error = message.clone();
                 crate::panels::toasts::push_error(core, tr("LAN sync error"), message.clone());
-                Ok(vec![Effect::Error(message), Effect::View])
+                let mut effects = vec![Effect::Error(message), Effect::View];
+                if let Some(session) = removed && !session.remote_previews.is_empty() {
+                    let mut changed: Vec<String> = session.remote_previews.into_keys().collect();
+                    if let Some(doc) = core.board.as_ref() {
+                        append_bound_connectors(doc, &mut changed);
+                    }
+                    effects.push(Effect::Items { changed, deleted: Vec::new() });
+                }
+                Ok(effects)
             } else {
                 Ok(vec![Effect::View])
             }
@@ -1357,6 +1596,12 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
             if let Some(board_id) = &core.board_id {
                 core.sync.auto_host_failed.insert(board_id.clone());
             }
+            let active_changed: Vec<String> = core
+                .board_id
+                .as_deref()
+                .and_then(|id| core.sync.sessions.get(id))
+                .map(|s| s.remote_previews.keys().cloned().collect())
+                .unwrap_or_default();
             core.sync.sessions.clear();
             core.sync.started_relays.clear();
             core.sync.tickets.clear();
@@ -1368,7 +1613,15 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
             core.sync.started_relay = None;
             core.sync.last_error = error.clone();
             crate::panels::toasts::push_error(core, tr("LAN sync error"), error.clone());
-            Ok(vec![Effect::Error(error), Effect::View])
+            let mut effects = vec![Effect::Error(error), Effect::View];
+            if !active_changed.is_empty() {
+                let mut changed = active_changed;
+                if let Some(doc) = core.board.as_ref() {
+                    append_bound_connectors(doc, &mut changed);
+                }
+                effects.push(Effect::Items { changed, deleted: Vec::new() });
+            }
+            Ok(effects)
         }
         net::In::Access { board, node, bytes } => {
             if !core.sync.sessions.contains_key(&board) { return Ok(vec![]); }
@@ -1416,10 +1669,17 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
         }
         net::In::PeerDown { board, node } => {
             access::peer_down(core, &board, &node);
+            let active_board = (core.board_id.as_deref() == Some(board.as_str()))
+                .then(|| core.board.as_ref())
+                .flatten();
+            let mut changed = Vec::new();
             if let Some(session) = core.sync.sessions.get_mut(&board) {
                 session.peers.remove(&node);
                 session.presence.remove(&node);
                 session.peer_versions.remove(&node);
+                if session.peer_live.remove(&node).is_some() {
+                    changed = rebuild_remote_previews(session, active_board);
+                }
                 if session.peers.is_empty()
                     && let Some(synced) = session.synced.clone()
                 {
@@ -1429,7 +1689,12 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
             if core.board_id.as_deref() == Some(&board) && core.sync.following.as_deref() == Some(&node) {
                 core.sync.following = None;
             }
-            Ok(vec![Effect::View])
+            let mut effects = Vec::new();
+            if !changed.is_empty() && core.board_id.as_deref() == Some(board.as_str()) {
+                effects.push(Effect::Items { changed, deleted: Vec::new() });
+            }
+            effects.push(Effect::View);
+            Ok(effects)
         }
         net::In::DocHello { board, node, version } => {
             if !authorized(core, &board, &node) { return Ok(vec![]); }
@@ -1461,6 +1726,7 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
             let mut effects = Vec::new();
             // Local edits nobody has been sent yet go to everybody: the reply reaches only this peer, and `sent`
             // is advanced to the current version below (with several peers the others would never get them).
+            let mut release_held = false;
             if core.board_id.as_deref() == Some(&board)
                 && core.caps.edit
                 && access::can_write(core, &board, &core.device.node_id())
@@ -1469,7 +1735,11 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
             {
                 let bytes = b.updates_since(&session.sent)?;
                 session.sent = b.version();
+                release_held = session.held_live.take().is_some();
                 effects.push(Effect::Net(net::Out::Doc { board: board.clone(), to: None, bytes }));
+            }
+            if release_held && let Some(presence) = presence_effect(core) {
+                effects.push(presence);
             }
             if let Some(bytes) = reply {
                 effects.push(Effect::Net(net::Out::Doc { board: board.clone(), to: Some(node), bytes }));
@@ -1502,15 +1772,43 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
             if !authorized(core, &board, &node) || !access::can_write(core, &board, &node) { return Ok(vec![]); }
             apply_update(core, &board, &node, &bytes)
         }
-        net::In::Presence { board, node, presence } => {
+        net::In::Presence { board, node, mut presence } => {
             if authorized(core, &board, &node) {
-                core.sync.sessions.get_mut(&board).unwrap().presence.insert(node.clone(), presence);
-                if core.board_id.as_deref() == Some(&board)
-                    && core.sync.following.as_deref() == Some(node.as_str())
-                {
+                crate::live::sanitize_selection(&mut presence.selection);
+                let decoded_live = if access::can_write(core, &board, &node) {
+                    crate::live::decode(&presence.live)
+                } else {
+                    None
+                };
+                let now_ms = core.device.now_ms();
+                let is_open = core.board_id.as_deref() == Some(board.as_str());
+                let active_board = is_open.then(|| core.board.as_ref()).flatten();
+                let changed = {
+                    let session = core.sync.sessions.get_mut(&board).unwrap();
+                    session.presence.insert(node.clone(), presence);
+                    if let Some(live) = decoded_live {
+                        let seq = match session.peer_live.get(&node) {
+                            Some((prev_seq, _, old)) if old.preview == live.preview => *prev_seq,
+                            _ => {
+                                session.peer_live_seq = session.peer_live_seq.wrapping_add(1);
+                                session.peer_live_seq
+                            }
+                        };
+                        session.peer_live.insert(node.clone(), (seq, now_ms, live));
+                    } else {
+                        session.peer_live.remove(&node);
+                    }
+                    rebuild_remote_previews(session, active_board)
+                };
+                if is_open && core.sync.following.as_deref() == Some(node.as_str()) {
                     follow_camera(core, &board, &node);
                 }
-                Ok(vec![Effect::View])
+                let mut effects = Vec::new();
+                if is_open && !changed.is_empty() {
+                    effects.push(Effect::Items { changed, deleted: Vec::new() });
+                }
+                effects.push(Effect::View);
+                Ok(effects)
             } else { Ok(vec![]) }
         }
         net::In::BlobProgress { board, hash, done, total } => {
@@ -1880,17 +2178,38 @@ pub fn send_pending(core: &mut Core) -> Vec<Effect> {
                 Ok(bytes) => {
                     let session = core.sync.sessions.get_mut(&id).unwrap();
                     session.sent = version.clone();
+                    let release_held = session.held_live.take().is_some();
                     effects.push(Effect::Net(net::Out::Doc { board: id.clone(), to: None, bytes }));
+                    if release_held && let Some(presence) = presence_effect(core) {
+                        effects.push(presence);
+                    }
                     // A dropped or pasted image goes with its `Have`, so peers can fetch it at once.
                     effects.extend(blobs(core, &id));
                 }
                 Err(error) => {
-                    if let Some(session) = core.sync.sessions.get_mut(&id) {
-                        session.sent = version.clone();
-                    }
+                    let release_held = core
+                        .sync
+                        .sessions
+                        .get_mut(&id)
+                        .map(|s| {
+                            s.sent = version.clone();
+                            s.held_live.take().is_some()
+                        })
+                        .unwrap_or(false);
                     effects.push(Effect::Error(error.to_string()));
+                    if release_held && let Some(presence) = presence_effect(core) {
+                        effects.push(presence);
+                    }
                 }
             }
+        } else if core
+            .sync
+            .sessions
+            .get_mut(&id)
+            .is_some_and(|s| s.held_live.take().is_some())
+            && let Some(presence) = presence_effect(core)
+        {
+            effects.push(presence);
         }
     }
     effects
@@ -2212,15 +2531,27 @@ fn import_updates(
         let pre_version = core.board.as_ref().unwrap().version();
         // Flush unsent local edits first. Advancing the sent vector after importing must not lose them.
         let mut flushed_local = false;
+        let mut release_held = false;
         if core.caps.edit && access::can_write(core, id, &core.device.node_id()) {
             let board = core.board.as_ref().unwrap();
             let cur = board.version();
-            if let Some(session) = core.sync.sessions.get(id)
+            let send_bytes = if let Some(session) = core.sync.sessions.get(id)
                 && !same_version(&session.sent, &cur)
             {
+                Some(board.updates_since(&session.sent)?)
+            } else {
+                None
+            };
+            if let Some(bytes) = send_bytes {
+                if let Some(session) = core.sync.sessions.get_mut(id) {
+                    release_held = session.held_live.take().is_some();
+                }
                 effects.push(Effect::Net(net::Out::Doc {
-                    board: id.into(), to: None, bytes: board.updates_since(&session.sent)?,
+                    board: id.into(), to: None, bytes,
                 }));
+                if release_held && let Some(presence) = presence_effect(core) {
+                    effects.push(presence);
+                }
                 flushed_local = true;
             }
         }
@@ -2295,7 +2626,30 @@ fn import_updates(
             core.popover = None;
             effects.push(Effect::View);
         }
-        effects.push(Effect::Items { changed: change.changed, deleted: change.deleted });
+        let mut changed = change.changed;
+        if let Some(board) = core.board.as_ref() {
+            if let Some(session) = core.sync.sessions.get_mut(id) {
+                let changed_set: std::collections::HashSet<&str> = changed.iter().map(String::as_str).collect();
+                let deleted_set: std::collections::HashSet<&str> = change.deleted.iter().map(String::as_str).collect();
+                let mut live_modified = false;
+                session.peer_live.retain(|_, (_, _, live)| {
+                    if crate::live::prune_live_for_import(live, board, &changed_set, &deleted_set) {
+                        live_modified = true;
+                    }
+                    live.preview.is_some() || live.draft.is_some()
+                });
+                if live_modified {
+                    for extra in rebuild_remote_previews(session, Some(board)) {
+                        if !changed.contains(&extra) && !change.deleted.contains(&extra) {
+                            changed.push(extra);
+                        }
+                    }
+                }
+            }
+            append_bound_connectors(board, &mut changed);
+            changed.retain(|id| !change.deleted.contains(id));
+        }
+        effects.push(Effect::Items { changed, deleted: change.deleted });
         effects.push(Effect::Selection);
     } else {
         let mut had_local = false;
@@ -3182,6 +3536,7 @@ mod tests {
                 drag_rect: Some([350., 250., 100., 50.]),
                 selection: vec!["item-1".into()],
                 viewport: [200., 100., 600., 400.],
+                live: Vec::new(),
             },
         });
         let sels = owner.peer_selections();
@@ -3209,6 +3564,7 @@ mod tests {
                 drag_rect: None,
                 selection: vec![],
                 viewport: [600., 500., 1200., 800.],
+                live: Vec::new(),
             },
         });
         assert!((owner.camera.zoom - 1.0).abs() < 1e-6);
@@ -4505,6 +4861,1286 @@ mod tests {
             "flush must not emit sync or Keeper network ops for a foreign-locked board: {effects:?}"
         );
     }
+
+    fn two_peers(items: Vec<ref_editor::Node>) -> (Core, Core, std::rc::Rc<std::cell::Cell<u64>>) {
+        let (mut a, _clock_a) = crate::access::tests::core_with_clock(7);
+        let (mut b, clock_b) = crate::access::tests::core_with_clock(8);
+        let node_a = a.device.node_id();
+        let node_b = b.device.node_id();
+        let record = shared(&mut a, &node_b, Role::Editor);
+        // Share the exact same board snapshot and signed access record to peer B.
+        let board_a = Board::from_items("Live", items, 1).unwrap();
+        let snap = board_a.snapshot().unwrap();
+        let board_b = Board::from_snapshot(&snap, 2).unwrap();
+        let ver = board_a.version();
+        a.board_id = Some("board-1".into());
+        a.board = Some(board_a);
+        a.dispatch(crate::Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        a.sync.started = true;
+        a.sync.sessions.insert("board-1".into(), Session { sent: ver.clone(), ..Session::default() });
+        peer_up(&mut a, &node_b);
+
+        b.access.token = Some(crate::access::tests::token(&a, &node_b));
+        open_link(&mut b, &make_link("board-1", Some(&node_a)));
+        let rec_bytes = serde_json::to_vec(&serde_json::json!({ "record": record })).unwrap();
+        on_net(&mut b, net::In::Access { board: "board-1".into(), node: node_a.clone(), bytes: rec_bytes });
+        b.board_id = Some("board-1".into());
+        b.board = Some(board_b);
+        b.dispatch(crate::Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        b.sync.started = true;
+        b.sync.sessions.insert("board-1".into(), Session { sent: ver, ..Session::default() });
+        peer_up(&mut b, &node_a);
+        assert!(authorized(&b, "board-1", &node_a), "peer B must authorize peer A");
+        assert!(access::can_write(&b, "board-1", &node_a), "peer A must be writable on peer B");
+        (a, b, clock_b)
+    }
+
+    fn last_presence(effects: &[Effect]) -> Option<net::Presence> {
+        effects.iter().rev().find_map(|e| match e {
+            Effect::Net(net::Out::Presence { presence, .. }) => Some(presence.clone()),
+            _ => None,
+        })
+    }
+
+    fn relay_presence(from: &Core, effects: &[Effect], to: &mut Core) -> Vec<Effect> {
+        let Some(p) = last_presence(effects) else { return Vec::new() };
+        on_net(to, net::In::Presence { board: "board-1".into(), node: from.device.node_id(), presence: p })
+    }
+
+    fn sync_doc(from: &mut Core, to: &mut Core) -> Vec<Effect> {
+        let out = send_pending(from);
+        let bytes = out
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Net(net::Out::Doc { bytes, .. }) => Some(bytes),
+                _ => None,
+            })
+            .expect("expected immediate Out::Doc from send_pending");
+        on_net(to, net::In::DocUpdate { board: "board-1".into(), node: from.device.node_id(), bytes })
+    }
+
+    fn ptr(at: [f64; 2]) -> crate::gesture::Pointer {
+        crate::gesture::Pointer {
+            at,
+            button: crate::gesture::Button::Left,
+            shift: false,
+            alt: false,
+            cmd: false,
+            ctrl: false,
+            clicks: 1,
+            space: false,
+            pressure: None,
+        }
+    }
+
+    #[test]
+    fn peer_live_drag_cancel_peer_down_timeout_and_commit_without_double_jump() {
+        let mut r1 = crate::library::item("r1", ref_editor::Kind::Rectangle, 100., 100.);
+        r1.width = 120.;
+        r1.height = 80.;
+        let mut r2 = crate::library::item("r2", ref_editor::Kind::Rectangle, 400., 100.);
+        r2.width = 120.;
+        r2.height = 80.;
+        let mut conn = crate::library::item("c1", ref_editor::Kind::Connector, 220., 140.);
+        conn.width = 180.;
+        conn.height = 1.;
+        conn.points = vec![[0., 0.], [180., 0.]];
+        conn.start_binding = Some("r1".into());
+        conn.end_binding = Some("r2".into());
+
+        let (mut a, mut b, clock_b) = two_peers(vec![r1, r2, conn]);
+        let node_a = a.device.node_id();
+
+        // 1. Peer A drags r1 by (+60, +40); doc on A is NOT written yet, presence carries live Move.
+        a.dispatch(crate::Event::PointerDown(ptr([150., 140.])), &Default::default());
+        let drag_fx = a.dispatch(crate::Event::PointerMove(ptr([210., 180.])), &Default::default());
+        assert!(send_pending(&mut a).is_empty(), "live drag must not write to CRDT before release");
+        let b_fx = relay_presence(&a, &drag_fx, &mut b);
+        let changed = b_fx.iter().find_map(|e| match e {
+            Effect::Items { changed, .. } => Some(changed.clone()),
+            _ => None,
+        }).expect("remote preview must emit Effect::Items");
+        assert!(changed.contains(&"r1".to_owned()) && changed.contains(&"c1".to_owned()), "bound connector included: {changed:?}");
+        let rendered = b.render_item_by_id("r1").unwrap();
+        assert!((rendered.x - 160.).abs() < 1e-6 && (rendered.y - 140.).abs() < 1e-6);
+        assert_eq!(b.board.as_ref().unwrap().committed("r1").unwrap().x, 100., "committed doc untouched");
+        // Peer selection box follows the dragged item.
+        let sel = b.peer_selections();
+        assert!(sel.iter().any(|s| !s.marquee && (s.rect[0] - 160.).abs() < 1e-6 && (s.rect[1] - 140.).abs() < 1e-6));
+
+        // 2. Esc / PointerCancel on A clears preview and snaps B back to doc state.
+        let cancel_fx = a.dispatch(crate::Event::PointerCancel, &Default::default());
+        let b_cancel = relay_presence(&a, &cancel_fx, &mut b);
+        assert!(b_cancel.iter().any(|e| matches!(e, Effect::Items { changed, .. } if changed.contains(&"r1".to_owned()))));
+        assert!((b.render_item_by_id("r1").unwrap().x - 100.).abs() < 1e-6);
+
+        // 3. Drag again, then simulate DocUpdate arriving BEFORE the cleared presence -> no double jump!
+        a.dispatch(crate::Event::PointerDown(ptr([150., 140.])), &Default::default());
+        let drag2 = a.dispatch(crate::Event::PointerMove(ptr([200., 170.])), &Default::default());
+        relay_presence(&a, &drag2, &mut b);
+        assert!((b.render_item_by_id("r1").unwrap().x - 150.).abs() < 1e-6);
+        let up_fx = a.dispatch(crate::Event::PointerUp(ptr([200., 170.])), &Default::default());
+        sync_doc(&mut a, &mut b);
+        assert!((b.render_item_by_id("r1").unwrap().x - 150.).abs() < 1e-6, "no double-jump on commit");
+        assert!((b.board.as_ref().unwrap().committed("r1").unwrap().x - 150.).abs() < 1e-6);
+        relay_presence(&a, &up_fx, &mut b);
+        assert!((b.render_item_by_id("r1").unwrap().x - 150.).abs() < 1e-6);
+
+        // 4. Drag again, then simulate presence timeout on B -> snaps back cleanly.
+        a.dispatch(crate::Event::PointerDown(ptr([200., 170.])), &Default::default());
+        let drag3 = a.dispatch(crate::Event::PointerMove(ptr([260., 170.])), &Default::default());
+        relay_presence(&a, &drag3, &mut b);
+        assert!((b.render_item_by_id("r1").unwrap().x - 210.).abs() < 1e-6);
+        clock_b.set(clock_b.get() + crate::live::PEER_PREVIEW_TIMEOUT_MS + 100);
+        let tick_fx = tick(&mut b);
+        assert!(tick_fx.iter().any(|e| matches!(e, Effect::Items { changed, .. } if changed.contains(&"r1".to_owned()))));
+        assert!((b.render_item_by_id("r1").unwrap().x - 150.).abs() < 1e-6, "snapped back on timeout");
+
+        // 5. Re-deliver drag, then simulate PeerDown -> snaps back cleanly.
+        relay_presence(&a, &drag3, &mut b);
+        assert!((b.render_item_by_id("r1").unwrap().x - 210.).abs() < 1e-6);
+        let down_fx = on_net(&mut b, net::In::PeerDown { board: "board-1".into(), node: node_a });
+        assert!(down_fx.iter().any(|e| matches!(e, Effect::Items { changed, .. } if changed.contains(&"r1".to_owned()))));
+        assert!((b.render_item_by_id("r1").unwrap().x - 150.).abs() < 1e-6, "snapped back on PeerDown");
+    }
+
+    #[test]
+    fn peer_live_resize_rotate_crop_param_and_panel_previews() {
+        let mut rect = crate::library::item("rect", ref_editor::Kind::Rectangle, 100., 100.);
+        rect.width = 120.;
+        rect.height = 80.;
+        rect.shape = Some(ref_editor::ShapeKind::Star);
+        rect.fill = "#ff0000".into();
+        rect.stroke = "#00ff00".into();
+        let mut img = crate::library::item("img", ref_editor::Kind::Image, 300., 100.);
+        img.width = 200.;
+        img.height = 150.;
+        img.asset = Some("a".repeat(64));
+        let mut tbl = crate::library::item("tbl", ref_editor::Kind::Table, 600., 100.);
+        tbl.width = 240.;
+        tbl.height = 96.;
+        tbl.table = Some(ref_editor::Table {
+            columns: vec![120., 120.],
+            heights: vec![48., 48.],
+            rows: vec![
+                vec![ref_editor::Cell { text: "A".into(), fill: None }, ref_editor::Cell { text: "B".into(), fill: None }],
+                vec![ref_editor::Cell { text: "C".into(), fill: None }, ref_editor::Cell { text: "D".into(), fill: None }],
+            ],
+            header_row: true,
+            header_col: false,
+        });
+
+        let (mut a, mut b, _) = two_peers(vec![rect, img, tbl]);
+
+        // Properties sliders: angle, opacity, shape-ratio, fill color picker -> all emit Presence automatically.
+        a.selection = vec!["rect".into()];
+        let fx = a.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Properties, "properties:angle".into(), crate::ui::Value::Number(45.)),
+            &Default::default(),
+        );
+        relay_presence(&a, &fx, &mut b);
+        assert!((b.render_item_by_id("rect").unwrap().rotation - 45.).abs() < 1e-6);
+
+        let fx = a.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Properties, "properties:opacity".into(), crate::ui::Value::Number(35.)),
+            &Default::default(),
+        );
+        relay_presence(&a, &fx, &mut b);
+        assert!((b.render_item_by_id("rect").unwrap().opacity - 0.35).abs() < 1e-3);
+
+        let fx = a.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Properties, "properties:shape-ratio".into(), crate::ui::Value::Number(70.)),
+            &Default::default(),
+        );
+        relay_presence(&a, &fx, &mut b);
+        assert!((b.render_item_by_id("rect").unwrap().shape_ratio.unwrap() - 0.7).abs() < 1e-6);
+
+        let fx = a.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Properties, "properties:fill:sv".into(), crate::ui::Value::Point(0.5, 0.5)),
+            &Default::default(),
+        );
+        relay_presence(&a, &fx, &mut b);
+        assert_ne!(b.render_item_by_id("rect").unwrap().fill, "#ff0000");
+
+        // Selection bar color picker preview (panels/selection.rs).
+        let fx = a.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Selection, "sel:color:stroke:sv".into(), crate::ui::Value::Point(0.2, 0.8)),
+            &Default::default(),
+        );
+        relay_presence(&a, &fx, &mut b);
+        assert_ne!(b.render_item_by_id("rect").unwrap().stroke, "#00ff00");
+
+        // Release/commit clears preview and syncs doc.
+        let fx = a.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Properties, "properties:angle".into(), crate::ui::Value::Click),
+            &Default::default(),
+        );
+        relay_presence(&a, &fx, &mut b);
+
+        // Adjust Color preview on image (lib.rs::preview_image_adjust).
+        a.selection = vec!["img".into()];
+        a.popover = Some("sel:adjust:popover".into());
+        let fx = a.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Selection, "sel:adjust:exposure".into(), crate::ui::Value::Number(0.6)),
+            &Default::default(),
+        );
+        relay_presence(&a, &fx, &mut b);
+        assert!((b.render_item_by_id("img").unwrap().adjust.unwrap().exposure - 0.6).abs() < 1e-4);
+        let fx = a.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Selection, "sel:adjust:exposure".into(), crate::ui::Value::Click),
+            &Default::default(),
+        );
+        relay_presence(&a, &fx, &mut b);
+        a.popover = None;
+
+        // Crop preview via board.preview (crop edge / crop pan).
+        let mut cropped = a.board.as_ref().unwrap().committed("img").unwrap().clone();
+        cropped.crop = Some([0.1, 0.2, 0.6, 0.5]);
+        cropped.width = 120.;
+        cropped.height = 75.;
+        a.board.as_mut().unwrap().preview(vec![cropped]);
+        let p = build_presence(&a);
+        on_net(&mut b, net::In::Presence { board: "board-1".into(), node: a.device.node_id(), presence: p });
+        let r_img = b.render_item_by_id("img").unwrap();
+        assert_eq!(r_img.crop, Some([0.1, 0.2, 0.6, 0.5]));
+        assert!((r_img.width - 120.).abs() < 1e-6);
+
+        // Table column resize preview (panels/table.rs).
+        a.selection = vec!["tbl".into()];
+        a.editing_table = Some("tbl".into());
+        let fx = a.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Table, "table:col-resize:0".into(), crate::ui::Value::Number(40.)),
+            &Default::default(),
+        );
+        relay_presence(&a, &fx, &mut b);
+        let r_tbl = b.render_item_by_id("tbl").unwrap();
+        assert!((r_tbl.table.as_ref().unwrap().columns[0] - 160.).abs() < 1e-6);
+        assert!((r_tbl.width - 280.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn peer_live_drafts_stroke_connector_reconnect_crop_marquee_and_overflow_cap() {
+        let mut r1 = crate::library::item("r1", ref_editor::Kind::Rectangle, 100., 100.);
+        r1.width = 100.;
+        r1.height = 80.;
+        let mut r2 = crate::library::item("r2", ref_editor::Kind::Rectangle, 400., 100.);
+        r2.width = 100.;
+        r2.height = 80.;
+        let mut img = crate::library::item("img", ref_editor::Kind::Image, 100., 300.);
+        img.width = 200.;
+        img.height = 150.;
+        img.asset = Some("b".repeat(64));
+        let mut conn = crate::library::item("c1", ref_editor::Kind::Connector, 200., 140.);
+        conn.width = 200.;
+        conn.height = 1.;
+        conn.points = vec![[0., 0.], [200., 0.]];
+        conn.start_binding = Some("r1".into());
+        conn.end_binding = Some("r2".into());
+
+        let (mut a, mut b, _) = two_peers(vec![r1, r2, img, conn]);
+
+        // 1. Freehand draw stroke in progress -> PeerDraftKind::Stroke.
+        let st = a.ui_state(false, false);
+        a.dispatch(crate::Event::Run(crate::action::Action::Tool(crate::tool::Tool::Draw)), &st);
+        a.dispatch(crate::Event::PointerDown(ptr([20., 20.])), &Default::default());
+        let fx = a.dispatch(crate::Event::PointerMove(ptr([60., 45.])), &Default::default());
+        relay_presence(&a, &fx, &mut b);
+        assert!(b.peer_drafts().iter().any(|d| matches!(&d.kind, PeerDraftKind::Stroke { points, .. } if points.len() >= 2)));
+        let cancel = a.dispatch(crate::Event::PointerCancel, &Default::default());
+        relay_presence(&a, &cancel, &mut b);
+        assert!(b.peer_drafts().is_empty());
+
+        // 2. Connector being drawn -> PeerDraftKind::Connector.
+        let st = a.ui_state(false, false);
+        a.dispatch(crate::Event::Run(crate::action::Action::Tool(crate::tool::Tool::Connector)), &st);
+        a.dispatch(crate::Event::PointerDown(ptr([150., 140.])), &Default::default());
+        let fx = a.dispatch(crate::Event::PointerMove(ptr([320., 210.])), &Default::default());
+        relay_presence(&a, &fx, &mut b);
+        assert!(b.peer_drafts().iter().any(|d| matches!(d.kind, PeerDraftKind::Connector { .. })));
+        let cancel = a.dispatch(crate::Event::PointerCancel, &Default::default());
+        relay_presence(&a, &cancel, &mut b);
+
+        // 3. Reconnecting an existing connector -> live item preview moves endpoint & detaches end_binding.
+        let st = a.ui_state(false, false);
+        a.dispatch(crate::Event::Run(crate::action::Action::Tool(crate::tool::Tool::Select)), &st);
+        a.selection = vec!["c1".into()];
+        // Drag the end handle of c1 (at ~[396, 140]) down to [350, 260].
+        a.dispatch(crate::Event::PointerDown(ptr([396., 140.])), &Default::default());
+        let fx = a.dispatch(crate::Event::PointerMove(ptr([350., 260.])), &Default::default());
+        relay_presence(&a, &fx, &mut b);
+        let rc = b.render_item_by_id("c1").unwrap();
+        assert_eq!(rc.end_binding, None, "detached endpoint synced during reconnect");
+        assert!((rc.y + rc.points[1][1] - 260.).abs() < 2.0, "live connector tip moved to cursor");
+        let cancel = a.dispatch(crate::Event::PointerCancel, &Default::default());
+        relay_presence(&a, &cancel, &mut b);
+        assert_eq!(b.render_item_by_id("c1").unwrap().end_binding.as_deref(), Some("r2"));
+
+        // 4. CropRegion draft outline -> PeerDraftKind::Crop.
+        a.selection = vec!["img".into()];
+        a.crop_mode = true;
+        a.crop_shape = ref_editor::CropShape::Ellipse;
+        a.dispatch(crate::Event::PointerDown(ptr([120., 320.])), &Default::default());
+        let fx = a.dispatch(crate::Event::PointerMove(ptr([260., 420.])), &Default::default());
+        relay_presence(&a, &fx, &mut b);
+        assert!(b.peer_drafts().iter().any(|d| matches!(d.kind, PeerDraftKind::Crop(crate::select::Marquee::Ellipse { .. }))));
+        let cancel = a.dispatch(crate::Event::PointerCancel, &Default::default());
+        relay_presence(&a, &cancel, &mut b);
+        a.crop_mode = false;
+
+        // 5. Shaped marquee (Lasso) -> PeerDraftKind::Marquee.
+        a.selection.clear();
+        a.select_mode = crate::tool::SelectMode::Lasso;
+        a.dispatch(crate::Event::PointerDown(ptr([500., 500.])), &Default::default());
+        let fx = a.dispatch(crate::Event::PointerMove(ptr([560., 540.])), &Default::default());
+        relay_presence(&a, &fx, &mut b);
+        assert!(b.peer_drafts().iter().any(|d| matches!(d.kind, PeerDraftKind::Marquee(crate::select::Marquee::Lasso(_)))));
+        let cancel = a.dispatch(crate::Event::PointerCancel, &Default::default());
+        relay_presence(&a, &cancel, &mut b);
+
+        // 6. Cap > 256 items collapses to GhostBox.
+        let many: Vec<ref_editor::Node> = (0..(crate::live::MAX_PREVIEW_ITEMS + 5))
+            .map(|i| {
+                let mut n = crate::library::item(&format!("m{i}"), ref_editor::Kind::Rectangle, i as f64 * 10., 0.);
+                n.width = 20.;
+                n.height = 20.;
+                n
+            })
+            .collect();
+        let (mut a2, mut b2, _) = two_peers(many.clone());
+        let shifted: Vec<ref_editor::Node> = many.into_iter().map(|mut n| { n.x += 50.; n }).collect();
+        a2.board.as_mut().unwrap().preview(shifted);
+        let p = build_presence(&a2);
+        on_net(&mut b2, net::In::Presence { board: "board-1".into(), node: a2.device.node_id(), presence: p });
+        assert!(b2.peer_drafts().iter().any(|d| matches!(d.kind, PeerDraftKind::GhostBox(_))));
+        assert_eq!(b2.render_item_by_id("m0").unwrap().x, 0., "ghost box does not patch individual items");
+    }
+
+    #[test]
+    fn peer_live_filters_locked_hidden_viewer_local_precedence_and_last_writer_wins() {
+        let mut m = guest_mesh();
+        let mut unlocked = crate::library::item("u1", ref_editor::Kind::Rectangle, 10., 20.);
+        unlocked.width = 50.;
+        unlocked.height = 50.;
+        let mut locked = crate::library::item("l1", ref_editor::Kind::Rectangle, 100., 20.);
+        locked.width = 50.;
+        locked.height = 50.;
+        locked.locked = true;
+        m.me.board = Some(Board::from_items("Shared", vec![unlocked, locked], 1).unwrap());
+        peer_up(&mut m.me, &m.ed);
+        peer_up(&mut m.me, &m.rm);
+        peer_up(&mut m.me, &m.vw);
+
+        let make_move = |ids: Vec<&str>, dx: f64| {
+            crate::live::encode(&crate::live::LivePresence {
+                preview: Some(crate::live::LivePreview::Move {
+                    ids: ids.into_iter().map(str::to_owned).collect(),
+                    delta: [dx, 0.],
+                    base_first: [10., 20.],
+                }),
+                draft: None,
+            })
+        };
+
+        // Viewer live payload is ignored.
+        on_net(&mut m.me, net::In::Presence {
+            board: "board-1".into(),
+            node: m.vw.clone(),
+            presence: net::Presence { live: make_move(vec!["u1"], 99.), ..Default::default() },
+        });
+        assert_eq!(m.me.render_item_by_id("u1").unwrap().x, 10., "viewer cannot move items live");
+
+        // Locked item & unknown ID are ignored; unlocked item moves.
+        on_net(&mut m.me, net::In::Presence {
+            board: "board-1".into(),
+            node: m.ed.clone(),
+            presence: net::Presence { live: make_move(vec!["u1", "l1", "missing"], 40.), ..Default::default() },
+        });
+        assert_eq!(m.me.render_item_by_id("u1").unwrap().x, 50.);
+        assert_eq!(m.me.render_item_by_id("l1").unwrap().x, 100., "locked item ignores remote preview");
+
+        // Second editor drags the same item -> last presence wins visually.
+        on_net(&mut m.me, net::In::Presence {
+            board: "board-1".into(),
+            node: m.rm.clone(),
+            presence: net::Presence { live: make_move(vec!["u1"], 120.), ..Default::default() },
+        });
+        assert_eq!(m.me.render_item_by_id("u1").unwrap().x, 130., "last presence wins");
+
+        // Local preview takes precedence over remote preview.
+        let mut local_moved = m.me.board.as_ref().unwrap().committed("u1").unwrap().clone();
+        local_moved.x = 777.;
+        m.me.board.as_mut().unwrap().preview(vec![local_moved]);
+        assert_eq!(m.me.render_item_by_id("u1").unwrap().x, 777., "local preview wins over remote");
+    }
+
+    #[test]
+    fn committed_actions_sync_promptly_between_two_peers() {
+        let mut txt = crate::library::item("t1", ref_editor::Kind::Text, 10., 10.);
+        txt.text = "hi".into();
+        let mut r1 = crate::library::item("r1", ref_editor::Kind::Rectangle, 100., 100.);
+        r1.width = 80.;
+        r1.height = 60.;
+        r1.z = 1.;
+        let mut r2 = crate::library::item("r2", ref_editor::Kind::Rectangle, 300., 160.);
+        r2.width = 80.;
+        r2.height = 60.;
+        r2.z = 2.;
+        let mut img = crate::library::item("img", ref_editor::Kind::Image, 500., 100.);
+        img.width = 200.;
+        img.height = 150.;
+        img.asset = Some("c".repeat(64));
+        let mut tbl = crate::library::item("tbl", ref_editor::Kind::Table, 100., 300.);
+        tbl.width = 200.;
+        tbl.height = 80.;
+        tbl.table = Some(ref_editor::Table {
+            columns: vec![100., 100.],
+            heights: vec![40., 40.],
+            rows: vec![
+                vec![ref_editor::Cell { text: "A1".into(), fill: None }, ref_editor::Cell { text: "B1".into(), fill: None }],
+                vec![ref_editor::Cell { text: "A2".into(), fill: None }, ref_editor::Cell { text: "B2".into(), fill: None }],
+            ],
+            header_row: false,
+            header_col: false,
+        });
+
+        let (mut a, mut b, _) = two_peers(vec![txt, r1, r2, img, tbl]);
+        let node_a = a.device.node_id();
+        let mut clock_ms = 1_000u64;
+        let mut last_send_ms = 0u64;
+        let mut send_due = false;
+        let mut run_scheduled = |a: &mut Core, b: &mut Core, fx: Vec<Effect>, label: &str| {
+            if fx.iter().any(|e| matches!(e, Effect::Items { .. } | Effect::View | Effect::Selection)) {
+                send_due = true;
+            }
+            assert!(send_due, "{label} must emit an effect that schedules send_pending");
+            // Advance fake clock by 10 ms to exercise the 50 ms send gap, then flush when due.
+            clock_ms += 10;
+            let elapsed = clock_ms.saturating_sub(last_send_ms);
+            if elapsed < 50 {
+                clock_ms += 50 - elapsed;
+            }
+            send_due = false;
+            let out = a.send_pending();
+            assert!(!out.is_empty(), "{label} must emit Out::Doc on scheduled flush");
+            last_send_ms = clock_ms;
+            let mut saw_doc = false;
+            for e in out {
+                match e {
+                    Effect::Net(net::Out::Doc { bytes, .. }) => {
+                        saw_doc = true;
+                        on_net(b, net::In::DocUpdate { board: "board-1".into(), node: node_a.clone(), bytes });
+                    }
+                    Effect::Net(net::Out::Presence { presence, .. }) => {
+                        on_net(b, net::In::Presence { board: "board-1".into(), node: node_a.clone(), presence });
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_doc, "{label} must flush Out::Doc");
+        };
+
+        // 1. Text typing per keystroke.
+        a.dispatch(crate::Event::TextStart, &Default::default());
+        let fx = a.dispatch(crate::Event::Text("t1".into(), "hello".into()), &Default::default());
+        run_scheduled(&mut a, &mut b, fx, "text typing");
+        assert_eq!(b.board.as_ref().unwrap().get("t1").unwrap().text, "hello");
+        a.dispatch(crate::Event::TextEnd, &Default::default());
+
+        // 2. Create item (place rectangle).
+        let st = a.ui_state(false, false);
+        a.dispatch(crate::Event::Run(crate::action::Action::Tool(crate::tool::Tool::Rectangle)), &st);
+        let mut fx = a.dispatch(crate::Event::PointerDown(ptr([50., 450.])), &Default::default());
+        fx.extend(a.dispatch(crate::Event::PointerUp(ptr([50., 450.])), &Default::default()));
+        run_scheduled(&mut a, &mut b, fx, "create rectangle");
+        assert_eq!(b.board.as_ref().unwrap().items().len(), 6);
+
+        // 3. Duplicate.
+        let st = a.ui_state(false, false);
+        a.dispatch(crate::Event::Run(crate::action::Action::Tool(crate::tool::Tool::Select)), &st);
+        a.selection = vec!["r1".into()];
+        let st = a.ui_state(false, false);
+        let fx = a.dispatch(crate::Event::Run(crate::action::Action::Duplicate), &st);
+        run_scheduled(&mut a, &mut b, fx, "duplicate");
+        assert_eq!(b.board.as_ref().unwrap().items().len(), 7);
+
+        // 4. Paste text -> creates text node.
+        let fx = a.dispatch(crate::Event::Paste("pasted".into()), &Default::default());
+        run_scheduled(&mut a, &mut b, fx, "paste");
+        assert!(b.board.as_ref().unwrap().items().iter().any(|n| n.text == "pasted"));
+
+        // 5. Delete.
+        let pasted_id = a.board.as_ref().unwrap().items().iter().find(|n| n.text == "pasted").unwrap().id.clone();
+        a.selection = vec![pasted_id.clone()];
+        let st = a.ui_state(false, false);
+        let fx = a.dispatch(crate::Event::Run(crate::action::Action::Delete), &st);
+        run_scheduled(&mut a, &mut b, fx, "delete");
+        assert!(b.board.as_ref().unwrap().get(&pasted_id).is_none());
+
+        // 6. Group / Ungroup.
+        a.selection = vec!["r1".into(), "r2".into()];
+        let st = a.ui_state(false, false);
+        let fx = a.dispatch(crate::Event::Run(crate::action::Action::Group), &st);
+        run_scheduled(&mut a, &mut b, fx, "group");
+        let grp = b.board.as_ref().unwrap().get("r1").unwrap().group.clone();
+        assert!(grp.is_some() && grp == b.board.as_ref().unwrap().get("r2").unwrap().group);
+        let st = a.ui_state(false, false);
+        let fx = a.dispatch(crate::Event::Run(crate::action::Action::Ungroup), &st);
+        run_scheduled(&mut a, &mut b, fx, "ungroup");
+        assert_eq!(b.board.as_ref().unwrap().get("r1").unwrap().group, None);
+
+        // 7. Z-order (BringToFront / SendToBack).
+        a.selection = vec!["r1".into()];
+        let st = a.ui_state(false, false);
+        let fx = a.dispatch(crate::Event::Run(crate::action::Action::BringToFront), &st);
+        run_scheduled(&mut a, &mut b, fx, "bring to front");
+        assert!(b.board.as_ref().unwrap().get("r1").unwrap().z > b.board.as_ref().unwrap().get("r2").unwrap().z);
+        let st = a.ui_state(false, false);
+        let fx = a.dispatch(crate::Event::Run(crate::action::Action::SendToBack), &st);
+        run_scheduled(&mut a, &mut b, fx, "send to back");
+        assert!(b.board.as_ref().unwrap().get("r1").unwrap().z < b.board.as_ref().unwrap().get("r2").unwrap().z);
+
+        // 8. Lock / Unlock.
+        let st = a.ui_state(false, false);
+        let fx = a.dispatch(crate::Event::Run(crate::action::Action::ToggleLock), &st);
+        run_scheduled(&mut a, &mut b, fx, "lock");
+        assert!(b.board.as_ref().unwrap().get("r1").unwrap().locked);
+        let st = a.ui_state(false, false);
+        let fx = a.dispatch(crate::Event::Run(crate::action::Action::ToggleLock), &st);
+        run_scheduled(&mut a, &mut b, fx, "unlock");
+        assert!(!b.board.as_ref().unwrap().get("r1").unwrap().locked);
+
+        // 9. Align / Arrange.
+        a.selection = vec!["r1".into(), "r2".into()];
+        let st = a.ui_state(false, false);
+        let fx = a.dispatch(crate::Event::Run(crate::action::Action::Arrange(crate::arrange::Layout::Left)), &st);
+        run_scheduled(&mut a, &mut b, fx, "arrange");
+        assert_eq!(b.board.as_ref().unwrap().get("r1").unwrap().x, b.board.as_ref().unwrap().get("r2").unwrap().x);
+
+        // 10. Table edit (cell text).
+        a.selection = vec!["tbl".into()];
+        a.editing_table = Some("tbl".into());
+        let fx = a.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Table, "table:cell:0:0".into(), crate::ui::Value::Text("Updated".into())),
+            &Default::default(),
+        );
+        run_scheduled(&mut a, &mut b, fx, "table cell edit");
+        assert_eq!(b.board.as_ref().unwrap().get("tbl").unwrap().table.as_ref().unwrap().rows[0][0].text, "Updated");
+
+        // 11. Undo / Redo.
+        let st = a.ui_state(false, false);
+        let fx = a.dispatch(crate::Event::Run(crate::action::Action::Undo), &st);
+        run_scheduled(&mut a, &mut b, fx, "undo");
+        assert_eq!(b.board.as_ref().unwrap().get("tbl").unwrap().table.as_ref().unwrap().rows[0][0].text, "A1");
+        let st = a.ui_state(false, false);
+        let fx = a.dispatch(crate::Event::Run(crate::action::Action::Redo), &st);
+        run_scheduled(&mut a, &mut b, fx, "redo");
+        assert_eq!(b.board.as_ref().unwrap().get("tbl").unwrap().table.as_ref().unwrap().rows[0][0].text, "Updated");
+
+        // 12. Crop apply (CropRegion commit).
+        a.selection = vec!["img".into()];
+        a.crop_mode = true;
+        a.crop_shape = ref_editor::CropShape::Ellipse;
+        a.dispatch(crate::Event::PointerDown(ptr([520., 120.])), &Default::default());
+        a.dispatch(crate::Event::PointerMove(ptr([640., 210.])), &Default::default());
+        let fx = a.dispatch(crate::Event::PointerUp(ptr([640., 210.])), &Default::default());
+        run_scheduled(&mut a, &mut b, fx, "crop apply");
+        assert!(b.board.as_ref().unwrap().get("img").unwrap().crop.is_some());
+        assert_eq!(b.board.as_ref().unwrap().get("img").unwrap().crop_shape, ref_editor::CropShape::Ellipse);
+        a.crop_mode = false;
+
+        // 13. Sketch recognition replace (DrawMode::Sketch -> recognized rectangle).
+        a.selection.clear();
+        let st = a.ui_state(false, false);
+        a.dispatch(crate::Event::Run(crate::action::Action::Tool(crate::tool::Tool::Draw)), &st);
+        a.draw_mode = crate::tool::DrawMode::Sketch;
+        let count_before = b.board.as_ref().unwrap().items().len();
+        let box_pts = [
+            [700., 300.], [740., 300.], [780., 300.], [820., 300.],
+            [820., 340.], [820., 380.], [820., 420.],
+            [780., 420.], [740., 420.], [700., 420.],
+            [700., 380.], [700., 340.], [702., 302.],
+        ];
+        a.dispatch(crate::Event::PointerDown(ptr(box_pts[0])), &Default::default());
+        for &pt in &box_pts[1..box_pts.len() - 1] {
+            a.dispatch(crate::Event::PointerMove(ptr(pt)), &Default::default());
+        }
+        let fx = a.dispatch(crate::Event::PointerUp(ptr(*box_pts.last().unwrap())), &Default::default());
+        run_scheduled(&mut a, &mut b, fx, "sketch recognition");
+        assert_eq!(b.board.as_ref().unwrap().items().len(), count_before + 1);
+        assert!(
+            b.board.as_ref().unwrap().items().iter().any(|n| {
+                n.kind == ref_editor::Kind::Rectangle
+                    && n.shape == Some(ref_editor::ShapeKind::Rectangle)
+                    && (n.x - 700.).abs() < 20.
+            }),
+            "recognized sketch rectangle synced to peer"
+        );
+    }
+
+    #[test]
+    fn drag_release_orders_commit_before_idle_clear_under_throttled_scheduler_while_cancel_is_immediate() {
+        const SEND_GAP_MS: u64 = 50;
+        let mut r1 = crate::library::item("r1", ref_editor::Kind::Rectangle, 100., 100.);
+        r1.width = 100.;
+        r1.height = 80.;
+        let (mut a, mut b, _) = two_peers(vec![r1]);
+        let node_a = a.device.node_id();
+
+        struct FakeScheduler {
+            send_due: bool,
+            last_send_ms: u64,
+        }
+        impl FakeScheduler {
+            fn on_effects(&mut self, effects: &[Effect]) {
+                if effects.iter().any(|e| matches!(e, Effect::Items { .. } | Effect::View | Effect::Selection)) {
+                    self.send_due = true;
+                }
+            }
+            fn send_now(&mut self, now_ms: u64, core: &mut Core) -> (u64, Vec<Effect>) {
+                if !self.send_due {
+                    return (0, Vec::new());
+                }
+                let elapsed = now_ms.saturating_sub(self.last_send_ms);
+                if elapsed < SEND_GAP_MS {
+                    return (SEND_GAP_MS - elapsed, Vec::new());
+                }
+                self.send_due = false;
+                let fx = core.send_pending();
+                if !fx.is_empty() {
+                    self.last_send_ms = now_ms;
+                }
+                (0, fx)
+            }
+        }
+        let deliver = |effects: &[Effect], to: &mut Core| -> Vec<&'static str> {
+            let mut order = Vec::new();
+            for e in effects {
+                match e {
+                    Effect::Net(net::Out::Doc { bytes, .. }) => {
+                        order.push("doc");
+                        on_net(to, net::In::DocUpdate { board: "board-1".into(), node: node_a.clone(), bytes: bytes.clone() });
+                    }
+                    Effect::Net(net::Out::Presence { presence, .. }) => {
+                        order.push(if presence.live.is_empty() { "presence:idle" } else { "presence:live" });
+                        on_net(to, net::In::Presence { board: "board-1".into(), node: node_a.clone(), presence: presence.clone() });
+                    }
+                    _ => {}
+                }
+            }
+            order
+        };
+
+        let mut sched = FakeScheduler { send_due: false, last_send_ms: 0 };
+
+        // First edit at t=1000 flushes immediately and arms the 50 ms send gap.
+        let fx = a.dispatch(crate::Event::PointerDown(ptr([150., 140.])), &Default::default());
+        sched.on_effects(&fx);
+        let fx = a.dispatch(crate::Event::PointerMove(ptr([190., 140.])), &Default::default());
+        sched.on_effects(&fx);
+        deliver(&fx, &mut b);
+        assert!((b.render_item_by_id("r1").unwrap().x - 140.).abs() < 1e-6);
+        let up1 = a.dispatch(crate::Event::PointerUp(ptr([190., 140.])), &Default::default());
+        sched.on_effects(&up1);
+        deliver(&up1, &mut b);
+        assert!((b.render_item_by_id("r1").unwrap().x - 140.).abs() < 1e-6, "must not snap back before send_now");
+        let (wait, flush1) = sched.send_now(1000, &mut a);
+        assert_eq!(wait, 0);
+        let order1 = deliver(&flush1, &mut b);
+        assert_eq!(order1, vec!["doc", "presence:idle"]);
+        assert!((b.board.as_ref().unwrap().committed("r1").unwrap().x - 140.).abs() < 1e-6);
+
+        // Second drag released 10 ms later (t=1010, inside 50 ms gap):
+        // PointerUp MUST NOT clear live prematurely; send_now waits 40 ms then emits Doc BEFORE idle Presence.
+        let fx = a.dispatch(crate::Event::PointerDown(ptr([190., 140.])), &Default::default());
+        sched.on_effects(&fx);
+        let fx = a.dispatch(crate::Event::PointerMove(ptr([250., 140.])), &Default::default());
+        sched.on_effects(&fx);
+        deliver(&fx, &mut b);
+        assert!((b.render_item_by_id("r1").unwrap().x - 200.).abs() < 1e-6);
+        let up2 = a.dispatch(crate::Event::PointerUp(ptr([250., 140.])), &Default::default());
+        sched.on_effects(&up2);
+        let up2_order = deliver(&up2, &mut b);
+        assert!(!up2_order.contains(&"presence:idle"), "release must not emit idle clear before commit flush: {up2_order:?}");
+        assert!((b.render_item_by_id("r1").unwrap().x - 200.).abs() < 1e-6, "no snap-back during 50 ms send gap");
+
+        let (wait, early) = sched.send_now(1010, &mut a);
+        assert_eq!(wait, 40);
+        assert!(early.is_empty());
+        assert!((b.render_item_by_id("r1").unwrap().x - 200.).abs() < 1e-6);
+
+        let (wait2, flush2) = sched.send_now(1010 + wait, &mut a);
+        assert_eq!(wait2, 0);
+        let order2 = deliver(&flush2, &mut b);
+        assert_eq!(order2, vec!["doc", "presence:idle"]);
+        assert!((b.render_item_by_id("r1").unwrap().x - 200.).abs() < 1e-6);
+        assert!((b.board.as_ref().unwrap().committed("r1").unwrap().x - 200.).abs() < 1e-6);
+
+        // Cancellation stays immediate even inside the 50 ms gap.
+        a.dispatch(crate::Event::PointerDown(ptr([250., 140.])), &Default::default());
+        let drag3 = a.dispatch(crate::Event::PointerMove(ptr([310., 140.])), &Default::default());
+        deliver(&drag3, &mut b);
+        assert!((b.render_item_by_id("r1").unwrap().x - 260.).abs() < 1e-6);
+        let cancel = a.dispatch(crate::Event::PointerCancel, &Default::default());
+        let cancel_order = deliver(&cancel, &mut b);
+        assert!(cancel_order.contains(&"presence:idle"), "cancel must clear immediately");
+        assert!((b.render_item_by_id("r1").unwrap().x - 200.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn three_peer_forwarded_unrelated_doc_does_not_drop_active_drag() {
+        let mut r1 = crate::library::item("r1", ref_editor::Kind::Rectangle, 100., 100.);
+        r1.width = 80.;
+        r1.height = 60.;
+        let mut r2 = crate::library::item("r2", ref_editor::Kind::Rectangle, 300., 100.);
+        r2.width = 80.;
+        r2.height = 60.;
+
+        // Build 3-peer mesh: Carol (observer), Alice (ed), Bob (rm).
+        let mut m = guest_mesh();
+        let board = Board::from_items("Shared", vec![r1, r2], 1).unwrap();
+        let snap = board.snapshot().unwrap();
+        let ver = board.version();
+        m.me.board = Some(board);
+        m.me.sync.sessions.get_mut("board-1").unwrap().sent = ver.clone();
+        peer_up(&mut m.me, &m.ed); // Alice
+        peer_up(&mut m.me, &m.rm); // Bob
+
+        // Alice holds a live drag preview of r1 by (+70, 0).
+        let alice_drag = crate::live::encode(&crate::live::LivePresence {
+            preview: Some(crate::live::LivePreview::Move {
+                ids: vec!["r1".into()],
+                delta: [70., 0.],
+                base_first: [100., 100.],
+            }),
+            draft: None,
+        });
+        on_net(&mut m.me, net::In::Presence {
+            board: "board-1".into(),
+            node: m.ed.clone(),
+            presence: net::Presence { live: alice_drag, ..Default::default() },
+        });
+        assert!((m.me.render_item_by_id("r1").unwrap().x - 170.).abs() < 1e-6);
+
+        // Bob edits r2 (different item) and Alice forwards Bob's DocUpdate to Carol (transport sender = Alice).
+        let mut bob_board = Board::from_snapshot(&snap, 99).unwrap();
+        let mut r2_edited = bob_board.committed("r2").unwrap().clone();
+        r2_edited.x = 500.;
+        bob_board.commit(ref_editor::Command::Put { items: vec![r2_edited] }).unwrap();
+        let bob_bytes = bob_board.updates_since(&ver).unwrap();
+
+        on_net(&mut m.me, net::In::DocUpdate {
+            board: "board-1".into(),
+            node: m.ed.clone(), // forwarded by Alice!
+            bytes: bob_bytes,
+        });
+        assert_eq!(m.me.board.as_ref().unwrap().committed("r2").unwrap().x, 500., "Bob's edit applied");
+        assert!(
+            (m.me.render_item_by_id("r1").unwrap().x - 170.).abs() < 1e-6,
+            "forwarded unrelated edit must NOT drop Alice's active drag preview"
+        );
+
+        // When Alice commits her matching drag on r1, Carol clears Alice's preview cleanly.
+        let mut alice_board = Board::from_snapshot(&snap, 88).unwrap();
+        let mut r1_committed = alice_board.committed("r1").unwrap().clone();
+        r1_committed.x = 170.;
+        alice_board.commit(ref_editor::Command::Put { items: vec![r1_committed] }).unwrap();
+        let alice_bytes = alice_board.updates_since(&ver).unwrap();
+        on_net(&mut m.me, net::In::DocUpdate {
+            board: "board-1".into(),
+            node: m.ed.clone(),
+            bytes: alice_bytes,
+        });
+        assert_eq!(m.me.board.as_ref().unwrap().committed("r1").unwrap().x, 170.);
+        assert!((m.me.render_item_by_id("r1").unwrap().x - 170.).abs() < 1e-6);
+        assert!(
+            !m.me.sync.sessions["board-1"].peer_live.contains_key(&m.ed),
+            "matching commit clears Alice's preview"
+        );
+    }
+
+    #[test]
+    fn heartbeats_refresh_expiry_without_reordering_winners() {
+        let mut m = guest_mesh();
+        let (clock_core, clock) = crate::access::tests::core_with_clock(8);
+        m.me.device = clock_core.device;
+        let mut r1 = crate::library::item("u1", ref_editor::Kind::Rectangle, 10., 20.);
+        r1.width = 50.;
+        r1.height = 50.;
+        m.me.board = Some(Board::from_items("Shared", vec![r1], 1).unwrap());
+        peer_up(&mut m.me, &m.ed);
+        peer_up(&mut m.me, &m.rm);
+
+        let make_move = |dx: f64| {
+            crate::live::encode(&crate::live::LivePresence {
+                preview: Some(crate::live::LivePreview::Move {
+                    ids: vec!["u1".into()],
+                    delta: [dx, 0.],
+                    base_first: [10., 20.],
+                }),
+                draft: None,
+            })
+        };
+
+        // At t=0: Editor A holds u1 at +40 (x=50), then Editor B holds u1 at +120 (x=130). B wins.
+        on_net(&mut m.me, net::In::Presence {
+            board: "board-1".into(),
+            node: m.ed.clone(),
+            presence: net::Presence { live: make_move(40.), ..Default::default() },
+        });
+        on_net(&mut m.me, net::In::Presence {
+            board: "board-1".into(),
+            node: m.rm.clone(),
+            presence: net::Presence { live: make_move(120.), ..Default::default() },
+        });
+        assert_eq!(m.me.render_item_by_id("u1").unwrap().x, 130.);
+
+        // At t=+2000ms: Editor A sends an identical 2 s heartbeat -> B must STILL win, while A's expiry refreshes.
+        clock.set(clock.get() + 2_000);
+        on_net(&mut m.me, net::In::Presence {
+            board: "board-1".into(),
+            node: m.ed.clone(),
+            presence: net::Presence { live: make_move(40.), ..Default::default() },
+        });
+        assert_eq!(m.me.render_item_by_id("u1").unwrap().x, 130., "unchanged heartbeat must not steal winner");
+
+        // At t=+6500ms: B times out (6.5 s since t=0), while A is still alive (4.5 s since heartbeat at t=2s).
+        clock.set(clock.get() + 4_500);
+        tick(&mut m.me);
+        assert_eq!(m.me.render_item_by_id("u1").unwrap().x, 50., "A stayed alive via heartbeat refresh");
+    }
+
+    #[test]
+    fn teardown_restart_demotion_lock_and_selection_cap_invariants() {
+        let mut r1 = crate::library::item("r1", ref_editor::Kind::Rectangle, 100., 100.);
+        r1.width = 100.;
+        r1.height = 80.;
+        let mut r2 = crate::library::item("r2", ref_editor::Kind::Rectangle, 300., 100.);
+        r2.width = 100.;
+        r2.height = 80.;
+        let mut conn = crate::library::item("c1", ref_editor::Kind::Connector, 200., 140.);
+        conn.width = 100.;
+        conn.height = 1.;
+        conn.points = vec![[0., 0.], [100., 0.]];
+        conn.start_binding = Some("r1".into());
+        conn.end_binding = Some("r2".into());
+        let mut vid = crate::library::item("v1", ref_editor::Kind::Video, 50., 300.);
+        vid.width = 240.;
+        vid.height = 140.;
+
+        let make_move = |ids: Vec<&str>, base: [f64; 2], dx: f64| {
+            crate::live::encode(&crate::live::LivePresence {
+                preview: Some(crate::live::LivePreview::Move {
+                    ids: ids.into_iter().map(str::to_owned).collect(),
+                    delta: [dx, 0.],
+                    base_first: base,
+                }),
+                draft: None,
+            })
+        };
+
+        // 1. B1: duplicate/oversized selection IDs are sanitized and bounded.
+        let mut m = guest_mesh();
+        m.me.board = Some(Board::from_items("Shared", vec![r1.clone(), r2.clone(), conn.clone(), vid.clone()], 1).unwrap());
+        m.me.dispatch(crate::Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        peer_up(&mut m.me, &m.ed);
+        let mut bloated_sel: Vec<String> = (0..500).map(|_| "r1".to_owned()).collect();
+        bloated_sel.extend((0..300).map(|i| format!("extra-{i}")));
+        on_net(&mut m.me, net::In::Presence {
+            board: "board-1".into(),
+            node: m.ed.clone(),
+            presence: net::Presence {
+                selection: bloated_sel,
+                live: make_move(vec!["r1"], [100., 100.], 80.),
+                ..Default::default()
+            },
+        });
+        let stored_sel = &m.me.sync.sessions["board-1"].presence[&m.ed].selection;
+        assert_eq!(stored_sel.len(), crate::live::MAX_PEER_SELECTION_IDS);
+        assert_eq!(stored_sel.iter().filter(|id| id.as_str() == "r1").count(), 1);
+        let peer_sels = m.me.peer_selections();
+        assert!(peer_sels.iter().any(|s| !s.marquee && (s.rect[0] - 180.).abs() < 1e-6));
+
+        // 2. A2: media_badges follows remote preview geometry.
+        m.me.media.playback.insert("v1".into(), crate::media::Playback { playing: true, time: 4.0, duration: 10.0, ..Default::default() });
+        on_net(&mut m.me, net::In::Presence {
+            board: "board-1".into(),
+            node: m.ed.clone(),
+            presence: net::Presence { live: make_move(vec!["v1"], [50., 300.], 90.), ..Default::default() },
+        });
+        let badges = m.me.media_badges();
+        assert_eq!(badges.len(), 1);
+        assert!((badges[0].rect[0] - 140.).abs() < 1e-6, "media badge must follow preview x");
+
+        // 3. A2: multi_selection_box, selection_anchor, and group_selection_overlay follow remote preview geometry.
+        m.me.selection = vec!["r1".into(), "r2".into()];
+        let orig_multi = m.me.multi_selection_box().unwrap();
+        let orig_anchor = crate::panels::selection::selection_anchor(&m.me).unwrap().0;
+        let st = m.me.ui_state(false, false);
+        m.me.dispatch(crate::Event::Run(crate::action::Action::Group), &st);
+        let orig_ov = m.me.group_selection_overlay().unwrap();
+        on_net(&mut m.me, net::In::Presence {
+            board: "board-1".into(),
+            node: m.ed.clone(),
+            presence: net::Presence { live: make_move(vec!["r1"], [100., 100.], -50.), ..Default::default() },
+        });
+        assert!((m.me.multi_selection_box().unwrap()[0] - (orig_multi[0] - 50.)).abs() < 1e-3, "multi_selection_box must follow remote preview");
+        assert!((crate::panels::selection::selection_anchor(&m.me).unwrap().0[0] - (orig_anchor[0] - 50.)).abs() < 1e-3, "selection_anchor must follow remote preview");
+        let shifted_ov = m.me.group_selection_overlay().unwrap();
+        assert_ne!(shifted_ov.corners, orig_ov.corners, "group overlay must follow remote preview");
+
+        // 4. A6: locking an item locally while remotely dragged includes its bound connector in Effect::Items.
+        m.me.selection = vec!["r1".into()];
+        let st = m.me.ui_state(false, false);
+        let lock_fx = m.me.dispatch(crate::Event::Run(crate::action::Action::ToggleLock), &st);
+        let lock_changed = lock_fx.iter().find_map(|e| match e {
+            Effect::Items { changed, .. } => Some(changed.clone()),
+            _ => None,
+        }).unwrap();
+        assert!(lock_changed.contains(&"r1".to_owned()) && lock_changed.contains(&"c1".to_owned()), "lock_changed={lock_changed:?}");
+        // Unlock again for subsequent checks.
+        let st = m.me.ui_state(false, false);
+        m.me.dispatch(crate::Event::Run(crate::action::Action::ToggleLock), &st);
+
+        // 5. A1: transport restart clears peer_live/remote_previews and emits Effect::Items including bound connector.
+        on_net(&mut m.me, net::In::Presence {
+            board: "board-1".into(),
+            node: m.ed.clone(),
+            presence: net::Presence { live: make_move(vec!["r1"], [100., 100.], 60.), ..Default::default() },
+        });
+        assert!((m.me.render_item_by_id("r1").unwrap().x - 160.).abs() < 1e-6);
+        let restart_fx = restart_board_transport(&mut m.me, "board-1");
+        assert!(restart_fx.iter().any(|e| matches!(e, Effect::Items { changed, .. } if changed.contains(&"r1".to_owned()) && changed.contains(&"c1".to_owned()))));
+        assert!((m.me.render_item_by_id("r1").unwrap().x - 100.).abs() < 1e-6);
+
+        // 6. A1: Editor -> Viewer demotion prunes unwritable peer_live on BOTH owner (`broadcast`)
+        // and guest (`apply_records`) and emits Effect::Items including bound connector.
+        m.owner.board = Some(Board::from_items("Shared", vec![r1.clone(), r2.clone(), conn.clone()], 1).unwrap());
+        peer_up(&mut m.owner, &m.ed);
+        peer_up(&mut m.me, &m.ed);
+        let live_drag = make_move(vec!["r1"], [100., 100.], 65.);
+        on_net(&mut m.owner, net::In::Presence {
+            board: "board-1".into(),
+            node: m.ed.clone(),
+            presence: net::Presence { live: live_drag.clone(), ..Default::default() },
+        });
+        on_net(&mut m.me, net::In::Presence {
+            board: "board-1".into(),
+            node: m.ed.clone(),
+            presence: net::Presence { live: live_drag, ..Default::default() },
+        });
+        assert!((m.owner.render_item_by_id("r1").unwrap().x - 165.).abs() < 1e-6);
+        assert!((m.me.render_item_by_id("r1").unwrap().x - 165.).abs() < 1e-6);
+        let owner_demote_fx = access::set_guest_role(&mut m.owner, "board-1", &m.ed, Role::Viewer).unwrap();
+        assert!(owner_demote_fx.iter().any(|e| matches!(e, Effect::Items { changed, .. } if changed.contains(&"r1".to_owned()) && changed.contains(&"c1".to_owned()))));
+        assert!((m.owner.render_item_by_id("r1").unwrap().x - 100.).abs() < 1e-6);
+        let rec_bytes = serde_json::to_vec(&serde_json::json!({ "record": access::record(&m.owner, "board-1").unwrap() })).unwrap();
+        let me_demote_fx = on_net(&mut m.me, net::In::Access {
+            board: "board-1".into(),
+            node: m.owner.device.node_id(),
+            bytes: rec_bytes,
+        });
+        assert!(me_demote_fx.iter().any(|e| matches!(e, Effect::Items { changed, .. } if changed.contains(&"r1".to_owned()) && changed.contains(&"c1".to_owned()))));
+        assert!((m.me.render_item_by_id("r1").unwrap().x - 100.).abs() < 1e-6);
+
+        // 7. B7: sign-out clears active session and emits Effect::Items including bound connector.
+        let _ = access::set_guest_role(&mut m.owner, "board-1", &m.ed, Role::Editor).unwrap();
+        let rec_bytes = serde_json::to_vec(&serde_json::json!({ "record": access::record(&m.owner, "board-1").unwrap() })).unwrap();
+        on_net(&mut m.me, net::In::Access { board: "board-1".into(), node: m.owner.device.node_id(), bytes: rec_bytes });
+        on_net(&mut m.me, net::In::Presence {
+            board: "board-1".into(),
+            node: m.ed.clone(),
+            presence: net::Presence { live: make_move(vec!["r1"], [100., 100.], 75.), ..Default::default() },
+        });
+        assert!((m.me.render_item_by_id("r1").unwrap().x - 175.).abs() < 1e-6);
+        let signout_fx = crate::auth::sign_out(&mut m.me);
+        assert!(signout_fx.iter().any(|e| matches!(e, Effect::Items { changed, .. } if changed.contains(&"r1".to_owned()) && changed.contains(&"c1".to_owned()))));
+        assert!((m.me.render_item_by_id("r1").unwrap().x - 100.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn import_batch_and_adjust_popover_close_emit_cleared_presence() {
+        let mut r1 = crate::library::item("r1", ref_editor::Kind::Rectangle, 100., 100.);
+        r1.width = 80.;
+        r1.height = 60.;
+        let mut img = crate::library::item("img", ref_editor::Kind::Image, 300., 100.);
+        img.width = 200.;
+        img.height = 150.;
+        img.asset = Some("a".repeat(64));
+
+        let (mut a, mut b, _) = two_peers(vec![r1, img]);
+
+        // 1. A4: Local slider preview cleared by incoming DocUpdate (`Board::import_batch`) emits idle Presence.
+        a.selection = vec!["r1".into()];
+        let fx = a.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Properties, "properties:angle".into(), crate::ui::Value::Number(30.)),
+            &Default::default(),
+        );
+        assert!(!last_presence(&fx).unwrap().live.is_empty());
+        // Peer B commits an unrelated edit and sends DocUpdate to A.
+        let mut img_b = b.board.as_ref().unwrap().committed("img").unwrap().clone();
+        img_b.x = 340.;
+        b.board.as_mut().unwrap().commit(ref_editor::Command::Put { items: vec![img_b] }).unwrap();
+        let bytes = b.board.as_ref().unwrap().updates_since(&b.sync.sessions["board-1"].sent).unwrap();
+        let import_fx = a.dispatch(
+            crate::Event::Net(net::In::DocUpdate { board: "board-1".into(), node: b.device.node_id(), bytes }),
+            &Default::default(),
+        );
+        let cleared = last_presence(&import_fx).expect("import_batch clearing preview must emit Presence");
+        assert!(cleared.live.is_empty(), "cleared presence must carry empty live bytes");
+
+        // 2. A4: Dismissing Adjust Color popover by clicking empty canvas after dragging back to 0 (no-op)
+        // overwrites handle_pointer's stale Presence with live: [].
+        a.selection = vec!["img".into()];
+        a.popover = Some("sel:adjust:popover".into());
+        let fx = a.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Selection, "sel:adjust:exposure".into(), crate::ui::Value::Number(0.5)),
+            &Default::default(),
+        );
+        assert!(!last_presence(&fx).unwrap().live.is_empty());
+        // Return slider to 0.0 (preview still present in board.preview, committed unchanged) then click empty canvas.
+        a.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Selection, "sel:adjust:exposure".into(), crate::ui::Value::Number(0.0)),
+            &Default::default(),
+        );
+        let dismiss_fx = a.dispatch(crate::Event::PointerDown(ptr([10., 10.])), &Default::default());
+        let dismiss_p = last_presence(&dismiss_fx).expect("dismiss must emit Presence");
+        assert!(dismiss_p.live.is_empty(), "dismissed Adjust Color popover must not leave stale live bytes");
+    }
+
+    #[test]
+    fn held_live_clears_cancel_with_pending_edit_and_keeps_earlier_commit_across_overlap() {
+        const SEND_GAP_MS: u64 = 50;
+        let mut r1 = crate::library::item("r1", ref_editor::Kind::Rectangle, 100., 100.);
+        r1.width = 80.;
+        r1.height = 80.;
+        let mut r2 = crate::library::item("r2", ref_editor::Kind::Rectangle, 300., 100.);
+        r2.width = 80.;
+        r2.height = 80.;
+        let (mut a, mut b, _) = two_peers(vec![r1, r2]);
+        let node_a = a.device.node_id();
+        struct FakeScheduler {
+            send_due: bool,
+            last_send_ms: u64,
+        }
+        impl FakeScheduler {
+            fn on_effects(&mut self, effects: &[Effect]) {
+                if effects.iter().any(|e| matches!(e, Effect::Items { .. } | Effect::View | Effect::Selection)) {
+                    self.send_due = true;
+                }
+            }
+            fn send_now(&mut self, now_ms: u64, core: &mut Core) -> (u64, Vec<Effect>) {
+                if !self.send_due {
+                    return (0, Vec::new());
+                }
+                let elapsed = now_ms.saturating_sub(self.last_send_ms);
+                if elapsed < SEND_GAP_MS {
+                    return (SEND_GAP_MS - elapsed, Vec::new());
+                }
+                self.send_due = false;
+                let fx = core.send_pending();
+                if !fx.is_empty() {
+                    self.last_send_ms = now_ms;
+                }
+                (0, fx)
+            }
+        }
+        let deliver = |effects: &[Effect], peer: &mut Core| -> Vec<&'static str> {
+            let mut order = Vec::new();
+            for e in effects {
+                match e {
+                    Effect::Net(net::Out::Doc { board, bytes, .. }) => {
+                        order.push("doc");
+                        on_net(peer, net::In::DocUpdate { board: board.clone(), node: node_a.clone(), bytes: bytes.clone() });
+                    }
+                    Effect::Net(net::Out::Presence { board, presence }) => {
+                        order.push(if presence.live.is_empty() { "presence:idle" } else { "presence:live" });
+                        on_net(peer, net::In::Presence { board: board.clone(), node: node_a.clone(), presence: presence.clone() });
+                    }
+                    _ => {}
+                }
+            }
+            order
+        };
+        let mut sched = FakeScheduler { send_due: false, last_send_ms: 0 };
+
+        // Establish a recent flush at t=1000 so subsequent edits stay inside the 50 ms send gap.
+        let mut r2_nudge = a.board.as_ref().unwrap().committed("r2").unwrap().clone();
+        r2_nudge.y = 105.;
+        a.board.as_mut().unwrap().commit(ref_editor::Command::Put { items: vec![r2_nudge] }).unwrap();
+        sched.send_due = true;
+        let (wait, flush0) = sched.send_now(1000, &mut a);
+        assert_eq!(wait, 0);
+        deliver(&flush0, &mut b);
+
+        // 1. Unrelated edit pending (has_unsent == true) inside the 50 ms gap:
+        //    starting and cancelling a drag on r1 MUST clear immediately (commit_rev did not change).
+        a.selection = vec!["r2".into()];
+        let st = a.ui_state(false, false);
+        let nudge_fx = a.dispatch(crate::Event::Run(crate::Action::Nudge(0, 5)), &st);
+        sched.on_effects(&nudge_fx);
+        let (wait, _) = sched.send_now(1005, &mut a);
+        assert!(wait > 0, "unrelated nudge must be held inside send gap");
+
+        let fx = a.dispatch(crate::Event::PointerDown(ptr([140., 140.])), &Default::default());
+        sched.on_effects(&fx);
+        let drag = a.dispatch(crate::Event::PointerMove(ptr([200., 140.])), &Default::default());
+        deliver(&drag, &mut b);
+        assert!((b.render_item_by_id("r1").unwrap().x - 160.).abs() < 1e-6);
+        let cancel = a.dispatch(crate::Event::PointerCancel, &Default::default());
+        let cancel_order = deliver(&cancel, &mut b);
+        assert!(cancel_order.contains(&"presence:idle"), "cancel with pending unrelated edit must clear immediately");
+        assert!((b.render_item_by_id("r1").unwrap().x - 100.).abs() < 1e-6);
+
+        // Flush the pending nudge at t=1050 to start a clean 50 ms window.
+        let (wait, flush1) = sched.send_now(1050, &mut a);
+        assert_eq!(wait, 0);
+        deliver(&flush1, &mut b);
+
+        // 2. Overlapping gestures inside the 50 ms gap:
+        //    commit r1 (+60 px), then drag r2 (+50 px) before Out::Doc flushes.
+        //    r1 MUST stay at 160 on Peer B (never snap back to 100) while r2 moves to 350!
+        a.dispatch(crate::Event::PointerDown(ptr([140., 140.])), &Default::default());
+        let drag_r1 = a.dispatch(crate::Event::PointerMove(ptr([200., 140.])), &Default::default());
+        deliver(&drag_r1, &mut b);
+        let up_r1 = a.dispatch(crate::Event::PointerUp(ptr([200., 140.])), &Default::default());
+        sched.on_effects(&up_r1);
+        deliver(&up_r1, &mut b);
+        assert!((b.render_item_by_id("r1").unwrap().x - 160.).abs() < 1e-6);
+
+        a.dispatch(crate::Event::PointerDown(ptr([340., 150.])), &Default::default());
+        let drag_r2 = a.dispatch(crate::Event::PointerMove(ptr([390., 150.])), &Default::default());
+        deliver(&drag_r2, &mut b);
+        assert!(
+            (b.render_item_by_id("r1").unwrap().x - 160.).abs() < 1e-6,
+            "earlier held commit r1 must not snap back when overlapping r2 drag begins"
+        );
+        assert!((b.render_item_by_id("r2").unwrap().x - 350.).abs() < 1e-6);
+
+        // Cancelling r2 clears r2 immediately while keeping r1 held at 160.
+        let cancel_r2 = a.dispatch(crate::Event::PointerCancel, &Default::default());
+        deliver(&cancel_r2, &mut b);
+        assert!((b.render_item_by_id("r2").unwrap().x - 300.).abs() < 1e-6, "cancelled r2 snaps back immediately");
+        assert!((b.render_item_by_id("r1").unwrap().x - 160.).abs() < 1e-6, "held r1 stays intact after r2 cancel");
+
+        // Flush at t=1100 delivers Doc before idle Presence and settles r1 cleanly.
+        let (wait, flush2) = sched.send_now(1100, &mut a);
+        assert_eq!(wait, 0);
+        let order = deliver(&flush2, &mut b);
+        assert_eq!(order, vec!["doc", "presence:idle"]);
+        assert!((b.board.as_ref().unwrap().committed("r1").unwrap().x - 160.).abs() < 1e-6);
+        assert!((b.render_item_by_id("r1").unwrap().x - 160.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn selected_group_cache_not_poisoned_by_remote_preview_after_cancel() {
+        let mut r1 = crate::library::item("r1", ref_editor::Kind::Rectangle, 100., 100.);
+        r1.width = 80.;
+        r1.height = 60.;
+        r1.group = Some("g1".into());
+        let mut r2 = crate::library::item("r2", ref_editor::Kind::Rectangle, 220., 100.);
+        r2.width = 80.;
+        r2.height = 60.;
+        r2.group = Some("g1".into());
+        let mut m = guest_mesh();
+        let board = Board::from_items("Shared", vec![r1, r2], 1).unwrap();
+        m.me.board = Some(board);
+        m.me.viewport = [0., 0., 1200., 800.];
+        m.me.camera.zoom = 1.0;
+        peer_up(&mut m.me, &m.ed);
+
+        // Peer drags r1 +200 px while local user selects the group and queries ui_state (selected_group_locked).
+        let remote_drag = crate::live::encode(&crate::live::LivePresence {
+            preview: Some(crate::live::LivePreview::Move {
+                ids: vec!["r1".into()],
+                delta: [200., 0.],
+                base_first: [100., 100.],
+            }),
+            draft: None,
+        });
+        on_net(&mut m.me, net::In::Presence {
+            board: "board-1".into(),
+            node: m.ed.clone(),
+            presence: net::Presence { live: remote_drag, ..Default::default() },
+        });
+        m.me.selection = vec!["r1".into(), "r2".into()];
+        let _ = m.me.ui_state(false, false);
+        let during = m.me.group_selection_overlay().expect("group overlay during remote drag");
+        assert!(
+            (during.screen_box[0] - 220.).abs() < 1e-6 && (during.screen_box[2] - 160.).abs() < 1e-6,
+            "during drag group box should span r2(220..300) and previewed r1(300..380), got {:?}",
+            during.screen_box
+        );
+
+        // Remote peer cancels (board_rev unchanged): group frame MUST snap back to original 100..300!
+        on_net(&mut m.me, net::In::Presence {
+            board: "board-1".into(),
+            node: m.ed.clone(),
+            presence: net::Presence { live: Vec::new(), ..Default::default() },
+        });
+        let after = m.me.group_selection_overlay().expect("group overlay after remote cancel");
+        assert!(
+            (after.screen_box[0] - 100.).abs() < 1e-6 && (after.screen_box[2] - 200.).abs() < 1e-6,
+            "after remote cancel group box must snap back to 100..300 (not poisoned), got {:?}",
+            after.screen_box
+        );
+    }
+
+    #[test]
+    fn import_locking_previewed_item_drops_preview_and_invalidates_bound_connector() {
+        let mut r1 = crate::library::item("r1", ref_editor::Kind::Rectangle, 100., 100.);
+        r1.width = 80.;
+        r1.height = 60.;
+        let mut r2 = crate::library::item("r2", ref_editor::Kind::Rectangle, 400., 100.);
+        r2.width = 80.;
+        r2.height = 60.;
+        let mut conn = crate::library::item("c1", ref_editor::Kind::Connector, 180., 130.);
+        conn.points = vec![[0., 0.], [220., 0.]];
+        conn.start_binding = Some("r1".into());
+        conn.end_binding = Some("r2".into());
+
+        let mut m = guest_mesh();
+        let board = Board::from_items("Shared", vec![r1, r2, conn], 1).unwrap();
+        let snap = board.snapshot().unwrap();
+        let ver = board.version();
+        m.me.board = Some(board);
+        m.me.sync.sessions.get_mut("board-1").unwrap().sent = ver.clone();
+        peer_up(&mut m.me, &m.ed);
+        peer_up(&mut m.me, &m.rm);
+
+        // Alice drags r1 (+90, 0).
+        let drag = crate::live::encode(&crate::live::LivePresence {
+            preview: Some(crate::live::LivePreview::Move {
+                ids: vec!["r1".into()],
+                delta: [90., 0.],
+                base_first: [100., 100.],
+            }),
+            draft: None,
+        });
+        on_net(&mut m.me, net::In::Presence {
+            board: "board-1".into(),
+            node: m.ed.clone(),
+            presence: net::Presence { live: drag, ..Default::default() },
+        });
+        assert!((m.me.render_item_by_id("r1").unwrap().x - 190.).abs() < 1e-6);
+
+        // Bob locks r1; Carol imports Bob's DocUpdate.
+        let mut bob = Board::from_snapshot(&snap, 99).unwrap();
+        let mut locked = bob.committed("r1").unwrap().clone();
+        locked.locked = true;
+        bob.commit(ref_editor::Command::Put { items: vec![locked] }).unwrap();
+        let bytes = bob.updates_since(&ver).unwrap();
+        let fx = on_net(&mut m.me, net::In::DocUpdate {
+            board: "board-1".into(),
+            node: m.rm.clone(),
+            bytes,
+        });
+        assert!(!m.me.sync.sessions["board-1"].peer_live.contains_key(&m.ed), "locked item preview dropped");
+        assert!((m.me.render_item_by_id("r1").unwrap().x - 100.).abs() < 1e-6);
+        assert!(
+            fx.iter().any(|e| matches!(e, Effect::Items { changed, .. } if changed.contains(&"r1".into()) && changed.contains(&"c1".into()))),
+            "import locking r1 must invalidate both r1 and bound connector c1: {fx:?}"
+        );
+    }
 }
 
 /// A collaborator's live pointer, placed on screen.
@@ -4533,7 +6169,103 @@ pub struct PeerSelection {
     pub marquee: bool,
 }
 
+/// A collaborator's live ephemeral draft (drawing stroke, connector, crop outline, shaped marquee, or overflow ghost box).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerDraft {
+    /// Peer colour (`0xrrggbbaa`), matching the peer's avatar and cursor.
+    pub color: u32,
+    /// Draft geometry in world coordinates.
+    pub kind: PeerDraftKind,
+}
+
+/// Geometry of a collaborator's live ephemeral draft in world coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PeerDraftKind {
+    /// Freehand pen, highlighter, sketch or straight-line stroke in progress.
+    Stroke { points: Vec<[f64; 2]>, width: f32, highlighter: bool },
+    /// New connector being dragged from a source item.
+    Connector { from: [f64; 2], to: [f64; 2] },
+    /// Crop region draft in crop mode.
+    Crop(crate::select::Marquee),
+    /// Shaped marquee (ellipse or lasso) in progress.
+    Marquee(crate::select::Marquee),
+    /// Moved union box when a peer transforms more than `MAX_PREVIEW_ITEMS` items at once.
+    GhostBox([f64; 4]),
+}
+
 impl crate::Core {
+    /// Return `item` overlaid with any active remote peer live preview for canvas rendering.
+    ///
+    /// Respects locked items, local preview precedence, slideshow/access gates, and ignores
+    /// items that do not exist in the board.
+    pub fn render_item<'a>(&'a self, item: &'a ref_editor::Node) -> std::borrow::Cow<'a, ref_editor::Node> {
+        if self.waiting_for_access() || self.modes.slideshow.is_some() || item.locked {
+            return std::borrow::Cow::Borrowed(item);
+        }
+        let Some(board) = self.board.as_ref() else {
+            return std::borrow::Cow::Borrowed(item);
+        };
+        if board.has_local_preview(&item.id) {
+            return std::borrow::Cow::Borrowed(item);
+        }
+        let Some(board_id) = self.board_id.as_deref() else {
+            return std::borrow::Cow::Borrowed(item);
+        };
+        let Some(session) = self.sync.sessions.get(board_id) else {
+            return std::borrow::Cow::Borrowed(item);
+        };
+        let Some(patch) = session.remote_previews.get(&item.id) else {
+            return std::borrow::Cow::Borrowed(item);
+        };
+        std::borrow::Cow::Owned(crate::live::apply_resolved(item, patch, |id| {
+            board.committed(id).map(|n| [n.x, n.y])
+        }))
+    }
+
+    /// Look up an item by ID for canvas rendering, applying any active remote peer live preview.
+    pub fn render_item_by_id<'a>(&'a self, id: &str) -> Option<std::borrow::Cow<'a, ref_editor::Node>> {
+        let item = self.board.as_ref()?.get(id)?;
+        Some(self.render_item(item))
+    }
+
+    /// Ephemeral live drafts (strokes, connectors, crop outlines, shaped marquees, overflow ghost boxes)
+    /// of peers on the open board, in world coordinates.
+    pub fn peer_drafts(&self) -> Vec<PeerDraft> {
+        if self.waiting_for_access() || self.modes.slideshow.is_some() {
+            return Vec::new();
+        }
+        let Some(board_id) = self.board_id.as_deref() else { return Vec::new() };
+        let Some(session) = self.sync.sessions.get(board_id) else { return Vec::new() };
+        let colors = crate::theme::PEER_COLORS;
+        let mut out = Vec::new();
+        for (index, (node, peer)) in session.peers.iter().enumerate() {
+            let Some((_, _, live)) = session.peer_live.get(node) else { continue };
+            let color = crate::theme::parse_hex_rgba(&peer.color)
+                .unwrap_or_else(|| colors[(index + 1) % colors.len()]);
+            if let Some(crate::live::LivePreview::GhostBox(rect)) = &live.preview {
+                out.push(PeerDraft { color, kind: PeerDraftKind::GhostBox(*rect) });
+            }
+            if let Some(draft) = &live.draft {
+                let kind = match draft {
+                    crate::live::LiveDraft::Stroke { points, width, highlighter } => {
+                        PeerDraftKind::Stroke {
+                            points: points.clone(),
+                            width: *width,
+                            highlighter: *highlighter,
+                        }
+                    }
+                    crate::live::LiveDraft::Connector { from, to } => {
+                        PeerDraftKind::Connector { from: *from, to: *to }
+                    }
+                    crate::live::LiveDraft::Crop(m) => PeerDraftKind::Crop(m.into()),
+                    crate::live::LiveDraft::Marquee(m) => PeerDraftKind::Marquee(m.into()),
+                };
+                out.push(PeerDraft { color, kind });
+            }
+        }
+        out
+    }
+
     /// Pointers of the peers on the open board, coloured like their avatars in the top bar.
     pub fn peer_cursors(&self) -> Vec<PeerCursor> {
         if self.waiting_for_access() || self.modes.slideshow.is_some() { return Vec::new(); }
@@ -4554,7 +6286,7 @@ impl crate::Core {
     pub fn peer_selections(&self) -> Vec<PeerSelection> {
         if self.waiting_for_access() || self.modes.slideshow.is_some() { return Vec::new(); }
         let Some(board_id) = self.board_id.as_deref() else { return Vec::new() };
-        let Some(board) = self.board.as_ref() else { return Vec::new() };
+        if self.board.is_none() { return Vec::new(); }
         let Some(session) = self.sync.sessions.get(board_id) else { return Vec::new() };
         let colors = crate::theme::PEER_COLORS;
         let mut out = Vec::new();
@@ -4563,13 +6295,30 @@ impl crate::Core {
             let name = if peer.name.trim().is_empty() { peer.email.trim() } else { peer.name.trim() };
             let color = colors[(index + 1) % colors.len()];
             if !presence.selection.is_empty() {
-                let items: Vec<_> = presence
-                    .selection
-                    .iter()
-                    .filter_map(|id| board.get(id))
-                    .filter(|item| self.modes.shows(item))
-                    .collect();
-                if let Some([x0, y0, x1, y1]) = crate::camera::extent(&items) {
+                let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(
+                    presence.selection.len().min(crate::live::MAX_PEER_SELECTION_IDS),
+                );
+                let mut bounds: Option<[f64; 4]> = None;
+                for id in &presence.selection {
+                    if seen.len() >= crate::live::MAX_PEER_SELECTION_IDS {
+                        break;
+                    }
+                    if !seen.insert(id.as_str()) {
+                        continue;
+                    }
+                    let Some(item) = self.render_item_by_id(id) else { continue };
+                    if !self.modes.shows(&item) {
+                        continue;
+                    }
+                    let ext = crate::camera::item_extent(&item);
+                    bounds = Some(bounds.map_or(ext, |cur| [
+                        cur[0].min(ext[0]),
+                        cur[1].min(ext[1]),
+                        cur[2].max(ext[2]),
+                        cur[3].max(ext[3]),
+                    ]));
+                }
+                if let Some([x0, y0, x1, y1]) = bounds.filter(|e| e[2] > e[0] && e[3] > e[1]) {
                     let r = self.camera.rect_to_screen([x0, y0, x1 - x0, y1 - y0]);
                     out.push(PeerSelection {
                         name: name.into(),

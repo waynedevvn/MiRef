@@ -892,6 +892,7 @@ fn broadcast(core: &mut Core, current: &SignedAccess, signed: SignedAccess) -> V
         .filter(|n| **n != core.device.node_id())
         .map(|n| send(&signed.body.board, n, &Message::Record(signed.clone()))).collect();
     effects.push(allow(core, &signed.body.board));
+    effects.extend(crate::sync::prune_unwritable_live(core, &signed.body.board));
     // Member devices added or removed: rejoin with the new list (the transport replaces its ticket peers with it).
     if member_nodes(&signed) != member_nodes(current) {
         effects.extend(crate::sync::refresh_join(core, &signed.body.board));
@@ -1152,6 +1153,7 @@ fn apply_records(core: &mut Core, board: &str, sender: &str, mut list: Vec<Signe
         .union(&all_nodes(&incoming)).filter(|n| **n != me && n.as_str() != sender)
         .map(|n| send(board, n, &Message::Record(incoming.clone()))));
     effects.push(allow(core, board));
+    effects.extend(crate::sync::prune_unwritable_live(core, board));
     if admitted {
         if was_pending {
             if core.board_id.as_deref() == Some(board) {

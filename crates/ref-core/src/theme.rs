@@ -656,6 +656,12 @@ pub const FIELD_ROW_W: f32 = 110.0;
 pub const TEXT_ROW_MAX_W: f32 = 140.0;
 /// Stepper value cell minimum width (`34px`).
 pub const STEPPER_VALUE_W: f32 = 34.0;
+/// Fixed slot for the line trigger's width text (`256 pt` fits), so changing the width never resizes the bar.
+pub const STROKE_VALUE_W: f32 = 48.0;
+/// Fixed slot for the line trigger's arrow glyph, reserved even while the line has no arrow ends.
+pub const STROKE_ARROW_W: f32 = 14.0;
+/// Width of the floating bar's drag grip.
+pub const BAR_GRIP_W: f32 = 16.0;
 /// Select trigger minimum width (`92px`, `.select-trigger`).
 pub const SELECT_TRIGGER_MIN_W: f32 = 92.0;
 /// Select listbox minimum width (`132px`, `.listbox`).

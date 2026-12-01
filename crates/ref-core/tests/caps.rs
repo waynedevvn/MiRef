@@ -165,7 +165,7 @@ const BASELINE_HASHES: &[(&str, &str)] = &[
     ("dialog_lan::Lan", "4eb1d2bbd3975b79a5599044a67f130dd681338326335520433c8c299badf450"),
     ("mode_slideshow::Slideshow", "1cdaf2a35b17720f222c2d6d90ffe740c0860de33a503c02646fa49b1ed6cf5f"),
     ("mode_slideshow::TopBar", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
-    ("mode_overlay::Overlay", "756bd006f7cf06003e9be5a2d65d9e70502b9b6e26f56eab391a9f55f48a551a"),
+    ("mode_overlay::Overlay", "5d2d90bcc99490d19b9c084a395343122fce60c78648d25d892156b78d4e54b4"),
     ("mode_overlay::TopBar", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("mode_focus::Overlay", "cb47beecfdfc6e9399bbd6e39366e0747b8ea078f218d116be915655f97c5e21"),
     ("mode_focus::TopBar", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),

@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#16171a">
+  <meta name="description" content="Step-by-step guide to installing MiRef on Mac and Windows, understanding permissions, creating a board and sharing it with guests.">
+  <title>Get started with MiRef</title>
+  <link rel="canonical" href="https://miref.e18.us/guide">
+  <link rel="icon" type="image/svg+xml" href="/assets/miref-mark.svg?v=beta2">
+  <script src="/licence/theme-init.js?v=beta1"></script>
+  <link rel="stylesheet" href="/styles.css?v=beta24">
+</head>
+<body class="guide-page">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <a class="brand" href="/" aria-label="MiRef home">
+      <img class="for-dark" src="/assets/miref-wordmark.svg?v=beta2" alt="" width="122" height="36">
+      <img class="for-light" src="/assets/miref-wordmark-light.svg?v=beta2" alt="" width="122" height="36">
+    </a>
+    <a class="header-cta button button-primary" href="/#release">Download</a>
+    <button class="menu-toggle" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="header-panel"><span class="menu-icon" aria-hidden="true"></span></button>
+    <div class="header-panel" id="header-panel">
+    <nav aria-label="Primary navigation">
+      <a href="/#features">Tools</a>
+      <a href="/#together">Share</a>
+      <a href="/#release">Download</a>
+      <a href="/licence">Licence</a>
+      <a href="https://github.com/waynedevvn/MiRef" rel="noopener">Source code</a>
+    </nav>
+    <div class="theme-switch" role="radiogroup" aria-label="Theme" data-theme-switch>
+      <span class="theme-switch__thumb" aria-hidden="true"></span>
+      <button class="theme-switch__option" type="button" role="radio" aria-checked="true" data-value="dark">Dark</button>
+      <button class="theme-switch__option" type="button" role="radio" aria-checked="false" data-value="light">Light</button>
+    </div>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="guide-intro" aria-labelledby="guide-title">
+      <h1 id="guide-title">Get started with MiRef</h1>
+      <p class="lede">Install MiRef, add references, and share a board.</p>
+      <p class="guide-intro-link"><a href="/#release">Download MiRef</a></p>
+    </section>
+
+    <div class="guide-sections">
+      <section class="guide-section" id="install" aria-labelledby="install-title">
+        <h2 id="install-title">1. Install and open</h2>
+        <div class="guide-os-grid">
+          <div class="guide-os">
+            <h3>On a Mac</h3>
+            <ol class="guide-steps">
+              <li>
+                <p>Open the <code>.dmg</code> and drag <strong>MiRef</strong> to <strong>Applications</strong>.</p>
+                <figure class="guide-shot">
+                  <img src="/guide/img/mac-dmg.webp" alt="Finder window of the MiRef disk image showing the Applications folder alias on the left and the MiRef app icon on the right" width="560" height="180" decoding="async">
+                  <figcaption>Drag MiRef into Applications.</figcaption>
+                </figure>
+              </li>
+              <li>
+                <p>Open <strong>MiRef</strong>, then click <strong>Open</strong> when macOS asks.</p>
+              </li>
+            </ol>
+          </div>
+
+          <div class="guide-os">
+            <h3>On Windows</h3>
+            <ol class="guide-steps">
+              <li>
+                <p>Unzip the download, then open <code>MiRef.exe</code>.</p>
+              </li>
+              <li>
+                <p>Click <strong>More info</strong>, then <strong>Run anyway</strong> in SmartScreen.</p>
+                <figure class="guide-shot">
+                  <img src="/guide/img/win-smartscreen.webp" alt="Windows Defender SmartScreen dialog after clicking More info, showing MiRef.exe from an unknown publisher with Run anyway and Don't run buttons" width="534" height="500" loading="lazy" decoding="async">
+                  <figcaption>Click More info, then Run anyway.</figcaption>
+                </figure>
+              </li>
+              <li>
+                <p>Check Microsoft’s <a href="https://support.microsoft.com/windows/smart-app-control-faq-285ea03d-fa88-4d56-882e-6698afdb7003" rel="noopener">Smart App Control FAQ</a> if blocked.</p>
+              </li>
+            </ol>
+          </div>
+        </div>
+      </section>
+
+      <section class="guide-section" id="permissions" aria-labelledby="permissions-title">
+        <h2 id="permissions-title">2. Permissions</h2>
+        <ol class="guide-steps">
+          <li>
+            <p>Allow <strong>Notifications</strong> when your system asks.</p>
+          </li>
+          <li>
+            <p>Allow <strong>Local network</strong> when your system asks.</p>
+          </li>
+        </ol>
+        <p class="guide-note">Notifications appear when first used. Discovery packets send only while sharing or joining.</p>
+      </section>
+
+      <section class="guide-section" id="basics" aria-labelledby="basics-title">
+        <h2 id="basics-title">3. Basics</h2>
+        <ol class="guide-steps">
+          <li><p>Click <strong>New board</strong> to create a canvas.</p></li>
+          <li>
+            <p>Drop references onto the board, or click <strong>Import media</strong>.</p>
+            <figure class="guide-shot">
+              <img src="/guide/img/app-drop.webp" alt="Empty MiRef board window showing Drop your references here, Import media and Try a sample board" width="1280" height="800" loading="lazy" decoding="async">
+              <figcaption>Drop files anywhere on the board, or click Import media.</figcaption>
+            </figure>
+          </li>
+          <li><p>Click <strong>Restart to update</strong> when an update is ready.</p></li>
+        </ol>
+      </section>
+
+      <section class="guide-section" id="share" aria-labelledby="share-title">
+        <h2 id="share-title">4. Share a board</h2>
+        <ol class="guide-steps">
+          <li><p>Click <strong>Share</strong>, then <strong>Sign in with Google</strong> once.</p></li>
+          <li>
+            <p>Set <strong>Connection</strong> to <strong>Internet</strong> before creating a link.</p>
+          </li>
+          <li>
+            <p>Click <strong>Create guest link</strong>, then <strong>Copy</strong>.</p>
+            <figure class="guide-shot">
+              <img src="/guide/img/app-share-link.webp" alt="Share board panel showing Asking to join, People with access, Guest links with Create guest link and Copy buttons, and Stop sharing" width="640" height="772" loading="lazy" decoding="async">
+              <figcaption>Create and copy a guest link in the Share board panel.</figcaption>
+            </figure>
+          </li>
+          <li>
+            <p>Guest: enter a name and press <strong>Open board</strong>.</p>
+          </li>
+          <li>
+            <p>Press <strong>Let in</strong> when the guest appears under <strong>Asking to join</strong>.</p>
+            <figure class="guide-shot">
+              <img src="/guide/img/app-share-let-in.webp" alt="Asking to join section showing a guest named An waiting with Decline and Let in buttons" width="612" height="106" loading="lazy" decoding="async">
+              <figcaption>Admit waiting guests under Asking to join.</figcaption>
+            </figure>
+          </li>
+          <li>
+            <p>Click <strong>Revoke</strong> to end that guest link’s access.</p>
+            <figure class="guide-shot">
+              <img src="/guide/img/app-share-revoke.webp" alt="Guest links section and panel footer showing Copy, Revoke and Stop sharing buttons" width="628" height="300" loading="lazy" decoding="async">
+              <figcaption>Revoke a guest link to end that access.</figcaption>
+            </figure>
+          </li>
+        </ol>
+        <p class="guide-note">Guests need an online board; fresh installs start LAN-only. <strong>Keep this board online?</strong> appears when needed. With <strong>Approve each person</strong> on, press <strong>Let in</strong>. <strong>Stop sharing</strong> ends this session but does not revoke access.</p>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <span class="footer-brand"><img src="/assets/miref-mark.svg" alt="" width="22" height="22"><span>MiRef by Eighteen Studio</span><span class="footer-copy">© 2026 Wayne</span></span>
+    <nav class="footer-links" aria-label="Footer">
+      <a href="https://github.com/waynedevvn/MiRef" rel="noopener">Source</a>
+      <a href="/#licence">Licence</a>
+      <a href="/licence">Commercial licence</a>
+      <a href="/privacy">Privacy</a>
+      <a href="/guide" aria-current="page">Guide</a>
+    </nav>
+  </footer>
+  <script src="/theme-switch.js?v=beta1" defer></script>
+  <script src="/header.js?v=beta2" defer></script>
+</body>
+</html>

@@ -20,7 +20,6 @@ const manifest = {
       { name: 'invalid size', value: { ...manifest, size: null }, unavailable: true },
       { name: 'unsafe download', value: { ...manifest, url: 'javascript:alert(1)' }, unavailable: true },
       { name: 'unsafe changelog', value: { ...manifest, changelog_url: 'http://example.test/notes' }, unavailable: true },
-      { name: 'changelog HTTP failure', value: manifest, changelogStatus: 503 },
     ]) {
       const page = await browser.newPage();
       await page.route('https://example.test/**', async (route) => {
@@ -39,25 +38,19 @@ const manifest = {
         }
       });
       await page.goto('https://example.test/', { waitUntil: 'networkidle' });
-      assert.equal(await page.locator('.changelog-table').count(), 1, scenario.name);
       assert.equal(await page.locator('.release-panel').count(), 0, scenario.name);
       assert.equal(await page.locator('#macos-download').getAttribute('href'), 'https://example.test/releases/MiRef-build4.dmg', scenario.name);
+      assert.equal(await page.locator('[data-download="macos"]').getAttribute('href'), 'https://example.test/releases/MiRef-build4.dmg', scenario.name);
       if (scenario.unavailable) {
         assert.equal(await page.locator('#hero-version').textContent(), 'release unavailable', scenario.name);
         assert.equal(await page.locator('#windows-download').getAttribute('href'), '/releases/MiRef-0.1.0-build6-windows-x86_64.zip', scenario.name);
-      } else if (scenario.changelogStatus) {
-        assert.match(await page.locator('#changelog-list').textContent(), /unavailable/i, scenario.name);
+        assert.match(await page.locator('#changelog-list').textContent(), /could not be checked/i, scenario.name);
       } else {
         assert.equal(await page.locator('#hero-version').textContent(), 'v0.1.0');
         assert.equal(await page.locator('#windows-download').getAttribute('href'), manifest.url);
-        assert.equal(await page.locator('.changelog-entry').count(), 1);
-        assert.equal(await page.locator('.changelog-body script').count(), 0);
-        assert.match(await page.locator('.changelog-body').textContent(), /<script>/);
-        await page.locator('summary').focus();
-        await page.keyboard.press('Enter');
-        assert.equal(await page.locator('details').getAttribute('open'), null);
-        await page.keyboard.press('Enter');
-        assert.notEqual(await page.locator('details').getAttribute('open'), null);
+        assert.equal(await page.locator('[data-download="windows"]').getAttribute('href'), manifest.url);
+        assert.match(await page.locator('#changelog-list').textContent(), /^Version 0\.1\.0, published /);
+        assert.equal(await page.locator('script', { hasText: 'alert(1)' }).count(), 0);
       }
       console.log(`PASS: ${scenario.name}`);
       await page.close();
