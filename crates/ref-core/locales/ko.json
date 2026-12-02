@@ -1327,5 +1327,8 @@
   "Hierarchy": "계층",
   "Mode": "모드",
   "New scene": "새 장면",
-  "Normalize": "정규화"
+  "Normalize": "정규화",
+  "Padding": "안쪽 여백",
+  "Comfortable": "여유롭게",
+  "Compact": "좁게"
 }

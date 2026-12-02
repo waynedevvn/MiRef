@@ -92,8 +92,23 @@ pub fn plain_run(size: f64, weight: u16, color: &str) -> TextRun {
         highlight: None,
     }
 }
-/// Return item text padding, using the Studio default when absent.
-pub fn padding(i: &Item) -> [f64; 2] { i.text_format.as_ref().map_or([12., 12.], |f| f.padding) }
+/// PureRef 2.1.3 Comfortable note padding (`items_notes.style = 0`).
+pub const NOTE_PAD_COMFORTABLE: [f64; 2] = [16., 16.];
+/// PureRef 2.1.3 Compact note padding (`items_notes.style = 1`).
+pub const NOTE_PAD_COMPACT: [f64; 2] = [4., 4.];
+
+/// Return PureRef-matching padding for a note/text style (`false` = Comfortable, `true` = Compact).
+pub const fn style_padding(compact: bool) -> [f64; 2] {
+    if compact { NOTE_PAD_COMPACT } else { NOTE_PAD_COMFORTABLE }
+}
+
+/// Return item text padding, using the style default when `text_format` is absent.
+pub fn padding(i: &Item) -> [f64; 2] {
+    i.text_format.as_ref().map_or_else(
+        || if matches!(i.kind, Kind::Note | Kind::Text) { style_padding(i.compact) } else { [12., 12.] },
+        |f| f.padding,
+    )
+}
 
 /// A positioned text fragment produced by layout.
 pub struct Fragment {
@@ -140,6 +155,16 @@ fn laid_out(i: &Item) -> (Vec<TextRun>, Laid) {
             line_height: p.line_height,
             indent: p.indent,
         }).collect());
+    // A note/text item has ONE alignment (the first paragraph's): a mixed paragraph list (left from an
+    // older style switch, centred from a typed Enter) must never show lines aligned differently.
+    let mut paras = paras;
+    if matches!(i.kind, Kind::Text | Kind::Note)
+        && let Some(align) = paras.first().map(|p| p.align)
+    {
+        for para in &mut paras {
+            para.align = align;
+        }
+    }
     let is_shape = matches!(i.kind, Kind::Rectangle | Kind::Ellipse);
     let (box_origin, box_size, box_padding) = if is_shape {
         let scale = safe_scale(i);
@@ -155,6 +180,11 @@ fn laid_out(i: &Item) -> (Vec<TextRun>, Laid) {
     } else {
         ([0.0, 0.0], i.text_box, padding(i))
     };
+    let center_y = !is_shape
+        && matches!(i.kind, Kind::Text | Kind::Note)
+        && !i.compact
+        && !paras.is_empty()
+        && paras.iter().all(|p| p.align == 1);
     let mut laid = ref_text::layout(&Block {
         text: &i.text,
         spans: &spans,
@@ -162,6 +192,7 @@ fn laid_out(i: &Item) -> (Vec<TextRun>, Laid) {
         paras: &paras,
         padding: box_padding,
         size: box_size,
+        center_y,
     });
     if is_shape {
         let [ox, oy] = box_origin;
@@ -397,7 +428,7 @@ fn index_and_affinity_at(item: &Item, screen: [f64; 2], camera: &crate::camera::
     index_in_line(&laid.lines[line_idx], local[0], false)
 }
 
-fn caret_layout_box(laid: &Laid, runs: &[TextRun], offset: usize, affinity: Affinity) -> (usize, f64, f64, f64) {
+fn caret_layout_box(laid: &Laid, _runs: &[TextRun], offset: usize, affinity: Affinity) -> (usize, f64, f64, f64) {
     if laid.lines.is_empty() {
         return (0, 0., 0., 16.);
     }
@@ -410,6 +441,60 @@ fn caret_layout_box(laid: &Laid, runs: &[TextRun], offset: usize, affinity: Affi
     (line_idx, x, y, h)
 }
 
+/// Where and how to draw the text caret, in screen pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaretShape {
+    /// Upright box `[x, y, w, h]` (turn it by [`screen_angle`] about its centre when the item is
+    /// rotated): `h` is ascent + descent of the run at the caret, `w` is screen-constant.
+    pub rect: [f64; 4],
+    /// Distance of the baseline below the top of `rect`.
+    pub baseline: f64,
+    /// Rightward lean in radians (the run's italic angle; 0 when upright), pivoting on the baseline.
+    pub slant: f64,
+    /// Text colour of the run at the caret, as the run stores it.
+    pub color: String,
+}
+
+/// The run a caret at `offset` types into: the one holding the char before it (the first run at 0).
+fn run_at_caret(runs: &[TextRun], offset: usize) -> Option<&TextRun> {
+    let target = offset.saturating_sub(1);
+    let mut end = 0usize;
+    for r in runs {
+        end += r.len as usize;
+        if target < end {
+            return Some(r);
+        }
+    }
+    runs.last()
+}
+
+fn caret_shape_of(
+    item: &Item,
+    camera: &crate::camera::Camera,
+    laid: &Laid,
+    runs: &[TextRun],
+    offset: usize,
+    affinity: Affinity,
+) -> CaretShape {
+    let (line_idx, lx, _, _) = caret_layout_box(laid, runs, offset, affinity);
+    let base = base_run(item);
+    let run = run_at_caret(runs, offset).unwrap_or(&base);
+    let style = style_of(run);
+    let m = ref_text::line_metrics(&style);
+    let (asc, desc) = (m.ascent, m.descent);
+    let baseline_y = laid.lines.get(line_idx).map_or(asc, |l| l.baseline);
+    let scale = safe_scale(item) * camera.zoom;
+    let mid = camera.to_screen(text_to_world(item, [lx, baseline_y + (desc - asc) / 2.]));
+    let w = f64::from(crate::theme::TEXT_CARET_W);
+    let h = (asc + desc) * scale;
+    CaretShape {
+        rect: [mid[0] - w / 2., mid[1] - h / 2., w, h],
+        baseline: asc * scale,
+        slant: ref_text::italic_slant(&style).atan(),
+        color: run.color.clone(),
+    }
+}
+
 fn caret_screen_rect(
     item: &Item,
     camera: &crate::camera::Camera,
@@ -418,12 +503,7 @@ fn caret_screen_rect(
     offset: usize,
     affinity: Affinity,
 ) -> [f64; 4] {
-    let (_, lx, ly, lh) = caret_layout_box(laid, runs, offset, affinity);
-    let scale = safe_scale(item) * camera.zoom;
-    let mid = camera.to_screen(text_to_world(item, [lx, ly + lh / 2.]));
-    let w = f64::from(crate::theme::TEXT_CARET_W);
-    let h = lh * scale;
-    [mid[0] - w / 2., mid[1] - h / 2., w, h]
+    caret_shape_of(item, camera, laid, runs, offset, affinity).rect
 }
 
 fn char_class(ch: char) -> u8 {
@@ -562,13 +642,18 @@ impl crate::Core {
     /// caret end of `text_selection()` when a range is selected), used by `ref_scene::overlay` to
     /// draw the caret and position the browser's hidden `<textarea>` IME sink.
     pub fn edit_caret(&self) -> Option<[f64; 4]> {
+        self.edit_caret_shape().map(|c| c.rect)
+    }
+
+    /// Full caret drawing data (box, baseline, italic slant, run colour) for the active caret end.
+    pub fn edit_caret_shape(&self) -> Option<CaretShape> {
         if !self.editing_text {
             return None;
         }
         let item = self.edited_text_item()?;
         let (runs, laid) = laid_out(&item);
         let (offset, affinity) = self.active_caret_offset(laid.total_chars);
-        Some(caret_screen_rect(&item, &self.camera, &laid, &runs, offset, affinity))
+        Some(caret_shape_of(&item, &self.camera, &laid, &runs, offset, affinity))
     }
 
     /// Handle pointer down/move/up inside the actively edited text or note item.
@@ -1193,6 +1278,71 @@ mod tests {
         let effects = core.dispatch(crate::Event::TextKey(chord("k", true, false, false)), &editing);
         assert!(matches!(effects.as_slice(), [crate::Effect::Items { .. }]), "{effects:?}");
         assert_eq!(core.board().unwrap().get("n1").unwrap().url.as_deref(), Some("https://example.com/ref"));
+    }
+
+    #[test]
+    fn every_paragraph_and_wrapped_line_of_a_note_shares_one_alignment() {
+        let mut note = crate::tool::place(crate::tool::Tool::Note, [0., 0.], 1., 0).unwrap();
+        note.text = "hi\nhello world".into();
+        note.text_box = None;
+        note.compact = false;
+        // Mixed paragraphs, as an old style switch plus a typed Enter used to leave them.
+        let mut format = ref_editor::TextFormat { runs: vec![base_run(&note)], paras: Vec::new(), padding: [16., 16.] };
+        let para = |align| ref_editor::TextPara { align, top: 0., bottom: 0., indent: 0., line_height: 0. };
+        format.paras = vec![para(0), para(1)];
+        note.text_format = Some(format.clone());
+        let mixed = layout(&note);
+        format.paras = vec![para(1), para(1)];
+        note.text_format = Some(format);
+        let centred = layout(&note);
+        let xs = |l: &Layout| l.fragments.iter().map(|f| f.x).collect::<Vec<_>>();
+        assert_eq!(xs(&mixed), xs(&layout_with_first_align(&note, 0)), "first paragraph decides");
+        assert_ne!(xs(&mixed), xs(&centred));
+        let x = xs(&mixed);
+        assert!((x[0] - x[1]).abs() < 1e-6, "both paragraphs start at the same x when left aligned: {x:?}");
+    }
+
+    fn layout_with_first_align(note: &Item, align: u8) -> Layout {
+        let mut note = note.clone();
+        if let Some(format) = note.text_format.as_mut() {
+            for para in &mut format.paras {
+                para.align = align;
+            }
+        }
+        layout(&note)
+    }
+
+    #[test]
+    fn note_style_padding_and_centering_follow_comfortable_and_compact() {
+        let mut comfortable = crate::tool::place(crate::tool::Tool::Note, [0., 0.], 1., 0).unwrap();
+        comfortable.text = "hi\nhello world".into();
+        comfortable.text_box = None;
+        comfortable.compact = false;
+        crate::edit::apply(&mut comfortable, &crate::edit::Edit::Align(1));
+        assert_eq!(padding(&comfortable), [16., 16.]);
+        let layout_c = layout(&comfortable);
+        let first_x = layout_c.fragments[0].x;
+        let first_right = layout_c.width - (first_x + layout_c.fragments[0].width);
+        assert!((first_x - first_right).abs() < 1e-6, "Comfortable centres multi-line text: {first_x} vs {first_right}");
+
+        // Tall fixed Comfortable note vertically centres fragments.
+        comfortable.text_box = Some([layout_c.width, 180.]);
+        fit(&mut comfortable);
+        let tall = layout(&comfortable);
+        let top = tall.fragments[0].y;
+        let bottom = tall.height - tall.fragments.last().unwrap().y;
+        assert!(top > 30., "Comfortable vertically centres in tall box (top={top}, bottom={bottom})");
+
+        // Compact tight padding [4, 4] and no forced vertical centering.
+        let mut compact = comfortable.clone();
+        compact.compact = true;
+        compact.text_box = None;
+        compact.text_format = None;
+        assert_eq!(padding(&compact), [4., 4.]);
+        fit(&mut compact);
+        let layout_k = layout(&compact);
+        assert!((layout_k.fragments[0].x - 4.).abs() < 1e-6);
+        assert!(compact.width < comfortable.width && compact.height < comfortable.height);
     }
 
 }

@@ -1769,7 +1769,6 @@ mod tests {
 const PAPERS: [(&str, &str); 5] = theme::NOTE_PAPERS;
 fn build_text(core: &Core, node: &BoardNode, locked: bool) -> Node {
     let summary = edit::summarize_text(node);
-    let choices = |options: &[(&str, &str)]| options.iter().map(|(value, label)| Choice { value: (*value).into(), label: (*label).into(), icon: None }).collect();
     let tr_choices = |options: &[(&str, &str)]| options.iter().map(|(value, label)| Choice { value: (*value).into(), label: tr_str(label).into_owned(), icon: None }).collect();
     let hi = node.text_format.as_ref().and_then(|f| f.runs.iter().find_map(|r| r.highlight.clone())).unwrap_or_default();
     let padding = crate::text::padding(node);
@@ -1783,7 +1782,7 @@ fn build_text(core: &Core, node: &BoardNode, locked: bool) -> Node {
     Node::with("properties", Widget::Stack { gap: 0. }, vec![
         Node::leaf("properties:title", Widget::Text { text: tr("Text properties").into_owned(), tone: Tone::Normal }),
         Node::with("properties:sec:typography", Widget::Group { title: tr("Typography").into_owned() }, vec![
-            Node::leaf("properties:text:font", Widget::Select { label: tr("Font").into_owned(), options: choices(&[("Plus Jakarta Sans", "Plus Jakarta Sans"), ("Open Sans", "Open Sans")]),
+            Node::leaf("properties:text:font", Widget::Select { label: tr("Font").into_owned(), options: crate::panels::selection::font_family_choices(current_font),
                 value: current_font.into() }),
             Node::leaf("properties:text:align", Widget::Segmented { label: tr("Alignment").into_owned(), options: [("0", tr("Align left"), "text-align-left.svg"), ("1", tr("Align centre"), "text-align-center.svg"), ("2", tr("Align right"), "text-align-right.svg"), ("3", tr("Justify"), "text-align-justify.svg")].into_iter().map(|(v,l,i)| Choice { value: v.into(), label: l.into_owned(), icon: Some(i.into()) }).collect(), value: summary.align.to_string(), show_label: true }),
             Node::with("properties:text:highlight-row", Widget::Row { gap: theme::SPACE_6 }, vec![

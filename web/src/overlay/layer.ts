@@ -90,6 +90,8 @@ interface CaretNode extends BaseNode {
   color: string;
   collapsed: boolean;
   angle: number;
+  baseline: number;
+  slant: number;
 }
 
 type ManagedNode = RectNode | LineNode | LabelNode | CursorNode | CaretNode;
@@ -122,6 +124,14 @@ export function findCaretRect(overlay: Overlay | null): [number, number, number,
 function placeTransform(x: number, y: number, angle: number): string {
   const move = `translate3d(${x}px, ${y}px, 0)`;
   return angle ? `${move} rotate(${angle}rad)` : move;
+}
+
+/** Caret box turned `angle` about its centre, its upright strokes leaning `slant` rad about the baseline. */
+function caretTransform(x: number, y: number, angle: number, h: number, baseline: number, slant: number): string {
+  const base = placeTransform(x, y, angle);
+  if (!slant) return base;
+  const dy = baseline - h / 2;
+  return `${base} translateY(${dy}px) skewX(${-slant}rad) translateY(${-dy}px)`;
 }
 
 function anchorTransform(x: number, y: number, anchor: LabelAnchor): string {
@@ -429,6 +439,8 @@ export class OverlayLayer {
           color: '',
           collapsed: false,
           angle: NaN,
+          baseline: NaN,
+          slant: NaN,
         };
         this.updateCaret(node, part, true);
         return node;
@@ -692,12 +704,17 @@ export class OverlayLayer {
     const s = node.el.style;
     const [x, y, w, h] = part.rect;
     const angle = part.angle ?? 0;
-    if (force || x !== node.x || y !== node.y || angle !== node.angle) {
+    const baseline = part.baseline ?? h;
+    const slant = part.slant ?? 0;
+    const moved = x !== node.x || y !== node.y || angle !== node.angle;
+    if (force || moved || h !== node.h || baseline !== node.baseline || slant !== node.slant) {
       node.x = x;
       node.y = y;
       node.angle = angle;
-      s.transform = placeTransform(x, y, angle);
-      if (!force) node.el.getAnimations().forEach((animation) => { animation.currentTime = 0; });
+      node.baseline = baseline;
+      node.slant = slant;
+      s.transform = caretTransform(x, y, angle, h, baseline, slant);
+      if (!force && moved) node.el.getAnimations().forEach((animation) => { animation.currentTime = 0; });
     }
     if (force || w !== node.w) {
       node.w = w;

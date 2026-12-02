@@ -50,19 +50,94 @@ pub const ADJUST_POPOVER_MIN_HEIGHT: f32 = 280.;
 /// Preferred outer height for the full Adjust Color panel (histogram, levels, nine sliders, Reset All).
 pub const ADJUST_POPOVER_PREFERRED_HEIGHT: f32 = 540.;
 
+/// Which side of its selection a floating bar sits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarSide {
+    /// Above the selection (PureRef's placement).
+    Above,
+    /// Below it, when there is no room above.
+    Below,
+}
+
+/// Slack (logical px) around the point where the bar stops fitting above/below its selection. The
+/// bar keeps the side it is already on inside this band, so a slow pan or a zoom that grazes the
+/// boundary can never make it flip frame after frame (a visible jitter); it takes `BAR_FLIP_BAND`
+/// of real overflow before it moves to the other side and `BAR_FLIP_BAND` of room to come back.
+pub const BAR_FLIP_BAND: f32 = 16.;
+
+/// Pixel-snap one coordinate. Every floating bar position is a whole logical pixel, so a camera or a
+/// measured bar size carrying a fraction cannot move it by less than a pixel (and back next frame).
+fn snap(v: f32) -> f32 {
+    if v.is_finite() { v.round() } else { v }
+}
+
+/// The side a bar of `height` takes for a selection spanning `top..bottom` (screen px, `lift` clears
+/// a frame heading), inside `area`, given the side it was placed on last frame (hysteresis).
+fn bar_side(top: f32, bottom: f32, lift: f32, height: f32, area: [f32; 4], previous: Option<BarSide>) -> BarSide {
+    let gap = theme::SELECTION_TOOL_GAP;
+    let above = top - lift.max(0.) - height - gap;
+    let below = bottom + gap;
+    let room_above = above - area[1];
+    let room_below = area[1] + area[3] - (below + height);
+    let fits_above = room_above >= 0.;
+    let fits_below = room_below >= 0.;
+    match previous {
+        // Already above: it only leaves once it overflows the band, and never when below has no room.
+        Some(BarSide::Above) if room_above >= -BAR_FLIP_BAND || !fits_below => BarSide::Above,
+        // Already below: it only comes back once above fits with the band's worth of room to spare.
+        Some(BarSide::Below) if room_above < BAR_FLIP_BAND && fits_below => BarSide::Below,
+        _ if fits_above || !fits_below => BarSide::Above,
+        _ => BarSide::Below,
+    }
+}
+
+/// Place a bar of `size` for the selection rect on `side`: `selection_box + a fixed offset`, snapped to
+/// whole pixels and clamped inside `area`. `left_aligned` is the desktop rule (left edge on the
+/// selection's left edge, shifted left only when it would overflow the right edge); otherwise the bar
+/// is centred over the selection.
+fn place_on(selection_box: [f32; 4], lift: f32, size: [f32; 2], area: [f32; 4], side: BarSide, left_aligned: bool) -> [f32; 2] {
+    let clamp = |v: f32, min: f32, max: f32| snap(v.clamp(min, max.max(min)));
+    let left = snap(selection_box[0]);
+    let top = snap(selection_box[1]);
+    let width = snap(selection_box[2]);
+    let height = snap(selection_box[3]);
+    let gap = theme::SELECTION_TOOL_GAP;
+    let y = match side {
+        BarSide::Above => top - snap(lift.max(0.)) - size[1] - gap,
+        BarSide::Below => top + height + gap,
+    };
+    let x = if left_aligned { left } else { left + (width - size[0]) / 2. };
+    [clamp(x, area[0], area[0] + area[2] - size[0]), clamp(y, area[1], area[1] + area[3] - size[1])]
+}
+
 /// Compute `[left, top]` for every floating selection toolbar: centred over `selection_box`,
 /// `theme::SELECTION_TOOL_GAP` above its top edge (plus any `top_label_lift`), flipped below
-/// when there is no room above, and clamped inside `area`.
+/// when there is no room above, pixel-snapped and clamped inside `area`.
 pub fn place(selection_box: [f32; 4], top_label_lift: f32, size: [f32; 2], area: [f32; 4]) -> [f32; 2] {
-    let clamp = |v: f32, min: f32, max: f32| v.clamp(min, max.max(min));
-    let gap = theme::SELECTION_TOOL_GAP;
-    let above = selection_box[1] - top_label_lift.max(0.) - size[1] - gap;
-    let below = selection_box[1] + selection_box[3] + gap;
-    let top = if above >= area[1] || below + size[1] > area[1] + area[3] { above } else { below };
-    [
-        clamp(selection_box[0] + (selection_box[2] - size[0]) / 2., area[0], area[0] + area[2] - size[0]),
-        clamp(top, area[1], area[1] + area[3] - size[1]),
-    ]
+    let side = bar_side(
+        snap(selection_box[1]),
+        snap(selection_box[1]) + snap(selection_box[3]),
+        snap(top_label_lift),
+        size[1],
+        area,
+        None,
+    );
+    place_on(selection_box, top_label_lift, size, area, side, false)
+}
+
+/// Compute `[left, top]` for desktop (`canvas_first`) floating selection toolbars: left-aligned
+/// with `selection_box`'s left edge, shifted left just enough when it would overflow the right edge
+/// of `area` (clamped inside `area`), and keeping the same above/below vertical placement.
+pub fn place_left_aligned(selection_box: [f32; 4], top_label_lift: f32, size: [f32; 2], area: [f32; 4]) -> [f32; 2] {
+    let side = bar_side(
+        snap(selection_box[1]),
+        snap(selection_box[1]) + snap(selection_box[3]),
+        snap(top_label_lift),
+        size[1],
+        area,
+        None,
+    );
+    place_on(selection_box, top_label_lift, size, area, side, true)
 }
 
 /// Side of the selection tool bar on which a popover opens.
@@ -339,15 +414,20 @@ pub fn toolbar_position_with_top_offset(
         (window_size[0] - margin * 2.).max(48.),
         (window_size[1] - top_clear - bottom_clear).max(40.),
     ];
-    let bounds = crate::bars::bounds(window_size, extra_top);
     if let Some((sel_box, lift)) = selection_anchor(core) {
         let raw = pinned_place(core, sel_box, lift, bar_size, area, window_size, extra_top);
+        if core.caps.canvas_first {
+            return Some((raw, area));
+        }
+        // Web: the selection bar stays movable (grip), remembered until a double-click resets it.
+        let bounds = crate::bars::bounds(window_size, extra_top);
         let at = crate::bars::place(core, crate::bars::BarKind::Selection, raw, bar_size, bounds);
         return Some((at, area));
     }
     if core.selection.is_empty() && build(core).is_some() {
         let left = ((window_size[0] - bar_size[0]) * 0.5)
             .clamp(area[0], (area[0] + area[2] - bar_size[0]).max(area[0]));
+        let bounds = crate::bars::bounds(window_size, extra_top);
         let at = crate::bars::place(core, crate::bars::BarKind::ToolOptions, [left, top_clear], bar_size, bounds);
         return Some((at, area));
     }
@@ -428,7 +508,22 @@ fn pinned_place(
     {
         return pin.at;
     }
-    let at = place(sel_box, lift, bar_size, area);
+    // Above/below keeps last frame's side inside the flip band (per selection), so a pan or zoom that
+    // grazes the boundary cannot toggle the bar frame to frame.
+    let previous = {
+        let side = core.bar_side.lock().unwrap_or_else(|e| e.into_inner());
+        side.as_ref().filter(|(sel, _)| *sel == core.selection).map(|(_, side)| *side)
+    };
+    let side = bar_side(
+        snap(sel_box[1]),
+        snap(sel_box[1]) + snap(sel_box[3]),
+        snap(lift),
+        bar_size[1],
+        area,
+        previous,
+    );
+    *core.bar_side.lock().unwrap_or_else(|e| e.into_inner()) = Some((core.selection.clone(), side));
+    let at = place_on(sel_box, lift, bar_size, area, side, core.canvas_first());
     *slot = (editing && at[1] >= sel_box[1]).then(|| BarPin {
         selection: core.selection.clone(),
         camera: core.camera,
@@ -455,8 +550,11 @@ pub fn screen_box(item: &BoardNode, camera: Camera) -> [f32; 4] {
 pub fn build(core: &Core) -> Option<Node> {
     let mut tree = build_bar(core)?;
     if !core.compact {
-        // One grip on every floating bar (phone style bars are sheets, not floating).
-        tree.children.insert(0, crate::bars::grip(crate::bars::GRIP_ID));
+        // Only a movable bar carries a grip: Tool Options (nothing selected) everywhere, and the
+        // selection bar on the web. Desktop bars that follow a selection have none.
+        if crate::bars::selection_panel_kind(core).is_some() {
+            tree.children.insert(0, crate::bars::grip(crate::bars::GRIP_ID));
+        }
         return Some(tree);
     }
     if core.crop_mode {
@@ -494,6 +592,10 @@ fn canvas_first_bar_item(core: &Core) -> bool {
     matches!(item.kind, Kind::Text | Kind::Note) || (core.crop_mode && crate::transform::crop_capable(item))
 }
 
+fn toolbar_gap(core: &Core) -> f32 {
+    if core.canvas_first() { theme::TOOLBAR_GAP } else { theme::SPACE_8 }
+}
+
 /// The group's own bar under canvas-first (the one exception to the text/note-only rule): background
 /// colour, lock, zoom to group, ungroup and a More menu with the two drag-into/out-of-group checkboxes. Shown only when a whole
 /// group (not one member) is selected; an image's attached ink group is not a user group.
@@ -515,7 +617,7 @@ fn group_bar(core: &Core) -> Option<Node> {
         icon_button("sel:ungroup", "ungroup.svg", &tr("Ungroup"), false, read_only),
         group_more_menu(core),
     ];
-    Some(Node::with("selection", Widget::Row { gap: theme::SPACE_8 }, children))
+    Some(Node::with("selection", Widget::Row { gap: toolbar_gap(core) }, children))
 }
 
 /// The group bar's More (…) menu: the two drag options as checkbox rows (check shown when on).
@@ -602,9 +704,20 @@ fn build_bar(core: &Core) -> Option<Node> {
     if is_media(item.kind) || is_text(item.kind) || matches!(item.kind, Kind::Table | Kind::Path | Kind::Connector) {
         children.push(icon_button("sel:properties", "sliders.svg", &tr("Properties"), props_open, false));
     }
-    let more_extra = if is_media(item.kind) { media_more_items(core, item) } else { Vec::new() };
-    children.push(more_menu(core, item.locked, more_extra));
-    Some(Node::with("selection", Widget::Row { gap: theme::SPACE_8 }, children))
+    let more_extra = if is_media(item.kind) {
+        media_more_items(core, item)
+    } else if core.canvas_first() && is_text(item.kind) && matches!(item.kind, Kind::Text | Kind::Note) {
+        text_more_items(core, item)
+    } else {
+        Vec::new()
+    };
+    let more_sub = if core.canvas_first() && matches!(item.kind, Kind::Text | Kind::Note) {
+        text_more_submenu(core, item)
+    } else {
+        None
+    };
+    children.push(more_menu(core, item.locked, more_extra, more_sub));
+    Some(Node::with("selection", Widget::Row { gap: toolbar_gap(core) }, children))
 }
 
 /// Handle keyboard input inside selection toolbar popovers (Enter to save, Escape to close).
@@ -636,8 +749,10 @@ pub fn handle_key(core: &mut Core, id: &str, chord: &keys::Chord, text: String) 
 /// active tool defaults, or popover state.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     if id == crate::bars::GRIP_ID {
-        let kind = crate::bars::selection_panel_kind(core);
-        return crate::bars::handle_grip(core, kind, value);
+        return match crate::bars::selection_panel_kind(core) {
+            Some(kind) => crate::bars::handle_grip(core, kind, value),
+            None => Vec::new(),
+        };
     }
     if core.selection.is_empty() {
         if id == "sel:done" && matches!(value, Value::Click) {
@@ -779,7 +894,32 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             effects
         }
         ("sel:more:popover" | "sel:more:trigger", Value::Click) => {
-            toggle_popover(core, "sel:more:popover")
+            if core.popover.as_deref().is_some_and(|p| p == "sel:more:popover" || p.starts_with("sel:more:popover:sub:")) {
+                core.popover = None;
+            } else {
+                core.popover = Some("sel:more:popover".into());
+            }
+            vec![Effect::View]
+        }
+        (other, Value::Click) if other.starts_with("sel:more:sub:") => {
+            let key = &other["sel:more:sub:".len()..];
+            if !item.locked && matches!(key, "padding" | "typography") {
+                core.popover = Some(format!("sel:more:popover:sub:{key}"));
+                vec![Effect::View]
+            } else {
+                Vec::new()
+            }
+        }
+        (other, Value::Click) if other.starts_with("sel:more:hover:") => {
+            let row_id = &other["sel:more:hover:".len()..];
+            if active_more_sub(core).is_some()
+                && !build(core).is_some_and(|tree| tree.find("sel:more:submenu").is_some_and(|sub| sub.find(row_id).is_some()))
+            {
+                core.popover = Some("sel:more:popover".into());
+                vec![Effect::View]
+            } else {
+                Vec::new()
+            }
         }
         ("sel:more:duplicate", Value::Click) => run_more(core, &item, Action::Duplicate),
         ("sel:more:front", Value::Click) => run_more(core, &item, Action::BringToFront),
@@ -886,6 +1026,12 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             let Some(align) = parse_align(&raw) else { return Vec::new() };
             apply_edit(core, item_id, Edit::Align(align))
         }
+        ("sel:typography:align:0" | "sel:typography:align:1" | "sel:typography:align:2" | "sel:typography:align:3", Value::Click)
+            if is_text(item.kind) =>
+        {
+            let align = id.rsplit(':').next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+            apply_edit(core, item_id, Edit::Align(align))
+        }
         ("sel:reset-style", Value::Click) if is_text(item.kind) => {
             let mut effects = apply_edit(core, item_id, Edit::ResetStyle);
             if close_popover(core) {
@@ -898,6 +1044,21 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         }
         ("sel:highlight:close", Value::Click) if is_text(item.kind) => {
             if close_popover(core) { vec![Effect::View] } else { Vec::new() }
+        }
+        ("sel:highlight:clear", Value::Click) if is_text(item.kind) => {
+            let mut effects = handle_highlight(core, item_id, "");
+            if close_popover(core) {
+                push_view(&mut effects);
+            }
+            effects
+        }
+        (other, Value::Click) if is_text(item.kind) && other.starts_with("sel:highlight:swatch:") => {
+            let hex = &other["sel:highlight:swatch:".len()..];
+            let mut effects = handle_highlight(core, item_id, hex);
+            if close_popover(core) {
+                push_view(&mut effects);
+            }
+            effects
         }
         ("sel:highlight", Value::Text(raw)) if is_text(item.kind) => {
             handle_highlight(core, item_id, &raw)
@@ -918,6 +1079,17 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         ("sel:typography:popover" | "sel:typography:trigger", Value::Click) if is_text(item.kind) => {
             toggle_popover(core, "sel:typography:popover")
         }
+        ("sel:note-style", Value::Text(raw)) if is_text(item.kind) => {
+            apply_edit(core, item_id, Edit::NoteStyle(raw == "compact"))
+        }
+        ("sel:note-style:comfortable" | "sel:note-style:compact", Value::Click) if is_text(item.kind) => {
+            let compact = id == "sel:note-style:compact";
+            let mut effects = apply_edit(core, item_id, Edit::NoteStyle(compact));
+            if close_popover(core) {
+                push_view(&mut effects);
+            }
+            effects
+        }
         ("sel:text-style:popover" | "sel:text-style:trigger", Value::Click) if is_text(item.kind) => {
             toggle_popover(core, TEXT_STYLE_POPOVER_ID)
         }
@@ -925,6 +1097,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             if close_popover(core) { vec![Effect::View] } else { Vec::new() }
         }
         ("sel:font-family", Value::Text(family)) if is_text(item.kind) => {
+            let Some(family) = resolve_font_family(&family) else { return Vec::new() };
             apply_edit(core, item_id, Edit::FontFamily(family))
         }
         (other, val) if other.starts_with("sel:line:") => {
@@ -1115,18 +1288,6 @@ fn text_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
     let hi_id = "sel:highlight:popover";
     let hi_open = !locked && core.popover.as_deref() == Some(hi_id);
     let hi_value = summary.highlight.as_deref().map(str::to_ascii_lowercase).unwrap_or_default();
-    let hi_head = Node::with(
-        "sel:highlight:head",
-        Widget::Row { gap: theme::SPACE_6 },
-        vec![
-            Node::leaf(
-                "sel:highlight:title",
-                Widget::Text { text: tr("Text highlight").into_owned(), tone: Tone::Normal },
-            ),
-            icon_button("sel:highlight:close", "close.svg", &tr("Close colour picker"), false, false),
-        ],
-    );
-    let hi_spectrum = core.color_pickers.spectrum("sel:highlight", &hi_value);
     let highlight = Node::with(
         hi_id,
         Widget::Popover {
@@ -1139,27 +1300,46 @@ fn text_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
             )),
             open: hi_open,
         },
-        vec![Node::with(
-            "sel:highlight:panel",
-            Widget::Stack { gap: theme::SPACE_8 },
-            vec![
-                hi_head,
-                Node::leaf(
-                    "sel:highlight",
-                    Widget::Colors {
-                        label: String::new(),
-                        swatches: highlight_choices(),
-                        value: hi_value,
-                        clearable: true,
-                        hex_input: true,
-                        spectrum: Some(hi_spectrum),
-                        error: String::new(),
-                    },
-                ),
-            ],
-        )],
+        vec![color_panel(core, "sel:highlight", tr("Text highlight"), &hi_value, true)],
     );
 
+    if core.canvas_first() {
+        let default_font = crate::text::base_run(item).font;
+        let font = item
+            .text_format
+            .as_ref()
+            .and_then(|f| f.runs.first())
+            .map_or(default_font.as_str(), |r| r.font.as_str());
+        return vec![
+            color_control(core, item, ColorTarget::TextColor),
+            highlight,
+            color_control(core, item, ColorTarget::BoxFill),
+            Node::leaf("sel:text-sep-1", Widget::Divider),
+            icon_button("sel:bold", "text-bold.svg", &tr("Bold"), summary.bold, locked),
+            icon_button("sel:italic", "text-italic.svg", &tr("Italic"), summary.italic, locked),
+            icon_button("sel:underline", "text-underline.svg", &tr("Underline"), summary.underline, locked),
+            icon_button("sel:strike-btn", "text-strike.svg", &tr("Strikethrough"), summary.strike, locked),
+            icon_button("sel:bullets", "text-list.svg", &tr("Bullet list"), false, locked),
+            icon_button("sel:align", align_icon(summary.align), &align_label(summary.align), false, locked),
+            Node::leaf("sel:text-sep-2", Widget::Divider),
+            Node::leaf(
+                "sel:font-size",
+                Widget::Select {
+                    label: tr("Font size").into_owned(),
+                    options: font_size_options(),
+                    value: format_size(summary.size),
+                },
+            ),
+            Node::leaf(
+                "sel:font-family",
+                Widget::Select {
+                    label: tr("Font").into_owned(),
+                    options: font_family_choices(font),
+                    value: font.into(),
+                },
+            ),
+        ];
+    }
     let typo_id = "sel:typography:popover";
     let typo_open = !locked && core.popover.as_deref() == Some(typo_id);
     let typography = Node::with(
@@ -2270,7 +2450,7 @@ fn tool_options_bar(core: &Core, slot: &str) -> Option<Node> {
         ],
         _ => return None,
     };
-    Some(Node::with("selection", Widget::Row { gap: theme::SPACE_8 }, children))
+    Some(Node::with("selection", Widget::Row { gap: toolbar_gap(core) }, children))
 }
 
 fn shape_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
@@ -2448,8 +2628,8 @@ fn line_preview_row(
     color: &str,
     selected: bool,
     locked: bool,
+    height: f32,
 ) -> Node {
-    let height = theme::TOOLBAR_CTL_H;
     let drawn_width = width.clamp(1., theme::LINE_PREVIEW_MAX_W);
     let (paths, dots) =
         stroke_preview_geometry(id, drawn_width, style, heads, theme::LINE_PREVIEW_LEN, height);
@@ -2479,8 +2659,8 @@ fn line_trigger_node(
     color: &str,
     open: bool,
     locked: bool,
+    height: f32,
 ) -> Node {
-    let height = theme::TOOLBAR_CTL_H;
     let drawn_width = (stroke_width as f32).clamp(1., theme::LINE_PREVIEW_MAX_W);
     let (paths, dots) = stroke_preview_geometry(
         "sel:line:trigger",
@@ -2521,6 +2701,11 @@ fn stroke_width_pt(stroke_width: f64, pt_scale: f64) -> f64 {
     }
 }
 
+/// Height of a toolbar control / line-popover row: compact on desktop, 32 px on the web.
+fn toolbar_ctl_h(core: &Core) -> f32 {
+    if core.caps.canvas_first { theme::TOOLBAR_CTL_H } else { theme::WEB_TOOLBAR_CTL_H }
+}
+
 fn line_popover_control(
     core: &Core,
     stroke_width: f64,
@@ -2533,7 +2718,8 @@ fn line_popover_control(
 ) -> Node {
     let open = !locked && core.popover.as_deref() == Some(LINE_POPOVER_ID);
     let shown_width = stroke_width_pt(stroke_width, pt_scale);
-    let trigger = line_trigger_node(shown_width, stroke_style, heads, stroke_color, open, locked);
+    let row_h = toolbar_ctl_h(core);
+    let trigger = line_trigger_node(shown_width, stroke_style, heads, stroke_color, open, locked, row_h);
 
     // Preview-style menu: one full-width row per width, drawn at that width's real thickness (capped 12 px).
     let nearest_width = LINE_WIDTH_PRESETS
@@ -2555,6 +2741,7 @@ fn line_popover_control(
                 stroke_color,
                 nearest_width == w,
                 locked,
+                row_h,
             )
         })
         .collect();
@@ -2578,6 +2765,7 @@ fn line_popover_control(
             stroke_color,
             stroke_style == style,
             locked,
+            row_h,
         )
     })
     .collect();
@@ -2617,6 +2805,7 @@ fn line_popover_control(
                 stroke_color,
                 active_preset == Some(preset),
                 locked,
+                row_h,
             )
         })
         .collect();
@@ -2641,11 +2830,46 @@ fn line_popover_control(
     Node::with(LINE_POPOVER_ID, Widget::Popover { trigger: Box::new(trigger), open }, vec![panel])
 }
 
-fn font_family_choices() -> Vec<Choice> {
-    ["Plus Jakarta Sans", "Open Sans"]
-        .into_iter()
-        .map(|name| Choice { value: name.into(), label: name.into(), icon: None })
-        .collect()
+/// Font dropdown rows: the bundled families, then every installed family by name (desktop; the
+/// list arrives once the background scan finishes), plus `current` when it is neither (the board
+/// keeps a family another machine had).
+pub fn font_family_choices(current: &str) -> Vec<Choice> {
+    let bundled = ["Plus Jakarta Sans", "Open Sans"];
+    let installed = ref_text::installed_families();
+    let mut names: Vec<&str> = bundled.to_vec();
+    if let Some(list) = installed.as_deref() {
+        names.extend(list.iter().map(String::as_str).filter(|n| !bundled.iter().any(|b| b.eq_ignore_ascii_case(n))));
+    }
+    if !current.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(current)) {
+        names.push(current);
+    }
+    names.into_iter().map(|name| Choice { value: name.into(), label: name.into(), icon: None }).collect()
+}
+
+/// The family a typed font name stands for: an exact (case-insensitive) match, else the first
+/// family that starts with it, else the first that contains it. Empty or unknown text is `None`.
+pub fn pick_font_family(query: &str, choices: &[Choice]) -> Option<String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let lower = |c: &Choice| c.value.to_lowercase();
+    choices
+        .iter()
+        .find(|c| lower(c) == q)
+        .or_else(|| choices.iter().find(|c| lower(c).starts_with(&q)))
+        .or_else(|| choices.iter().find(|c| lower(c).contains(&q)))
+        .map(|c| c.value.clone())
+}
+
+/// The families whose name contains the typed text (case-insensitive); all of them for empty text.
+pub fn filter_font_choices(query: &str, choices: &[Choice]) -> Vec<Choice> {
+    let q = query.trim().to_lowercase();
+    choices.iter().filter(|c| c.value.to_lowercase().contains(&q)).cloned().collect()
+}
+
+fn resolve_font_family(query: &str) -> Option<String> {
+    pick_font_family(query, &font_family_choices(""))
 }
 
 fn text_style_popover_item(core: &Core, item: &BoardNode) -> Node {
@@ -2758,7 +2982,7 @@ fn text_style_popover_raw(
             "sel:font-family",
             Widget::Select {
                 label: tr("Font").into_owned(),
-                options: font_family_choices(),
+                options: font_family_choices(font),
                 value: font.into(),
             },
         ),
@@ -2927,22 +3151,28 @@ fn color_picker_node(
             disabled: locked,
         },
     );
+    let panel = color_panel(core, &format!("sel:color:{key}"), header_title, &value, clearable);
+    Node::with(pop_id, Widget::Popover { trigger: Box::new(trigger), open }, vec![panel])
+}
+
+/// The shared colour picker panel (title + close, palette grid, sliders, hex, footer), ids `<base>:*`.
+/// Text colour, highlight and fills all use it, so they differ only in ids and title.
+fn color_panel(core: &Core, base_id: &str, header_title: Cow<'static, str>, value: &str, clearable: bool) -> Node {
     let header = Node::with(
-        format!("sel:color:{key}:head"),
+        format!("{base_id}:head"),
         Widget::Row { gap: theme::SPACE_6 },
         vec![
             Node::leaf(
-                format!("sel:color:{key}:title"),
+                format!("{base_id}:title"),
                 Widget::Text { text: header_title.into_owned(), tone: Tone::Normal },
             ),
-            icon_button(&format!("sel:color:{key}:close"), "close.svg", &tr("Close colour picker"), false, false),
+            icon_button(&format!("{base_id}:close"), "close.svg", &tr("Close colour picker"), false, false),
         ],
     );
-    let base_id = format!("sel:color:{key}");
-    let spectrum = core.color_pickers.spectrum(&base_id, &value);
-    let value = if value.is_empty() { value } else { crate::color::display_hex(&value) };
+    let spectrum = core.color_pickers.spectrum(base_id, value);
+    let value = if value.is_empty() { String::new() } else { crate::color::display_hex(value) };
     let picker = Node::leaf(
-        base_id,
+        base_id.to_owned(),
         Widget::Colors {
             label: String::new(),
             swatches: palette_choices(),
@@ -2953,12 +3183,11 @@ fn color_picker_node(
             error: String::new(),
         },
     );
-    let panel = Node::with(
-        format!("sel:color:{key}:panel"),
+    Node::with(
+        format!("{base_id}:panel"),
         Widget::Stack { gap: theme::SPACE_8 },
         vec![header, picker],
-    );
-    Node::with(pop_id, Widget::Popover { trigger: Box::new(trigger), open }, vec![panel])
+    )
 }
 
 /// The group background bucket and its picker for the outermost group `group`.
@@ -3168,9 +3397,147 @@ fn more_button(core: &Core, id: &str, label: &str, icon: &str, action: Option<Ac
     })
 }
 
-fn more_menu(core: &Core, locked: bool, extra: Vec<Node>) -> Node {
+fn active_more_sub(core: &Core) -> Option<&str> {
+    core.popover.as_deref()?.strip_prefix("sel:more:popover:sub:")
+}
+
+fn text_more_items(core: &Core, item: &BoardNode) -> Vec<Node> {
+    let sub = active_more_sub(core);
+    let locked = item.locked;
+    vec![
+        Node::leaf(
+            "sel:more:sub:padding",
+            Widget::Button {
+                label: tr("Padding").into_owned(),
+                icon: Some("arrange-fit.svg".into()),
+                shortcut: Some(">".into()),
+                selected: sub == Some("padding"),
+                disabled: locked,
+                danger: false,
+                swatch: None,
+            },
+        ),
+        Node::leaf(
+            "sel:more:sub:typography",
+            Widget::Button {
+                label: tr("Typography").into_owned(),
+                icon: Some("tool-text.svg".into()),
+                shortcut: Some(">".into()),
+                selected: sub == Some("typography"),
+                disabled: locked,
+                danger: false,
+                swatch: None,
+            },
+        ),
+    ]
+}
+
+fn text_more_submenu(core: &Core, item: &BoardNode) -> Option<Node> {
+    if item.locked {
+        return None;
+    }
+    let key = active_more_sub(core)?;
+    let summary = edit::summarize_range(item, core.text_range.clone());
+    let (anchor, rows) = match key {
+        "padding" => (
+            "sel:more:sub:padding",
+            vec![
+                Node::leaf(
+                    "sel:note-style:comfortable",
+                    Widget::Button {
+                        label: tr("Comfortable").into_owned(),
+                        icon: None,
+                        shortcut: None,
+                        selected: !item.compact,
+                        disabled: false,
+                        danger: false,
+                        swatch: None,
+                    },
+                ),
+                Node::leaf(
+                    "sel:note-style:compact",
+                    Widget::Button {
+                        label: tr("Compact").into_owned(),
+                        icon: None,
+                        shortcut: None,
+                        selected: item.compact,
+                        disabled: false,
+                        danger: false,
+                        swatch: None,
+                    },
+                ),
+            ],
+        ),
+        "typography" => {
+            let mut list: Vec<Node> = align_choices()
+                .into_iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    Node::leaf(
+                        format!("sel:typography:align:{i}"),
+                        Widget::Button {
+                            label: c.label,
+                            icon: c.icon,
+                            shortcut: None,
+                            selected: usize::from(summary.align) == i,
+                            disabled: false,
+                            danger: false,
+                            swatch: None,
+                        },
+                    )
+                })
+                .collect();
+            list.push(Node::leaf("sel:more:typography:sep-1", Widget::Divider));
+            list.push(
+                Node::leaf(
+                    "sel:strike",
+                    Widget::Button {
+                        label: tr("Strikethrough").into_owned(),
+                        icon: Some("text-strike.svg".into()),
+                        shortcut: None,
+                        selected: summary.strike,
+                        disabled: false,
+                        danger: false,
+                        swatch: None,
+                    },
+                )
+                .with_checked(summary.strike),
+            );
+            list.push(Node::leaf("sel:more:typography:sep-2", Widget::Divider));
+            list.push(Node::leaf(
+                "sel:reset-style",
+                Widget::Button {
+                    label: tr("Reset style").into_owned(),
+                    icon: Some("reset.svg".into()),
+                    shortcut: None,
+                    selected: false,
+                    disabled: false,
+                    danger: false,
+                    swatch: None,
+                },
+            ));
+            ("sel:more:sub:typography", list)
+        }
+        _ => return None,
+    };
+    // Submenu rows are text only (colour swatches stay), like the right-click cascade.
+    let rows = rows
+        .into_iter()
+        .map(|mut row| {
+            if let Widget::Button { icon, .. } = &mut row.widget {
+                *icon = None;
+            }
+            row
+        })
+        .collect();
+    let mut sub = Node::with("sel:more:submenu", Widget::Menu, rows);
+    sub.anchor = Some(anchor.into());
+    Some(sub)
+}
+
+fn more_menu(core: &Core, locked: bool, extra: Vec<Node>, submenu: Option<Node>) -> Node {
     let pop_id = "sel:more:popover";
-    let open = core.popover.as_deref() == Some(pop_id);
+    let open = core.popover.as_deref() == Some(pop_id) || active_more_sub(core).is_some();
     let state = core.ui_state(false, false);
     let specs = action::specs();
     let entries = [
@@ -3206,10 +3573,14 @@ fn more_menu(core: &Core, locked: bool, extra: Vec<Node>) -> Node {
         ));
     }
     let trigger = icon_button("sel:more:trigger", "more.svg", &tr("More actions"), open, false);
+    let mut pop_children = vec![Node::with("sel:more:menu", Widget::Menu, rows)];
+    if let Some(sub) = submenu {
+        pop_children.push(sub);
+    }
     Node::with(
         pop_id,
         Widget::Popover { trigger: Box::new(trigger), open },
-        vec![Node::with("sel:more:menu", Widget::Menu, rows)],
+        pop_children,
     )
 }
 
@@ -3283,7 +3654,10 @@ fn handle_tool_options(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         ("sel:text-style:close", Value::Click) => {
             if close_popover(core) { vec![Effect::View] } else { Vec::new() }
         }
-        ("sel:font-family", Value::Text(family)) => apply_tool_edit(core, Edit::FontFamily(family)),
+        ("sel:font-family", Value::Text(family)) => {
+            let Some(family) = resolve_font_family(&family) else { return Vec::new() };
+            apply_tool_edit(core, Edit::FontFamily(family))
+        }
         ("sel:font-size", Value::Number(delta)) => {
             let Some(next) = step_text_size(size, delta) else { return Vec::new() };
             apply_tool_edit(core, Edit::FontSize(next))
@@ -3486,6 +3860,7 @@ fn handle_multi_markup(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             if close_popover(core) { vec![Effect::View] } else { Vec::new() }
         }
         ("sel:font-family", Value::Text(family)) if first_text.is_some() => {
+            let Some(family) = resolve_font_family(&family) else { return Vec::new() };
             apply_edits(core, ids, Edit::FontFamily(family))
         }
         ("sel:font-size", Value::Number(delta)) => {
@@ -4162,51 +4537,40 @@ mod tests {
         tree.children.iter().map(|c| c.id.clone()).collect()
     }
 
-    fn assert_grip_first(tree: &Node, what: &str) {
-        let first = tree.children.first().unwrap_or_else(|| panic!("{what}: empty bar"));
-        assert_eq!(first.id, crate::bars::GRIP_ID, "{what}: grip must lead the bar");
-        assert!(matches!(&first.widget, Widget::DragHandle { tooltip } if tooltip == "Drag to move"), "{what}");
-    }
-
     #[test]
-    fn every_floating_bar_kind_leads_with_the_same_grip() {
-        // Tool Options Bar: draw, shape, text.
-        for (what, run) in [
-            ("draw", Action::Tool(Tool::Draw)),
-            ("rounded rect", Action::ShapeTool(ShapeTool::RoundedRect)),
-            ("text", Action::Tool(Tool::Text)),
-        ] {
-            let mut core = Core::new(Box::new(NullStore), 1);
-            core.dispatch(Event::Open(Board::from_items("Board", vec![], 1).unwrap()), &Default::default());
-            let state = core.ui_state(false, false);
-            core.dispatch(Event::Run(run), &state);
-            assert_grip_first(&core.panel(Panel::Selection).unwrap(), what);
-        }
-        // Selection Bar of one item per kind, a crop bar, and a group of two.
+    fn only_the_tool_options_bar_has_a_grip() {
+        let mut tools = Core::new(Box::new(NullStore), 1);
+        tools.dispatch(Event::Open(Board::from_items("Board", vec![], 1).unwrap()), &Default::default());
+        let state = tools.ui_state(false, false);
+        tools.dispatch(Event::Run(Action::Tool(Tool::Draw)), &state);
+        let first = tools.panel(Panel::Selection).unwrap().children[0].clone();
+        assert_eq!(first.id, crate::bars::GRIP_ID);
+        assert!(matches!(&first.widget, Widget::DragHandle { tooltip } if tooltip == "Drag to move"));
+        // Bars that follow a selection (crop, group, text, item) have no grip.
         let mut image = make_item(Tool::Rectangle, "image");
         image.kind = Kind::Image;
-        for (what, item) in [
-            ("shape", make_item(Tool::Rectangle, "r")),
-            ("text", make_item(Tool::Text, "t")),
-            ("image", image.clone()),
-            ("path", make_item(Tool::Draw, "p")),
-        ] {
-            let core = core_with(item);
-            assert_grip_first(&core.panel(Panel::Selection).unwrap(), what);
-        }
         let mut crop = core_with(image);
         crop.crop_mode = true;
-        assert_grip_first(&crop.panel(Panel::Selection).unwrap(), "crop");
         let (a, b) = (make_item(Tool::Rectangle, "a"), make_item(Tool::Rectangle, "b"));
         let mut multi = core_with(a.clone());
         multi.board = Some(Board::from_items("Board", vec![a, b], 1).unwrap());
         multi.selection = vec!["a".into(), "b".into()];
-        assert_grip_first(&multi.panel(Panel::Selection).unwrap(), "group");
+        let mut text = core_with(make_item(Tool::Text, "t"));
+        // The web keeps a grip on every floating selection bar.
+        for (what, core) in [("crop", &crop), ("group", &multi), ("text", &text)] {
+            assert!(core.panel(Panel::Selection).unwrap().find(crate::bars::GRIP_ID).is_some(), "web {what}");
+        }
+        for core in [&mut crop, &mut multi, &mut text] {
+            core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        }
+        for (what, core) in [("crop", &crop), ("group", &multi), ("text", &text)] {
+            let tree = core.panel(Panel::Selection);
+            assert!(tree.is_none_or(|tree| tree.find(crate::bars::GRIP_ID).is_none()), "{what}");
+        }
         // The phone style bar is a sheet, not a floating bar.
         let mut phone = core_with(make_item(Tool::Rectangle, "r"));
         phone.compact = true;
-        let tree = phone.panel(Panel::Selection).unwrap();
-        assert!(tree.find(crate::bars::GRIP_ID).is_none());
+        assert!(phone.panel(Panel::Selection).unwrap().find(crate::bars::GRIP_ID).is_none());
     }
 
     #[test]
@@ -4257,20 +4621,61 @@ mod tests {
         send(&mut core, grip, Value::DoubleClick);
         assert_eq!(toolbar_position(&core, bar, window).unwrap().0, home);
 
-        // Selection Bar: follows the item until moved, then stays; the tool bar's place is separate.
+        // Web: the selection bar moves with its grip and a double-click puts it back on its item.
+        let mut item = make_item(Tool::Rectangle, "r");
+        item.x = 300.; item.y = 400.;
+        let mut web = core_with(item.clone());
+        let (follow, _) = toolbar_position(&web, bar, window).unwrap();
+        send(&mut web, grip, Value::Point(240., 320.));
+        assert_eq!(toolbar_position(&web, bar, window).unwrap().0, [240., 320.]);
+        send(&mut web, grip, Value::DoubleClick);
+        assert_eq!(toolbar_position(&web, bar, window).unwrap().0, follow);
+
+        // Desktop: a selection bar cannot be moved: grip events are ignored and it keeps following its item.
+        let mut core = core_with(item);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        let (a, _) = toolbar_position(&core, bar, window).unwrap();
+        send(&mut core, grip, Value::Point(100., 120.));
+        assert_eq!(toolbar_position(&core, bar, window).unwrap().0, a);
+        assert!(core.bar_places.get(crate::bars::BarKind::ToolOptions).is_none());
+        core.camera.x += 80.;
+        assert_ne!(toolbar_position(&core, bar, window).unwrap().0, a, "the bar follows its item");
+    }
+
+    #[test]
+    fn bar_keeps_the_same_offset_to_its_selection_under_camera_pans() {
+        let window = [1440., 900.];
+        let bar = [320., 38.];
         let mut item = make_item(Tool::Rectangle, "r");
         item.x = 300.; item.y = 400.;
         let mut core = core_with(item);
-        let (a, _) = toolbar_position(&core, bar, window).unwrap();
-        core.camera.x += 80.;
-        let (b, _) = toolbar_position(&core, bar, window).unwrap();
-        assert_ne!(a, b, "an unmoved bar follows its item");
-        send(&mut core, grip, Value::Point(100., 120.));
-        core.camera.x += 80.;
-        assert_eq!(toolbar_position(&core, bar, window).unwrap().0, [100., 120.], "a moved bar stays put");
-        assert!(core.bar_places.get(crate::bars::BarKind::ToolOptions).is_none());
-        send(&mut core, grip, Value::DoubleClick);
-        assert_ne!(toolbar_position(&core, bar, window).unwrap().0, [100., 120.], "reset follows the item again");
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        // Fractional pans (a trackpad) must never nudge the bar by a pixel relative to the selection.
+        let mut offsets = Vec::new();
+        for step in 0..40 {
+            core.camera.x = 10. + f64::from(step) * 0.37;
+            core.camera.y = 5. + f64::from(step) * 0.61;
+            let (at, _) = toolbar_position(&core, bar, window).unwrap();
+            let (sel, lift) = selection_anchor(&core).unwrap();
+            assert_eq!(at[0].fract(), 0., "x is pixel-snapped");
+            assert_eq!(at[1].fract(), 0., "y is pixel-snapped");
+            offsets.push([at[0] - sel[0].round(), at[1] - (sel[1].round() - lift.round())]);
+        }
+        assert!(offsets.windows(2).all(|w| w[0] == w[1]), "{offsets:?}");
+    }
+
+    #[test]
+    fn flip_below_uses_hysteresis_so_a_graze_does_not_toggle() {
+        let area = [0., 0., 1000., 800.];
+        let size = [320., 38.];
+        let need = size[1] + theme::SELECTION_TOOL_GAP;
+        // Selection top `need + x`: room above is x.
+        let side = |x: f32, prev| bar_side(need + x, need + x + 100., 0., size[1], area, prev);
+        assert_eq!(side(-4., Some(BarSide::Above)), BarSide::Above, "inside the band keeps above");
+        assert_eq!(side(-BAR_FLIP_BAND - 4., Some(BarSide::Above)), BarSide::Below, "real overflow flips");
+        assert_eq!(side(4., Some(BarSide::Below)), BarSide::Below, "inside the band keeps below");
+        assert_eq!(side(BAR_FLIP_BAND + 4., Some(BarSide::Below)), BarSide::Above, "real room flips back");
+        assert_eq!(side(-4., None), BarSide::Below, "no history: strict rule");
     }
 
     #[test]
@@ -4453,6 +4858,54 @@ mod tests {
 
         send(&mut core, "sel:lock", Value::Click);
         assert!(!core.board().unwrap().get("n1").unwrap().locked);
+    }
+
+    #[test]
+    fn highlight_picker_has_the_text_colour_picker_layout() {
+        fn shape(n: &Node, out: &mut Vec<String>) {
+            out.push(match &n.widget {
+                Widget::Colors { swatches, clearable, hex_input, spectrum, label, .. } => {
+                    format!("Colors {swatches:?} {clearable} {hex_input} {} {label:?}", spectrum.is_some())
+                }
+                other => format!("{other:?}").split([' ', '{', '(']).next().unwrap_or("").to_owned(),
+            });
+            n.children.iter().for_each(|c| shape(c, out));
+        }
+        let mut note = make_item(Tool::Text, "n1");
+        note.text = "Hello".into();
+        let mut core = core_with(note);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        let tree = core.panel(Panel::Selection).unwrap();
+        let panel = |id: &str| {
+            let mut out = Vec::new();
+            shape(tree.find(id).unwrap(), &mut out);
+            out
+        };
+        let (colour, highlight) = (panel("sel:color:text:panel"), panel("sel:highlight:panel"));
+        assert!(colour.iter().any(|s| s.starts_with("Colors") && s.contains("#f6f1e9")));
+        assert_eq!(colour, highlight);
+        let title = |id: &str| match &tree.find(id).unwrap().widget {
+            Widget::Text { text, .. } => text.clone(),
+            _ => panic!("{id} is not text"),
+        };
+        assert_ne!(title("sel:color:text:title"), title("sel:highlight:title"));
+    }
+
+    #[test]
+    fn font_family_combo_resolves_typed_text_to_the_first_match() {
+        let fonts: Vec<Choice> = ["Arial", "Open Sans", "Source Sans Pro", "Sans Forgetica"]
+            .iter()
+            .map(|n| Choice { value: (*n).into(), label: (*n).into(), icon: None })
+            .collect();
+        assert_eq!(pick_font_family("open sans", &fonts).as_deref(), Some("Open Sans"));
+        assert_eq!(pick_font_family("san", &fonts).as_deref(), Some("Sans Forgetica"), "prefix beats contains");
+        assert_eq!(pick_font_family("sans", &fonts).as_deref(), Some("Sans Forgetica"));
+        assert_eq!(pick_font_family("ource", &fonts).as_deref(), Some("Source Sans Pro"));
+        assert_eq!(pick_font_family("  ", &fonts), None);
+        assert_eq!(pick_font_family("zzz", &fonts), None);
+        let names: Vec<String> = filter_font_choices("SANS", &fonts).into_iter().map(|c| c.value).collect();
+        assert_eq!(names, ["Open Sans", "Source Sans Pro", "Sans Forgetica"]);
+        assert_eq!(filter_font_choices("", &fonts).len(), 4);
     }
 
     #[test]
@@ -4760,6 +5213,71 @@ mod tests {
     }
 
     #[test]
+    fn place_left_aligned_aligns_left_and_shifts_at_right_edge_with_above_below_flip() {
+        let area = [14., 64., 1412., 770.];
+        let g = theme::SELECTION_TOOL_GAP;
+        // Default: left-aligned with selection's left edge, above it.
+        assert_eq!(place_left_aligned([400., 300., 200., 100.], 0., [320., 38.], area), [400., 300. - 38. - g]);
+        // Label lift pushes toolbar further above.
+        assert_eq!(place_left_aligned([400., 300., 200., 100.], 25., [320., 38.], area), [400., 300. - 25. - 38. - g]);
+        // Overflowing right edge shifts left just enough to stay inside the right window margin (14 + 1412 = 1426).
+        assert_eq!(place_left_aligned([1200., 300., 180., 100.], 0., [320., 38.], area), [1106., 300. - 38. - g]);
+        // Left offscreen clamps to left window margin.
+        assert_eq!(place_left_aligned([-40., 300., 180., 100.], 0., [320., 38.], area), [14., 300. - 38. - g]);
+        // No room above -> flips below while remaining left-aligned.
+        assert_eq!(place_left_aligned([400., 80., 200., 100.], 0., [320., 38.], area), [400., 180. + g]);
+    }
+
+    #[test]
+    fn canvas_first_toolbar_position_is_left_aligned_for_text_and_groups_and_shifts_at_right_edge() {
+        let window = [1440., 900.];
+        let bar = [360., 38.];
+        let mut note = make_item(Tool::Note, "n1");
+        note.x = 300.;
+        note.y = 300.;
+        note.width = 160.;
+        note.height = 80.;
+        let mut core = core_with(note.clone());
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        let (pos, area) = toolbar_position(&core, bar, window).unwrap();
+        assert_eq!(pos[0], 300., "left-aligned with selection left edge");
+        assert!(pos[1] < 300., "placed above selection");
+
+        // Near right edge: shifts left just enough so right edge == area[0] + area[2].
+        let mut right_note = note;
+        right_note.x = 1240.;
+        core.board = Some(Board::from_items("Board", vec![right_note], 1).unwrap());
+        let (right_pos, right_area) = toolbar_position(&core, bar, window).unwrap();
+        assert_eq!(right_pos[0], right_area[0] + right_area[2] - bar[0]);
+
+        // Group bar uses the same left-aligned rule under canvas_first.
+        let mut a = make_item(Tool::Rectangle, "a");
+        a.x = 220.;
+        a.y = 260.;
+        a.width = 100.;
+        a.height = 80.;
+        a.group = Some("g".into());
+        let mut b = make_item(Tool::Rectangle, "b");
+        b.x = 420.;
+        b.y = 260.;
+        b.width = 100.;
+        b.height = 80.;
+        b.group = Some("g".into());
+        let mut gcore = Core::new(Box::new(NullStore), 1);
+        gcore.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        gcore.dispatch(Event::Open(Board::from_items("G", vec![a, b], 1).unwrap()), &Default::default());
+        gcore.selection = vec!["a".into(), "b".into()];
+        let (gpos, _) = toolbar_position(&gcore, [220., 38.], window).unwrap();
+        assert!((gpos[0] - 220.).abs() < 1.0, "group bar left-aligned with group left edge: {gpos:?}");
+
+        // Non-canvas_first (web) remains horizontally centered.
+        core.set_capabilities(crate::Capabilities::all());
+        let (web_pos, _) = toolbar_position(&core, bar, window).unwrap();
+        assert_eq!(web_pos[0], 1440. - 14. - bar[0]);
+        let _ = area;
+    }
+
+    #[test]
     fn toolbar_position_lifts_above_frame_heading_and_clears_top_bar() {
         let mut core = Core::new(Box::new(NullStore), 1);
         let board = Board::from_items("9682 Art direction", crate::fixtures::board_items(), 1).unwrap();
@@ -4842,6 +5360,130 @@ mod tests {
     }
 
     #[test]
+    fn canvas_first_note_toolbar_keeps_highlight_beside_text_colour_and_moves_padding_typography_into_more() {
+        let mut note = make_item(Tool::Text, "n1");
+        note.text = "Hello\nworld".into();
+        note.text_box = None;
+        note.compact = false;
+        crate::text::fit(&mut note);
+        let comfortable_w = note.width;
+
+        let mut core = core_with(note);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        let tree = core.panel(Panel::Selection).unwrap();
+        let bar = tree.find("selection").unwrap();
+        let Widget::Row { gap } = bar.widget else { panic!("bar must be Row") };
+        assert_eq!(gap, theme::TOOLBAR_GAP);
+
+        // Padding and Typography ("T") must NOT sit directly on the floating bar.
+        let direct_ids: Vec<&str> = bar.children.iter().map(|n| n.id.as_str()).collect();
+        for moved in ["sel:note-style", "sel:typography:popover"] {
+            assert!(!direct_ids.contains(&moved), "{moved} must not sit on the floating bar: {direct_ids:?}");
+        }
+        // PureRef order: text colour, text highlight, background fill, then B I U.
+        let at = |id: &str| direct_ids.iter().position(|d| *d == id).unwrap_or_else(|| panic!("{id} missing: {direct_ids:?}"));
+        assert_eq!(
+            [at("sel:color:text:popover"), at("sel:highlight:popover"), at("sel:color:box:popover"), at("sel:bold")],
+            [0, 1, 2, 4],
+            "{direct_ids:?}"
+        );
+        // Font size & font family are compact Select dropdowns on the bar.
+        assert!(matches!(
+            tree.find("sel:font-size").unwrap().widget,
+            Widget::Select { ref value, .. } if value == "22"
+        ));
+        assert!(matches!(
+            tree.find("sel:font-family").unwrap().widget,
+            Widget::Select { ref value, .. } if value == "Open Sans"
+        ));
+        send(&mut core, "sel:font-size", Value::Text("20".into()));
+        send(&mut core, "sel:font-family", Value::Text("Plus Jakarta Sans".into()));
+        assert_eq!(core.board().unwrap().get("n1").unwrap().font_size, 20.);
+        assert_eq!(
+            core.board().unwrap().get("n1").unwrap().text_format.as_ref().unwrap().runs[0].font,
+            "Plus Jakarta Sans"
+        );
+
+        // Open More (…) menu -> Padding and Typography submenu rows are present; highlight is not.
+        send(&mut core, "sel:more:trigger", Value::Click);
+        assert_eq!(core.popover_id(), Some("sel:more:popover"));
+        let tree = core.panel(Panel::Selection).unwrap();
+        let more = tree.find("sel:more:menu").unwrap();
+        assert!(more.find("sel:more:sub:highlight").is_none(), "highlight lives on the bar, not in More");
+        for id in ["sel:more:sub:padding", "sel:more:sub:typography"] {
+            assert!(
+                matches!(&more.find(id).unwrap().widget, Widget::Button { shortcut: Some(sc), .. } if sc == ">"),
+                "{id} must be a submenu row in More",
+            );
+        }
+
+        // Padding submenu: switch Compact <-> Comfortable.
+        send(&mut core, "sel:more:sub:padding", Value::Click);
+        assert_eq!(core.popover_id(), Some("sel:more:popover:sub:padding"));
+        let sub = core.panel(Panel::Selection).unwrap().find("sel:more:submenu").unwrap().clone();
+        assert!(matches!(sub.find("sel:note-style:comfortable").unwrap().widget, Widget::Button { selected: true, .. }));
+        assert!(matches!(sub.find("sel:note-style:compact").unwrap().widget, Widget::Button { selected: false, .. }));
+
+        send(&mut core, "sel:note-style:compact", Value::Click);
+        assert_eq!(core.popover_id(), None);
+        let compact = core.board().unwrap().get("n1").unwrap().clone();
+        assert!(compact.compact);
+        assert_eq!(crate::text::padding(&compact), [4., 4.]);
+        assert_eq!(compact.text_format.as_ref().unwrap().paras[0].align, 0);
+        assert!(compact.width < comfortable_w);
+
+        send(&mut core, "sel:more:trigger", Value::Click);
+        send(&mut core, "sel:more:sub:padding", Value::Click);
+        send(&mut core, "sel:note-style:comfortable", Value::Click);
+        let restored = core.board().unwrap().get("n1").unwrap().clone();
+        assert!(!restored.compact);
+        assert_eq!(crate::text::padding(&restored), [16., 16.]);
+        assert_eq!(restored.text_format.as_ref().unwrap().paras[0].align, 1);
+
+        // Typography submenu: alignment, strikethrough checkbox row, reset style.
+        send(&mut core, "sel:more:trigger", Value::Click);
+        send(&mut core, "sel:more:sub:typography", Value::Click);
+        let typo_sub = core.panel(Panel::Selection).unwrap().find("sel:more:submenu").unwrap().clone();
+        assert_eq!(typo_sub.find("sel:strike").unwrap().checked, Some(false));
+        send(&mut core, "sel:strike", Value::Click);
+        assert_eq!(core.popover_id(), Some("sel:more:popover:sub:typography"), "checkbox keeps submenu open");
+        assert_eq!(
+            core.panel(Panel::Selection).unwrap().find("sel:more:submenu").unwrap().find("sel:strike").unwrap().checked,
+            Some(true),
+        );
+        send(&mut core, "sel:typography:align:2", Value::Click);
+        assert_eq!(edit::summarize_text(core.board().unwrap().get("n1").unwrap()).align, 2);
+        send(&mut core, "sel:reset-style", Value::Click);
+        assert_eq!(core.popover_id(), None);
+        assert!(!edit::summarize_text(core.board().unwrap().get("n1").unwrap()).strike);
+
+        // Hovering a plain row closes an open submenu.
+        send(&mut core, "sel:more:trigger", Value::Click);
+        send(&mut core, "sel:more:sub:padding", Value::Click);
+        send(&mut core, "sel:more:hover:sel:more:duplicate", Value::Click);
+        assert_eq!(core.popover_id(), Some("sel:more:popover"));
+
+        // The bar's highlight swatch popover applies and clears the highlight.
+        send(&mut core, "sel:highlight:popover", Value::Click);
+        send(&mut core, "sel:highlight:swatch:#ffd64f", Value::Click);
+        assert_eq!(
+            edit::summarize_text(core.board().unwrap().get("n1").unwrap()).highlight.as_deref(),
+            Some("#ffd64f")
+        );
+        send(&mut core, "sel:highlight:popover", Value::Click);
+        send(&mut core, "sel:highlight:clear", Value::Click);
+        assert_eq!(edit::summarize_text(core.board().unwrap().get("n1").unwrap()).highlight, None);
+
+        // Non-canvas_first (web) leaves text selection toolbar unchanged.
+        core.set_capabilities(crate::Capabilities::all());
+        let web_tree = core.panel(Panel::Selection).unwrap();
+        assert!(web_tree.find("sel:note-style").is_none());
+        assert!(web_tree.find("sel:typography:popover").is_some());
+        assert!(web_tree.find("sel:highlight:popover").is_some());
+        assert!(matches!(web_tree.find("sel:font-size").unwrap().widget, Widget::Stepper { .. }));
+    }
+
+    #[test]
     fn media_bar_keeps_frequent_actions_and_moves_secondary_actions_to_more() {
         let mut img = make_item(Tool::Rectangle, "i1");
         img.kind = Kind::Image;
@@ -4860,7 +5502,7 @@ mod tests {
         assert_eq!(
             direct_ids,
             vec![
-                crate::bars::GRIP_ID,
+                "sel:bar-grip",
                 "sel:ratio",
                 "sel:annotate",
                 "sel:adjust:popover",
@@ -5624,7 +6266,7 @@ mod tests {
             assert_eq!(value, &format!("{preset:.0} pt"));
             assert!((f64::from(*width) - preset.min(f64::from(theme::LINE_PREVIEW_MAX_W))).abs() < 0.01);
             assert!(!paths.is_empty(), "no preview geometry for {preset} pt");
-            assert_eq!(*height, theme::TOOLBAR_CTL_H, "every row is 32 px tall");
+            assert_eq!(*height, theme::WEB_TOOLBAR_CTL_H, "every web row is 32 px tall");
             assert_eq!(color, "#cc3344", "previews use the current stroke colour");
             assert_eq!(*selected, (preset - 6.).abs() < 0.01, "check mark on the wrong width");
         }
@@ -5706,7 +6348,7 @@ mod tests {
         assert_eq!(text, "2 pt");
         assert_eq!(arrow, "↔");
         assert_eq!(color, "#cc3344");
-        assert_eq!(*height, theme::TOOLBAR_CTL_H);
+        assert_eq!(*height, theme::WEB_TOOLBAR_CTL_H);
     }
 
     #[test]
@@ -6318,12 +6960,12 @@ fn multi_controls(core: &Core) -> Node {
     children.extend([
         icon_button("sel:lock", lock_icon, &lock_tip, all_locked, read_only),
         icon_button("sel:properties", "sliders.svg", &tr("Properties"), core.dialog == Some(crate::ui::Panel::Properties), false),
-        more_menu(core, all_locked, extra_more),
+        more_menu(core, all_locked, extra_more, None),
     ]);
-    Node::with("selection", Widget::Row { gap: theme::SPACE_8 }, children)
+    Node::with("selection", Widget::Row { gap: toolbar_gap(core) }, children)
 }
 fn crop_controls(core: &Core, item: &BoardNode) -> Node {
-    Node::with("selection", Widget::Row { gap: theme::SPACE_8 }, vec![
+    Node::with("selection", Widget::Row { gap: toolbar_gap(core) }, vec![
         Node::leaf("sel:crop:name", Widget::Text { text: core.source_name(item).unwrap_or(&item.name).into(), tone: Tone::Normal }),
         Node::leaf("sel:crop:sep", Widget::Divider),
         icon_button("sel:crop", "crop.svg", &tr("Crop mode"), true, false),

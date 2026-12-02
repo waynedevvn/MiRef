@@ -288,8 +288,10 @@ pub const TEXT_LG: f32 = 22.0;
 
 /// CSS `--ctl-h` (`30px`): standard UI3 control height.
 pub const CTL_H: f32 = 30.0;
-/// Tool Options Bar / Selection Bar control height (`32px`): one row, every control the same height.
-pub const TOOLBAR_CTL_H: f32 = 32.0;
+/// Tool Options Bar / Selection Bar control height (`28px`): compact PureRef-style row.
+pub const TOOLBAR_CTL_H: f32 = 28.0;
+/// Web Tool Options / Selection Bar control and popover-row height (`32px`); the compact 28 px is desktop only.
+pub const WEB_TOOLBAR_CTL_H: f32 = 32.0;
 /// macOS traffic-light clearance (`69px`: from the top-left island content start at x=19 to a first control 10px right of the lights) at the start of the top bar and Home brand row.
 pub const TRAFFIC_LIGHT_CLEAR_W_MAC: f32 = 69.0;
 /// Right edge of the native macOS traffic lights from the window edge (`traffic_light_position.x` 24 + 2 x 20 pitch + 14 button).
@@ -386,6 +388,48 @@ pub const ISLAND_QUIET_LINE: u32 = 0xf6eb_da16;
 pub const ISLAND_SOLID_FLOAT: u32 = 0x2320_1df5;
 /// `.studio-menu` dropdown fill (`rgba(35, 32, 29, 0.97)`).
 pub const MENU_BG: u32 = 0x2320_1df7;
+/// Solid dark floating toolbar surface (`#222222`, PureRef-style).
+pub const TOOLBAR_BG: u32 = 0x2222_22ff;
+/// Solid dark menu/popover surface for floating toolbars (`#242424`).
+pub const TOOLBAR_MENU_BG: u32 = 0x2424_24ff;
+/// Crisp 1 px hairline border on floating toolbars (`rgba(255, 255, 255, 0.12)`).
+pub const TOOLBAR_LINE: u32 = 0xffff_ff1f;
+/// Subtle dark fill on compact toolbar controls (`#2f2f2f`, e.g. font/size dropdowns, segmented tracks).
+pub const TOOLBAR_CTL_BG: u32 = 0x2f2f_2fff;
+/// Hovered fill on floating toolbar controls (`#3a3a3a`).
+pub const TOOLBAR_CTL_HOVER_BG: u32 = 0x3a3a_3aff;
+/// Subtle border on raised controls inside floating toolbars (`rgba(255, 255, 255, 0.10)`).
+pub const TOOLBAR_CTL_LINE: u32 = 0xffff_ff1a;
+/// Thin 1 px vertical divider inside floating toolbars (`rgba(255, 255, 255, 0.14)`).
+pub const TOOLBAR_DIVIDER: u32 = 0xffff_ff24;
+/// High-contrast near-white icon and label ink inside floating toolbars (`#f2f2f2`).
+pub const TOOLBAR_INK: u32 = 0xf2f2_f2ff;
+/// Crisp secondary ink inside floating toolbars (`#b8b8b8`, e.g. drag grip, subtle arrows).
+pub const TOOLBAR_INK_SUBTLE: u32 = 0xb8b8_b8ff;
+/// Corner radius for menus and toolbar popovers (`8px`).
+pub const MENU_R: f32 = R_SM;
+/// Corner radius for floating toolbars, consistent with menus (`8px`).
+pub const TOOLBAR_R: f32 = MENU_R;
+/// Corner radius for buttons and compact dropdowns inside floating toolbars (`6px`).
+pub const TOOLBAR_CTL_R: f32 = R_XS;
+/// Outer padding inside floating toolbars (`4px`).
+pub const TOOLBAR_PAD: f32 = SPACE_4;
+/// Tighter horizontal gap between controls inside floating toolbars (`2px`).
+pub const TOOLBAR_GAP: f32 = SPACE_2;
+/// Horizontal margin around 1 px dividers inside floating toolbars (`3px`).
+pub const TOOLBAR_DIVIDER_MX: f32 = SPACE_3;
+/// Height of 1 px dividers inside floating toolbars (`16px`).
+pub const TOOLBAR_DIVIDER_H: f32 = ISLAND_SEP_H;
+/// Width of the floating bar's drag grip (`14px`).
+pub const TOOLBAR_GRIP_W: f32 = 14.0;
+/// Compact font-size dropdown minimum width inside floating toolbars (`48px` for `"16 ⌄"`).
+pub const TOOLBAR_FONT_SIZE_W: f32 = 48.0;
+/// Compact font-family dropdown minimum width inside floating toolbars (`104px` for `"Open Sans ⌄"`).
+pub const TOOLBAR_FONT_FAMILY_W: f32 = 104.0;
+/// Compact fallback dropdown minimum width inside floating toolbars (`64px`).
+pub const TOOLBAR_SELECT_MIN_W: f32 = 64.0;
+/// Compact font-size dropdown listbox minimum width (`76px`).
+pub const TOOLBAR_FONT_SIZE_LIST_MIN_W: f32 = 76.0;
 /// `.toast-ico.is-notice` and `.v-tag.is-head` soft fill (`rgba(105, 190, 147, 0.14)`).
 pub const LIVE_SOFT: u32 = 0x69be_9324;
 /// `.v-tag.is-head` border (`rgba(105, 190, 147, 0.30)`).
@@ -1249,6 +1293,8 @@ pub const PAGES_BAR_MAX_W: f32 = 420.0;
 pub const DROP_FILE_MAX_W: f32 = 260.0;
 /// `tokens.css` `.listbox`: max width for select dropdown list before ellipsis.
 pub const SELECT_LIST_MAX_W: f32 = 280.0;
+/// Width of the font family list rows (each family drawn in its own typeface).
+pub const FONT_LIST_W: f32 = 232.0;
 /// `30-versions.html` `.legend-item`: max width for a lane author label before ellipsis.
 pub const LANE_TAG_MAX_W: f32 = 112.0;
 /// `10-board.html` `.avatar-stack`: max visible peer avatars before `+N` overflow badge.
@@ -1389,6 +1435,24 @@ pub const LIGHT_ISLAND_QUIET_LINE: u32 = 0x241e_161c;
 pub const LIGHT_ISLAND_SOLID_FLOAT: u32 = 0xfcfa_f6f5;
 /// Derived light equivalent of [`MENU_BG`]: dropdown menu fill (`rgba(252, 250, 246, 0.97)`).
 pub const LIGHT_MENU_BG: u32 = 0xfcfa_f6f7;
+/// Light equivalent of [`TOOLBAR_BG`]: solid light toolbar surface (`#fcfaf6`).
+pub const LIGHT_TOOLBAR_BG: u32 = LIGHT_ISLAND_SOLID;
+/// Light equivalent of [`TOOLBAR_MENU_BG`]: solid light toolbar menu surface (`#fcfaf6`).
+pub const LIGHT_TOOLBAR_MENU_BG: u32 = LIGHT_ISLAND_SOLID;
+/// Light equivalent of [`TOOLBAR_LINE`].
+pub const LIGHT_TOOLBAR_LINE: u32 = LIGHT_LINE_STRONG;
+/// Light equivalent of [`TOOLBAR_CTL_BG`].
+pub const LIGHT_TOOLBAR_CTL_BG: u32 = LIGHT_ISLAND_RAISED;
+/// Light equivalent of [`TOOLBAR_CTL_HOVER_BG`].
+pub const LIGHT_TOOLBAR_CTL_HOVER_BG: u32 = LIGHT_ISLAND_HOVER;
+/// Light equivalent of [`TOOLBAR_CTL_LINE`].
+pub const LIGHT_TOOLBAR_CTL_LINE: u32 = LIGHT_LINE;
+/// Light equivalent of [`TOOLBAR_DIVIDER`].
+pub const LIGHT_TOOLBAR_DIVIDER: u32 = LIGHT_LINE;
+/// Light equivalent of [`TOOLBAR_INK`].
+pub const LIGHT_TOOLBAR_INK: u32 = LIGHT_INK_STRONG;
+/// Light equivalent of [`TOOLBAR_INK_SUBTLE`].
+pub const LIGHT_TOOLBAR_INK_SUBTLE: u32 = LIGHT_MUTED;
 /// Derived light equivalent of [`PRESENCE_OFFLINE`]: offline dot (`#a69d92`).
 pub const LIGHT_PRESENCE_OFFLINE: u32 = 0xa69d_92ff;
 /// Derived light equivalent of [`PRESENCE_RING`]: presence ring (`#fcfaf6`).
@@ -1697,6 +1761,15 @@ pub fn resolve_color_with(dark_token: u32, light: bool, accent: &AccentPalette) 
         ISLAND_QUIET_LINE => LIGHT_ISLAND_QUIET_LINE,
         ISLAND_SOLID_FLOAT => LIGHT_ISLAND_SOLID_FLOAT,
         MENU_BG => LIGHT_MENU_BG,
+        TOOLBAR_BG => LIGHT_TOOLBAR_BG,
+        TOOLBAR_MENU_BG => LIGHT_TOOLBAR_MENU_BG,
+        TOOLBAR_LINE => LIGHT_TOOLBAR_LINE,
+        TOOLBAR_CTL_BG => LIGHT_TOOLBAR_CTL_BG,
+        TOOLBAR_CTL_HOVER_BG => LIGHT_TOOLBAR_CTL_HOVER_BG,
+        TOOLBAR_CTL_LINE => LIGHT_TOOLBAR_CTL_LINE,
+        TOOLBAR_DIVIDER => LIGHT_TOOLBAR_DIVIDER,
+        TOOLBAR_INK => LIGHT_TOOLBAR_INK,
+        TOOLBAR_INK_SUBTLE => LIGHT_TOOLBAR_INK_SUBTLE,
         PRESENCE_OFFLINE => LIGHT_PRESENCE_OFFLINE,
         PRESENCE_RING => LIGHT_PRESENCE_RING,
         SLIDER_TRACK_BG => LIGHT_SLIDER_TRACK_BG,

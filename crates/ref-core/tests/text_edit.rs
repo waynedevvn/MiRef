@@ -602,3 +602,47 @@ fn editing_a_fresh_note_selects_the_placeholder_so_typing_replaces_it() {
     assert_eq!(core.board().unwrap().get(&id).unwrap().text, "abc");
     core.dispatch(Event::TextEnd, &Default::default());
 }
+
+#[test]
+fn caret_shape_follows_the_run_at_the_caret_height_slant_colour_and_constant_width() {
+    let mut note = make_note("n1", 40., 40., "abcd", None);
+    let mut plain = text::base_run(&note);
+    plain.len = 2;
+    plain.color = "#112233".into();
+    let mut italic = plain.clone();
+    italic.italic = true;
+    italic.color = "#2255cc".into();
+    note.text_format = Some(TextFormat { runs: vec![plain.clone(), italic], paras: Vec::new(), padding: [12., 12.] });
+    let mut core = setup_editing(note, [0., 0., 400., 300.]);
+    let editing = core.ui_state(false, true);
+
+    core.dispatch(Event::TextSelection(2..2), &editing);
+    let up = core.edit_caret_shape().expect("caret while editing");
+    assert_eq!(up.slant, 0., "an upright run keeps an upright caret");
+    assert_eq!(up.color, "#112233");
+
+    core.dispatch(Event::TextSelection(4..4), &editing);
+    let it = core.edit_caret_shape().unwrap();
+    assert_eq!(it.color, "#2255cc");
+    assert!((it.slant.to_degrees() - 12.).abs() < 0.1, "synthetic oblique leans 12 degrees: {}", it.slant);
+
+    // Height is the run's ascent + descent (no line gap, no padding), the baseline sits `ascent` down.
+    let m = ref_text::line_metrics(&ref_text::Style {
+        family: plain.font.clone(),
+        size: plain.size,
+        weight: if plain.bold { 700 } else { 400 },
+        italic: true,
+        spacing: plain.spacing,
+    });
+    let scale = core.camera().zoom;
+    assert!((it.rect[3] - (m.ascent + m.descent) * scale).abs() < 1e-6, "{} vs {}", it.rect[3], m.ascent + m.descent);
+    assert!((it.baseline - m.ascent * scale).abs() < 1e-6);
+    assert!(it.rect[3] < (m.ascent + m.descent + m.gap) * scale + 1e-9);
+
+    // Width is screen-constant: zooming scales the height but never the width.
+    let cam = core.camera();
+    core.set_camera(Camera { zoom: cam.zoom * 4., ..cam });
+    let zoomed = core.edit_caret_shape().unwrap();
+    assert_eq!(zoomed.rect[2], it.rect[2]);
+    assert!((zoomed.rect[3] / it.rect[3] - 4.).abs() < 1e-6);
+}

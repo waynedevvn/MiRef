@@ -620,6 +620,12 @@ impl ToolStyleDefaults {
                 self.font_family = None;
                 true
             }
+            Edit::NoteStyle(compact) => {
+                let mut fmt = self.ensure_text_format();
+                fmt.padding = crate::text::style_padding(*compact);
+                self.text_format = serde_json::to_string(&fmt).ok();
+                true
+            }
             _ => false,
         }
     }
@@ -648,7 +654,7 @@ impl ToolStyleDefaults {
                 highlight: None,
             }],
             paras: Vec::new(),
-            padding: [12.0, 12.0],
+            padding: crate::text::NOTE_PAD_COMFORTABLE,
         })
     }
 }
@@ -739,7 +745,7 @@ fn apply_text_defaults(item: &mut Node, defaults: &ToolStyleDefaults) {
         item.text_format = Some(TextFormat {
             runs: vec![base],
             paras: Vec::new(),
-            padding: [12.0, 12.0],
+            padding: crate::text::padding(item),
         });
     }
 }

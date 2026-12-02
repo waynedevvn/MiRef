@@ -6,13 +6,17 @@ use ref_core::ui::Panel;
 use std::rc::Rc;
 
 const BAR_EST_W: f32 = 420.;
-const BAR_EST_H: f32 = 40.;
+const BAR_EST_H: f32 = 38.;
 
 /// Measured toolbar dimensions for placement around the selected item.
 pub struct SelectionUi {
     pub(super) bar_size: Rc<Cell<[f32; 2]>>,
     pub(super) adjust_trigger_x: Rc<Cell<Option<f32>>>,
     pub(super) bar_x: f32,
+    /// Window rect `[x, y, w, h]` of the More (…) trigger, reported by its measure canvas.
+    pub(super) more_trigger: Rc<Cell<Option<[f32; 4]>>>,
+    /// Window rect of the open More menu, computed when it opened and kept until it closes.
+    more_latch: Option<[f32; 4]>,
     /// Top of the bar as last placed (the grip's drag starts from `[bar_x, bar_y]`).
     pub(super) bar_y: f32,
     last_key: Option<String>,
@@ -24,6 +28,8 @@ impl Default for SelectionUi {
             bar_size: Rc::new(Cell::new([BAR_EST_W, BAR_EST_H])),
             adjust_trigger_x: Rc::new(Cell::new(None)),
             bar_x: 0.,
+            more_trigger: Rc::new(Cell::new(None)),
+            more_latch: None,
             bar_y: 0.,
             last_key: None,
         }
@@ -160,7 +166,7 @@ impl Studio {
         // While the bar is not pushed against an edge, centre it by layout around the selection's
         // centre: its new width is laid out in the same frame, so a selection change that makes it
         // wider or narrower no longer shows one frame at the old width's x (a jump, 26/11).
-        let moved = self.core.bar_moved(ref_core::bars::selection_panel_kind(&self.core));
+        let moved = ref_core::bars::selection_panel_kind(&self.core).is_some_and(|kind| self.core.bar_moved(kind));
         let clamped = moved
             || pos[0] <= area[0] + 0.5
             || pos[0] + measured[0] >= area[0] + area[2] - 0.5;
@@ -169,20 +175,20 @@ impl Studio {
         let bar_el = div()
                 .id("selection-bar")
                 .max_w(px(area[2]))
-                .p(px(theme::SPACE_4))
+                .p(px(theme::TOOLBAR_PAD))
                 .flex()
                 .items_center()
-                .rounded(px(theme::R_MD))
-                .bg(col(theme::ISLAND_SOLID_FLOAT))
+                .rounded(px(theme::TOOLBAR_R))
+                .bg(col(theme::TOOLBAR_BG))
                 .border_1()
-                .border_color(col(theme::LINE_STRONG))
+                .border_color(col(theme::TOOLBAR_LINE))
                 .shadow(ui_view::shadows_with_spec(&theme::SHADOW_POPOVER))
                 .block_mouse_except_scroll()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .child(content)
                 .child(measure);
-        let placed = if clamped {
+        let placed = if self.core.canvas_first() || clamped {
             bar_el.absolute().left(px(pos[0])).top(px(pos[1])).into_any_element()
         } else {
             div()
@@ -195,7 +201,38 @@ impl Studio {
                 .child(bar_el.flex_none())
                 .into_any_element()
         };
-        let mut out = vec![placed];
+        let mut out = Vec::new();
+        let more_open = node
+            .find("sel:more:popover")
+            .filter(|n| matches!(n.widget, ref_core::ui::Widget::Popover { open: true, .. }));
+        if more_open.is_none() {
+            self.selection_ui.more_latch = None;
+        } else {
+            // Catches the click outside the menu (the bar and menu are painted above it).
+            out.push(shell::menu_dismiss_backdrop("sel-more-backdrop", cx));
+        }
+        out.push(placed);
+        if let Some(pop_node) = more_open
+            && let Some(primary) = pop_node.children.first()
+        {
+            let trigger = self.selection_ui.more_trigger.get().unwrap_or([bar[0], bar[1], 0., bar[3]]);
+            let sub = pop_node.children.get(1).map(|sub| {
+                (
+                    ui_view::menu_column_row_top(primary, sub.anchor.as_deref()),
+                    [ui_view::menu_column_width(sub), ui_view::menu_column_height(sub)],
+                )
+            });
+            let layout = more_menu_layout(
+                trigger,
+                [ui_view::menu_column_width(primary), ui_view::menu_column_height(primary)],
+                sub,
+                self.size,
+                theme::SPACE_8 + strip_offset,
+                self.selection_ui.more_latch,
+            );
+            self.selection_ui.more_latch = Some(layout.parent);
+            out.extend(ui_view::render_floating_more_menu(self, pop_node, &layout, window, cx));
+        }
         if let Some(layout) = adjust_layout
             && let Some(pop_node) = node.find("sel:adjust:popover")
             && matches!(pop_node.widget, ref_core::ui::Widget::Popover { open: true, .. })
@@ -211,5 +248,86 @@ impl Studio {
             ));
         }
         out
+    }
+}
+
+/// Window rects of the floating More menu columns.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MoreLayout {
+    pub parent: [f32; 4],
+    pub sub: Option<[f32; 4]>,
+}
+
+/// Place the More menu: the parent column under its trigger (above when there is no room), clamped
+/// to the window, is fixed once (`latched`) and never depends on the submenu; the submenu is its own
+/// column beside the parent, top aligned to its trigger row (`sub.0` below the parent's top), flipped
+/// to the left at the window edge.
+pub(crate) fn more_menu_layout(
+    trigger: [f32; 4],
+    parent_size: [f32; 2],
+    sub: Option<(f32, [f32; 2])>,
+    win: [f32; 2],
+    min_top: f32,
+    latched: Option<[f32; 4]>,
+) -> MoreLayout {
+    let margin = theme::SPACE_8;
+    let gap = theme::SPACE_6;
+    let parent = latched.unwrap_or_else(|| {
+        let [w, h] = parent_size;
+        let below = trigger[1] + trigger[3] + gap;
+        let above = trigger[1] - gap - h;
+        let y = if below + h + margin <= win[1] || above < min_top { below } else { above };
+        let x = trigger[0].min(win[0] - w - margin).max(margin);
+        let y = y.min(win[1] - h - margin).max(min_top);
+        [x, y, w, h]
+    });
+    let sub = sub.map(|(row_top, [w, h])| {
+        let right = parent[0] + parent[2] + gap;
+        let x = if right + w + margin > win[0] { (parent[0] - w - gap).max(margin) } else { right };
+        let y = (parent[1] + row_top).min(win[1] - h - margin).max(min_top);
+        [x, y, w, h]
+    });
+    MoreLayout { parent, sub }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::more_menu_layout;
+
+    const WIN: [f32; 2] = [900., 700.];
+
+    #[test]
+    fn the_parent_menu_rect_is_the_same_with_and_without_a_submenu() {
+        // The toolbar sits at the window's left edge, the case that used to make the menu jump.
+        let trigger = [60., 300., 28., 28.];
+        let sub = Some((70., [180., 140.]));
+        let alone = more_menu_layout(trigger, [196., 230.], None, WIN, 8., None);
+        let with_sub = more_menu_layout(trigger, [196., 230.], sub, WIN, 8., None);
+        assert_eq!(alone.parent, with_sub.parent);
+        // Once latched, even a changed trigger or submenu cannot move it.
+        let moved = more_menu_layout([5., 5., 28., 28.], [196., 230.], sub, WIN, 8., Some(alone.parent));
+        assert_eq!(moved.parent, alone.parent);
+    }
+
+    #[test]
+    fn the_submenu_sits_beside_its_trigger_row_and_flips_left_at_the_edge() {
+        let parent = [100., 200., 196., 230.];
+        let sub = Some((70., [180., 140.]));
+        let right = more_menu_layout([100., 160., 28., 28.], [196., 230.], sub, WIN, 8., Some(parent));
+        let r = right.sub.unwrap();
+        assert_eq!(r[1], 270.);
+        assert!(r[0] >= parent[0] + parent[2]);
+        let edge = [WIN[0] - 220., 200., 196., 230.];
+        let left = more_menu_layout([edge[0], 160., 28., 28.], [196., 230.], sub, WIN, 8., Some(edge)).sub.unwrap();
+        assert!(left[0] + left[2] <= edge[0]);
+    }
+
+    #[test]
+    fn the_parent_menu_stays_inside_the_window_and_flips_above_a_bottom_bar() {
+        let near_bottom = more_menu_layout([20., 660., 28., 28.], [196., 230.], None, WIN, 8., None).parent;
+        assert!(near_bottom[1] + near_bottom[3] <= 660.);
+        assert!(near_bottom[1] >= 8.);
+        let right_edge = more_menu_layout([880., 100., 28., 28.], [196., 230.], None, WIN, 8., None).parent;
+        assert!(right_edge[0] + right_edge[2] <= WIN[0]);
     }
 }

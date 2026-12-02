@@ -1327,5 +1327,8 @@
   "Hierarchy": "階層",
   "Mode": "モード",
   "New scene": "新規シーン",
-  "Normalize": "正規化"
+  "Normalize": "正規化",
+  "Padding": "余白",
+  "Comfortable": "ゆったり",
+  "Compact": "コンパクト"
 }

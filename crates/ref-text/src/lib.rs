@@ -11,7 +11,7 @@ pub mod quads;
 mod raster;
 mod shape;
 
-pub use fonts::{Face, add_font, covering, face, font_epoch};
+pub use fonts::{Face, add_font, covering, face, font_epoch, installed_families};
 pub use layout::{Block, Laid, Line, Para, Piece, Span, layout, wrap};
 pub use raster::{Mask, RasterRun, RgbaRun, darken, raster, raster_run, raster_run_with_ppem};
 pub use shape::{char_positions, measure};
@@ -51,12 +51,40 @@ pub fn line_metrics(style: &Style) -> LineMetrics {
     }
 }
 
+/// Horizontal lean of upright strokes per unit of height (`tan` of the italic angle, leaning right) for
+/// the face `style` selects: 0 when upright; the font's own `post` italic angle for a real italic face;
+/// [`field::FAKE_SLANT`] (12 degrees) for a synthesised oblique or a face that records no angle.
+pub fn italic_slant(style: &Style) -> f64 {
+    if !style.italic {
+        return 0.;
+    }
+    let fake = f64::from(field::FAKE_SLANT);
+    let face = fonts::face(style);
+    if face.fake_italic {
+        return fake;
+    }
+    face.font
+        .style_metrics()
+        .italic_angle
+        .map(|a| -a.to_f64())
+        .filter(|deg| *deg > 0.5)
+        .map_or(fake, |deg| deg.to_radians().tan())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn open_sans(size: f64) -> Style {
         Style { family: "Open Sans".into(), size, weight: 400, italic: false, spacing: 0. }
+    }
+
+    #[test]
+    fn italic_slant_is_zero_upright_and_twelve_degrees_for_synthetic_oblique() {
+        let mut s = open_sans(20.);
+        assert_eq!(italic_slant(&s), 0.);
+        s.italic = true;
+        assert!((italic_slant(&s).atan().to_degrees() - 12.).abs() < 0.1);
     }
 
     #[test]
@@ -108,6 +136,7 @@ mod tests {
             paras: &[],
             padding: [12., 12.],
             size: Some([140., 10.]),
+            center_y: false,
         });
         assert_eq!(laid.total_chars, text.chars().count());
         assert!(laid.lines.len() >= 4, "expected wrapped + blank + trailing lines, got {}", laid.lines.len());
@@ -135,6 +164,42 @@ mod tests {
                 assert!(w[1] >= w[0]);
             }
         }
+    }
+
+    #[test]
+    fn center_y_and_auto_size_horizontal_alignment_center_lines() {
+        let base = open_sans(18.);
+        let text = "hi\nhello world";
+        let spans = [Span { style: base.clone(), len: text.chars().count() as u32 }];
+        let paras = [Para { align: 1, ..Default::default() }];
+        let auto = layout(&Block {
+            text,
+            spans: &spans,
+            base: &base,
+            paras: &paras,
+            padding: [16., 16.],
+            size: None,
+            center_y: true,
+        });
+        assert_eq!(auto.lines.len(), 2);
+        let left_margin_0 = auto.lines[0].x;
+        let right_margin_0 = auto.width - (auto.lines[0].x + auto.lines[0].width);
+        assert!((left_margin_0 - right_margin_0).abs() < 1e-6, "short line horizontally centred: {left_margin_0} vs {right_margin_0}");
+        assert!((auto.lines[1].x - 16.).abs() < 1e-6, "widest line hugs padding");
+
+        let fixed = layout(&Block {
+            text: "hi",
+            spans: &spans[..1],
+            base: &base,
+            paras: &paras,
+            padding: [16., 16.],
+            size: Some([200., 160.]),
+            center_y: true,
+        });
+        assert_eq!(fixed.height, 160.);
+        let top = fixed.lines[0].y;
+        let bottom = fixed.height - (fixed.lines[0].y + fixed.lines[0].height);
+        assert!((top - bottom).abs() < 1e-6, "fixed box centres line vertically: {top} vs {bottom}");
     }
 }
 

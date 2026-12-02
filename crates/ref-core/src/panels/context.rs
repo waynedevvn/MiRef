@@ -278,6 +278,10 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
                 run(core, Action::CaptureRegion, &state)
             }
         }
+        "ctx:add:text" if core.canvas_first() => {
+            let world = click_pos.map(|[x, y]| core.shown_camera().to_world([f64::from(x), f64::from(y)]));
+            core.new_text_at(world)
+        }
         "ctx:add:text" => place_at(core, Tool::Text, click_pos),
         "ctx:add:note" => place_at(core, Tool::Note, click_pos),
         "ctx:add:swatch" => place_at(core, Tool::Swatch, click_pos),

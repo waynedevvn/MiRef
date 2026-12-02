@@ -258,3 +258,70 @@ fn covering_with(ch: char, style: &Style, text_only: bool) -> Option<Arc<Face>> 
     fonts.covering.insert(key, found.clone());
     found
 }
+
+/// Family names of the fonts installed on this machine, sorted by name (case-insensitive) and
+/// without duplicates. Enumerating the system database is slow, so the first call starts a
+/// background thread and returns `None`; ask again later (the list never changes afterwards).
+/// Targets without a system font directory (web) always answer `None`.
+pub fn installed_families() -> Option<Arc<Vec<String>>> {
+    static LIST: OnceLock<Arc<Vec<String>>> = OnceLock::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::atomic::AtomicBool;
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if LIST.get().is_none() && !STARTED.swap(true, Ordering::AcqRel) {
+            std::thread::spawn(|| {
+                let mut db = Database::new();
+                db.load_system_fonts();
+                let _ = LIST.set(Arc::new(family_names(&db)));
+            });
+        }
+    }
+    LIST.get().cloned()
+}
+
+fn family_names(db: &Database) -> Vec<String> {
+    let mut names: Vec<String> = db
+        .faces()
+        .filter_map(|face| face.families.first().map(|(name, _)| name.trim().to_owned()))
+        .filter(|name| !name.is_empty() && !name.starts_with('.'))
+        .collect();
+    names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+    names.dedup();
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn style(family: &str) -> Style {
+        Style { family: family.into(), size: 20., weight: 400, italic: false, spacing: 0. }
+    }
+
+    #[test]
+    fn family_names_are_sorted_and_unique() {
+        let mut db = Database::new();
+        db.load_font_data(REGULAR.to_vec());
+        db.load_font_data(BOLD.to_vec());
+        assert_eq!(family_names(&db), vec!["Open Sans".to_owned()]);
+    }
+
+    #[test]
+    fn an_installed_family_resolves_to_its_own_face() {
+        let mut db = Database::new();
+        db.load_system_fonts();
+        let Some(name) = family_names(&db).into_iter().find(|n| n != BUNDLED && n != "Plus Jakarta Sans") else {
+            return; // no system fonts on this machine
+        };
+        let own = face(&style(&name));
+        let bundled_face = face(&style(BUNDLED));
+        assert_ne!(own.id, bundled_face.id, "{name} should not fall back to the bundled font");
+    }
+
+    #[test]
+    fn a_missing_family_falls_back_to_the_bundled_font() {
+        let missing = face(&style("No Such Family Zq"));
+        assert_eq!(missing.id, face(&style(BUNDLED)).id);
+    }
+}

@@ -22,8 +22,40 @@ pub(crate) fn rewraps_text(item: &Node, shift: bool) -> bool {
     !keeps_ratio(item, shift) && matches!(item.kind, Kind::Text | Kind::Note)
 }
 
+/// PureRef `canvas_first` note resize keeps ratio and scales `text_scale` uniformly when
+/// selected (`!editing_text`), and re-wraps text when actively being edited (`editing_text`).
+pub(crate) fn keeps_ratio_for(item: &Node, shift: bool, canvas_first: bool, editing_text: bool) -> bool {
+    if canvas_first && !editing_text && matches!(item.kind, Kind::Text | Kind::Note) {
+        !item.free_ratio != shift
+    } else {
+        keeps_ratio(item, shift)
+    }
+}
+
+/// Mode-aware counterpart to [`rewraps_text`].
+pub(crate) fn rewraps_text_for(item: &Node, shift: bool, canvas_first: bool, editing_text: bool) -> bool {
+    if canvas_first && !editing_text && matches!(item.kind, Kind::Text | Kind::Note) {
+        false
+    } else {
+        rewraps_text(item, shift)
+    }
+}
+
 pub fn resize(item: &Node, handle: Handle, from: [f64; 2], to: [f64; 2], shift: bool) -> Node {
-    let keep_ratio = keeps_ratio(item, shift);
+    resize_for(item, handle, from, to, shift, false, false)
+}
+
+/// Resize one item with PureRef's two-mode note rule when `canvas_first` is enabled.
+pub fn resize_for(
+    item: &Node,
+    handle: Handle,
+    from: [f64; 2],
+    to: [f64; 2],
+    shift: bool,
+    canvas_first: bool,
+    editing_text: bool,
+) -> Node {
+    let keep_ratio = keeps_ratio_for(item, shift, canvas_first, editing_text);
     let mut next = resize_box(item, handle, from, to, keep_ratio);
     if !keep_ratio && matches!(item.kind, Kind::Text | Kind::Note) {
         rewrap(item, &mut next, handle);
@@ -716,6 +748,11 @@ mod tests {
         narrow.font_size = 16.;
         narrow.text_scale = 1.;
         narrow.text_box = Some([200., 40.]);
+        narrow.text_format = Some(ref_editor::TextFormat {
+            runs: vec![crate::text::base_run(&narrow)],
+            paras: Vec::new(),
+            padding: [12., 12.],
+        });
         crate::text::fit(&mut narrow);
         let min = min_text_width(&narrow);
         assert_eq!(min, 56.);
@@ -1022,5 +1059,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn two_mode_note_resize_scales_when_selected_and_reflows_when_editing() {
+        let mut note = wrapped_note(Tool::Note);
+        note.compact = false;
+        let orig_ratio = note.width / note.height;
+
+        // 1. canvas_first + selected (!editing): corner scales uniformly and grows text_scale.
+        let scaled = resize_for(
+            &note,
+            Handle::BottomRight,
+            [note.x + note.width, note.y + note.height],
+            [note.x + note.width * 2., note.y + note.height * 2.],
+            false,
+            true,
+            false,
+        );
+        assert!(!rewraps_text_for(&note, false, true, false));
+        assert!((scaled.text_scale - note.text_scale * 2.).abs() < 1e-6);
+        assert!((scaled.width / scaled.height - orig_ratio).abs() < 1e-6);
+        assert_eq!(scaled.text_box, note.text_box);
+
+        // 2. canvas_first + editing (caret active): side drag changes box width and reflows at same text_scale.
+        assert!(rewraps_text_for(&note, false, true, true));
+        let reflowed = resize_for(
+            &note,
+            Handle::Right,
+            [note.x + note.width, note.y + note.height / 2.],
+            [note.x + note.width + 180., note.y + note.height / 2.],
+            false,
+            true,
+            true,
+        );
+        assert_eq!(reflowed.text_scale, note.text_scale);
+        assert!(reflowed.width > note.width + 170.);
+        assert!(reflowed.height < note.height);
+
+        // 3. Web mode (!canvas_first): preserves reflow unless Shift scales.
+        assert!(rewraps_text_for(&note, false, false, false));
+        assert!(!rewraps_text_for(&note, true, false, false));
+
+        // 4. Imported compact .pur note preserves compact flag and scales cleanly.
+        let mut imported = note.clone();
+        imported.compact = true;
+        imported.text_scale = 2.0;
+        let scaled_imp = resize_for(
+            &imported,
+            Handle::BottomRight,
+            [imported.x + imported.width, imported.y + imported.height],
+            [imported.x + imported.width * 1.5, imported.y + imported.height * 1.5],
+            false,
+            true,
+            false,
+        );
+        assert!(scaled_imp.compact);
+        assert!((scaled_imp.text_scale - 3.0).abs() < 1e-6);
     }
 }

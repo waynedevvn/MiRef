@@ -1,4 +1,4 @@
-//! Hit testing, marquee intersection, resize handles, and edge-midpoint rotate zones.
+//! Hit testing, marquee intersection, resize handles, and edge/corner rotate zones.
 use crate::camera::Camera;
 use ref_editor::{Kind, Node};
 use std::collections::HashSet;
@@ -66,6 +66,12 @@ const ROTATE_ZONE_DEPTH: f64 = 16.0;
 const ROTATE_ZONE_HALF_WIDTH: f64 = 16.0;
 /// Minimum half-width of each rotate zone along its edge tangent for small items, in screen pixels.
 const ROTATE_ZONE_MIN_HALF_WIDTH: f64 = 8.0;
+/// Outward distance along a corner diagonal where its rotate zone starts, in screen pixels.
+const CORNER_ROTATE_INNER: f64 = 6.0;
+/// Depth of each corner rotate zone outward along the corner diagonal, in screen pixels.
+const CORNER_ROTATE_DEPTH: f64 = 22.0;
+/// Half-width of each corner rotate zone perpendicular to the corner diagonal, in screen pixels.
+const CORNER_ROTATE_HALF_WIDTH: f64 = 14.0;
 
 /// A corner or edge-midpoint resize handle on a selected item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,7 +187,7 @@ pub fn world_ink_bounds(item: &Node) -> [f64; 4] {
     out
 }
 
-/// Which edge midpoint a Photoshop-style rotate zone sits outside.
+/// Which edge midpoint or outside corner a rotate zone sits outside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RotateEdge {
     /// Outside the top edge midpoint.
@@ -192,16 +198,30 @@ pub enum RotateEdge {
     Bottom,
     /// Outside the left edge midpoint.
     Left,
+    /// Outside the top-left corner handle.
+    TopLeft,
+    /// Outside the top-right corner handle.
+    TopRight,
+    /// Outside the bottom-right corner handle.
+    BottomRight,
+    /// Outside the bottom-left corner handle.
+    BottomLeft,
 }
 
 impl RotateEdge {
-    /// Clockwise angle offset in degrees from the top edge (`0°` = top, `90°` = right, `180°` = bottom, `270°` = left).
+    /// Clockwise angle offset in degrees from the top edge (`0°` = top, `45°` = top-right,
+    /// `90°` = right, `135°` = bottom-right, `180°` = bottom, `225°` = bottom-left,
+    /// `270°` = left, `315°` = top-left).
     pub fn angle_offset(self) -> f64 {
         match self {
             RotateEdge::Top => 0.0,
+            RotateEdge::TopRight => 45.0,
             RotateEdge::Right => 90.0,
+            RotateEdge::BottomRight => 135.0,
             RotateEdge::Bottom => 180.0,
+            RotateEdge::BottomLeft => 225.0,
             RotateEdge::Left => 270.0,
+            RotateEdge::TopLeft => 315.0,
         }
     }
 }
@@ -260,7 +280,8 @@ pub enum ConnectorEnd {
     End,
 }
 
-/// Compute the 4 edge-midpoint rotate zones in screen pixels; empty when the item is locked or a connector.
+/// Compute the 4 edge-midpoint and 4 outside-corner rotate zones in screen pixels;
+/// empty when the item is locked or a connector.
 pub fn rotate_zones(item: &Node, camera: &Camera) -> Vec<RotateZone> {
     if item.locked || item.kind == Kind::Connector {
         return Vec::new();
@@ -278,7 +299,7 @@ pub fn rotate_zones(item: &Node, camera: &Camera) -> Vec<RotateZone> {
         (RotateEdge::Left, [bx, by + hh], [-ca, -sa], [-sa, ca], bh * camera.zoom),
     ];
     let flip = if camera.flip_x { -1. } else { 1. };
-    specs
+    let mut zones: Vec<RotateZone> = specs
         .into_iter()
         .map(|(edge, local, normal, tangent, edge_len)| {
             let mid = camera.to_screen(to_world(item, local));
@@ -294,7 +315,31 @@ pub fn rotate_zones(item: &Node, camera: &Camera) -> Vec<RotateZone> {
                 half_depth,
             }
         })
-        .collect()
+        .collect();
+
+    let diag = std::f64::consts::FRAC_1_SQRT_2;
+    let corner_half_depth = CORNER_ROTATE_DEPTH / 2.;
+    let corner_out = CORNER_ROTATE_INNER + corner_half_depth;
+    let corners = [
+        (RotateEdge::TopLeft, [bx, by], [(-ca + sa) * diag, (-sa - ca) * diag]),
+        (RotateEdge::TopRight, [bx + bw, by], [(ca + sa) * diag, (sa - ca) * diag]),
+        (RotateEdge::BottomRight, [bx + bw, by + bh], [(ca - sa) * diag, (sa + ca) * diag]),
+        (RotateEdge::BottomLeft, [bx, by + bh], [(-ca - sa) * diag, (-sa + ca) * diag]),
+    ];
+    for (edge, local, raw_normal) in corners {
+        let corner = camera.to_screen(to_world(item, local));
+        let normal = [raw_normal[0] * flip, raw_normal[1]];
+        let tangent = [-normal[1], normal[0]];
+        zones.push(RotateZone {
+            edge,
+            center: [corner[0] + normal[0] * corner_out, corner[1] + normal[1] * corner_out],
+            normal,
+            tangent,
+            half_width: CORNER_ROTATE_HALF_WIDTH,
+            half_depth: corner_half_depth,
+        });
+    }
+    zones
 }
 
 /// Return which edge's rotate zone contains `screen`, giving resize handles precedence.
@@ -1336,9 +1381,10 @@ mod tests {
         let ov = overlay(&item, &cam, None);
         assert_eq!(ov.handles.len(), 8);
         assert_eq!(ov.handles[1], [350., 200.]);
-        assert_eq!(ov.rotate_zones.len(), 4);
+        assert_eq!(ov.rotate_zones.len(), 8);
         assert_eq!(ov.rotate_zones[0].edge, RotateEdge::Top);
         assert_eq!(ov.rotate_zones[0].center, [350., 186.]);
+        assert_eq!(ov.rotate_zones[4].edge, RotateEdge::TopLeft);
         assert_eq!(ov.dimensions.as_deref(), Some("500 × 300"));
         assert_eq!(ov.caption.as_deref(), Some("Moonlit ghost galleon"));
 
@@ -1382,6 +1428,53 @@ mod tests {
         item.locked = true;
         assert_eq!(rotate_zone_at(&item, &cam1, [top_rotated[0] + 14., top_rotated[1]]), None);
         assert_eq!(handle_at(&item, &cam1, top_rotated), None);
+    }
+
+    #[test]
+    fn corner_rotate_zones_hit_outside_corners_only_and_respect_handles_rotation_and_flip() {
+        let mut item = node(Tool::Rectangle, "r1", 100., 200., 1., false);
+        let cam = Camera { x: 20., y: -10., zoom: 2., flip_x: false };
+        let tl = cam.to_screen([item.x, item.y]);
+        let tr = cam.to_screen([item.x + item.width, item.y]);
+        let br = cam.to_screen([item.x + item.width, item.y + item.height]);
+        let bl = cam.to_screen([item.x, item.y + item.height]);
+
+        // Outside each of the 4 corner handles (~14 px out in screen space regardless of zoom).
+        assert_eq!(rotate_zone_at(&item, &cam, [tl[0] - 14., tl[1] - 14.]), Some(RotateEdge::TopLeft));
+        assert_eq!(rotate_zone_at(&item, &cam, [tr[0] + 14., tr[1] - 14.]), Some(RotateEdge::TopRight));
+        assert_eq!(rotate_zone_at(&item, &cam, [br[0] + 14., br[1] + 14.]), Some(RotateEdge::BottomRight));
+        assert_eq!(rotate_zone_at(&item, &cam, [bl[0] - 14., bl[1] + 14.]), Some(RotateEdge::BottomLeft));
+
+        // On the corner handle itself (or within 8 px) -> resize handle wins, not rotate.
+        assert_eq!(handle_at(&item, &cam, tl), Some(Handle::TopLeft));
+        assert_eq!(rotate_zone_at(&item, &cam, tl), None);
+        assert_eq!(handle_at(&item, &cam, [tl[0] - 5., tl[1] - 5.]), Some(Handle::TopLeft));
+        assert_eq!(rotate_zone_at(&item, &cam, [tl[0] - 5., tl[1] - 5.]), None);
+
+        // Inside the box or far beyond the corner zone -> neither handle nor rotate zone.
+        assert_eq!(rotate_zone_at(&item, &cam, [tl[0] + 14., tl[1] + 14.]), None);
+        assert_eq!(handle_at(&item, &cam, [tl[0] + 14., tl[1] + 14.]), None);
+        assert_eq!(rotate_zone_at(&item, &cam, [tl[0] - 25., tl[1] - 25.]), None);
+        // Plain hover outside an edge away from corners and midpoints -> none.
+        assert_eq!(rotate_zone_at(&item, &cam, [tl[0] + 60., tl[1] - 14.]), None);
+
+        // Rotated 90° clockwise: local TopLeft corner moves to the visual top-right.
+        item.rotation = 90.;
+        let cam1 = Camera::default();
+        let tl_rot = cam1.to_screen(to_world(&item, [0., 0.]));
+        assert_eq!(rotate_zone_at(&item, &cam1, [tl_rot[0] + 14., tl_rot[1] - 14.]), Some(RotateEdge::TopLeft));
+        assert_eq!(rotate_zone_at(&item, &cam1, [tl_rot[0] - 14., tl_rot[1] + 14.]), None);
+
+        // Horizontally mirrored camera flips the outward corner direction on screen.
+        item.rotation = 0.;
+        let flipped = Camera { x: 800., y: 0., zoom: 1., flip_x: true };
+        let tl_flip = flipped.to_screen([item.x, item.y]);
+        assert_eq!(rotate_zone_at(&item, &flipped, [tl_flip[0] + 14., tl_flip[1] - 14.]), Some(RotateEdge::TopLeft));
+        assert_eq!(rotate_zone_at(&item, &flipped, [tl_flip[0] - 14., tl_flip[1] - 14.]), None);
+
+        // Locked item gets no corner rotate zones.
+        item.locked = true;
+        assert_eq!(rotate_zone_at(&item, &cam1, cam1.to_screen([item.x, item.y]).map(|v| v - 14.)), None);
     }
 
     #[test]

@@ -779,6 +779,11 @@ fn render_node(
         Widget::Segmented { label, options, value, show_label } => {
             render_segmented(&node.id, label, options, value, *show_label, ctx, cx)
         }
+        Widget::Select { label, options, value }
+            if ctx.in_toolbar && matches!(node.id.as_str(), "sel:font-size" | "sel:font-family") =>
+        {
+            render_combo(studio, &node.id, label, options, value, ctx, window, cx)
+        }
         Widget::Select { label, options, value } => {
             render_select(studio, &node.id, label, options, value, ctx, window, cx)
         }
@@ -1133,6 +1138,8 @@ fn render_accent_color_row(
         square: false,
         color_well: true,
         avatar: false,
+        in_toolbar: false,
+        raised: false,
         height: theme::CTL_H,
         hover_bg: theme::ISLAND_HOVER,
         tooltip: Some(ref_core::i18n::tr(ref_core::panels::settings::ACCENT_CUSTOM_LABEL).into()),
@@ -2772,6 +2779,8 @@ fn render_row(
             square: true,
             color_well: false,
             avatar: false,
+            in_toolbar: false,
+            raised: false,
             height: theme::CTL_H,
             hover_bg: theme::ISLAND_HOVER,
             tooltip: None,
@@ -3261,9 +3270,9 @@ fn render_divider(id: &str, ctx: RenderCtx) -> AnyElement {
     if ctx.in_row && !ctx.in_vertical_dock {
         div()
             .w(px(theme::BORDER_W))
-            .h(px(theme::ISLAND_SEP_H))
-            .mx(px(theme::SPACE_4))
-            .bg(col(theme::LINE))
+            .h(px(if ctx.in_toolbar { theme::TOOLBAR_DIVIDER_H } else { theme::ISLAND_SEP_H }))
+            .mx(px(if ctx.in_toolbar { theme::TOOLBAR_DIVIDER_MX } else { theme::SPACE_4 }))
+            .bg(col(if ctx.in_toolbar { theme::TOOLBAR_DIVIDER } else { theme::LINE }))
             .flex_shrink_0()
             .into_any_element()
     } else if ctx.in_vertical_dock {
@@ -6033,7 +6042,7 @@ fn render_button(
     let row_active = selected && (!ctx.in_menu || is_submenu) && checkbox.is_none();
     // The table's row and column menus have no check marks, so their rows start at the edge (20-table.html).
     // Text-only rows in the right-click and main menus sit flush left (owner 02/12); ticks and checkboxes go right.
-    let flush_menu = matches!(ctx.panel, Panel::ContextMenu | Panel::MainMenu);
+    let flush_menu = matches!(ctx.panel, Panel::ContextMenu | Panel::MainMenu | Panel::Selection);
     let has_left_gutter = ctx.in_menu
         && !flush_menu
         && ctx.panel != Panel::Table
@@ -6044,6 +6053,8 @@ fn render_button(
         theme::DANGER
     } else if row_active {
         theme::ACCENT
+    } else if ctx.in_toolbar || (ctx.in_menu && ctx.panel == Panel::Selection) {
+        theme::TOOLBAR_INK
     } else {
         theme::MUTED
     };
@@ -6051,6 +6062,8 @@ fn render_button(
         theme::DANGER
     } else if row_active {
         theme::ACCENT
+    } else if ctx.in_toolbar || (ctx.in_menu && ctx.panel == Panel::Selection) {
+        theme::TOOLBAR_INK
     } else if ctx.in_menu || is_ctl_pill {
         theme::INK
     } else {
@@ -6101,16 +6114,19 @@ fn render_button(
                     d.bg(col(theme::ACCENT_SOFT)).hover(|d| d.bg(col(theme::ACCENT_SOFT_HOVER)))
                 })
                 .when(!row_active && !danger, |d| {
-                    d.hover(|d| d.bg(col(theme::ISLAND_HOVER)).text_color(col(theme::INK_STRONG)))
+                    let hover_bg = if panel == Panel::Selection { theme::TOOLBAR_CTL_HOVER_BG } else { theme::ISLAND_HOVER };
+                    let hover_fg = if panel == Panel::Selection { theme::TOOLBAR_INK } else { theme::INK_STRONG };
+                    d.hover(move |d| d.bg(col(hover_bg)).text_color(col(hover_fg)))
                 })
                 .when(danger, |d| d.hover(|d| d.bg(col(theme::DANGER_BG))))
                 .active(|d| d.opacity(theme::OPACITY_PRESSED));
             // Menus cascade like PureRef: hovering a `>` row opens its submenu at once (a click does the
             // same and never closes it); hovering a plain row closes every deeper column.
             let hover_id = match (panel, is_submenu) {
-                (Panel::ContextMenu | Panel::MainMenu, true) => Some(event_id.clone()),
+                (Panel::ContextMenu | Panel::MainMenu | Panel::Selection, true) => Some(event_id.clone()),
                 (Panel::ContextMenu, false) => Some(format!("ctx:hover:{event_id}")),
                 (Panel::MainMenu, false) => Some(format!("menu:hover:{event_id}")),
+                (Panel::Selection, false) => Some(format!("sel:more:hover:{event_id}")),
                 _ => None,
             };
             if let Some(hover_id) = hover_id {
@@ -6151,21 +6167,26 @@ fn render_button(
             theme::DANGER_BORDER
         } else if selected {
             theme::ACCENT_BORDER
+        } else if ctx.in_toolbar {
+            theme::TOOLBAR_CTL_LINE
         } else {
             theme::LINE
         };
+        let idle_bg = if ctx.in_toolbar { theme::TOOLBAR_CTL_BG } else { theme::ISLAND_RAISED };
+        let hover_bg = if ctx.in_toolbar { theme::TOOLBAR_CTL_HOVER_BG } else { theme::ISLAND_HOVER };
+        let hover_border = if ctx.in_toolbar { theme::TOOLBAR_LINE } else { theme::LINE_STRONG };
         el = el
             .when(is_prop_full, |d| d.w_full())
             .h(px(if ctx.in_toolbar { theme::TOOLBAR_CTL_H } else { theme::CTL_H }))
-            .px(px(if is_ctl_pill { theme::SPACE_9 } else { theme::SPACE_12 }))
-            .rounded(px(theme::R_SM))
+            .px(px(if is_ctl_pill { theme::SPACE_9 } else if ctx.in_toolbar { theme::SPACE_8 } else { theme::SPACE_12 }))
+            .rounded(px(if ctx.in_toolbar { theme::TOOLBAR_CTL_R } else { theme::R_SM }))
             .gap(px(if is_ctl_pill { theme::SPACE_5 } else { theme::SPACE_6 }))
             .justify_center()
             .flex_shrink_0()
             .border_1()
             .border_color(col(border_color));
         if disabled {
-            el = el.bg(col(theme::ISLAND_RAISED)).opacity(theme::OPACITY_DISABLED).cursor_default();
+            el = el.bg(col(idle_bg)).opacity(theme::OPACITY_DISABLED).cursor_default();
         } else {
             el = el
                 .cursor_pointer()
@@ -6174,8 +6195,8 @@ fn render_button(
                     d.bg(col(theme::ACCENT_SOFT)).hover(|d| d.bg(col(theme::ACCENT_SOFT_HOVER)))
                 })
                 .when(!selected && !danger, |d| {
-                    d.bg(col(theme::ISLAND_RAISED))
-                        .hover(|d| d.bg(col(theme::ISLAND_HOVER)).border_color(col(theme::LINE_STRONG)))
+                    d.bg(col(idle_bg))
+                        .hover(move |d| d.bg(col(hover_bg)).border_color(col(hover_border)))
                 })
                 .active(|d| d.opacity(theme::OPACITY_PRESSED))
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -6475,8 +6496,8 @@ fn render_stroke_button(
     let mut el = style_text(div(), theme::TYPE_CONTROL)
         .id(SharedString::from(format!("ui-stroke-btn-{id}")))
         .h(px(height))
-        .px(px(theme::SPACE_8))
-        .rounded(px(theme::R_SM))
+        .px(px(if ctx.in_toolbar { theme::SPACE_6 } else { theme::SPACE_8 }))
+        .rounded(px(if ctx.in_toolbar { theme::TOOLBAR_CTL_R } else { theme::R_SM }))
         .border_1()
         .when(selected, |d| {
             d.bg(col(theme::ACCENT_SOFT))
@@ -6484,12 +6505,17 @@ fn render_stroke_button(
                 .hover(|d| d.bg(col(theme::ACCENT_SOFT_HOVER)))
         })
         .when(!selected, |d| {
-            d.border_color(col(theme::LINE))
-                .hover(|d| d.bg(col(theme::ISLAND_RAISED)).border_color(col(theme::LINE_STRONG)))
+            let bg = if ctx.in_toolbar { theme::TOOLBAR_CTL_BG } else { 0 };
+            let hover_bg = if ctx.in_toolbar { theme::TOOLBAR_CTL_HOVER_BG } else { theme::ISLAND_RAISED };
+            let border = if ctx.in_toolbar { theme::TOOLBAR_CTL_LINE } else { theme::LINE };
+            let hover_border = if ctx.in_toolbar { theme::TOOLBAR_LINE } else { theme::LINE_STRONG };
+            d.when(ctx.in_toolbar, |d| d.bg(col(bg)))
+                .border_color(col(border))
+                .hover(move |d| d.bg(col(hover_bg)).border_color(col(hover_border)))
         })
         .flex()
         .items_center()
-        .gap(px(theme::SPACE_6))
+        .gap(px(if ctx.in_toolbar { theme::SPACE_4 } else { theme::SPACE_6 }))
         .whitespace_nowrap()
         .flex_shrink_0()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -6511,7 +6537,7 @@ fn render_stroke_button(
             div()
                 .min_w(px(theme::STROKE_VALUE_W))
                 .font_features(tabular_nums())
-                .text_color(col(theme::INK_STRONG))
+                .text_color(col(if ctx.in_toolbar { theme::TOOLBAR_INK } else { theme::INK_STRONG }))
                 .child(text.to_owned()),
         )
         .when(!arrow.is_empty(), |d| {
@@ -6520,7 +6546,7 @@ fn render_stroke_button(
                     .min_w(px(theme::STROKE_ARROW_W))
                     .flex()
                     .justify_center()
-                    .text_color(col(theme::MUTED))
+                    .text_color(col(if ctx.in_toolbar { theme::TOOLBAR_INK_SUBTLE } else { theme::MUTED }))
                     .child(arrow.to_owned()),
             )
         })
@@ -6580,7 +6606,7 @@ fn render_swatch_face(swatch: &str, style: SwatchStyle) -> AnyElement {
                 .child(
                     style_text(div(), theme::TYPE_CONTROL_STRONG)
                         .line_height(px(theme::SPACE_14))
-                        .text_color(col(theme::INK))
+                        .text_color(col(theme::TOOLBAR_INK))
                         .child("A"),
                 )
                 .child(bar)
@@ -6607,7 +6633,7 @@ fn render_swatch_button(
     let mut el = div()
         .id(SharedString::from(format!("ui-swatch-{id}")))
         .size(px(theme::TOOLBAR_CTL_H))
-        .rounded(px(theme::R_SM))
+        .rounded(px(if ctx.in_toolbar { theme::TOOLBAR_CTL_R } else { theme::R_SM }))
         .border_1()
         .when(selected, |d| {
             d.bg(col(theme::ACCENT_SOFT))
@@ -6615,8 +6641,12 @@ fn render_swatch_button(
                 .hover(|d| d.bg(col(theme::ACCENT_SOFT_HOVER)))
         })
         .when(!selected, |d| {
-            d.border_color(col(theme::LINE))
-                .hover(|d| d.bg(col(theme::ISLAND_RAISED)).border_color(col(theme::LINE_STRONG)))
+            if ctx.in_toolbar {
+                d.hover(|d| d.bg(col(theme::TOOLBAR_CTL_HOVER_BG)).border_color(col(theme::TOOLBAR_CTL_LINE)))
+            } else {
+                d.border_color(col(theme::LINE))
+                    .hover(|d| d.bg(col(theme::ISLAND_RAISED)).border_color(col(theme::LINE_STRONG)))
+            }
         })
         .flex()
         .items_center()
@@ -6652,9 +6682,9 @@ fn render_drag_handle(id: &str, tooltip: &str, dragging: bool, ctx: RenderCtx, c
     let tip = tooltip.to_owned();
     let mut el = div()
         .id(SharedString::from(format!("ui-drag-handle-{id}")))
-        .w(px(theme::BAR_GRIP_W))
-        .h(px(theme::CTL_H))
-        .rounded(px(theme::R_SM))
+        .w(px(if ctx.in_toolbar { theme::TOOLBAR_GRIP_W } else { theme::BAR_GRIP_W }))
+        .h(px(if ctx.in_toolbar { theme::TOOLBAR_CTL_H } else { theme::CTL_H }))
+        .rounded(px(if ctx.in_toolbar { theme::TOOLBAR_CTL_R } else { theme::R_SM }))
         .flex()
         .items_center()
         .justify_center()
@@ -6664,7 +6694,7 @@ fn render_drag_handle(id: &str, tooltip: &str, dragging: bool, ctx: RenderCtx, c
         } else {
             CursorStyle::OpenHand
         })
-        .hover(|d| d.bg(col(theme::ISLAND_RAISED)))
+        .hover(|d| d.bg(col(if ctx.in_toolbar { theme::TOOLBAR_CTL_HOVER_BG } else { theme::ISLAND_RAISED })))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, e: &MouseDownEvent, window, cx| {
@@ -6677,15 +6707,20 @@ fn render_drag_handle(id: &str, tooltip: &str, dragging: bool, ctx: RenderCtx, c
                 this.shell_ui.dragging_bar = Some(shell::BarDrag {
                     start_mouse: [f32::from(e.position.x), f32::from(e.position.y)],
                     start_bar: [this.selection_ui.bar_x, this.selection_ui.bar_y],
-                    kind: ref_core::bars::selection_panel_kind(&this.core),
+                    kind: ref_core::bars::selection_panel_kind(&this.core).unwrap_or(ref_core::bars::BarKind::ToolOptions),
                 });
             }),
         );
     if !tip.is_empty() {
         el = el.tooltip(move |_, cx| build_tooltip(tip.clone(), None, cx));
     }
-    el.child(svg().path("grip-horizontal.svg").size(px(theme::ICO_SM)).text_color(col(theme::MUTED)))
-        .into_any_element()
+    el.child(
+        svg()
+            .path("grip-horizontal.svg")
+            .size(px(theme::ICO_SM))
+            .text_color(col(if ctx.in_toolbar { theme::TOOLBAR_INK_SUBTLE } else { theme::MUTED })),
+    )
+    .into_any_element()
 }
 
 fn render_icon_button(
@@ -6870,7 +6905,15 @@ fn render_icon_button(
     let is_prop_raised = is_prop_align
         || matches!(id, "properties:flip-h" | "properties:flip-v" | "properties:pixel-sharp");
     let is_slide_play = id == "slideshow:play";
-    let icon_color = if selected { theme::ACCENT } else if is_react { theme::INK } else { theme::MUTED };
+    let icon_color = if selected {
+        theme::ACCENT
+    } else if is_react {
+        theme::INK
+    } else if ctx.in_toolbar {
+        theme::TOOLBAR_INK
+    } else {
+        theme::MUTED
+    };
     let icon_size = if is_palette_tile {
         theme::SHAPE_ICON
     } else if sticker.is_some() {
@@ -6920,7 +6963,7 @@ fn render_icon_button(
                 theme::CTL_H
             };
             d.size(px(btn_size))
-                .rounded(px(theme::R_SM))
+                .rounded(px(if ctx.in_toolbar { theme::TOOLBAR_CTL_R } else { theme::R_SM }))
                 .border_1()
                 .when(selected, |d| d.border_color(col(theme::ACCENT_BORDER)))
                 .when(!selected && is_prop_raised, |d| {
@@ -6946,10 +6989,13 @@ fn render_icon_button(
                     .active(|d| d.opacity(theme::OPACITY_PRESSED))
             })
             .when(!selected, |d| {
-                d.hover(|d| {
-                    d.bg(col(theme::ISLAND_RAISED))
-                        .border_color(col(theme::LINE_STRONG))
-                        .text_color(col(theme::INK_STRONG))
+                let hover_bg = if ctx.in_toolbar { theme::TOOLBAR_CTL_HOVER_BG } else { theme::ISLAND_RAISED };
+                let hover_border = if ctx.in_toolbar { theme::TOOLBAR_CTL_LINE } else { theme::LINE_STRONG };
+                let hover_fg = if ctx.in_toolbar { theme::TOOLBAR_INK } else { theme::INK_STRONG };
+                d.hover(move |d| {
+                    d.bg(col(hover_bg))
+                        .border_color(col(hover_border))
+                        .text_color(col(hover_fg))
                 })
                 .active(|d| d.bg(col(theme::ACCENT_SOFT)).opacity(theme::OPACITY_PRESSED))
             })
@@ -7590,6 +7636,7 @@ fn render_stepper(
         can_decrease,
         -1.0,
         panel,
+        in_toolbar,
         cx,
     );
     let inc = stepper_button(
@@ -7600,19 +7647,20 @@ fn render_stepper(
         can_increase,
         1.0,
         panel,
+        in_toolbar,
         cx,
     );
     let readout = if options.is_empty() {
-        stepper_readout(value.to_owned()).into_any_element()
+        stepper_readout(value.to_owned(), in_toolbar).into_any_element()
     } else {
-        render_stepper_list(id, value, options, panel, cx)
+        render_stepper_list(id, value, options, panel, in_toolbar, cx)
     };
     div()
         .h(px(if in_toolbar { theme::TOOLBAR_CTL_H } else { theme::CTL_H }))
-        .rounded(px(theme::R_SM))
-        .bg(col(theme::WELL_BG))
+        .rounded(px(if in_toolbar { theme::TOOLBAR_CTL_R } else { theme::R_SM }))
+        .bg(col(if in_toolbar { theme::TOOLBAR_CTL_BG } else { theme::WELL_BG }))
         .border_1()
-        .border_color(col(theme::LINE))
+        .border_color(col(if in_toolbar { theme::TOOLBAR_CTL_LINE } else { theme::LINE }))
         .overflow_hidden()
         .flex()
         .items_center()
@@ -7624,19 +7672,19 @@ fn render_stepper(
 }
 
 /// The number between the stepper's buttons.
-fn stepper_readout(value: String) -> Div {
+fn stepper_readout(value: String, in_toolbar: bool) -> Div {
     style_tnum(div(), theme::TYPE_STEPPER)
         .min_w(px(theme::STEPPER_VALUE_W))
         .h_full()
         .px(px(theme::SPACE_6))
         .border_l_1()
         .border_r_1()
-        .border_color(col(theme::LINE_SOFT))
+        .border_color(col(if in_toolbar { theme::TOOLBAR_CTL_LINE } else { theme::LINE_SOFT }))
         .flex()
         .items_center()
         .justify_center()
         .whitespace_nowrap()
-        .text_color(col(theme::INK_STRONG))
+        .text_color(col(if in_toolbar { theme::TOOLBAR_INK } else { theme::INK_STRONG }))
         .child(value)
 }
 
@@ -7644,6 +7692,7 @@ fn stepper_readout(value: String) -> Div {
 struct StepperValueTrigger {
     id: ElementId,
     value: SharedString,
+    in_toolbar: bool,
     selected: bool,
     open: bool,
 }
@@ -7671,11 +7720,12 @@ impl Selectable for StepperValueTrigger {
 impl RenderOnce for StepperValueTrigger {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let open = self.open;
-        stepper_readout(self.value.to_string())
+        let in_toolbar = self.in_toolbar;
+        stepper_readout(self.value.to_string(), in_toolbar)
             .id(self.id)
             .cursor_pointer()
-            .when(open, |d| d.bg(col(theme::ISLAND_HOVER)))
-            .hover(|d| d.bg(col(theme::ISLAND_RAISED)))
+            .when(open, |d| d.bg(col(if in_toolbar { theme::TOOLBAR_CTL_HOVER_BG } else { theme::ISLAND_HOVER })))
+            .hover(move |d| d.bg(col(if in_toolbar { theme::TOOLBAR_CTL_HOVER_BG } else { theme::ISLAND_RAISED })))
             .active(|d| d.opacity(theme::OPACITY_PRESSED))
     }
 }
@@ -7687,6 +7737,7 @@ fn render_stepper_list(
     value: &str,
     options: &[Choice],
     panel: Panel,
+    in_toolbar: bool,
     cx: &mut Context<Studio>,
 ) -> AnyElement {
     let studio_weak = cx.entity().downgrade();
@@ -7697,19 +7748,23 @@ fn render_stepper_list(
         .anchor(Anchor::TopCenter)
         .appearance(false)
         .offset(px(theme::SPACE_5))
-        .bg(col(theme::LISTBOX_BG))
+        .bg(col(if in_toolbar { theme::TOOLBAR_MENU_BG } else { theme::LISTBOX_BG }))
         .border_1()
-        .border_color(col(theme::LINE_STRONG))
-        .rounded(px(theme::R_MD))
+        .border_color(col(if in_toolbar { theme::TOOLBAR_LINE } else { theme::LINE_STRONG }))
+        .rounded(px(theme::MENU_R))
         .shadow(shadows(&theme::SHADOW_POPOVER))
         .trigger(StepperValueTrigger {
             id: SharedString::from(format!("ui-stepper-val-{id}")).into(),
             value: value.to_owned().into(),
+            in_toolbar,
             selected: false,
             open: false,
         })
         .content(move |_, _, cx| {
             let pop = cx.entity();
+            let list_fg = if in_toolbar { theme::TOOLBAR_INK } else { theme::INK };
+            let row_hover_bg = if in_toolbar { theme::TOOLBAR_CTL_HOVER_BG } else { theme::ISLAND_HOVER };
+            let row_hover_fg = if in_toolbar { theme::TOOLBAR_INK } else { theme::INK_STRONG };
             let rows = choices.iter().enumerate().map(|(index, choice)| {
                 let chosen = choice.value == current;
                 let studio = studio_weak.clone();
@@ -7728,8 +7783,8 @@ fn render_stepper_list(
                     .cursor_pointer()
                     .when(chosen, |d| d.bg(col(theme::ACCENT_SOFT)).text_color(col(theme::ACCENT)))
                     .when(!chosen, |d| {
-                        d.text_color(col(theme::INK))
-                            .hover(|d| d.bg(col(theme::ISLAND_HOVER)).text_color(col(theme::INK_STRONG)))
+                        d.text_color(col(list_fg))
+                            .hover(move |d| d.bg(col(row_hover_bg)).text_color(col(row_hover_fg)))
                     })
                     .active(|d| d.opacity(theme::OPACITY_PRESSED))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -7772,6 +7827,262 @@ fn render_stepper_list(
         .into_any_element()
 }
 
+
+/// Wraps the combo's field + chevron so the whole box is the popover's anchor: the list opens
+/// directly under the field, left-aligned to it.
+#[derive(IntoElement)]
+struct ComboTrigger {
+    body: AnyElement,
+    open: bool,
+}
+
+impl Selectable for ComboTrigger {
+    fn selected(self, _selected: bool) -> Self {
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        false
+    }
+
+    fn open(mut self, open: bool) -> Self {
+        self.open = open;
+        self
+    }
+
+    fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
+impl RenderOnce for ComboTrigger {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.body
+    }
+}
+
+/// Editable combo box for the text bar's font size and font family: a text field (type, Enter or
+/// blur applies; Up/Down step the size by 1) plus a chevron that opens the preset list directly
+/// under the field. The family list is filtered by what is typed. The current value is ticked.
+#[allow(clippy::too_many_arguments)]
+fn render_combo(
+    studio: &mut Studio,
+    id: &str,
+    label: &str,
+    options: &[Choice],
+    value: &str,
+    ctx: RenderCtx,
+    window: &mut Window,
+    cx: &mut Context<Studio>,
+) -> AnyElement {
+    let is_font = id == "sel:font-family";
+    let field_w = if is_font { theme::TOOLBAR_FONT_FAMILY_W } else { theme::TOOLBAR_FONT_SIZE_W };
+    // Tight like PureRef's "16 ⌄": small chevron slot, 4 px text inset.
+    let chevron_w = theme::SPACE_12;
+    let key = format!("combo:{id}");
+    let state = ensure_input(studio, &key, id, ctx.panel, value, "", 64, true, false, window, cx);
+    let focus = state.read(cx).focus_handle(cx);
+    let focused = focus.is_focused(window);
+    let open_state = window.use_keyed_state(SharedString::from(format!("combo-open-{id}")), cx, |_, _| false);
+    let typed = state.read(cx).value().to_string();
+    let typing = is_font && focused && typed != value;
+    if typing && !*open_state.read(cx) {
+        open_state.update(cx, |open, _| *open = true);
+    }
+    let open = *open_state.read(cx);
+    let shown: Arc<Vec<Choice>> = Arc::new(if typing {
+        ref_core::panels::selection::filter_font_choices(&typed, options)
+    } else {
+        options.to_vec()
+    });
+    let chevron_open = open_state.clone();
+    let chevron = div()
+        .id(SharedString::from(format!("ui-combo-chev-{id}")))
+        .w(px(chevron_w))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .hover(|d| d.bg(col(theme::TOOLBAR_CTL_HOVER_BG)))
+        .on_click(move |_, _, cx| chevron_open.update(cx, |open, _| *open = !*open))
+        .child(
+            svg()
+                .path(if open { "chevron-up.svg" } else { "chevron-down.svg" })
+                .size(px(theme::ICO_XS))
+                .text_color(col(theme::TOOLBAR_INK)),
+        );
+    let key_state = open_state.clone();
+    let step_panel = ctx.panel;
+    let step_id = id.to_owned();
+    let field = div()
+        .id(SharedString::from(format!("ui-combo-{id}")))
+        .h(px(theme::TOOLBAR_CTL_H))
+        .w(px(field_w + chevron_w))
+        .rounded(px(theme::TOOLBAR_CTL_R))
+        .bg(col(theme::TOOLBAR_CTL_BG))
+        .border_1()
+        .border_color(col(if focused || open { theme::ACCENT } else { theme::TOOLBAR_CTL_LINE }))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+            match e.keystroke.key.as_str() {
+                "up" | "down" if !is_font => {
+                    let delta = if e.keystroke.key == "up" { 1.0 } else { -1.0 };
+                    this.dispatch_event(Event::Ui(step_panel, step_id.clone(), Value::Number(delta)), window, cx);
+                    cx.stop_propagation();
+                }
+                "enter" | "escape" => key_state.update(cx, |open, _| *open = false),
+                _ => {}
+            }
+        }))
+        .child(
+            div().flex_1().min_w_0().child(
+                style_input(Input::new(&state), theme::TYPE_CONTROL, theme::TOOLBAR_INK).pl(px(theme::SPACE_4)).pr_0(),
+            ),
+        )
+        .child(
+            div()
+                .on_mouse_down(MouseButton::Left, |_, _, _| {})
+                .child(chevron),
+        );
+    let trigger = ComboTrigger {
+        body: match (ctx.in_toolbar && !label.is_empty()).then(|| SharedString::from(label.to_owned())) {
+            Some(tip) if !open => field.tooltip(move |_, cx| build_tooltip(tip.clone(), None, cx)).into_any_element(),
+            _ => field.into_any_element(),
+        },
+        open: false,
+    };
+    let studio_weak = cx.entity().downgrade();
+    let panel = ctx.panel;
+    let event_id = id.to_owned();
+    let input_key = key.clone();
+    let current = value.to_owned();
+    let current_index = shown.iter().position(|c| c.value.eq_ignore_ascii_case(value)).unwrap_or(0);
+    let scroll = window
+        .use_keyed_state(SharedString::from(format!("combo-scroll-{id}")), cx, |_, _| UniformListScrollHandle::new())
+        .read(cx)
+        .clone();
+    if open {
+        scroll.scroll_to_item(current_index, ScrollStrategy::Top);
+    }
+    let close_state = open_state.clone();
+    let list_w = field_w + chevron_w;
+    Popover::new(SharedString::from(format!("ui-combo-pop-{id}")))
+        .anchor(Anchor::TopLeft)
+        .appearance(false)
+        .offset(px(theme::SPACE_2))
+        .open(open)
+        .track_focus(&focus)
+        .bg(col(theme::TOOLBAR_MENU_BG))
+        .border_1()
+        .border_color(col(theme::TOOLBAR_LINE))
+        .rounded(px(theme::MENU_R))
+        .shadow(shadows(&theme::SHADOW_POPOVER))
+        .on_open_change(move |next, _, cx| close_state.update(cx, |open, _| *open = *next))
+        .trigger(trigger)
+        .content(move |_, window, _| {
+            let rows_h = shown.len() as f32 * theme::CTL_SM;
+            let height = rows_h.min(theme::SELECT_LIST_MAX_H).max(theme::CTL_SM);
+            let rows = {
+                let shown = shown.clone();
+                let studio_weak = studio_weak.clone();
+                let event_id = event_id.clone();
+                let input_key = input_key.clone();
+                let current = current.clone();
+                let open_state = open_state.clone();
+                uniform_list(
+                    SharedString::from(format!("ui-combo-rows-{event_id}")),
+                    shown.len(),
+                    move |range, _, _| {
+                        range
+                            .filter_map(|index| shown.get(index).map(|choice| (index, choice.clone())))
+                            .map(|(index, choice)| {
+                                let chosen = choice.value.eq_ignore_ascii_case(&current);
+                                let studio = studio_weak.clone();
+                                let event_id = event_id.clone();
+                                let input_key = input_key.clone();
+                                let open_state = open_state.clone();
+                                let choice_value = choice.value.clone();
+                                style_text(div(), theme::TYPE_CONTROL)
+                                    .id(SharedString::from(format!("ui-combo-opt-{event_id}-{index}")))
+                                    .w_full()
+                                    .h(px(theme::CTL_SM))
+                                    .px(px(theme::SPACE_9))
+                                    .rounded(px(theme::R_XS))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(theme::SPACE_8))
+                                    .cursor_pointer()
+                                    .when(event_id == "sel:font-family", |d| {
+                                        d.font_family(SharedString::from(choice.label.clone()))
+                                    })
+                                    .when(chosen, |d| d.bg(col(theme::ACCENT_SOFT)).text_color(col(theme::ACCENT)))
+                                    .when(!chosen, |d| {
+                                        d.text_color(col(theme::TOOLBAR_INK)).hover(|d| {
+                                            d.bg(col(theme::TOOLBAR_CTL_HOVER_BG)).text_color(col(theme::TOOLBAR_INK))
+                                        })
+                                    })
+                                    .active(|d| d.opacity(theme::OPACITY_PRESSED))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(move |_, window, cx| {
+                                        open_state.update(cx, |open, _| *open = false);
+                                        let _ = studio.update(cx, |this, cx| {
+                                            if let Some(meta) = this.ui_input_meta.get(&input_key) {
+                                                meta.dirty.set(false);
+                                            }
+                                            this.dispatch_event(
+                                                Event::Ui(panel, event_id.clone(), Value::Text(choice_value.clone())),
+                                                window,
+                                                cx,
+                                            );
+                                            this.focus.focus(window, cx);
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(choice.label.clone()),
+                                    )
+                                    .when(chosen, |d| {
+                                        d.child(
+                                            svg()
+                                                .path("check.svg")
+                                                .size(px(theme::ICO_XS))
+                                                .flex_shrink_0()
+                                                .text_color(col(theme::ACCENT)),
+                                        )
+                                    })
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                )
+                .track_scroll(&scroll)
+                .w_full()
+                .h(px(height))
+            };
+            let _ = window;
+            style_text(div(), theme::TYPE_CONTROL)
+                .id(SharedString::from(format!("ui-combo-list-{event_id}")))
+                .text_color(col(theme::TOOLBAR_INK))
+                .w(px(list_w.max(if is_font { theme::FONT_LIST_W } else { list_w })))
+                .p(px(theme::SPACE_4))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(rows)
+                .into_any_element()
+        })
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stepper_button(
     element_id: String,
@@ -7781,6 +8092,7 @@ fn stepper_button(
     enabled: bool,
     delta: f64,
     panel: Panel,
+    in_toolbar: bool,
     cx: &mut Context<Studio>,
 ) -> AnyElement {
     let mut el = div()
@@ -7796,7 +8108,7 @@ fn stepper_button(
     if enabled {
         el = el
             .cursor_pointer()
-            .hover(|d| d.bg(col(theme::ISLAND_RAISED)))
+            .hover(move |d| d.bg(col(if in_toolbar { theme::TOOLBAR_CTL_HOVER_BG } else { theme::ISLAND_RAISED })))
             .active(|d| d.bg(col(theme::ACCENT_SOFT)).opacity(theme::OPACITY_PRESSED))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.dispatch_event(
@@ -7808,8 +8120,13 @@ fn stepper_button(
     } else {
         el = el.opacity(theme::OPACITY_DISABLED).cursor_default();
     }
-    el.child(svg().path(icon).size(px(theme::ICO_XS)).text_color(col(theme::MUTED)))
-        .into_any_element()
+    el.child(
+        svg()
+            .path(icon)
+            .size(px(theme::ICO_XS))
+            .text_color(col(if in_toolbar { theme::TOOLBAR_INK } else { theme::MUTED })),
+    )
+    .into_any_element()
 }
 
 fn render_segmented(
@@ -7834,7 +8151,7 @@ fn render_segmented(
             .when(!is_settings_row, |d| d.flex_1())
             .h(px(if ctx.in_toolbar { theme::TOOLBAR_CTL_H - 4. } else { theme::CTL_SM }))
             .px(px(if is_settings_row { theme::SPACE_11 } else { theme::SPACE_9 }))
-            .rounded(px(theme::R_XS))
+            .rounded(px(if ctx.in_toolbar { theme::TOOLBAR_CTL_R - 1. } else { theme::R_XS }))
             .border_1()
             .flex()
             .items_center()
@@ -7848,8 +8165,11 @@ fn render_segmented(
                     .text_color(col(theme::ACCENT))
             })
             .when(!selected, |d| {
-                d.text_color(col(theme::MUTED))
-                    .hover(|d| d.bg(col(theme::ISLAND_RAISED)).text_color(col(theme::INK_STRONG)))
+                let fg = if ctx.in_toolbar { theme::TOOLBAR_INK } else { theme::MUTED };
+                let hover_bg = if ctx.in_toolbar { theme::TOOLBAR_CTL_HOVER_BG } else { theme::ISLAND_RAISED };
+                let hover_fg = if ctx.in_toolbar { theme::TOOLBAR_INK } else { theme::INK_STRONG };
+                d.text_color(col(fg))
+                    .hover(move |d| d.bg(col(hover_bg)).text_color(col(hover_fg)))
             })
             .active(|d| d.opacity(theme::OPACITY_PRESSED))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -7861,13 +8181,20 @@ fn render_segmented(
                 );
             }));
         if let Some(icon) = &choice.icon {
+            let icon_fg = if selected {
+                theme::ACCENT
+            } else if ctx.in_toolbar {
+                theme::TOOLBAR_INK
+            } else {
+                theme::MUTED
+            };
             btn = btn
                 .tooltip(move |_, cx| build_tooltip(tip.clone(), None, cx))
                 .child(
                     svg()
                         .path(icon.clone())
                         .size(px(theme::ICO_SM))
-                        .text_color(col(if selected { theme::ACCENT } else { theme::MUTED })),
+                        .text_color(col(icon_fg)),
                 );
         } else {
             btn = btn.child(choice.label.clone());
@@ -7877,10 +8204,10 @@ fn render_segmented(
     let track = div()
         .when(ctx.in_toolbar, |d| d.h(px(theme::TOOLBAR_CTL_H)))
         .p(px(theme::SPACE_2))
-        .rounded(px(theme::R_SM))
-        .bg(col(theme::ISLAND_SOLID))
+        .rounded(px(if ctx.in_toolbar { theme::TOOLBAR_CTL_R } else { theme::R_SM }))
+        .bg(col(if ctx.in_toolbar { theme::TOOLBAR_CTL_BG } else { theme::ISLAND_SOLID }))
         .border_1()
-        .border_color(col(theme::LINE))
+        .border_color(col(if ctx.in_toolbar { theme::TOOLBAR_CTL_LINE } else { theme::LINE }))
         .flex()
         .items_center()
         .gap(px(theme::SPACE_2))
@@ -7909,7 +8236,7 @@ fn render_segmented(
         .flex_col()
         .gap(px(theme::SPACE_4))
         .when(!ctx.in_row, |d| d.w_full())
-        .when(show_label && !label.is_empty(), |d| {
+        .when(!ctx.in_toolbar && show_label && !label.is_empty(), |d| {
             d.child(
                 style_text(div(), theme::TYPE_CAPTION_MEDIUM)
                     .text_color(col(theme::MUTED))
@@ -8430,7 +8757,9 @@ fn resolve_select_anchor(
 struct SelectTrigger {
     id: ElementId,
     label: SharedString,
+    tooltip: Option<SharedString>,
     min_w: f32,
+    in_toolbar: bool,
     selected: bool,
     open: bool,
     bounds_state: Entity<Option<Bounds<Pixels>>>,
@@ -8467,24 +8796,31 @@ impl RenderOnce for SelectTrigger {
         let option_count = self.option_count;
         let used_anchor = self.used_anchor;
         let open = self.open;
-        div()
+        let in_toolbar = self.in_toolbar;
+        let idle_bg = if in_toolbar { theme::TOOLBAR_CTL_BG } else { theme::ISLAND_RAISED };
+        let active_bg = if in_toolbar { theme::TOOLBAR_CTL_HOVER_BG } else { theme::ISLAND_HOVER };
+        let idle_border = if in_toolbar { theme::TOOLBAR_CTL_LINE } else { theme::LINE };
+        let hover_border = if in_toolbar { theme::TOOLBAR_LINE } else { theme::LINE_STRONG };
+        let fg = if in_toolbar { theme::TOOLBAR_INK } else { theme::INK_STRONG };
+        let chevron_fg = if in_toolbar { theme::TOOLBAR_INK } else { theme::MUTED };
+        let mut el = div()
             .relative()
             .id(self.id)
             .w_full()
             .min_w(px(self.min_w))
-            .h(px(theme::CTL_H))
-            .pl(px(theme::SPACE_11))
-            .pr(px(theme::SPACE_9))
-            .rounded(px(theme::R_SM))
-            .bg(col(if active { theme::ISLAND_HOVER } else { theme::ISLAND_RAISED }))
+            .h(px(if in_toolbar { theme::TOOLBAR_CTL_H } else { theme::CTL_H }))
+            .pl(px(if in_toolbar { theme::SPACE_8 } else { theme::SPACE_11 }))
+            .pr(px(if in_toolbar { theme::SPACE_6 } else { theme::SPACE_9 }))
+            .rounded(px(if in_toolbar { theme::TOOLBAR_CTL_R } else { theme::R_SM }))
+            .bg(col(if active { active_bg } else { idle_bg }))
             .border_1()
-            .border_color(col(if active { theme::ACCENT } else { theme::LINE }))
+            .border_color(col(if active { theme::ACCENT } else { idle_border }))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(theme::SPACE_6))
+            .gap(px(if in_toolbar { theme::SPACE_4 } else { theme::SPACE_6 }))
             .cursor_pointer()
-            .hover(|d| d.bg(col(theme::ISLAND_HOVER)).border_color(col(theme::LINE_STRONG)))
+            .hover(move |d| d.bg(col(active_bg)).border_color(col(hover_border)))
             .active(|d| d.opacity(theme::OPACITY_PRESSED))
             .child(
                 style_text(div(), theme::TYPE_CONTROL)
@@ -8493,7 +8829,7 @@ impl RenderOnce for SelectTrigger {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .text_color(col(theme::INK_STRONG))
+                    .text_color(col(fg))
                     .child(self.label),
             )
             .child(
@@ -8501,7 +8837,7 @@ impl RenderOnce for SelectTrigger {
                     .path(if open { "chevron-up.svg" } else { "chevron-down.svg" })
                     .size(px(theme::ICO_XS))
                     .flex_shrink_0()
-                    .text_color(col(theme::MUTED)),
+                    .text_color(col(chevron_fg)),
             )
             .child(
                 canvas(
@@ -8521,7 +8857,14 @@ impl RenderOnce for SelectTrigger {
                 .absolute()
                 .inset_0()
                 .size_full(),
-            )
+            );
+        if let Some(tip) = self.tooltip
+            && !tip.is_empty()
+            && !open
+        {
+            el = el.tooltip(move |_, cx| build_tooltip(tip.clone(), None, cx));
+        }
+        el
     }
 }
 
@@ -8544,6 +8887,14 @@ fn render_select(
     let is_settings_row = (ctx.panel == Panel::Settings || id.starts_with("properties:text:")) && !label.is_empty() && !ctx.in_row;
     let trigger_min_w = if id == "properties:text:font" { theme::TEXT_FONT_W
     } else if id.starts_with("properties:text:") { theme::TEXT_SELECT_W
+    } else if id == "sel:font-size" {
+        theme::TOOLBAR_FONT_SIZE_W
+    } else if id == "sel:font-family" {
+        theme::TOOLBAR_FONT_FAMILY_W
+    } else if id == "sel:note-style" {
+        108.0
+    } else if ctx.in_toolbar {
+        theme::TOOLBAR_SELECT_MIN_W
     } else if id == "setting:textureBudget" {
         164.0
     } else if is_settings_row {
@@ -8569,7 +8920,9 @@ fn render_select(
     let trigger = SelectTrigger {
         id: SharedString::from(format!("ui-select-trigger-{id}")).into(),
         label: current_label.into(),
+        tooltip: (ctx.in_toolbar && !label.is_empty()).then(|| SharedString::from(label.to_owned())),
         min_w: trigger_min_w,
+        in_toolbar: ctx.in_toolbar,
         selected: false,
         open: false,
         bounds_state,
@@ -8582,19 +8935,44 @@ fn render_select(
     let panel = ctx.panel;
     let event_id = id.to_owned();
     let close_id = id.to_owned();
-    let choices = options.to_vec();
+    let choices = Arc::new(options.to_vec());
     let current = value.to_owned();
+    let is_font = matches!(id, "sel:font-family" | "properties:text:font");
+    let font_scroll = window
+        .use_keyed_state(SharedString::from(format!("select-font-scroll-{id}")), cx, |_, _| {
+            UniformListScrollHandle::new()
+        })
+        .read(cx)
+        .clone();
+    let current_index = options.iter().position(|choice| choice.value == value).unwrap_or(0);
+    if is_font && initial_open {
+        font_scroll.scroll_to_item(current_index, ScrollStrategy::Center);
+    }
+    let scroll_on_open = font_scroll.clone();
+    let list_min_w = if id == "sel:font-size" {
+        theme::TOOLBAR_FONT_SIZE_LIST_MIN_W
+    } else {
+        theme::SELECT_LIST_MIN_W
+    };
+    let list_bg = if ctx.in_toolbar { theme::TOOLBAR_MENU_BG } else { theme::LISTBOX_BG };
+    let list_line = if ctx.in_toolbar { theme::TOOLBAR_LINE } else { theme::LINE_STRONG };
+    let list_fg = if ctx.in_toolbar { theme::TOOLBAR_INK } else { theme::INK };
+    let row_hover_bg = if ctx.in_toolbar { theme::TOOLBAR_CTL_HOVER_BG } else { theme::ISLAND_HOVER };
+    let row_hover_fg = if ctx.in_toolbar { theme::TOOLBAR_INK } else { theme::INK_STRONG };
     let picker = Popover::new(SharedString::from(format!("ui-select-pop-{id}")))
         .default_open(initial_open)
         .anchor(anchor)
         .appearance(false)
         .offset(px(theme::SPACE_5))
-        .bg(col(theme::LISTBOX_BG))
+        .bg(col(list_bg))
         .border_1()
-        .border_color(col(theme::LINE_STRONG))
-        .rounded(px(theme::R_MD))
+        .border_color(col(list_line))
+        .rounded(px(theme::MENU_R))
         .shadow(shadows(&theme::SHADOW_POPOVER))
         .on_open_change(move |next_open, window, cx| {
+            if *next_open && is_font {
+                scroll_on_open.scroll_to_item(current_index, ScrollStrategy::Center);
+            }
             if !*next_open {
                 let _ = studio_close.update(cx, |this, cx| {
                     if this.core.popover_id() == Some(close_id.as_str()) {
@@ -8604,83 +8982,114 @@ fn render_select(
             }
         })
         .trigger(trigger)
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
             let pop = cx.entity();
-            let rows = choices.iter().enumerate().map(|(index, choice)| {
-                let chosen = choice.value == current;
-                let studio = studio_weak.clone();
-                let pop = pop.clone();
+            let build_row = {
+                let studio_weak = studio_weak.clone();
                 let event_id = event_id.clone();
-                let choice_value = choice.value.clone();
-                style_text(div(), theme::TYPE_CONTROL)
-                    .id(SharedString::from(format!("ui-select-opt-{event_id}-{index}")))
-                    .w_full()
-                    .h(px(theme::CTL_SM))
-                    .px(px(theme::SPACE_9))
-                    .rounded(px(theme::R_XS))
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::SPACE_8))
-                    .cursor_pointer()
-                    .when(chosen, |d| d.bg(col(theme::ACCENT_SOFT)).text_color(col(theme::ACCENT)))
-                    .when(!chosen, |d| {
-                        d.text_color(col(theme::INK))
-                            .hover(|d| d.bg(col(theme::ISLAND_HOVER)).text_color(col(theme::INK_STRONG)))
-                    })
-                    .active(|d| d.opacity(theme::OPACITY_PRESSED))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, window, cx| {
-                        pop.update(cx, |state, cx| state.dismiss(window, cx));
-                        let _ = studio.update(cx, |this, cx| {
-                            this.dispatch_event(
-                                Event::Ui(panel, event_id.clone(), Value::Text(choice_value.clone())),
-                                window,
-                                cx,
-                            );
-                        });
-                    })
-                    .when_some(choice.icon.clone(), |d, path| {
-                        d.child(
-                            svg()
-                                .path(path)
-                                .size(px(theme::ICO_SM))
-                                .flex_shrink_0()
-                                .text_color(col(if chosen { theme::ACCENT } else { theme::MUTED })),
+                let current = current.clone();
+                std::rc::Rc::new(move |index: usize, choice: &Choice| {
+                    let chosen = choice.value == current;
+                    let studio = studio_weak.clone();
+                    let pop = pop.clone();
+                    let event_id = event_id.clone();
+                    let choice_value = choice.value.clone();
+                    style_text(div(), theme::TYPE_CONTROL)
+                        .id(SharedString::from(format!("ui-select-opt-{event_id}-{index}")))
+                        .w_full()
+                        .h(px(theme::CTL_SM))
+                        .px(px(theme::SPACE_9))
+                        .rounded(px(theme::R_XS))
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::SPACE_8))
+                        .cursor_pointer()
+                        // The font picker draws each family name in its own typeface.
+                        .when(is_font, |d| d.font_family(SharedString::from(choice.label.clone())))
+                        .when(chosen, |d| d.bg(col(theme::ACCENT_SOFT)).text_color(col(theme::ACCENT)))
+                        .when(!chosen, |d| {
+                            d.text_color(col(list_fg))
+                                .hover(move |d| d.bg(col(row_hover_bg)).text_color(col(row_hover_fg)))
+                        })
+                        .active(|d| d.opacity(theme::OPACITY_PRESSED))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            pop.update(cx, |state, cx| state.dismiss(window, cx));
+                            let _ = studio.update(cx, |this, cx| {
+                                this.dispatch_event(
+                                    Event::Ui(panel, event_id.clone(), Value::Text(choice_value.clone())),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                        .when_some(choice.icon.clone(), |d, path| {
+                            d.child(
+                                svg()
+                                    .path(path)
+                                    .size(px(theme::ICO_SM))
+                                    .flex_shrink_0()
+                                    .text_color(col(if chosen { theme::ACCENT } else { theme::MUTED })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(choice.label.clone()),
                         )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(choice.label.clone()),
-                    )
-                    .when(chosen, |d| {
-                        d.child(
-                            svg()
-                                .path("check.svg")
-                                .size(px(theme::ICO_XS))
-                                .flex_shrink_0()
-                                .text_color(col(theme::ACCENT)),
-                        )
-                    })
-            });
-            style_text(div(), theme::TYPE_CONTROL)
+                        .when(chosen, |d| {
+                            d.child(
+                                svg()
+                                    .path("check.svg")
+                                    .size(px(theme::ICO_XS))
+                                    .flex_shrink_0()
+                                    .text_color(col(theme::ACCENT)),
+                            )
+                        })
+                })
+            };
+            let list = style_text(div(), theme::TYPE_CONTROL)
                 .id(SharedString::from(format!("ui-select-list-{event_id}")))
-                .text_color(col(theme::INK))
-                .min_w(px(theme::SELECT_LIST_MIN_W))
+                .text_color(col(list_fg))
+                .min_w(px(list_min_w))
                 .max_w(px(theme::SELECT_LIST_MAX_W))
-                .max_h(px(theme::SELECT_LIST_MAX_H))
-                .overflow_y_scroll()
                 .p(px(theme::SPACE_4))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+            if is_font {
+                // Hundreds of installed families: only the visible rows are built, in a list of at most
+                // 60% of the window that opens scrolled to the current family.
+                let rows_h = choices.len() as f32 * theme::CTL_SM;
+                let max_h = (f32::from(window.viewport_size().height) * 0.6).max(theme::CTL_SM * 4.0);
+                let height = rows_h.min(max_h);
+                let rows = {
+                    let choices = choices.clone();
+                    let build_row = build_row.clone();
+                    uniform_list(
+                        SharedString::from(format!("ui-select-font-rows-{event_id}")),
+                        choices.len(),
+                        move |range, _, _| {
+                            range
+                                .filter_map(|index| choices.get(index).map(|choice| build_row(index, choice)))
+                                .collect::<Vec<_>>()
+                        },
+                    )
+                    .track_scroll(&font_scroll)
+                    .w(px(theme::FONT_LIST_W))
+                    .h(px(height))
+                };
+                return list.w(px(theme::FONT_LIST_W + 2.0 * theme::SPACE_4)).child(rows).into_any_element();
+            }
+            list.max_h(px(theme::SELECT_LIST_MAX_H))
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(theme::SPACE_2))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .children(rows)
+                .children(choices.iter().enumerate().map(|(index, choice)| build_row(index, choice)))
                 .into_any_element()
         });
     if is_settings_row {
@@ -8709,7 +9118,7 @@ fn render_select(
         .gap(px(theme::SPACE_4))
         .when(!ctx.in_row, |d| d.w_full())
         .when(ctx.in_row, |d| d.flex_shrink_0())
-        .when(!label.is_empty(), |d| {
+        .when(!ctx.in_toolbar && !label.is_empty(), |d| {
             d.child(
                 style_text(div(), theme::TYPE_CAPTION_MEDIUM)
                     .text_color(col(theme::MUTED))
@@ -10319,6 +10728,8 @@ struct PopTrigger {
     square: bool,
     color_well: bool,
     avatar: bool,
+    in_toolbar: bool,
+    raised: bool,
     height: f32,
     hover_bg: u32,
     tooltip: Option<SharedString>,
@@ -10400,9 +10811,12 @@ impl RenderOnce for PopTrigger {
         let mut el = style_text(div(), theme::TYPE_CONTROL)
             .id(self.id)
             .h(px(self.height))
-            .rounded(px(theme::R_SM))
+            .rounded(px(if self.in_toolbar { theme::TOOLBAR_CTL_R } else { theme::R_SM }))
             .border_1()
             .when(on, |d| d.border_color(col(theme::ACCENT_BORDER)))
+            .when(!on && self.raised && self.in_toolbar, |d| {
+                d.bg(col(theme::TOOLBAR_CTL_BG)).border_color(col(theme::TOOLBAR_CTL_LINE))
+            })
             .flex()
             .items_center()
             .justify_center()
@@ -10411,7 +10825,8 @@ impl RenderOnce for PopTrigger {
         if self.square {
             el = el.w(px(self.height));
         } else {
-            el = el.px(px(theme::SPACE_9)).gap(px(theme::SPACE_6));
+            el = el.px(px(if self.in_toolbar { theme::SPACE_6 } else { theme::SPACE_9 }))
+                .gap(px(if self.in_toolbar { theme::SPACE_4 } else { theme::SPACE_6 }));
         }
         if let Some(tip) = self.tooltip
             && !tip.is_empty()
@@ -10425,11 +10840,14 @@ impl RenderOnce for PopTrigger {
                 theme::DANGER
             } else if on {
                 theme::ACCENT
+            } else if self.in_toolbar {
+                theme::TOOLBAR_INK
             } else if self.square {
                 theme::MUTED
             } else {
                 theme::INK
             };
+            let hover_fg = if self.in_toolbar { theme::TOOLBAR_INK } else { theme::INK_STRONG };
             el = el
                 .cursor_pointer()
                 .text_color(col(fg))
@@ -10440,8 +10858,12 @@ impl RenderOnce for PopTrigger {
                 })
                 .when(!on, |d| {
                     let hover_bg = self.hover_bg;
-                    d.hover(move |d| d.bg(col(hover_bg)).text_color(col(theme::INK_STRONG)))
-                        .active(|d| d.bg(col(theme::ACCENT_SOFT)).opacity(theme::OPACITY_PRESSED))
+                    let raised_toolbar = self.raised && self.in_toolbar;
+                    d.hover(move |d| {
+                        let d = d.bg(col(hover_bg)).text_color(col(hover_fg));
+                        if raised_toolbar { d.border_color(col(theme::TOOLBAR_LINE)) } else { d }
+                    })
+                    .active(|d| d.bg(col(theme::ACCENT_SOFT)).opacity(theme::OPACITY_PRESSED))
                 });
         }
         el.child(self.child).when_some(self.measure, |el, measure| el.relative().child(measure))
@@ -10459,13 +10881,14 @@ fn build_popover_trigger(
     match &trigger.widget {
         Widget::IconButton { icon, tooltip, selected, disabled } => {
             let active = *selected || open;
+            let idle_fg = if in_toolbar { theme::TOOLBAR_INK } else { theme::MUTED };
             // `sticker:<key>` is reaction art drawn from the core's polylines, not an SVG asset.
             let content = match ref_core::sticker::from_icon(icon) {
                 Some(key) => ui_custom::render_sticker(key, theme::ICO_SM + 2.0),
                 None => svg()
                     .path(icon.clone())
                     .size(px(theme::ICO_SM))
-                    .text_color(col(if active { theme::ACCENT } else { theme::MUTED }))
+                    .text_color(col(if active { theme::ACCENT } else { idle_fg }))
                     .into_any_element(),
             };
             let widget = PopTrigger {
@@ -10477,6 +10900,8 @@ fn build_popover_trigger(
                 square: true,
                 color_well: false,
                 avatar: false,
+                in_toolbar,
+                raised: false,
                 height: trigger_height,
                 hover_bg,
                 tooltip: (!open).then(|| tooltip.clone().into()),
@@ -10497,6 +10922,8 @@ fn build_popover_trigger(
                 square: false,
                 color_well: false,
                 avatar: true,
+                in_toolbar,
+                raised: false,
                 height: if *medium { theme::AVATAR_MD } else { theme::AVATAR_SM },
                 hover_bg,
                 tooltip: (!open).then(|| ref_core::i18n::tr(ref_core::panels::library::ACCOUNT_TOOLTIP).into()),
@@ -10543,6 +10970,8 @@ fn build_popover_trigger(
                     square: false,
                     color_well: true,
                     avatar: false,
+                    in_toolbar,
+                    raised: false,
                     height: trigger_height,
                     hover_bg,
                     tooltip: (!open).then(|| label.clone().into()),
@@ -10556,6 +10985,8 @@ fn build_popover_trigger(
                 theme::DANGER
             } else if active {
                 theme::ACCENT
+            } else if in_toolbar {
+                theme::TOOLBAR_INK
             } else {
                 theme::MUTED
             };
@@ -10584,6 +11015,8 @@ fn build_popover_trigger(
                 square: false,
                 color_well: false,
                 avatar: false,
+                in_toolbar,
+                raised: trigger.id == "sel:arrange:trigger",
                 height: trigger_height,
                 hover_bg,
                 tooltip: (!open).then(|| label.clone().into()),
@@ -10596,13 +11029,13 @@ fn build_popover_trigger(
             let content = div()
                 .flex()
                 .items_center()
-                .gap(px(theme::SPACE_6))
+                .gap(px(if in_toolbar { theme::SPACE_4 } else { theme::SPACE_6 }))
                 .child(stroke_preview_canvas(*length, *height, *width, paths, dots, color))
                 .child(
                     // Fixed slots: a new width or arrow never resizes the bar.
                     style_tnum(div(), theme::TYPE_CONTROL)
                         .min_w(px(theme::STROKE_VALUE_W))
-                        .text_color(col(theme::INK_STRONG))
+                        .text_color(col(if in_toolbar { theme::TOOLBAR_INK } else { theme::INK_STRONG }))
                         .whitespace_nowrap()
                         .child(text.clone()),
                 )
@@ -10612,7 +11045,7 @@ fn build_popover_trigger(
                             .min_w(px(theme::STROKE_ARROW_W))
                             .flex()
                             .justify_center()
-                            .text_color(col(theme::MUTED))
+                            .text_color(col(if in_toolbar { theme::TOOLBAR_INK_SUBTLE } else { theme::MUTED }))
                             .child(arrow.clone()),
                     )
                 })
@@ -10626,6 +11059,8 @@ fn build_popover_trigger(
                 square: false,
                 color_well: false,
                 avatar: false,
+                in_toolbar,
+                raised: true,
                 height: *height,
                 hover_bg,
                 tooltip: (!open).then(|| label.clone().into()),
@@ -10645,6 +11080,8 @@ fn build_popover_trigger(
                 square: true,
                 color_well: false,
                 avatar: false,
+                in_toolbar,
+                raised: false,
                 height: trigger_height,
                 hover_bg,
                 tooltip: (!open).then(|| label.clone().into()),
@@ -10663,6 +11100,8 @@ fn build_popover_trigger(
                 square: false,
                 color_well: false,
                 avatar: false,
+                in_toolbar,
+                raised: false,
                 height: trigger_height,
                 hover_bg,
                 tooltip: None,
@@ -10711,10 +11150,10 @@ pub fn render_floating_adjust_popover(
         .text_color(col(theme::INK))
         .w(px(adjust_width))
         .p(px(theme::SPACE_12))
-        .bg(col(theme::MENU_BG))
+        .bg(col(theme::TOOLBAR_MENU_BG))
         .border_1()
-        .border_color(col(theme::LINE_STRONG))
-        .rounded(px(theme::R_MD))
+        .border_color(col(theme::TOOLBAR_LINE))
+        .rounded(px(theme::MENU_R))
         .shadow(shadows_with_spec(&theme::SHADOW_POPOVER))
         .occlude()
         .flex()
@@ -10740,6 +11179,109 @@ pub fn render_floating_adjust_popover(
         .into_any_element()
 }
 
+fn popover_submenu_offset(menu: &Node, anchor: Option<&str>) -> f32 {
+    let mut y = 0.0_f32;
+    for child in &menu.children {
+        if anchor.is_some_and(|id| child.id == id) {
+            break;
+        }
+        y += match child.widget {
+            Widget::Divider => theme::BORDER_W + theme::SPACE_4 * 2.0 + theme::SPACE_1,
+            _ => theme::CTL_SM + theme::SPACE_1,
+        };
+    }
+    y
+}
+
+/// Width of a menu column: the popover width, widened for checkbox rows.
+pub(crate) fn menu_column_width(menu: &Node) -> f32 {
+    let rows = &menu.children;
+    if rows.iter().any(|r| r.checked.is_some()) {
+        checkbox_menu_width(
+            rows.iter().filter_map(|r| match &r.widget {
+                Widget::Button { label, .. } if r.checked.is_some() => Some(label.chars().count()),
+                _ => None,
+            }),
+            theme::POPOVER_MENU_W,
+        )
+    } else {
+        theme::POPOVER_MENU_W
+    }
+}
+
+/// Outer height of a menu column (padding, border and rows).
+pub(crate) fn menu_column_height(menu: &Node) -> f32 {
+    let rows = popover_submenu_offset(menu, None) - theme::SPACE_1;
+    rows.max(0.0) + 2.0 * (theme::SPACE_5 + theme::BORDER_W)
+}
+
+/// Distance from a menu column's top edge to the top of the row `anchor`.
+pub(crate) fn menu_column_row_top(menu: &Node, anchor: Option<&str>) -> f32 {
+    theme::SPACE_5 + theme::BORDER_W + popover_submenu_offset(menu, anchor)
+}
+
+/// Paint one column of the floating More menu at its window rect.
+fn more_menu_column(
+    studio: &mut Studio,
+    id: &'static str,
+    menu: &Node,
+    rect: [f32; 4],
+    window: &mut Window,
+    cx: &mut Context<Studio>,
+) -> AnyElement {
+    let ctx = RenderCtx {
+        panel: Panel::Selection,
+        anchor: Anchor::TopLeft,
+        in_row: false,
+        in_toolbar: false,
+        in_menu: false,
+        in_page: false,
+        in_card: false,
+        in_vertical_dock: false,
+        flat_thumbs: false,
+        container_width: rect[2],
+        container_bounds: None,
+    };
+    let content = render_node(studio, menu, ctx, window, cx);
+    let surface = style_text(div(), theme::TYPE_BODY)
+        .id(id)
+        .text_color(col(theme::TOOLBAR_INK))
+        .w(px(rect[2]))
+        .p(px(theme::SPACE_5))
+        .bg(col(theme::TOOLBAR_MENU_BG))
+        .border_1()
+        .border_color(col(theme::TOOLBAR_LINE))
+        .rounded(px(theme::MENU_R))
+        .shadow(shadows_with_spec(&theme::SHADOW_POPOVER))
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .child(content);
+    anchored()
+        .position(point(px(rect[0]), px(rect[1])))
+        .anchor(Anchor::TopLeft)
+        .child(surface)
+        .into_any_element()
+}
+
+/// The open More menu: the parent column and, beside its trigger row, the submenu column.
+pub(crate) fn render_floating_more_menu(
+    studio: &mut Studio,
+    pop_node: &Node,
+    layout: &crate::selection_bar::MoreLayout,
+    window: &mut Window,
+    cx: &mut Context<Studio>,
+) -> Vec<AnyElement> {
+    let mut out = Vec::with_capacity(2);
+    if let Some(primary) = pop_node.children.first() {
+        out.push(more_menu_column(studio, "sel-more-menu", primary, layout.parent, window, cx));
+    }
+    if let (Some(sub), Some(rect)) = (pop_node.children.get(1), layout.sub) {
+        out.push(more_menu_column(studio, "sel-more-submenu", sub, rect, window, cx));
+    }
+    out
+}
+
 fn render_popover(
     studio: &mut Studio,
     node: &Node,
@@ -10748,7 +11290,13 @@ fn render_popover(
     ctx: RenderCtx,
     cx: &mut Context<Studio>,
 ) -> AnyElement {
-    let hover_bg = if ctx.in_card { theme::ISLAND_HOVER } else { theme::ISLAND_RAISED };
+    let hover_bg = if ctx.in_toolbar {
+        theme::TOOLBAR_CTL_HOVER_BG
+    } else if ctx.in_card {
+        theme::ISLAND_HOVER
+    } else {
+        theme::ISLAND_RAISED
+    };
     let (mut pop_trigger, disabled) = build_popover_trigger(Some(studio), trigger, open, ctx.in_toolbar, hover_bg);
 
     if node.id == "sel:adjust:popover" {
@@ -10777,6 +11325,42 @@ fn render_popover(
         let trigger_id = trigger.id.clone();
         return div()
             .id("ui-sel-adjust-trigger")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.dispatch_event(Event::Ui(panel, trigger_id.clone(), Value::Click), window, cx);
+            }))
+            .child(pop_trigger)
+            .into_any_element();
+    }
+    if node.id == "sel:more:popover" {
+        // The More menu is floated by `selection_bar` at a position computed once when it opens
+        // (menu and submenu are separate surfaces); the trigger only reports its window rect and toggles.
+        let cell = studio.selection_ui.more_trigger.clone();
+        pop_trigger.measure = Some(canvas(
+            move |bounds, window, _| {
+                let rect = [
+                    f32::from(bounds.origin.x),
+                    f32::from(bounds.origin.y),
+                    f32::from(bounds.size.width),
+                    f32::from(bounds.size.height),
+                ];
+                if cell.get().is_none_or(|prev| prev.iter().zip(rect).any(|(a, b)| (a - b).abs() > 0.5)) {
+                    cell.set(Some(rect));
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        ).absolute().inset_0().size_full().into_any_element());
+        if disabled {
+            return div()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(pop_trigger)
+                .into_any_element();
+        }
+        let panel = ctx.panel;
+        let trigger_id = trigger.id.clone();
+        return div()
+            .id("ui-sel-more-trigger")
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.dispatch_event(Event::Ui(panel, trigger_id.clone(), Value::Click), window, cx);
@@ -10824,16 +11408,33 @@ fn render_popover(
     } else {
         theme::SPACE_6
     };
+    let is_menu_popover = node.children.first().is_some_and(|n| matches!(n.widget, Widget::Menu));
+    let pop_bg = if ctx.in_toolbar || ctx.panel == Panel::Selection {
+        theme::TOOLBAR_MENU_BG
+    } else {
+        theme::MENU_BG
+    };
+    let pop_line = if ctx.in_toolbar || ctx.panel == Panel::Selection {
+        theme::TOOLBAR_LINE
+    } else {
+        theme::LINE_STRONG
+    };
+    let pop_fg = if ctx.in_toolbar || ctx.panel == Panel::Selection {
+        theme::TOOLBAR_INK
+    } else {
+        theme::INK
+    };
     let studio = cx.entity().downgrade();
     let popover = Popover::new(SharedString::from(format!("ui-pop-{}", node.id)))
-        .when(colour || palette || adjust, |p| p.p_0())
+        .when(colour || palette || adjust || is_menu_popover, |p| p.p_0())
+        .when(is_menu_popover, |p| p.appearance(false))
         .open(open)
         .anchor(anchor)
         .offset(px(offset))
-        .bg(col(theme::MENU_BG))
+        .bg(col(pop_bg))
         .border_1()
-        .border_color(col(theme::LINE_STRONG))
-        .rounded(px(theme::R_MD))
+        .border_color(col(pop_line))
+        .rounded(px(theme::MENU_R))
         .shadow(shadows_with_spec(&theme::SHADOW_POPOVER))
         .on_open_change(cx.listener(move |this, next_open: &bool, window, cx| {
             let live_open = this
@@ -10884,10 +11485,10 @@ fn render_popover(
                     .panel(panel)
                     .and_then(|root| root.find(&content_pop_id).map(|n| n.children.clone()))
                     .unwrap_or_else(|| fallback_children.clone());
-                let is_menu = live_children.len() == 1
-                    && matches!(live_children[0].widget, Widget::Menu);
-                let menu_width = if is_menu {
-                    let rows = &live_children[0].children;
+                let primary_menu = live_children.first().filter(|n| matches!(n.widget, Widget::Menu));
+                let is_menu = primary_menu.is_some();
+                let menu_width_for = |menu_node: &Node| {
+                    let rows = &menu_node.children;
                     if rows.iter().any(|r| r.checked.is_some()) {
                         checkbox_menu_width(
                             rows.iter().filter_map(|r| match &r.widget {
@@ -10899,9 +11500,8 @@ fn render_popover(
                     } else {
                         menu_width
                     }
-                } else {
-                    menu_width
                 };
+                let primary_w = primary_menu.map(menu_width_for).unwrap_or(menu_width);
                 let items = render_children(this, &live_children, content_ctx, window, cx);
                 // The table style popover is tall (presets, custom styles, colour fields): scroll it inside
                 // a bounded height instead of running off the window.
@@ -10942,8 +11542,16 @@ fn render_popover(
                     items
                 };
                 style_text(div(), theme::TYPE_BODY)
-                    .text_color(col(theme::INK))
-                    .when(is_menu, |d| d.w(px(menu_width)).p(px(theme::SPACE_5)))
+                    .text_color(col(pop_fg))
+                    .when(is_menu, |d| {
+                        d.w(px(primary_w))
+                            .p(px(theme::SPACE_5))
+                            .bg(col(pop_bg))
+                            .border_1()
+                            .border_color(col(pop_line))
+                            .rounded(px(theme::MENU_R))
+                            .shadow(shadows_with_spec(&theme::SHADOW_POPOVER))
+                    })
                     .when(colour || table_style || text_style, |d| d.w(px(theme::TEXT_COLOR_W)))
                     .when(palette, |d| d.w(px(theme::SHAPES_POPOVER_W)))
                     .when(typography, |d| d.w(px(theme::POPOVER_MENU_W)))
@@ -11229,6 +11837,10 @@ fn ensure_input_live(
                         );
                     } else {
                         dirty_sub.set(true);
+                        if event_id.starts_with("sel:font-") {
+                            // The combo list filters by what is typed.
+                            cx.notify();
+                        }
                     }
                 }
                 InputEvent::PressEnter { .. } => {
@@ -11399,7 +12011,10 @@ fn field_renders_editor(id: &str, focused: bool) -> bool {
 mod tests {
     // No `use super::*;` here: this file's glob-import chain is deep enough that a wildcard import
     // in a `#[cfg(test)]` module trips the crate's macro recursion limit while expanding `#[test]`.
-    use super::{COMPOSER_CONTEXT, checkbox_menu_width, collect_pending_blur_inputs, composer_tab_bindings, field_renders_editor};
+    use super::{
+        COMPOSER_CONTEXT, checkbox_menu_width, collect_pending_blur_inputs, composer_tab_bindings,
+        field_renders_editor, popover_submenu_offset,
+    };
     /// A real action standing in for the window root's Tab -> focus traversal binding.
     use crate::native_menu::Quit as FocusNextTabStop;
     use gpui_kit::{KeyBinding, KeyContext, Keymap, Keystroke};
@@ -11506,5 +12121,25 @@ mod tests {
         assert!(!super::should_consume_horizontal_scroll(0.5, false));
         assert!(super::should_consume_horizontal_scroll(12.0, false));
         assert!(!super::should_consume_horizontal_scroll(12.0, true));
+    }
+
+    #[test]
+    fn popover_submenu_offset_sums_preceding_rows_and_dividers() {
+        use ref_core::ui::{Node, Widget};
+        let row = |id: &str| Node::leaf(id, Widget::Button {
+            label: id.into(), icon: None, shortcut: None, selected: false,
+            disabled: false, danger: false, swatch: None,
+        });
+        let menu = Node::with("menu", Widget::Stack { gap: ref_core::theme::SPACE_1 }, vec![
+            row("r0"),
+            Node::leaf("d0", Widget::Divider),
+            row("r1"),
+            row("r2"),
+        ]);
+        assert_eq!(popover_submenu_offset(&menu, Some("r0")), 0.0);
+        assert_eq!(popover_submenu_offset(&menu, None), popover_submenu_offset(&menu, Some("missing")));
+        let expected_r1 = (ref_core::theme::CTL_SM + ref_core::theme::SPACE_1)
+            + (ref_core::theme::BORDER_W + ref_core::theme::SPACE_4 * 2.0 + ref_core::theme::SPACE_1);
+        assert_eq!(popover_submenu_offset(&menu, Some("r1")), expected_r1);
     }
 }

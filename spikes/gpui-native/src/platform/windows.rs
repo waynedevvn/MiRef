@@ -1033,14 +1033,14 @@ mod imp {
     pub fn set_window_corners(window: &Window) {
         use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
         const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-        const DWMWCP_ROUND: i32 = 2;
+        let corner: i32 = 2; // DWMWCP_ROUND
         let Some(raw) = window_hwnd_raw(window) else { return };
         // SAFETY: `raw` is this live window's HWND and the value is a 4-byte i32 as the attribute requires.
         unsafe {
             DwmSetWindowAttribute(
                 raw as HWND,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&raw const DWMWCP_ROUND).cast(),
+                (&raw const corner).cast(),
                 std::mem::size_of::<i32>() as u32,
             );
         }

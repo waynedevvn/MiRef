@@ -1327,5 +1327,8 @@
   "Hierarchy": "层级",
   "Mode": "模式",
   "New scene": "新建场景",
-  "Normalize": "归一化"
+  "Normalize": "归一化",
+  "Padding": "内边距",
+  "Comfortable": "舒适",
+  "Compact": "紧凑"
 }

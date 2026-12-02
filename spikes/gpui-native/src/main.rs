@@ -1965,8 +1965,14 @@ impl Studio {
         // Focus is set here, so the default focus-on-click must not take it back from a text box opened below.
         window.prevent_default();
         ui_view::flush_dirty_table_inputs(self, window, cx);
-        self.finish_edit(window, cx);
-        self.focus.focus(window, cx);
+        let at = [f64::from(f32::from(e.position.x)), f64::from(f32::from(e.position.y))];
+        let keep_edit_for_handle = e.button == MouseButton::Left
+            && self.editing.is_some()
+            && self.core.is_editing_resize_handle_at(at);
+        if !keep_edit_for_handle {
+            self.finish_edit(window, cx);
+            self.focus.focus(window, cx);
+        }
         self.shell_ui.right_move_grab = None;
         self.shell_ui.right_drag_pan = false;
         self.shell_ui.locked_left_pan = false;
@@ -2522,21 +2528,37 @@ impl Studio {
                     rects.retain(|(_, caret)| !caret);
                 }
                 let angle = ref_core::text::screen_angle(&shown, &cam) as f32;
-                let fill = |caret: bool| col(if caret { theme::INK } else { theme::ACCENT_SOFT });
-                if angle == 0. {
-                    for (rect, caret) in rects {
+                // The caret is drawn from its own shape: run colour, ascent+descent tall, leaning with the run.
+                let shape = rects.iter().any(|(_, caret)| *caret).then(|| self.core.edit_caret_shape()).flatten();
+                rects.retain(|(_, caret)| !caret);
+                let caret_fill = shape.as_ref()
+                    .and_then(|c| ref_core::color::parse_hex_alpha(&c.color))
+                    .map_or_else(|| col(theme::INK), |(rgb, _)| col(ref_core::color::rgb_u32(rgb)));
+                if angle == 0. && shape.as_ref().is_none_or(|c| c.slant == 0.) {
+                    for (rect, _) in &rects {
                         out.push(div().absolute().left(px(rect[0])).top(px(rect[1])).w(px(rect[2])).h(px(rect[3]))
-                            .bg(fill(caret)).into_any_element());
+                            .bg(col(theme::ACCENT_SOFT)).into_any_element());
+                    }
+                    if let Some(c) = &shape {
+                        let r = c.rect;
+                        out.push(div().absolute().left(px(r[0] as f32)).top(px(r[1] as f32)).w(px(r[2] as f32)).h(px(r[3] as f32))
+                            .bg(caret_fill).into_any_element());
                     }
                 } else {
-                    // A rotated item: each upright rect turns by `angle` about its own centre.
+                    // Rotated item and/or italic caret: each upright rect turns by `angle` about its own
+                    // centre; the caret first leans by its slant about the baseline.
                     let (sa, ca) = angle.sin_cos();
+                    let caret = shape.map(|c| (c.rect.map(|v| v as f32), c.baseline as f32, (c.slant as f32).tan()));
                     out.push(canvas(|_, _, _| {}, move |bounds, _, window, _| {
                         let (ox, oy) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
-                        for (r, caret) in &rects {
+                        let mut paint = |r: [f32; 4], baseline: f32, lean: f32, fill: Rgba| {
                             let (cx, cy) = (ox + r[0] + r[2] / 2., oy + r[1] + r[3] / 2.);
                             let (hw, hh) = (r[2] / 2., r[3] / 2.);
-                            let corner = |dx: f32, dy: f32| point(px(cx + dx * ca - dy * sa), px(cy + dx * sa + dy * ca));
+                            let dy = baseline - hh;
+                            let corner = |dx: f32, dy0: f32| {
+                                let dx = dx - lean * (dy0 - dy);
+                                point(px(cx + dx * ca - dy0 * sa), px(cy + dx * sa + dy0 * ca))
+                            };
                             let mut pb = PathBuilder::fill();
                             pb.move_to(corner(-hw, -hh));
                             pb.line_to(corner(hw, -hh));
@@ -2544,8 +2566,14 @@ impl Studio {
                             pb.line_to(corner(-hw, hh));
                             pb.close();
                             if let Ok(path) = pb.build() {
-                                window.paint_path(path, fill(*caret));
+                                window.paint_path(path, fill);
                             }
+                        };
+                        for (r, _) in &rects {
+                            paint(*r, 0., 0., col(theme::ACCENT_SOFT));
+                        }
+                        if let Some((r, baseline, lean)) = caret {
+                            paint(r, baseline, lean, caret_fill);
                         }
                     }).absolute().inset_0().into_any_element());
                 }
@@ -3646,11 +3674,29 @@ impl Render for Studio {
             }
         }
         let color_drag_capture = {
+            let down_entity = cx.entity().downgrade();
             let move_entity = cx.entity().downgrade();
             let up_entity = cx.entity().downgrade();
             canvas(
                 |_, _, _| {},
                 move |_, _, window, _| {
+                    let down_studio = down_entity.clone();
+                    window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture || e.button != MouseButton::Left {
+                            return;
+                        }
+                        let _ = down_studio.update(cx, |this, cx| {
+                            if this.editing.is_some() {
+                                let pointer = this.pointer_from_down(e);
+                                if this.core.is_editing_resize_handle_at(pointer.at) {
+                                    this.pointer_at = Some(pointer.at);
+                                    this.dispatch_event(Event::PointerDown(pointer), window, cx);
+                                    let _ = this.sync_cursor(window);
+                                    cx.stop_propagation();
+                                }
+                            }
+                        });
+                    });
                     let move_studio = move_entity.clone();
                     window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
                         if phase != DispatchPhase::Capture {
@@ -3713,7 +3759,7 @@ impl Render for Studio {
                             }
                             if let Some(drag) = this.shell_ui.dragging_bar {
                                 if e.pressed_button != Some(MouseButton::Left)
-                                    || ref_core::bars::selection_panel_kind(&this.core) != drag.kind
+                                    || ref_core::bars::selection_panel_kind(&this.core) != Some(drag.kind)
                                 {
                                     this.shell_ui.dragging_bar = None;
                                     return;
@@ -3754,6 +3800,22 @@ impl Render for Studio {
                             }
                             if item_drag::handle_window_mouse_move(this, e, window, cx) {
                                 cx.stop_propagation();
+                                return;
+                            }
+                            if this.editing.is_some() {
+                                let pointer = this.pointer_from_move(e);
+                                if this.core.gesture_active() {
+                                    this.pointer_at = Some(pointer.at);
+                                    this.dispatch_event(Event::PointerMove(pointer), window, cx);
+                                    let _ = this.sync_cursor(window);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                } else if this.canvas_hovered || this.core.is_editing_resize_handle_at(pointer.at) {
+                                    this.pointer_at = Some(pointer.at);
+                                    if this.sync_cursor(window) {
+                                        cx.notify();
+                                    }
+                                }
                             }
                         });
                     });
@@ -3767,6 +3829,9 @@ impl Render for Studio {
                                         let pointer = this.pointer_from_up(e);
                                         this.pointer_at = Some(pointer.at);
                                         this.dispatch_event(Event::PointerUp(pointer), window, cx);
+                                        if let Some(edit) = &this.editing {
+                                            edit.state.read(cx).focus_handle(cx).focus(window, cx);
+                                        }
                                         if this.sync_cursor(window) {
                                             cx.notify();
                                         }

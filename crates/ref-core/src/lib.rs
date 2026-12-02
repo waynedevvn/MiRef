@@ -874,6 +874,8 @@ pub struct Core {
     pub(crate) last_grid: String,
     /// Where the selection bar was put below its item for the current text edit (see `panels::selection::BarPin`).
     pub(crate) bar_pin: std::sync::Mutex<Option<panels::selection::BarPin>>,
+    /// Side (above/below) the selection bar took last frame, per selection, for flip hysteresis.
+    pub(crate) bar_side: std::sync::Mutex<Option<(Vec<String>, panels::selection::BarSide)>>,
     /// Table item ID currently open for in-place cell editing (entered by double-clicking it).
     pub(crate) editing_table: Option<String>,
     pub(crate) text_range: Option<std::ops::Range<usize>>,
@@ -1012,6 +1014,7 @@ impl Core {
             last_pointer: None,
             last_grid: "dots".to_owned(),
             bar_pin: std::sync::Mutex::new(None),
+            bar_side: std::sync::Mutex::new(None),
             editing_table: None,
             text_range: None,
             text_state: text::State::default(),
@@ -2506,25 +2509,35 @@ impl Core {
             return CanvasCursor::Crosshair;
         }
         let Some(at) = screen else { return CanvasCursor::Default };
-        if self.editing_text || self.modes.slideshow.is_some() || !self.caps.edit {
+        if self.modes.slideshow.is_some() || !self.caps.edit {
+            return CanvasCursor::Default;
+        }
+        if self.editing_text {
+            if let Some((item, handle)) = self.editing_resize_handle_at(at) {
+                return CanvasCursor::Resize(orient(item.rotation + handle.angle_offset()));
+            }
             return CanvasCursor::Default;
         }
         let metrics = self.handle_metrics();
         if !self.crop_mode && !sync::read_only(self) && let Some(frame) = self.selected_group_frame(cam.zoom) {
             if let Some(handle) = select::handle_at_with(&frame, &cam, at, metrics) {
-                return CanvasCursor::Resize(orient(handle.angle_offset()));
+                return CanvasCursor::Resize(orient(frame.rotation + handle.angle_offset()));
             }
             if let Some(edge) = select::rotate_zone_at_with(&frame, &cam, at, metrics) {
-                return CanvasCursor::Rotate(orient(edge.angle_offset()));
+                return CanvasCursor::Rotate(orient(frame.rotation + edge.angle_offset()));
             }
             return CanvasCursor::Default;
         }
         if self.selection.len() >= 2 && !self.crop_mode && !sync::read_only(self) {
             if let Some(frame) = self.multi_scale_frame(cam.zoom)
                 && !frame.locked
-                && let Some(handle) = select::handle_at_with(&frame, &cam, at, metrics)
             {
-                return CanvasCursor::Resize(orient(handle.angle_offset()));
+                if let Some(handle) = select::handle_at_with(&frame, &cam, at, metrics) {
+                    return CanvasCursor::Resize(orient(frame.rotation + handle.angle_offset()));
+                }
+                if let Some(edge) = select::rotate_zone_at_with(&frame, &cam, at, metrics) {
+                    return CanvasCursor::Rotate(orient(frame.rotation + edge.angle_offset()));
+                }
             }
             return CanvasCursor::Default;
         }
@@ -2573,6 +2586,42 @@ impl Core {
             return CanvasCursor::Rotate(orient(item.rotation + edge.angle_offset()));
         }
         CanvasCursor::Default
+    }
+
+    fn editing_resize_handle_at(&self, screen: [f64; 2]) -> Option<(ref_editor::Node, select::Handle)> {
+        if self.tool != Tool::Select
+            || self.crop_mode
+            || self.modes.slideshow.is_some()
+            || !self.caps.edit
+            || sync::read_only(self)
+        {
+            return None;
+        }
+        if !(self.editing_text || self.text_draft_id.is_some()) {
+            return None;
+        }
+        let [selected_id] = self.selection.as_slice() else { return None };
+        let edit_id = self.editing_text_id.as_deref().or(self.text_draft_id.as_deref())?;
+        if selected_id != edit_id {
+            return None;
+        }
+        let item = self.board.as_ref()?.get(selected_id)?;
+        if item.locked
+            || !self.modes.shows(item)
+            || !matches!(item.kind, Kind::Note | Kind::Text | Kind::Rectangle | Kind::Ellipse)
+        {
+            return None;
+        }
+        let cam = self.shown_camera();
+        let item = self.resolve_rendered_item(item, cam.zoom);
+        let metrics = self.handle_metrics();
+        let handle = select::handle_at_with_band(&item, &cam, screen, metrics, true)?;
+        Some((item.into_owned(), handle))
+    }
+
+    /// Whether `screen` hits a resize handle of the note or shape currently being edited.
+    pub fn is_editing_resize_handle_at(&self, screen: [f64; 2]) -> bool {
+        self.dialog.is_none() && self.popover.is_none() && self.editing_resize_handle_at(screen).is_some()
     }
 
     /// Whether the main application menu bar or one of its dropdowns is open.
@@ -3643,7 +3692,13 @@ impl Core {
         }
         let mut ended_edit = false;
         let mut discard_fx = Vec::new();
-        if (self.editing_text || self.text_draft_id.is_some()) && !matches!(phase, PointerPhase::Hold) {
+        let keep_edit_for_handle = (self.editing_text || self.text_draft_id.is_some())
+            && !matches!(phase, PointerPhase::Hold)
+            && ((matches!(phase, PointerPhase::Down)
+                && pointer.button == gesture::Button::Left
+                && self.editing_resize_handle_at(pointer.at).is_some())
+                || (matches!(phase, PointerPhase::Move | PointerPhase::Up) && self.gesture.is_resizing_item()));
+        if (self.editing_text || self.text_draft_id.is_some()) && !matches!(phase, PointerPhase::Hold) && !keep_edit_for_handle {
             if self.editing_text
                 && let Some(effects) = self.text_pointer(&pointer, phase)
             {
@@ -3686,7 +3741,7 @@ impl Core {
         let was_hover = self.gesture.connector_hover_target().map(str::to_owned);
         let hud_before = self.hud_view();
         let resizing = matches!(phase, PointerPhase::Move | PointerPhase::Up) && self.gesture.is_resizing_item();
-        let rewrap_resize = resizing && self.gesture.is_rewrap_resize(pointer.shift);
+        let rewrap_resize = resizing && self.gesture.is_rewrap_resize(pointer.shift, self.caps.canvas_first, self.editing_text);
         let moving = matches!(phase, PointerPhase::Move | PointerPhase::Up) && self.gesture.is_moving();
         let force_guides = moving && pointer.shift && pointer.space;
         let snap_disabled = match self.platform {
@@ -4114,6 +4169,11 @@ impl Core {
     /// `NewText`: an empty text at the pointer (view centre when the pointer is off the canvas), ready to type.
     /// It stays in local edit-session storage (`Board::draft`) while it contains only whitespace.
     fn new_text_at_pointer(&mut self) -> Vec<Effect> {
+        self.new_text_at(None)
+    }
+
+    /// Create an empty auto-sizing note at `world_at` (or at the pointer/viewport centre) and begin editing.
+    pub(crate) fn new_text_at(&mut self, world_at: Option<[f64; 2]>) -> Vec<Effect> {
         if self.editing_text || self.board.is_none() || !self.caps.allows(Action::NewText) {
             return Vec::new();
         }
@@ -4125,13 +4185,15 @@ impl Core {
         } else {
             Vec::new()
         };
-        let [vx, vy, vw, vh] = self.viewport;
-        let screen = self
-            .last_pointer
-            .filter(|p| p[0] >= vx && p[0] <= vx + vw && p[1] >= vy && p[1] <= vy + vh)
-            .unwrap_or_else(|| self.viewport_center());
         let cam = self.shown_camera();
-        let world = cam.to_world(screen);
+        let world = world_at.unwrap_or_else(|| {
+            let [vx, vy, vw, vh] = self.viewport;
+            let screen = self
+                .last_pointer
+                .filter(|p| p[0] >= vx && p[0] <= vx + vw && p[1] >= vy && p[1] <= vy + vh)
+                .unwrap_or_else(|| self.viewport_center());
+            cam.to_world(screen)
+        });
         let board_fill = self.board_text_fill.clone();
         let Some(board) = &mut self.board else { return effects };
         let max_z = board.items().iter().map(|item| item.z).max_by(f64::total_cmp).unwrap_or(0.);
@@ -4143,6 +4205,34 @@ impl Core {
             item.text_format = Some(text::retext(format, &item.text, ""));
         }
         item.text.clear();
+        // Start in PureRef's default Comfortable auto-size mode so the box hugs the text and grows/shrinks while typing.
+        item.text_box = None;
+        item.compact = false;
+        let pad = text::style_padding(item.compact);
+        if let Some(format) = &mut item.text_format {
+            format.padding = pad;
+            if format.paras.is_empty() {
+                format.paras.push(ref_editor::TextPara {
+                    align: 1,
+                    top: 0.,
+                    bottom: 0.,
+                    indent: 0.,
+                    line_height: 0.,
+                });
+            }
+        } else {
+            item.text_format = Some(ref_editor::TextFormat {
+                runs: vec![text::base_run(&item)],
+                paras: vec![ref_editor::TextPara {
+                    align: 1,
+                    top: 0.,
+                    bottom: 0.,
+                    indent: 0.,
+                    line_height: 0.,
+                }],
+                padding: pad,
+            });
+        }
         text::fit(&mut item);
         // The caret sits where the pointer is: the box starts there instead of being centred on it.
         item.x = world[0];
@@ -7370,7 +7460,7 @@ mod tests {
         let before = core.group_selection_overlay().unwrap();
         assert_eq!(before.screen_box, [100., 100., 300., 140.]);
         assert_eq!(before.handles.len(), 8);
-        assert_eq!(before.rotate_zones.len(), 4);
+        assert_eq!(before.rotate_zones.len(), 8);
 
         let board = core.board.as_mut().unwrap();
         let version = board.version();
@@ -7418,6 +7508,98 @@ mod tests {
         assert_eq!(boxes(&core), [[100., 100., 200., 160.], [500., 220., 200., 160.]]);
         run_markup_action(&mut core, Action::Undo);
         assert_eq!(core.board().unwrap().items().into_iter().cloned().collect::<Vec<_>>(), original);
+    }
+
+    #[test]
+    fn corner_rotate_turns_single_group_and_multi_selection_hides_toolbar_and_undoes_once() {
+        let ptr_shift = |at: [f64; 2], shift: bool| gesture::Pointer {
+            at, button: gesture::Button::Left, shift, alt: false, cmd: false, ctrl: false,
+            clicks: 1, space: false, held: None, pressure: None,
+        };
+        let rot_pt = |center: [f64; 2], from: [f64; 2], deg: f64| -> [f64; 2] {
+            let (s, c) = deg.to_radians().sin_cos();
+            let (dx, dy) = (from[0] - center[0], from[1] - center[1]);
+            [center[0] + dx * c - dy * s, center[1] + dx * s + dy * c]
+        };
+
+        // 1. Single note: corner cursor, Shift=15° snap, toolbar hidden during drag, 1 undo step.
+        let mut note = item("n", Kind::Note, 100., 100.);
+        (note.width, note.height) = (200., 100.);
+        let mut core = markup_board(vec![note]);
+        core.selection = vec!["n".into()];
+        let orig = core.board().unwrap().get("n").unwrap().clone();
+        assert!(core.panel(ui::Panel::Selection).is_some());
+        assert_eq!(core.canvas_cursor(Some([86., 86.]), false), select::CanvasCursor::Rotate(315.0));
+        assert_eq!(core.canvas_cursor(Some([100., 100.]), false), select::CanvasCursor::Resize(45.0));
+        assert_eq!(core.canvas_cursor(Some([50., 50.]), false), select::CanvasCursor::Default);
+
+        let start = [86., 86.];
+        let moved = rot_pt([200., 150.], start, 88.0);
+        let st = core.ui_state(false, false);
+        core.dispatch(Event::PointerDown(ptr_shift(start, true)), &st);
+        let st = core.ui_state(false, false);
+        core.dispatch(Event::PointerMove(ptr_shift(moved, true)), &st);
+        assert!(core.rotating());
+        assert!(core.working());
+        assert!(core.panel(ui::Panel::Selection).is_none(), "toolbar must hide during rotate");
+        assert!((core.board().unwrap().get("n").unwrap().rotation - 90.0).abs() < 1e-6);
+        let st = core.ui_state(false, false);
+        core.dispatch(Event::PointerUp(ptr_shift(moved, true)), &st);
+        assert!(!core.rotating());
+        assert!(!core.working());
+        assert!(core.panel(ui::Panel::Selection).is_some());
+        assert!((core.board().unwrap().get("n").unwrap().rotation - 90.0).abs() < 1e-6);
+        run_markup_action(&mut core, Action::Undo);
+        assert_eq!(core.board().unwrap().get("n"), Some(&orig));
+
+        // 2. Group: outside TopRight corner rotates group around center [250, 170] in 1 undo step.
+        let mut core = group_transform_board();
+        core.set_capabilities(Capabilities { canvas_first: true, ..Capabilities::all() });
+        let orig_group: Vec<_> = core.board().unwrap().items().into_iter().cloned().collect();
+        assert!(core.panel(ui::Panel::Selection).is_some());
+        assert_eq!(core.canvas_cursor(Some([414., 86.]), false), select::CanvasCursor::Rotate(45.0));
+        let start = [414., 86.];
+        let moved = rot_pt([250., 170.], start, 90.0);
+        let st = core.ui_state(false, false);
+        core.dispatch(Event::PointerDown(ptr_shift(start, false)), &st);
+        let st = core.ui_state(false, false);
+        core.dispatch(Event::PointerMove(ptr_shift(moved, false)), &st);
+        assert!(core.rotating());
+        assert!(core.panel(ui::Panel::Selection).is_none(), "group bar must hide during rotate");
+        let ov = core.group_selection_overlay().unwrap();
+        assert!((ov.corners[0][0] - ov.corners[1][0]).abs() < 1e-6, "group box rotated 90° live");
+        let st = core.ui_state(false, false);
+        core.dispatch(Event::PointerUp(ptr_shift(moved, false)), &st);
+        for (id, expected) in [("a", 90.0), ("b", 270.0)] {
+            assert!((core.board().unwrap().get(id).unwrap().rotation - expected).abs() < 1e-6);
+        }
+        run_markup_action(&mut core, Action::Undo);
+        assert_eq!(core.board().unwrap().items().into_iter().cloned().collect::<Vec<_>>(), orig_group);
+
+        // 3. Ungrouped multi-selection: outside BottomLeft corner rotates bounding box live & commits in 1 undo step.
+        let mut a = item("a", Kind::Rectangle, 100., 100.);
+        let mut b = item("b", Kind::Note, 300., 160.);
+        (a.width, a.height, b.width, b.height) = (100., 80., 100., 80.);
+        let mut core = markup_board(vec![a, b]);
+        core.selection = vec!["a".into(), "b".into()];
+        let orig_multi: Vec<_> = core.board().unwrap().items().into_iter().cloned().collect();
+        assert_eq!(core.canvas_cursor(Some([86., 254.]), false), select::CanvasCursor::Rotate(225.0));
+        let start = [86., 254.];
+        let moved = rot_pt([250., 170.], start, -45.0);
+        let st = core.ui_state(false, false);
+        core.dispatch(Event::PointerDown(ptr_shift(start, false)), &st);
+        let st = core.ui_state(false, false);
+        core.dispatch(Event::PointerMove(ptr_shift(moved, false)), &st);
+        assert!(core.rotating());
+        let ov = core.group_selection_overlay().expect("live rotating bounding box for multi-selection");
+        assert!((ov.corners[0][1] - ov.corners[1][1]).abs() > 10.0, "bounding box rotates live");
+        let st = core.ui_state(false, false);
+        core.dispatch(Event::PointerUp(ptr_shift(moved, false)), &st);
+        for id in ["a", "b"] {
+            assert!((core.board().unwrap().get(id).unwrap().rotation - (-45.0)).abs() < 1e-6);
+        }
+        run_markup_action(&mut core, Action::Undo);
+        assert_eq!(core.board().unwrap().items().into_iter().cloned().collect::<Vec<_>>(), orig_multi);
     }
 
     #[test]
@@ -8048,6 +8230,13 @@ mod tests {
         // Top rotate zone (14 px above [200, 100]) shows Rotate(0°); top edge handle shows Resize(90°).
         assert_eq!(core.canvas_cursor(Some([200., 86.]), false), select::CanvasCursor::Rotate(0.0));
         assert_eq!(core.canvas_cursor(Some([200., 100.]), false), select::CanvasCursor::Resize(90.0));
+        // Outside each corner shows that corner's angled Rotate cursor; corner handle itself still resizes.
+        assert_eq!(core.canvas_cursor(Some([86., 86.]), false), select::CanvasCursor::Rotate(315.0));
+        assert_eq!(core.canvas_cursor(Some([314., 86.]), false), select::CanvasCursor::Rotate(45.0));
+        assert_eq!(core.canvas_cursor(Some([314., 214.]), false), select::CanvasCursor::Rotate(135.0));
+        assert_eq!(core.canvas_cursor(Some([86., 214.]), false), select::CanvasCursor::Rotate(225.0));
+        assert_eq!(core.canvas_cursor(Some([100., 100.]), false), select::CanvasCursor::Resize(45.0));
+        assert_eq!(core.canvas_cursor(Some([50., 50.]), false), select::CanvasCursor::Default);
 
         // While cropping, no rotate cursor.
         let state = core.ui_state(false, false);
@@ -8869,6 +9058,80 @@ mod tests {
             assert_eq!(board.committed("r1").is_some(), exists, "{control}");
             assert_eq!(board.can_redo(), !exists, "{control}");
         }
+    }
+
+    #[test]
+    fn new_note_hugs_text_auto_sizes_while_typing_and_resizes_by_edit_state() {
+        let mut core = text_core();
+        core.set_capabilities(Capabilities::all().with_canvas_first());
+
+        // 1. Cmd+N creates a Comfortable auto-sizing note without an oversized empty box.
+        let (id, _) = new_text(&mut core);
+        let initial = core.board().unwrap().get(&id).unwrap().clone();
+        assert!(!initial.compact);
+        assert_eq!(initial.text_box, None);
+        assert_eq!(text::padding(&initial), [16., 16.]);
+        assert!(initial.width < 80. && initial.height < 80., "empty note hugs caret: {}x{}", initial.width, initial.height);
+
+        // 2. Typing grows and shrinks the box automatically.
+        let editing = core.ui_state(false, true);
+        core.dispatch(Event::Text(id.clone(), "hi".into()), &editing);
+        let n_hi = core.board().unwrap().get(&id).unwrap().clone();
+        core.dispatch(Event::Text(id.clone(), "hello world from MiRef".into()), &editing);
+        let n_long = core.board().unwrap().get(&id).unwrap().clone();
+        core.dispatch(Event::Text(id.clone(), "hi\nhello world".into()), &editing);
+        let n_multi = core.board().unwrap().get(&id).unwrap().clone();
+        core.dispatch(Event::Text(id.clone(), "hi".into()), &editing);
+        let n_shrunk = core.board().unwrap().get(&id).unwrap().clone();
+        assert!(n_long.width > n_hi.width);
+        assert!(n_multi.height > n_long.height);
+        assert!((n_shrunk.width - n_hi.width).abs() < 1e-6);
+
+        // 3. Editing handle drag preserves edit session and re-wraps text at constant text_scale.
+        let cur = core.board().unwrap().get(&id).unwrap().clone();
+        let cam = core.shown_camera();
+        let right_screen = cam.to_screen([cur.x + cur.width, cur.y + cur.height / 2.]);
+        assert!(core.is_editing_resize_handle_at(right_screen));
+        assert!(matches!(core.canvas_cursor(Some(right_screen), false), select::CanvasCursor::Resize(_)));
+        core.dispatch(Event::Text(id.clone(), "hello world wrap test".into()), &editing);
+        let before_rewrap = core.board().unwrap().get(&id).unwrap().clone();
+        let rh = cam.to_screen([before_rewrap.x + before_rewrap.width, before_rewrap.y + before_rewrap.height / 2.]);
+        core.dispatch(Event::PointerDown(pointer(rh)), &editing);
+        core.dispatch(Event::PointerMove(pointer([rh[0] - 80., rh[1]])), &editing);
+        core.dispatch(Event::PointerUp(pointer([rh[0] - 80., rh[1]])), &editing);
+        assert!(core.editing_text, "handle resize must not exit note editing");
+        let after_rewrap = core.board().unwrap().get(&id).unwrap().clone();
+        assert_eq!(after_rewrap.text_scale, before_rewrap.text_scale);
+        assert!(after_rewrap.text_box.is_some());
+        assert!(after_rewrap.height > before_rewrap.height);
+
+        // 4. Selected (not editing) corner drag scales uniformly (text_scale grows, keeps ratio).
+        core.dispatch(Event::TextEnd, &editing);
+        assert!(!core.editing_text);
+        let before_scale = core.board().unwrap().get(&id).unwrap().clone();
+        let br = cam.to_screen([before_scale.x + before_scale.width, before_scale.y + before_scale.height]);
+        let idle = core.ui_state(false, false);
+        core.dispatch(Event::PointerDown(pointer(br)), &idle);
+        core.dispatch(Event::PointerMove(pointer([br[0] + before_scale.width, br[1] + before_scale.height])), &idle);
+        core.dispatch(Event::PointerUp(pointer([br[0] + before_scale.width, br[1] + before_scale.height])), &idle);
+        let after_scale = core.board().unwrap().get(&id).unwrap().clone();
+        assert!((after_scale.text_scale - before_scale.text_scale * 2.).abs() < 1e-4);
+        assert!(
+            ((after_scale.width / after_scale.height) - (before_scale.width / before_scale.height)).abs() < 1e-4
+        );
+
+        // 5. Right-click canvas Note ("ctx:add:text") uses the same Comfortable auto-size draft path.
+        core.dispatch(Event::Ui(ui::Panel::ContextMenu, "ctx:open:320,240".into(), ui::Value::Click), &idle);
+        let fx = core.dispatch(
+            Event::Ui(ui::Panel::ContextMenu, "ctx:add:text".into(), ui::Value::Click),
+            &idle,
+        );
+        assert!(fx.iter().any(|e| matches!(e, Effect::BeginEdit(_))));
+        let ctx_id = core.selection[0].clone();
+        let ctx_note = core.board().unwrap().get(&ctx_id).unwrap();
+        assert_eq!(ctx_note.text_box, None);
+        assert!(!ctx_note.compact);
+        assert!(ctx_note.text.is_empty());
     }
 
     #[test]

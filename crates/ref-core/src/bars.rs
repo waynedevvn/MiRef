@@ -1,8 +1,9 @@
-//! One mechanism for every floating bar: a "Drag to move" grip on the left edge, the moved place
-//! remembered per bar kind (per session), clamped inside the window and reset by a double-click.
+//! The movable floating bar (Tool Options, attached to no selection): a "Drag to move" grip on the
+//! left edge, the moved place remembered (per session), clamped inside the window and reset by a
+//! double-click.
 //!
-//! A bar that follows its item (the Selection Bar) keeps following until the user moves it; after
-//! that it stays where the user put it until the grip is double-clicked. The overlay HUD lives in
+//! A bar that follows a selection (text/note, group, item bars) has no grip and is never moved by
+//! the user; it only follows its selection. The overlay HUD lives in
 //! its own OS window: its grip (`overlay:drag`) drags that window instead, so it only shares the
 //! grip look and tooltip ([`grip`]).
 use crate::i18n::tr;
@@ -18,7 +19,8 @@ pub const GRIP_ID: &str = "sel:bar-grip";
 pub enum BarKind {
     /// Top-centred options bar of the active draw / shape / text tool (nothing selected).
     ToolOptions,
-    /// Toolbar of the selected item or group (text, shape, media, table, crop, ...).
+    /// Toolbar of the selected item or group on the web (`!canvas_first`): movable there. Desktop
+    /// selection bars only follow their selection and have no grip.
     Selection,
 }
 
@@ -65,9 +67,16 @@ pub fn place(core: &Core, kind: BarKind, default: [f32; 2], size: [f32; 2], boun
     core.bar_places.get(kind).map_or(default, |at| clamp(at, size, bounds))
 }
 
-/// The bar kind the selection panel currently shows.
-pub fn selection_panel_kind(core: &Core) -> BarKind {
-    if core.selection.is_empty() { BarKind::ToolOptions } else { BarKind::Selection }
+/// The movable bar the selection panel currently shows: only the Tool Options bar (nothing selected).
+/// A bar that follows a selection has no grip and cannot be moved, so it has no kind (`None`).
+pub fn selection_panel_kind(core: &Core) -> Option<BarKind> {
+    if core.selection.is_empty() {
+        Some(BarKind::ToolOptions)
+    } else if core.caps.canvas_first {
+        None
+    } else {
+        Some(BarKind::Selection)
+    }
 }
 
 impl Core {

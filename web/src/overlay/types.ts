@@ -76,6 +76,10 @@ export interface CaretPart {
   collapsed: boolean;
   /** Clockwise rotation in radians about the rect centre (absent = 0); `rect` stays the upright box. */
   angle?: number;
+  /** Distance of the baseline below the top of `rect` (pivot of `slant`). */
+  baseline?: number;
+  /** Rightward lean in radians about the baseline for italic runs (absent = 0). */
+  slant?: number;
 }
 
 export type OverlayPart = RectPart | LinePart | LabelPart | CursorPart | CaretPart;

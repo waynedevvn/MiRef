@@ -170,6 +170,8 @@ pub enum Edit {
     Highlight(Option<String>),
     /// Reset text formatting to the base run.
     ResetStyle,
+    /// Set PureRef note style (`false` = Comfortable, `true` = Compact).
+    NoteStyle(bool),
     /// Change a selected colour target.
     Color(ColorTarget, String),
     /// Recompute table dimensions.
@@ -315,6 +317,7 @@ pub fn is_compatible(item: &Node, edit: &Edit) -> bool {
         ),
         Edit::Name(_) | Edit::Link(_) | Edit::FreeRatio(_) | Edit::Grayscale(_) | Edit::Locked(_) => true,
         Edit::ImageAdjust(_) => matches!(item.kind, Kind::Image | Kind::Gif | Kind::Video),
+        Edit::NoteStyle(_) => matches!(item.kind, Kind::Note | Kind::Text),
     }
 }
 
@@ -340,11 +343,41 @@ pub fn apply(item: &mut Node, edit: &Edit) {
         Edit::Strike(value) => map_runs(item, |run| run.strike = *value),
         Edit::Highlight(value) => map_runs(item, |run| run.highlight = value.clone()),
         Edit::ResetStyle => {
+            let pad = if matches!(item.kind, Kind::Note | Kind::Text) {
+                text::style_padding(item.compact)
+            } else {
+                [12., 12.]
+            };
+            let paras = if matches!(item.kind, Kind::Note | Kind::Text) && !item.compact {
+                vec![TextPara { align: 1, top: 0., bottom: 0., indent: 0., line_height: 0. }]
+            } else {
+                Vec::new()
+            };
             item.text_format = Some(TextFormat {
                 runs: vec![text::base_run(item)],
-                paras: Vec::new(),
-                padding: [12., 12.],
+                paras,
+                padding: pad,
             });
+        }
+        Edit::NoteStyle(compact) => {
+            item.compact = *compact;
+            let pad = text::style_padding(*compact);
+            let format = ensure_format(item);
+            format.padding = pad;
+            let (from_align, to_align) = if *compact { (1, 0) } else { (0, 1) };
+            if format.paras.is_empty() {
+                format.paras.push(TextPara {
+                    align: to_align,
+                    top: 0.,
+                    bottom: 0.,
+                    indent: 0.,
+                    line_height: 0.,
+                });
+            } else if format.paras.iter().all(|para| para.align == from_align) {
+                for para in &mut format.paras {
+                    para.align = to_align;
+                }
+            }
         }
         Edit::Color(target, color) => apply_color_target(item, *target, color.clone()),
         Edit::SyncTableSize => sync_table_size(item),
@@ -628,11 +661,12 @@ pub fn set_font_size(item: &mut Node, next: f64) {
 }
 
 pub(crate) fn ensure_format(item: &mut Node) -> &mut TextFormat {
+    let fallback_pad = text::padding(item);
     let base = text::base_run(item);
     let format = item.text_format.get_or_insert_with(|| TextFormat {
         runs: vec![base.clone()],
         paras: Vec::new(),
-        padding: [12., 12.],
+        padding: fallback_pad,
     });
     if format.runs.is_empty() {
         format.runs.push(base);

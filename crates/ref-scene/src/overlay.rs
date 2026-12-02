@@ -142,7 +142,19 @@ pub enum Part {
         /// Clockwise rotation in radians about the rect centre (caret of a rotated item).
         #[serde(skip_serializing_if = "is_zero")]
         angle: f32,
+        /// Distance of the baseline below the top of `rect` (the pivot of `slant`).
+        #[serde(skip_serializing_if = "is_zero")]
+        baseline: f32,
+        /// Rightward lean in radians about the baseline (italic runs); `rect` stays the upright box.
+        #[serde(skip_serializing_if = "is_zero")]
+        slant: f32,
     },
+}
+
+/// CSS colour of a run's stored `#rrggbb[aa]` text colour, forced opaque (the caret never fades).
+pub fn caret_css_color(raw: &str) -> Option<String> {
+    let (rgb, _) = ref_core::color::parse_hex_alpha(raw)?;
+    Some(css_color(ref_core::color::rgb_u32(rgb)))
 }
 
 fn is_zero(v: &f32) -> bool {
@@ -439,7 +451,8 @@ pub fn overlay_with(
 
     // 5. Text selection highlights and caret.
     let mut has_text_edit = false;
-    if let Some(caret) = core.edit_caret() {
+    if let Some(shape) = core.edit_caret_shape() {
+        let caret = shape.rect;
         has_text_edit = true;
         let mut text_angle = 0.0f32;
         if let Some(board) = core.board()
@@ -469,9 +482,11 @@ pub fn overlay_with(
         parts.push(Part::Caret {
             key: "caret".into(),
             rect: caret.map(|v| v as f32),
-            color: resolve(theme::INK),
+            color: caret_css_color(&shape.color).unwrap_or_else(|| resolve(theme::INK)),
             collapsed: core.text_selection().as_ref().is_none_or(|r| r.is_empty()),
             angle: text_angle,
+            baseline: shape.baseline as f32,
+            slant: shape.slant as f32,
         });
     }
 

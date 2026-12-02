@@ -28,6 +28,8 @@ pub struct Block<'a> {
     pub padding: [f64; 2],
     /// Fixed box size. Without it the box follows the text.
     pub size: Option<[f64; 2]>,
+    /// Vertically centre text within a fixed box taller than the laid-out content.
+    pub center_y: bool,
 }
 
 pub struct Piece {
@@ -176,6 +178,8 @@ struct Flow<'a> {
     block: &'a Block<'a>,
     pieces: Vec<Piece>,
     lines: Vec<Line>,
+    /// Per-line alignment metadata `(align, indent - lead)` used when `block.size` is `None`.
+    line_aligns: Vec<(u8, f64)>,
     y: f64,
     previous: f64,
     widest: f64,
@@ -315,12 +319,22 @@ impl Flow<'_> {
             spans: row.iter().map(|a| a.1).collect(),
         });
         self.widest = self.widest.max(line_width + indent - lead + 2. * block.padding[0]);
+        self.line_aligns.push((align, indent - lead));
         self.y += height;
     }
 }
 
 pub fn layout(block: &Block) -> Laid {
-    let mut flow = Flow { block, pieces: Vec::new(), lines: Vec::new(), y: block.padding[1], previous: 0., widest: 0., paragraph: 0 };
+    let mut flow = Flow {
+        block,
+        pieces: Vec::new(),
+        lines: Vec::new(),
+        line_aligns: Vec::new(),
+        y: block.padding[1],
+        previous: 0.,
+        widest: 0.,
+        paragraph: 0,
+    };
     let (mut span, mut left, mut atoms) = (0, block.spans.first().map_or(0, |s| i64::from(s.len)), Vec::new());
     let mut para_start = 0;
     let mut total_chars = 0;
@@ -341,9 +355,48 @@ pub fn layout(block: &Block) -> Laid {
     }
     flow.paragraph(&atoms, para_start);
     let bottom = flow.y + flow.previous + block.padding[1];
+    let width = block.size.map_or(flow.widest, |s| s[0]).max(1.);
+    let height = bottom.max(block.size.map_or(0., |s| s[1])).max(1.);
+    if block.size.is_none() {
+        let mut piece_dx = vec![0.0; flow.lines.len()];
+        let mut any_dx = false;
+        for (idx, (line, &(align, indent_lead))) in flow.lines.iter_mut().zip(&flow.line_aligns).enumerate() {
+            let avail = (flow.widest - 2. * block.padding[0] - indent_lead).max(line.width);
+            let dx = match align {
+                1 => (avail - line.width) * 0.5,
+                2 => avail - line.width,
+                _ => 0.,
+            };
+            if dx > 0. {
+                any_dx = true;
+                piece_dx[idx] = dx;
+                line.x += dx;
+                for cx in &mut line.char_x {
+                    *cx += dx;
+                }
+            }
+        }
+        if any_dx {
+            for piece in &mut flow.pieces {
+                piece.x += piece_dx[piece.line];
+            }
+        }
+    }
+    if block.center_y && height > bottom {
+        let dy = (height - bottom) * 0.5;
+        for piece in &mut flow.pieces {
+            piece.y += dy;
+            piece.baseline += dy;
+        }
+        for line in &mut flow.lines {
+            line.y += dy;
+            line.baseline += dy;
+            line.caret_y += dy;
+        }
+    }
     Laid {
-        width: block.size.map_or(flow.widest, |s| s[0]).max(1.),
-        height: bottom.max(block.size.map_or(0., |s| s[1])).max(1.),
+        width,
+        height,
         pieces: flow.pieces,
         lines: flow.lines,
         total_chars,

@@ -284,9 +284,9 @@ impl TransformTarget {
         }
     }
 
-    fn resize(&self, handle: Handle, start: [f64; 2], end: [f64; 2], shift: bool, zoom: f64) -> Vec<Node> {
+    fn resize(&self, handle: Handle, start: [f64; 2], end: [f64; 2], shift: bool, zoom: f64, canvas_first: bool, editing_text: bool) -> Vec<Node> {
         match self {
-            Self::Item(item) => vec![resize::resize(item, handle, start, end, shift)],
+            Self::Item(item) => vec![resize::resize_for(item, handle, start, end, shift, canvas_first, editing_text)],
             Self::Group { frame, members } => resize::resize_group_at_zoom(frame, members, handle, start, end, zoom),
         }
     }
@@ -854,7 +854,20 @@ impl Gesture {
                             return Vec::new();
                         }
                     }
-                } else if !ctx.editing_text {
+                } else if ctx.editing_text {
+                    if matches!(item.kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse) {
+                        let metrics = select::handle_metrics(ctx.coarse);
+                        if let Some(handle) = select::handle_at_with_band(item, &ctx.camera, p.at, metrics, p.clicks < 2) {
+                            self.state = State::Resize {
+                                target: TransformTarget::Item(item.clone()),
+                                handle,
+                                start: world,
+                                had_preview: false,
+                            };
+                            return Vec::new();
+                        }
+                    }
+                } else {
                     let metrics = select::handle_metrics(ctx.coarse);
                     if let Some(end) = select::connector_end_at(item, &ctx.camera, p.at, metrics) {
                         let fixed_id = match end {
@@ -931,13 +944,15 @@ impl Gesture {
             let selected: Vec<&Node> = ctx.items.iter().copied().filter(|item| sel_ids.contains(item.id.as_str())).collect();
             if let Some((frame, members)) = multi_scale(&selected, ctx.unshown_group_members) {
                 let metrics = select::handle_metrics(ctx.coarse);
-                if let Some(handle) = select::handle_at_with_band(&frame, &ctx.camera, p.at, metrics, p.clicks < 2) {
+                let handle = select::handle_at_with_band(&frame, &ctx.camera, p.at, metrics, p.clicks < 2);
+                let edge = select::rotate_zone_at_with(&frame, &ctx.camera, p.at, metrics);
+                if handle.is_some() || edge.is_some() {
                     let members = members.into_iter().cloned().collect();
-                    self.state = State::Resize {
-                        target: TransformTarget::Group { frame, members },
-                        handle,
-                        start: world,
-                        had_preview: false,
+                    let target = TransformTarget::Group { frame, members };
+                    self.state = match (handle, edge) {
+                        (Some(handle), _) => State::Resize { target, handle, start: world, had_preview: false },
+                        (None, Some(edge)) => rotate_state(target, edge, world, p.at),
+                        _ => unreachable!(),
                     };
                     return Vec::new();
                 }
@@ -1270,7 +1285,7 @@ impl Gesture {
                     return Vec::new();
                 }
                 *had_preview = true;
-                vec![Outcome::Preview(target.resize(*handle, *start, world, p.shift, ctx.camera.zoom))]
+                vec![Outcome::Preview(target.resize(*handle, *start, world, p.shift, ctx.camera.zoom, ctx.canvas_first, ctx.editing_text))]
             }
             State::ParamHandle { original, kind, start, had_preview } => {
                 if world == *start && !*had_preview {
@@ -1505,7 +1520,7 @@ impl Gesture {
                 if world == start {
                     return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
                 }
-                let next = target.resize(handle, start, world, p.shift, ctx.camera.zoom);
+                let next = target.resize(handle, start, world, p.shift, ctx.camera.zoom, ctx.canvas_first, ctx.editing_text);
                 if next == target.originals() {
                     return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
                 }
@@ -1911,10 +1926,10 @@ impl Gesture {
 
     /// Whether the active resize drag re-wraps a note or text (single-item resize without keeping
     /// its ratio); Shift-resized text and group resizes scale their type instead.
-    pub(crate) fn is_rewrap_resize(&self, shift: bool) -> bool {
+    pub(crate) fn is_rewrap_resize(&self, shift: bool, canvas_first: bool, editing_text: bool) -> bool {
         match &self.state {
             State::Resize { target: TransformTarget::Item(item), .. } => {
-                crate::resize::rewraps_text(item, shift)
+                crate::resize::rewraps_text_for(item, shift, canvas_first, editing_text)
             }
             _ => false,
         }

@@ -418,7 +418,8 @@ pub fn build(core: &Core) -> Option<Node> {
                 sub_rows.insert(0, item("menu:back", &tr("Back"), Some("chevron-left.svg"), None, false, false, false));
             }
             if !sub_rows.is_empty() {
-                children.push(Node::with("menu:submenu", Widget::Menu, super::context::without_icons(sub_rows)));
+                let sub_rows = if core.caps.canvas_first { super::context::without_icons(sub_rows) } else { sub_rows };
+                children.push(Node::with("menu:submenu", Widget::Menu, sub_rows));
             }
         }
     }

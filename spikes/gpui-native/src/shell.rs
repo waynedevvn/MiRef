@@ -170,7 +170,7 @@ fn menu_surface(id: &'static str, width: f32) -> Stateful<Div> {
         .max_h(px(theme::DIALOG_MAX_H))
         .overflow_y_scroll()
         .p(px(theme::SPACE_5))
-        .rounded(px(theme::R_MD))
+        .rounded(px(theme::MENU_R))
         .bg(col(theme::MENU_BG))
         .border_1()
         .border_color(col(theme::LINE_STRONG))
@@ -244,7 +244,7 @@ fn panel_surface(id: &'static str, width: f32) -> Stateful<Div> {
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
 }
 
-fn menu_dismiss_backdrop(id: &'static str, cx: &mut Context<Studio>) -> AnyElement {
+pub(crate) fn menu_dismiss_backdrop(id: &'static str, cx: &mut Context<Studio>) -> AnyElement {
     div()
         .id(id)
         .absolute()

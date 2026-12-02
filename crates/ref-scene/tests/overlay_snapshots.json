@@ -549,12 +549,13 @@
         "key": "caret",
         "rect": [
           144.97803,
-          574.99,
+          575.55457,
           1.5,
-          16.79
+          15.660889
         ],
-        "color": "#dfd7cb",
-        "collapsed": true
+        "color": "#3d3320",
+        "collapsed": true,
+        "baseline": 12.291748
       }
     ]
   },
@@ -589,12 +590,13 @@
         "key": "caret",
         "rect": [
           226.67407,
-          558.2,
+          558.7645,
           1.5,
-          16.79
+          15.660889
         ],
-        "color": "#dfd7cb",
-        "collapsed": false
+        "color": "#3d3320",
+        "collapsed": false,
+        "baseline": 12.291748
       }
     ]
   },
@@ -602,12 +604,12 @@
     "cursor": "default",
     "selectionBox": [
       90.718216,
-      570.537,
+      571.30096,
       527.9386,
       380.04144
     ],
     "topLabelLift": 0.0,
-    "selectionEditKey": "\"note-1\":Camera { x: 0.0, y: -120.84851996878922, zoom: 1.0, flip_x: false }:Item { origin: [87.5, 816.25, 30.0], box_size: Some([342.0, 83.4]), text_scale: 1.5625 }",
+    "selectionEditKey": "\"note-1\":Camera { x: 0.0, y: -120.08458317671341, zoom: 1.0, flip_x: false }:Item { origin: [87.5, 816.25, 30.0], box_size: Some([342.0, 83.4]), text_scale: 1.5625 }",
     "contextMenuAt": null,
     "parts": [
       {
@@ -615,7 +617,7 @@
         "key": "text-sel-0",
         "rect": [
           239.72221,
-          720.7117,
+          721.4756,
           121.7453,
           26.234375
         ],
@@ -630,13 +632,14 @@
         "key": "caret",
         "rect": [
           352.56213,
-          751.148,
+          752.79407,
           1.5,
-          26.234375
+          24.470139
         ],
-        "color": "#dfd7cb",
+        "color": "#3d3320",
         "collapsed": false,
-        "angle": 0.5235988
+        "angle": 0.5235988,
+        "baseline": 19.205856
       }
     ]
   },

@@ -1327,5 +1327,8 @@
   "Hierarchy": "Hiérarchie",
   "Mode": "Mode",
   "New scene": "Nouvelle scène",
-  "Normalize": "Normaliser"
+  "Normalize": "Normaliser",
+  "Padding": "Marge interne",
+  "Comfortable": "Confortable",
+  "Compact": "Compact"
 }
