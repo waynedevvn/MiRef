@@ -679,7 +679,8 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
                 ShortcutEntry { label: "Resize to selection", keys: &[K("⇧⌘R")] },
                 ShortcutEntry { label: "Theme presets (1–7)", keys: &[K("⌥1"), S("–"), K("⌥7")] },
                 ShortcutEntry { label: "App opacity − / +", keys: &[K("⇧⌘−"), S("/"), K("⇧⌘+")] },
-                ShortcutEntry { label: "Help / shortcuts", keys: &[K("⌃H"), S("/"), K("?")] },
+                ShortcutEntry { label: "Help overlay", keys: &[K("⌃H")] },
+                ShortcutEntry { label: "Shortcuts sheet", keys: &[K("?"), S("/"), K("F1")] },
                 ShortcutEntry { label: crate::i18n::tr_key("Close top layer / deselect"), keys: &[K("Esc")] },
                 ShortcutEntry { label: tr_key("Next tab"), keys: &[K("⌃Tab"), S("/"), K("⌃PgDn")] },
                 ShortcutEntry { label: tr_key("Previous tab"), keys: &[K("⌃⇧Tab"), S("/"), K("⌃PgUp")] },
@@ -839,7 +840,8 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
                 ShortcutEntry { label: "Resize to selection", keys: &[K("Ctrl+Shift+R")] },
                 ShortcutEntry { label: "Theme presets (1–7)", keys: &[K("Alt+1"), S("–"), K("Alt+7")] },
                 ShortcutEntry { label: "App opacity - / +", keys: &[K("Ctrl+Shift+-"), S("/"), K("Ctrl+Shift++")] },
-                ShortcutEntry { label: "Help / shortcuts", keys: &[K("Ctrl+H"), S("/"), K("?")] },
+                ShortcutEntry { label: "Help overlay", keys: &[K("Ctrl+H")] },
+                ShortcutEntry { label: "Shortcuts sheet", keys: &[K("?"), S("/"), K("F1")] },
                 ShortcutEntry { label: crate::i18n::tr_key("Close top layer / deselect"), keys: &[K("Esc")] },
             ],
         },
@@ -1401,7 +1403,9 @@ mod tests {
             }
             // PureRef Help is Control+H on both platforms, not Cmd+H on macOS.
             let ctrl_h = Chord { key: "h".into(), cmd: false, ctrl: true, alt: false, shift: false };
-            assert_eq!(resolve_for(&ctrl_h, &state, platform), Some(Action::OpenShortcuts), "{platform:?}");
+            assert_eq!(resolve_for(&ctrl_h, &state, platform), Some(Action::OpenHelpOverlay), "{platform:?}");
+            let question = parse_for("?", platform).unwrap();
+            assert_eq!(resolve_for(&question, &state, platform), Some(Action::OpenShortcuts), "{platform:?}");
             // Draw mode shortcuts (including Ctrl+T / Cmd+T Pen color).
             let pen_color = parse_for("mod+t", platform).unwrap();
             assert_eq!(resolve_for(&pen_color, &draw_state, platform), Some(Action::PenColor), "{platform:?}");

@@ -1554,5 +1554,13 @@
   "{count} images found on {host}": "{host}에서 이미지 {count}개를 찾았습니다",
   "{count} images were converted to PNG in the PureRef 1.x copy. The originals on this board are unchanged.": "이미지 {count}개가 PureRef 1.x 사본에서 PNG로 변환되었습니다. 이 보드의 원본은 변경되지 않습니다.",
   "{count} items are simplified in the PureRef file (tables, connectors, shapes, stickers, shaped crops, colour adjustments).": "항목 {count}개가 PureRef 파일에서 단순화됩니다 (표, 커넥터, 도형, 스티커, 도형 자르기, 색상 보정).",
-  "{count} missing": "{count}개 누락"
+  "{count} missing": "{count}개 누락",
+  "Auto optimize imported images": "가져온 이미지 자동 최적화",
+  "Imported images are resized or converted when they are added. The original file is not kept in the board.": "가져온 이미지는 추가될 때 크기가 조정되거나 변환됩니다. 원본 파일은 보드에 보관되지 않습니다.",
+  "Optimize: longest side (px)": "최적화: 긴 변 (px)",
+  "Optimize: format": "최적화: 형식",
+  "Optimize: JPG quality": "최적화: JPG 품질",
+  "Keep": "유지",
+  "JPG": "JPG",
+  "PNG": "PNG"
 }

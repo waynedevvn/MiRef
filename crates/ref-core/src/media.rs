@@ -803,6 +803,12 @@ pub fn prune(core: &mut Core) -> Vec<Effect> {
     effects
 }
 
+/// Whether a fetch `purpose` is a plain URL import (not a PureRef clipboard download), so the opt-in
+/// auto-optimize rules apply to its bytes.
+pub fn fetch_imports_media(purpose: &str) -> bool {
+    purpose.starts_with("media-url:") && !purpose.starts_with(PUREREF_FETCH_PREFIX)
+}
+
 /// Start a replace-media pick flow (`PickFile { purpose: "replace", .. }`) for unlocked selected media.
 pub fn start_replace(core: &mut Core) -> Vec<Effect> {
     if sync::read_only(core) {
@@ -1957,6 +1963,11 @@ fn place_fetched_media(
     library::validate_media_size_with_limit(bytes.len() as u64, max_bytes).map_err(anyhow::Error::msg)?;
     ensure!(library::is_supported_media_mime(mime), "{}", download_error(url, None));
     let label = if !name.trim().is_empty() { name.trim().to_owned() } else { url_filename(url) };
+    let optimized = library::AutoOptimize::from_core(core).and_then(|opts| library::optimize_import(&label, &bytes, &opts));
+    let (label, bytes) = match optimized {
+        Some(done) => done,
+        None => (label, bytes),
+    };
     let asset = library::store_blob(core, &label, &bytes)?;
     Ok(place_asset_media(core, url, &label, asset, hint, target, batch))
 }

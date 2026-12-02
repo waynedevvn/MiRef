@@ -104,6 +104,16 @@ mod tests {
     }
 
     #[test]
+    fn the_action_toggles_the_overlay() {
+        let mut core = Core::new(Box::new(Memory::default()), 1);
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Run(Action::OpenHelpOverlay), &state);
+        assert_eq!(core.dialog, Some(Panel::HelpOverlay));
+        core.dispatch(Event::Run(Action::OpenHelpOverlay), &state);
+        assert!(core.dialog.is_none());
+    }
+
+    #[test]
     fn a_dialog_that_builds_nothing_is_not_left_open() {
         let mut core = Core::new(Box::new(Memory::default()), 1);
         core.modes.focus = true;

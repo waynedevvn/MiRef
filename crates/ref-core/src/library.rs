@@ -2895,7 +2895,12 @@ pub fn file(core: &mut Core, purpose: &str, name: &str, bytes: Vec<u8>) -> Vec<E
         } else {
             Vec::new()
         };
-        let asset = store_blob(core, name, &bytes)?;
+        let optimized = AutoOptimize::from_core(core).and_then(|opts| optimize_import(name, &bytes, &opts));
+        let (name, bytes) = match &optimized {
+            Some((n, b)) => (n.as_str(), b.as_slice()),
+            None => (name, bytes.as_slice()),
+        };
+        let asset = store_blob(core, name, bytes)?;
         let kind = asset.kind();
         let existing_dup = crate::dedup::find_existing_match(
             core,
@@ -6695,6 +6700,82 @@ fn with_ext(name: &str, ext: &str) -> String {
     format!("{}.{ext}", if stem.trim().is_empty() { "image" } else { stem })
 }
 
+/// The opt-in "Auto optimize imported images" rules (`autoOptimize*` settings). Copyable, so a shell can
+/// hand it to its media-prep worker thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoOptimize {
+    /// Longest side in pixels; larger images are scaled down to it (never up).
+    pub max_side: u32,
+    /// Target format; `Original` keeps each image's own format.
+    pub format: crate::export::FileFormat,
+    /// JPEG quality `50..=100`.
+    pub jpg_quality: u8,
+}
+
+impl AutoOptimize {
+    /// The rules when `autoOptimizeImages` is on, else `None` (imports keep the original bytes).
+    pub fn from_core(core: &Core) -> Option<Self> {
+        use crate::export::{FileFormat, setting_bool, setting_int};
+        if !setting_bool(core, "autoOptimizeImages", false) {
+            return None;
+        }
+        let format = match core.settings.get("autoOptimizeFormat") {
+            Some(crate::settings::Value::Text(f)) if f == "jpg" => FileFormat::Jpg,
+            Some(crate::settings::Value::Text(f)) if f == "png" => FileFormat::Png,
+            _ => FileFormat::Original,
+        };
+        Some(Self {
+            max_side: setting_int(core, "autoOptimizeMaxSize", 4096).clamp(256, 16384) as u32,
+            format,
+            jpg_quality: setting_int(core, "autoOptimizeJpgQuality", 90).clamp(50, 100) as u8,
+        })
+    }
+}
+
+/// Resize / convert imported image bytes by `opts`, reusing the Manage images codecs. Returns the new
+/// `(file name, bytes)`, or `None` when the image stays as it is: animated, video, not decodable, already
+/// within the max size and in the target format.
+#[cfg(feature = "cpu-export")]
+pub fn optimize_import(name: &str, bytes: &[u8], opts: &AutoOptimize) -> Option<(String, Vec<u8>)> {
+    use crate::export::{FileFormat, decode_upright_rgba, encode_as_quality};
+    let mime = sniff_mime_and_dims(bytes).0;
+    if !is_supported_image_mime(&mime) || mime == "image/gif" || is_animated(&mime, bytes) {
+        return None;
+    }
+    let own = match mime.as_str() {
+        "image/jpeg" => FileFormat::Jpg,
+        "image/bmp" => FileFormat::Bmp,
+        _ => FileFormat::Png,
+    };
+    let convert = match opts.format {
+        FileFormat::Original => false,
+        f => f.mime() != Some(mime.as_str()),
+    };
+    let image = decode_upright_rgba(bytes).ok()?;
+    let longest = image.width().max(image.height());
+    let resize = longest > opts.max_side;
+    if !resize && !convert {
+        return None;
+    }
+    let image = if resize {
+        let f = f64::from(opts.max_side) / f64::from(longest);
+        let w = ((f64::from(image.width()) * f).round() as u32).max(1);
+        let h = ((f64::from(image.height()) * f).round() as u32).max(1);
+        image::imageops::resize(&image, w, h, image::imageops::FilterType::Lanczos3)
+    } else {
+        image
+    };
+    let target = if convert { opts.format } else { own };
+    let out = encode_as_quality(&image, target, opts.jpg_quality).ok()?;
+    Some((with_ext(name, target.ext().unwrap_or("png")), out))
+}
+
+/// Without the CPU codecs (wasm) nothing is optimized.
+#[cfg(not(feature = "cpu-export"))]
+pub fn optimize_import(_name: &str, _bytes: &[u8], _opts: &AutoOptimize) -> Option<(String, Vec<u8>)> {
+    None
+}
+
 /// Compute a Manage images change for the image items `ids` without touching the board.
 #[cfg(feature = "cpu-export")]
 pub fn plan_manage(core: &Core, op: ManageOp, ids: &[String]) -> Result<ManagePlan> {
@@ -6971,6 +7052,67 @@ mod v2_tests {
         let plan = plan_manage(&core, ManageOp::Convert(FileFormat::Jpg), &[id.clone()]).unwrap();
         assert_eq!(plan.changes[0].1, "photo.jpg");
         assert_eq!(sniff_mime_and_dims(&plan.changes[0].2).0, "image/jpeg");
+    }
+
+    fn encoded(w: u32, h: u32, format: image::ImageFormat) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([90, 120, 30, 255]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        match format {
+            image::ImageFormat::Jpeg => image::DynamicImage::ImageRgba8(img).to_rgb8().write_to(&mut out, format).unwrap(),
+            _ => img.write_to(&mut out, format).unwrap(),
+        }
+        out.into_inner()
+    }
+
+    #[test]
+    fn auto_optimize_resizes_converts_and_leaves_the_rest() {
+        let opts = |max_side, format| AutoOptimize { max_side, format, jpg_quality: 80 };
+        let big = png(400, 200, [10, 20, 30, 255]);
+        let small_jpg = encoded(40, 20, image::ImageFormat::Jpeg);
+        let gif = encoded(400, 200, image::ImageFormat::Gif);
+        let dims = |b: &[u8]| sniff_mime_and_dims(b);
+
+        let (name, out) = optimize_import("big.png", &big, &opts(256, FileFormat::Original)).unwrap();
+        assert_eq!((name.as_str(), dims(&out)), ("big.png", ("image/png".into(), 256.0, 128.0)));
+        let (name, out) = optimize_import("big.png", &big, &opts(256, FileFormat::Jpg)).unwrap();
+        assert_eq!((name.as_str(), dims(&out)), ("big.jpg", ("image/jpeg".into(), 256.0, 128.0)));
+        // Within the limit and already in the target format: untouched. Never upscaled.
+        assert!(optimize_import("a.png", &png(40, 20, [1, 2, 3, 255]), &opts(256, FileFormat::Png)).is_none());
+        assert!(optimize_import("a.jpg", &small_jpg, &opts(256, FileFormat::Original)).is_none());
+        assert!(optimize_import("a.jpg", &small_jpg, &opts(256, FileFormat::Jpg)).is_none());
+        // Only a format difference converts a small image, without changing its size.
+        let (_, out) = optimize_import("a.jpg", &small_jpg, &opts(256, FileFormat::Png)).unwrap();
+        assert_eq!(dims(&out), ("image/png".into(), 40.0, 20.0));
+        // GIFs are never touched, even when oversized or a different format is requested.
+        assert!(optimize_import("a.gif", &gif, &opts(256, FileFormat::Jpg)).is_none());
+    }
+
+    #[test]
+    fn auto_optimize_applies_to_file_imports_only_when_enabled() {
+        let big = png(400, 200, [10, 20, 30, 255]);
+        let seed = png(4, 4, [1, 2, 3, 255]);
+        let import = |on: bool| {
+            let (mut core, _, _) = with_image(seed.clone());
+            assert!(AutoOptimize::from_core(&core).is_none(), "default off");
+            if on {
+                for (k, v) in [
+                    ("autoOptimizeImages", crate::settings::Value::Bool(true)),
+                    ("autoOptimizeMaxSize", crate::settings::Value::Int(256)),
+                    ("autoOptimizeFormat", crate::settings::Value::Text("jpg".into())),
+                    ("autoOptimizeJpgQuality", crate::settings::Value::Int(70)),
+                ] {
+                    core.settings.set(k, v).unwrap();
+                }
+                let o = AutoOptimize::from_core(&core).unwrap();
+                assert_eq!((o.max_side, o.format, o.jpg_quality), (256, FileFormat::Jpg, 70));
+            }
+            core.dispatch(Event::File { purpose: "add-media".into(), name: "big.png".into(), bytes: big.clone() }, &Default::default());
+            let seed_hash = blake3::hash(&seed).to_hex().to_string();
+            let hash = core.board().unwrap().items().iter().filter_map(|n| n.asset.clone()).find(|h| *h != seed_hash).unwrap();
+            blob(&core, &hash).unwrap()
+        };
+        assert_eq!(import(false), big, "off: bytes identical");
+        assert_eq!(sniff_mime_and_dims(&import(true)), ("image/jpeg".into(), 256.0, 128.0));
     }
 
     #[test]

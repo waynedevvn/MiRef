@@ -3,6 +3,8 @@ import type { App, PngRender, ShellEffect } from '../api';
 import {
   copyOutput, downloadBlob, downloadFile, downloadFiles, downloadOutputs, type OutputSources, writeRichClipboard,
 } from './clipboard';
+import { extractMediaFrame } from '../canvas/media';
+import { setMediaCpuPct } from '../media/workerPool';
 
 type FsDoc = Document & { webkitFullscreenElement?: Element | null; webkitExitFullscreen?: () => void };
 type FsEl = HTMLElement & { webkitRequestFullscreen?: () => void };
@@ -18,7 +20,7 @@ export interface EffectRunner {
  */
 export function createEffects(
   root: HTMLElement,
-  app: Pick<App, 'key'>,
+  app: Pick<App, 'key'> & Partial<Pick<App, 'framePng'>>,
   onChange: () => void,
   renderPng?: (req: PngRender) => Promise<Blob | null>,
   outputs?: OutputSources,
@@ -126,6 +128,18 @@ export function createEffects(
             break;
           case 'downloadFiles':
             downloadFiles(e.files);
+            break;
+          case 'extractFrame': {
+            // The current GIF/WebP/video frame as a PNG; empty bytes tell the core it failed (it shows the error).
+            const { id, asset, dragOut } = e;
+            const frame = asset ? extractMediaFrame(id, asset).catch(() => null) : Promise.resolve(null);
+            void frame
+              .then((blob) => blob?.arrayBuffer() ?? new ArrayBuffer(0))
+              .then((buf) => { app.framePng?.(id, new Uint8Array(buf), dragOut); onChange(); });
+            break;
+          }
+          case 'configurePerf':
+            setMediaCpuPct(e.cpuPct);
             break;
           case 'fullscreen':
             fullscreen(e.on);

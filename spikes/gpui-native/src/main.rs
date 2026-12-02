@@ -491,6 +491,14 @@ impl Studio {
             .duration_since(UNIX_EPOCH)
             .map_or(1, |d| d.as_nanos() as u64);
         let mut core = ref_core::Core::new(Box::new(store), seed);
+        // Drop-in `lang/*.json` packs; bad files become one notice, never a crash.
+        static LANG_PACKS: std::sync::Once = std::sync::Once::new();
+        LANG_PACKS.call_once(|| {
+            if let Some(message) = portable_ini::register_lang_packs(&portable_ini::lang_dirs(&config_root)) {
+                log_sink::write(&format!("warn: {message}"));
+                core.push_notice(message, "");
+            }
+        });
         ref_core::library::set_session_id(&mut core, session_id.get());
         core.set_platform(ref_core::Platform::current());
         #[cfg(target_os = "macos")]
@@ -1668,6 +1676,7 @@ impl Studio {
             root: self.library_root(),
             // Captured now: panning, or another positioned paste, cannot move these items later.
             target: self.core.drop_target(payload.at, payload.from_paste),
+            optimize: ref_core::library::AutoOptimize::from_core(&self.core),
         };
         let seq = self.session.ordered_drops.submit();
         if let Err((payload, err)) = self.services.prepare_drop(payload, target, seq) {
@@ -1701,6 +1710,7 @@ impl Studio {
             board,
             root: self.library_root(),
             target: self.core.drop_target(None, false),
+            optimize: ref_core::library::AutoOptimize::from_core(&self.core),
         };
         let seq = self.session.ordered_drops.submit();
         if let Err((paths, err)) = self.services.prepare_drop_paths(paths, target, seq) {
@@ -3266,7 +3276,9 @@ impl Studio {
                 }
                 Effect::Fetch { url, purpose } => {
                     let board = self.core.board_id().map(str::to_owned);
-                    self.services.fetch(url, purpose, board);
+                    let optimize = ref_core::library::AutoOptimize::from_core(&self.core)
+                        .filter(|_| ref_core::media::fetch_imports_media(&purpose));
+                    self.services.fetch(url, purpose, board, optimize);
                 }
                 Effect::RenderPng { name, rect, scale, items } => {
                     let Some(frame) = self.png_frame(rect, scale, &items, false) else {

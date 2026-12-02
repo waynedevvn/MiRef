@@ -1554,5 +1554,13 @@
   "{count} images found on {host}": "{host} で {count} 枚の画像が見つかりました",
   "{count} images were converted to PNG in the PureRef 1.x copy. The originals on this board are unchanged.": "{count} 枚の画像が PureRef 1.x 用コピーで PNG に変換されました。このボード上の元の画像は変更されません。",
   "{count} items are simplified in the PureRef file (tables, connectors, shapes, stickers, shaped crops, colour adjustments).": "{count} 件のアイテムが PureRef ファイルで簡略化されます (テーブル、コネクタ、図形、ステッカー、図形クロップ、色調整)。",
-  "{count} missing": "{count} 件が見つかりません"
+  "{count} missing": "{count} 件が見つかりません",
+  "Auto optimize imported images": "インポートした画像を自動最適化",
+  "Imported images are resized or converted when they are added. The original file is not kept in the board.": "インポートした画像は追加時にリサイズまたは変換されます。元のファイルはボードに保存されません。",
+  "Optimize: longest side (px)": "最適化：長辺 (px)",
+  "Optimize: format": "最適化：形式",
+  "Optimize: JPG quality": "最適化：JPG 品質",
+  "Keep": "そのまま",
+  "JPG": "JPG",
+  "PNG": "PNG"
 }

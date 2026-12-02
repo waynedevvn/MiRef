@@ -198,7 +198,34 @@ pub struct ResolvedDrop {
     pub board: Option<String>,
 }
 
+/// Apply the auto-optimize rules to one resolved media entry in place (new bytes, name, hash and header).
+fn optimize_media_entry(
+    file: &mut DropFile,
+    hash: &mut String,
+    mime: &mut String,
+    width: &mut f64,
+    height: &mut f64,
+    opts: &library::AutoOptimize,
+) {
+    if let Some((name, bytes)) = library::optimize_import(&file.name, &file.bytes, opts) {
+        let (m, w, h) = library::probe_or_unknown(&bytes);
+        *hash = blake3::hash(&bytes).to_hex().to_string();
+        (*mime, *width, *height) = (m, w, h);
+        *file = DropFile { name, bytes };
+    }
+}
+
 impl ResolvedDrop {
+    /// Resize / convert the raw media entries by the opt-in auto-optimize rules. A shell runs this on its
+    /// worker thread before [`Self::take_media`]; untouched entries keep their original bytes.
+    pub fn optimize_media(&mut self, opts: &library::AutoOptimize) {
+        for entry in &mut self.entries {
+            if let ResolvedEntry::Media { file, hash, mime, width, height } = entry {
+                optimize_media_entry(file, hash, mime, width, height, opts);
+            }
+        }
+    }
+
     /// Take every raw media file out for off-thread storage, leaving a [`ResolvedEntry::MediaPrimed`]
     /// slot in its place so applying the drop keeps its order. Returns each file with the entry index
     /// it held: a file that cannot be stored is removed from `entries` by that index and reported.
@@ -2434,7 +2461,10 @@ fn apply_resolved_drop(
 
     for entry in entries {
         match entry {
-            ResolvedEntry::Media { file, hash, mime, width, height } => {
+            ResolvedEntry::Media { mut file, mut hash, mut mime, mut width, mut height } => {
+                if let Some(opts) = library::AutoOptimize::from_core(core) {
+                    optimize_media_entry(&mut file, &mut hash, &mut mime, &mut width, &mut height, &opts);
+                }
                 if let Err(msg) = library::validate_media_size_for(core, file.bytes.len() as u64) {
                     effects.push(Effect::Error(msg));
                     continue;

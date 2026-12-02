@@ -12,7 +12,7 @@ pub mod theme_css;
 
 use crate::device::WebDevice;
 use crate::host::{HostPort, ParsedStartOptions};
-use crate::input::{chars_to_utf16, decode_button, decode_mods, decode_pressure, normalize_key, utf16_to_chars};
+use crate::input::{chars_to_utf16, decode_button, decode_mods, decode_pressure, is_pen_eraser, normalize_key, utf16_to_chars};
 use crate::store::{MemStore, StoreState};
 use crate::sync_bridge::{NetAction, ServeScope, SyncBridge};
 use ref_core::action::Action;
@@ -121,6 +121,20 @@ pub enum ShellEffect {
         text: String,
         /// Selection render for the live Pixi renderer; `None` copies text only.
         render: Option<PngRender>,
+    },
+    /// `Effect::ExtractMediaFrame`: read the current frame of a GIF/animated WebP/video item as a PNG and
+    /// answer with `App.framePng(id, bytes, dragOut)`.
+    ExtractFrame {
+        id: String,
+        /// Blob hash of the item's media, so the shell finds the decoded player without reading the document.
+        asset: Option<String>,
+        #[serde(rename = "dragOut")]
+        drag_out: bool,
+    },
+    /// `Effect::ConfigurePerf`: the CPU share (`cpuAllocationPct`) the media worker pool may use.
+    ConfigurePerf {
+        #[serde(rename = "cpuPct")]
+        cpu_pct: u8,
     },
     /// `Effect::CopyImage`: put one PNG on the clipboard, with no MiRef text payload.
     CopyImage { png: Vec<u8> },
@@ -300,6 +314,10 @@ pub struct AppCore {
     /// PureRef "Left MB + key" letter (V/Z/S/C/D), copied into `Pointer::held`.
     held_keys: ref_core::gesture::HeldKeys,
     active_pointer: Option<ActivePointer>,
+    /// Draw mode to restore when the stylus's eraser end lifts (`#163`).
+    eraser_restore: Option<ref_core::tool::DrawMode>,
+    /// Active `https://` `Effect::Fetch` purposes so a browser `"network"` failure surfaces a CORS hint (`#35`).
+    pending_https_fetches: std::collections::HashSet<String>,
     dropped_effects: u64,
     /// Which blobs this device serves as an editor (`Own` on touch devices, spec 6.6).
     serve_scope: ServeScope,
@@ -399,6 +417,8 @@ impl AppCore {
             space_down: false,
             held_keys: Default::default(),
             active_pointer: None,
+            eraser_restore: None,
+            pending_https_fetches: Default::default(),
             dropped_effects: 0,
             serve_scope: if opts.touch { ServeScope::Own } else { ServeScope::All },
             editing: None,
@@ -647,6 +667,15 @@ impl AppCore {
         }
         let (shift, alt, ctrl, cmd) = decode_mods(mods);
         let btn = decode_button(button);
+        // The pen's eraser end erases while the Draw tool is active, then hands the mode back (`#163`).
+        let eraser = is_pen_eraser(device, button);
+        if eraser && kind == "down" && self.core.tool() == ref_core::tool::Tool::Draw {
+            let mode = self.core.draw_mode();
+            if mode != ref_core::tool::DrawMode::Eraser {
+                self.eraser_restore = Some(mode);
+                self.dispatch_event(Event::Run(Action::DrawMode(ref_core::tool::DrawMode::Eraser)));
+            }
+        }
         let space = self.space_down;
         let held = self.held_keys.get();
         let pointer = |at: [f64; 2], button| Pointer {
@@ -682,6 +711,7 @@ impl AppCore {
                 }
                 // The held letter outlives the drag: only its key-up, blur or cancel clears it.
                 self.dispatch_event(Event::PointerUp(pointer([x, y], btn)));
+                self.restore_eraser_mode();
             }
             // A still touch past the hold time (spec 6.8): the core decides what it means.
             "hold" => {
@@ -699,17 +729,30 @@ impl AppCore {
                 self.held_keys.clear();
                 self.space_down = false;
                 self.dispatch_event(Event::PointerCancel);
+                self.restore_eraser_mode();
             }
             _ => {}
         }
     }
 
+    fn restore_eraser_mode(&mut self) {
+        if let Some(mode) = self.eraser_restore.take() {
+            self.dispatch_event(Event::Run(Action::DrawMode(mode)));
+        }
+    }
+
     pub fn wheel(&mut self, x: f64, y: f64, dx: f64, dy: f64, mods: u32) {
+        self.wheel_detected(x, y, dx, dy, mods, false);
+    }
+
+    /// Wheel with the shell's trackpad detection (`precise`: pixel-mode, fractional or two-axis deltas).
+    /// The core then applies the `trackpadGestures` setting (`auto` keeps this reading, `#137`).
+    pub fn wheel_detected(&mut self, x: f64, y: f64, dx: f64, dy: f64, mods: u32, precise: bool) {
         if !x.is_finite() || !y.is_finite() || !dx.is_finite() || !dy.is_finite() {
             return;
         }
         let (shift, alt, ctrl, _cmd) = decode_mods(mods);
-        let wheel = Wheel { at: [x, y], dx, dy, ctrl, shift, alt, lines: false, precise: false };
+        let wheel = Wheel { at: [x, y], dx, dy, ctrl, shift, alt, lines: false, precise };
         self.dispatch_event(Event::Wheel(wheel));
     }
 
@@ -735,6 +778,11 @@ impl AppCore {
         if !effects.is_empty() {
             self.apply_effects(effects, false);
         }
+    }
+
+    /// A frame the shell extracted for `ShellEffect::ExtractFrame`; the core copies it or places it on the board.
+    pub fn frame_png(&mut self, id: &str, bytes: Vec<u8>, drag_out: bool) {
+        self.dispatch_event(Event::FramePng { id: id.to_owned(), bytes, drag_out });
     }
 
     pub fn key(&mut self, key: &str, code: &str, mods: u32, down: bool) -> bool {
@@ -941,12 +989,14 @@ impl AppCore {
 
     /// Bytes for a `pickFile` or `fetch` effect.
     pub fn file(&mut self, purpose: &str, name: &str, bytes: Vec<u8>) {
+        self.pending_https_fetches.remove(purpose);
         self.dispatch_event(Event::File { purpose: purpose.to_owned(), name: name.to_owned(), bytes });
     }
 
     /// A `fetch` reply or `replace` pick the media worker already stored in IndexedDB: only its
     /// metadata enters the core, so a large original is never copied into wasm memory.
     pub fn file_prepared(&mut self, purpose: &str, name: &str, meta: ref_core::library::PrimedMedia) {
+        self.pending_https_fetches.remove(purpose);
         let board = self.core.board_id().unwrap_or("").to_owned();
         let hash = meta.hash.clone();
         self.store_state.borrow_mut().mark_own_blob(&board, &hash);
@@ -956,6 +1006,16 @@ impl AppCore {
 
     /// A `pickFile` or `fetch` effect failed (or the shell's store refused the bytes).
     pub fn file_failed(&mut self, purpose: &str, message: &str) {
+        let was_https = self.pending_https_fetches.remove(purpose);
+        let cors_hint;
+        let message = if was_https && message.trim() == "network" && purpose.starts_with("media-url:") {
+            cors_hint = ref_core::i18n::tr(
+                "Couldn't fetch that URL in the browser (the site may block cross-origin CORS requests). Paste the image or open it in the MiRef desktop app.",
+            );
+            cors_hint.as_ref()
+        } else {
+            message
+        };
         self.dispatch_event(Event::FileFailed { purpose: purpose.to_owned(), message: message.to_owned() });
     }
 
@@ -1482,6 +1542,14 @@ impl AppCore {
                     Effect::SaveFiles { files, .. } => {
                         self.effects.push(ShellEffect::DownloadFiles { files });
                     }
+                    // Browsers cannot write OS file lists to the clipboard (#113): fall back to copying a PNG or downloading.
+                    Effect::CopyFiles(mut files) => {
+                        if files.len() == 1 && files[0].1.starts_with(b"\x89PNG\r\n\x1a\n") {
+                            self.effects.push(ShellEffect::CopyImage { png: files.remove(0).1 });
+                        } else if !files.is_empty() {
+                            self.effects.push(ShellEffect::DownloadFiles { files });
+                        }
+                    }
                     Effect::BeginEdit(id) => {
                         changed_ids.push(id.clone());
                         for next in self.begin_edit(id) {
@@ -1528,6 +1596,9 @@ impl AppCore {
                         self.effects.push(ShellEffect::ReadClipboard);
                     }
                     Effect::Fetch { url, purpose } => {
+                        if url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+                            self.pending_https_fetches.insert(purpose.clone());
+                        }
                         self.effects.push(ShellEffect::Fetch { url, purpose });
                     }
                     Effect::Net(out) => {
@@ -1572,6 +1643,20 @@ impl AppCore {
                             volume,
                             speed,
                         });
+                    }
+                    Effect::ExtractMediaFrame { id, drag_out } => {
+                        let asset = self.core.board().and_then(|b| b.get(&id)).and_then(|n| n.asset.clone());
+                        self.effects.push(ShellEffect::ExtractFrame { id, asset, drag_out });
+                    }
+                    Effect::ConfigurePerf { cpu_pct, .. } => {
+                        self.effects.push(ShellEffect::ConfigurePerf { cpu_pct });
+                    }
+                    // A browser cannot open a local path: say so instead of dropping the click (`#70`).
+                    Effect::OpenLocalPath(_) => {
+                        self.core.push_notice(
+                            ref_core::i18n::tr("Local files can't be opened in the browser."),
+                            ref_core::i18n::tr("Open this link in the MiRef desktop app."),
+                        );
                     }
                     Effect::FetchAvatar { url } => {
                         for next in self.dispatch_raw(Event::AvatarCached {
@@ -1864,6 +1949,16 @@ mod wasm_api {
                 set_prop(&obj, "kind", JsValue::from_str("download"));
                 set_prop(&obj, "name", JsValue::from_str(&name));
                 set_prop(&obj, "bytes", Uint8Array::from(bytes.as_slice()).into());
+            }
+            ShellEffect::ExtractFrame { id, asset, drag_out } => {
+                set_prop(&obj, "kind", JsValue::from_str("extractFrame"));
+                set_prop(&obj, "id", JsValue::from_str(&id));
+                set_prop(&obj, "asset", asset.map_or(JsValue::NULL, |a| JsValue::from_str(&a)));
+                set_prop(&obj, "dragOut", JsValue::from_bool(drag_out));
+            }
+            ShellEffect::ConfigurePerf { cpu_pct } => {
+                set_prop(&obj, "kind", JsValue::from_str("configurePerf"));
+                set_prop(&obj, "cpuPct", JsValue::from_f64(f64::from(cpu_pct)));
             }
             ShellEffect::ImageOutputs { clipboard, text, items, fallback } => {
                 set_prop(&obj, "kind", JsValue::from_str("imageOutputs"));
@@ -2336,9 +2431,10 @@ mod wasm_api {
             drain_and_spawn(&self.inner);
         }
 
-        pub fn wheel(&self, x: f64, y: f64, dx: f64, dy: f64, mods: u32) {
+        /// `precise` (optional, default `false`): the shell read this wheel event as trackpad input.
+        pub fn wheel(&self, x: f64, y: f64, dx: f64, dy: f64, mods: u32, precise: Option<bool>) {
             if let Ok(mut inner) = self.inner.try_borrow_mut() {
-                inner.wheel(x, y, dx, dy, mods);
+                inner.wheel_detected(x, y, dx, dy, mods, precise.unwrap_or(false));
             }
             drain_and_spawn(&self.inner);
         }
@@ -2653,6 +2749,18 @@ mod wasm_api {
             });
             let Some(drop) = decoded else { return };
             self.with(|inner| inner.drop(drop));
+        }
+
+        /// A frame PNG for an `extractFrame` effect (`#34`).
+        #[wasm_bindgen(js_name = framePng)]
+        pub fn frame_png(&self, id: &str, bytes: &[u8], drag_out: bool) {
+            self.with(|inner| inner.frame_png(id, bytes.to_vec(), drag_out));
+        }
+
+        /// Register a drop-in language pack (`#181`); `true` when `code` names a shipped language and the JSON parses.
+        #[wasm_bindgen(js_name = registerLanguagePack)]
+        pub fn register_language_pack(&self, code: &str, json: &str) -> bool {
+            ref_core::i18n::register_pack(code, json).is_some()
         }
 
         pub fn file(&self, purpose: &str, name: &str, bytes: &[u8]) {
@@ -4402,5 +4510,102 @@ mod tests {
         assert!(app.key("F3", "F3", 0, true));
         assert!(app.key(" ", "Space", 0, true));
         assert!(app.core.gesture_active(), "swallowed keys keep the drag");
+    }
+
+    #[test]
+    fn v2_web_shell_eraser_wheel_frame_perf_and_notices() {
+        use ref_core::tool::{DrawMode, Tool};
+
+        let asset = "a".repeat(64);
+        let mut gif = make_image_node("g1", 0., 0., 100., 100., &asset);
+        gif.kind = ref_editor::Kind::Gif;
+        let mut note = ref_core::tool::place(ref_core::tool::Tool::Note, [200., 0.], 1., 0).unwrap();
+        note.id = "n1".into();
+        note.text = "file:///tmp/notes.txt".into();
+        note.width = 240.;
+        note.height = 40.;
+        let (mut app, _host) = app_with_role("v2_shell", vec![gif, note], Role::Owner, false);
+        let state = app.core.ui_state(false, false);
+
+        // 1. Stylus eraser end (`button = 5`) swaps DrawMode to Eraser on down and restores on up/cancel (#163).
+        app.core.dispatch(Event::Run(Action::Tool(Tool::Draw)), &state);
+        app.core.dispatch(Event::Run(Action::DrawMode(DrawMode::Pen)), &state);
+        app.pointer_pressure("down", 1, 200., 200., 5, 0, "pen", 1, 0.5);
+        assert_eq!(app.core.draw_mode(), DrawMode::Eraser);
+        app.pointer_pressure("up", 1, 220., 200., 5, 0, "pen", 1, 0.0);
+        assert_eq!(app.core.draw_mode(), DrawMode::Pen);
+
+        app.pointer_pressure("down", 2, 200., 200., 5, 0, "pen", 1, 0.5);
+        assert_eq!(app.core.draw_mode(), DrawMode::Eraser);
+        app.pointer_pressure("cancel", 2, 200., 200., 5, 0, "pen", 0, 0.0);
+        assert_eq!(app.core.draw_mode(), DrawMode::Pen);
+        app.core.dispatch(Event::Run(Action::Tool(Tool::Select)), &state);
+
+        // 2. Precise trackpad wheel pans when trackpadGestures is auto, zooms when forced to mouse (#137).
+        let cam_before = app.core.camera();
+        app.wheel_detected(400., 300., 0., 40., 0, true);
+        let cam_pan = app.core.camera();
+        assert_eq!(cam_pan.zoom, cam_before.zoom);
+        assert_ne!((cam_pan.x, cam_pan.y), (cam_before.x, cam_before.y));
+        app.dispatch_event(Event::Set(
+            "trackpadGestures".into(),
+            ref_core::settings::Value::Text("mouse".into()),
+        ));
+        app.wheel_detected(400., 300., 0., -40., 0, true);
+        assert_ne!(app.core.camera().zoom, cam_pan.zoom);
+
+        // 3. ConfigurePerf emits cpuPct (#154).
+        let prev_caps = app.core.capabilities();
+        app.core.set_capabilities(Capabilities { library: true, ..prev_caps });
+        app.dispatch_event(Event::Run(Action::OpenSettings));
+        app.ui("settings", "setting:cpuAllocationPct", UiValue::Text("50".into()));
+        let fx = app.take_effects();
+        assert!(fx.iter().any(|e| matches!(e, ShellEffect::ConfigurePerf { cpu_pct: 50 })));
+        app.dispatch_event(Event::Run(Action::ClosePopover));
+        app.core.set_capabilities(prev_caps);
+
+        // 4. ExtractMediaFrame -> ShellEffect::ExtractFrame, and frame_png places a static image (#34).
+        let g_at = screen_center(&app, "g1");
+        app.pointer("down", 10, g_at[0], g_at[1], 0, 0, "mouse", 1);
+        app.pointer("up", 10, g_at[0], g_at[1], 0, 0, "mouse", 1);
+        app.dispatch_event(Event::Run(Action::CopyFrame));
+        let fx = app.take_effects();
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            ShellEffect::ExtractFrame { id, asset: Some(a), drag_out: false } if id == "g1" && a == &asset
+        )));
+        let mut png = image::RgbaImage::new(2, 2);
+        png.put_pixel(0, 0, image::Rgba([10, 20, 30, 255]));
+        let mut png_bytes = Vec::new();
+        png.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png).unwrap();
+        app.frame_png("g1", png_bytes.clone(), false);
+        let fx = app.take_effects();
+        assert!(fx.iter().any(|e| matches!(e, ShellEffect::CopyImage { png } if png == &png_bytes)));
+
+        // 5. OpenLocalPath surfaces a browser notice instead of being dropped (#70).
+        let dropped_before = app.dropped_effects;
+        let n_at = screen_center(&app, "n1");
+        app.pointer("down", 11, n_at[0], n_at[1], 0, 0, "mouse", 2);
+        app.pointer("up", 11, n_at[0], n_at[1], 0, 0, "mouse", 2);
+        app.pointer("down", 12, n_at[0], n_at[1], 0, ref_core::nav::CMD as u32, "mouse", 1);
+        app.pointer("up", 12, n_at[0], n_at[1], 0, ref_core::nav::CMD as u32, "mouse", 1);
+        assert_eq!(app.dropped_effects, dropped_before);
+        let toasts = app.panel_json("toasts").unwrap_or_default();
+        assert!(toasts.contains("desktop app"), "{toasts}");
+        assert!(ref_core::i18n::register_pack("xx-invalid", "{}").is_none());
+        app.text_blur();
+
+        // 6. HTTPS media-url fetch network failure reports a CORS hint (#35).
+        app.dispatch_event(Event::Run(Action::AddMediaUrl));
+        app.ui("importMedia", "import-media:url-input", UiValue::Text("https://blocked.example.com/page.html".into()));
+        app.ui("importMedia", "import-media:submit", UiValue::Click);
+        let fx = app.take_effects();
+        let fetch_purpose = fx.iter().find_map(|e| match e {
+            ShellEffect::Fetch { purpose, .. } => Some(purpose.clone()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("fetch effect emitted, fx={fx:?}, panel={:?}", app.panel_json("importMedia")));
+        app.file_failed(&fetch_purpose, "network");
+        let panel = app.panel_json("importMedia").unwrap_or_default();
+        assert!(panel.contains("CORS"), "{panel}");
     }
 }

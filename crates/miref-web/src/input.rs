@@ -13,15 +13,21 @@ pub fn decode_platform(raw: &str) -> Platform {
 }
 
 /// Decode DOM `PointerEvent.button` (`0` = primary, `1` = middle, `2` = secondary, `3` = back,
-/// `4` = forward, others = aux).
+/// `4` = forward, `5` = pen eraser tip (acts as the primary button; see [`is_pen_eraser`]), others = aux).
+/// Back is the core's `Mouse4` (`Aux`), forward its `Mouse5` (`Aux2`).
 pub fn decode_button(button: i32) -> Button {
     match button {
-        0 => Button::Left,
+        0 | 5 => Button::Left,
         1 => Button::Middle,
         2 => Button::Right,
         4 => Button::Aux2,
         _ => Button::Aux,
     }
+}
+
+/// Whether a pointer event is the stylus's eraser end (`PointerEvent.button == 5` on a pen).
+pub fn is_pen_eraser(device: &str, button: i32) -> bool {
+    device == "pen" && button == 5
 }
 
 /// Decode DOM `PointerEvent.pressure` into the core's normalized `0.0..=1.0` reading.
@@ -99,6 +105,18 @@ pub fn normalize_key(key: &str, code: &str) -> String {
     // Single ASCII alphanumeric character (e.g. "0", "f", "F" -> "f").
     if lower.len() == 1 && lower.is_ascii() {
         return lower;
+    }
+    // A single non-ASCII letter is its own lowercase key (`#162`): Cyrillic, Greek, Vietnamese, German ß …
+    // `ref_core::keys` matches Unicode alphabetic chords. A Latin-range letter on a physical letter or digit
+    // key may be an Option-mangled symbol (ƒ, å on macOS), so that one still falls back to the `code` below.
+    let mut chars = key.chars();
+    if let (Some(c), None) = (chars.next(), chars.next())
+        && c.is_alphabetic()
+    {
+        let latin = ('\u{00C0}'..='\u{024F}').contains(&c) || ('\u{1E00}'..='\u{1EFF}').contains(&c);
+        if !(latin && (code.starts_with("Key") || code.starts_with("Digit"))) {
+            return c.to_lowercase().collect();
+        }
     }
     // Fallback to physical `code` (useful when Option/Alt produces non-ASCII characters on macOS).
     if let Some(letter) = code.strip_prefix("Key")
@@ -210,6 +228,15 @@ mod tests {
     }
 
     #[test]
+    fn decodes_mouse_buttons_and_the_pen_eraser() {
+        assert_eq!(decode_button(3), Button::Aux, "back is Mouse4");
+        assert_eq!(decode_button(4), Button::Aux2, "forward is Mouse5");
+        assert_eq!(decode_button(5), Button::Left, "the eraser end presses like the primary button");
+        assert!(is_pen_eraser("pen", 5));
+        assert!(!is_pen_eraser("mouse", 5) && !is_pen_eraser("pen", 0));
+    }
+
+    #[test]
     fn decodes_pen_pressure_and_falls_back_for_missing_readings() {
         assert!((decode_pressure(0.72).unwrap() - 0.72).abs() < 1e-6);
         assert_eq!(decode_pressure(2.0), Some(1.0));
@@ -232,6 +259,11 @@ mod tests {
         assert_eq!(normalize_key("F", "KeyF"), "f");
         assert_eq!(normalize_key("ƒ", "KeyF"), "f");
         assert_eq!(normalize_key("0", "Digit0"), "0");
+        // Unicode letter chords (`#162`): non-Latin layouts keep their own letter, Option-mangled Latin falls back.
+        assert_eq!(normalize_key("Ф", "KeyA"), "ф");
+        assert_eq!(normalize_key("ß", "Minus"), "ß");
+        assert_eq!(normalize_key("ế", "Digit1"), "1");
+        assert_eq!(normalize_key("ế", "KeyE"), "e");
         assert_eq!(decode_mods(nav::SHIFT as u32 | nav::CMD as u32), (true, false, false, true));
     }
 

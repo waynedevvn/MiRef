@@ -1554,5 +1554,13 @@
   "{count} images found on {host}": "{count} images trouvées sur {host}",
   "{count} images were converted to PNG in the PureRef 1.x copy. The originals on this board are unchanged.": "{count} images ont été converties en PNG dans la copie PureRef 1.x. Les originaux de ce board restent inchangés.",
   "{count} items are simplified in the PureRef file (tables, connectors, shapes, stickers, shaped crops, colour adjustments).": "{count} éléments sont simplifiés dans le fichier PureRef (tableaux, connecteurs, formes, autocollants, rognages en forme, ajustements de couleur).",
-  "{count} missing": "{count} manquants"
+  "{count} missing": "{count} manquants",
+  "Auto optimize imported images": "Optimiser automatiquement les images importées",
+  "Imported images are resized or converted when they are added. The original file is not kept in the board.": "Les images importées sont redimensionnées ou converties à l'ajout. Le fichier d'origine n'est pas conservé dans le tableau.",
+  "Optimize: longest side (px)": "Optimiser : côté le plus long (px)",
+  "Optimize: format": "Optimiser : format",
+  "Optimize: JPG quality": "Optimiser : qualité JPG",
+  "Keep": "Conserver",
+  "JPG": "JPG",
+  "PNG": "PNG"
 }

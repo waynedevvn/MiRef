@@ -1150,6 +1150,44 @@ mod tests {
     }
 
     #[test]
+    fn phone_select_tap_after_another_tool_closes_the_palette_before_a_board_tap_selects() {
+        // The phone's first press on the board only closes an open sheet (spec 2026-11-22), and a tap on an inactive
+        // Select slot arms Select and opens its marquee palette (ab95acf6): picking a tile (or any dock tap) comes
+        // first, then the board tap selects. The e2e flow Shapes → star → Select → tap photo needs that closing step.
+        let mut item = crate::tool::place(Tool::Rectangle, [220., 180.], 1., 0).unwrap();
+        item.id = "r1".into();
+        item.x = 100.;
+        item.y = 100.;
+        item.width = 240.;
+        item.height = 160.;
+        let mut core = Core::new(Box::new(NullStore), 1);
+        core.dispatch(Event::Open(Board::from_items("Board", vec![item], 1).unwrap()), &Default::default());
+        core.set_compact_layout(true);
+        let tap = |core: &mut Core| {
+            let state = core.ui_state(false, false);
+            core.set_coarse_pointer(true);
+            let at = crate::gesture::Pointer {
+                at: [220., 180.], button: crate::gesture::Button::Left, shift: false, alt: false, cmd: false,
+                ctrl: false, clicks: 1, space: false, held: None, pressure: None,
+            };
+            core.dispatch(Event::PointerDown(at.clone()), &state);
+            core.dispatch(Event::PointerUp(at), &state);
+        };
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Ui(Panel::Dock, "dock:shapes:trigger".into(), Value::Click), &state);
+        core.dispatch(Event::Ui(Panel::Dock, "dock:shape:star".into(), Value::Click), &state);
+        core.dispatch(Event::Ui(Panel::Dock, "dock:select".into(), Value::Click), &state);
+        assert_eq!(core.tool(), Tool::Select);
+        assert_eq!(core.popover.as_deref(), Some(SELECT_POPOVER), "the Select tap opens its palette");
+
+        tap(&mut core);
+        assert!(core.selection.is_empty(), "the tap that closes the palette selects nothing");
+        assert!(core.popover.is_none());
+        tap(&mut core);
+        assert_eq!(core.selection, ["r1"], "the next board tap selects the item");
+    }
+
+    #[test]
     fn compact_shapes_popover_opens_and_reaches_all_8_shapes() {
         let mut core = Core::new(Box::new(NullStore), 1);
         let board = Board::from_items("Board", vec![], 1).unwrap();

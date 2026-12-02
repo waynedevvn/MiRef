@@ -57,6 +57,7 @@ fn description_for(key: &str) -> Option<Cow<'static, str>> {
         "pinToolbars" => Some(tr("Keep the toolbars visible instead of revealing them at the window edge.")),
         "dragIntoGroups" => Some(tr("Dropping a loose item onto a group's frame adds it to that group.")),
         "dragOutOfGroups" => Some(tr("Dragging a member so its centre leaves the group's frame removes it from the group.")),
+        "autoOptimizeImages" => Some(tr("Imported images are resized or converted when they are added. The original file is not kept in the board.")),
         "minimap" => Some(tr("Show a bird's-eye navigator in the corner of large boards.")),
         "autoplayMedia" => Some(tr("Automatically play GIFs and videos when visible.")),
         "selectAllOnEdit" => Some(tr("Start with the whole note selected.")),
@@ -343,6 +344,9 @@ fn setting_visible(core: &Core, key: &str) -> bool {
         "pinToolbars" => core.canvas_first(),
         "libraryFolder" => caps.library,
         "syncConnection" | "syncRelayUrl" => caps.lan,
+        "autoOptimizeMaxSize" | "autoOptimizeFormat" | "autoOptimizeJpgQuality" => {
+            crate::export::setting_bool(core, "autoOptimizeImages", false)
+        }
         "keepDefault" => caps.share_manage && crate::keep::keeper_available(core),
         "notifyUpdates" | "notifyNews" | "includeBetaUpdates" => caps.updates,
         // Desktop file, cache and window-chrome settings.
@@ -1634,6 +1638,9 @@ mod tests {
         for (page, title, _) in SECTIONS {
             let page_ids = page_ids(&mut core, page);
             for spec in settings::specs().iter().filter(|s| s.group == title) {
+                if spec.key.starts_with("autoOptimize") && spec.key != "autoOptimizeImages" {
+                    continue; // only shown while the toggle is on (own test below)
+                }
                 if matches!(spec.key, "mouseBindings" | "globalShortcuts" | "themeOverrides") {
                     assert!(!page_ids.contains(&format!("setting:{}", spec.key)));
                 } else {
@@ -1646,6 +1653,21 @@ mod tests {
         for role in theme::ROLES {
             assert!(all.contains(&format!("settings:role:{role}")), "missing role {role}");
         }
+    }
+
+    #[test]
+    fn auto_optimize_sub_settings_show_only_while_the_toggle_is_on() {
+        let (mut core, _, _) = setup();
+        core.caps = crate::Capabilities::all();
+        core.dialog = Some(Panel::Settings);
+        let subs = ["setting:autoOptimizeMaxSize", "setting:autoOptimizeFormat", "setting:autoOptimizeJpgQuality"];
+        let off = page_ids(&mut core, "images");
+        assert!(off.contains(&"setting:autoOptimizeImages".to_string()));
+        assert!(off.contains(&"settings:desc:autoOptimizeImages".to_string()), "warning under the toggle");
+        assert!(subs.iter().all(|id| !off.contains(&id.to_string())));
+        core.settings.set("autoOptimizeImages", settings::Value::Bool(true)).unwrap();
+        let on = page_ids(&mut core, "images");
+        assert!(subs.iter().all(|id| on.contains(&id.to_string())));
     }
 
     #[test]

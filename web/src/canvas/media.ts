@@ -92,6 +92,14 @@ interface Player {
   control?(c: MediaControl): void;
 }
 
+/** The newest pool: the shell effect runner asks it for frame PNGs (`ExtractMediaFrame`). */
+let activeMediaPool: MediaPool | null = null;
+
+/** Extract the current frame of `id` (blob `asset`) from the live media pool; null when there is none. */
+export function extractMediaFrame(id: string, asset: string): Promise<Blob | null> {
+  return activeMediaPool ? activeMediaPool.extractFrame(id, asset) : Promise.resolve(null);
+}
+
 interface Poster { texture?: Texture; lastSeen: number; loading: boolean; bytes: number }
 
 export class MediaPool {
@@ -108,9 +116,68 @@ export class MediaPool {
     private onChange: () => void,
     public limits: MediaLimits,
     private report: MediaReport = () => {},
-  ) {}
+  ) {
+    activeMediaPool = this;
+  }
 
   setRenderer(renderer: Renderer) { this.renderer = renderer; }
+
+  /** Last position (seconds, or a GIF frame index) each item reported: the frame `extractFrame` reads. */
+  private positions = new Map<string, number>();
+
+  private progress(id: string, playing: boolean, time: number, duration: number) {
+    this.positions.set(id, time);
+    this.report(id, playing, time, duration);
+  }
+
+  /**
+   * The current frame of a GIF, animated WebP or video item as a full-size PNG (`#34`), or null. A paused or
+   * off-screen item has no live player, so the frame is decoded again from the stored original.
+   */
+  async extractFrame(id: string, asset: string): Promise<Blob | null> {
+    const blob = await this.source.blob(asset);
+    if (!blob) return null;
+    const at = this.positions.get(id) ?? 0;
+    const canvas = document.createElement('canvas');
+    const toPng = () => new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+    if (blob.type.startsWith('video/')) {
+      const video = document.createElement('video');
+      const url = URL.createObjectURL(blob);
+      try {
+        video.muted = true; video.playsInline = true; video.preload = 'auto'; video.src = url;
+        await new Promise<void>((resolve, reject) => {
+          video.onloadeddata = () => {
+            const target = Math.max(0, Math.min(at, video.duration || at));
+            if (Math.abs(video.currentTime - target) < 1e-4) resolve();
+            else video.currentTime = target;
+          };
+          video.onseeked = () => resolve();
+          video.onerror = () => reject(new Error('video'));
+        });
+        canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+        canvas.getContext('2d')!.drawImage(video, 0, 0);
+        return await toPng();
+      } catch { return null; } finally {
+        video.removeAttribute('src');
+        URL.revokeObjectURL(url);
+      }
+    }
+    const Decoder = (globalThis as { ImageDecoder?: new (o: { data: ArrayBuffer; type: string }) => ImageDecoderLike }).ImageDecoder;
+    const type = animType(new Uint8Array(await blob.slice(0, 16).arrayBuffer()), blob.type);
+    let dec: ImageDecoderLike | null = null;
+    try {
+      if (Decoder) dec = new Decoder({ data: await blob.arrayBuffer(), type });
+      else if (type === 'image/webp') dec = webpFrames(blob, newDecodeWorker);
+      if (!dec) return null;
+      await dec.tracks.ready;
+      const count = dec.tracks.selectedTrack?.frameCount ?? 1;
+      const { image } = await dec.decode({ frameIndex: Math.max(0, Math.min(count - 1, Math.round(at))) });
+      canvas.width = image.displayWidth; canvas.height = image.displayHeight;
+      canvas.getContext('2d')!.drawImage(image.source ?? (image as unknown as CanvasImageSource), 0, 0);
+      image.close();
+      return await toPng();
+    } catch { return null; } finally { dec?.close(); }
+  }
 
   /** Starts and stops players for what is on screen now. */
   update(cands: MediaCandidate[], now = performance.now()) {
@@ -188,6 +255,7 @@ export class MediaPool {
     const prev = this.controls.get(asset);
     const next: MediaControl = { ...c, seek: c.seek ?? (prev && prev.id === c.id ? prev.seek : null) };
     this.controls.set(asset, next);
+    if (c.seek != null && Number.isFinite(c.seek)) this.positions.set(c.id, c.seek);
     this.players.get(asset)?.control?.(next);
     this.onChange();
   }
@@ -271,13 +339,13 @@ export class MediaPool {
             player.texture = new Texture({ source });
           } else source?.update();
           this.onChange();
-          if (ctl) this.report(ctl.id, player.running, index, count);
+          if (ctl) this.progress(ctl.id, player.running, index, count);
           const speed = ctl?.speed && ctl.speed > 0 ? ctl.speed : 1;
           await new Promise((r) => setTimeout(r, Math.max(0, delay / speed - (performance.now() - t0))));
           // Paused by the core: wait for play (or a seek, which shows one frame) or stop.
           while (ctl && !ctl.playing && ctl.seek == null && !stopped) await new Promise<void>((r) => { wake = r; });
           if (ctl?.seek != null) continue;
-          if (index + 1 >= count && ctl && !ctl.loop) { player.running = false; ctl.playing = false; this.report(ctl.id, false, index, count); continue; }
+          if (index + 1 >= count && ctl && !ctl.loop) { player.running = false; ctl.playing = false; this.progress(ctl.id, false, index, count); continue; }
           index = (index + 1) % count;
         }
       } catch { /* broken frame: stays on the last good one */ }
@@ -313,7 +381,7 @@ export class MediaPool {
     };
     player.control = (next) => { ctl = next; apply(); };
     const progress = () => {
-      if (ctl) this.report(ctl.id, !video.paused, video.currentTime, Number.isFinite(video.duration) ? video.duration : 0);
+      if (ctl) this.progress(ctl.id, !video.paused, video.currentTime, Number.isFinite(video.duration) ? video.duration : 0);
     };
     video.addEventListener('timeupdate', progress);
     video.addEventListener('pause', progress);
@@ -388,5 +456,5 @@ export class MediaPool {
     this.posters.clear();
   }
 
-  destroy() { this.dead = true; this.controls.clear(); this.clear(); }
+  destroy() { if (activeMediaPool === this) activeMediaPool = null; this.dead = true; this.controls.clear(); this.clear(); }
 }

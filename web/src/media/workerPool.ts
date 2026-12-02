@@ -45,8 +45,38 @@ interface WorkerSlot {
   inFlight: Set<number>;
 }
 
-export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): MediaWorkerPool {
-  const size = Math.max(1, options.count ?? (options.phone ? 1 : 2));
+/** Most workers a pool starts, whatever the CPU share (decode + wasm memory per worker). */
+export const MAX_WORKERS = 8;
+
+/**
+ * Worker count for `cpuAllocationPct` (`#154`): that share of the logical cores, at least 1, at most
+ * `MAX_WORKERS`, and a single worker on phones. Without a percentage the old defaults hold (1 phone, 2 desktop).
+ */
+export function workerCountFor(cpuPct: number | undefined, cores: number, phone = false): number {
+  if (phone) return 1;
+  if (cpuPct === undefined || !Number.isFinite(cpuPct)) return 2;
+  const share = Math.round((Math.max(0, Math.min(100, cpuPct)) / 100) * (Number.isFinite(cores) && cores > 0 ? cores : 2));
+  return Math.max(1, Math.min(MAX_WORKERS, share));
+}
+
+/** The `cpuAllocationPct` setting, as last sent by the core; new pools start with it. */
+let sharedCpuPct: number | undefined;
+const livePools = new Set<{ setCpuPct(pct: number): void }>();
+
+/** The core changed `cpuAllocationPct`: every open pool resizes, and later pools start with it. */
+export function setMediaCpuPct(pct: number): void {
+  sharedCpuPct = pct;
+  for (const pool of livePools) pool.setCpuPct(pct);
+}
+
+export type CpuSizedPool = MediaWorkerPool & { setCpuPct(pct: number): void };
+
+export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): CpuSizedPool {
+  const cores = () => (typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : 2) || 2;
+  let size = Math.max(
+    1,
+    options.count ?? (options.phone ? 1 : sharedCpuPct === undefined ? 2 : workerCountFor(sharedCpuPct, cores())),
+  );
   const slots: WorkerSlot[] = [];
   const jobs = new Map<number, PendingJob>();
   const edits = new Map<number, PendingEdit>();
@@ -55,8 +85,8 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Med
   let broken = false;
   let destroyed = false;
 
-  const spawn = () => {
-    for (let i = 0; i < size; i++) {
+  const spawn = (n = size) => {
+    for (let i = 0; i < n; i++) {
       const w = new Worker(new URL('./media.worker.ts', import.meta.url), { type: 'module' });
       const slot: WorkerSlot = { worker: w, inFlight: new Set() };
       w.onmessage = (e: MessageEvent<WorkerResponse>) => {
@@ -111,14 +141,24 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Med
 
   const pickSlot = (): WorkerSlot => {
     let best = slots[0];
-    for (let i = 1; i < slots.length; i++) {
+    // Only the first `size` workers take jobs: a lowered share leaves the rest idle.
+    for (let i = 1; i < Math.min(size, slots.length); i++) {
       if (slots[i].inFlight.size < best.inFlight.size) best = slots[i];
     }
     return best;
   };
 
-  return {
-    size,
+  const pool: CpuSizedPool = {
+    get size() { return size; },
+    setCpuPct(pct: number) {
+      if (destroyed || options.count !== undefined || options.phone) return;
+      size = workerCountFor(pct, cores());
+      // Grow a running pool; shrinking just stops giving the extra workers jobs.
+      if (slots.length > 0 && slots.length < size) {
+        const have = slots.length;
+        try { spawn(size - have); } catch { /* keep the workers that run */ }
+      }
+    },
     init(mod?: WebAssembly.Module) {
       if (destroyed) return;
       if (slots.length > 0) {
@@ -182,6 +222,7 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Med
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      livePools.delete(pool);
       for (const s of slots) s.worker.terminate();
       slots.length = 0;
       for (const j of [...jobs.values(), ...edits.values()]) j.reject(new Error('Media worker pool closed'));
@@ -189,4 +230,6 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Med
       edits.clear();
     },
   };
+  livePools.add(pool);
+  return pool;
 }

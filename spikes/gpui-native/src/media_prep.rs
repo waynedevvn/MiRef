@@ -165,8 +165,15 @@ pub fn prepare_drop(store: &dyn Store, board: &str, media: Vec<(usize, ResolvedM
 /// Publish downloaded bytes when they are supported media and prime their metadata, so the core places
 /// them as `Event::FilePrepared`. `None` means the bytes are not media it can take this way (an HTML
 /// page, an unsupported container): the shell then sends the plain `Event::File`.
-pub fn prepare_fetched(store: &dyn Store, board: &str, bytes: &[u8]) -> Option<PreparedFetch> {
+pub fn prepare_fetched(
+    store: &dyn Store,
+    board: &str,
+    bytes: &[u8],
+    optimize: Option<&ref_core::library::AutoOptimize>,
+) -> Option<PreparedFetch> {
     let _slot = global_gate().acquire();
+    let optimized = optimize.and_then(|opts| library::optimize_import("", bytes, opts));
+    let bytes = optimized.as_ref().map_or(bytes, |(_, b)| b.as_slice());
     // A malformed header is never published: the core refuses the plain file instead.
     let (mime, width, height) = library::probe_media(bytes)?;
     if !library::is_supported_media_mime(&mime) {
@@ -404,11 +411,11 @@ mod tests {
         board_folder(dir.path());
         let store = FileStore::with_root(dir.path().to_owned());
         let bytes = png(3);
-        let prepared = prepare_fetched(&store, "bd", &bytes).unwrap();
+        let prepared = prepare_fetched(&store, "bd", &bytes, None).unwrap();
         assert_eq!(prepared.hash, blake3::hash(&bytes).to_hex().to_string());
         assert_eq!(prepared.media.dhash, ref_core::dedup::dhash_from_bytes(&bytes));
         assert!(store.exists(&library::blob_path(Some("bd"), &prepared.hash).unwrap()));
-        assert!(prepare_fetched(&store, "bd", b"<html>not media</html>").is_none());
+        assert!(prepare_fetched(&store, "bd", b"<html>not media</html>", None).is_none());
     }
 
     #[test]

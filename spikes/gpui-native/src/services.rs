@@ -30,6 +30,8 @@ pub struct DropTarget {
     pub root: PathBuf,
     /// World-space placement point, captured before any preparation so a pan cannot move the items.
     pub target: [f64; 2],
+    /// Opt-in auto-optimize rules read from the settings at input time (`None`: originals stay as they are).
+    pub optimize: Option<ref_core::library::AutoOptimize>,
 }
 
 /// Events delivered from background services and native drag hooks to `Studio`.
@@ -696,7 +698,7 @@ impl Services {
 
     /// Fetch `url` off-thread. Supported media is sniffed, hashed, stored in `board` and dhashed here
     /// too, so the reply costs the UI thread no decode, hash or fsync.
-    pub fn fetch(&self, url: String, purpose: String, board: Option<String>) {
+    pub fn fetch(&self, url: String, purpose: String, board: Option<String>, optimize: Option<ref_core::library::AutoOptimize>) {
         let tx = self.media_tx.clone();
         let wake = self.wake_tx.clone();
         let config_root = self.root.clone();
@@ -717,6 +719,7 @@ impl Services {
                         &target_root,
                         board,
                         &bytes,
+                        optimize.as_ref(),
                     ) {
                         Ok(Some(prepared)) => ServiceEvent::Ready(DrainedEvent::Fetched {
                             purpose, name, prepared, board: target_board, root: target_root,
@@ -1537,6 +1540,9 @@ fn prepare_resolved(
     let mut resolved = ref_core::drop::resolve_drop(payload, MAX_MEDIA_FILE_BYTES);
     resolved.target = Some(target.target);
     resolved.board = Some(target.board.clone());
+    if let Some(opts) = &target.optimize {
+        resolved.optimize_media(opts);
+    }
     // Take the raw media out (leaving MediaPrimed slots in their place) and prepare it here; boards,
     // URL fetches, embeds and text stay resolved and apply as they are.
     let media = resolved.take_media();
@@ -2005,6 +2011,7 @@ fn prepare_fetched_guarded(
     target_root: &Path,
     board: &str,
     bytes: &[u8],
+    optimize: Option<&ref_core::library::AutoOptimize>,
 ) -> Result<Option<crate::media_prep::PreparedFetch>, String> {
     let coord_job = {
         let mut coord = library_coord.lock().unwrap();
@@ -2023,7 +2030,7 @@ fn prepare_fetched_guarded(
         config_root.to_path_buf(),
         Arc::new(RwLock::new(target_root.to_path_buf())),
     );
-    Ok(crate::media_prep::prepare_fetched(&store, board, bytes))
+    Ok(crate::media_prep::prepare_fetched(&store, board, bytes, optimize))
 }
 
 fn encode_rgba_png(image: &ref_canvas::RenderedImage) -> Result<Vec<u8>, String> {
@@ -2303,6 +2310,7 @@ pub fn fetch_for_session(
                     &target_root,
                     board,
                     &bytes,
+                    None,
                 ) {
                     Ok(Some(prepared)) => SessionEvent::Fetched {
                         purpose,
@@ -2949,7 +2957,7 @@ mod tests {
 
         let mut hub: DeliveryHub<WindowId> = DeliveryHub::new();
         let sender = hub.register(7, 1, None, false);
-        let target = DropTarget { board: "b1".into(), root: old_root.clone(), target: [0.0, 0.0] };
+        let target = DropTarget { board: "b1".into(), root: old_root.clone(), target: [0.0, 0.0], optimize: None };
 
         assert!(
             prepare_drop_for_session(
@@ -2976,7 +2984,7 @@ mod tests {
             "prepare_drop_paths_for_session must refuse while library migration is running"
         );
         assert!(
-            prepare_fetched_guarded(tmp.path(), &coord, &old_root, "b1", b"not-written").is_err(),
+            prepare_fetched_guarded(tmp.path(), &coord, &old_root, "b1", b"not-written", None).is_err(),
             "fetch blob-write phase must refuse while library migration is running"
         );
     }

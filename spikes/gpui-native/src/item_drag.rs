@@ -3867,6 +3867,7 @@ mod tests {
             board: dst.core.board_id().unwrap().to_owned(),
             root: dir.path().to_path_buf(),
             target: [100., 100.],
+            optimize: None,
         };
         let os_drop = ref_core::drop::ResolvedDrop {
             entries: vec![ref_core::drop::ResolvedEntry::PasteText("OS first".into())],

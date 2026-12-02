@@ -57,6 +57,66 @@ describe('MediaPool', () => {
     pool.update([cand('v')], 1); // the new player gets the control (no throw without a src)
     expect(pool.counts().videos).toBe(1);
   });
+
+  it('extractFrame seeks a video to the control seek position and does not stall at 0', async () => {
+    const videos: FakeVideo[] = [];
+    const savedDoc = g.document;
+    const savedUrl = globalThis.URL;
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: () => ({ drawImage: () => {} }),
+      toBlob: (cb: (b: Blob | null) => void) => cb(new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' })),
+    };
+    g.document = {
+      createElement: (tag: string) => {
+        if (tag === 'canvas') return fakeCanvas;
+        const v = new FakeVideo() as FakeVideo & {
+          videoWidth: number;
+          videoHeight: number;
+          onloadeddata: (() => void) | null;
+          onseeked: (() => void) | null;
+        };
+        v.videoWidth = 16;
+        v.videoHeight = 9;
+        v.onloadeddata = null;
+        v.onseeked = null;
+        let cur = 0;
+        Object.defineProperty(v, 'currentTime', {
+          get: () => cur,
+          set: (val: number) => { cur = val; queueMicrotask(() => v.onseeked?.()); },
+        });
+        Object.defineProperty(v, 'src', {
+          get: () => '',
+          set: () => { queueMicrotask(() => v.onloadeddata?.()); },
+        });
+        videos.push(v);
+        return v;
+      },
+    };
+    globalThis.URL = { createObjectURL: () => 'blob:test', revokeObjectURL: () => {} } as unknown as typeof URL;
+    try {
+      const pool = new MediaPool(
+        {} as Renderer,
+        { blob: async () => new Blob([new Uint8Array(4)], { type: 'video/mp4' }) },
+        () => {},
+        mediaLimits(false),
+      );
+      // At 0 without seeking, extractFrame resolves immediately without needing onseeked.
+      const atZero = await pool.extractFrame('item1', 'v');
+      expect(atZero).not.toBeNull();
+      expect(videos[0].currentTime).toBe(0);
+
+      // Stepping / seeking while paused records the position for extractFrame.
+      pool.control('v', { id: 'item1', playing: false, loop: true, muted: true, volume: 1, speed: 1, seek: 2.5 });
+      const atSeek = await pool.extractFrame('item1', 'v');
+      expect(atSeek).not.toBeNull();
+      expect(videos[1].currentTime).toBe(2.5);
+    } finally {
+      g.document = savedDoc;
+      globalThis.URL = savedUrl;
+    }
+  });
 });
 
 describe('posterSize', () => {

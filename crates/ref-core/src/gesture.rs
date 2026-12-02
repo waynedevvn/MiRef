@@ -2351,6 +2351,16 @@ fn crop_drag_locked(item: &Node, edge: usize, delta: [f64; 2], p: &Pointer) -> N
     transform::set_crop_box(item, rect)
 }
 
+/// Apply the `trackpadGestures` setting to a wheel event: `trackpad` treats the scroll as precise
+/// trackpad input (pans), `mouse` as a notched wheel (zooms); `auto` keeps the detected `precise`.
+pub fn with_trackpad_setting(w: Wheel, mode: &str) -> Wheel {
+    match mode {
+        "trackpad" => Wheel { precise: true, ..w },
+        "mouse" => Wheel { precise: false, ..w },
+        _ => w,
+    }
+}
+
 /// Apply wheel zoom or pan using `scene.ts` and `navigation.ts::wheelIntent` rules.
 pub fn wheel(w: &Wheel, camera: Camera, setting: &str) -> Camera {
     wheel_nav(w, camera, setting, false)

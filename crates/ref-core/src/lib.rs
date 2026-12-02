@@ -3163,6 +3163,10 @@ impl Core {
             Event::PointerHold(pointer) => self.handle_pointer(pointer, PointerPhase::Hold, state.editing_text),
             Event::PointerCancel => self.cancel_gesture(),
             Event::Wheel(wheel) => {
+                let wheel = match self.settings.get("trackpadGestures") {
+                    Some(settings::Value::Text(mode)) => gesture::with_trackpad_setting(wheel, mode),
+                    _ => wheel,
+                };
                 self.gesture.clear_group_click();
                 if self.waiting_for_access() { return Vec::new(); }
                 let sliding = self.modes.slideshow.is_some();
@@ -5331,6 +5335,10 @@ impl Core {
             Action::ToggleGroupLock => ops::toggle_group_lock(self),
             Action::ExportPurLegacy => export::export_pur_legacy(self),
             Action::CopyAsFile => export::copy_as_file(self),
+            Action::OpenHelpOverlay if self.dialog == Some(ui::Panel::HelpOverlay) => {
+                self.dialog = None;
+                vec![Effect::View]
+            }
             Action::OpenHelpOverlay => self.open_dialog(ui::Panel::HelpOverlay, Vec::new()),
             Action::OpenLogViewer => self.open_dialog(ui::Panel::LogViewer, vec![Effect::ReadLog]),
             Action::ExportImagesDialog => self.open_dialog(ui::Panel::ExportImages, Vec::new()),
@@ -6527,6 +6535,8 @@ mod tests {
         let mut core = Core::new(Box::new(MemoryStore::default()), 1);
         keep::set_keeper(&mut core, Some(format!("{}@https://relay.test", "ab".repeat(32))));
         core.set_capabilities(caps::Capabilities::all().with_canvas_first());
+        // The optimize sub-settings only show while their toggle is on.
+        core.settings.set("autoOptimizeImages", settings::Value::Bool(true)).unwrap();
         core.dialog = Some(ui::Panel::Settings);
         let mut all_ids = Vec::new();
         for tab in ["performance", "appearance", "saving", "window", "images", "shortcuts", "system"] {
@@ -11444,6 +11454,43 @@ mod v2_glue_tests {
         core.dispatch(Event::PointerDown(press([100., 100.], Button::Left, 2)), &st);
         assert_eq!(core.tool(), Tool::Draw);
         assert!(core.draw_session);
+        // The release of the double-click adds nothing; the next stroke joins the re-entered drawing as
+        // one group, and a single undo takes that stroke (and the group) away again.
+        core.dispatch(Event::PointerUp(press([100., 100.], Button::Left, 2)), &st);
+        let count = |core: &Core| core.board().unwrap().items().into_iter().filter(|n| n.kind == Kind::Path).count();
+        assert_eq!(count(&core), 1);
+        core.dispatch(Event::PointerDown(press([100., 300.], Button::Left, 1)), &st);
+        core.dispatch(Event::PointerMove(press([160., 330.], Button::Left, 1)), &st);
+        core.dispatch(Event::PointerMove(press([220., 300.], Button::Left, 1)), &st);
+        core.dispatch(Event::PointerUp(press([220., 300.], Button::Left, 1)), &st);
+        let board = core.board().unwrap();
+        let strokes: Vec<_> = board.items().into_iter().filter(|n| n.kind == Kind::Path).collect();
+        assert_eq!(strokes.len(), 2);
+        assert!(strokes[0].group.is_some() && strokes[0].group == strokes[1].group, "appended to the same drawing");
+        core.run_action(Action::Undo);
+        let board = core.board().unwrap();
+        let strokes: Vec<_> = board.items().into_iter().filter(|n| n.kind == Kind::Path).collect();
+        assert_eq!(strokes.len(), 1);
+        assert_eq!(strokes[0].group, None);
+    }
+
+    #[test]
+    fn trackpad_gestures_setting_overrides_wheel_detection() {
+        let cam_after = |mode: &str, precise: bool| {
+            let mut core = open(Vec::new());
+            let st = core.ui_state(false, false);
+            core.dispatch(Event::Set("trackpadGestures".into(), settings::Value::Text(mode.into())), &st);
+            let wheel = gesture::Wheel { at: [400., 300.], dx: 0., dy: -30., ctrl: false, shift: false, alt: false, lines: false, precise };
+            core.dispatch(Event::Wheel(wheel), &st);
+            core.camera
+        };
+        // auto keeps the event's own detection; trackpad pans; mouse zooms.
+        assert_ne!(cam_after("auto", true).y, 0.);
+        assert_eq!(cam_after("auto", true).zoom, 1.);
+        assert!(cam_after("auto", false).zoom > 1.);
+        assert_eq!(cam_after("trackpad", false).zoom, 1.);
+        assert_ne!(cam_after("trackpad", false).y, 0.);
+        assert!(cam_after("mouse", true).zoom > 1.);
     }
 
     #[test]

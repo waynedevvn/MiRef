@@ -1554,5 +1554,13 @@
   "{count} images found on {host}": "Tìm thấy {count} ảnh trên {host}",
   "{count} images were converted to PNG in the PureRef 1.x copy. The originals on this board are unchanged.": "{count} ảnh đã được chuyển sang PNG trong bản sao PureRef 1.x. Ảnh gốc trên bảng này không thay đổi.",
   "{count} items are simplified in the PureRef file (tables, connectors, shapes, stickers, shaped crops, colour adjustments).": "{count} mục được đơn giản hoá trong tệp PureRef (bảng biểu, đường nối, hình, nhãn dán, vùng cắt có hình dạng, chỉnh màu).",
-  "{count} missing": "Thiếu {count}"
+  "{count} missing": "Thiếu {count}",
+  "Auto optimize imported images": "Tự động tối ưu ảnh nhập vào",
+  "Imported images are resized or converted when they are added. The original file is not kept in the board.": "Ảnh nhập vào được thu nhỏ hoặc chuyển đổi khi thêm. Tệp gốc không được giữ trong bảng.",
+  "Optimize: longest side (px)": "Tối ưu: cạnh dài nhất (px)",
+  "Optimize: format": "Tối ưu: định dạng",
+  "Optimize: JPG quality": "Tối ưu: chất lượng JPG",
+  "Keep": "Giữ nguyên",
+  "JPG": "JPG",
+  "PNG": "PNG"
 }

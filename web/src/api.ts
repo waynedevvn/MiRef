@@ -45,7 +45,8 @@ export interface App {
   pointer(kind: 'down' | 'move' | 'up' | 'cancel' | 'hold', id: number, x: number, y: number,
           button: number, mods: number, device: 'mouse' | 'touch' | 'pen', clicks: number,
           pressure: number): void;
-  wheel(x: number, y: number, dx: number, dy: number, mods: number): void;
+  /** `precise`: the browser event looks like trackpad input; the core applies the `trackpadGestures` setting to it. */
+  wheel(x: number, y: number, dx: number, dy: number, mods: number, precise?: boolean): void;
   pinch(x: number, y: number, scale: number, dx: number, dy: number): void;
   key(key: string, code: string, mods: number, down: boolean): boolean;   // true: handled
   ui(panel: string, id: string, value: unknown): void;
@@ -86,6 +87,10 @@ export interface App {
   dragFiles(over: boolean): void;
   drop(payload: DropPayload): void;                            // files, urls, html, text, at, fromPaste
   file(purpose: string, name: string, bytes: Uint8Array): void;   // after pickFile or fetch
+  /** The PNG of an `extractFrame` effect (empty bytes: extraction failed). */
+  framePng?(id: string, bytes: Uint8Array, dragOut: boolean): void;
+  /** Register a drop-in language pack JSON for a shipped language; true when accepted. */
+  registerLanguagePack?(code: string, json: string): boolean;
   /** A fetch reply or `replace` pick already stored in IndexedDB: metadata only, no bytes into wasm. False: send `file`. */
   filePrepared?(purpose: string, name: string, prepared: PreparedDropMeta): boolean;
   fileFailed(purpose: string, message: string): void;
@@ -157,6 +162,10 @@ export type ShellEffect =
   | { kind: 'imageOutputs'; target: 'download' | 'clipboard'; text: string; items: ImageOutput[]; fallback: PngRender | null }
   /** Save several files as sequential downloads (`Effect::SaveFiles`; no zip, no folder picker on web). */
   | { kind: 'downloadFiles'; files: { name: string; bytes: Uint8Array }[] }
+  /** Read the current frame of a GIF/animated WebP/video item as a PNG and answer with `App.framePng`. */
+  | { kind: 'extractFrame'; id: string; asset: string | null; dragOut: boolean }
+  /** The CPU share (percent) the media worker pool may use (`cpuAllocationPct`). */
+  | { kind: 'configurePerf'; cpuPct: number }
   | { kind: 'fullscreen'; on: boolean }
   | { kind: 'wakeLock'; on: boolean }
   | { kind: 'title'; text: string }

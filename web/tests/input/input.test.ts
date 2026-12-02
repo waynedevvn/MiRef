@@ -17,6 +17,8 @@ import {
   shouldBlockCanvasWheel,
 } from '../../src/input';
 import { createMockApp } from '../../src/mock';
+import { isPenEraser } from '../../src/input/pointer';
+import { isPreciseWheel } from '../../src/input/wheel';
 
 type Listener = (ev: unknown) => void;
 
@@ -425,6 +427,54 @@ describe('attachPointer', () => {
   });
 });
 
+describe('trackpad and stylus detection (#137, #163)', () => {
+  it('reads pixel, two-axis and small wheel steps as trackpad, notched wheels as a mouse', () => {
+    const read = (deltaMode: number, deltaX: number, deltaY: number) => isPreciseWheel({ deltaMode, deltaX, deltaY });
+    expect(read(0, 0, 100)).toBe(false); // notched wheel
+    expect(read(1, 0, 3)).toBe(false); // line mode
+    expect(read(0, 4, 100)).toBe(true); // horizontal movement
+    expect(read(0, 0, 7)).toBe(true); // small step
+    expect(read(0, 0, 120.5)).toBe(true); // fractional
+  });
+
+  it('marks the pen eraser end by button 5 or buttons & 32, never for mouse or touch', () => {
+    expect(isPenEraser('pen', { button: 5, buttons: 1 })).toBe(true);
+    expect(isPenEraser('pen', { button: 0, buttons: 32 })).toBe(true);
+    expect(isPenEraser('pen', { button: 0, buttons: 1 })).toBe(false);
+    expect(isPenEraser('mouse', { button: 5, buttons: 0 })).toBe(false);
+  });
+
+  it('forwards Mouse4/5 and pen eraser button 5 cleanly while blocking browser back/forward', () => {
+    const surface = new FakeElement();
+    const win = new FakeWindow();
+    const pointer = vi.fn();
+    const handle = attachPointer(
+      surface as unknown as HTMLElement,
+      { pointer, pinch: vi.fn() },
+      { win: win as unknown as Window },
+    );
+
+    surface.dispatch('pointerdown', makePointerEvent(surface, { pointerId: 1, pointerType: 'pen', button: 0, buttons: 32 }));
+    surface.dispatch('pointerup', makePointerEvent(surface, { pointerId: 1, pointerType: 'pen', button: 0, buttons: 0 }));
+    expect(pointer.mock.calls.map((c) => [c[0], c[4], c[6]])).toEqual([
+      ['down', 5, 'pen'],
+      ['up', 5, 'pen'],
+    ]);
+
+    pointer.mockClear();
+    surface.dispatch('pointerdown', makePointerEvent(surface, { pointerId: 2, pointerType: 'mouse', button: 3, buttons: 8 }));
+    surface.dispatch('pointerup', makePointerEvent(surface, { pointerId: 2, pointerType: 'mouse', button: 3, buttons: 0 }));
+    const aux3 = surface.dispatch('auxclick', { button: 3 });
+    const up4 = surface.dispatch('mouseup', { button: 4 });
+    const up0 = surface.dispatch('mouseup', { button: 0 });
+    expect(pointer.mock.calls.map((c) => [c[0], c[4]])).toEqual([['down', 3], ['up', 3]]);
+    expect(aux3.defaultPrevented).toBe(true);
+    expect(up4.defaultPrevented).toBe(true);
+    expect(up0.defaultPrevented).toBe(false);
+    handle.destroy();
+  });
+});
+
 describe('attachWheel', () => {
   it('routes normal wheel to app.wheel and ctrl+wheel to app.pinch', () => {
     const surface = new FakeElement();
@@ -451,7 +501,7 @@ describe('attachWheel', () => {
       metaKey: false,
     });
     expect(w1.defaultPrevented).toBe(true);
-    expect(wheel).toHaveBeenCalledWith(200, 200, 12, -24, MOD_SHIFT);
+    expect(wheel).toHaveBeenCalledWith(200, 200, 12, -24, MOD_SHIFT, true);
 
     const w2 = surface.dispatch('wheel', {
       clientX: 210,
@@ -602,7 +652,7 @@ describe('attachWheel', () => {
       metaKey: false,
     });
     expect(wBar.defaultPrevented).toBe(true);
-    expect(wheel).toHaveBeenCalledWith(200, 200, 30, -15, 0);
+    expect(wheel).toHaveBeenCalledWith(200, 200, 30, -15, 0, true);
 
     // 2. Ctrl+wheel (trackpad pinch) over selection bar zooms the canvas.
     const wPinch = doc.dispatch('wheel', {

@@ -1118,8 +1118,9 @@ pub fn specs() -> Vec<Spec> {
             action: Action::OpenShortcuts,
             label: tr_key("Keyboard shortcuts"),
             icon: Some("help-circle.svg"),
-            // PureRef Help is Control+H on every platform (not Cmd on macOS).
-            keys: &["ctrl+h", "?", "shift+/", "f1"],
+            // PureRef Help (Control+H on every platform) is the in-canvas Help overlay; the
+            // shortcuts sheet keeps `?` and F1.
+            keys: &["?", "shift+/", "f1"],
         },
         Spec {
             action: Action::OpenAbout,
@@ -1211,7 +1212,7 @@ pub fn specs() -> Vec<Spec> {
         Spec { action: Action::ToggleGroupLock, label: "Lock group", icon: None, keys: &[] },
         Spec { action: Action::ExportPurLegacy, label: "Export PureRef 1.x scene…", icon: None, keys: &[] },
         Spec { action: Action::CopyAsFile, label: "Copy as file", icon: None, keys: &[] },
-        Spec { action: Action::OpenHelpOverlay, label: "Help overlay", icon: None, keys: &[] },
+        Spec { action: Action::OpenHelpOverlay, label: "Help overlay", icon: None, keys: &["ctrl+h"] },
         Spec { action: Action::OpenLogViewer, label: "Show log", icon: None, keys: &[] },
         Spec { action: Action::ExportImagesDialog, label: "Export images…", icon: None, keys: &[] },
         Spec { action: Action::ExportSceneDialog, label: "Export scene…", icon: None, keys: &[] },

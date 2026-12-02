@@ -327,7 +327,10 @@ async fn test_1_founder_registers_appends_and_second_client_receives() {
     let m = server.metrics();
     assert_eq!(m.connections_accepted_total(), 2);
     assert_eq!(m.appends_total(), 2);
-    let prom = m.render(1_795_000_000_000);
+    // Render at the real clock: bytes sent are bucketed by the current month, so a fixed date fails
+    // as soon as the calendar month moves past it.
+    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let prom = m.render(now_ms);
     assert!(prom.contains("miref_keeper_boards 1\n"));
     assert!(prom.contains("miref_keeper_appends_total 2\n"));
     assert!(!prom.contains("miref_keeper_bytes_sent_month 0\n"));

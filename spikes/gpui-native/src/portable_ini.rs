@@ -112,7 +112,13 @@ pub(crate) fn portable_file() -> Option<PathBuf> {
 /// Valid drop-in catalogs `(code, json)` from each `dir` (`lang/<code>.json`), later folders winning.
 /// Codes must pass [`ref_core::i18n::valid_locale_code`]; files over 2 MiB or not JSON objects are skipped.
 pub(crate) fn lang_packs(dirs: &[PathBuf]) -> Vec<(String, String)> {
+    scan_lang_packs(dirs).0
+}
+
+/// [`lang_packs`] plus the file names of `.json` files that were skipped as unusable.
+fn scan_lang_packs(dirs: &[PathBuf]) -> (Vec<(String, String)>, Vec<String>) {
     let mut found: BTreeMap<String, String> = BTreeMap::new();
+    let mut bad = Vec::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
         let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
@@ -121,19 +127,38 @@ pub(crate) fn lang_packs(dirs: &[PathBuf]) -> Vec<(String, String)> {
             if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
                 continue;
             }
-            let Some(code) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-            if !ref_core::i18n::valid_locale_code(code)
-                || std::fs::metadata(&path).map_or(true, |m| !m.is_file() || m.len() > MAX_LANG_BYTES)
-            {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            if matches!(serde_json::from_str::<serde_json::Value>(&text), Ok(serde_json::Value::Object(_))) {
-                found.insert(code.to_owned(), text);
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let code = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let usable = ref_core::i18n::valid_locale_code(code)
+                && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_LANG_BYTES);
+            let text = if usable { std::fs::read_to_string(&path).ok() } else { None };
+            match text {
+                Some(text) if matches!(serde_json::from_str::<serde_json::Value>(&text), Ok(serde_json::Value::Object(_))) => {
+                    found.insert(code.to_owned(), text);
+                }
+                _ => bad.push(name),
             }
         }
     }
-    found.into_iter().collect()
+    (found.into_iter().collect(), bad)
+}
+
+/// Register every drop-in `lang/*.json` from `dirs` with the i18n layer at start-up. Bad files (unsafe
+/// code, oversized, not a JSON object, or a language MiRef does not ship) never fail: they are
+/// summed up in one notice message returned for the caller to show.
+pub(crate) fn register_lang_packs(dirs: &[PathBuf]) -> Option<String> {
+    let (packs, mut bad) = scan_lang_packs(dirs);
+    for (code, json) in packs {
+        if ref_core::i18n::register_pack(&code, &json).is_none() {
+            bad.push(format!("{code}.json"));
+        }
+    }
+    if bad.is_empty() {
+        return None;
+    }
+    bad.sort();
+    bad.dedup();
+    Some(format!("Could not load language file(s): {}", bad.join(", ")))
 }
 
 /// The `lang/` folders checked at startup: beside the executable, then in the config root.
@@ -183,6 +208,17 @@ mod tests {
         // Calling again leaves existing files untouched.
         ensure_settings_file(&path).unwrap();
         assert_eq!(load(&path).unwrap(), values);
+    }
+
+    #[test]
+    fn register_lang_packs_loads_good_files_and_reports_bad_ones_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("vi.json"), r#"{"Undo":"Hoàn tác"}"#).unwrap();
+        std::fs::write(dir.path().join("fr.json"), "not json").unwrap();
+        std::fs::write(dir.path().join("xx.json"), r#"{"Undo":"u"}"#).unwrap();
+        let notice = register_lang_packs(&[dir.path().into()]).expect("one notice");
+        assert!(notice.contains("fr.json") && notice.contains("xx.json") && !notice.contains("vi.json"), "{notice}");
+        assert!(register_lang_packs(&[dir.path().join("missing")]).is_none());
     }
 
     #[test]

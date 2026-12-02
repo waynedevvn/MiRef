@@ -1554,5 +1554,13 @@
   "{count} images found on {host}": "在 {host} 上找到 {count} 張圖片",
   "{count} images were converted to PNG in the PureRef 1.x copy. The originals on this board are unchanged.": "{count} 張圖片已在 PureRef 1.x 副本中轉換為 PNG。此畫板上的原圖維持不變。",
   "{count} items are simplified in the PureRef file (tables, connectors, shapes, stickers, shaped crops, colour adjustments).": "{count} 個項目在 PureRef 檔案中被簡化（表格、連接線、形狀、貼紙、形狀裁切、顏色調整）。",
-  "{count} missing": "遺失 {count} 個"
+  "{count} missing": "遺失 {count} 個",
+  "Auto optimize imported images": "自動最佳化匯入的圖片",
+  "Imported images are resized or converted when they are added. The original file is not kept in the board.": "匯入的圖片在加入時會被縮小或轉換，原始檔案不會保留在白板中。",
+  "Optimize: longest side (px)": "最佳化：最長邊 (px)",
+  "Optimize: format": "最佳化：格式",
+  "Optimize: JPG quality": "最佳化：JPG 品質",
+  "Keep": "保持不變",
+  "JPG": "JPG",
+  "PNG": "PNG"
 }

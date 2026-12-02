@@ -38,6 +38,17 @@ export interface WheelHandle {
   destroy(): void;
 }
 
+/**
+ * Whether a wheel event looks like trackpad (precise) scrolling: pixel-mode, with horizontal movement,
+ * fractional deltas, or a small vertical step no notched wheel gives (notches are >= 50 px, `#137`).
+ * The core applies the `trackpadGestures` setting (`auto` | `trackpad` | `mouse`) on top of this reading.
+ */
+export function isPreciseWheel(e: Pick<WheelEvent, 'deltaMode' | 'deltaX' | 'deltaY'>): boolean {
+  if (e.deltaMode !== 0) return false;
+  if (e.deltaX !== 0) return true;
+  return !Number.isInteger(e.deltaY) || Math.abs(e.deltaY) < 50;
+}
+
 /** Convert a normalized ctrl+wheel vertical delta into a positive zoom scale multiplier. */
 export function ctrlWheelToScale(dy: number): number {
   const clamped = Math.max(-MAX_CTRL_WHEEL_DELTA, Math.min(MAX_CTRL_WHEEL_DELTA, dy));
@@ -140,7 +151,7 @@ export function attachWheel(
       return;
     }
 
-    app.wheel(x, y, dx, dy, eventMods(e));
+    app.wheel(x, y, dx, dy, eventMods(e), isPreciseWheel(e));
     notify();
   };
 

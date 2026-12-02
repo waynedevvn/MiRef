@@ -162,7 +162,8 @@ async function phoneFlow(page: Page, editHost: Host, baseURL: string, info: Test
   await expect(page.locator('[data-node-id="dock:hand"]')).toHaveCount(0);
   await expect(page.locator('[data-node-id="topbar:layers"]')).toHaveCount(0);
   await expect(node(page, 'topbar:menu')).toBeVisible();
-  await expect(node(page, 'topbar:save')).toBeVisible();
+  // A settled save shows no label (56f0fd2f, owner feedback 29/11): saving is automatic.
+  await expect(page.locator('[data-node-id="topbar:save"]')).toHaveCount(0);
   await expect(node(page, 'pages:chip')).toBeVisible();
   await expect(node(page, 'camera:zoom')).toBeVisible();
   // The title is one line: same height as the bar's buttons, cut with an ellipsis when long.
@@ -237,7 +238,11 @@ async function phoneFlow(page: Page, editHost: Host, baseURL: string, info: Test
   await expect(node(page, 'dock:shape:star')).toBeVisible();
   await node(page, 'dock:shape:star').click();
   await expect(node(page, 'dock:shape:star')).toHaveCount(0);
+  // A tap on the inactive Select slot arms Select and opens its marquee palette (ab95acf6); the phone's first board
+  // press only closes an open sheet, so pick the Rectangle tile (closes it, keeps Select) before tapping the photo.
   await node(page, 'dock:select').click();
+  await node(page, 'dock:select:rect').click();
+  await expect(node(page, 'dock:select:rect')).toHaveCount(0);
 
   // A photo selected: the style bar replaces the tool bar and starts with Done; the control row stays.
   const photo = await visibleImage(page);

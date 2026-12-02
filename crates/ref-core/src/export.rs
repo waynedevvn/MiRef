@@ -3440,6 +3440,12 @@ impl FileFormat {
 /// Encode RGBA pixels as `format` (`Original` means PNG here).
 #[cfg(feature = "cpu-export")]
 pub(crate) fn encode_as(image: &image::RgbaImage, format: FileFormat) -> Result<Vec<u8>> {
+    encode_as_quality(image, format, 95)
+}
+
+/// [`encode_as`] with an explicit JPEG quality (`1..=100`).
+#[cfg(feature = "cpu-export")]
+pub(crate) fn encode_as_quality(image: &image::RgbaImage, format: FileFormat, quality: u8) -> Result<Vec<u8>> {
     let mut out = Cursor::new(Vec::new());
     match format {
         FileFormat::Jpg => {
@@ -3450,7 +3456,7 @@ pub(crate) fn encode_as(image: &image::RgbaImage, format: FileFormat) -> Result<
                     dst[i] = ((u32::from(src[i]) * a + 255 * (255 - a) + 127) / 255) as u8;
                 }
             }
-            rgb.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95))?;
+            rgb.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100)))?;
         }
         FileFormat::Bmp => image.write_to(&mut out, image::ImageFormat::Bmp)?,
         FileFormat::Png | FileFormat::Original => image.write_to(&mut out, image::ImageFormat::Png)?,

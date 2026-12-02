@@ -12,6 +12,7 @@ import { putBlobFromWorker, StorageQuotaError } from '../../src/platform/worker'
 import {
   attachMediaIn,
   createMediaWorkerPool,
+  workerCountFor,
   filenameFromUrl,
   formatPickerAccept,
   parseUriList,
@@ -176,6 +177,23 @@ describe('EXIF orientation fixture (spec 6.5)', () => {
     expect(bytes[1]).toBe(0xd8);
     // Step-1 player header reader swaps dimensions for EXIF orientations 5..8, matching core sniff_mime_and_dims.
     expect(sizeFromHeader(bytes)).toEqual([80, 120]);
+  });
+});
+
+describe('cpuAllocationPct pool sizing (#154)', () => {
+  it('takes that share of the cores, at least 1, capped, and 1 on phones', () => {
+    expect(workerCountFor(50, 8)).toBe(4);
+    expect(workerCountFor(1, 8)).toBe(1);
+    expect(workerCountFor(100, 32)).toBe(8);
+    expect(workerCountFor(100, 8, true)).toBe(1);
+    expect(workerCountFor(undefined, 8)).toBe(2);
+  });
+
+  it('resizes an open pool when the share changes', () => {
+    const pool = createMediaWorkerPool({ localDeps: {} });
+    pool.setCpuPct(25);
+    expect(pool.size).toBe(workerCountFor(25, navigator.hardwareConcurrency || 2));
+    pool.destroy();
   });
 });
 

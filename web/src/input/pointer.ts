@@ -10,6 +10,13 @@ import {
 } from './mods';
 
 const MIN_PINCH_DIST = 1;
+/** `PointerEvent.button` of a stylus's eraser end; the wasm app turns it into an eraser stroke (`#163`). */
+export const PEN_ERASER_BUTTON = 5;
+
+/** Whether `e` is the eraser end of a pen (Chrome reports button 5, others set `buttons & 32`). */
+export function isPenEraser(device: PointerDevice, e: Pick<PointerEvent, 'button' | 'buttons'>): boolean {
+  return device === 'pen' && (e.button === PEN_ERASER_BUTTON || (e.buttons & 32) !== 0);
+}
 const DEFAULT_CLICK_INTERVAL_MS = 400;
 const DEFAULT_HOLD_DELAY_MS = 500;
 const MOUSE_CLICK_SLOP_PX = 8;
@@ -220,6 +227,11 @@ export function attachPointer(
     }
   };
 
+  const onBackForward = (e: MouseEvent) => {
+    // Mouse 4/5 are core bindings (pan, scale, ...): keep the browser from navigating back or forward.
+    if ((e.button === 3 || e.button === 4) && !isIgnoredPanel(e.target)) e.preventDefault();
+  };
+
   const clickSlopFor = (device: PointerDevice) =>
     device === 'touch' ? TOUCH_CLICK_SLOP_PX : MOUSE_CLICK_SLOP_PX;
 
@@ -350,7 +362,8 @@ export function attachPointer(
       notify();
     }
 
-    const button = e.button >= 0 ? e.button : 0;
+    // A stylus's eraser end reports button 5 (or `buttons & 32`); the core erases for it while the Draw tool is on.
+    const button = isPenEraser(device, e) ? PEN_ERASER_BUTTON : e.button >= 0 ? e.button : 0;
     const clicks = nextClicks(x, y, button, device, e.detail);
     capture(e.pointerId);
     single = {
@@ -550,7 +563,13 @@ export function attachPointer(
     const [x, y] = fromLostCapture
       ? [s.lastX, s.lastY]
       : surfacePoint(surface, e.clientX, e.clientY);
-    const button = fromLostCapture ? s.button : (e.button >= 0 ? e.button : s.button);
+    const button = fromLostCapture
+      ? s.button
+      : s.button === PEN_ERASER_BUTTON
+        ? PEN_ERASER_BUTTON
+        : e.button >= 0
+          ? e.button
+          : s.button;
     const clicks = kind === 'up' ? s.clicks : 0;
     const mods = fromLostCapture ? s.mods : eventMods(e);
     app.pointer(kind, e.pointerId, x, y, button, mods, s.device, clicks, s.pressure);
@@ -611,6 +630,8 @@ export function attachPointer(
   surface.addEventListener('pointercancel', onPointerCancel);
   surface.addEventListener('lostpointercapture', onLostPointerCapture);
   surface.addEventListener('contextmenu', onContextMenu);
+  surface.addEventListener('mouseup', onBackForward);
+  surface.addEventListener('auxclick', onBackForward);
   surface.addEventListener('touchmove', onTouchMove, { passive: false });
   win.addEventListener('blur', onBlur);
 
@@ -628,6 +649,8 @@ export function attachPointer(
       surface.removeEventListener('pointercancel', onPointerCancel);
       surface.removeEventListener('lostpointercapture', onLostPointerCapture);
       surface.removeEventListener('contextmenu', onContextMenu);
+      surface.removeEventListener('mouseup', onBackForward);
+      surface.removeEventListener('auxclick', onBackForward);
       surface.removeEventListener('touchmove', onTouchMove);
       win.removeEventListener('blur', onBlur);
       surface.style.touchAction = prevTouchAction;
