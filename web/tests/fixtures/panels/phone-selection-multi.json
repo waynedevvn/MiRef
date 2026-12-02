@@ -2,7 +2,7 @@
   "id": "selection",
   "widget": {
     "type": "row",
-    "gap": 3.0
+    "gap": 8.0
   },
   "children": [
     {
@@ -391,90 +391,6 @@
       "children": []
     },
     {
-      "id": "sel:grayscale",
-      "widget": {
-        "type": "iconButton",
-        "icon": "grayscale.svg",
-        "tooltip": "Grayscale (⌥G)",
-        "selected": false,
-        "disabled": false
-      },
-      "children": []
-    },
-    {
-      "id": "sel:pixel-sharp",
-      "widget": {
-        "type": "iconButton",
-        "icon": "pixel-sharp.svg",
-        "tooltip": "Pixel-art sharp (⌥T)",
-        "selected": false,
-        "disabled": false
-      },
-      "children": []
-    },
-    {
-      "id": "sel:flip-h",
-      "widget": {
-        "type": "iconButton",
-        "icon": "flip-horizontal.svg",
-        "tooltip": "Flip horizontally",
-        "selected": false,
-        "disabled": false
-      },
-      "children": []
-    },
-    {
-      "id": "sel:flip-v",
-      "widget": {
-        "type": "iconButton",
-        "icon": "flip-vertical.svg",
-        "tooltip": "Flip vertically",
-        "selected": false,
-        "disabled": false
-      },
-      "children": []
-    },
-    {
-      "id": "sel:rotate-left",
-      "widget": {
-        "type": "iconButton",
-        "icon": "rotate-left.svg",
-        "tooltip": "Rotate 90° left (⌥[)",
-        "selected": false,
-        "disabled": false
-      },
-      "children": []
-    },
-    {
-      "id": "sel:rotate-right",
-      "widget": {
-        "type": "iconButton",
-        "icon": "rotate-right.svg",
-        "tooltip": "Rotate 90° right (⌥])",
-        "selected": false,
-        "disabled": false
-      },
-      "children": []
-    },
-    {
-      "id": "sel:multi-actions-sep",
-      "widget": {
-        "type": "divider"
-      },
-      "children": []
-    },
-    {
-      "id": "sel:wrap-frame",
-      "widget": {
-        "type": "iconButton",
-        "icon": "tool-frame.svg",
-        "tooltip": "Wrap in frame",
-        "selected": false,
-        "disabled": false
-      },
-      "children": []
-    },
-    {
       "id": "sel:lock",
       "widget": {
         "type": "iconButton",
@@ -540,7 +456,7 @@
                 "type": "button",
                 "label": "Bring to front",
                 "icon": "bring-front.svg",
-                "shortcut": "⇧⌘]",
+                "shortcut": "↑",
                 "selected": false,
                 "disabled": false,
                 "danger": false,
@@ -554,7 +470,7 @@
                 "type": "button",
                 "label": "Send to back",
                 "icon": "send-back.svg",
-                "shortcut": "⇧⌘[",
+                "shortcut": "↓",
                 "selected": false,
                 "disabled": false,
                 "danger": false,
@@ -598,6 +514,62 @@
               "children": []
             },
             {
+              "id": "sel:flip-h",
+              "widget": {
+                "type": "button",
+                "label": "Flip horizontally",
+                "icon": "flip-horizontal.svg",
+                "shortcut": "⌥⇧H",
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "sel:flip-v",
+              "widget": {
+                "type": "button",
+                "label": "Flip vertically",
+                "icon": "flip-vertical.svg",
+                "shortcut": "⌥⇧V",
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "sel:rotate-left",
+              "widget": {
+                "type": "button",
+                "label": "Rotate 90° left",
+                "icon": "rotate-left.svg",
+                "shortcut": "⌥[",
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "sel:rotate-right",
+              "widget": {
+                "type": "button",
+                "label": "Rotate 90° right",
+                "icon": "rotate-right.svg",
+                "shortcut": "⌥]",
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
               "id": "sel:reset-rotation",
               "widget": {
                 "type": "button",
@@ -606,6 +578,48 @@
                 "shortcut": null,
                 "selected": false,
                 "disabled": true,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "sel:grayscale",
+              "widget": {
+                "type": "button",
+                "label": "Grayscale",
+                "icon": "grayscale.svg",
+                "shortcut": "⌥G",
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "sel:pixel-sharp",
+              "widget": {
+                "type": "button",
+                "label": "Pixel-art sharp",
+                "icon": "pixel-sharp.svg",
+                "shortcut": "⌥T",
+                "selected": false,
+                "disabled": false,
+                "danger": false,
+                "swatch": null
+              },
+              "children": []
+            },
+            {
+              "id": "sel:wrap-frame",
+              "widget": {
+                "type": "button",
+                "label": "Wrap in frame",
+                "icon": "tool-frame.svg",
+                "shortcut": null,
+                "selected": false,
+                "disabled": false,
                 "danger": false,
                 "swatch": null
               },

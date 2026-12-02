@@ -541,6 +541,7 @@
       83.400024
     ],
     "topLabelLift": 0.0,
+    "selectionEditKey": "\"note-1\":Camera { x: 0.0, y: 0.0, zoom: 0.64, flip_x: false }:Item { origin: [87.5, 816.25, 0.0], box_size: Some([342.0, 83.4]), text_scale: 1.5625 }",
     "contextMenuAt": null,
     "parts": [
       {
@@ -548,11 +549,11 @@
         "key": "caret",
         "rect": [
           144.97803,
-          575.55457,
+          574.99,
           1.5,
-          11.5
+          16.79
         ],
-        "color": "#1a140c",
+        "color": "#dfd7cb",
         "collapsed": true
       }
     ]
@@ -566,6 +567,7 @@
       83.400024
     ],
     "topLabelLift": 0.0,
+    "selectionEditKey": "\"note-1\":Camera { x: 0.0, y: 0.0, zoom: 0.64, flip_x: false }:Item { origin: [87.5, 816.25, 0.0], box_size: Some([342.0, 83.4]), text_scale: 1.5625 }",
     "contextMenuAt": null,
     "parts": [
       {
@@ -573,9 +575,9 @@
         "key": "text-sel-0",
         "rect": [
           149.50708,
-          558.7645,
+          558.2,
           77.91699,
-          11.5
+          16.79
         ],
         "fill": "rgba(124, 156, 255, 0.161)",
         "strokeWidth": 0.0,
@@ -587,11 +589,11 @@
         "key": "caret",
         "rect": [
           226.67407,
-          558.7645,
+          558.2,
           1.5,
-          11.5
+          16.79
         ],
-        "color": "#1a140c",
+        "color": "#dfd7cb",
         "collapsed": false
       }
     ]
@@ -600,21 +602,22 @@
     "cursor": "default",
     "selectionBox": [
       90.718216,
-      576.93134,
+      570.537,
       527.9386,
       380.04144
     ],
     "topLabelLift": 0.0,
+    "selectionEditKey": "\"note-1\":Camera { x: 0.0, y: -120.84851996878922, zoom: 1.0, flip_x: false }:Item { origin: [87.5, 816.25, 30.0], box_size: Some([342.0, 83.4]), text_scale: 1.5625 }",
     "contextMenuAt": null,
     "parts": [
       {
         "kind": "rect",
         "key": "text-sel-0",
         "rect": [
-          241.34755,
-          728.4236,
+          239.72221,
+          720.7117,
           121.7453,
-          17.96875
+          26.234375
         ],
         "fill": "rgba(124, 156, 255, 0.161)",
         "strokeWidth": 0.0,
@@ -626,12 +629,12 @@
         "kind": "caret",
         "key": "caret",
         "rect": [
-          354.18747,
-          758.8599,
+          352.56213,
+          751.148,
           1.5,
-          17.96875
+          26.234375
         ],
-        "color": "#1a140c",
+        "color": "#dfd7cb",
         "collapsed": false,
         "angle": 0.5235988
       }

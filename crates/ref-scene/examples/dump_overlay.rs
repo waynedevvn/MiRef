@@ -37,7 +37,7 @@ impl Store for MemStore {
 const SIZE: [f32; 2] = [1280., 800.];
 
 fn ptr(at: [f64; 2]) -> Pointer {
-    Pointer { at, button: Button::Left, shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, pressure: None }
+    Pointer { at, button: Button::Left, shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, held: None, pressure: None }
 }
 
 fn setup_board(theme: &str) -> Core {

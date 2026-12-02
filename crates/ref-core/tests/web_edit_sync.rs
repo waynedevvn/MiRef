@@ -730,14 +730,14 @@ fn removed_while_offline_with_unsent_edits_deletes_local_doc_and_pending_blobs()
 }
 
 #[test]
-fn heic_header_sniffs_as_image_heic_and_is_refused_without_hitting_avif_or_mp4() {
+fn heic_is_kept_as_original_and_malformed_heic_is_refused_without_hitting_avif_or_mp4() {
     for brand in [
         b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs", b"mif1", b"msf1",
     ] {
         let bytes = ftyp_box(brand, &[b"mif1"]);
         let (mime, _, _) = library::sniff_mime_and_dims(&bytes);
         assert_eq!(mime, "image/heic", "brand {:?}", std::str::from_utf8(brand));
-        assert!(!library::is_supported_media_mime(&mime));
+        assert!(library::is_supported_media_mime(&mime));
     }
 
     // AVIF (direct brand and mif1+avif compatible brand) and MP4 are NOT misclassified as HEIC.
@@ -748,7 +748,8 @@ fn heic_header_sniffs_as_image_heic_and_is_refused_without_hitting_avif_or_mp4()
     assert!(library::is_supported_media_mime("image/avif"));
     assert!(library::is_supported_media_mime("video/mp4"));
 
-    // HEIC is refused across Event::File, Event::Drop, replace_with_file, and finish_fetch.
+    // A HEIC without a readable primary item (header only) is refused across Event::File,
+    // Event::Drop, replace_with_file, and finish_fetch instead of placed at an invented size.
     let mut core = make_core(MemStore::default(), FakeDevice::new(3, "Dev"), 1, Capabilities::all());
     let _ = library::create(&mut core, "Test", "");
     let heic = ftyp_box(b"heic", &[b"mif1"]);
@@ -798,6 +799,32 @@ fn heic_header_sniffs_as_image_heic_and_is_refused_without_hitting_avif_or_mp4()
     let replace_fx = media::replace_with_file(&mut core, "photo.heic", heic);
     assert!(replace_fx.iter().any(|e| matches!(e, Effect::Error(m) if m == "Unsupported media format")));
     assert_eq!(core.board().unwrap().items()[0].asset, orig_asset);
+
+    // A real HEIC (primary item 120 × 80 turned 90°) is stored byte for byte at its upright size.
+    let heic = heif_still(b"heic", 120, 80, 1);
+    assert_eq!(library::sniff_mime_and_dims(&heic), ("image/heic".into(), 80., 120.));
+    let fx = core.dispatch(
+        Event::File { purpose: "add-media".into(), name: "photo.heic".into(), bytes: heic.clone() },
+        &core.ui_state(false, false),
+    );
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Error(_))), "{fx:?}");
+    let hash = blake3::hash(&heic).to_hex().to_string();
+    let placed = core.board().unwrap().items().into_iter().find(|n| n.asset.as_deref() == Some(hash.as_str())).cloned();
+    let placed = placed.expect("HEIC placed");
+    assert!((placed.height / placed.width - 1.5).abs() < 1e-6, "{}x{}", placed.width, placed.height);
+}
+
+/// Minimal HEIF still: `ftyp`, then `meta` with `pitm` → item 1 → `ispe` (+ `irot`).
+fn heif_still(brand: &[u8; 4], w: u32, h: u32, irot: u8) -> Vec<u8> {
+    fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        [&((body.len() + 8) as u32).to_be_bytes()[..], kind, body].concat()
+    }
+    let ispe = bx(b"ispe", &[&[0u8; 4][..], &w.to_be_bytes(), &h.to_be_bytes()].concat());
+    let ipco = bx(b"ipco", &[ispe, bx(b"irot", &[irot])].concat());
+    let ipma = bx(b"ipma", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 2, 0x81, 0x82]);
+    let pitm = bx(b"pitm", &[0, 0, 0, 0, 0, 1]);
+    let meta = bx(b"meta", &[&[0u8; 4][..], &pitm, &bx(b"iprp", &[ipco, ipma].concat())].concat());
+    [ftyp_box(brand, &[b"mif1"]), meta].concat()
 }
 
 #[test]
@@ -846,6 +873,19 @@ fn prime_dhash_skips_decoder_in_store_blob() {
     let unprimed_asset = library::store_blob(&mut core, "unprimed.png", &unprimed).unwrap();
     assert_eq!(dedup::dhash_decode_count(), before_unprimed + 1);
     assert!(unprimed_asset.dhash.is_some());
+}
+
+#[test]
+fn a_local_board_pins_every_original_it_references() {
+    let mut core = make_core(MemStore::default(), FakeDevice::new(6, "Web"), 1, Capabilities::web_editor());
+    let mut img = place(Tool::Rectangle, [0., 0.], 1.0, 0).unwrap();
+    img.id = "local-1".into();
+    img.kind = ref_editor::Kind::Image;
+    img.asset = Some("dd".repeat(32));
+    let _ = library::create_fixture(&mut core, "Local", vec![img]);
+    // Nothing else ever holds a copy, so nothing is pending, yet the original must never be evicted.
+    assert!(core.pending_uploads().is_empty());
+    assert_eq!(core.unreplicated_blobs(), vec!["dd".repeat(32)]);
 }
 
 #[test]
@@ -942,6 +982,16 @@ fn pending_uploads_survive_reload_and_clear_on_blob_served() {
     assert_eq!(reloaded.pending_uploads(), expected);
     assert_eq!(sync::status_note(&reloaded).as_deref(), Some("Sending 2 images…"));
 
+    // A device without a serving role (view-only guest, unknown node) read h1 and left: still pending.
+    let fx0 = reloaded.dispatch(
+        Event::Net(net::In::BlobServed { board: board_id.clone(), hash: h1.clone(), node: "ab".repeat(32) }),
+        &Default::default(),
+    );
+    assert!(fx0.is_empty(), "{fx0:?}");
+    assert_eq!(reloaded.pending_uploads(), expected);
+    // On a shared board the store pins exactly what no serving peer or Keeper holds yet.
+    assert_eq!(reloaded.unreplicated_blobs(), expected);
+
     // First BlobServed removes h1.
     let fx1 = reloaded.dispatch(
         Event::Net(net::In::BlobServed {
@@ -982,37 +1032,48 @@ fn accepts_file_and_media_limits_enforce_size_count_pixels_and_board_files() {
 
     // Size limit names desktop app when over reduced web limit.
     assert_eq!(core.accepts_file("ok.png", 1024), Ok(()));
-    assert_eq!(core.accepts_file("photo.heic", 1024), Ok(()));
+    for name in ["photo.heic", "photo.HEIF", "logo.svg", "favicon.ico"] {
+        assert_eq!(core.accepts_file(name, 1024), Ok(()), "{name}");
+    }
     let err_size = core.accepts_file("huge.png", 33 * 1024 * 1024).unwrap_err();
     assert!(err_size.contains("32 MB") && err_size.contains("desktop app"), "{err_size}");
 
-    // Board files refused on web (!caps.library).
-    let err_board = core.accepts_file("ref.pur", 1024).unwrap_err();
+    // A board file on web can only join the open board as a page; with no board open it is refused (!caps.library).
+    assert_eq!(core.accepts_file("ref.pur", 1024), Ok(()));
+    let home = make_core(MemStore::default(), FakeDevice::new(7, "Phone"), 1, Capabilities::web_editor());
+    let err_board = home.accepts_file("ref.pur", 1024).unwrap_err();
     assert!(err_board.contains("desktop app"), "{err_board}");
 
     // Unsupported non-media extension refused before reading.
     assert_eq!(core.accepts_file("readme.txt", 100).unwrap_err(), "Unsupported media format");
 
-    // Dropping a .pur file on web returns the desktop-app message and does not replace the board.
+    // Dropping a .pur file on web offers only "into this board" (no library for a new board) and never replaces the board.
     let board_id_before = core.board_id().unwrap().to_owned();
     let pur_fx = core.dispatch(
         Event::File { purpose: "drop".into(), name: "ref.pur".into(), bytes: b"not-a-pur".to_vec() },
         &core.ui_state(false, false),
     );
-    assert!(pur_fx.iter().any(|e| matches!(e, Effect::Error(m) if m.contains("desktop app"))));
+    assert!(!pur_fx.iter().any(|e| matches!(e, Effect::Error(_))));
+    let dialog = core.panel(ref_core::ui::Panel::ImportChoice).expect("page choice dialog");
+    assert!(dialog.find("import-choice:current").is_some() && dialog.find("import-choice:board").is_none());
     assert_eq!(core.board_id(), Some(board_id_before.as_str()));
 
-    // Pixel limit (50x50 = 2500 > 1000) refused naming desktop app.
+    // The pixel limit bounds derived decodes only: a 50x50 original (2500 > 1000 px) is admitted
+    // at its real size, while a malformed header is refused instead of placed at an invented size.
     let big_px = solid_png(50, 50, [10, 20, 30, 255]);
     let px_fx = core.dispatch(
-        Event::File { purpose: "add-media".into(), name: "big_px.png".into(), bytes: big_px },
+        Event::File { purpose: "add-media".into(), name: "big_px.png".into(), bytes: big_px.clone() },
         &core.ui_state(false, false),
     );
-    assert!(
-        px_fx.iter().any(|e| matches!(e, Effect::Error(m) if m.contains("desktop app"))),
-        "expected pixel-limit error naming desktop app: {px_fx:?}"
+    assert!(!px_fx.iter().any(|e| matches!(e, Effect::Error(_))), "{px_fx:?}");
+    let placed = core.board().unwrap().items()[0].clone();
+    assert_eq!((placed.width, placed.height), (50., 50.));
+    let bad_fx = core.dispatch(
+        Event::File { purpose: "add-media".into(), name: "bad.png".into(), bytes: big_px[..20].to_vec() },
+        &core.ui_state(false, false),
     );
-    assert!(core.board().unwrap().items().is_empty());
+    assert!(bad_fx.iter().any(|e| matches!(e, Effect::Error(_))), "{bad_fx:?}");
+    assert_eq!(core.board().unwrap().items().len(), 1);
 
     // Batch count limit (3 files > max_files 2) refused naming desktop app.
     let p1 = solid_png(10, 10, [10, 0, 0, 255]);
@@ -1033,7 +1094,7 @@ fn accepts_file_and_media_limits_enforce_size_count_pixels_and_board_files() {
         batch_fx.iter().any(|e| matches!(e, Effect::Error(m) if m.contains('2') && m.contains("desktop app"))),
         "expected file-count limit error naming desktop app: {batch_fx:?}"
     );
-    assert!(core.board().unwrap().items().is_empty());
+    assert_eq!(core.board().unwrap().items().len(), 1);
 
     // Within limits (2 small images) succeeds.
     let p1 = solid_png(10, 10, [10, 0, 0, 255]);
@@ -1049,7 +1110,7 @@ fn accepts_file_and_media_limits_enforce_size_count_pixels_and_board_files() {
         &core.ui_state(false, false),
     );
     assert!(!ok_fx.iter().any(|e| matches!(e, Effect::Error(_))), "{ok_fx:?}");
-    assert_eq!(core.board().unwrap().items().len(), 2);
+    assert_eq!(core.board().unwrap().items().len(), 3);
 }
 
 #[test]

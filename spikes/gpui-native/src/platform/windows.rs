@@ -7,6 +7,7 @@ pub mod tab_pointer;
 
 mod dialogs;
 mod drag;
+mod levels;
 mod window_state;
 
 #[cfg(target_os = "windows")]
@@ -69,6 +70,7 @@ pub(self) struct SurfaceRegistry {
     next_token: u64,
     surfaces: HashMap<isize, SurfaceEntry>,
     click_through: HashMap<isize, WinClickThroughState>,
+    window_locked: HashSet<isize>,
     subclassed: HashSet<isize>,
 }
 
@@ -78,6 +80,7 @@ impl SurfaceRegistry {
             next_token: 1,
             surfaces: HashMap::new(),
             click_through: HashMap::new(),
+            window_locked: HashSet::new(),
             subclassed: HashSet::new(),
         }
     }
@@ -147,11 +150,27 @@ impl SurfaceRegistry {
         }
     }
 
-    /// Unconditionally clear surface, click-through, and subclass state for a destroyed parent HWND.
+    /// Unconditionally clear surface, click-through, window-lock, and subclass state for a destroyed parent HWND.
     pub(self) fn unregister_window(&mut self, parent_hwnd: isize) -> Option<isize> {
         self.click_through.remove(&parent_hwnd);
+        self.window_locked.remove(&parent_hwnd);
         self.subclassed.remove(&parent_hwnd);
         self.surfaces.remove(&parent_hwnd).map(|e| e.child_hwnd)
+    }
+
+    pub(self) fn set_window_locked(&mut self, parent_hwnd: isize, locked: bool) {
+        if parent_hwnd == 0 {
+            return;
+        }
+        if locked {
+            self.window_locked.insert(parent_hwnd);
+        } else {
+            self.window_locked.remove(&parent_hwnd);
+        }
+    }
+
+    pub(self) fn is_window_locked(&self, parent_hwnd: isize) -> bool {
+        parent_hwnd != 0 && self.window_locked.contains(&parent_hwnd)
     }
 
     pub(self) fn set_click_through(&mut self, parent_hwnd: isize, active: bool) {
@@ -325,18 +344,20 @@ mod imp {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetClientRect, GetCursorPos,
-        GetForegroundWindow, GetParent, GetWindowLongPtrW, HTTRANSPARENT, HWND_BOTTOM, IsWindow,
-        KillTimer, MA_NOACTIVATE, RegisterClassW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
-        SWP_NOOWNERZORDER, SWP_NOREDRAW, SendMessageW, SetForegroundWindow, SetTimer,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CHAR, WM_DEADCHAR, WM_DESTROY,
-        WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-        WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
-        WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR,
-        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_UNICHAR, WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN,
-        WM_XBUTTONUP, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY,
-        WS_EX_TRANSPARENT, WS_VISIBLE, WM_CAPTURECHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
-        WM_MOVING,
+        GetForegroundWindow, GetParent, GetWindowLongPtrW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+        HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT,
+        HWND_BOTTOM, IsWindow, IsZoomed, KillTimer, MA_NOACTIVATE, RegisterClassW, SC_MOVE,
+        SC_SIZE, SIZE_MINIMIZED, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
+        SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, WM_CAPTURECHANGED, WM_CHAR,
+        WM_DEADCHAR, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_MOVING, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDBLCLK,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND,
+        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_UNICHAR, WM_WINDOWPOSCHANGED,
+        WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
+        WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TRANSPARENT, WS_VISIBLE,
     };
 
     pub use chrome::render_window_controls;
@@ -740,8 +761,13 @@ mod imp {
         // Tab pointer teardown runs while the HWND is still alive so capture/timer are released.
         if msg == WM_DESTROY {
             tab_pointer::on_window_destroyed(parent_raw);
+            super::levels::forget(parent_raw);
             let _ = unsafe { KillTimer(hwnd, CLICK_THROUGH_TIMER_ID) };
-            SURFACES.with(|reg| reg.borrow_mut().set_click_through(parent_raw, false));
+            SURFACES.with(|reg| {
+                let mut reg = reg.borrow_mut();
+                reg.set_click_through(parent_raw, false);
+                reg.set_window_locked(parent_raw, false);
+            });
             clear_click_through_style(hwnd);
             // Revoke OLE targets while both parent and child HWNDs are still valid.
             drag::unregister_window_hwnd(parent_raw);
@@ -751,6 +777,7 @@ mod imp {
         }
         if msg == WM_NCDESTROY {
             tab_pointer::on_window_destroyed(parent_raw);
+            super::levels::forget(parent_raw);
             let _ = unsafe { KillTimer(hwnd, CLICK_THROUGH_TIMER_ID) };
             SURFACES.with(|reg| {
                 reg.borrow_mut().unregister_window(parent_raw);
@@ -797,6 +824,26 @@ mod imp {
         } else if msg == WM_EXITSIZEMOVE {
             tab_pointer::on_window_move(parent_raw, tab_pointer::MoveMessage::Exited, None);
         }
+        if msg == WM_WINDOWPOSCHANGING && super::levels::is_bottom(parent_raw) {
+            // SAFETY: `lparam` is the `WINDOWPOS*` of this message.
+            unsafe { super::levels::force_bottom(lparam) };
+        }
+        if msg == WM_SYSCOMMAND {
+            let cmd = wparam & 0xFFF0;
+            let locked = SURFACES.with(|reg| reg.borrow().is_window_locked(parent_raw));
+            if locked && (cmd == SC_MOVE as usize || cmd == SC_SIZE as usize) {
+                return 0;
+            }
+            // Maximize / restore-from-maximized change a locked window's geometry too (caption
+            // double-click, Win+Up, system menu). Restoring a minimized window stays allowed.
+            use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SC_MAXIMIZE, SC_RESTORE};
+            if locked
+                && (cmd == SC_MAXIMIZE as usize
+                    || (cmd == SC_RESTORE as usize && unsafe { IsIconic(hwnd) } == 0))
+            {
+                return 0;
+            }
+        }
         if msg == WM_NCHITTEST {
             let active = SURFACES.with(|reg| reg.borrow().is_click_through_active(parent_raw));
             if active {
@@ -808,6 +855,24 @@ mod imp {
             }
         }
         let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        if msg == WM_NCHITTEST && SURFACES.with(|reg| reg.borrow().is_window_locked(parent_raw)) {
+            let hit = result as u32;
+            if matches!(
+                hit,
+                HTCAPTION
+                    | windows_sys::Win32::UI::WindowsAndMessaging::HTMAXBUTTON
+                    | HTLEFT
+                    | HTRIGHT
+                    | HTTOP
+                    | HTTOPLEFT
+                    | HTTOPRIGHT
+                    | HTBOTTOM
+                    | HTBOTTOMLEFT
+                    | HTBOTTOMRIGHT
+            ) {
+                return HTCLIENT as LRESULT;
+            }
+        }
         if (msg == WM_SIZE && wparam != SIZE_MINIMIZED as usize)
             || msg == WM_WINDOWPOSCHANGED
             || msg == WM_DPICHANGED
@@ -963,6 +1028,28 @@ mod imp {
 
     pub fn set_window_buttons(_window: &Window, _hidden: bool) {}
 
+    /// Windows 11: ask DWM for round corners (`DWMWA_WINDOW_CORNER_PREFERENCE` = `DWMWCP_ROUND`);
+    /// DWM squares them itself while the window is maximized. Older Windows ignores the attribute.
+    pub fn set_window_corners(window: &Window) {
+        use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWCP_ROUND: i32 = 2;
+        let Some(raw) = window_hwnd_raw(window) else { return };
+        // SAFETY: `raw` is this live window's HWND and the value is a 4-byte i32 as the attribute requires.
+        unsafe {
+            DwmSetWindowAttribute(
+                raw as HWND,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const DWMWCP_ROUND).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+
+    pub fn list_app_windows() -> Vec<ref_core::modes::AppWindow> {
+        super::levels::list_app_windows()
+    }
+
     /// Whether the window is iconic (minimized): `IsWindowVisible` stays true, GPUI reports hidden.
     pub fn window_minimized(window: &Window) -> bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
@@ -971,13 +1058,110 @@ mod imp {
         unsafe { IsIconic(raw as HWND) != 0 }
     }
 
+    /// Whether the window is maximized (`IsZoomed` or GPUI state).
+    pub fn window_is_maximized(window: &Window) -> bool {
+        window_hwnd_raw(window).is_some_and(|raw| unsafe { IsZoomed(raw as HWND) != 0 })
+            || window.is_maximized()
+    }
+
+    /// Toggle Windows maximize/restore cleanly (`ShowWindowAsync` avoids modal re-entrancy).
+    pub fn toggle_maximize_window(window: &Window, _cx: &mut gpui_kit::App) {
+        if window.is_fullscreen() {
+            window.toggle_fullscreen();
+            return;
+        }
+        let Some(raw) = window_hwnd_raw(window) else {
+            window.zoom_window();
+            return;
+        };
+        let hwnd = raw as HWND;
+        let cmd = if unsafe { IsZoomed(hwnd) != 0 } { SW_RESTORE } else { SW_MAXIMIZE };
+        unsafe { ShowWindowAsync(hwnd, cmd) };
+    }
+
+    /// Lock or unlock Win32 caption dragging and border resizing via the parent subclass.
+    pub fn set_window_locked(window: &Window, locked: bool) {
+        let Some(parent_raw) = window_hwnd_raw(window) else { return };
+        if locked && !ensure_parent_subclass(parent_raw) {
+            return;
+        }
+        SURFACES.with(|reg| reg.borrow_mut().set_window_locked(parent_raw, locked));
+    }
+
+    /// Visible work area (`[x, y, w, h]` in logical DIPs) of the monitor hosting `window`.
+    pub fn window_work_area(window: &Window, cx: &gpui_kit::App) -> Option<[f32; 4]> {
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        if let Some(raw) = window_hwnd_raw(window) {
+            let hwnd = raw as HWND;
+            let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            if !mon.is_null() {
+                let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if unsafe { GetMonitorInfoW(mon, &mut info) } != 0 {
+                    let scale = super::dpi_scale_f32(unsafe { GetDpiForWindow(hwnd) });
+                    let w = (info.rcWork.right - info.rcWork.left) as f32 / scale;
+                    let h = (info.rcWork.bottom - info.rcWork.top) as f32 / scale;
+                    if w > 0.0 && h > 0.0 {
+                        return Some([
+                            info.rcWork.left as f32 / scale,
+                            info.rcWork.top as f32 / scale,
+                            w,
+                            h,
+                        ]);
+                    }
+                }
+            }
+        }
+        cx.displays().into_iter().next().map(|d| {
+            let v = d.visible_bounds();
+            [
+                f32::from(v.origin.x),
+                f32::from(v.origin.y),
+                f32::from(v.size.width),
+                f32::from(v.size.height),
+            ]
+        })
+    }
+
+    /// Move and resize `window` to logical DIP rectangle `[x, y, w, h]`.
+    pub fn set_window_frame(window: &Window, rect: [f32; 4], cx: &mut gpui_kit::App) {
+        if !rect.iter().all(|v| v.is_finite()) || rect[2] < 1.0 || rect[3] < 1.0 {
+            return;
+        }
+        let Some(raw) = window_hwnd_raw(window) else { return };
+        cx.defer(move |_| {
+            let hwnd = raw as HWND;
+            unsafe {
+                if IsWindow(hwnd) == 0 {
+                    return;
+                }
+                if IsZoomed(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                let scale = super::dpi_scale_f32(GetDpiForWindow(hwnd));
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    (rect[0] * scale).round() as i32,
+                    (rect[1] * scale).round() as i32,
+                    (rect[2] * scale).round().max(1.0) as i32,
+                    (rect[3] * scale).round().max(1.0) as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        });
+    }
+
     pub fn set_window_flags(
         window: &Window,
-        on_top: bool,
+        level: ref_core::modes::WindowLevel,
         transparent: bool,
         click_through: bool,
         opacity: f64,
     ) {
+        let on_top = level == ref_core::modes::WindowLevel::Top;
         if on_top || transparent || (opacity - 1.0).abs() > f64::EPSILON {
             WARN_FLAGS.call_once(|| {
                 eprintln!("miref: window overlay/transparency flags not yet on Windows");
@@ -985,6 +1169,12 @@ mod imp {
         }
         let Some(parent_raw) = window_hwnd_raw(window) else { return };
         let hwnd = parent_raw as HWND;
+        if matches!(level, ref_core::modes::WindowLevel::Bottom) && !ensure_parent_subclass(parent_raw) {
+            eprintln!("miref: could not install window-level subclass on HWND={hwnd:?}");
+            super::levels::forget(parent_raw);
+        } else {
+            super::levels::apply(parent_raw, level);
+        }
         if click_through {
             if !ensure_parent_subclass(parent_raw) {
                 eprintln!(
@@ -1055,8 +1245,24 @@ mod imp {
         clipboard::write_clipboard_text(&text);
     }
 
-    pub fn write_clipboard_png(png: Vec<u8>, _cx: &mut Context<crate::Studio>) {
-        clipboard::write_clipboard_png(&png);
+    /// The system clipboard sequence number: it moves whenever any app writes the clipboard.
+    pub fn clipboard_change_count() -> u64 {
+        u64::from(unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() })
+    }
+
+    /// Windows decodes HEIC through WIC on import; the clipboard rendition stays the Rust decoders' only.
+    pub fn native_compat_png(_bytes: &[u8], _side: u32) -> Option<Vec<u8>> {
+        None
+    }
+
+    pub fn write_clipboard_image(
+        text: String,
+        mime: String,
+        bytes: Vec<u8>,
+        compat: Option<Vec<u8>>,
+        _cx: &mut Context<crate::Studio>,
+    ) {
+        clipboard::write_clipboard_image(&text, &mime, &bytes, compat.as_deref());
     }
 
     pub fn write_clipboard_rich(

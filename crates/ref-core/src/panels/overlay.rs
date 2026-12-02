@@ -89,6 +89,8 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     }
     if !matches!(value, Value::Click) { return Vec::new(); }
     match id {
+        // Idempotent escape from any click-through (pill, window activation, global hotkey).
+        modes::CLICK_THROUGH_OFF => modes::click_through_off(core),
         "overlay:exit" if core.modes.overlay => modes::run(core, Action::OverlayMode),
         "focus:exit" if core.modes.focus => modes::run(core, Action::FocusMode),
         "overlay:fit" if core.modes.overlay => {

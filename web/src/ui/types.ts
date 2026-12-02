@@ -150,11 +150,15 @@ export interface StrokeButtonWidget {
   disabled: boolean;
 }
 
+export type SwatchStyle = 'fill' | 'text';
+
 export interface SwatchButtonWidget {
   type: 'swatchButton';
   label: string;
   /** Current colour, empty for the no-fill checker. */
   swatch: string;
+  /** Visual presentation: filled rounded square (`fill`, default) or "A" with colour underline (`text`). */
+  style?: SwatchStyle;
   selected: boolean;
   disabled: boolean;
 }
@@ -259,6 +263,8 @@ export interface StepperWidget {
   value: string;
   canDecrease: boolean;
   canIncrease: boolean;
+  /** Preset values listed under the number; absent or empty: the number is plain text. */
+  options?: Choice[];
 }
 
 export interface GridWidget {
@@ -417,6 +423,7 @@ export const LIVE_FIELD_IDS = new Set([
   'share:invite-email',
   'lan:join-link',
   'sel:attach-link:url',
+  'palette:query',
 ]);
 
 export function fieldIsLive(id: string): boolean {

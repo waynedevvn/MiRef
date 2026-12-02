@@ -176,6 +176,29 @@ impl Slideshow {
     }
 }
 
+/// Desktop window stacking level.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WindowLevel {
+    /// Ordinary window stacking level.
+    #[default]
+    Normal,
+    /// Float above all other applications.
+    Top,
+    /// Stay behind ordinary windows on the desktop.
+    Bottom,
+    /// Float above one target application (macOS pid) or top-level window (Windows HWND).
+    AboveApp(u64),
+}
+
+/// One running application or top-level window returned by the OS for "Always on top of…".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppWindow {
+    /// Platform-specific target identifier (macOS pid or Windows HWND).
+    pub id: u64,
+    /// Display name shown in the picker.
+    pub label: String,
+}
+
 /// Transient view modes; canvas and overlay preferences persist through `settings`.
 #[derive(Debug)]
 pub struct State {
@@ -183,12 +206,16 @@ pub struct State {
     pub focus: bool,
     /// Whether the assets-only transparent window is active.
     pub overlay: bool,
-    /// Normal window's always-on-top preference, restored on overlay exit.
-    pub always_on_top: bool,
+    /// Normal window's stacking level, restored on overlay exit.
+    pub level: WindowLevel,
     /// Overlay window's always-on-top pin preference (default true), persisted across restarts.
     pub overlay_on_top: bool,
     /// Whether the overlay ignores pointer input (shell binds global hotkey `⌃⌥O` to exit).
     pub click_through: bool,
+    /// Standalone click-through transparency to mouse input (`⌘T` / `Ctrl+T`), independent of overlay mode.
+    pub transparent_to_mouse: bool,
+    /// Whether desktop window geometry is locked (cannot move or resize; plain Left MB pans).
+    pub window_locked: bool,
     /// Overlay window opacity, a finite factor in 0..=1, persisted across restarts.
     pub opacity: f64,
     /// Active slideshow; the shell renders only its current slide on a full-screen stage.
@@ -197,12 +224,27 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        Self { focus: false, overlay: false, always_on_top: false, overlay_on_top: true,
-            click_through: false, opacity: 1., slideshow: None }
+        Self { focus: false, overlay: false, level: WindowLevel::Normal, overlay_on_top: true,
+            click_through: false, transparent_to_mouse: false, window_locked: false, opacity: 1., slideshow: None }
     }
 }
 
 impl State {
+    /// Effective window stacking level accounting for overlay mode's own pin preference.
+    pub fn effective_level(&self) -> WindowLevel {
+        if self.overlay {
+            if self.overlay_on_top { WindowLevel::Top } else { WindowLevel::Normal }
+        } else {
+            self.level
+        }
+    }
+
+    /// Whether pointer input currently passes through the window (standalone `TransparentToMouse`
+    /// or click-through overlay mode).
+    pub fn effective_click_through(&self) -> bool {
+        self.transparent_to_mouse || (self.overlay && self.click_through)
+    }
+
     /// Initialize persisted overlay preferences from validated settings.
     pub(crate) fn from_settings(settings: &crate::settings::Settings) -> Self {
         let opacity = match settings.get("overlayOpacity") {
@@ -254,13 +296,40 @@ pub(crate) fn setting(core: &Core, key: &str) -> bool {
 
 pub(crate) fn camera_locked(core: &Core) -> bool { setting(core, "canvasLocked") }
 
+/// Whether interactive image crop mode is currently active on `core`.
+pub fn is_crop_mode(core: &Core) -> bool { core.crop_mode }
+
 pub(crate) fn window(core: &Core) -> Effect {
     Effect::Window {
-        always_on_top: if core.modes.overlay { core.modes.overlay_on_top } else { core.modes.always_on_top },
+        level: core.modes.effective_level(),
         transparent: core.modes.overlay,
-        click_through: core.modes.overlay && core.modes.click_through,
-        opacity: if core.modes.overlay { core.modes.opacity } else { 1. },
+        click_through: core.modes.effective_click_through(),
+        opacity: if core.modes.overlay { core.modes.opacity } else { theme::app_opacity(core) as f64 / 100. },
     }
+}
+
+/// `Panel::Overlay` UI id whose `Value::Click` runs [`click_through_off`] from the desktop shell.
+pub const CLICK_THROUGH_OFF: &str = "window:click-through-off";
+
+/// Idempotently turn every click-through off (standalone `TransparentToMouse` and overlay
+/// click-through). Exit paths — the unlock pill, window activation and the global hotkey — use
+/// this instead of the toggling action so two exits in one turn can never re-enable it.
+pub fn click_through_off(core: &mut Core) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    if core.modes.transparent_to_mouse {
+        core.modes.transparent_to_mouse = false;
+        effects.extend([window(core), Effect::View]);
+    }
+    if core.modes.overlay && core.modes.click_through {
+        effects.extend(configure_overlay(core, core.modes.opacity, false));
+    }
+    effects
+}
+
+/// Set the normal window stacking level and emit the matching window effect.
+pub fn set_level(core: &mut Core, level: WindowLevel) -> Vec<Effect> {
+    core.modes.level = level;
+    vec![window(core), Effect::View]
 }
 
 fn persist_overlay(core: &mut Core) {
@@ -380,6 +449,9 @@ pub(crate) fn run(core: &mut Core, action: Action) -> Vec<Effect> {
         Action::OverlayMode => {
             let mut effects = core.cancel_gesture();
             core.modes.overlay = !core.modes.overlay;
+            // Overlay owns click-through (with its own HUD + hotkey); a leftover standalone
+            // `TransparentToMouse` would keep the window click-through with no visible way out.
+            core.modes.transparent_to_mouse = false;
             core.popover = None;
             core.dialog = None;
             if core.modes.overlay {
@@ -392,15 +464,66 @@ pub(crate) fn run(core: &mut Core, action: Action) -> Vec<Effect> {
             effects
         }
         Action::AlwaysOnTop => {
-            core.modes.always_on_top = !core.modes.always_on_top;
-            vec![window(core), Effect::View]
+            let next = if core.modes.level == WindowLevel::Top {
+                WindowLevel::Normal
+            } else {
+                WindowLevel::Top
+            };
+            set_level(core, next)
         }
-        Action::CanvasGrayscale | Action::FlipView | Action::LockCamera | Action::SnapToGrid | Action::ToggleMinimap => {
+        Action::AlwaysOnBottom => {
+            let next = if core.modes.level == WindowLevel::Bottom {
+                WindowLevel::Normal
+            } else {
+                WindowLevel::Bottom
+            };
+            set_level(core, next)
+        }
+        Action::AlwaysOnTopOf => {
+            if matches!(core.modes.level, WindowLevel::AboveApp(_)) {
+                set_level(core, WindowLevel::Normal)
+            } else {
+                vec![Effect::ListAppWindows]
+            }
+        }
+        Action::TransparentToMouse => {
+            if core.modes.overlay {
+                core.modes.transparent_to_mouse = false;
+                return configure_overlay(core, core.modes.opacity, !core.modes.click_through);
+            }
+            // Home/Library renders no board shell, so no unlock pill: never go click-through there.
+            if core.board.is_none() && !core.modes.transparent_to_mouse {
+                return Vec::new();
+            }
+            let mut effects = core.cancel_gesture();
+            core.modes.transparent_to_mouse = !core.modes.transparent_to_mouse;
+            effects.push(window(core));
+            if core.modes.transparent_to_mouse {
+                let key = core
+                    .shortcut_display(Action::TransparentToMouse)
+                    .unwrap_or_else(|| crate::keys::display_for("ctrl+alt+o", core.platform));
+                effects.push(Effect::Notice(format!(
+                    "{} {key} {}",
+                    crate::i18n::tr("Click-through on — press"),
+                    crate::i18n::tr("to unlock"),
+                )));
+            }
+            effects.push(Effect::View);
+            effects
+        }
+        Action::LockWindow => {
+            let mut effects = core.cancel_gesture();
+            core.modes.window_locked = !core.modes.window_locked;
+            effects.extend([Effect::Perform(Action::LockWindow), Effect::View]);
+            effects
+        }
+        Action::CanvasGrayscale | Action::FlipView | Action::LockCamera | Action::SnapToGrid | Action::ToggleMinimap | Action::PinToolbars => {
             let key = match action {
                 Action::CanvasGrayscale => "canvasGray",
                 Action::FlipView => "canvasFlipX",
                 Action::LockCamera => "canvasLocked",
                 Action::ToggleMinimap => "minimap",
+                Action::PinToolbars => "pinToolbars",
                 _ => "snap",
             };
             let value = !setting(core, key);
@@ -504,8 +627,13 @@ pub(crate) fn fit_slide(core: &mut Core) -> Vec<Effect> {
         if core.viewport[2] > 0. && core.viewport[3] > 0. {
             // The slide sits in a fixed stage centred in the whole window, not in the board's working area.
             let [vx, vy, vw, vh] = core.viewport;
-            let (ix, top) = (f64::from(theme::VIEW_INSET_X), f64::from(theme::TITLEBAR_H + theme::VIEW_INSET_TOP));
-            let window = [vx - ix, vy - top, vw + ix * 2., vh + top + f64::from(theme::VIEW_INSET_BOTTOM)];
+            // Canvas-first: the viewport already is the whole window.
+            let window = if core.canvas_first() {
+                [vx, vy, vw, vh]
+            } else {
+                let (ix, top) = (f64::from(theme::VIEW_INSET_X), f64::from(theme::TITLEBAR_H + theme::VIEW_INSET_TOP));
+                [vx - ix, vy - top, vw + ix * 2., vh + top + f64::from(theme::VIEW_INSET_BOTTOM)]
+            };
             let (sx, sy) = (f64::from(theme::SLIDE_INSET_X), f64::from(theme::SLIDE_INSET_Y));
             let stage = [window[0] + sx, window[1] + sy, (window[2] - sx * 2.).max(1.), (window[3] - sy * 2.).max(1.)];
             core.camera = Camera::fit_flipped([node.x, node.y, node.x + node.width, node.y + node.height], stage, core.camera.flip_x);
@@ -561,11 +689,21 @@ pub(crate) fn key(core: &mut Core, chord: &Chord, editing: bool) -> Option<Vec<E
     if editing { return None; }
     if core.modes.overlay {
         if chord.ctrl && chord.alt && !chord.cmd && !chord.shift && chord.key == "o" {
+            core.modes.transparent_to_mouse = false;
             return Some(configure_overlay(core, core.modes.opacity, !core.modes.click_through));
         }
         if !chord.cmd && !chord.ctrl && !chord.alt && chord.key == "tab" {
             return Some(Vec::new());
         }
+    } else if core.modes.transparent_to_mouse
+        && chord.ctrl
+        && chord.alt
+        && !chord.cmd
+        && !chord.shift
+        && chord.key == "o"
+    {
+        core.modes.transparent_to_mouse = false;
+        return Some(vec![window(core), Effect::View]);
     }
     if chord.key == "escape" {
         core.close_properties_if_unselected();
@@ -576,11 +714,17 @@ pub(crate) fn key(core: &mut Core, chord: &Chord, editing: bool) -> Option<Vec<E
         }
         if core.popover.is_some() || core.dialog.is_some() { return Some(core.run_action(Action::ClosePopover)); }
         if core.modes.focus { return Some(run(core, Action::FocusMode)); }
+        if core.modes.transparent_to_mouse {
+            core.modes.transparent_to_mouse = false;
+            return Some(vec![window(core), Effect::View]);
+        }
     }
     None
 }
 
-pub(crate) fn snap_nodes(core: &Core, nodes: &mut [Node], resizing: bool) {
+/// Snap previewed nodes to the grid. `rewrap` is true when a single-item resize re-wraps a note
+/// or text at the same font size; a Shift-scaled text or group resize scales its type instead.
+pub(crate) fn snap_nodes(core: &Core, nodes: &mut [Node], resizing: bool, rewrap: bool) {
     if !setting(core, "snap") { return; }
     let size = match core.settings.get("gridSize") { Some(Value::Int(n)) => *n as f64, _ => 24. };
     for node in nodes {
@@ -589,6 +733,31 @@ pub(crate) fn snap_nodes(core: &Core, nodes: &mut [Node], resizing: bool) {
         if resizing {
             node.width = ((node.width / size).round() * size).max(size);
             node.height = ((node.height / size).round() * size).max(size);
+            // A note or text is measured again after the snap, so what it is measured from follows
+            // the snapped size, or the measured box would undo the snap while x and y stay snapped:
+            // a rewrap drag moves its wrap box (keeping the two-glyph minimum), while a Shift or
+            // group drag scales its type (the wrap box keeps its lines).
+            if matches!(node.kind, Kind::Text | Kind::Note)
+                && let Some([bw, bh]) = node.text_box
+            {
+                let scale = if node.text_scale > 0. { node.text_scale } else { 1. };
+                if rewrap {
+                    let min = crate::resize::min_text_width(node);
+                    let min_world = min * scale;
+                    let bw = if bw > 0. {
+                        if node.width < min_world {
+                            node.width = (min_world / size).ceil() * size;
+                        }
+                        (node.width / scale).max(min)
+                    } else {
+                        bw
+                    };
+                    let bh = if bh > 0. { node.height / scale } else { 0. };
+                    node.text_box = Some([bw, bh]);
+                } else if bw > 0. {
+                    node.text_scale = node.width / bw;
+                }
+            }
         }
     }
 }
@@ -625,7 +794,7 @@ mod tests {
     }
 
     fn pointer(at: [f64; 2], button: Button) -> Pointer {
-        Pointer { at, button, shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, pressure: None }
+        Pointer { at, button, shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, held: None, pressure: None }
     }
 
     fn key(core: &mut Core, key: &str) -> Vec<Effect> {
@@ -748,23 +917,92 @@ mod tests {
         let mut core = core(vec![node("a", 0., 0.)]);
         core.selection = vec!["a".into()];
         let expected = Effect::Window {
-            always_on_top: true, transparent: true, click_through: false, opacity: 1.,
+            level: WindowLevel::Top, transparent: true, click_through: false, opacity: 1.,
         };
-        assert!(key(&mut core, "alt+o").contains(&expected));
+        assert!(key(&mut core, "mod+y").contains(&expected));
         assert!(core.selection.is_empty());
         assert!(!core.modes.shows(core.board().unwrap().get("a").unwrap()));
         assert!(core.panel(crate::ui::Panel::Overlay).unwrap().find("overlay:fit").is_some());
         assert!(configure_overlay(&mut core, 0.6, true).contains(&Effect::Window {
-            always_on_top: true, transparent: true, click_through: true, opacity: 0.6,
+            level: WindowLevel::Top, transparent: true, click_through: true, opacity: 0.6,
         }));
         assert!(configure_overlay(&mut core, f64::NAN, false).is_empty());
         assert!(key(&mut core, "escape").contains(&Effect::Window {
-            always_on_top: false, transparent: false, click_through: false, opacity: 1.,
+            level: WindowLevel::Normal, transparent: false, click_through: false, opacity: 1.,
         }));
         run(&mut core, Action::AlwaysOnTop);
-        key(&mut core, "alt+o");
+        key(&mut core, "mod+y");
         assert!(key(&mut core, "escape").contains(&Effect::Window {
-            always_on_top: true, transparent: false, click_through: false, opacity: 1.,
+            level: WindowLevel::Top, transparent: false, click_through: false, opacity: 1.,
+        }));
+    }
+
+    #[test]
+    fn window_level_toggling_and_app_windows() {
+        let mut c = core(vec![node("a", 0., 0.)]);
+        assert_eq!(c.modes.level, WindowLevel::Normal);
+
+        // Top <-> Normal.
+        let fx = run(&mut c, Action::AlwaysOnTop);
+        assert_eq!(c.modes.level, WindowLevel::Top);
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::Top, transparent: false, click_through: false, opacity: 1.,
+        }));
+        let fx = run(&mut c, Action::AlwaysOnTop);
+        assert_eq!(c.modes.level, WindowLevel::Normal);
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::Normal, transparent: false, click_through: false, opacity: 1.,
+        }));
+
+        // Bottom <-> Normal, and mutually exclusive with Top.
+        let fx = run(&mut c, Action::AlwaysOnBottom);
+        assert_eq!(c.modes.level, WindowLevel::Bottom);
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::Bottom, transparent: false, click_through: false, opacity: 1.,
+        }));
+        let fx = run(&mut c, Action::AlwaysOnTop);
+        assert_eq!(c.modes.level, WindowLevel::Top);
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::Top, transparent: false, click_through: false, opacity: 1.,
+        }));
+        let fx = run(&mut c, Action::AlwaysOnBottom);
+        assert_eq!(c.modes.level, WindowLevel::Bottom);
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::Bottom, transparent: false, click_through: false, opacity: 1.,
+        }));
+        let fx = run(&mut c, Action::AlwaysOnBottom);
+        assert_eq!(c.modes.level, WindowLevel::Normal);
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::Normal, transparent: false, click_through: false, opacity: 1.,
+        }));
+
+        // AlwaysOnTopOf requests app windows when inactive, and toggles back to Normal when AboveApp.
+        assert_eq!(run(&mut c, Action::AlwaysOnTopOf), vec![Effect::ListAppWindows]);
+        let state = c.ui_state(false, false);
+        let fx = c.dispatch(Event::AppWindows(Vec::new()), &state);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Notice(_))));
+        assert_ne!(c.dialog, Some(ui::Panel::Palette));
+
+        let fx = c.dispatch(
+            Event::AppWindows(vec![AppWindow { id: 42, label: "Blender".into() }]),
+            &state,
+        );
+        assert_eq!(c.dialog, Some(ui::Panel::Palette));
+        assert!(fx.contains(&Effect::FocusUi(Some("palette:query".into()))));
+        assert_eq!(
+            c.palette.mode,
+            crate::panels::palette::Mode::AppWindows(vec![AppWindow { id: 42, label: "Blender".into() }])
+        );
+
+        let fx = set_level(&mut c, WindowLevel::AboveApp(42));
+        assert_eq!(c.modes.level, WindowLevel::AboveApp(42));
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::AboveApp(42), transparent: false, click_through: false, opacity: 1.,
+        }));
+        let fx = run(&mut c, Action::AlwaysOnTopOf);
+        assert_eq!(c.modes.level, WindowLevel::Normal);
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::Normal, transparent: false, click_through: false, opacity: 1.,
         }));
     }
 
@@ -787,27 +1025,27 @@ mod tests {
         img.kind = Kind::Image;
         c.dispatch(Event::Open(Board::from_items("Board", vec![img], 1).unwrap()), &Default::default());
         c.dispatch(Event::Viewport([0., 0., 1440., 900.]), &Default::default());
-        key(&mut c, "alt+o");
+        key(&mut c, "mod+y");
 
         // Tab in overlay must not toggle hidden focus state.
         key(&mut c, "tab");
         assert!(!c.modes.focus);
 
-        // Pin toggles always_on_top and persists.
+        // Pin toggles overlay_on_top and persists.
         let state = c.ui_state(false, false);
         let fx = c.dispatch(Event::Ui(ui::Panel::Overlay, "overlay:top".into(), ui::Value::Click), &state);
         assert!(fx.contains(&Effect::Window {
-            always_on_top: false, transparent: true, click_through: false, opacity: 1.,
+            level: WindowLevel::Normal, transparent: true, click_through: false, opacity: 1.,
         }));
 
         // Opacity and click-through update window flags and persist across restart.
         let fx = c.dispatch(Event::Ui(ui::Panel::Overlay, "overlay:opacity".into(), ui::Value::Number(0.55)), &state);
         assert!(fx.contains(&Effect::Window {
-            always_on_top: false, transparent: true, click_through: false, opacity: 0.55,
+            level: WindowLevel::Normal, transparent: true, click_through: false, opacity: 0.55,
         }));
         let fx = c.dispatch(Event::Ui(ui::Panel::Overlay, "overlay:click-through".into(), ui::Value::Click), &state);
         assert!(fx.contains(&Effect::Window {
-            always_on_top: false, transparent: true, click_through: true, opacity: 0.55,
+            level: WindowLevel::Normal, transparent: true, click_through: true, opacity: 0.55,
         }));
         assert!(c.panel(ui::Panel::Overlay).unwrap().find("overlay:ct-key").is_some());
 
@@ -821,7 +1059,7 @@ mod tests {
         let fx = key(&mut c, "ctrl+alt+o");
         assert!(!c.modes.click_through);
         assert!(fx.contains(&Effect::Window {
-            always_on_top: false, transparent: true, click_through: false, opacity: 0.55,
+            level: WindowLevel::Normal, transparent: true, click_through: false, opacity: 0.55,
         }));
 
         // Overlay fit respects camera lock.
@@ -1075,5 +1313,167 @@ mod tests {
         assert_eq!(reloaded.view_filter(), ViewFilter::Blue);
         assert_eq!(reloaded.view_contrast(), 175);
         assert_eq!(reloaded.view_line_threshold(), 96);
+    }
+
+    #[test]
+    fn window_lock_and_transparent_to_mouse_transitions() {
+        let mut c = core(vec![node("a", 0., 0.)]);
+        assert!(!c.modes.window_locked);
+        assert!(!c.modes.transparent_to_mouse);
+        assert!(!c.modes.effective_click_through());
+
+        // LockWindow toggles window_locked and asks the desktop shell to apply native lock.
+        let state = c.ui_state(false, false);
+        let fx = c.dispatch(Event::Run(Action::LockWindow), &state);
+        assert!(c.modes.window_locked);
+        assert!(fx.contains(&Effect::Perform(Action::LockWindow)));
+        assert!(fx.contains(&Effect::View));
+        let fx = c.dispatch(Event::Run(Action::LockWindow), &state);
+        assert!(!c.modes.window_locked);
+        assert!(fx.contains(&Effect::Perform(Action::LockWindow)));
+
+        // TransparentToMouse (mod+t) outside overlay toggles standalone click-through without
+        // mutating overlay persistence or window transparency.
+        let fx = key(&mut c, "mod+t");
+        assert!(c.modes.transparent_to_mouse);
+        assert!(c.modes.effective_click_through());
+        assert!(!c.modes.click_through);
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::Normal,
+            transparent: false,
+            click_through: true,
+            opacity: 1.,
+        }));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Notice(_))));
+
+        // Pressing Ctrl+Alt+O turns standalone click-through off.
+        let fx = key(&mut c, "ctrl+alt+o");
+        assert!(!c.modes.transparent_to_mouse);
+        assert!(!c.modes.effective_click_through());
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::Normal,
+            transparent: false,
+            click_through: false,
+            opacity: 1.,
+        }));
+
+        // Escape turns standalone click-through off when no higher-priority mode/popover is open.
+        key(&mut c, "mod+t");
+        assert!(c.modes.transparent_to_mouse);
+        let fx = key(&mut c, "escape");
+        assert!(!c.modes.transparent_to_mouse);
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::Normal,
+            transparent: false,
+            click_through: false,
+            opacity: 1.,
+        }));
+
+        // Inside overlay mode, TransparentToMouse toggles overlay click-through cleanly.
+        key(&mut c, "mod+y");
+        assert!(c.modes.overlay && !c.modes.click_through);
+        let fx = key(&mut c, "mod+t");
+        assert!(c.modes.click_through && !c.modes.transparent_to_mouse);
+        assert!(c.modes.effective_click_through());
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::Top,
+            transparent: true,
+            click_through: true,
+            opacity: 1.,
+        }));
+        // Exiting overlay mode clears effective_click_through while remembering overlay preference.
+        let fx = key(&mut c, "escape");
+        assert!(!c.modes.overlay && !c.modes.effective_click_through());
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::Normal,
+            transparent: false,
+            click_through: false,
+            opacity: 1.,
+        }));
+
+        // Window geometry actions emit Effect::Perform for the desktop shell.
+        c.selection = vec!["a".into()];
+        let state = c.ui_state(false, false);
+        for action in [Action::Maximize, Action::Minimize, Action::ResizeToSelection, Action::NewWindow] {
+            assert_eq!(c.dispatch(Event::Run(action), &state), vec![Effect::Perform(action)]);
+        }
+    }
+
+    #[test]
+    fn click_through_always_has_a_way_out() {
+        let mut c = core(vec![node("a", 0., 0.)]);
+        // Overlay mode drops a leftover standalone click-through (its pill hides in overlay).
+        key(&mut c, "mod+t");
+        assert!(c.modes.transparent_to_mouse);
+        key(&mut c, "mod+y");
+        assert!(c.modes.overlay && !c.modes.transparent_to_mouse && !c.modes.effective_click_through());
+        key(&mut c, "mod+y");
+
+        // The exit event is idempotent: pill + activation + hotkey in one turn stay off.
+        key(&mut c, "mod+t");
+        let state = c.ui_state(false, false);
+        let off = || Event::Ui(crate::ui::Panel::Overlay, CLICK_THROUGH_OFF.into(), crate::ui::Value::Click);
+        let fx = c.dispatch(off(), &state);
+        assert!(!c.modes.effective_click_through());
+        assert!(fx.iter().any(|e| matches!(e, Effect::Window { click_through: false, .. })), "{fx:?}");
+        assert!(c.dispatch(off(), &state).is_empty());
+        assert!(!c.modes.transparent_to_mouse);
+
+        // It also ends overlay click-through without leaving overlay mode.
+        key(&mut c, "mod+y");
+        key(&mut c, "mod+t");
+        assert!(c.modes.overlay && c.modes.click_through);
+        c.dispatch(off(), &state);
+        assert!(c.modes.overlay && !c.modes.click_through);
+        key(&mut c, "mod+y");
+
+        // Home/Library has no board shell (so no pill): Transparent to mouse does nothing there.
+        c.board = None;
+        assert!(key(&mut c, "mod+t").is_empty());
+        assert!(!c.modes.transparent_to_mouse);
+    }
+
+    #[test]
+    fn locked_window_ignores_maximize_and_resize_to_selection() {
+        let mut c = core(vec![node("a", 0., 0.)]);
+        c.selection = vec!["a".into()];
+        let state = c.ui_state(false, false);
+        c.dispatch(Event::Run(Action::LockWindow), &state);
+        for action in [Action::Maximize, Action::ResizeToSelection] {
+            assert!(c.dispatch(Event::Run(action), &state).is_empty(), "{action:?}");
+        }
+        // Minimize and New window never change this window's geometry.
+        for action in [Action::Minimize, Action::NewWindow] {
+            assert_eq!(c.dispatch(Event::Run(action), &state), vec![Effect::Perform(action)]);
+        }
+    }
+
+    #[test]
+    fn empty_canvas_excludes_items_and_selection_handles() {
+        let mut c = core(vec![node("a", 0., 0.)]);
+        let at = |c: &Core, world: [f64; 2]| c.shown_camera().to_screen(world);
+        assert!(!c.empty_canvas_at(at(&c, [50., 50.])), "item body");
+        assert!(c.empty_canvas_at(at(&c, [400., 400.])), "empty canvas");
+        c.selection = vec!["a".into()];
+        // The bottom-right resize handle sits on the corner, partly outside the item.
+        let corner = at(&c, [100., 100.]);
+        assert!(!c.empty_canvas_at([corner[0] + 3., corner[1] + 3.]), "resize handle");
+    }
+
+    #[test]
+    fn slide_stage_is_the_whole_window_only_under_canvas_first() {
+        let slide_centre = |canvas_first: bool| {
+            let mut image = node("a", 0., 0.);
+            image.kind = ref_editor::Kind::Image;
+            let mut core = core(vec![image]);
+            if canvas_first {
+                core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+            }
+            run(&mut core, Action::Slideshow);
+            let c = core.camera.to_screen([50., 50.]);
+            (c[0].round(), c[1].round())
+        };
+        assert_eq!(slide_centre(true), (720., 450.), "desktop: centred in the full 1440x900 window");
+        assert_ne!(slide_centre(false), (720., 450.), "web keeps the inset stage");
     }
 }

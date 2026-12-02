@@ -87,8 +87,9 @@ fn build_single(core: &Core, node: &BoardNode, read_only: bool) -> Node {
         vec![
             num_field("properties:x", "X", node.x.round().to_string(), locked),
             num_field("properties:y", "Y", node.y.round().to_string(), locked),
-            num_field("properties:width", "W", node.width.round().to_string(), locked),
-            num_field("properties:height", "H", node.height.round().to_string(), locked),
+            // A connector's box follows its endpoints: no handles on the canvas, no W/H here.
+            num_field("properties:width", "W", node.width.round().to_string(), locked || node.kind == Kind::Connector),
+            num_field("properties:height", "H", node.height.round().to_string(), locked || node.kind == Kind::Connector),
         ],
     ));
 
@@ -104,6 +105,7 @@ fn build_single(core: &Core, node: &BoardNode, read_only: bool) -> Node {
                         value: format_num(r),
                         can_decrease: !locked && r > 0.,
                         can_increase: !locked && r < 2048.,
+                        options: Vec::new(),
                     },
                 ));
             }
@@ -117,6 +119,7 @@ fn build_single(core: &Core, node: &BoardNode, read_only: bool) -> Node {
                         value: pts.to_string(),
                         can_decrease: !locked && pts > 3,
                         can_increase: !locked && pts < 24,
+                        options: Vec::new(),
                     },
                 ));
                 children.push(Node::leaf(
@@ -140,6 +143,7 @@ fn build_single(core: &Core, node: &BoardNode, read_only: bool) -> Node {
                         value: pts.to_string(),
                         can_decrease: !locked && pts > 3,
                         can_increase: !locked && pts < 24,
+                        options: Vec::new(),
                     },
                 ));
             }
@@ -469,6 +473,38 @@ fn build_single(core: &Core, node: &BoardNode, read_only: bool) -> Node {
         ));
     }
 
+    if core.canvas_first() {
+        children.extend(table_chip_section(node, locked));
+    }
+    // Canvas-first has no floating bar: the source link and Annotate it carried live here.
+    if core.canvas_first() && matches!(node.kind, Kind::Image | Kind::Gif | Kind::Video | Kind::Embed) {
+        children.push(Node::leaf(
+            "properties:link",
+            Widget::Field {
+                label: tr("Source link").into_owned(),
+                value: node.url.clone().unwrap_or_default(),
+                placeholder: "https://example.com".into(),
+                max_len: 2048,
+                error: core.setting_errors.get(":sel:link").cloned().unwrap_or_default(),
+                disabled: locked,
+            },
+        ));
+        if transform::is_image(node) {
+            children.push(Node::leaf(
+                "properties:annotate",
+                Widget::Button {
+                    label: tr("Annotate image").into_owned(),
+                    icon: Some("tool-draw.svg".into()),
+                    shortcut: None,
+                    selected: core.tool == crate::tool::Tool::Draw,
+                    disabled: locked,
+                    danger: false,
+                    swatch: None,
+                },
+            ));
+        }
+    }
+
     if let Some(url) = &node.url
         && media::validate_http_url(url).is_ok()
     {
@@ -635,11 +671,80 @@ pub fn build(core: &Core) -> Option<Node> {
         return None;
     }
     let read_only = sync::read_only(core);
-    if items.len() == 1 {
-        Some(build_single(core, items[0], read_only))
+    let mut tree = if items.len() == 1 {
+        build_single(core, items[0], read_only)
     } else {
-        Some(build_multi(core, &items, read_only))
+        build_multi(core, &items, read_only)
+    };
+    if core.canvas_first() {
+        tree.children.extend(group_section(core, read_only));
     }
+    Some(tree)
+}
+
+/// Table row/column/header edits and the chip tag, which only the floating bar offered.
+fn table_chip_section(node: &BoardNode, locked: bool) -> Option<Node> {
+    let button = |id: &str, label: String, icon: &str, selected: bool, disabled: bool| {
+        Node::leaf(id, Widget::Button {
+            label, icon: Some(icon.into()), shortcut: None, selected, disabled, danger: false, swatch: None,
+        })
+    };
+    match node.kind {
+        Kind::Table => {
+            let (hdr_row, hdr_col, rows, cols) = node.table.as_ref()
+                .map_or((false, false, 0, 0), |t| (t.header_row, t.header_col, t.rows.len(), t.columns.len()));
+            Some(Node::with("properties:table", Widget::Stack { gap: theme::SPACE_6 }, vec![
+                button("properties:table:header-row", tr("Header row").into_owned(), "table-header-row.svg", hdr_row, locked),
+                button("properties:table:header-col", tr("Header column").into_owned(), "table-header-col.svg", hdr_col, locked),
+                button("properties:table:add-row", tr("Add row below").into_owned(), "table-add-row.svg", false, locked),
+                button("properties:table:del-row", tr("Remove row").into_owned(), "table-del-row.svg", false, locked || rows < 2),
+                button("properties:table:add-col", tr("Add column right").into_owned(), "table-add-col.svg", false, locked),
+                button("properties:table:del-col", tr("Remove column").into_owned(), "table-del-col.svg", false, locked || cols < 2),
+            ]))
+        }
+        Kind::Chip => Some(Node::with("properties:chip", Widget::Stack { gap: theme::SPACE_6 }, vec![
+            Node::leaf("properties:chip-text", Widget::Field {
+                label: tr("Tag").into_owned(), value: node.text.clone(), placeholder: tr("#tag").into_owned(),
+                max_len: 120, error: String::new(), disabled: locked,
+            }),
+            button("properties:chip-highlight", tr("Highlight").into_owned(), "sliders.svg", node.fill.eq_ignore_ascii_case(super::selection::CHIP_HIGHLIGHT), locked),
+        ])),
+        _ => None,
+    }
+}
+
+/// Canvas-first chrome has no floating bar, so the group controls it used to carry live here: background
+/// fill, lock and zoom into the group.
+fn group_section(core: &Core, read_only: bool) -> Option<Node> {
+    let group = core.fill_picker_group()?;
+    let locked = core.selection.iter().filter_map(|id| core.board.as_ref()?.get(id)).any(|n| n.locked);
+    let lock_label = if locked { tr("Unlock") } else { tr("Lock") };
+    Some(Node::with(
+        "properties:group",
+        Widget::Stack { gap: theme::SPACE_6 },
+        vec![
+            Node::leaf("properties:group:title", Widget::Text { text: tr("Group").into_owned(), tone: Tone::Muted }),
+            crate::panels::selection::group_fill_control(core, &group),
+            Node::leaf("properties:group:lock", Widget::Button {
+                label: lock_label.into_owned(),
+                icon: Some(if locked { "unlock.svg" } else { "lock.svg" }.into()),
+                shortcut: None,
+                selected: locked,
+                disabled: read_only,
+                danger: false,
+                swatch: None,
+            }),
+            Node::leaf("properties:group:zoom", Widget::Button {
+                label: tr("Zoom into group").into_owned(),
+                icon: Some("fit-all.svg".into()),
+                shortcut: None,
+                selected: false,
+                disabled: false,
+                danger: false,
+                swatch: None,
+            }),
+        ],
+    ))
 }
 
 fn line_end_choices() -> Vec<Choice> {
@@ -690,6 +795,14 @@ fn palette() -> Vec<Choice> {
 
 /// Apply an inspector edit as one board command.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    if id.starts_with("sel:color:group") {
+        return crate::panels::selection::handle_group_fill(core, id, value);
+    }
+    if matches!(id, "properties:group:lock" | "properties:group:zoom") && matches!(value, Value::Click) {
+        let action = if id.ends_with("lock") { Action::ToggleLock } else { Action::EditText };
+        let state = core.ui_state(false, false);
+        return core.dispatch(crate::Event::Run(action), &state);
+    }
     if matches!(id, "properties" | "properties:close") && matches!(value, Value::Click) {
         if core.dialog == Some(Panel::Properties) {
             core.dialog = None;
@@ -738,7 +851,21 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         }
         return Vec::new();
     }
+    if core.canvas_first() && !sync::read_only(core) && !first.locked && ids.len() == 1
+        && (id.starts_with("properties:table:") || id.starts_with("properties:chip-"))
+    {
+        // The floating bar's own handlers do the edit; same item, same command.
+        return super::selection::handle(core, &id.replacen("properties:", "sel:", 1), value);
+    }
     match (id, value) {
+        ("properties:link", Value::Text(raw)) if core.canvas_first() && !sync::read_only(core) && !first.locked => {
+            super::selection::save_attach_link(core, &first, &raw)
+        }
+        ("properties:annotate", Value::Click) if core.canvas_first() && !sync::read_only(core) && !first.locked => {
+            let next = if core.tool == crate::tool::Tool::Draw { crate::tool::Tool::Select } else { crate::tool::Tool::Draw };
+            let state = core.ui_state(false, false);
+            core.dispatch(Event::Run(Action::Tool(next)), &state)
+        }
         ("properties:text:align", Value::Text(v)) => v.parse::<u8>().ok().map_or_else(Vec::new, |a| edit_all(core, &ids, Edit::Align(a))),
         ("properties:text:clear-highlight", Value::Click) => {
             core.color_pickers.sync_external("properties:text:highlight", "");
@@ -1083,36 +1210,18 @@ fn numeric(core: &mut Core, ids: &[String], field: &str, raw: String) -> Vec<Eff
         .filter(|n| !n.locked)
         .map(|n| {
             let mut x = n.clone();
-            let keep_ratio = !n.free_ratio
-                && !matches!(n.kind, Kind::Frame | Kind::Page | Kind::Rectangle | Kind::Ellipse | Kind::Table)
-                && n.width > 0.
-                && n.height > 0.;
             match field {
                 "x" => x.x = v,
                 "y" => x.y = v,
-                "width" => {
-                    let w = v.max(1.);
-                    if keep_ratio {
-                        x.height = (n.height * (w / n.width)).max(1.);
-                    }
-                    x.width = w;
-                }
-                "height" => {
-                    let h = v.max(1.);
-                    if keep_ratio {
-                        x.width = (n.width * (h / n.height)).max(1.);
-                    }
-                    x.height = h;
-                }
+                // Same rule as the side handles: only a locked ratio moves the other dimension.
+                "width" => x = crate::resize::set_size(n, crate::resize::Dim::Width(v)),
+                "height" => x = crate::resize::set_size(n, crate::resize::Dim::Height(v)),
                 "stroke_width" => x.stroke_width = v.clamp(0., 4096.),
                 _ => {}
             }
             x
         })
         .collect();
-    if matches!(field, "x" | "y" | "width" | "height" | "stroke_width") {
-        crate::follow_connectors_at(board, &mut items, core.camera.zoom);
-    }
     ops_put(core, items)
 }
 
@@ -1124,10 +1233,16 @@ fn put_field<F: Fn(&BoardNode) -> BoardNode>(core: &mut Core, ids: &[String], f:
 /// Slider drags show a preview; the shell sends `Value::Click` on release to commit it as one undo step.
 fn preview<F: Fn(&BoardNode) -> BoardNode>(core: &mut Core, ids: &[String], f: F) -> Vec<Effect> {
     let zoom = core.camera.zoom;
+    let is_draft = ids.len() == 1 && core.is_draft(&ids[0]);
     let Some(board) = core.board.as_mut() else { return Vec::new() };
     let mut nodes: Vec<_> = ids.iter().filter_map(|id| board.get(id)).filter(|n| !n.locked).map(f).collect();
     if nodes.is_empty() {
         return Vec::new();
+    }
+    if is_draft && nodes.len() == 1 {
+        let id = nodes[0].id.clone();
+        board.set_draft(nodes.remove(0));
+        return vec![Effect::Items { changed: vec![id], deleted: Vec::new() }];
     }
     crate::follow_connectors_at(board, &mut nodes, zoom);
     let changed = nodes.iter().map(|n| n.id.clone()).collect();
@@ -1158,7 +1273,7 @@ fn commit_preview_color(core: &mut Core, ids: &[String], target: ColorTarget) ->
         return Vec::new();
     }
     let committed = nodes.clone();
-    let effects = ops_put(core, nodes);
+    let mut effects = ops_put(core, nodes);
     if !effects.iter().any(|e| matches!(e, Effect::Error(_))) {
         let compatible: Vec<BoardNode> = committed
             .into_iter()
@@ -1166,7 +1281,7 @@ fn commit_preview_color(core: &mut Core, ids: &[String], target: ColorTarget) ->
             .collect();
         if let Some(sample) = compatible.first() {
             let color = edit::color_for_target(sample, target);
-            core.record_item_defaults(&compatible, &Edit::Color(target, color));
+            effects.extend(core.record_item_defaults(&compatible, &Edit::Color(target, color)));
         }
     }
     effects
@@ -1181,7 +1296,7 @@ fn commit_preview_highlight(core: &mut Core, ids: &[String]) -> Vec<Effect> {
         return Vec::new();
     }
     let committed = nodes.clone();
-    let effects = ops_put(core, nodes);
+    let mut effects = ops_put(core, nodes);
     if !effects.iter().any(|e| matches!(e, Effect::Error(_))) {
         let compatible: Vec<BoardNode> = committed
             .into_iter()
@@ -1189,7 +1304,7 @@ fn commit_preview_highlight(core: &mut Core, ids: &[String]) -> Vec<Effect> {
             .collect();
         if let Some(sample) = compatible.first() {
             let hi = edit::summarize_text(sample).highlight;
-            core.record_item_defaults(&compatible, &Edit::Highlight(hi));
+            effects.extend(core.record_item_defaults(&compatible, &Edit::Highlight(hi)));
         }
     }
     effects
@@ -1273,7 +1388,7 @@ mod tests {
         let drag = |core: &mut Core, tool: Tool, shift: bool, path: &[[f64; 2]]| {
             let state = core.ui_state(false, false);
             core.dispatch(Event::Run(Action::Tool(tool)), &state);
-            let p = |at| Pointer { at, button: Button::Left, shift, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, pressure: None };
+            let p = |at| Pointer { at, button: Button::Left, shift, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, held: None, pressure: None };
             core.dispatch(Event::PointerDown(p(path[0])), &core.ui_state(false, false));
             for at in &path[1..] { core.dispatch(Event::PointerMove(p(*at)), &core.ui_state(false, false)); }
             core.dispatch(Event::PointerUp(p(*path.last().unwrap())), &core.ui_state(false, false));
@@ -1310,12 +1425,24 @@ mod tests {
         core.selection = vec![line.id.clone()];
         assert!(core.panel(Panel::Properties).unwrap().find("properties:end-head").is_some());
         drag(&mut core, Tool::Draw, false, &[[10., 400.], [40., 480.], [90., 420.]]);
-        let open_free = core.board.as_ref().unwrap().items().into_iter().filter(|n| n.kind == Kind::Path).find(|n| n.points.len() > 2 && !n.is_closed_path()).cloned().unwrap();
+        let mut open_free = core.board.as_ref().unwrap().items().into_iter().filter(|n| n.kind == Kind::Path).find(|n| n.points.len() > 2 && !n.is_closed_path()).cloned().unwrap();
+        // A plain Pen stroke is variable-width ink: Properties offers no heads for it (D10).
+        assert!(open_free.ink.is_some());
         core.dialog = Some(Panel::Properties);
-        core.selection = vec![open_free.id];
+        core.selection = vec![open_free.id.clone()];
+        assert!(core.panel(Panel::Properties).unwrap().find("properties:end-head").is_none());
+        // The same stroke as a constant-width (styled) path offers them.
+        open_free.ink = None;
+        open_free.pressures = None;
+        core.commit_board(Command::Put { items: vec![open_free.clone()] });
         assert!(core.panel(Panel::Properties).unwrap().find("properties:end-head").is_some());
         drag(&mut core, Tool::Draw, false, &[[10., 400.], [40., 480.], [90., 420.], [10., 400.]]);
-        let closed_free = core.board.as_ref().unwrap().items().into_iter().filter(|n| n.kind == Kind::Path && n.is_closed_path()).next().cloned().unwrap();
+        // Ink is never a closed path (D10): restyle the loop as a constant-width path first.
+        let mut closed_free = core.board.as_ref().unwrap().items().into_iter().filter(|n| n.kind == Kind::Path && n.ink.is_some() && n.id != open_free.id).next().cloned().unwrap();
+        closed_free.ink = None;
+        closed_free.pressures = None;
+        core.commit_board(Command::Put { items: vec![closed_free.clone()] });
+        assert!(core.board.as_ref().unwrap().get(&closed_free.id).unwrap().is_closed_path());
         core.dialog = Some(Panel::Properties);
         core.selection = vec![closed_free.id];
         assert!(core.panel(Panel::Properties).unwrap().find("properties:end-head").is_none());
@@ -1590,6 +1717,52 @@ mod tests {
         assert_eq!(core.board().unwrap().get("conn").unwrap().heads(), [LineEnd::Bar, LineEnd::Arrow]);
         assert_eq!(core.defaults_for_slot("connector").start_head, LineEnd::Bar);
         assert_eq!(core.defaults_for_slot("connector").end_head, LineEnd::Arrow);
+    }
+
+    #[test]
+    fn canvas_first_chip_and_table_edits_run_from_properties() {
+        let mut core = Core::new(Box::new(NullStore), 1);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        let mut chip = crate::tool::place(Tool::Chip, [0., 0.], 1., 0).unwrap();
+        chip.id = "c".into();
+        core.dispatch(Event::Open(Board::from_items("Board", vec![chip], 1).unwrap()), &Default::default());
+        core.dialog = Some(Panel::Properties);
+        core.selection = vec!["c".into()];
+        assert!(core.panel(Panel::Properties).unwrap().find("properties:chip-text").is_some());
+        core.dispatch(Event::Ui(Panel::Properties, "properties:chip-text".into(), Value::Text("#new".into())), &Default::default());
+        assert!(core.board.as_ref().unwrap().get("c").unwrap().text.contains("new"));
+        core.dispatch(Event::Ui(Panel::Properties, "properties:chip-highlight".into(), Value::Click), &Default::default());
+        assert!(core.board.as_ref().unwrap().get("c").unwrap().fill.eq_ignore_ascii_case(super::super::selection::CHIP_HIGHLIGHT));
+    }
+
+    #[test]
+    fn canvas_first_properties_carry_source_link_and_annotate() {
+        let open = |canvas_first: bool| {
+            let mut core = Core::new(Box::new(NullStore), 1);
+            if canvas_first {
+                core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+            }
+            let mut item = crate::tool::place(Tool::Rectangle, [0., 0.], 1., 0).unwrap();
+            item.id = "a".into();
+            item.kind = Kind::Image;
+            core.dispatch(Event::Open(Board::from_items("Board", vec![item], 1).unwrap()), &Default::default());
+            core.dialog = Some(Panel::Properties);
+            core.selection = vec!["a".into()];
+            core
+        };
+        let web = open(false);
+        let tree = web.panel(Panel::Properties).unwrap();
+        assert!(tree.find("properties:link").is_none() && tree.find("properties:annotate").is_none());
+
+        let mut core = open(true);
+        let tree = core.panel(Panel::Properties).unwrap();
+        assert!(tree.find("properties:link").is_some() && tree.find("properties:annotate").is_some());
+        core.dispatch(Event::Ui(Panel::Properties, "properties:link".into(), Value::Text("https://example.com/x".into())), &Default::default());
+        assert_eq!(core.board.as_ref().unwrap().get("a").unwrap().url.as_deref(), Some("https://example.com/x"));
+        core.dispatch(Event::Ui(Panel::Properties, "properties:annotate".into(), Value::Click), &Default::default());
+        assert_eq!(core.tool, Tool::Draw);
+        core.dispatch(Event::Ui(Panel::Properties, "properties:link".into(), Value::Text(String::new())), &Default::default());
+        assert!(core.board.as_ref().unwrap().get("a").unwrap().url.is_none());
     }
 }
 

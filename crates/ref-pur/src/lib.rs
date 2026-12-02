@@ -17,15 +17,22 @@ use std::path::Path;
 
 #[cfg(all(target_arch = "wasm32", not(feature = "native")))]
 mod browser_sqlite;
+pub mod clipboard;
 mod geom;
 mod html;
 mod metrics;
 #[cfg(feature = "native")]
 mod patch;
+pub mod probe;
+#[cfg(feature = "native")]
+pub mod decode;
 mod v1;
 mod v2;
 #[cfg(feature = "native")]
 mod write_v2;
+pub use clipboard::{
+    ClipboardGroup, ClipboardImage, ClipboardScene, composite_crop_rect, is_http_url, parse_clipboard,
+};
 pub use geom::Aff as PurAffine;
 
 /// Qt affine order `[m11, m12, m21, m22, dx, dy]`. Local matrices are
@@ -338,11 +345,12 @@ pub struct PurGroupSpec {
     pub parent: Option<usize>,
     /// Direct member item `source_id`s belonging to this group.
     pub members: Vec<i64>,
+    pub background: Option<[u8; 4]>,
 }
 
 /// Build a new PureRef 2.1 file in memory. Items keep the source IDs set on
 /// `board`; each [`PurGroupSpec`] becomes a PureRef group with an identity
-/// transform, preserving nesting and names without moving member world transforms.
+/// transform, preserving nesting, names and backgrounds without moving member world transforms.
 #[cfg(feature = "native")]
 pub fn write_v2_bytes(board: &PurBoard, groups: &[PurGroupSpec]) -> Result<Vec<u8>> {
     let flat = write_v2::write(board)?;
@@ -419,6 +427,7 @@ pub fn write_v2_bytes(board: &PurBoard, groups: &[PurGroupSpec]) -> Result<Vec<u
             name: g.name.clone(),
             parent_id: Some(parent_id),
             opacity: 1.0,
+            background: g.background,
             ..Default::default()
         });
         value.board.scene.insert(
@@ -528,13 +537,15 @@ mod tests {
         };
         let flat = read_bytes(&write_v2_bytes(&board, &[]).unwrap()).unwrap();
         let specs = vec![
-            PurGroupSpec { name: "Mood".into(), parent: None, members: vec![3] },
-            PurGroupSpec { name: "Sub".into(), parent: Some(0), members: vec![1, 2] },
+            PurGroupSpec { name: "Mood".into(), parent: None, members: vec![3], background: Some([10, 20, 30, 128]) },
+            PurGroupSpec { name: "Sub".into(), parent: Some(0), members: vec![1, 2], background: None },
         ];
         let grouped = read_bytes(&write_v2_bytes(&board, &specs).unwrap()).unwrap();
         assert_eq!(grouped.groups.len(), 2);
         let mood = grouped.groups.iter().find(|g| g.name == "Mood").unwrap();
         let sub = grouped.groups.iter().find(|g| g.name == "Sub").unwrap();
+        assert_eq!(mood.background, specs[0].background);
+        assert_eq!(sub.background, specs[1].background);
         let mood_id = mood.source_id.unwrap();
         let sub_id = sub.source_id.unwrap();
         assert_eq!(grouped.scene[&mood_id].parent_id, -1);

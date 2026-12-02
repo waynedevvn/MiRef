@@ -6,6 +6,7 @@
 // blob storage and later decodes fail).
 import { ImageSource, Texture, type Renderer } from 'pixi.js';
 import type { DecodePath, DecodeRequest, DecodeResponse } from './decode.worker';
+import { SVG_HEAD_BYTES, isSvgHead, svgBitmap } from './svg';
 import { canvasLog, debugGlError, isCanvasDebug } from './debug';
 import { desaturateRgba } from './desaturate';
 
@@ -103,6 +104,12 @@ export function sideForBytes(bytes: number, longOverShort: number, mipmaps: bool
 
 type Decoder = (req: Omit<DecodeRequest, 'id'>, signal: AbortSignal) => Promise<Omit<DecodeResponse, 'id'>>;
 
+/** One module decode worker (textures here; animated WebP frames in media.ts through `webp-anim.ts`). */
+export function newDecodeWorker(): Worker {
+  const w = new Worker(new URL('./decode.worker.ts', import.meta.url), { type: 'module' });
+  return w;
+}
+
 /** Decode workers (module workers; fall back to the main thread where workers cannot start). */
 export function workerDecoder(count: number): { decode: Decoder; destroy(): void } {
   const workers: Worker[] = [];
@@ -110,7 +117,7 @@ export function workerDecoder(count: number): { decode: Decoder; destroy(): void
   let next = 0, seq = 0, broken = false;
   const start = () => {
     for (let i = 0; i < count; i++) {
-      const w = new Worker(new URL('./decode.worker.ts', import.meta.url), { type: 'module' });
+      const w = newDecodeWorker();
       w.onmessage = (e: MessageEvent<DecodeResponse>) => {
         const job = jobs.get(e.data.id);
         if (!job) { e.data.bitmap?.close(); return; }
@@ -350,15 +357,20 @@ export class TextureCache {
       }
       const aspect = req.width / Math.max(1e-6, req.height);
       let out: Omit<DecodeResponse, 'id'>;
-      try {
-        out = await this.decoder.decode({
-          blob, side, aspect, nearest: req.nearest, gray: req.gray,
-          encode: usesMips && !fromMip && !!this.source.putMip,
-        }, signal);
-      } catch (err) {
-        // TIFF, QOI: the browser cannot read them; the core can.
-        if (fromMip || !this.fallback || signal.aborted) throw err;
-        out = await this.decodeInCore(blob, side, req.gray, err);
+      if (!fromMip && typeof document !== 'undefined' && isSvgHead(new Uint8Array(await blob.slice(0, SVG_HEAD_BYTES).arrayBuffer()))) {
+        // Workers cannot decode SVG: an inert <img> on this thread rasterizes it (svg.ts).
+        out = { ...(await svgBitmap(blob, side, req.gray, req.nearest)), path: 'direct' };
+      } else {
+        try {
+          out = await this.decoder.decode({
+            blob, side, aspect, nearest: req.nearest, gray: req.gray,
+            encode: usesMips && !fromMip && !!this.source.putMip,
+          }, signal);
+        } catch (err) {
+          // TIFF, QOI: the browser cannot read them; the core can.
+          if (fromMip || !this.fallback || signal.aborted) throw err;
+          out = await this.decodeInCore(blob, side, req.gray, err);
+        }
       }
       bitmap = out.bitmap;
       if (out.native && !fromMip) this.natives.set(req.asset, out.native);

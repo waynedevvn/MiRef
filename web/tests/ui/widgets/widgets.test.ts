@@ -319,6 +319,21 @@ describe('edit panel widgets (E10)', { timeout: 20000 }, () => {
     expect(cols).toBe(2);
   });
 
+  it('a dialog sends Enter to uiKey only when the dialog itself has focus, not from its buttons', async () => {
+    const btn = leaf('import-choice:cancel', { type: 'button', label: 'Cancel', icon: null, shortcut: null, selected: false, disabled: false, danger: false, swatch: null });
+    const tree = leaf('import-choice', { type: 'dialog', title: 'Import A.pur' }, [btn]);
+    await mount({ importChoice: tree }, { handledKeys: ['Enter'] });
+    await page.locator('[role="dialog"]').evaluate((el) => (el as HTMLElement).focus());
+    await page.keyboard.press('Enter');
+    await page.focus('[data-node-id="import-choice:cancel"]');
+    await page.keyboard.press('Enter');
+    const got = (await calls()).map((c) => [c.kind, c.panel, c.id, c.key ?? c.value ?? null]);
+    expect(got).toEqual([
+      ['uiKey', 'importChoice', 'import-choice', 'Enter'],
+      ['ui', 'importChoice', 'import-choice:cancel', null],
+    ]);
+  });
+
   it('Field forwards Enter, Escape, Tab and arrows to uiKey with the draft, and skips its own commit when handled', async () => {
     const field = (id: string) => leaf(id, {
       type: 'field', label: 'Link', value: 'a', placeholder: '', maxLen: 100, error: '', disabled: false,
@@ -349,6 +364,28 @@ describe('edit panel widgets (E10)', { timeout: 20000 }, () => {
     // Ordinary letters never go to uiKey.
     await page.press('[data-node-id="other"] input', 'x');
     expect((await calls()).length).toBe(2);
+  });
+
+  it('Stepper Enter keeps typed input on hover and picks the keyboard-highlighted preset', async () => {
+    await mount({ selection: leaf('sel:font-size', {
+      type: 'stepper', label: 'Size', value: '24', canDecrease: true, canIncrease: true,
+      options: [{ value: '24', label: '24' }, { value: '48', label: '48' }],
+    }) });
+    const input = page.getByRole('combobox', { name: 'Size' });
+    await input.click();
+    await input.fill('23');
+    await page.getByRole('option', { name: '48' }).hover();
+    await input.press('Enter');
+    expect((await uiCalls()).map((call) => call.value)).toEqual(['23']);
+
+    await input.click();
+    await input.fill('23');
+    await input.press('ArrowUp');
+    const preset = page.getByRole('option', { name: '48' });
+    expect(await input.getAttribute('aria-activedescendant')).toBe(await preset.getAttribute('id'));
+    await page.getByRole('option', { name: '24' }).hover();
+    await input.press('Enter');
+    expect((await uiCalls()).map((call) => call.value)).toEqual(['23', '48']);
   });
 
   it('focusUi focuses the node by id and null gives focus back', async () => {
@@ -480,6 +517,25 @@ describe('edit panel widgets (E10)', { timeout: 20000 }, () => {
     ]);
     expect(new Set(boxes.map((b) => b.centre)).size, 'controls share one centred line').toBe(1);
     expect(await page.locator('[data-node-id="sel:draw-mode"] [data-option-value="pen"]').getAttribute('aria-label')).toBe('Pen');
+  });
+
+  it('renders text-colour and background SwatchButtons distinctly with their tooltips', async () => {
+    const textTrig = leaf('sel:color:text:trigger', {
+      type: 'swatchButton', label: 'Text color', swatch: '#f6f1e9', style: 'text', selected: false, disabled: false,
+    });
+    const bgTrig = leaf('sel:color:box:trigger', {
+      type: 'swatchButton', label: 'Background', swatch: '#202630', style: 'fill', selected: false, disabled: false,
+    });
+    await mount({ selection: leaf('selection', { type: 'row', gap: 8 }, [textTrig, bgTrig]) });
+    const textBtn = page.locator('[data-node-id="sel:color:text:trigger"]');
+    const bgBtn = page.locator('[data-node-id="sel:color:box:trigger"]');
+    expect(await textBtn.getAttribute('aria-label')).toBe('Text color');
+    expect(await textBtn.locator('.miref-swatch-text-glyph').count()).toBe(1);
+    expect(await textBtn.locator('.miref-swatch-text-bar').count()).toBe(1);
+    expect(await textBtn.locator('.miref-swatch-btn-chip').count()).toBe(0);
+    expect(await bgBtn.getAttribute('aria-label')).toBe('Background');
+    expect(await bgBtn.locator('.miref-swatch-btn-chip').count()).toBe(1);
+    expect(await bgBtn.locator('.miref-swatch-text-glyph').count()).toBe(0);
   });
 
   it('the line trigger keeps one width across values and arrow ends', async () => {

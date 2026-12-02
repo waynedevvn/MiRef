@@ -804,6 +804,7 @@ mod tests {
             poster: None,
             storage: "local".into(),
             dhash: None,
+            animated: false,
         });
         core.dialog = Some(Panel::Layers);
 

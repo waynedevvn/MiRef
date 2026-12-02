@@ -167,8 +167,14 @@ impl Core {
             let pad = theme::SPACE_8 as f64;
             let min_x = pad;
             let max_x = vx * 2. + vw - pad;
-            let min_y = (vy - theme::VIEW_INSET_TOP as f64).max(pad);
-            let max_y = vy + vh + theme::VIEW_INSET_BOTTOM as f64 - pad;
+            // Canvas-first: the viewport already is the whole window, so there is no inset to add back.
+            let (inset_top, inset_bottom) = if self.canvas_first() {
+                (0., 0.)
+            } else {
+                (f64::from(theme::VIEW_INSET_TOP), f64::from(theme::VIEW_INSET_BOTTOM))
+            };
+            let min_y = (vy - inset_top).max(pad);
+            let max_y = vy + vh + inset_bottom - pad;
             let hud_box = [anchor[0] - half_w, anchor[1], anchor[0] + half_w, anchor[1] + hud_h];
             hud_box[0] >= min_x && hud_box[1] >= min_y && hud_box[2] <= max_x && hud_box[3] <= max_y
         };
@@ -287,16 +293,26 @@ pub fn snap_to_guides(
     (best_dx, best_dy, guides)
 }
 
+#[cfg(test)]
 pub(crate) fn apply_move_snap(
     core: &Core,
     nodes: &mut [ref_editor::Node],
     snap_disabled: bool,
 ) -> Vec<GuideSegment> {
-    if snap_disabled || nodes.is_empty() {
+    apply_move_snap_with(core, nodes, snap_disabled, false)
+}
+
+pub(crate) fn apply_move_snap_with(
+    core: &Core,
+    nodes: &mut [ref_editor::Node],
+    snap_disabled: bool,
+    force_guides: bool,
+) -> Vec<GuideSegment> {
+    if (snap_disabled && !force_guides) || nodes.is_empty() {
         return Vec::new();
     }
-    let grid_on = core.settings.get("snap") == Some(&Value::Bool(true));
-    let guides_on = core.settings.get("smartGuides") != Some(&Value::Bool(false));
+    let grid_on = !snap_disabled && core.settings.get("snap") == Some(&Value::Bool(true));
+    let guides_on = force_guides || (!snap_disabled && core.settings.get("smartGuides") != Some(&Value::Bool(false)));
     let (gx, gy, guides) = if guides_on && let Some(board) = core.board.as_ref() {
         let union = nodes.iter().map(arrange::bounds).reduce(union_bounds).unwrap();
         let moving_ids: Vec<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
@@ -421,7 +437,7 @@ mod tests {
         let b = arrange::bounds(&before);
         let at = core.camera().to_screen([b[0] + b[2] / 2., b[1] + b[3] / 2.]);
         let pointer = |at| Pointer { at, button: Button::Left, shift: false, alt: false, cmd: false,
-            ctrl: false, clicks: 1, space: false, pressure: None };
+            ctrl: false, clicks: 1, space: false, held: None, pressure: None };
         core.dispatch(Event::PointerDown(pointer(at)), &state);
         let jitter = [at[0] + 2., at[1] + 1.];
         core.dispatch(Event::PointerMove(pointer(jitter)), &state);
@@ -448,7 +464,7 @@ mod tests {
         let ghost = [x, y, original[2] * camera.zoom, original[3] * camera.zoom];
         let at = [x + ghost[2] / 2., y + ghost[3] / 2.];
         let pointer = |at| Pointer { at, button: Button::Left, shift: false, alt: false, cmd: false,
-            ctrl: false, clicks: 1, space: false, pressure: None };
+            ctrl: false, clicks: 1, space: false, held: None, pressure: None };
         core.dispatch(Event::PointerDown(pointer(at)), &state);
         assert!(core.drag_view().is_none());
         let moved = [at[0] + 32., at[1] + 15.];
@@ -474,7 +490,7 @@ mod tests {
         core.dispatch(Event::Viewport([68., 76., 1304., 760.]), &state);
         core.dispatch(Event::Open(Board::from_items("Board", vec![item], 1).unwrap()), &state);
         let pointer = |at, shift| Pointer { at, button: Button::Left, shift, alt: false, cmd: false,
-            ctrl: false, clicks: 1, space: false, pressure: None };
+            ctrl: false, clicks: 1, space: false, held: None, pressure: None };
         // Select the item.
         core.dispatch(Event::PointerDown(pointer([300., 300.], false)), &state);
         core.dispatch(Event::PointerUp(pointer([300., 300.], false)), &state);
@@ -520,7 +536,7 @@ mod tests {
         let state = Default::default();
         core.dispatch(Event::Open(Board::from_items("Board", vec![target, mover], 1).unwrap()), &state);
         let ptr = |at, cmd| Pointer { at, button: Button::Left, shift: false, alt: false, cmd,
-            ctrl: false, clicks: 1, space: false, pressure: None };
+            ctrl: false, clicks: 1, space: false, held: None, pressure: None };
         core.dispatch(Event::PointerDown(ptr([150., 240.], false)), &state);
         // Move left by 17 px -> mover.x = 103 (within 6 px of target.x = 100) -> snaps to 100.
         core.dispatch(Event::PointerMove(ptr([133., 240.], false)), &state);

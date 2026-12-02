@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["native"]
-native = ["dep:rusqlite", "dep:tempfile"]
+native = ["dep:rusqlite", "dep:tempfile", "dep:resvg", "dep:avif-parse", "dep:rav1d", "dep:libc"]
 
 [dependencies]
 anyhow = "1"
@@ -14,6 +14,15 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 md5 = "0.7"
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 tempfile = { version = "3", optional = true }
+# Inert SVG rasterization for desktop previews and `.pur` export (never on wasm32).
+resvg = { version = "0.46", optional = true }
+
+# Pure-Rust AVIF decode (MPL-2.0 parser + BSD-2-Clause AV1 decoder) for Windows/Linux previews
+# and CPU export. No assembly (`asm` needs nasm and breaks `cargo xwin`); never on wasm32.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+avif-parse = { version = "2.1", optional = true }
+rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"], optional = true }
+libc = { version = "0.2", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"

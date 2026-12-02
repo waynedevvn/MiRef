@@ -579,12 +579,38 @@
 .miref-swatch-btn-chip {
   width: 18px;
   height: 18px;
-  border-radius: 3px;
+  border-radius: 4px;
   border: 1px solid var(--swatch-border);
   flex: none;
 }
 
-.miref-swatch-btn-chip.is-none {
+.miref-swatch-text {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  color: var(--ink);
+  flex: none;
+}
+
+.miref-swatch-text-glyph {
+  width: 16px;
+  height: 13px;
+  display: block;
+  flex: none;
+}
+
+.miref-swatch-text-bar {
+  width: 16px;
+  height: 3px;
+  border-radius: 1.5px;
+  box-shadow: inset 0 0 0 1px var(--swatch-border);
+  flex: none;
+}
+
+.miref-swatch-btn-chip.is-none,
+.miref-swatch-text-bar.is-none {
   background-image: conic-gradient(
     var(--line-strong) 25%,
     var(--well-bg) 0 50%,
@@ -2071,6 +2097,7 @@
 .miref-panels[data-touch="true"] .miref-avatar-stack-btn,
 .miref-panels[data-touch="true"] .miref-slide-dot,
 .miref-panels[data-touch="true"] .miref-input,
+.miref-panels[data-touch="true"] .miref-stepper-input,
 .miref-panels[data-touch="true"] .miref-slider-control,
 .miref-panels[data-touch="true"] .miref-swatch-btn,
 .miref-panels[data-touch="true"] .miref-stroke-btn {
@@ -2595,4 +2622,10 @@
 /* The file name is a hint on a phone; the controls after it matter more. */
 .miref-phone-bar .miref-selection-bar [data-node-id="sel:media-name"] {
   max-width: 112px;
+}
+
+/* The font-size number is a text field: a full 44px target on touch and phone layouts too. */
+.miref-panels[data-phone="true"] .miref-stepper-input {
+  min-width: 44px;
+  min-height: 44px;
 }

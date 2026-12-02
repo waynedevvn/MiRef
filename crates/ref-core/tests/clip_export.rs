@@ -79,7 +79,7 @@ fn select(core: &mut Core, ids: &[String]) {
 fn png_of(effects: Vec<Effect>) -> image::RgbaImage {
     let bytes = effects.into_iter().find_map(|e| match e {
         Effect::SaveFile { bytes, .. } => Some(bytes),
-        Effect::CopyImage { png } => Some(png),
+        Effect::CopyImage { bytes, .. } => Some(bytes),
         _ => None,
     }).expect("png effect");
     image::load_from_memory(&bytes).expect("decode png").into_rgba8()
@@ -93,7 +93,9 @@ fn action(core: &mut Core, action: Action) -> Vec<Effect> {
 #[test]
 fn copy_writes_the_items_payload_and_a_png_render_with_the_export_rect() {
     let mut core = core();
-    add(&mut core, "shot.png", solid_png(40, 30, [10, 20, 30, 255]));
+    let a = add(&mut core, "shot.png", solid_png(40, 30, [10, 20, 30, 255]));
+    let b = add(&mut core, "other.png", solid_png(20, 30, [30, 20, 10, 255]));
+    select(&mut core, &[a, b]);
     let export_png = action(&mut core, Action::ExportPng).into_iter().find_map(|e| match e {
         Effect::RenderPng { rect, scale, items, .. } => Some((rect, scale, items)),
         _ => None,
@@ -109,6 +111,46 @@ fn copy_writes_the_items_payload_and_a_png_render_with_the_export_rect() {
     assert_eq!((render.rect, render.scale), (export_png.0, export_png.1), "same rect and 2x cap as export");
     assert_eq!(render.items, export_png.2);
     assert!(render.scale <= 2.0);
+}
+
+/// A JPEG stored 16 x 8 with EXIF orientation 6 (upright 8 x 16): stored left half red, right half blue.
+fn exif6_jpeg() -> Vec<u8> {
+    let img = image::RgbImage::from_fn(16, 8, |x, _| if x < 8 { image::Rgb([230, 20, 20]) } else { image::Rgb([20, 20, 230]) });
+    let mut jpeg = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+    let jpeg = jpeg.into_inner();
+    // APP1 "Exif" with a big-endian TIFF IFD holding one Orientation (0x0112) = 6 entry.
+    let tiff: [u8; 26] = [b'M', b'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0];
+    let mut app1 = vec![0xFF, 0xE1];
+    app1.extend_from_slice(&((2 + 6 + tiff.len()) as u16).to_be_bytes());
+    app1.extend_from_slice(b"Exif\0\0");
+    app1.extend_from_slice(&tiff);
+    [&jpeg[..2], &app1[..], &jpeg[2..]].concat()
+}
+
+#[test]
+fn cmd_c_of_one_image_puts_its_original_or_edit_and_the_payload_in_one_item() {
+    let mut core = core();
+    let source = exif6_jpeg();
+    let id = add(&mut core, "portrait.jpg", source.clone());
+    select(&mut core, std::slice::from_ref(&id));
+
+    // Unedited: the exact JPEG under its MIME, with the items payload in the same clipboard item.
+    let [Effect::CopyImage { bytes, mime, text }] = &action(&mut core, Action::Copy)[..] else { panic!("expected CopyImage") };
+    assert_eq!((bytes, mime.as_str()), (&source, "image/jpeg"));
+    assert!(text.starts_with("miref-items:v2:"), "{text}");
+
+    // Edited: the top half of the UPRIGHT image (the stored left half, red) at source resolution.
+    let mut node = item(&core, &id);
+    node.crop = Some([0.0, 0.0, 1.0, 0.5]);
+    put(&mut core, node);
+    let [Effect::CopyImage { bytes, mime, text }] = &action(&mut core, Action::Copy)[..] else { panic!("expected CopyImage") };
+    assert_eq!(mime, "image/png");
+    assert!(text.starts_with("miref-items:v2:"));
+    let png = image::load_from_memory(bytes).unwrap().into_rgba8();
+    assert_eq!(png.dimensions(), (8, 8), "upright 8 x 16 cropped to its top half");
+    let [r, _, b, _] = png.get_pixel(4, 4).0;
+    assert!(r > 150 && b < 100, "top of the upright image is the red half: {:?}", png.get_pixel(4, 4).0);
 }
 
 #[test]
@@ -195,7 +237,9 @@ fn export_each_image_picks_a_folder_then_writes_deduped_edited_pngs() {
     // Two different images with the same original file name.
     let a = add(&mut core, "Shot.png", solid_png(12, 8, [200, 0, 0, 255]));
     let b = add(&mut core, "Shot.png", solid_png(12, 8, [0, 0, 200, 255]));
-    select(&mut core, &[a.clone(), b.clone()]);
+    let jpeg = exif6_jpeg();
+    let c = add(&mut core, "Shot.jpg", jpeg.clone());
+    select(&mut core, &[a.clone(), b.clone(), c]);
     let mut node = item(&core, &b);
     node.crop = Some([0.0, 0.0, 0.5, 1.0]);
     put(&mut core, node);
@@ -212,10 +256,12 @@ fn export_each_image_picks_a_folder_then_writes_deduped_edited_pngs() {
         _ => None,
     }).expect("save files");
     assert_eq!(folder, "/tmp/out");
-    assert_eq!(files.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Shot.png", "Shot (2).png"]);
+    // Names deduplicate with the extension actually written; the unedited JPEG keeps its bytes.
+    assert_eq!(files.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Shot.png", "Shot (2).png", "Shot.jpg"]);
     let cropped = image::load_from_memory(&files[1].1).unwrap().into_rgba8();
     assert_eq!(cropped.width(), 6, "crop applied before writing");
-    assert!(effects.iter().any(|e| matches!(e, Effect::Notice(msg) if msg == "Exported 2 images")), "{effects:?}");
+    assert_eq!(files[2].1, jpeg);
+    assert!(effects.iter().any(|e| matches!(e, Effect::Notice(msg) if msg == "Exported 3 images")), "{effects:?}");
 
     // One image is not enough: the action is disabled and never opens a picker.
     select(&mut core, &[a.clone()]);

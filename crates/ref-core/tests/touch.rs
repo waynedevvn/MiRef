@@ -33,7 +33,7 @@ fn pointer(at: [f64; 2]) -> Pointer {
         cmd: false,
         ctrl: false,
         clicks: 1,
-        space: false,
+        space: false, held: None,
         pressure: None,
     }
 }

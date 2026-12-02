@@ -17,8 +17,11 @@ pub mod action;
 pub mod caps;
 pub use caps::Capabilities;
 pub use library::MediaLimits;
+pub use modes::{AppWindow, WindowLevel};
 /// Viewport camera projection, zooming, and board fitting.
 pub mod camera;
+pub mod focus;
+pub mod fuzzy;
 /// Colour maths and per-picker HSV state.
 pub mod color;
 /// Perceptual duplicate image detection and selection.
@@ -31,14 +34,20 @@ pub mod doc;
 pub mod edit;
 /// Pure pointer and wheel gesture state machine.
 pub mod gesture;
+/// Group background fill geometry and picking.
+pub mod group_fill;
 /// Mouse and pen navigation presets (pan/zoom button mapping).
 pub mod nav;
 /// Screen-space presentation of active item moves.
 pub mod drag_view;
 /// Interface language catalogs and runtime string translation.
 pub mod i18n;
+/// Variable-width Pen geometry and live stroke input.
+pub mod ink;
 /// Shortcut parsing and resolution.
 pub mod keys;
+/// Ink that follows the image it was drawn on.
+pub mod attach;
 /// Item-level board operations.
 pub mod ops;
 /// Selection alignment, normalization and packing.
@@ -80,8 +89,11 @@ pub mod live;
 pub mod library;
 /// External drag-and-drop and clipboard paste resolution.
 pub mod drop;
+/// Import a `.pur` / `.mir` board file as a page of the open board.
+pub mod pur_page;
 /// Media playback state, URL fetching, replacement, source links, and sample board helpers.
 pub mod media;
+pub(crate) mod purclip;
 /// Board and selection export: SVG, PNG render requests, `.mir` bundles, folders and media zips.
 pub mod export;
 /// Version history: automatic, guard, manual and safety versions with retention.
@@ -300,9 +312,9 @@ pub enum Event {
         /// File contents.
         bytes: Vec<u8>,
     },
-    /// A URL fetch whose downloaded media the shell already sniffed, hashed and stored off-thread; its
-    /// metadata is primed via [`Core::prime_media`] under `hash`. Placing it costs no second sniff,
-    /// hash or blob write on the main thread.
+    /// A URL fetch (or a `replace` pick) whose media the shell already sniffed, hashed and stored
+    /// off-thread; its metadata is primed via [`Core::prime_media`] under `hash`. Placing it costs no
+    /// second sniff, hash or blob write on the main thread, and no copy of the bytes into the core.
     FilePrepared {
         /// Purpose from the `Effect::Fetch` request.
         purpose: String,
@@ -403,6 +415,10 @@ pub enum Event {
         /// Local cached file path (or URL), or `None` if fetching failed.
         path: Option<String>,
     },
+    /// Running applications / top-level windows returned by the shell for [`Effect::ListAppWindows`].
+    AppWindows(Vec<modes::AppWindow>),
+    /// A tracked PureRef held letter (`c`, `d`, `s`, `v`, `z`) was released.
+    HeldKeyUp(char),
 }
 
 /// Requested tab placement for a desktop [`OpenIntent`].
@@ -459,14 +475,25 @@ pub struct PngRequest {
     pub items: Vec<String>,
 }
 
+/// Transient readout pill shown near the pointer (colour code, image coordinates, opacity %).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HudView {
+    /// Formatted label displayed inside the pill.
+    pub text: String,
+    /// Optional RGB colour swatch rendered beside `text`.
+    pub swatch: Option<[u8; 3]>,
+    /// Anchor position in screen pixels.
+    pub at: [f64; 2],
+}
+
 /// Work requested from the shell after dispatch.
 #[derive(Debug, PartialEq)]
 pub enum Effect {
     /// Apply all window flags together. Overlay hides decorations/shadow and clears the canvas;
     /// exiting restores normal decorations/shadow. Opacity is a finite factor in 0..=1.
     Window {
-        /// Keep the window above other applications.
-        always_on_top: bool,
+        /// Stacking level of the window (`Normal`, `Top`, `Bottom`, `AboveApp`).
+        level: modes::WindowLevel,
         /// Clear the canvas background and render overlay assets only.
         transparent: bool,
         /// Route pointer input to the application beneath this window.
@@ -474,6 +501,8 @@ pub enum Effect {
         /// Whole overlay window opacity, including its assets.
         opacity: f64,
     },
+    /// Ask the shell for the list of running applications / top-level windows to float above.
+    ListAppWindows,
     /// Release shell image textures and decoded image cache, then reload visible assets on demand.
     ReleaseImageCache,
     /// Fetch and cache a Google profile picture off the UI thread (`https`, `*.googleusercontent.com`).
@@ -540,10 +569,26 @@ pub enum Effect {
     RevealBoard(String),
     /// Put text on the system clipboard.
     Copy(String),
-    /// Put an image on the system clipboard.
+    /// Put one image on the system clipboard as ONE item: its exact typed flavor (shells add a bounded PNG/bitmap
+    /// rendition next to non-PNG bytes) and, for `Cmd/Ctrl+C`, the MiRef payload.
     CopyImage {
-        /// PNG bytes (the original when it is a PNG, otherwise converted).
-        png: Vec<u8>,
+        /// The original file of an unedited image, otherwise its edited PNG.
+        bytes: Vec<u8>,
+        /// Real MIME of `bytes`.
+        mime: String,
+        /// `miref-items:v2:` payload for the same item; empty for Copy image.
+        text: String,
+    },
+    /// Per-image outputs a shell without media bytes in the core (web) resolves from its own blob store.
+    ImageOutputs {
+        /// Download each file or put the one image on the clipboard.
+        target: export::OutputTarget,
+        /// `miref-items:v2:` payload for the same clipboard item (`Cmd/Ctrl+C`); empty otherwise.
+        text: String,
+        /// Outputs captured when the action ran.
+        items: Vec<export::ImageOutput>,
+        /// Clipboard only: selection render used when the original is not stored locally.
+        fallback: Option<PngRequest>,
     },
     /// Put the selection on the clipboard as ONE item with text and an optional PNG render.
     /// Pasting inside MiRef still reads the text, so the image never becomes a second item.
@@ -666,7 +711,7 @@ pub enum Effect {
 }
 
 /// Resolved canvas backdrop, sheet, and grid settings computed by core.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CanvasStyle {
     /// Canvas void clear colour (`0xRRGGBBAA`).
     pub void_color: u32,
@@ -680,6 +725,8 @@ pub struct CanvasStyle {
     pub dark_canvas: bool,
     /// Whether the Light Studio UI appearance is active.
     pub light_ui: bool,
+    /// Camera zoom: notes round their box by a screen-constant radius, so their geometry depends on it.
+    pub zoom: f64,
 }
 
 /// Side panels sit beside the board and leave canvas shortcuts working, unlike modal dialogs.
@@ -746,6 +793,22 @@ struct CachedGroup {
     frame: ref_editor::Node,
 }
 
+#[derive(Clone)]
+struct MultiScaleCache {
+    board_rev: (u64, u64),
+    overlay: bool,
+    slide_id: Option<String>,
+    selection: Vec<String>,
+    frame: Option<CachedMultiScale>,
+}
+
+#[derive(Clone)]
+struct CachedMultiScale {
+    zoom_dependent: bool,
+    frame_zoom: f64,
+    frame: ref_editor::Node,
+}
+
 /// Shared application logic, open board state, camera, selection, and settings.
 pub struct Core {
     pub(crate) platform: Platform,
@@ -761,6 +824,8 @@ pub struct Core {
     pub(crate) tool: Tool,
     pub(crate) shape_tool: tool::ShapeTool,
     draw_mode: DrawMode,
+    pub(crate) draw_session: bool,
+    erase_hover: Option<String>,
     select_mode: SelectMode,
     shaped_marquee: Option<select::Marquee>,
     /// Per-tool remembered style defaults keyed by tool slot (`"shape:rectangle"`, `"draw:pen"`, …).
@@ -781,6 +846,12 @@ pub struct Core {
     selected_group_cache: std::cell::RefCell<Option<SelectedGroupCache>>,
     /// Diagnostic counter of world-space group frame computations (for zoom/render perf tests).
     group_frame_recomputes: std::cell::Cell<u64>,
+    /// Group fill picker preview.
+    pub(crate) group_fill: group_fill::State,
+    /// Cached ungrouped multi-selection transform frame shared by drawing and hover cursor lookup.
+    multi_scale_cache: std::cell::RefCell<Option<MultiScaleCache>>,
+    /// Diagnostic counter of ungrouped multi-selection frame computations (for render/cursor perf tests).
+    multi_frame_recomputes: std::cell::Cell<u64>,
     /// The last event only changed the view; any other event clears `topbar_cache`.
     view_only: bool,
     pub(crate) crop_mode: bool,
@@ -791,6 +862,18 @@ pub struct Core {
     /// Active `(item_id, touched_since_tick)` undo group for consecutive wheel/pinch crop-scale events.
     crop_scale_group: Option<(String, bool)>,
     pub(crate) editing_text: bool,
+    /// Item ID currently open in the inline text editor (if any).
+    pub(crate) editing_text_id: Option<String>,
+    /// Locally created `NewText` draft ID kept in `Board::draft` until the first non-whitespace input.
+    pub(crate) text_draft_id: Option<String>,
+    /// Per-board remembered text background fill (`#rrggbb` or `"transparent"`), persisted in `board.json`.
+    pub(crate) board_text_fill: Option<String>,
+    /// Last pointer position over the window (screen px); `NewText` drops its text there.
+    pub(crate) last_pointer: Option<[f64; 2]>,
+    /// Last visible grid style (`dots` / `lines`), restored when `G` shows the grid again.
+    pub(crate) last_grid: String,
+    /// Where the selection bar was put below its item for the current text edit (see `panels::selection::BarPin`).
+    pub(crate) bar_pin: std::sync::Mutex<Option<panels::selection::BarPin>>,
     /// Table item ID currently open for in-place cell editing (entered by double-clicking it).
     pub(crate) editing_table: Option<String>,
     pub(crate) text_range: Option<std::ops::Range<usize>>,
@@ -817,6 +900,8 @@ pub struct Core {
     pub(crate) setting_errors: BTreeMap<String, String>,
     pub(crate) layers_collapsed: std::collections::BTreeSet<String>,
     pub(crate) device: Box<dyn Device>,
+    /// View-only focus toggle and its animation (double-click on an image, GIF or video).
+    pub(crate) focus: focus::State,
     /// Library id of the open board, `None` when no board is open or it is not in the library.
     pub(crate) board_id: Option<String>,
     pub(crate) library: library::State,
@@ -830,6 +915,7 @@ pub struct Core {
     pub keep: keep::AllState,
     pub(crate) gallery: panels::gallery::State,
     pub(crate) shortcuts: panels::shortcuts::State,
+    pub(crate) palette: panels::palette::State,
     pub(crate) media: media::State,
     pub(crate) color_pickers: color::State,
     pub(crate) arrange: arrange::State,
@@ -840,13 +926,22 @@ pub struct Core {
     /// When true, uncached colour sorts emit [`Effect::ComputeDominantColors`] instead of decoding blobs synchronously.
     pub(crate) async_color_sort: bool,
     import_job_seq: u64,
+    pub(crate) pur_page: pur_page::State,
     /// World coordinate of an active eyedropper click, used if the sampled colour creates a swatch.
     pub(crate) eyedropper_at: Option<[f64; 2]>,
-    /// How the pending eyedropper click is applied: 0 copy, 1 chip, 2 swatch / recolour.
+    /// How the pending eyedropper click is applied: 0 copy, 1 chip, 2 swatch / recolour, 3 live S probe.
     pub(crate) eyedropper_mode: u8,
+    /// Last sampled RGB colour and screen position during a held-`S` colour probe.
+    color_probe: Option<([u8; 3], [f64; 2])>,
+    /// Screen position of the most recent mode-3 colour probe sample request.
+    color_probe_at: Option<[f64; 2]>,
+    /// True when held-`S` was released while an async `Effect::PickPixel` probe was still in flight.
+    color_probe_commit_pending: bool,
     /// Whether the next picked pixel sets the selected image's white point (Temperature/Tint).
     pub(crate) adjust_pick: bool,
     adjust_pick_generation: u64,
+    /// Bumped on every pixel sample request (async or not), so a shell drops older async reads.
+    pixel_sample_generation: u64,
     adjust_histogram_cache: std::cell::RefCell<Option<(color::AdjustHistogramSource, Option<[u32; 256]>)>>,
     /// Whether `board.preview` holds an uncommitted Adjust Color drag (commits when its popover closes).
     adjust_preview: bool,
@@ -888,6 +983,8 @@ impl Core {
             tool: Tool::Select,
             shape_tool: tool::ShapeTool::default(),
             draw_mode: DrawMode::default(),
+            draw_session: false,
+            erase_hover: None,
             select_mode: SelectMode::default(),
             shaped_marquee: None,
             tool_defaults,
@@ -899,6 +996,9 @@ impl Core {
             topbar_cache: std::cell::RefCell::new(None),
             selected_group_cache: std::cell::RefCell::new(None),
             group_frame_recomputes: std::cell::Cell::new(0),
+            group_fill: group_fill::State::default(),
+            multi_scale_cache: std::cell::RefCell::new(None),
+            multi_frame_recomputes: std::cell::Cell::new(0),
             view_only: false,
             crop_mode: false,
             bar_places: bars::BarPlaces::default(),
@@ -906,6 +1006,12 @@ impl Core {
             crop_outline: None,
             crop_scale_group: None,
             editing_text: false,
+            editing_text_id: None,
+            text_draft_id: None,
+            board_text_fill: None,
+            last_pointer: None,
+            last_grid: "dots".to_owned(),
+            bar_pin: std::sync::Mutex::new(None),
             editing_table: None,
             text_range: None,
             text_state: text::State::default(),
@@ -922,6 +1028,7 @@ impl Core {
             setting_errors: BTreeMap::new(),
             layers_collapsed: std::collections::BTreeSet::new(),
             device: Box::new(NoDevice),
+            focus: focus::State::default(),
             board_id: None,
             library: library::State::default(),
             versions: versions::State::default(),
@@ -933,6 +1040,7 @@ impl Core {
             keep,
             gallery: panels::gallery::State::default(),
             shortcuts: panels::shortcuts::State::default(),
+            palette: panels::palette::State::default(),
             media: media::State::default(),
             color_pickers: color::State::default(),
             arrange: arrange::State::default(),
@@ -940,10 +1048,15 @@ impl Core {
             async_import: false,
             async_color_sort: false,
             import_job_seq: 0,
+            pur_page: pur_page::State::default(),
             eyedropper_at: None,
             eyedropper_mode: 0,
+            color_probe: None,
+            color_probe_at: None,
+            color_probe_commit_pending: false,
             adjust_pick: false,
             adjust_pick_generation: 0,
+            pixel_sample_generation: 0,
             adjust_histogram_cache: std::cell::RefCell::new(None),
             adjust_preview: false,
             minimap_cache: std::cell::RefCell::new(panels::minimap::Cache::default()),
@@ -1008,24 +1121,20 @@ impl Core {
         self.caps = caps;
         if !caps.edit {
             self.tool = Tool::Select;
+            self.draw_session = false;
             self.crop_mode = false;
             self.end_crop_scale_group();
             let _ = self.cancel_gesture();
             self.selection.clear();
             self.paste_at = None;
             self.eyedropper_at = None;
-            if self.editing_text {
-                self.editing_text = false;
-                self.text_range = None;
-                self.cancel_text_pointer();
-                if let Some(board) = &mut self.board {
-                    board.end_group();
-                }
+            if self.editing_text || self.text_draft_id.is_some() {
+                self.finish_text_edit();
             }
             self.popover = None;
             if let Some(dialog) = self.dialog {
                 let keep = match dialog {
-                    ui::Panel::Settings => true,
+                    ui::Panel::Settings | ui::Panel::Palette => true,
                     ui::Panel::Share => {
                         caps.share_manage
                             || self.waiting_for_access()
@@ -1038,6 +1147,7 @@ impl Core {
                 };
                 if !keep {
                     self.dialog = None;
+                    self.pur_page.clear_pending();
                     self.media.about_update_first = false;
                     self.access.share_board = None;
                     self.shortcuts.recording = None;
@@ -1046,6 +1156,7 @@ impl Core {
         } else if !caps.allows(Action::Tool(self.tool)) {
             let _ = self.cancel_gesture();
             self.tool = Tool::Select;
+            self.draw_session = false;
         }
     }
 
@@ -1086,6 +1197,17 @@ impl Core {
     /// Whether panels build their compact phone trees.
     pub fn compact_layout(&self) -> bool {
         self.compact
+    }
+
+    /// Whether the desktop shell should keep its toolbars visible: always on phone-compact layouts,
+    /// otherwise the `pinToolbars` setting. Only the canvas-first desktop shell reads this.
+    pub fn chrome_pinned(&self) -> bool {
+        self.compact || modes::setting(self, "pinToolbars")
+    }
+
+    /// Whether canvas-first chrome is active (capability set by the desktop shell, never on phone).
+    pub fn canvas_first(&self) -> bool {
+        self.caps.canvas_first && !self.compact
     }
 
     /// Return resize and rotate handle metrics for the current pointer coarseness.
@@ -1132,6 +1254,17 @@ impl Core {
         sync::pending_uploads(self)
     }
 
+    /// Originals of the open board only this device holds: the shell's store must never evict them.
+    pub fn unreplicated_blobs(&self) -> Vec<String> {
+        sync::unreplicated_blobs(self)
+    }
+
+    /// Fetch one original of the open `board` now, wherever its item is: the shell lost it (evicted, never
+    /// downloaded) and an output needs its exact bytes. Delegates to [`sync::request_blob`].
+    pub fn request_blob(&mut self, board: &str, hash: &str) -> Vec<Effect> {
+        sync::request_blob(self, board, hash)
+    }
+
     /// Pre-populate the perceptual difference hash cache (`arrange.dhashes`) for a blob hash
     /// computed off the main thread (e.g. by the web media worker).
     ///
@@ -1162,6 +1295,16 @@ impl Core {
     /// Delegates to [`library::accepts_file`] (spec 6.5, E4).
     pub fn accepts_file(&self, name: &str, size: u64) -> Result<(), String> {
         library::accepts_file(self, name, size)
+    }
+
+    /// Whether the modal "new page or new board" choice is open (shell keys must not reach the board).
+    pub fn import_choice_open(&self) -> bool {
+        self.dialog == Some(ui::Panel::ImportChoice)
+    }
+
+    /// Whether `board_id` is the scratch board of a page import (never opened as a board).
+    pub fn is_page_import_scratch(&self, board_id: &str) -> bool {
+        self.pur_page.is_scratch(board_id)
     }
 
     /// Configure media import limits (file size, batch file count, decoded pixel count).
@@ -1343,7 +1486,7 @@ impl Core {
             _ => None,
         };
         let void_color = custom.unwrap_or(if light_ui { theme::VOID_LIGHT } else { theme::VOID_DARK });
-        let sheet_fill = custom.unwrap_or_else(|| theme::resolve_color(theme::WELL_BG, light_ui));
+        let sheet_fill = custom.unwrap_or(if light_ui { theme::resolve_color(theme::WELL_BG, true) } else { theme::SHEET_DARK });
         let dark_canvas = theme::is_dark_color(void_color);
         let sheet_edge = theme::resolve_color(theme::LINE, !dark_canvas);
         let grid_style = match self.settings.get("grid") {
@@ -1354,7 +1497,7 @@ impl Core {
             },
             _ => Some(1),
         };
-        CanvasStyle { void_color, sheet_fill, sheet_edge, grid_style, dark_canvas, light_ui }
+        CanvasStyle { void_color, sheet_fill, sheet_edge, grid_style, dark_canvas, light_ui, zoom: self.shown_camera().zoom }
     }
 
     /// GPU texture budget in bytes from the `textureBudget` MiB setting.
@@ -1565,6 +1708,8 @@ impl Core {
                 vec![Effect::View]
             }
             "viewContrast" | "viewLineThreshold" => vec![Effect::View],
+            // Settings edits and `settings.json` reloads reapply the window alpha immediately.
+            "appOpacity" => vec![modes::window(self), Effect::View],
             "toolStyleDefaults" => {
                 self.tool_defaults = match self.settings.get("toolStyleDefaults") {
                     Some(settings::Value::Text(raw)) => tool::parse_tool_defaults_json(raw),
@@ -1656,15 +1801,34 @@ impl Core {
         self.board.is_some() && !self.waiting_for_access()
     }
 
-    /// Read the current camera transform.
+    /// Read the logical camera: the settled view every hit test, navigation step and sync message uses.
+    /// During a focus animation this is already the target view; draw with [`Core::shown_camera`].
     pub fn camera(&self) -> Camera {
         self.camera
+    }
+
+    /// The camera to draw this frame: the logical camera, or a point on the running focus animation.
+    /// Only rendering (scene and screen-space overlays) reads it.
+    pub fn shown_camera(&self) -> Camera {
+        focus::shown(self)
+    }
+
+    /// Whether the camera is animating (focus toggle), so the shell must repaint every frame until it settles.
+    pub fn camera_animating(&self) -> bool {
+        focus::animating(self)
+    }
+
+    /// Skip view animations (the OS reduced-motion preference).
+    /// Returns `true` when an in-flight animation was stopped so callers redraw the settled view.
+    pub fn set_reduced_motion(&mut self, on: bool) -> bool {
+        self.focus.set_reduced_motion(on)
     }
 
     /// Directly replace the camera transform without touching board history.
     pub fn set_camera(&mut self, camera: Camera) {
         self.invalidate_topbar();
         sync::stop_following(self);
+        self.focus.settle();
         self.camera = camera;
     }
 
@@ -1694,6 +1858,25 @@ impl Core {
         self.draw_mode
     }
 
+    /// The in-progress Pen stroke, before it becomes a document item.
+    pub fn live_ink(&self) -> Option<ink::LiveInk<'_>> {
+        match &self.gesture.state {
+            gesture::State::Create { ink: Some(builder), .. } => Some(builder.live()),
+            _ => None,
+        }
+    }
+
+    /// Whether new ink should follow the image it was drawn on.
+    pub fn attach_to_image(&self) -> bool {
+        !matches!(self.settings.get("attachInkToImage"), Some(settings::Value::Bool(false)))
+    }
+
+    /// Item under the local stroke eraser.
+    pub fn erase_hover(&self) -> Option<&str> {
+        self.erase_hover.as_deref()
+    }
+
+
     /// Read the active board selection mode.
     pub fn select_mode(&self) -> SelectMode {
         self.select_mode
@@ -1711,7 +1894,7 @@ impl Core {
 
     /// Live crop draft in world coordinates while drawing a new region.
     pub fn crop_outline(&self) -> Option<&select::Marquee> {
-        self.crop_outline.as_ref().filter(|_| self.crop_mode)
+        self.crop_outline.as_ref().filter(|_| self.crop_mode || self.gesture.is_held_crop_region())
     }
 
     /// Saved shaped mask in world coordinates while showing its full source image.
@@ -1730,7 +1913,40 @@ impl Core {
 
     /// Effective remembered [`tool::ToolStyleDefaults`] for `slot` (falling back to built-in defaults).
     pub fn defaults_for_slot(&self, slot: &str) -> tool::ToolStyleDefaults {
-        tool::defaults_for_slot(&self.tool_defaults, slot)
+        let mut d = tool::defaults_for_slot(&self.tool_defaults, slot);
+        if slot == "text" {
+            match self.board_text_fill.as_deref() {
+                Some("transparent") => {
+                    d.fill_color = None;
+                    d.fill_cleared = true;
+                }
+                Some(hex) => {
+                    d.fill_color = Some(hex.to_owned());
+                    d.fill_cleared = false;
+                }
+                None => {
+                    d.fill_color = None;
+                    d.fill_cleared = false;
+                }
+            }
+        }
+        d
+    }
+
+    /// Whether `id` is the active locally created `NewText` draft still in edit-session storage.
+    pub(crate) fn is_draft(&self, id: &str) -> bool {
+        self.text_draft_id.as_deref() == Some(id)
+            && self.board.as_ref().and_then(Board::draft).is_some_and(|d| d.id == id)
+    }
+
+    /// Remember the board's last-chosen text background fill (per-board default).
+    pub(crate) fn set_board_text_fill(&mut self, color: &str, persist: bool) -> Result<(), String> {
+        let fill = edit::normalize_clearable_color(color);
+        self.board_text_fill = Some(fill.clone());
+        if persist {
+            library::save_board_text_fill(self, fill).map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     /// Effective remembered [`tool::ToolStyleDefaults`] for the currently active tool, if any.
@@ -1749,7 +1965,7 @@ impl Core {
         .map_err(|e| e.to_string())
     }
 
-    pub(crate) fn record_item_defaults(&mut self, items: &[ref_editor::Node], change: &Edit) {
+    pub(crate) fn record_item_defaults(&mut self, items: &[ref_editor::Node], change: &Edit) -> Vec<Effect> {
         // Item stroke widths are stored in item units, while the remembered defaults stay in
         // on-screen points: `stamp_defaults` scales them to the zoom of the next creation.
         let change = match change {
@@ -1759,8 +1975,16 @@ impl Core {
             other => other.clone(),
         };
         let mut changed = false;
+        let mut text_fill: Option<String> = None;
         for item in items {
             let Some(slot) = tool::slot_for_item(item) else { continue };
+            if slot == "text"
+                && let Edit::BoxFill(color)
+                | Edit::Color(edit::ColorTarget::BoxFill | edit::ColorTarget::ShapeFill, color) = &change
+            {
+                text_fill = Some(color.clone());
+                continue;
+            }
             let entry = self
                 .tool_defaults
                 .entry(slot.into())
@@ -1772,6 +1996,11 @@ impl Core {
         if changed {
             let _ = self.persist_tool_defaults();
         }
+        text_fill
+            .and_then(|fill| self.set_board_text_fill(&fill, true).err())
+            .map(Effect::Error)
+            .into_iter()
+            .collect()
     }
 
     /// Whether a pointer drag gesture is actively moving or arranging items (chrome recedes).
@@ -1867,6 +2096,12 @@ impl Core {
         self.group_frame_recomputes.get()
     }
 
+    /// Number of times an ungrouped multi-selection's world frame has been computed.
+    #[doc(hidden)]
+    pub fn multi_frame_recomputes(&self) -> u64 {
+        self.multi_frame_recomputes.get()
+    }
+
     fn selected_group_members(&self) -> Option<Vec<&ref_editor::Node>> {
         if self.selection.len() < 2 { return None; }
         let board = self.board.as_ref()?;
@@ -1904,14 +2139,47 @@ impl Core {
         self.board.as_ref().is_some_and(Board::has_preview)
             || self.crop_outline().is_some()
             || self.shaped_marquee().is_some_and(|m| !matches!(m, select::Marquee::Rect(_)))
+            || self.live_ink().is_some()
     }
 
-    fn cached_selected_group(&self, need_frame: bool) -> Option<CachedGroup> {
+    fn resolve_rendered_item<'a>(
+        &'a self,
+        item: &'a ref_editor::Node,
+        zoom: f64,
+    ) -> std::borrow::Cow<'a, ref_editor::Node> {
+        let rendered = self.render_item(item);
+        if rendered.kind == Kind::Connector
+            && (rendered.start_binding.is_some() || rendered.end_binding.is_some())
+        {
+            let from = rendered
+                .start_binding
+                .as_deref()
+                .and_then(|id| self.render_item_by_id(id))
+                .map(|n| text::on_screen(&n, zoom).into_owned());
+            let to = rendered
+                .end_binding
+                .as_deref()
+                .and_then(|id| self.render_item_by_id(id))
+                .map(|n| text::on_screen(&n, zoom).into_owned());
+            let gap = markup::connector_gap(zoom);
+            return std::borrow::Cow::Owned(markup::resolve_connector_node(
+                &rendered,
+                from.as_ref(),
+                to.as_ref(),
+                gap,
+            ));
+        }
+        match rendered {
+            std::borrow::Cow::Borrowed(b) => text::on_screen(b, zoom),
+            std::borrow::Cow::Owned(o) => std::borrow::Cow::Owned(text::on_screen(&o, zoom).into_owned()),
+        }
+    }
+
+    fn cached_selected_group(&self, need_frame: bool, zoom: f64) -> Option<CachedGroup> {
         if self.selection.len() < 2 {
             return None;
         }
         let board = self.board.as_ref()?;
-        let zoom = self.camera.zoom;
         if self.has_remote_previews() {
             return self.compute_cached_group(zoom);
         }
@@ -1930,7 +2198,7 @@ impl Core {
                 {
                     match &cached.group {
                         None => return None,
-                        Some(group) if !need_frame || !group.zoom_dependent || group.frame_zoom == zoom => {
+                        Some(group) if !need_frame || !group.zoom_dependent || group.frame_zoom.to_bits() == zoom.to_bits() => {
                             return Some(group.clone());
                         }
                         Some(_) => true,
@@ -1969,34 +2237,7 @@ impl Core {
                 zoom_dependent |= item.keep_screen_size
                     || (item.kind == Kind::Connector
                         && (item.start_binding.is_some() || item.end_binding.is_some()));
-                let rendered = self.render_item(item);
-                let resolved = if rendered.kind == Kind::Connector
-                    && (rendered.start_binding.is_some() || rendered.end_binding.is_some())
-                {
-                    let from = rendered
-                        .start_binding
-                        .as_deref()
-                        .and_then(|id| self.render_item_by_id(id))
-                        .map(|n| text::on_screen(&n, zoom).into_owned());
-                    let to = rendered
-                        .end_binding
-                        .as_deref()
-                        .and_then(|id| self.render_item_by_id(id))
-                        .map(|n| text::on_screen(&n, zoom).into_owned());
-                    let gap = markup::connector_gap(zoom);
-                    std::borrow::Cow::Owned(markup::resolve_connector_node(
-                        &rendered,
-                        from.as_ref(),
-                        to.as_ref(),
-                        gap,
-                    ))
-                } else {
-                    match rendered {
-                        std::borrow::Cow::Borrowed(b) => text::on_screen(b, zoom),
-                        std::borrow::Cow::Owned(o) => std::borrow::Cow::Owned(text::on_screen(&o, zoom).into_owned()),
-                    }
-                };
-                visible.push(resolved);
+                visible.push(self.resolve_rendered_item(item, zoom));
             }
         }
         let mut frame = transform::group_frame(visible.iter().map(|item| item.as_ref()));
@@ -2023,11 +2264,145 @@ impl Core {
         if self.has_remote_previews() {
             return self.selected_group_members().map(|members| members.iter().any(|item| item.locked));
         }
-        self.cached_selected_group(false).map(|group| group.locked)
+        self.cached_selected_group(false, self.shown_camera().zoom).map(|group| group.locked)
     }
 
-    fn selected_group_frame(&self) -> Option<ref_editor::Node> {
-        self.cached_selected_group(true).map(|group| group.frame)
+    /// Hidden members (Layers, overlay mode) of every outermost group whose shown members are all
+    /// selected: a transform of the selection carries them along and honours their locks.
+    fn unshown_selected_group_members<'b>(&self, board: &'b Board) -> Vec<&'b ref_editor::Node> {
+        let ids: std::collections::HashSet<&str> = self.selection.iter().map(String::as_str).collect();
+        let mut roots: std::collections::HashSet<&str> = self.selection.iter()
+            .filter_map(|id| board.get(id))
+            .filter_map(|item| board.item_outermost_group(item))
+            .collect();
+        if roots.is_empty() {
+            return Vec::new();
+        }
+        let items = board.items();
+        for item in &items {
+            if self.modes.shows(item) && !ids.contains(item.id.as_str())
+                && let Some(root) = board.item_outermost_group(item)
+            {
+                roots.remove(root);
+            }
+        }
+        items.into_iter()
+            .filter(|item| !self.modes.shows(item) && board.item_outermost_group(item).is_some_and(|root| roots.contains(root)))
+            .collect()
+    }
+
+    fn compute_multi_scale_frame(&self, board: &Board, zoom: f64) -> Option<CachedMultiScale> {
+        if self.selected_group_locked().is_some() {
+            return None;
+        }
+        self.multi_frame_recomputes.set(self.multi_frame_recomputes.get() + 1);
+        let mut seen = std::collections::HashSet::with_capacity(self.selection.len());
+        let mut zoom_dependent = false;
+        let mut shown = Vec::with_capacity(self.selection.len());
+        for id in &self.selection {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
+            let Some(item) = board.get(id) else { continue };
+            if !self.modes.shows(item) {
+                continue;
+            }
+            zoom_dependent |= item.keep_screen_size
+                || (item.kind == Kind::Connector
+                    && (item.start_binding.is_some() || item.end_binding.is_some()));
+            shown.push(self.resolve_rendered_item(item, zoom));
+        }
+        let shown_refs: Vec<&ref_editor::Node> = shown.iter().map(|item| item.as_ref()).collect();
+        let unshown = self.unshown_selected_group_members(board);
+        let (frame, _) = gesture::multi_scale(&shown_refs, &unshown)?;
+        Some(CachedMultiScale { zoom_dependent, frame_zoom: zoom, frame })
+    }
+
+    /// The frame an ungrouped multi-selection's handles scale (`gesture::multi_scale`), `None` for a
+    /// single selected group or when nothing can scale; locked when a member or the board is.
+    pub(crate) fn multi_scale_frame(&self, zoom: f64) -> Option<ref_editor::Node> {
+        if self.selection.len() < 2 {
+            return None;
+        }
+        let board = self.board.as_ref()?;
+        let finish = |mut frame: ref_editor::Node| {
+            frame.locked |= sync::read_only(self);
+            frame
+        };
+        if self.has_remote_previews() {
+            return self.compute_multi_scale_frame(board, zoom).map(|c| finish(c.frame));
+        }
+        let board_rev = board.revision();
+        let overlay = self.modes.overlay;
+        let slide_id = self.modes.slideshow.as_ref().and_then(|s| s.ids.get(s.index).map(String::as_str));
+
+        let zoom_stale = {
+            let borrowed = self.multi_scale_cache.borrow();
+            match borrowed.as_ref() {
+                Some(cached)
+                    if cached.board_rev == board_rev
+                        && cached.overlay == overlay
+                        && cached.slide_id.as_deref() == slide_id
+                        && cached.selection == self.selection =>
+                {
+                    match &cached.frame {
+                        None => return None,
+                        Some(entry) if !entry.zoom_dependent || entry.frame_zoom.to_bits() == zoom.to_bits() => {
+                            return Some(finish(entry.frame.clone()));
+                        }
+                        Some(_) => true,
+                    }
+                }
+                _ => false,
+            }
+        };
+
+        let entry = self.compute_multi_scale_frame(board, zoom);
+        if zoom_stale {
+            if let Some(slot) = self.multi_scale_cache.borrow_mut().as_mut() {
+                slot.frame = entry.clone();
+            }
+        } else {
+            *self.multi_scale_cache.borrow_mut() = Some(MultiScaleCache {
+                board_rev,
+                overlay,
+                slide_id: slide_id.map(str::to_owned),
+                selection: self.selection.clone(),
+                frame: entry.clone(),
+            });
+        }
+        entry.map(|c| finish(c.frame))
+    }
+
+    /// Screen outline `[x, y, w, h]` and resize handle centres for an ungrouped multi-selection,
+    /// drawn from one transform frame computed from the rendered, scalable members at the shown
+    /// camera. Returns `None` for a single selected group or when nothing in the selection scales.
+    pub fn multi_selection_overlay(&self) -> Option<([f32; 4], Vec<[f32; 2]>)> {
+        if !self.caps.edit || self.waiting_for_access() || self.crop_mode || self.editing_text {
+            return None;
+        }
+        let cam = self.shown_camera();
+        let frame = self.multi_scale_frame(cam.zoom)?;
+        let rect = cam.rect_to_screen([frame.x, frame.y, frame.width, frame.height]).map(|v| v as f32);
+        let handles = if frame.locked {
+            Vec::new()
+        } else {
+            select::resize_handles(&frame, cam.zoom)
+                .into_iter()
+                .map(|(_, local)| cam.to_screen(select::to_world(&frame, local)).map(|v| v as f32))
+                .collect()
+        };
+        Some((rect, handles))
+    }
+
+    /// Screen centres of the resize handles of an ungrouped multi-selection, as drawn this frame; empty
+    /// when it is locked, read-only, too small on screen or has nothing that scales.
+    pub fn multi_selection_handles(&self) -> Vec<[f32; 2]> {
+        self.multi_selection_overlay().map_or_else(Vec::new, |(_, handles)| handles)
+    }
+
+    fn selected_group_frame(&self, zoom: f64) -> Option<ref_editor::Node> {
+        self.cached_selected_group(true, zoom).map(|group| group.frame)
     }
 
     /// The transform outline and handles for a selected outermost group.
@@ -2035,16 +2410,55 @@ impl Core {
         if !self.caps.edit || self.waiting_for_access() || self.crop_mode || self.editing_text {
             return None;
         }
+        let cam = self.shown_camera();
         let mut frame = match &self.gesture.state {
             gesture::State::Rotate { target: gesture::TransformTarget::Group { frame, .. }, rotation, .. } => {
                 let mut frame = frame.clone();
                 frame.rotation = *rotation;
                 frame
             }
-            _ => self.selected_group_frame()?,
+            _ => self.selected_group_frame(cam.zoom)?,
         };
         frame.locked |= sync::read_only(self);
-        Some(select::overlay_with(&frame, &self.camera, None, self.handle_metrics()))
+        Some(select::overlay_with(&frame, &cam, None, self.handle_metrics()))
+    }
+
+    /// Re-read the window-wide `appOpacity` from the shared `settings.json`: each tab keeps its own
+    /// in-memory settings, so a tab mounted after another tab changed the opacity must not reset
+    /// the window to its stale value. Returns whether the in-memory value changed.
+    pub fn reload_app_opacity(&mut self) -> bool {
+        let Some(text) = self.store.read("settings.json").and_then(|b| String::from_utf8(b).ok()) else {
+            return false;
+        };
+        let stored = settings::Settings::from_json(&text).get("appOpacity").cloned();
+        let Some(value @ settings::Value::Int(_)) = stored else { return false };
+        if self.settings.get("appOpacity") == Some(&value) {
+            return false;
+        }
+        self.settings.set("appOpacity", value).is_ok()
+    }
+
+    /// Whether a press at `screen` lands on empty canvas: no shown item (locked ones included) and
+    /// no selection handle, rotate zone or connector end. Window lock pans only there (PureRef
+    /// "Pan (while locked): Left MB"), so items, handles and double-clicks keep working.
+    pub fn empty_canvas_at(&self, screen: [f64; 2]) -> bool {
+        use select::CanvasCursor;
+        if matches!(
+            self.canvas_cursor(Some(screen), false),
+            CanvasCursor::Resize(_) | CanvasCursor::Rotate(_) | CanvasCursor::Grab
+        ) {
+            return false;
+        }
+        let Some(board) = self.board.as_ref() else { return true };
+        let cam = self.shown_camera();
+        let shown: Vec<_> = board
+            .items()
+            .into_iter()
+            .filter(|node| self.modes.shows(node))
+            .map(|node| resolve_item_for_view(board, node, cam.zoom))
+            .collect();
+        let items: Vec<&ref_editor::Node> = shown.iter().map(|n| n.as_ref()).collect();
+        select::hit_any_at(&items, cam.to_world(screen), cam.zoom).is_none()
     }
 
     /// Decide the platform-neutral canvas cursor for the current tool, gesture, and hover point.
@@ -2053,11 +2467,14 @@ impl Core {
         if self.waiting_for_access() {
             return CanvasCursor::Default;
         }
-        let orient = |angle: f64| if self.camera.flip_x { -angle } else { angle };
+        let cam = self.shown_camera();
+        let orient = |angle: f64| if cam.flip_x { -angle } else { angle };
         match &self.gesture.state {
             gesture::State::Pan { .. }
             | gesture::State::Zoom { .. }
             | gesture::State::CropPan { .. }
+            | gesture::State::CropZoom { .. }
+            | gesture::State::ModDrag { .. }
             | gesture::State::ParamHandle { .. }
             | gesture::State::Reconnect { .. } => return CanvasCursor::Grabbing,
             gesture::State::Rotate { rotation, edge, .. } => {
@@ -2066,19 +2483,23 @@ impl Core {
             gesture::State::Resize { target, handle, .. } => {
                 return CanvasCursor::Resize(orient(target.frame().rotation + handle.angle_offset()));
             }
-            gesture::State::CropRegion { .. } | gesture::State::Connect { .. } => {
+            gesture::State::CropRegion { .. }
+            | gesture::State::ColorProbe { .. }
+            | gesture::State::CoordProbe { .. }
+            | gesture::State::Connect { .. } => {
                 return CanvasCursor::Crosshair;
             }
             gesture::State::Move { .. }
             | gesture::State::DragCopyOnly { .. }
             | gesture::State::Crop { .. }
             | gesture::State::Create { .. }
+            | gesture::State::Erase { .. }
             | gesture::State::Marquee { .. } => {
                 return if self.tool == Tool::Select { CanvasCursor::Default } else { CanvasCursor::Crosshair };
             }
             gesture::State::Idle => {}
         }
-        if space || self.tool == Tool::Hand {
+        if (space && self.nav().preset.space_pan) || self.tool == Tool::Hand {
             return CanvasCursor::Grab;
         }
         if self.tool != Tool::Select {
@@ -2089,12 +2510,21 @@ impl Core {
             return CanvasCursor::Default;
         }
         let metrics = self.handle_metrics();
-        if !self.crop_mode && !sync::read_only(self) && let Some(frame) = self.selected_group_frame() {
-            if let Some(handle) = select::handle_at_with(&frame, &self.camera, at, metrics) {
+        if !self.crop_mode && !sync::read_only(self) && let Some(frame) = self.selected_group_frame(cam.zoom) {
+            if let Some(handle) = select::handle_at_with(&frame, &cam, at, metrics) {
                 return CanvasCursor::Resize(orient(handle.angle_offset()));
             }
-            if let Some(edge) = select::rotate_zone_at_with(&frame, &self.camera, at, metrics) {
+            if let Some(edge) = select::rotate_zone_at_with(&frame, &cam, at, metrics) {
                 return CanvasCursor::Rotate(orient(edge.angle_offset()));
+            }
+            return CanvasCursor::Default;
+        }
+        if self.selection.len() >= 2 && !self.crop_mode && !sync::read_only(self) {
+            if let Some(frame) = self.multi_scale_frame(cam.zoom)
+                && !frame.locked
+                && let Some(handle) = select::handle_at_with(&frame, &cam, at, metrics)
+            {
+                return CanvasCursor::Resize(orient(handle.angle_offset()));
             }
             return CanvasCursor::Default;
         }
@@ -2108,20 +2538,20 @@ impl Core {
         if item.locked || !self.modes.shows(item) {
             return CanvasCursor::Default;
         }
-        let item = resolve_item_for_view(board, item, self.camera.zoom);
+        let item = self.resolve_rendered_item(item, cam.zoom);
         let item = item.as_ref();
         if self.crop_mode {
             if self.crop_shape != CropShape::Rect || item.crop_shape != CropShape::Rect {
-                let world = self.camera.to_world(at);
-                return if transform::crop_start_uv(item, world, self.camera.zoom).is_some() {
+                let world = cam.to_world(at);
+                return if transform::crop_start_uv(item, world, cam.zoom).is_some() {
                     CanvasCursor::Crosshair
                 } else {
                     CanvasCursor::Default
                 };
             }
             if transform::crop_capable(item) && item.crop.is_some() {
-                let world = self.camera.to_world(at);
-                if transform::crop_handle_at(item, world, self.camera.zoom).is_none()
+                let world = cam.to_world(at);
+                if transform::crop_handle_at(item, world, cam.zoom).is_none()
                     && transform::point_in_crop_frame(item, world)
                 {
                     return CanvasCursor::Grab;
@@ -2129,17 +2559,17 @@ impl Core {
             }
             return CanvasCursor::Default;
         }
-        if select::connector_end_at(item, &self.camera, at, metrics).is_some() {
+        if select::connector_end_at(item, &cam, at, metrics).is_some() {
             return CanvasCursor::Grab;
         }
-        match gesture::handle_hit_at(item, &self.camera, at, metrics) {
+        match gesture::handle_hit_at(item, &cam, at, metrics, true) {
             Some(gesture::HandleHit::Param(_)) => return CanvasCursor::Grab,
             Some(gesture::HandleHit::Resize(handle)) => {
                 return CanvasCursor::Resize(orient(item.rotation + handle.angle_offset()));
             }
             None => {}
         }
-        if let Some(edge) = select::rotate_zone_at_with(item, &self.camera, at, metrics) {
+        if let Some(edge) = select::rotate_zone_at_with(item, &cam, at, metrics) {
             return CanvasCursor::Rotate(orient(item.rotation + edge.angle_offset()));
         }
         CanvasCursor::Default
@@ -2214,6 +2644,43 @@ impl Core {
         self.media.active.as_deref()
     }
 
+    /// Active pointer-adjacent HUD readout pill (colour code, image coordinates, or opacity %).
+    pub fn hud_view(&self) -> Option<HudView> {
+        if self.waiting_for_access() {
+            return None;
+        }
+        match &self.gesture.state {
+            gesture::State::ModDrag {
+                kind: gesture::ModDragKind::Opacity,
+                pointer,
+                opacity_pct: Some(pct),
+                ..
+            } => Some(HudView {
+                text: format!("Opacity {pct} %"),
+                swatch: None,
+                at: hud_near_pointer(*pointer, self.viewport),
+            }),
+            gesture::State::ColorProbe { .. } => self.color_probe.map(|(rgb, at)| HudView {
+                text: format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
+                swatch: Some(rgb),
+                at: hud_near_pointer(at, self.viewport),
+            }),
+            gesture::State::CoordProbe { item_id, at, world } => {
+                let item = self.board.as_ref()?.get(item_id)?;
+                let (sw, sh) = self.source_size(item)?;
+                let [u, v] = eyedropper_uv(item, *world);
+                let px = (u * sw + 1e-6).floor().clamp(0.0, (sw - 1.0).max(0.0)) as u64;
+                let py = (v * sh + 1e-6).floor().clamp(0.0, (sh - 1.0).max(0.0)) as u64;
+                Some(HudView {
+                    text: format!("{px}, {py}"),
+                    swatch: None,
+                    at: hud_near_pointer(*at, self.viewport),
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Build the action availability state from board state and shell UI flags.
     pub fn ui_state(&self, popover_open: bool, editing_text: bool) -> action::State {
         if self.waiting_for_access() {
@@ -2241,6 +2708,7 @@ impl Core {
             has_items: self.board.as_ref().is_some_and(|board| !board.items().is_empty()),
             tool_active: self.tool != Tool::Select,
             image_count: selected.iter().filter(|item| crate::transform::is_image(item)).count(),
+            draw_active: self.draw_session && is_draw_tool(self.tool),
         }
     }
 
@@ -2260,18 +2728,51 @@ impl Core {
         let preview_rev_before = self.board.as_ref().map(Board::preview_rev);
         let crop_before = self.crop_outline().cloned();
         let shaped_before = self.shaped_marquee.clone();
+        let ink_before = self.live_ink().map(|ink| ink.serial);
+        // Input that begins a gesture or navigates (press, wheel, pinch) captures the shown frame
+        // before stopping a running focus animation, so hit tests and zoom/pan act on what the user
+        // actually sees instead of jumping to the destination view first.
+        let interrupted_anim = if !self.waiting_for_access() && self.modes.slideshow.is_none() {
+            match event {
+                Event::PointerDown(_) => focus::freeze(self, true),
+                Event::Wheel(_) | Event::Pinch { .. } => focus::freeze(self, false),
+                _ => false,
+            }
+        } else {
+            false
+        };
         let mut effects = self.dispatch_inner(event, state);
+        // A double-click press focuses on its release, which still needs the target it interrupted.
+        if !self.gesture.focus_pending() {
+            self.focus.clear_interrupted();
+        }
+        if interrupted_anim && !effects.contains(&Effect::View) {
+            effects.push(Effect::View);
+        }
+        if (self.editing_text || self.text_draft_id.is_some()) && sync::read_only(self) {
+            effects.extend(self.finish_text_edit());
+            effects.push(Effect::EndEdit);
+        }
+        if self.erase_hover.is_some() && (!self.caps.edit || sync::read_only(self)) {
+            effects.extend(self.set_erase_hover(None));
+        }
         // Closing the Adjust Color popover mid-drag (Escape, its trigger, a sheet close) must not leave an
         // uncommitted `board.preview` behind: settle the drag at the end of that same event.
         if self.adjust_preview && !self.adjust_popover_open() {
             effects.extend(self.commit_image_adjust());
+        }
+        // A group fill preview never outlives its picker (Escape, dismissal, another target).
+        if self.drop_stale_fill_preview() && !effects.contains(&Effect::View) {
+            effects.push(Effect::View);
         }
         let post_live_active = self.has_local_live();
         let committed_local = self.board_id == pre_board_id
             && self.board.as_ref().map(Board::commit_rev) != pre_commit_rev;
         let held_changed = sync::reconcile_held_live(self, pre_live, post_live_active, committed_local);
         let preview_changed = self.board.as_ref().map(Board::preview_rev) != preview_rev_before;
-        let draft_changed = self.crop_outline() != crop_before.as_ref() || self.shaped_marquee != shaped_before;
+        let draft_changed = self.crop_outline() != crop_before.as_ref()
+            || self.shaped_marquee != shaped_before
+            || self.live_ink().map(|ink| ink.serial) != ink_before;
         if (preview_changed || draft_changed || held_changed)
             && let Some(presence) = sync::presence_effect(self)
         {
@@ -2313,6 +2814,10 @@ impl Core {
         if self.dialog != Some(ui::Panel::About) {
             self.media.about_update_first = false;
         }
+        // Dropped board files wait only while their choice dialog is open (every close path frees them).
+        if self.dialog != Some(ui::Panel::ImportChoice) && !self.pur_page.pending_is_empty() {
+            self.pur_page.clear_pending();
+        }
         effects
     }
 
@@ -2340,9 +2845,34 @@ impl Core {
     }
 
     fn dispatch_inner(&mut self, event: Event, state: &action::State) -> Vec<Effect> {
+        // The import choice is modal: menu shortcuts, commands and text keys never reach the board.
+        if self.dialog == Some(ui::Panel::ImportChoice) {
+            match &event {
+                Event::Run(
+                    action::Action::ClosePopover
+                    | action::Action::NewTab
+                    | action::Action::CloseTab
+                    | action::Action::NextTab
+                    | action::Action::PrevTab
+                    | action::Action::MoveTabToNewWindow,
+                ) => {}
+                Event::Run(_) | Event::TextKey(_) | Event::Ui(ui::Panel::MainMenu, ..) => return Vec::new(),
+                _ => {}
+            }
+        }
         match event {
             Event::Key(chord) => {
                 self.end_crop_scale_group();
+                if self.dialog == Some(ui::Panel::ImportChoice) {
+                    // A modal: Enter takes the default (into this board), Escape cancels, nothing reaches the board.
+                    return if chord == keys::parse("enter").expect("enter chord") {
+                        pur_page::handle(self, "import-choice:current", ui::Value::Click)
+                    } else if keys::is_cancel_chord(&chord) {
+                        pur_page::handle(self, "import-choice:cancel", ui::Value::Click)
+                    } else {
+                        Vec::new()
+                    };
+                }
                 if let Some(effects) = panels::shortcuts::capture_key(self, &chord) {
                     return effects;
                 }
@@ -2351,11 +2881,22 @@ impl Core {
                 {
                     return vec![Effect::EndEdit];
                 }
+                if self.gesture_active() {
+                    return if keys::is_cancel_chord(&chord) {
+                        self.cancel_gesture()
+                    } else {
+                        Vec::new()
+                    };
+                }
                 if self.adjust_pick && keys::is_cancel_chord(&chord) {
                     return self.run_action(Action::ClearSelection);
                 }
                 if let Some(effects) = modes::key(self, &chord, state.editing_text) {
                     return effects;
+                }
+                // Left closes the deepest open menu column.
+                if chord == keys::parse("left").expect("left chord") && panels::context::pop_submenu(self) {
+                    return vec![Effect::View];
                 }
                 keys::resolve_for_with(&chord, state, self.platform, self.settings.shortcuts())
                     .filter(|&action| self.caps.allows(action))
@@ -2402,6 +2943,7 @@ impl Core {
             }
             Event::Open(board) => {
                 let mut effects = self.cancel_gesture();
+                self.focus.clear();
                 self.adjust_histogram_cache.take();
                 effects.extend(arrange::cancel_pending(self));
                 effects.extend(media::reset(self));
@@ -2411,6 +2953,10 @@ impl Core {
                 self.crop_mode = false;
                 self.crop_scale_group = None;
                 self.editing_text = false;
+                self.editing_text_id = None;
+                self.text_draft_id = None;
+                self.board_text_fill = None;
+                self.library.pending_text_fill = None;
                 self.editing_table = None;
                 self.text_range = None;
                 self.cancel_text_pointer();
@@ -2418,6 +2964,7 @@ impl Core {
                 self.close_properties_if_unselected();
                 self.layers_collapsed.clear();
                 self.tool = Tool::Select;
+                self.draw_session = false;
                 self.camera = Camera::default().set_flip_x(self.view_flipped(), self.viewport_center()[0]);
                 self.media.playback.clear();
                 self.media.active = None;
@@ -2429,6 +2976,9 @@ impl Core {
                 self.sync.relay_draft = None;
                 self.sync.relay_error.clear();
                 self.eyedropper_at = None;
+                self.color_probe = None;
+                self.color_probe_at = None;
+                self.color_probe_commit_pending = false;
                 effects.extend(media::start_autoplay(self, None));
                 effects.push(Effect::Items { changed, deleted: Vec::new() });
                 effects.push(Effect::Selection);
@@ -2506,6 +3056,16 @@ impl Core {
                 self.end_crop_scale_group();
                 if ids.is_empty() {
                     let Some(slot) = self.active_tool_slot() else { return Vec::new() };
+                    if slot == "text"
+                        && let Edit::BoxFill(color)
+                        | Edit::Color(edit::ColorTarget::BoxFill | edit::ColorTarget::ShapeFill, color) = &change
+                    {
+                        let mut effects = vec![Effect::View];
+                        if let Err(error) = self.set_board_text_fill(color, true) {
+                            effects.push(Effect::Error(error));
+                        }
+                        return effects;
+                    }
                     let entry = self
                         .tool_defaults
                         .entry(slot.into())
@@ -2534,9 +3094,9 @@ impl Core {
                         return Vec::new();
                     }
                     let edited_items = items.clone();
-                    let effects = self.commit_board(Command::Put { items });
+                    let mut effects = self.commit_board(Command::Put { items });
                     if !effects.iter().any(|e| matches!(e, Effect::Error(_))) {
-                        self.record_item_defaults(&edited_items, &change);
+                        effects.extend(self.record_item_defaults(&edited_items, &change));
                     }
                     return effects;
                 }
@@ -2560,9 +3120,9 @@ impl Core {
                 if let Command::Put { items } = &mut command {
                     follow_connectors_at(board, items, self.camera.zoom);
                 }
-                let effects = self.commit_board(command);
+                let mut effects = self.commit_board(command);
                 if !effects.iter().any(|e| matches!(e, Effect::Error(_))) {
-                    self.record_item_defaults(&edited_items, &change);
+                    effects.extend(self.record_item_defaults(&edited_items, &change));
                 }
                 effects
             }
@@ -2586,23 +3146,22 @@ impl Core {
             }
             Event::TextStart => {
                 self.end_crop_scale_group();
+                let selected = (self.selection.len() == 1).then(|| self.selection[0].clone());
+                let mut effects = Vec::new();
+                if self.text_draft_id.is_some() && self.text_draft_id != selected {
+                    effects.extend(self.finish_text_edit());
+                }
                 self.editing_text = true;
-                if let Some(board) = &mut self.board {
-                    if let Err(error) = board.begin_group() {
-                        return vec![Effect::Error(error.to_string())];
-                    }
+                self.editing_text_id = selected;
+                if self.text_draft_id.is_none()
+                    && let Some(board) = &mut self.board
+                    && let Err(error) = board.begin_group()
+                {
+                    effects.push(Effect::Error(error.to_string()));
                 }
-                Vec::new()
+                effects
             }
-            Event::TextEnd => {
-                self.editing_text = false;
-                self.text_range = None;
-                self.cancel_text_pointer();
-                if let Some(board) = &mut self.board {
-                    board.end_group();
-                }
-                Vec::new()
-            }
+            Event::TextEnd => self.finish_text_edit(),
             Event::Ui(panel, id, value) => {
                 self.end_crop_scale_group();
                 panels::handle(self, panel, &id, value)
@@ -2650,6 +3209,16 @@ impl Core {
             Event::DropResolved(drop) => { self.end_crop_scale_group(); drop::handle_resolved(self, drop) }
             Event::File { purpose, name, bytes } => {
                 self.end_crop_scale_group();
+                if purpose == "drop" && pur_page::can_import_here(self) && pur_page::is_board_file(&name) {
+                    // A board file dropped on an open board asks: into this board, or new board.
+                    self.media.dragging_files = false;
+                    self.media.drag_preview = None;
+                    let mut effects = pur_page::request(self, vec![(name, bytes)]);
+                    if !effects.contains(&Effect::View) {
+                        effects.push(Effect::View);
+                    }
+                    return effects;
+                }
                 let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
                 let intent_disposition = match purpose.as_str() {
                     "import" => Some(OpenDisposition::Default),
@@ -2683,8 +3252,13 @@ impl Core {
             }
             Event::FilePrepared { purpose, name, hash } => {
                 self.end_crop_scale_group();
-                media::finish_fetch_prepared(self, &purpose, &name, &hash)
+                if purpose == "replace" {
+                    media::replace_with_prepared(self, &name, &hash)
+                } else {
+                    media::finish_fetch_prepared(self, &purpose, &name, &hash)
+                }
             }
+            Event::FileFailed { purpose, message } if purpose == export::OUTPUT_FAILED => export::output_failed(&message),
             Event::FileFailed { purpose, message } => media::fail_fetch(self, &purpose, &message),
             Event::Net(incoming) => sync::on_net(self, incoming),
             Event::Auth(incoming) => {
@@ -2755,6 +3329,17 @@ impl Core {
                 }
                 vec![Effect::View]
             }
+            Event::AppWindows(windows) => {
+                if windows.is_empty() {
+                    vec![
+                        Effect::Notice(i18n::tr("Always on top of… is not available on this system.").into_owned()),
+                        Effect::View,
+                    ]
+                } else {
+                    panels::palette::open(self, panels::palette::Mode::AppWindows(windows))
+                }
+            }
+            Event::HeldKeyUp(ch) => self.handle_held_key_up(ch),
         }
     }
 
@@ -2866,15 +3451,22 @@ impl Core {
         }
     }
 
+    /// Whether a drag with `button` and the held modifiers moves the window under the active nav preset
+    /// (PureRef right-drag); the shell starts the window move once the drag passes its click threshold.
+    pub fn drag_moves_window(&self, button: gesture::Button, shift: bool, alt: bool, ctrl: bool, cmd: bool) -> bool {
+        self.nav().preset.act(button, nav::mods(shift, alt, ctrl, cmd)) == Some(nav::Act::MoveWindow)
+    }
+
     /// Navigation preset and zoom direction from the settings.
     pub(crate) fn nav(&self) -> nav::Nav {
-        let id = match self.settings.get("navPreset") { Some(settings::Value::Text(t)) => t.as_str(), _ => "miref" };
+        let id = match self.settings.get("navPreset") { Some(settings::Value::Text(t)) => t.as_str(), _ => nav::DEFAULT_PRESET };
         let invert = matches!(self.settings.get("invertZoom"), Some(settings::Value::Bool(true)));
         nav::Nav { preset: nav::preset(id), invert }
     }
 
     fn cancel_gesture(&mut self) -> Vec<Effect> {
         let was_working = self.working;
+        let had_hud = self.hud_view().is_some();
         let canceled_pick = std::mem::take(&mut self.adjust_pick);
         if canceled_pick {
             self.eyedropper_at = None;
@@ -2883,14 +3475,86 @@ impl Core {
                 self.tool = Tool::Select;
             }
         }
+        if self.eyedropper_mode == 3 {
+            self.eyedropper_mode = 0;
+            self.eyedropper_at = None;
+        }
+        self.color_probe = None;
+        self.color_probe_at = None;
+        self.color_probe_commit_pending = false;
         self.working = false;
         self.align_guides.clear();
         self.drag_snap_disabled = false;
         self.sync.local_drag_rect = None;
         self.cancel_text_pointer();
         let outcomes = self.gesture.cancel();
-        let mut effects = self.apply_outcomes(outcomes, false, false, false, None);
-        if (was_working || canceled_pick) && !effects.contains(&Effect::View) {
+        let mut effects = self.apply_outcomes(outcomes, [false; 2], false, false, false, None);
+        effects.extend(self.set_erase_hover(None));
+        if (was_working || canceled_pick || had_hud) && !effects.contains(&Effect::View) {
+            effects.push(Effect::View);
+        }
+        effects
+    }
+
+    fn handle_held_key_up(&mut self, ch: char) -> Vec<Effect> {
+        if !self.gesture.active() {
+            return Vec::new();
+        }
+        let hud_before = self.hud_view();
+        let cam = self.shown_camera();
+        let pen_color = self.pen_color();
+        let pen_width = self.pen_width();
+        let outcomes = {
+            let Some(board) = &self.board else { return Vec::new() };
+            let board_items = board.items();
+            let shown: Vec<_> = board_items
+                .iter()
+                .copied()
+                .filter(|node| node.id != gesture::PREVIEW_CREATE_ID && self.modes.shows(node))
+                .map(|node| resolve_item_for_view(board, node, cam.zoom))
+                .collect();
+            let items: Vec<&ref_editor::Node> = shown.iter().map(|n| n.as_ref()).collect();
+            let ctx = Ctx {
+                group_fills: &[],
+                items: &items,
+                unshown_group_members: &[],
+                erase_pinned: Default::default(),
+                groups: board.groups(),
+                selection: &self.selection,
+                camera: cam,
+                tool: self.tool,
+                shape_tool: self.shape_tool,
+                draw_mode: self.draw_mode,
+                draw_session: self.draw_session,
+                select_mode: self.select_mode,
+                crop_shape: self.crop_shape,
+                tool_defaults: &self.tool_defaults,
+                board_text_fill: self.board_text_fill.as_deref(),
+                canvas_first: self.caps.canvas_first,
+                canvas_locked: modes::camera_locked(self),
+                crop_mode: self.crop_mode,
+                editing_text: self.editing_text,
+                pen_color: &pen_color,
+                pen_width,
+                nav: self.nav(),
+                read_only: !self.caps.edit || sync::read_only(self),
+                drag_copy: self.caps.tabs && self.caps.allows(Action::Copy),
+                coarse: self.coarse_pointer,
+            };
+            self.gesture.finish_held_key(ch, &ctx)
+        };
+        let was_working = self.working;
+        if !self.gesture.active() {
+            self.working = false;
+            self.sync.local_drag_rect = None;
+            self.align_guides.clear();
+            self.drag_snap_disabled = false;
+        }
+        let mut effects = self.apply_outcomes(outcomes, [false; 2], false, false, false, None);
+        let hud_changed = hud_before != self.hud_view();
+        // The gesture was active on entry: ending it (even a stationary press) changes the cursor.
+        let ended = !self.gesture.active();
+        if (was_working != self.working || hud_changed || ended) && !effects.contains(&Effect::View) {
             effects.push(Effect::View);
         }
         effects
@@ -2909,24 +3573,25 @@ impl Core {
             return None;
         }
         let board = self.board.as_ref()?;
+        let cam = self.shown_camera();
         if self.crop_mode {
             let [id] = self.selection.as_slice() else { return None };
             let item = board.get(id)?;
             // Plain pinch over the image scales it; elsewhere it still zooms the canvas.
-            let over = alt || select::hit_at(&[item], self.camera.to_world(screen), self.camera.zoom).is_some();
+            let over = alt || select::hit_at(&[item], cam.to_world(screen), cam.zoom).is_some();
             return (over && !item.locked && transform::crop_capable(item) && self.modes.shows(item))
                 .then(|| item.clone());
         }
         if !alt {
             return None;
         }
-        let world = self.camera.to_world(screen);
+        let world = cam.to_world(screen);
         let items: Vec<_> = board
             .items()
             .into_iter()
             .filter(|node| node.id != gesture::PREVIEW_CREATE_ID && self.modes.shows(node))
             .collect();
-        let idx = select::hit_at(&items, world, self.camera.zoom)?;
+        let idx = select::hit_at(&items, world, cam.zoom)?;
         let item = items[idx];
         (!item.locked && transform::crop_capable(item) && item.crop.is_some()).then(|| item.clone())
     }
@@ -2935,7 +3600,7 @@ impl Core {
         if !scale.is_finite() || scale <= 0.0 {
             return Vec::new();
         }
-        let world = self.camera.to_world(at);
+        let world = self.shown_camera().to_world(at);
         let next = transform::crop_scale(&item, world, scale, self.crop_mode);
         if next == item {
             return Vec::new();
@@ -2956,6 +3621,7 @@ impl Core {
     }
 
     fn handle_pointer(&mut self, pointer: Pointer, phase: PointerPhase, editing_text: bool) -> Vec<Effect> {
+        self.last_pointer = Some(pointer.at);
         if self.modes.slideshow.is_some() || self.waiting_for_access() { return Vec::new(); }
         if self.swallow_press {
             match phase {
@@ -2976,18 +3642,16 @@ impl Core {
             return vec![Effect::View];
         }
         let mut ended_edit = false;
-        if self.editing_text && !matches!(phase, PointerPhase::Hold) {
-            if let Some(effects) = self.text_pointer(&pointer, phase) {
+        let mut discard_fx = Vec::new();
+        if (self.editing_text || self.text_draft_id.is_some()) && !matches!(phase, PointerPhase::Hold) {
+            if self.editing_text
+                && let Some(effects) = self.text_pointer(&pointer, phase)
+            {
                 return effects;
             }
             if matches!(phase, PointerPhase::Down) {
                 ended_edit = true;
-                self.editing_text = false;
-                self.text_range = None;
-                self.cancel_text_pointer();
-                if let Some(board) = &mut self.board {
-                    board.end_group();
-                }
+                discard_fx = self.finish_text_edit();
             }
         }
         if matches!(phase, PointerPhase::Down) {
@@ -2997,13 +3661,14 @@ impl Core {
         if matches!(phase, PointerPhase::Down) && self.editing_table.take().is_some() {
             closed_table_edit = true;
         }
+        let cam = self.shown_camera();
         let down_world = if matches!(phase, PointerPhase::Down) {
-            Some(self.camera.to_world(pointer.at))
+            Some(cam.to_world(pointer.at))
         } else {
             None
         };
         if self.board.is_some() {
-            let world = self.camera.to_world(pointer.at);
+            let world = cam.to_world(pointer.at);
             if world[0].is_finite() && world[1].is_finite() {
                 self.sync.local_cursor = Some(world);
             }
@@ -3019,17 +3684,22 @@ impl Core {
             closed_menu = true;
         }
         let was_hover = self.gesture.connector_hover_target().map(str::to_owned);
+        let hud_before = self.hud_view();
         let resizing = matches!(phase, PointerPhase::Move | PointerPhase::Up) && self.gesture.is_resizing_item();
+        let rewrap_resize = resizing && self.gesture.is_rewrap_resize(pointer.shift);
         let moving = matches!(phase, PointerPhase::Move | PointerPhase::Up) && self.gesture.is_moving();
+        let force_guides = moving && pointer.shift && pointer.space;
         let snap_disabled = match self.platform {
             Platform::Mac => pointer.cmd,
             Platform::Windows | Platform::Linux => pointer.ctrl,
         };
         let pen_color = self.pen_color();
         let pen_width = self.pen_width();
+        // The stroke under the eraser while no button is down; any other phase or tool clears it.
+        let mut hover_next: Option<String> = None;
         let outcomes = {
             let Some(board) = &self.board else {
-                let mut effects = Vec::new();
+                let mut effects = discard_fx;
                 if ended_edit {
                     effects.push(Effect::EndEdit);
                 }
@@ -3039,35 +3709,47 @@ impl Core {
                 return effects;
             };
             let board_items = board.items();
+            let erase_pinned = if self.tool == Tool::Draw && self.draw_mode == DrawMode::Eraser {
+                select::locked_connector_bindings(board_items.iter().filter_map(|node| board.committed(&node.id)))
+            } else {
+                Default::default()
+            };
             let shown: Vec<_> = board_items
                 .iter()
                 .copied()
                 .filter(|node| node.id != gesture::PREVIEW_CREATE_ID && self.modes.shows(node))
-                .map(|node| resolve_item_for_view(board, node, self.camera.zoom))
+                .map(|node| resolve_item_for_view(board, node, cam.zoom))
                 .collect();
             let items: Vec<&ref_editor::Node> = shown.iter().map(|n| n.as_ref()).collect();
-            let unshown: Vec<_> = if matches!(phase, PointerPhase::Down) && self.selection.len() > 1
-                && let Some(root) = board.get(&self.selection[0]).and_then(|item| board.item_outermost_group(item))
-            {
-                board_items.into_iter().filter(|item| {
-                    !self.modes.shows(item) && board.item_outermost_group(item) == Some(root)
-                }).map(|item| resolve_item_for_view(board, item, self.camera.zoom)).collect()
+            let unshown: Vec<_> = if matches!(phase, PointerPhase::Down) && self.selection.len() > 1 {
+                self.unshown_selected_group_members(board).into_iter()
+                    .map(|item| resolve_item_for_view(board, item, cam.zoom)).collect()
             } else {
                 Vec::new()
             };
             let unshown_group_members: Vec<_> = unshown.iter().map(|node| node.as_ref()).collect();
+            let group_fills = if self.tool == Tool::Select && matches!(phase, PointerPhase::Down | PointerPhase::Hold) {
+                self.group_fills()
+            } else {
+                Vec::new()
+            };
             let ctx = Ctx {
+                group_fills: &group_fills,
                 items: &items,
                 unshown_group_members: &unshown_group_members,
+                erase_pinned,
                 groups: board.groups(),
                 selection: &self.selection,
-                camera: self.camera,
+                camera: cam,
                 tool: self.tool,
                 shape_tool: self.shape_tool,
                 draw_mode: self.draw_mode,
+                draw_session: self.draw_session,
                 select_mode: self.select_mode,
                 crop_shape: self.crop_shape,
                 tool_defaults: &self.tool_defaults,
+                board_text_fill: self.board_text_fill.as_deref(),
+                canvas_first: self.caps.canvas_first,
                 canvas_locked: modes::camera_locked(self),
                 crop_mode: self.crop_mode,
                 editing_text: if ended_edit { false } else { self.editing_text || editing_text },
@@ -3078,6 +3760,16 @@ impl Core {
                 drag_copy: self.caps.tabs && self.caps.allows(Action::Copy),
                 coarse: self.coarse_pointer,
             };
+            if matches!(phase, PointerPhase::Move)
+                && ctx.tool == Tool::Draw
+                && ctx.draw_mode == DrawMode::Eraser
+                && !ctx.read_only
+                && !self.gesture.active()
+            {
+                let at = ctx.camera.to_world(pointer.at);
+                hover_next = select::erase_top(ctx.items, at, ctx.camera.zoom, &ctx.erase_pinned, &mut Default::default())
+                    .map(|index| ctx.items[index].id.clone());
+            }
             match phase {
                 PointerPhase::Down => self.gesture.down(&pointer, &ctx),
                 PointerPhase::Move => self.gesture.moved(&pointer, &ctx),
@@ -3113,11 +3805,14 @@ impl Core {
             }
         }
         let hover_changed = was_hover.as_deref() != self.gesture.connector_hover_target();
-        let mut effects = self.apply_outcomes(outcomes, resizing, moving, snap_disabled, down_world);
+        let mut effects = self.apply_outcomes(outcomes, [resizing, rewrap_resize], moving, snap_disabled, force_guides, down_world);
+        effects.splice(0..0, discard_fx);
+        effects.extend(self.set_erase_hover(hover_next));
         if ended_edit {
             effects.insert(0, Effect::EndEdit);
         }
-        if (closed_menu || closed_table_edit || ended_edit || was_working != self.working || hover_changed)
+        let hud_changed = hud_before != self.hud_view();
+        if (closed_menu || closed_table_edit || ended_edit || was_working != self.working || hover_changed || hud_changed)
             && !effects.contains(&Effect::View)
         {
             effects.push(Effect::View);
@@ -3128,7 +3823,18 @@ impl Core {
         effects
     }
 
-    fn apply_outcomes(&mut self, outcomes: Vec<Outcome>, resizing: bool, moving: bool, snap_disabled: bool, down_world: Option<[f64; 2]>) -> Vec<Effect> {
+    /// Fade the stroke under the eraser (local only: it never enters the board preview, so peers do not see it).
+    fn set_erase_hover(&mut self, next: Option<String>) -> Option<Effect> {
+        if self.erase_hover == next {
+            return None;
+        }
+        let changed = self.erase_hover.take().into_iter().chain(next.clone()).collect();
+        self.erase_hover = next;
+        Some(Effect::Items { changed, deleted: Vec::new() })
+    }
+
+    /// `resize` is `[resizing an item, re-wrapping a note or text]`.
+    fn apply_outcomes(&mut self, outcomes: Vec<Outcome>, [resizing, rewrap_resize]: [bool; 2], moving: bool, snap_disabled: bool, force_guides: bool, down_world: Option<[f64; 2]>) -> Vec<Effect> {
         let mut effects = Vec::new();
         for outcome in outcomes {
             match outcome {
@@ -3160,9 +3866,9 @@ impl Core {
                     if nodes.is_empty() {
                         self.align_guides.clear();
                     } else if moving {
-                        self.align_guides = drag_view::apply_move_snap(self, &mut nodes, snap_disabled);
+                        self.align_guides = drag_view::apply_move_snap_with(self, &mut nodes, snap_disabled, force_guides);
                     } else if resizing && !snap_disabled {
-                        modes::snap_nodes(self, &mut nodes, true);
+                        modes::snap_nodes(self, &mut nodes, true, rewrap_resize);
                     }
                     if resizing {
                         fit_text_nodes(&mut nodes);
@@ -3185,34 +3891,75 @@ impl Core {
                                 changed.push(node.id.clone());
                             }
                         }
+                        // Reserve the ID a new stroke will be committed under; renderers seed
+                        // hand-drawn styles from it, so the ink does not change on release.
+                        if nodes.iter().any(|n| n.id == gesture::PREVIEW_CREATE_ID) {
+                            let reserved = create_preview_seed(board);
+                            let reserved = reserved.unwrap_or_else(|| board.new_id());
+                            for node in &mut nodes {
+                                if node.id == gesture::PREVIEW_CREATE_ID {
+                                    node.name.clone_from(&reserved);
+                                }
+                            }
+                        }
                         board.preview(nodes);
                     }
                     if !changed.is_empty() {
                         effects.push(Effect::Items { changed, deleted: Vec::new() });
                     }
                 }
+                Outcome::Erase(ids) => {
+                    self.erase_hover = None;
+                    let Some(board) = &mut self.board else { continue };
+                    let stale = board.preview_ids();
+                    board.clear_preview();
+                    match ops::erase(board, &ids) {
+                        Some(command) => effects.extend(self.commit_board(command)),
+                        None if !stale.is_empty() => effects.push(Effect::Items { changed: stale, deleted: Vec::new() }),
+                        None => {}
+                    }
+                }
+                Outcome::LiveInk => {
+                    if !effects.contains(&Effect::View) {
+                        effects.push(Effect::View);
+                    }
+                }
                 Outcome::Commit(mut nodes) => {
                     self.align_guides.clear();
                     if moving {
-                        let _ = drag_view::apply_move_snap(self, &mut nodes, snap_disabled);
+                        let _ = drag_view::apply_move_snap_with(self, &mut nodes, snap_disabled, force_guides);
                     } else if resizing && !snap_disabled {
-                        modes::snap_nodes(self, &mut nodes, true);
+                        modes::snap_nodes(self, &mut nodes, true, rewrap_resize);
                     }
                     if resizing {
                         fit_text_nodes(&mut nodes);
                     }
                     let zoom = self.camera.zoom;
                     let mut nodes: Vec<_> = nodes.into_iter().map(|n| text::from_screen(n, zoom)).collect();
+                    if moving {
+                        group_fill::leave_groups(self, &mut nodes);
+                        group_fill::drop_into_groups(self, &mut nodes);
+                    }
+                    // A new freehand stroke drawn on an image follows that image.
+                    let attach_new = self.tool == Tool::Draw
+                        && self.attach_to_image()
+                        && nodes.len() == 1
+                        && nodes[0].id.is_empty()
+                        && nodes[0].kind == Kind::Path;
                     if let Some(board) = &mut self.board {
                         let mut next_z = board.committed_max_z();
+                        let mut reserved = create_preview_seed(board);
                         for node in &mut nodes {
                             if node.id.is_empty() {
-                                node.id = board.new_id();
+                                node.id = reserved.take().unwrap_or_else(|| board.new_id());
                                 next_z += 1.;
                                 node.z = next_z;
                             }
                         }
                         follow_connectors_at(board, &mut nodes, zoom);
+                        if attach_new && let Some(stroke) = nodes.pop() {
+                            nodes = attach::attach(&board.items(), stroke);
+                        }
                     }
                     let items = nodes;
                     effects.extend(self.commit_board(Command::Put { items }));
@@ -3273,8 +4020,34 @@ impl Core {
                     effects.extend(media::open(self, &id));
                 }
                 Outcome::OpenImage(id) => effects.extend(modes::open_image(self, &id)),
+                Outcome::FocusToggle(id) => {
+                    let toggled = focus::toggle(self, &id);
+                    let restored = toggled.restored;
+                    effects.extend(toggled.effects);
+                    let is_media = self.board.as_ref().and_then(|b| b.get(&id))
+                        .is_some_and(|n| matches!(n.kind, ref_editor::Kind::Gif | ref_editor::Kind::Video));
+                    // Media keeps playing in place, with its bar, while focused.
+                    if !restored && is_media {
+                        if self.caps.edit && self.selection.as_slice() != [id.as_str()] {
+                            self.selection = vec![id.clone()];
+                            effects.push(Effect::Selection);
+                        }
+                        effects.extend(media::open(self, &id));
+                    }
+                }
+                Outcome::FocusGroup(root) => {
+                    effects.extend(focus::toggle_group(self, &root).effects);
+                }
                 Outcome::Place(at) => effects.extend(self.place_item(at)),
-                Outcome::PickPixel(at, mode) => { self.eyedropper_mode = mode; effects.extend(self.pick_pixel_at(at)) }
+                Outcome::PickPixel(at, mode) => {
+                    self.eyedropper_mode = mode;
+                    if mode == 3 {
+                        self.color_probe_commit_pending = false;
+                        self.color_probe_at = Some(at);
+                    }
+                    effects.extend(self.pick_pixel_at(at));
+                }
+                Outcome::FinishColorProbe => effects.extend(self.finish_color_probe()),
                 Outcome::ContextMenu(at) => effects.extend(panels::context::handle(
                     self,
                     &format!("ctx:open:{},{}", at[0], at[1]),
@@ -3317,6 +4090,7 @@ impl Core {
             return Vec::new();
         };
         tool::stamp_defaults(&mut item, tool, self.shape_tool, self.draw_mode, self.camera.zoom, &self.tool_defaults);
+        tool::apply_text_fill(&mut item, self.board_text_fill.as_deref());
         item.id = board.new_id();
         item.z = max_z + 1.;
         if let Some(key) = sticker { item.sticker = Some(key.into()); }
@@ -3326,6 +4100,7 @@ impl Core {
         if effects.iter().any(|e| matches!(e, Effect::Items { .. })) {
             self.selection = vec![id.clone()];
             self.tool = Tool::Select;
+            self.draw_session = false;
             if !effects.contains(&Effect::Selection) {
                 effects.push(Effect::Selection);
             }
@@ -3336,7 +4111,81 @@ impl Core {
         effects
     }
 
+    /// `NewText`: an empty text at the pointer (view centre when the pointer is off the canvas), ready to type.
+    /// It stays in local edit-session storage (`Board::draft`) while it contains only whitespace.
+    fn new_text_at_pointer(&mut self) -> Vec<Effect> {
+        if self.editing_text || self.board.is_none() || !self.caps.allows(Action::NewText) {
+            return Vec::new();
+        }
+        if sync::read_only(self) {
+            return vec![Effect::Error(i18n::tr("You can view this board but not edit it.").into_owned())];
+        }
+        let mut effects = if self.text_draft_id.is_some() {
+            self.finish_text_edit()
+        } else {
+            Vec::new()
+        };
+        let [vx, vy, vw, vh] = self.viewport;
+        let screen = self
+            .last_pointer
+            .filter(|p| p[0] >= vx && p[0] <= vx + vw && p[1] >= vy && p[1] <= vy + vh)
+            .unwrap_or_else(|| self.viewport_center());
+        let cam = self.shown_camera();
+        let world = cam.to_world(screen);
+        let board_fill = self.board_text_fill.clone();
+        let Some(board) = &mut self.board else { return effects };
+        let max_z = board.items().iter().map(|item| item.z).max_by(f64::total_cmp).unwrap_or(0.);
+        let Some(mut item) = tool::place(Tool::Text, world, cam.zoom, 0) else { return effects };
+        tool::stamp_defaults(&mut item, Tool::Text, self.shape_tool, self.draw_mode, cam.zoom, &self.tool_defaults);
+        tool::apply_text_fill(&mut item, board_fill.as_deref());
+        // Clear the placeholder through `retext` so the empty run retains remembered typography.
+        if let Some(format) = item.text_format.take() {
+            item.text_format = Some(text::retext(format, &item.text, ""));
+        }
+        item.text.clear();
+        text::fit(&mut item);
+        // The caret sits where the pointer is: the box starts there instead of being centred on it.
+        item.x = world[0];
+        item.y = world[1];
+        item.id = ops::fresh_id(board);
+        item.z = max_z + 1.;
+        let id = item.id.clone();
+        board.set_draft(item);
+        self.text_draft_id = Some(id.clone());
+        self.editing_text_id = Some(id.clone());
+        self.selection = vec![id.clone()];
+        self.tool = Tool::Select;
+        self.draw_session = false;
+        effects.extend([
+            Effect::Items { changed: vec![id.clone()], deleted: Vec::new() },
+            Effect::Selection,
+            Effect::BeginEdit(id),
+            Effect::View,
+        ]);
+        effects
+    }
+
+    /// End the active text edit session, discarding any remaining empty local draft.
+    fn finish_text_edit(&mut self) -> Vec<Effect> {
+        self.editing_text = false;
+        self.editing_text_id = None;
+        self.text_range = None;
+        self.cancel_text_pointer();
+        let mut effects = Vec::new();
+        if let Some(board) = &mut self.board {
+            board.end_group();
+        }
+        if let Some(id) = self.text_draft_id.take()
+            && self.board.as_mut().and_then(Board::take_draft).is_some()
+        {
+            self.selection.retain(|selected| selected != &id);
+            effects.extend([Effect::Items { changed: Vec::new(), deleted: vec![id] }, Effect::Selection, Effect::View]);
+        }
+        effects
+    }
+
     fn commit_text(&mut self, id: String, next: String) -> Vec<Effect> {
+        let is_draft = self.is_draft(&id);
         let Some(board) = &self.board else { return Vec::new() };
         let Some(mut item) = board.get(&id).cloned() else { return Vec::new() };
         if item.locked || item.text == next {
@@ -3356,6 +4205,11 @@ impl Core {
         } else {
             item.text = next;
         }
+        if is_draft {
+            let max_z = board.committed_max_z();
+            item.z = item.z.max(max_z + 1.);
+            return self.commit_board(Command::Put { items: vec![item] });
+        }
         let mut items = vec![item];
         follow_connectors_at(board, &mut items, self.camera.zoom);
         self.commit_board(Command::Put { items })
@@ -3367,10 +4221,31 @@ impl Core {
             if let Some(board) = &mut self.board && !board.preview_ids().is_empty() { board.clear_preview(); }
             return vec![Effect::Error(i18n::tr("You can view this board but not edit it.").into_owned())];
         }
+        let promotes_draft = if let Command::Put { items } = &command
+            && items.len() == 1
+            && self.is_draft(&items[0].id)
+        {
+            let board = self.board.as_mut().unwrap();
+            if items[0].text.trim().is_empty() {
+                board.set_draft(items[0].clone());
+                return vec![Effect::Items { changed: vec![items[0].id.clone()], deleted: Vec::new() }, Effect::View];
+            }
+            // Start the usual edit group at the first real change so typing coalesces with creation.
+            if let Err(error) = board.begin_group() {
+                return vec![Effect::Error(error.to_string())];
+            }
+            true
+        } else {
+            false
+        };
         let Some(board) = &mut self.board else { return Vec::new() };
         match board.commit(command) {
             Ok(change) => {
+                if promotes_draft {
+                    self.text_draft_id = None;
+                }
                 self.library.dirty = true;
+                let groups_changed = board.take_groups_changed();
                 let added = change.changed.clone();
                 let mut changed = change.changed;
                 let before = self.selection.len();
@@ -3380,6 +4255,10 @@ impl Core {
                     sync::append_bound_connectors_for_remote_previews(self, board_ref, &mut changed);
                 }
                 let mut effects = vec![Effect::Items { changed, deleted: change.deleted }];
+                // A fill-only edit, undo or redo changes no item but still needs a new frame.
+                if groups_changed {
+                    effects.push(Effect::View);
+                }
                 if sel_changed {
                     if self.close_properties_if_unselected() {
                         effects.push(Effect::View);
@@ -3396,7 +4275,19 @@ impl Core {
                 }
                 effects
             }
-            Err(error) => vec![Effect::Error(error.to_string())],
+            Err(error) => {
+                if promotes_draft {
+                    board.end_group();
+                }
+                // A refused change must not leave its drag preview stuck on screen.
+                let stale = board.preview_ids();
+                board.clear_preview();
+                let mut effects = vec![Effect::Error(error.to_string())];
+                if !stale.is_empty() {
+                    effects.push(Effect::Items { changed: stale, deleted: Vec::new() });
+                }
+                effects
+            }
         }
     }
 
@@ -3420,11 +4311,43 @@ impl Core {
             Action::FlipView => modes::run(self, action),
             Action::LockCamera => modes::run(self, action),
             Action::SnapToGrid => modes::run(self, action),
-            Action::ToggleMinimap => modes::run(self, action),
+            Action::ToggleMinimap | Action::PinToolbars => modes::run(self, action),
+            // The desktop tab strip hosts the inline title editor; the title commits through the
+            // same `topbar:title` path the top-bar field used.
+            Action::RenameBoard => {
+                if self.board.is_some() && !sync::read_only(self) { vec![Effect::Perform(action)] } else { Vec::new() }
+            }
             Action::PixelArtSharp => modes::run(self, action),
-            Action::AlwaysOnTop => modes::run(self, action),
+            Action::AlwaysOnTop
+            | Action::AlwaysOnBottom
+            | Action::AlwaysOnTopOf => modes::run(self, action),
+            Action::CommandPalette => {
+                if self.dialog == Some(ui::Panel::Palette) {
+                    panels::palette::close(self)
+                } else {
+                    panels::palette::open(self, panels::palette::Mode::Commands)
+                }
+            }
+            Action::NormalizeFromFirst => {
+                let next = !modes::setting(self, "normalizeFromFirst");
+                let state = self.ui_state(false, false);
+                let mut effects = self.dispatch(
+                    Event::Set("normalizeFromFirst".into(), settings::Value::Bool(next)),
+                    &state,
+                );
+                if !effects.contains(&Effect::View) {
+                    effects.push(Effect::View);
+                }
+                effects
+            }
             Action::ReleaseImageCache => modes::run(self, action),
             Action::CleanUnusedMedia => library::clean_unused_media(self),
+            Action::OptimizeCanvas => media::optimize_canvas(self),
+            Action::PackAllAndOptimize => media::pack_all_and_optimize(self),
+            Action::ManageImages => media::manage_images(self),
+            Action::RelinkMissingImages => library::relink_missing(self),
+            Action::OpenMostRecent => library::open_most_recent(self),
+            Action::OpenSceneLocation => library::open_scene_location(self),
             Action::FitSelection => modes::run(self, action),
             Action::Copy | Action::Cut => ops::copy(self, action == Action::Cut),
             Action::Paste => self.request_paste(None),
@@ -3518,6 +4441,10 @@ impl Core {
                 if tool != Tool::Select {
                     changed |= std::mem::take(&mut self.crop_mode);
                 }
+                // The draw session survives only Draw <-> Rectangle/Ellipse switches; any other
+                // tool (including one set directly, e.g. after an eyedropper cancel) ends it.
+                self.draw_session = tool == Tool::Draw
+                    || (self.draw_session && is_draw_tool(self.tool) && is_draw_tool(tool));
                 self.tool = tool;
                 match tool {
                     Tool::Rectangle => {
@@ -3542,6 +4469,7 @@ impl Core {
                 let parent = shape.parent_tool();
                 let was_cropping = std::mem::take(&mut self.crop_mode);
                 let changed = self.tool != parent || self.shape_tool != shape || was_cropping;
+                self.draw_session &= is_draw_tool(self.tool);
                 self.shape_tool = shape;
                 self.tool = parent;
                 self.last_shape = parent;
@@ -3560,6 +4488,32 @@ impl Core {
                 }
                 effects
             }
+            Action::PenPreset(preset) => {
+                let current_width = self.pen_width();
+                let slot = DrawMode::Pen.slot();
+                if self.defaults_for_slot(slot).pen_preset == preset {
+                    return Vec::new();
+                }
+                self.tool_defaults.entry(slot.into()).or_insert_with(|| tool::ToolStyleDefaults {
+                    stroke_width: current_width,
+                    ..tool::ToolStyleDefaults::for_slot(slot)
+                }).pen_preset = preset;
+                match self.persist_tool_defaults() {
+                    Ok(()) => vec![Effect::SettingsChanged, Effect::View],
+                    Err(error) => vec![Effect::Error(error)],
+                }
+            }
+            Action::PenStyle(style) => tool::set_pen_style(self, style),
+            Action::PenWidth(width) => tool::set_pen_width(self, width),
+            Action::ToggleAttachInk => {
+                let value = settings::Value::Bool(!self.attach_to_image());
+                match settings::save_key(&*self.store, &mut self.settings, "attachInkToImage", value) {
+                    Ok(()) => vec![Effect::SettingsChanged, Effect::View],
+                    Err(error) => vec![Effect::Error(error.to_string())],
+                }
+            }
+            Action::DetachInk if self.editing_text || sync::read_only(self) => Vec::new(),
+            Action::DetachInk => self.ops_cmd(attach::detach),
             Action::SelectMode(SelectMode::SmartLasso) => Vec::new(),
             Action::SelectMode(mode) => {
                 let mut effects = self.run_action(Action::Tool(Tool::Select));
@@ -3584,8 +4538,8 @@ impl Core {
             }
             Action::CropShape(_) => Vec::new(),
             Action::ActualSize => self.zoom_to(1.0),
-            Action::ZoomIn => self.zoom_to(self.camera.zoom * camera::ZOOM_STEP),
-            Action::ZoomOut => self.zoom_to(self.camera.zoom / camera::ZOOM_STEP),
+            Action::ZoomIn => self.zoom_to(self.shown_camera().zoom * camera::ZOOM_STEP),
+            Action::ZoomOut => self.zoom_to(self.shown_camera().zoom / camera::ZOOM_STEP),
             Action::ResetCamera => {
                 sync::stop_following(self);
                 let next = Camera::default().set_flip_x(self.view_flipped(), self.viewport_center()[0]);
@@ -3638,9 +4592,15 @@ impl Core {
                 self.commit_board(command)
             }
             Action::Delete => {
-                let Some(board) = &self.board else { return Vec::new() };
-                let Some(command) = ops::delete(board, &self.selection) else { return Vec::new() };
-                self.commit_board(command)
+                let mut effects = Vec::new();
+                if self.editing_text_id.as_ref().is_some_and(|id| self.selection.contains(id)) {
+                    effects.extend(self.finish_text_edit());
+                    effects.push(Effect::EndEdit);
+                }
+                if let Some(command) = self.board.as_ref().and_then(|board| ops::delete(board, &self.selection)) {
+                    effects.extend(self.commit_board(command));
+                }
+                effects
             }
             Action::ToggleLock => {
                 let Some(board) = &self.board else { return Vec::new() };
@@ -3655,14 +4615,14 @@ impl Core {
             Action::AutoLevels => self.auto_levels_selected(),
             Action::ResetAdjust => self.reset_adjust_selected(),
             Action::AdjustEyedropper => self.start_adjust_eyedropper(),
-            Action::Undo => {
+            Action::Undo | Action::Redo => {
                 let mut effects = self.cancel_gesture();
-                effects.extend(self.commit_board(Command::Undo));
-                effects
-            }
-            Action::Redo => {
-                let mut effects = self.cancel_gesture();
-                effects.extend(self.commit_board(Command::Redo));
+                if self.editing_text || self.text_draft_id.is_some() {
+                    effects.extend(self.finish_text_edit());
+                    effects.push(Effect::EndEdit);
+                }
+                let command = if action == Action::Undo { Command::Undo } else { Command::Redo };
+                effects.extend(self.commit_board(command));
                 effects
             }
             Action::SelectAll => {
@@ -3725,6 +4685,7 @@ impl Core {
                 self.crop_shape = shape;
                 self.crop_mode = true;
                 self.tool = Tool::Select;
+                self.draw_session = false;
                 if !effects.contains(&Effect::View) {
                     effects.push(Effect::View);
                 }
@@ -3736,6 +4697,10 @@ impl Core {
                 let closed_table = self.editing_table.take().is_some();
                 let stopped_follow = sync::stop_following(self);
                 let mut effects = self.cancel_gesture();
+                if self.editing_text || self.text_draft_id.is_some() {
+                    effects.extend(self.finish_text_edit());
+                }
+                self.draw_session = false;
                 if self.tool != Tool::Select {
                     self.tool = Tool::Select;
                     effects.push(Effect::View);
@@ -3767,17 +4732,26 @@ impl Core {
                 vec![Effect::View]
             }
             Action::ClosePopover => {
+                if panels::context::pop_submenu(self) {
+                    return vec![Effect::View];
+                }
                 if self.popover.take().is_some() {
                     return vec![Effect::View];
                 }
                 if self.dialog == Some(ui::Panel::ImportProgress) {
                     return panels::import_progress::handle(self, "import-progress", ui::Value::Click);
                 }
+                if self.dialog == Some(ui::Panel::ImportChoice) {
+                    return pur_page::handle(self, "import-choice", ui::Value::Click);
+                }
                 if self.dialog == Some(ui::Panel::Settings) {
                     return panels::settings::handle(self, "settings", ui::Value::Click);
                 }
                 if self.dialog == Some(ui::Panel::Shortcuts) {
                     return panels::shortcuts::handle(self, "shortcuts", ui::Value::Click);
+                }
+                if self.dialog == Some(ui::Panel::Palette) {
+                    return panels::palette::close(self);
                 }
                 if self.dialog == Some(ui::Panel::Share)
                     && (self.waiting_for_access() || (!self.caps.library && self.board.is_none()))
@@ -3792,6 +4766,7 @@ impl Core {
                     self.access.share_board = None;
                     self.board = None;
                     self.board_id = None;
+                    self.focus.clear();
                     self.selection.clear();
                     // Leaving the shared board closes it: stop its decoders and forget its downloads,
                     // so a reply that lands later is dropped instead of reported on Home.
@@ -3844,6 +4819,7 @@ impl Core {
             | Action::NextTab
             | Action::PrevTab
             | Action::MoveTabToNewWindow => vec![Effect::Perform(action)],
+            Action::NewText => self.new_text_at_pointer(),
             Action::EditText => {
                 if let [id] = self.selection.as_slice()
                     && !sync::read_only(self)
@@ -3865,8 +4841,49 @@ impl Core {
                         return vec![Effect::BeginEdit(id.clone())];
                     }
                 }
+                if let Some(members) = self.selected_group_members()
+                    && let Some(board) = self.board.as_ref()
+                    && let Some(root) = board.item_outermost_group(members[0]).map(str::to_owned)
+                {
+                    return focus::toggle_group(self, &root).effects;
+                }
                 vec![Effect::Perform(action)]
             }
+            Action::FocusImage => focus::focus_image(self),
+            Action::FocusNextImage => focus::step(self, true),
+            Action::FocusPreviousImage => focus::step(self, false),
+            Action::ToggleGrid => {
+                let current = match self.settings.get("grid") {
+                    Some(settings::Value::Text(mode)) => mode.clone(),
+                    _ => "dots".to_owned(),
+                };
+                let next = if current == "none" {
+                    self.last_grid.clone()
+                } else {
+                    self.last_grid = current;
+                    "none".to_owned()
+                };
+                let state = self.ui_state(false, false);
+                let mut effects =
+                    self.dispatch(Event::Set("grid".into(), settings::Value::Text(next)), &state);
+                if !effects.contains(&Effect::View) {
+                    effects.push(Effect::View);
+                }
+                effects
+            }
+            // A parent holds its children: parenting is grouping the selection under a new parent.
+            Action::ParentItems => ops::group(self, false),
+            Action::TransparentToMouse | Action::LockWindow => modes::run(self, action),
+            // A locked window keeps its geometry: PureRef ignores maximize/resize while locked.
+            Action::Maximize | Action::ResizeToSelection if self.modes.window_locked => Vec::new(),
+            Action::Maximize
+            | Action::Minimize
+            | Action::ResizeToSelection
+            | Action::NewWindow => vec![Effect::Perform(action)],
+            Action::DecreaseAppOpacity => theme::step_app_opacity(self, false),
+            Action::IncreaseAppOpacity => theme::step_app_opacity(self, true),
+            Action::ThemePreset(preset) => theme::apply_preset(self, preset),
+            Action::PenColor => theme::open_pen_color(self),
         }
     }
 
@@ -4031,6 +5048,12 @@ impl Core {
     }
 
     /// Identity of the most recent eyedropper request, while the white-point picker is armed.
+    /// Generation of the latest pixel sample request: an async `Effect::PickPixel` read answers
+    /// only while this is unchanged (a newer request or a synchronous sample makes it stale).
+    pub fn pixel_sample_generation(&self) -> u64 {
+        self.pixel_sample_generation
+    }
+
     pub fn adjust_pick_generation(&self) -> Option<u64> {
         (self.adjust_pick && self.tool == Tool::Eyedropper).then_some(self.adjust_pick_generation)
     }
@@ -4169,6 +5192,7 @@ impl Core {
         }
         self.adjust_pick = false;
         self.tool = Tool::Select;
+        self.draw_session = false;
         let (temperature, tint) = color::white_balance_from_sample(rgba[0], rgba[1], rgba[2]);
         let ids = self.selection.clone();
         let mut updated = Vec::new();
@@ -4193,13 +5217,41 @@ impl Core {
         effects
     }
 
+    fn finish_color_probe(&mut self) -> Vec<Effect> {
+        self.color_probe_at = None;
+        self.eyedropper_at = None;
+        if let Some((rgb, _)) = self.color_probe.take() {
+            self.eyedropper_mode = 0;
+            self.color_probe_commit_pending = false;
+            self.copy_sampled_color(rgb)
+        } else if self.eyedropper_mode == 3 {
+            // Async pixel sample (web first-press cache miss) still in flight: copy once it arrives.
+            self.color_probe_commit_pending = true;
+            Vec::new()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn copy_sampled_color(&self, rgb: [u8; 3]) -> Vec<Effect> {
+        let hex = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+        let display = hex.to_ascii_uppercase();
+        vec![
+            Effect::Copy(hex),
+            Effect::Notice(i18n::trf("Copied {color}", &[("color", &display)])),
+            Effect::View,
+        ]
+    }
+
     fn pick_pixel_at(&mut self, screen: [f64; 2]) -> Vec<Effect> {
+        self.pixel_sample_generation = self.pixel_sample_generation.wrapping_add(1);
         let Some(board) = &self.board else { return Vec::new() };
-        let world = self.camera.to_world(screen);
+        let cam = self.shown_camera();
+        let world = cam.to_world(screen);
         self.eyedropper_at = Some(world);
-        let shown: Vec<_> = board.items().into_iter().filter(|node| self.modes.shows(node)).map(|node| text::on_screen(node, self.camera.zoom)).collect();
+        let shown: Vec<_> = board.items().into_iter().filter(|node| self.modes.shows(node)).map(|node| text::on_screen(node, cam.zoom)).collect();
         let items: Vec<&ref_editor::Node> = shown.iter().map(|n| n.as_ref()).collect();
-        if let Some(idx) = select::hit_at(&items, world, self.camera.zoom) {
+        if let Some(idx) = select::hit_at(&items, world, cam.zoom) {
             let item = items[idx];
             if self.adjust_pick {
                 if matches!(item.kind, Kind::Image | Kind::Gif | Kind::Video)
@@ -4237,6 +5289,24 @@ impl Core {
         if self.adjust_pick {
             return self.apply_adjust_sample(rgba);
         }
+        if self.eyedropper_mode == 3 {
+            let rgb = [rgba[0], rgba[1], rgba[2]];
+            if self.color_probe_commit_pending {
+                self.color_probe_commit_pending = false;
+                self.eyedropper_mode = 0;
+                self.eyedropper_at = None;
+                self.color_probe = None;
+                self.color_probe_at = None;
+                return self.copy_sampled_color(rgb);
+            }
+            if self.gesture.is_color_probe() {
+                let at = self.color_probe_at.or(self.last_pointer).unwrap_or([0.0, 0.0]);
+                self.color_probe = Some((rgb, at));
+                return vec![Effect::View];
+            }
+            self.eyedropper_mode = 0;
+            return Vec::new();
+        }
         let hex = format!("#{:02x}{:02x}{:02x}", rgba[0], rgba[1], rgba[2]);
         let display = hex.to_ascii_uppercase();
         let at = self.eyedropper_at.take();
@@ -4248,6 +5318,7 @@ impl Core {
             return self.drop_color_chip(at, hex, display);
         }
         self.tool = Tool::Select;
+        self.draw_session = false;
         let Some(board) = &self.board else {
             return vec![Effect::Copy(hex), Effect::Notice(i18n::trf("Copied {color}", &[("color", &display)])), Effect::View];
         };
@@ -4302,11 +5373,12 @@ impl Core {
             ];
         }
 
-        let pos = at.unwrap_or_else(|| self.camera.to_world(self.viewport_center()));
+        let cam = self.shown_camera();
+        let pos = at.unwrap_or_else(|| cam.to_world(self.viewport_center()));
         let (swatch, new_id) = {
             let Some(board) = &mut self.board else { return Vec::new() };
             let max_z = board.items().iter().map(|item| item.z).max_by(f64::total_cmp).unwrap_or(0.);
-            let Some(mut item) = tool::place(Tool::Swatch, pos, self.camera.zoom, 0) else {
+            let Some(mut item) = tool::place(Tool::Swatch, pos, cam.zoom, 0) else {
                 return Vec::new();
             };
             item.id = board.new_id();
@@ -4333,14 +5405,15 @@ impl Core {
 
     /// Drop a colour chip labelled with its hex next to the sampled point (one undo step); the eyedropper stays active.
     fn drop_color_chip(&mut self, at: Option<[f64; 2]>, hex: String, display: String) -> Vec<Effect> {
-        let pos = at.unwrap_or_else(|| self.camera.to_world(self.viewport_center()));
+        let cam = self.shown_camera();
+        let pos = at.unwrap_or_else(|| cam.to_world(self.viewport_center()));
         let chip = {
             let Some(board) = &mut self.board else { return Vec::new() };
             let max_z = board.items().iter().map(|item| item.z).max_by(f64::total_cmp).unwrap_or(0.);
-            let Some(mut item) = tool::place(Tool::Chip, pos, self.camera.zoom, 0) else { return Vec::new() };
+            let Some(mut item) = tool::place(Tool::Chip, pos, cam.zoom, 0) else { return Vec::new() };
             // Sit beside the cursor rather than centred under it.
-            item.x = pos[0] + 12. / self.camera.zoom;
-            item.y = pos[1] + 12. / self.camera.zoom;
+            item.x = pos[0] + 12. / cam.zoom;
+            item.y = pos[1] + 12. / cam.zoom;
             item.id = board.new_id();
             item.z = max_z + 1.;
             item.fill = hex.clone();
@@ -4412,8 +5485,10 @@ impl Core {
 
     fn zoom_to(&mut self, next_zoom: f64) -> Vec<Effect> {
         sync::stop_following(self);
-        let next = self.camera.zoom_at(self.viewport_center(), next_zoom);
-        if next != self.camera {
+        let cam = self.shown_camera();
+        let settled = self.focus.settle();
+        let next = cam.zoom_at(self.viewport_center(), next_zoom);
+        if next != self.camera || settled {
             self.camera = next;
             vec![Effect::View]
         } else {
@@ -4474,8 +5549,29 @@ pub fn eyedropper_uv(item: &ref_editor::Node, world: [f64; 2]) -> [f64; 2] {
 
 /// Whether a gesture step does more than move the camera: a pan or pinch is a view change, so it neither
 /// recedes the chrome nor flips the top bar to "Saving…" (Beta 9 report: Share button flicker while panning).
+/// Tools that keep a PureRef-style draw session alive (Draw-scope keys apply while one is active).
+fn is_draw_tool(tool: Tool) -> bool {
+    matches!(tool, Tool::Draw | Tool::Rectangle | Tool::Ellipse)
+}
+
+fn hud_near_pointer(at: [f64; 2], viewport: [f64; 4]) -> [f64; 2] {
+    let mut x = at[0];
+    let mut y = at[1] + 20.0;
+    if viewport[2] > 0.0 && viewport[3] > 0.0 {
+        let min_x = viewport[0] + 64.0;
+        let max_x = (viewport[0] + viewport[2] - 64.0).max(min_x);
+        x = x.clamp(min_x, max_x);
+        if y + 32.0 > viewport[1] + viewport[3] {
+            y = (at[1] - 36.0).max(viewport[1] + 8.0);
+        }
+    }
+    [x, y]
+}
+
 fn beyond_camera(outcomes: &[Outcome]) -> bool {
-    outcomes.iter().any(|o| !matches!(o, Outcome::Camera(_)))
+    outcomes
+        .iter()
+        .any(|o| !matches!(o, Outcome::Camera(_) | Outcome::PickPixel(_, 3) | Outcome::FinishColorProbe))
 }
 
 fn eyedropper_target(kind: Kind) -> Option<edit::ColorTarget> {
@@ -4521,6 +5617,15 @@ fn sample_node_color(item: &ref_editor::Node) -> Option<[u8; 4]> {
         ((rgba >> 8) & 255) as u8,
         a,
     ])
+}
+
+/// ID reserved for the stroke being drawn (carried in the create preview's `name`).
+fn create_preview_seed(board: &doc::Board) -> Option<String> {
+    board
+        .preview_nodes()
+        .find(|n| n.id == gesture::PREVIEW_CREATE_ID)
+        .map(|n| n.name.clone())
+        .filter(|name| !name.is_empty())
 }
 
 fn fit_text_nodes(nodes: &mut [ref_editor::Node]) {
@@ -4676,7 +5781,7 @@ mod tests {
             cmd: false,
             ctrl: false,
             clicks: 1,
-            space: false,
+            space: false, held: None,
             pressure: None,
         }
     }
@@ -4791,7 +5896,7 @@ mod tests {
             .unwrap();
         core.dispatch(Event::Open(board), &Default::default());
         let mut down = pointer([200., 200.]);
-        down.space = true;
+        down.button = gesture::Button::Middle;
         let state = core.ui_state(false, false);
         core.dispatch(Event::PointerDown(down), &state);
         core.dispatch(Event::PointerMove(pointer([260., 240.])), &state);
@@ -4941,6 +6046,7 @@ mod tests {
     fn settings_lists_every_setting() {
         let mut core = Core::new(Box::new(MemoryStore::default()), 1);
         keep::set_keeper(&mut core, Some(format!("{}@https://relay.test", "ab".repeat(32))));
+        core.set_capabilities(caps::Capabilities::all().with_canvas_first());
         core.dialog = Some(ui::Panel::Settings);
         let mut all_ids = Vec::new();
         for tab in ["canvas", "navigation", "drawing", "profile", "advanced"] {
@@ -5259,37 +6365,279 @@ mod tests {
     }
 
     #[test]
-    fn mouse_pen_commit_matches_preview_ink() {
+    fn ink_preview_matches_committed_contours_and_reaches_release_point() {
         for zoom in [0.5, 1.0, 2.0] {
-            for (held, released) in [(None, None), (Some(0.5), Some(0.0))] {
-                let mut core = markup_board(vec![]);
-                core.set_camera(Camera { x: 0., y: 0., zoom, flip_x: false });
-                run_markup_action(&mut core, Action::DrawMode(DrawMode::Pen));
-                let state = Default::default();
-                let sample = |x, pressure| Pointer { pressure, ..pointer([x, 0.0]) };
-                core.dispatch(Event::PointerDown(sample(0.0, held)), &state);
-                core.dispatch(Event::PointerMove(sample(20.0, held)), &state);
-                core.dispatch(Event::PointerMove(sample(40.0, held)), &state);
-                let preview = core.board().unwrap().get(gesture::PREVIEW_CREATE_ID).unwrap().clone();
+            let mut core = markup_board(vec![]);
+            let cam = Camera { x: 15., y: -25., zoom, flip_x: false };
+            core.set_camera(cam);
+            run_markup_action(&mut core, Action::DrawMode(DrawMode::Pen));
+            let state = Default::default();
+            let screen = |i: i32| {
+                let x = f64::from(i) * 2.4;
+                [40.0 + x, 120.0 + (x * 0.07).sin() * 45.0]
+            };
+            core.dispatch(Event::PointerDown(pointer(screen(0))), &state);
+            for i in 1..=200 {
+                core.dispatch(Event::PointerMove(pointer(screen(i))), &state);
+            }
+            let live = core.live_ink().unwrap();
+            assert!(!live.parts.is_empty() && !live.tail.is_empty());
+            assert!(core.board().unwrap().get(gesture::PREVIEW_CREATE_ID).is_none());
+            let preview: Vec<_> = live.parts.iter().flatten().chain(live.tail).cloned().collect();
+            let origin = live.origin;
+            let local = live::build_local(&core).unwrap();
+            let Some(live::LiveDraft::Stroke { points, width, highlighter }) = local.draft else {
+                panic!("expected Pen peer draft");
+            };
+            assert_eq!(points, live.points);
+            assert_eq!(width, live.width as f32);
+            assert!(!highlighter);
 
-                core.dispatch(Event::PointerUp(sample(60.0, released)), &state);
+            let end = screen(200);
+            core.dispatch(Event::PointerUp(pointer(end)), &state);
+            assert!(core.live_ink().is_none());
+            let items = core.board().unwrap().items();
+            let [stroke] = items.as_slice() else { panic!("expected one stroke") };
+            let pressures = stroke.pressures.as_deref().unwrap();
+            assert!(pressures.windows(2).any(|w| w[0] != w[1]));
+            let committed = ink::contours(&stroke.points, Some(pressures), stroke.stroke_width, &stroke.ink.unwrap());
+            assert_eq!(preview.len(), committed.len());
+            for (live, saved) in preview.iter().zip(&committed) {
+                assert_eq!(live.len(), saved.len());
+                for (a, b) in live.iter().zip(saved) {
+                    let dx = (f64::from(a[0]) + origin[0]) - (f64::from(b[0]) + stroke.x);
+                    let dy = (f64::from(a[1]) + origin[1]) - (f64::from(b[1]) + stroke.y);
+                    assert!(dx.hypot(dy) < 1e-3, "zoom={zoom}, {a:?}, {b:?}");
+                }
+            }
+            let tip = stroke.points.last().unwrap();
+            assert_eq!([stroke.x + tip[0], stroke.y + tip[1]], cam.to_world(end));
+        }
+    }
+
+    #[test]
+    fn ink_eraser_hover_is_local_and_eraser_press_is_inert() {
+        let mut stroke = item("stroke", Kind::Path, 10.0, 10.0);
+        stroke.points = vec![[0., 0.], [20., 20.]];
+        stroke.opacity = 0.8;
+        let mut core = markup_board(vec![stroke]);
+        run_markup_action(&mut core, Action::DrawMode(DrawMode::Eraser));
+        // A press that touches no stroke starts no ink and changes nothing.
+        drag(&mut core, &[[200., 200.], [230., 230.]]);
+        assert!(!core.gesture.active());
+        assert!(core.live_ink().is_none());
+        assert_eq!(core.erase_hover(), None);
+        assert!(core.board().unwrap().committed("stroke").is_some());
+
+        core.erase_hover = Some("stroke".into());
+        assert_eq!(core.render_item_by_id("stroke").unwrap().opacity, 0.2);
+        assert_eq!(core.board().unwrap().committed("stroke").unwrap().opacity, 0.8);
+        assert!(live::build_local(&core).is_none());
+    }
+
+    #[test]
+    fn ink_tool_preferences_persist() {
+        let store = MemoryStore::default();
+        let mut core = Core::new(Box::new(store.clone()), 1);
+        assert!(core.attach_to_image());
+        assert_eq!(core.defaults_for_slot(DrawMode::Pen.slot()).pen_preset, ink::PenPreset::FineLiner);
+        let width = core.pen_width();
+        run_markup_action(&mut core, Action::PenPreset(ink::PenPreset::Brush));
+        run_markup_action(&mut core, Action::ToggleAttachInk);
+        let restored = Core::new(Box::new(store), 1);
+        assert!(!restored.attach_to_image());
+        let defaults = restored.defaults_for_slot(DrawMode::Pen.slot());
+        assert_eq!(defaults.pen_preset, ink::PenPreset::Brush);
+        assert_eq!(defaults.stroke_width, width);
+    }
+
+    #[test]
+    fn freehand_gesture_preview_matches_committed_stroke_and_live_draft() {
+        // Recorded-like noisy stroke with bends, a loop, and a sub-dedup trailing release tip.
+        let mut screen_pts: Vec<[f64; 2]> = Vec::with_capacity(110);
+        for i in 0..40 {
+            let t = f64::from(i) / 39.0;
+            let jitter_x = ((i * 7) % 5) as f64 * 0.18 - 0.36;
+            let jitter_y = ((i * 11) % 5) as f64 * 0.18 - 0.36;
+            screen_pts.push([40.0 + t * 180.0 + jitter_x, 120.0 + (t * 2.5).sin() * 45.0 + jitter_y]);
+        }
+        for i in 1..=45 {
+            let a = f64::from(i) / 45.0 * std::f64::consts::TAU;
+            let jitter = ((i * 13) % 3) as f64 * 0.2 - 0.2;
+            screen_pts.push([220.0 + 36.0 * a.cos() + jitter, 110.0 + 36.0 * a.sin() - jitter]);
+        }
+        for i in 1..=20 {
+            let t = f64::from(i) / 20.0;
+            let jitter_y = ((i * 3) % 4) as f64 * 0.15 - 0.22;
+            screen_pts.push([256.0 + t * 90.0, 110.0 + t * 25.0 + jitter_y]);
+        }
+        // Final sub-dedup nudge (< 1.5 px) to exercise trailing tip preservation without a hook.
+        let before_tip = *screen_pts.last().unwrap();
+        screen_pts.push([before_tip[0] + 0.6, before_tip[1] + 0.3]);
+
+        let world_pts = |n: &ref_editor::Node| -> Vec<[f64; 2]> {
+            n.points.iter().map(|p| [n.x + p[0], n.y + p[1]]).collect()
+        };
+
+        for mode in [DrawMode::Sketch, DrawMode::Highlighter] {
+            for zoom in [0.5, 1.0, 2.0] {
+                let mut core = markup_board(vec![]);
+                let cam = Camera { x: 15.0, y: -25.0, zoom, flip_x: false };
+                core.set_camera(cam);
+                run_markup_action(&mut core, Action::DrawMode(mode));
+                let state = Default::default();
+                let mk = |at, pressure| Pointer { pressure, ..pointer(at) };
+
+                core.dispatch(Event::PointerDown(mk(screen_pts[0], Some(0.5))), &state);
+                for &pt in &screen_pts[1..] {
+                    core.dispatch(Event::PointerMove(mk(pt, Some(0.5))), &state);
+                }
+
+                let preview = core
+                    .board()
+                    .unwrap()
+                    .get(gesture::PREVIEW_CREATE_ID)
+                    .expect("live stroke preview")
+                    .clone();
+                let preview_world = world_pts(&preview);
+                let live_draft = live::build_local(&core)
+                    .and_then(|lp| lp.draft)
+                    .expect("live peer stroke draft");
+
+                let last_screen = *screen_pts.last().unwrap();
+                core.dispatch(Event::PointerUp(mk(last_screen, Some(0.0))), &state);
+
                 let items = core.board().unwrap().items();
                 assert_eq!(items.len(), 1);
                 let committed = items[0];
-                assert_eq!(committed.stroke_width, preview.stroke_width);
-                assert_eq!(committed.stroke, preview.stroke);
-                assert_eq!(committed.opacity, preview.opacity);
-                assert_eq!(committed.pressures, preview.pressures);
-                assert!(committed.pressures.is_none());
-                assert_eq!(preview.points, [[0., 0.], [20. / zoom, 0.], [40. / zoom, 0.]]);
-                // Commit simplifies the collinear points and includes the release position.
-                assert_eq!(committed.points, [[0., 0.], [60. / zoom, 0.]]);
+                let committed_world = world_pts(committed);
+
+                // Preview at last move == committed node points, exactly.
+                assert_eq!(preview_world, committed_world, "mode={mode:?} zoom={zoom}");
+
+                // Endpoint stays at the exact release position (no tail retraction or hook).
+                let expected_end = cam.to_world(last_screen);
+                let actual_end = *committed_world.last().unwrap();
+                assert!(
+                    (actual_end[0] - expected_end[0]).hypot(actual_end[1] - expected_end[1]) < 1e-9,
+                    "mode={mode:?} zoom={zoom} end={actual_end:?} expected={expected_end:?}"
+                );
+
+                // Stroke is actually smoothed (not the raw pointer polyline).
+                let raw_world: Vec<_> = screen_pts.iter().map(|&p| cam.to_world(p)).collect();
+                assert_ne!(committed_world, raw_world, "mode={mode:?} zoom={zoom} must stay smoothed");
+
+                // Live peer draft carries the same smoothed points (modulo MAX_DRAFT_POINTS cap).
+                let live::LiveDraft::Stroke { points: peer_pts, highlighter, .. } = live_draft else {
+                    panic!("expected LiveDraft::Stroke");
+                };
+                assert_eq!(highlighter, mode == DrawMode::Highlighter);
+                if committed_world.len() <= live::MAX_DRAFT_POINTS {
+                    assert_eq!(peer_pts, committed_world);
+                } else {
+                    assert_eq!(peer_pts.first(), committed_world.first());
+                    assert_eq!(peer_pts.last(), committed_world.last());
+                }
             }
         }
     }
 
     #[test]
-    fn pen_preserves_a_subtle_stylus_taper() {
+    fn freehand_release_edge_cases_keep_preview_ink() {
+        let world_pts = |n: &ref_editor::Node| -> Vec<[f64; 2]> {
+            n.points.iter().map(|p| [n.x + p[0], n.y + p[1]]).collect()
+        };
+        let path: [[f64; 2]; 5] = [[0., 0.], [30., 12.], [60., 0.], [90., 15.], [100., 0.]];
+        #[derive(Debug, Clone, Copy)]
+        enum Case {
+            ReleaseAddsPoint,
+            ShiftMidStroke,
+            ShiftOnlyOnRelease,
+            Tap,
+            Cancel,
+            ZoomMidStroke,
+        }
+        for case in [
+            Case::ReleaseAddsPoint,
+            Case::ShiftMidStroke,
+            Case::ShiftOnlyOnRelease,
+            Case::Tap,
+            Case::Cancel,
+            Case::ZoomMidStroke,
+        ] {
+            let mut core = markup_board(vec![]);
+            core.set_camera(Camera { x: 0., y: 0., zoom: 1.0, flip_x: false });
+            run_markup_action(&mut core, Action::DrawMode(DrawMode::Pen));
+            let slot = DrawMode::Pen.slot();
+            core.tool_defaults.insert(slot.into(), tool::ToolStyleDefaults {
+                stroke_style: ref_editor::StrokeStyle::Sketchy,
+                ..tool::ToolStyleDefaults::for_slot(slot)
+            });
+            let state = Default::default();
+            let preview_of = |core: &Core| core.board().unwrap().get(gesture::PREVIEW_CREATE_ID).cloned();
+
+            core.dispatch(Event::PointerDown(pointer(path[0])), &state);
+            let dot = preview_of(&core).expect("dot preview on pointer-down");
+            let moves: &[[f64; 2]] = if matches!(case, Case::Tap) { &[] } else { &path[1..] };
+            for (i, &pt) in moves.iter().enumerate() {
+                if matches!(case, Case::ZoomMidStroke) && i == 2 {
+                    core.set_camera(Camera { x: 0., y: 0., zoom: 4.0, flip_x: false });
+                }
+                let shift = matches!(case, Case::ShiftMidStroke) && i == 2;
+                core.dispatch(Event::PointerMove(Pointer { shift, ..pointer(pt) }), &state);
+            }
+            let preview = preview_of(&core).unwrap();
+            if matches!(case, Case::Cancel) {
+                assert!(live::build_local(&core).and_then(|lp| lp.draft).is_some());
+                core.dispatch(Event::PointerCancel, &state);
+                assert!(preview_of(&core).is_none(), "{case:?}: preview cleared");
+                assert!(live::build_local(&core).and_then(|lp| lp.draft).is_none(), "{case:?}: live draft cleared");
+                assert!(core.board().unwrap().items().is_empty());
+                continue;
+            }
+            let release = match case {
+                Case::ReleaseAddsPoint => [100., 20.],
+                Case::Tap => path[0],
+                _ => *moves.last().unwrap(),
+            };
+            let shift = matches!(case, Case::ShiftOnlyOnRelease);
+            let cam_at_release = core.camera;
+            core.dispatch(Event::PointerUp(Pointer { shift, ..pointer(release) }), &state);
+            let items = core.board().unwrap().items();
+            assert_eq!(items.len(), 1, "{case:?}");
+            let committed = items[0];
+            let shown = world_pts(&preview);
+            let kept = world_pts(committed);
+            assert_eq!(committed.stroke_width, preview.stroke_width, "{case:?}: width fixed at pointer-down");
+            assert_eq!(markup::stroke_seed(committed), markup::stroke_seed(&preview), "{case:?}: same Sketchy seed");
+            assert!(!committed.id.is_empty() && committed.id != gesture::PREVIEW_CREATE_ID);
+            match case {
+                Case::ReleaseAddsPoint => {
+                    assert_eq!(&kept[..shown.len()], shown.as_slice(), "shown ink unchanged");
+                    assert_eq!(kept[shown.len()..], [release]);
+                }
+                Case::ShiftMidStroke => {
+                    assert_eq!(shown, [path[0], path[4]]);
+                    assert_eq!(kept, shown);
+                }
+                Case::Tap => {
+                    assert_eq!(preview.points, dot.points);
+                    assert_eq!(kept, shown);
+                }
+                Case::ShiftOnlyOnRelease | Case::ZoomMidStroke => {
+                    assert!(shown.len() > 2, "{case:?}: freehand, not a line");
+                    assert_eq!(kept, shown, "{case:?}");
+                }
+                Case::Cancel => unreachable!(),
+            }
+            if matches!(case, Case::ZoomMidStroke) {
+                assert_eq!(cam_at_release.zoom, 4.0);
+            }
+        }
+    }
+
+    #[test]
+    fn ink_pen_preserves_a_subtle_stylus_taper() {
         let mut core = markup_board(vec![]);
         run_markup_action(&mut core, Action::DrawMode(DrawMode::Pen));
         let state = Default::default();
@@ -5306,7 +6654,10 @@ mod tests {
         let path = items[0];
         let pressures = path.pressures.as_ref().unwrap();
         assert_eq!(pressures.len(), path.points.len());
-        assert_eq!((pressures.first(), pressures.last()), (Some(&64), Some(&179)));
+        let expected: Vec<_> = (0..=30)
+            .map(|i| ((0.25 + 0.45 * i as f32 / 30.0) * 255.0).round() as u8)
+            .collect();
+        assert_eq!(*pressures, expected);
     }
 
     #[test]
@@ -5527,6 +6878,163 @@ mod tests {
             run_markup_action(&mut core, Action::Undo);
             assert_eq!(core.board().unwrap().items(), original.iter().collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn note_side_handle_drag_rewraps_at_the_same_font_and_undoes_in_one_step() {
+        let mut note = crate::tool::place(crate::tool::Tool::Note, [300., 300.], 1., 0).unwrap();
+        note.id = "n".into();
+        note.font_size = 36.;
+        let mut core = markup_board(vec![note]);
+        let original = core.board().unwrap().get("n").unwrap().clone();
+        let (x, y, w, h) = (original.x, original.y, original.width, original.height);
+        drag(&mut core, &[[x + w / 2., y + h / 2.]]);
+        assert_eq!(core.selection(), ["n".to_string()]);
+        drag(&mut core, &[[x + w, y + h / 2.], [x + w + 80., y + h / 2.], [x + w + 140., y + h / 2.]]);
+        let next = core.board().unwrap().get("n").unwrap().clone();
+        assert_eq!((next.x, next.y, next.width), (x, y, w + 140.));
+        assert_eq!((next.font_size, next.text_scale), (original.font_size, original.text_scale));
+        run_markup_action(&mut core, Action::Undo);
+        assert_eq!(core.board().unwrap().get("n").unwrap(), &original);
+        assert!(!core.board().unwrap().can_undo());
+    }
+
+    #[test]
+    fn toggle_grid_hides_then_restores_dots_and_parent_items_groups_the_selection() {
+        let mut core = Core::new(Box::new(library::tests::Memory::default()), 1);
+        let a = library::item("a", ref_editor::Kind::Note, 0., 0.);
+        let b = library::item("b", ref_editor::Kind::Note, 300., 0.);
+        core.dispatch(Event::Open(doc::Board::from_items("G", vec![a, b], 1).unwrap()), &Default::default());
+        let st = core.ui_state(false, false);
+        assert_eq!(core.canvas_style().grid_style, Some(1));
+        core.dispatch(Event::Run(Action::ToggleGrid), &st);
+        assert_eq!(core.canvas_style().grid_style, None);
+        core.dispatch(Event::Run(Action::ToggleGrid), &st);
+        assert_eq!(core.canvas_style().grid_style, Some(1));
+        core.dispatch(Event::Set("grid".into(), settings::Value::Text("lines".into())), &st);
+        core.dispatch(Event::Run(Action::ToggleGrid), &st);
+        assert_eq!(core.canvas_style().grid_style, None);
+        core.dispatch(Event::Run(Action::ToggleGrid), &st);
+        assert_eq!(core.canvas_style().grid_style, Some(2), "lines is remembered");
+
+        core.selection = vec!["a".into(), "b".into()];
+        let st = core.ui_state(false, false);
+        core.dispatch(Event::Run(Action::ParentItems), &st);
+        let board = core.board().unwrap();
+        let (ga, gb) = (board.get("a").unwrap().group.clone(), board.get("b").unwrap().group.clone());
+        assert!(ga.is_some() && ga == gb);
+    }
+
+    #[test]
+    fn note_side_handle_drag_snaps_its_wrap_box_to_the_grid() {
+        let mut note = crate::tool::place(crate::tool::Tool::Note, [301., 307.], 1., 0).unwrap();
+        note.id = "n".into();
+        note.text = "Add your thoughts and a few more words to wrap".into();
+        text::fit(&mut note);
+        let mut core = markup_board(vec![note]);
+        core.dispatch(Event::Set("snap".into(), settings::Value::Bool(true)), &Default::default());
+        let o = core.board().unwrap().get("n").unwrap().clone();
+        drag(&mut core, &[[o.x + o.width / 2., o.y + o.height / 2.]]);
+        let before = core.board().unwrap().get("n").unwrap().clone();
+        let (x, y, w, h) = (before.x, before.y, before.width, before.height);
+        drag(&mut core, &[[x, y + h / 2.], [x - 30., y + h / 2.], [x - 61., y + h / 2.]]);
+        let next = core.board().unwrap().get("n").unwrap().clone();
+        let on_grid = |v: f64| ((v / 24.).round() * 24. - v).abs() < 1e-6;
+        assert!(on_grid(next.x) && on_grid(next.width), "x {} and width {} snap together", next.x, next.width);
+        assert!(on_grid(next.x + next.width), "the right edge lands on the grid, not off it");
+        assert!(next.width > w && next.text_box.unwrap()[0] * next.text_scale - next.width < 1e-6);
+
+        // A corner re-wraps like a side: the font size stays and the wrap box takes the snap.
+        let (x, y, w, h) = (next.x, next.y, next.width, next.height);
+        drag(&mut core, &[[x + w, y + h], [x + w - 40., y + h - 20.], [x + w * 0.4, y + h * 0.4]]);
+        let corner = core.board().unwrap().get("n").unwrap().clone();
+        assert_eq!(corner.text_scale, next.text_scale, "a corner drag keeps the font size");
+        assert!(corner.width < w && on_grid(corner.width), "width {} snaps", corner.width);
+        assert!((corner.text_box.unwrap()[0] * corner.text_scale - corner.width).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_refused_commit_drops_the_drag_preview() {
+        let mut rect = crate::tool::place(crate::tool::Tool::Rectangle, [100., 100.], 1., 0).unwrap();
+        rect.id = "r".into();
+        let mut core = markup_board(vec![rect]);
+        let mut bad = core.board().unwrap().get("r").unwrap().clone();
+        bad.width = 1e9;
+        core.board.as_mut().unwrap().preview(vec![bad.clone()]);
+        let effects = core.commit_board(Command::Put { items: vec![bad] });
+        assert!(matches!(&effects[0], Effect::Error(_)), "{effects:?}");
+        assert!(effects.iter().any(|e| matches!(e, Effect::Items { changed, .. } if changed == &["r".to_string()])));
+        assert!(!core.board().unwrap().has_preview());
+        assert_eq!(core.board().unwrap().get("r").unwrap().width, core.board().unwrap().committed("r").unwrap().width);
+    }
+
+    #[test]
+    fn side_handle_rewrap_of_an_auto_height_note_reaches_peers_live() {
+        // Pasted text (no wrap box) and an imported PureRef note (auto height) re-wrap to a zero-height box.
+        for text_box in [None, Some([180., 0.])] {
+            let mut note = crate::tool::place(crate::tool::Tool::Note, [300., 300.], 1., 0).unwrap();
+            note.id = "n".into();
+            note.text = "Add your thoughts and a few more words to wrap".into();
+            note.text_box = text_box;
+            text::fit(&mut note);
+            let mut core = markup_board(vec![note]);
+            let o = core.board().unwrap().get("n").unwrap().clone();
+            drag(&mut core, &[[o.x + o.width / 2., o.y + o.height / 2.]]);
+            let (right, mid) = (o.x + o.width, o.y + o.height / 2.);
+            let state = core.ui_state(false, false);
+            core.dispatch(Event::PointerDown(pointer([right, mid])), &state);
+            let state = core.ui_state(false, false);
+            core.dispatch(Event::PointerMove(pointer([right + 90., mid])), &state);
+            let local = live::build_local(&core).expect("a resize preview is shared");
+            let peer = live::decode(&live::encode(&local)).expect("the peer accepts the preview");
+            let Some(live::LivePreview::Items(patches)) = peer.preview else { panic!("{text_box:?}: {:?}", peer.preview) };
+            let tb = patches[0].text_box.flatten().expect("the new wrap box is sent");
+            assert_eq!(tb[1], text_box.map_or(0., |b| b[1]), "{text_box:?}");
+        }
+    }
+
+    #[test]
+    fn properties_size_fields_follow_the_side_handle_rule_in_one_undo_step() {
+        let mut note = crate::tool::place(crate::tool::Tool::Note, [300., 300.], 1., 0).unwrap();
+        note.id = "note".into();
+        note.text = "Add your thoughts and a few more words to wrap".into();
+        let mut locked = item("img", Kind::Image, 0., 600.);
+        locked.free_ratio = false;
+        let mut free = item("free", Kind::Image, 0., 900.);
+        free.free_ratio = true;
+        let items = vec![note, locked, item("sticker", Kind::Sticker, 600., 0.), free];
+        let field = |core: &mut Core, id: &str, key: &str, v: &str| {
+            core.selection = vec![id.to_string()];
+            let event = Event::Ui(ui::Panel::Properties, format!("properties:{key}"), ui::Value::Text(v.into()));
+            core.dispatch(event, &Default::default());
+        };
+        // (id, field, value, expected width, expected height); None = keeps the original value.
+        // Image W with the ratio locked or free is covered in panels::properties tests.
+        let cases: [(&str, &str, &str, Option<f64>, Option<f64>); 4] = [
+            ("img", "height", "50", Some(100.), Some(50.)),
+            ("sticker", "width", "400", Some(400.), None),
+            ("sticker", "height", "300", None, Some(300.)),
+            ("note", "height", "900", None, Some(900.)),
+        ];
+        for (id, key, v, w, h) in cases {
+            let mut core = markup_board(items.clone());
+            let before = core.board().unwrap().get(id).unwrap().clone();
+            field(&mut core, id, key, v);
+            let after = core.board().unwrap().get(id).unwrap().clone();
+            let size = (w.unwrap_or(before.width), h.unwrap_or(before.height));
+            assert_eq!((after.x, after.y, after.width, after.height), (before.x, before.y, size.0, size.1), "{id} {key}");
+            run_markup_action(&mut core, Action::Undo);
+            assert_eq!(core.board().unwrap().get(id).unwrap(), &before, "{id} {key} undo");
+            assert!(!core.board().unwrap().can_undo(), "{id} {key} one step");
+        }
+        // A note's width re-wraps its text at the same font size.
+        let mut core = markup_board(items);
+        let before = core.board().unwrap().get("note").unwrap().clone();
+        field(&mut core, "note", "width", &(before.width * 3.).to_string());
+        let after = core.board().unwrap().get("note").unwrap().clone();
+        assert_eq!((after.x, after.y, after.width), (before.x, before.y, before.width * 3.));
+        assert_eq!((after.font_size, after.text_scale), (before.font_size, before.text_scale));
+        assert!(after.height <= before.height, "wider note takes no more lines");
     }
 
     #[test]
@@ -5885,6 +7393,34 @@ mod tests {
     }
 
     #[test]
+    fn ungrouped_multi_selection_handles_scale_uniformly_as_one_undo_step() {
+        let mut a = item("a", Kind::Rectangle, 100., 100.);
+        let mut b = item("b", Kind::Note, 300., 160.);
+        (a.width, a.height, b.width, b.height) = (100., 80., 100., 80.);
+        let mut core = markup_board(vec![a, b]);
+        core.selection = vec!["a".into(), "b".into()];
+        let original: Vec<_> = core.board().unwrap().items().into_iter().cloned().collect();
+        let boxes = |core: &Core| -> Vec<[f64; 4]> {
+            ["a", "b"].iter().map(|id| {
+                let n = core.board().unwrap().get(id).unwrap();
+                [n.x, n.y, n.width, n.height]
+            }).collect()
+        };
+        // Union is [100, 100, 300, 140]. Right side handle +300: left edge fixed, centred on y = 170.
+        assert_eq!(core.canvas_cursor(Some([400., 170.]), false), select::CanvasCursor::Resize(0.));
+        drag(&mut core, &[[400., 170.], [550., 170.], [700., 170.]]);
+        assert_eq!(boxes(&core), [[100., 30., 200., 160.], [500., 150., 200., 160.]]);
+        assert_eq!(core.selection(), ["a", "b"]);
+        run_markup_action(&mut core, Action::Undo);
+        assert_eq!(core.board().unwrap().items().into_iter().cloned().collect::<Vec<_>>(), original);
+        // Bottom-right corner: top-left corner fixed, scale follows the larger axis.
+        drag(&mut core, &[[400., 240.], [700., 380.]]);
+        assert_eq!(boxes(&core), [[100., 100., 200., 160.], [500., 220., 200., 160.]]);
+        run_markup_action(&mut core, Action::Undo);
+        assert_eq!(core.board().unwrap().items().into_iter().cloned().collect::<Vec<_>>(), original);
+    }
+
+    #[test]
     fn group_transform_includes_hidden_members() {
         let mut core = group_transform_board();
         let mut hidden = item("hidden", Kind::Rectangle, 500., 200.);
@@ -5907,7 +7443,195 @@ mod tests {
     }
 
     #[test]
-    fn draw_path_one_undo() {
+    fn mixed_multi_selection_scales_hidden_group_members_and_honours_their_locks() {
+        for locked in [false, true] {
+            let mut core = group_transform_board();
+            let mut hidden = item("hidden", Kind::Rectangle, 500., 200.);
+            (hidden.group, hidden.hidden, hidden.locked) = (core.board().unwrap().get("a").unwrap().group.clone(), true, locked);
+            let mut x = item("x", Kind::Rectangle, 450., 100.);
+            (x.width, x.height) = (50., 50.);
+            core.commit_board(Command::Put { items: vec![hidden.clone(), x] });
+            core.selection = vec!["a".into(), "b".into(), "x".into()];
+            // Union [100, 100]-[500, 240]; the bottom-right corner doubles it.
+            assert_eq!(core.multi_selection_handles().is_empty(), locked, "locked hidden member: no handles");
+            drag(&mut core, &[[500., 240.], [900., 380.]]);
+            let scaled = core.board().unwrap().get("hidden").unwrap();
+            let want = if locked { (500., 200., 200., 100.) } else { (900., 300., 400., 200.) };
+            assert_eq!((scaled.x, scaled.y, scaled.width, scaled.height), want, "locked {locked}");
+            let x = core.board().unwrap().get("x").unwrap();
+            assert_eq!(x.width, if locked { 50. } else { 100. });
+        }
+    }
+
+    #[test]
+    fn multi_selection_handles_only_where_they_work() {
+        let rect = |id: &str, x: f64, w: f64| {
+            let mut n = item(id, Kind::Rectangle, x, 100.);
+            (n.width, n.height) = (w, w);
+            n
+        };
+        let connector = |id: &str| {
+            let mut c = item(id, Kind::Connector, 120., 300.);
+            (c.width, c.height, c.points, c.stroke_width) = (200., 1., vec![[0., 0.], [200., 0.]], 2.);
+            (c.start_binding, c.end_binding) = (Some("s1".into()), Some("s2".into()));
+            c
+        };
+        let mut locked = rect("l", 400., 100.);
+        locked.locked = true;
+        let core_with = |sel: &[&str]| {
+            let mut core = markup_board(vec![
+                rect("s1", 100., 100.), rect("s2", 400., 100.), rect("t1", 700., 3.), rect("t2", 704., 3.),
+                locked.clone(), connector("c1"), connector("c2"),
+            ]);
+            core.selection = sel.iter().map(|id| id.to_string()).collect();
+            core
+        };
+        assert_eq!(core_with(&["s1", "s2"]).multi_selection_handles().len(), 8);
+        for (sel, why) in [
+            (&["s1", "l"][..], "a locked member"),
+            (&["t1", "t2"][..], "too small on screen"),
+            (&["c1", "c2"][..], "only connectors bound outside the selection"),
+        ] {
+            assert!(core_with(sel).multi_selection_handles().is_empty(), "{why}");
+        }
+        // A bound connector selected with a shape keeps its geometry: it follows its binding.
+        let mut core = core_with(&["s2", "c1"]);
+        let before = core.board().unwrap().get("c1").unwrap().clone();
+        assert_eq!(core.multi_selection_handles().len(), 8, "the frame is the shape's");
+        // Outline and handles describe the exact same rectangle (surrounding only `s2`, not `c1`).
+        let (ov_rect, handles) = core.multi_selection_overlay().unwrap();
+        assert_eq!(core.multi_selection_box(), Some(ov_rect));
+        assert_eq!(ov_rect, [400., 100., 100., 100.]);
+        for [hx, hy] in handles {
+            assert!(
+                (hx >= ov_rect[0] - 0.5 && hx <= ov_rect[0] + ov_rect[2] + 0.5)
+                    && (hy >= ov_rect[1] - 0.5 && hy <= ov_rect[1] + ov_rect[3] + 0.5),
+                "handle [{hx}, {hy}] must lie on outline {ov_rect:?}",
+            );
+        }
+        drag(&mut core, &[[500., 200.], [600., 300.]]);
+        assert_eq!(core.board().unwrap().get("s2").unwrap().width, 200.);
+        assert_eq!(core.board().unwrap().get("c1").unwrap().stroke_width, before.stroke_width);
+
+        // Visible locked bound connector + unlocked shape must keep lock protection (no handles, no resize).
+        let mut locked_conn = connector("lc");
+        locked_conn.locked = true;
+        let mut core = markup_board(vec![rect("s1", 100., 100.), rect("s2", 400., 100.), locked_conn]);
+        core.selection = vec!["s2".into(), "lc".into()];
+        assert!(core.multi_selection_handles().is_empty(), "visible locked connector locks handles");
+        assert_eq!(core.canvas_cursor(Some([500., 200.]), false), select::CanvasCursor::Default);
+        drag(&mut core, &[[500., 200.], [600., 300.]]);
+        assert_eq!(core.board().unwrap().get("s2").unwrap().width, 100., "locked connector blocks scaling");
+
+        // Hidden bound connector whose endpoints are both outside its group stays unscaled.
+        let mut core = group_transform_board();
+        let ext1 = rect("ext1", 800., 100.);
+        let ext2 = rect("ext2", 1100., 100.);
+        let mut hidden_conn = item("hc", Kind::Connector, 900., 150.);
+        (hidden_conn.width, hidden_conn.height, hidden_conn.points, hidden_conn.stroke_width) =
+            (200., 1., vec![[0., 0.], [200., 0.]], 3.);
+        (hidden_conn.start_binding, hidden_conn.end_binding) = (Some("ext1".into()), Some("ext2".into()));
+        hidden_conn.group = core.board().unwrap().get("a").unwrap().group.clone();
+        hidden_conn.hidden = true;
+        let loose = rect("loose", 450., 50.);
+        core.commit_board(Command::Put { items: vec![ext1, ext2, hidden_conn.clone(), loose] });
+        core.selection = vec!["a".into(), "b".into(), "loose".into()];
+        drag(&mut core, &[[500., 240.], [900., 380.]]);
+        let after_hc = core.board().unwrap().get("hc").unwrap();
+        assert_eq!(after_hc, &hidden_conn, "hidden externally bound connector must not scale");
+    }
+
+    #[test]
+    fn mixed_selection_with_keep_screen_size_note_clamps_stored_text_scale_at_non_unit_zoom() {
+        for zoom in [2.0, 3.0] {
+            let mut shape = item("s", Kind::Rectangle, 100., 100.);
+            (shape.width, shape.height) = (100., 100.);
+            let mut note = item("n", Kind::Note, 260., 100.);
+            (note.width, note.height, note.keep_screen_size, note.text_scale, note.stroke_width) =
+                (200., 100., true, 600_000., 3_000.);
+            note.text = "A".into();
+            let mut core = markup_board(vec![shape, note]);
+            core.set_camera(Camera { x: 0., y: 0., zoom, flip_x: false });
+            core.selection = vec!["s".into(), "n".into()];
+
+            // Grab bottom-right handle of the multi-selection and drag to double its width (2x).
+            let (rect, _) = core.multi_selection_overlay().unwrap();
+            let from = [f64::from(rect[0] + rect[2]), f64::from(rect[1] + rect[3])];
+            let to = [f64::from(rect[0] + rect[2] * 2.), f64::from(rect[1] + rect[3] * 2.)];
+            let ptr = |at: [f64; 2]| gesture::Pointer { held: None,
+                at, button: gesture::Button::Left, shift: false, alt: false, cmd: false, ctrl: false,
+                clicks: 1, space: false, pressure: None,
+            };
+            let st = core.ui_state(false, false);
+            let mut fx = core.dispatch(Event::PointerDown(ptr(from)), &st);
+            let st = core.ui_state(false, false);
+            fx.extend(core.dispatch(Event::PointerMove(ptr(to)), &st));
+            let st = core.ui_state(false, false);
+            fx.extend(core.dispatch(Event::PointerUp(ptr(to)), &st));
+
+            assert!(
+                !fx.iter().any(|e| matches!(e, Effect::Error(_))),
+                "zoom {zoom}: commit must not be rejected with Invalid text scale: {fx:?}",
+            );
+            let n = core.board().unwrap().get("n").unwrap();
+            let s = core.board().unwrap().get("s").unwrap();
+            assert!(n.text_scale <= 1e6, "zoom {zoom}: stored text_scale {} <= 1e6", n.text_scale);
+            assert!(n.text_scale > 999_000., "zoom {zoom}: scaled up to stored limit ({})", n.text_scale);
+            assert!(n.stroke_width <= 4096., "zoom {zoom}: stored stroke_width {} <= 4096", n.stroke_width);
+            assert!((s.width - 100. * (1e6 / 600_000.)).abs() < 1e-3, "zoom {zoom}: shape scaled by same clamped factor");
+        }
+    }
+
+    #[test]
+    fn multi_selection_overlay_follows_remote_preview_and_reuses_frame_for_draw_and_cursor() {
+        // 1. Frame reuse across drawing + cursor lookup for a large loose selection (linear, cached).
+        let items: Vec<_> = (0..1_000)
+            .map(|i| {
+                let mut n = item(&format!("n{i}"), Kind::Rectangle, (i % 50) as f64 * 20., (i / 50) as f64 * 20.);
+                (n.width, n.height) = (10., 10.);
+                n
+            })
+            .collect();
+        let ids: Vec<String> = items.iter().map(|n| n.id.clone()).collect();
+        let mut core = markup_board(items);
+        core.selection = ids;
+        let before = core.multi_frame_recomputes();
+        let (rect, handles) = core.multi_selection_overlay().unwrap();
+        assert_eq!(core.multi_selection_box(), Some(rect));
+        assert_eq!(core.multi_selection_handles(), handles);
+        let corner = [f64::from(rect[0] + rect[2]), f64::from(rect[1] + rect[3])];
+        assert!(matches!(core.canvas_cursor(Some(corner), false), select::CanvasCursor::Resize(_)));
+        assert_eq!(core.multi_frame_recomputes(), before + 1, "one computation shared by draw and cursor");
+
+        // 2. Peer live move updates both the outline and handles together from rendered items.
+        let mut a = item("a", Kind::Rectangle, 100., 100.);
+        let mut b = item("b", Kind::Rectangle, 300., 100.);
+        (a.width, a.height, b.width, b.height) = (100., 80., 100., 80.);
+        let mut core = access::tests::core(1);
+        core.dispatch(Event::Open(doc::Board::from_items("Live", vec![a, b], 1).unwrap()), &Default::default());
+        core.dispatch(Event::Viewport([0., 0., 1280., 800.]), &Default::default());
+        core.board_id = Some("b-live".into());
+        access::fixture_owner(&mut core, "b-live", &[]).unwrap();
+        core.selection = vec!["a".into(), "b".into()];
+        let session = core.sync.sessions.entry("b-live".into()).or_default();
+        session.remote_previews.insert(
+            "b".into(),
+            live::ResolvedItemPreview::Move {
+                first_id: "b".into(),
+                base_first: [300., 100.],
+                delta: [200., 0.],
+            },
+        );
+        let (live_rect, live_handles) = core.multi_selection_overlay().unwrap();
+        assert_eq!(live_rect, [100., 100., 500., 80.], "outline follows peer live move");
+        assert!(
+            live_handles.iter().any(|&[hx, hy]| (hx - 600.).abs() < 0.5 && (hy - 140.).abs() < 0.5),
+            "right-middle handle follows peer live move: {live_handles:?}",
+        );
+    }
+
+    #[test]
+    fn ink_draw_path_one_undo() {
         let mut core = Core::new(Box::new(MemoryStore::default()), 1);
         let board = doc::Board::from_items("Board", vec![], 1).unwrap();
         core.dispatch(Event::Open(board), &Default::default());
@@ -5917,8 +7641,9 @@ mod tests {
         let items = core.board().unwrap().items();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, ref_editor::Kind::Path);
-        assert!(items[0].points.len() >= 4);
-        assert!(items[0].pressures.is_none());
+        assert_eq!(items[0].points.len(), 4);
+        assert!(items[0].ink.is_some());
+        assert_eq!(items[0].pressures.as_ref().unwrap().len(), 4);
         let state = core.ui_state(false, false);
         core.dispatch(Event::Run(action::Action::Undo), &state);
         assert!(core.board().unwrap().items().is_empty());
@@ -6002,7 +7727,7 @@ mod tests {
     }
 
     #[test]
-    fn draw_and_connector_preview_z_zoom_and_follow_all_transforms() {
+    fn ink_and_connector_preview_z_zoom_and_follow_all_transforms() {
         let mut core = Core::new(Box::new(MemoryStore::default()), 1);
         let mut a = item("a", ref_editor::Kind::Rectangle, 0., 0.);
         a.z = 10.;
@@ -6018,11 +7743,9 @@ mod tests {
         core.dispatch(Event::Run(action::Action::Tool(crate::tool::Tool::Draw)), &state);
         core.dispatch(Event::PointerDown(pointer([100., 100.])), &Default::default());
         core.dispatch(Event::PointerMove(pointer([160., 140.])), &Default::default());
-        let preview = core.board().unwrap().get(gesture::PREVIEW_CREATE_ID).expect("live draw preview");
-        assert_eq!(preview.kind, ref_editor::Kind::Path);
+        let preview = core.live_ink().expect("live ink");
         assert_eq!(preview.stroke, "#e06c75");
-        assert_eq!(preview.z, 13.);
-        assert!((preview.stroke_width - 3.).abs() < 1e-6);
+        assert!((preview.width - 3.).abs() < 1e-6);
         core.dispatch(Event::PointerUp(pointer([200., 180.])), &Default::default());
         assert!(core.board().unwrap().get(gesture::PREVIEW_CREATE_ID).is_none());
         let stroke = core.board().unwrap().items().into_iter().find(|n| n.kind == ref_editor::Kind::Path).unwrap();
@@ -6432,11 +8155,15 @@ mod tests {
         core.dispatch(Event::Open(board), &Default::default());
         let state = core.ui_state(false, false);
 
-        // Keymap alignments: Cmd+O / Cmd+L open file, Shift+Cmd+B opens library, Shift+? opens shortcuts.
+        // Keymap alignments: Cmd+O optimizes canvas, Cmd+L opens file, Shift+Cmd+B toggles Always on bottom, Alt+Cmd+B opens library, Shift+? opens shortcuts.
         let mk = |key: &str, cmd: bool, shift: bool| keys::Chord { key: key.into(), cmd, ctrl: false, alt: false, shift };
-        assert_eq!(keys::resolve(&mk("o", cfg!(target_os = "macos"), false), &state), Some(Action::ImportFile));
+        assert_eq!(keys::resolve(&mk("o", cfg!(target_os = "macos"), false), &state), Some(Action::OptimizeCanvas));
         assert_eq!(keys::resolve(&mk("l", cfg!(target_os = "macos"), false), &state), Some(Action::ImportFile));
-        assert_eq!(keys::resolve(&mk("b", cfg!(target_os = "macos"), true), &state), Some(Action::OpenLibrary));
+        assert_eq!(keys::resolve(&mk("b", cfg!(target_os = "macos"), true), &state), Some(Action::AlwaysOnBottom));
+        assert_eq!(
+            keys::resolve(&keys::Chord { key: "b".into(), cmd: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), alt: true, shift: false }, &state),
+            Some(Action::OpenLibrary),
+        );
         assert_eq!(keys::resolve(&mk("?", false, true), &state), Some(Action::OpenShortcuts));
         assert_eq!(keys::resolve(&mk("/", false, true), &state), Some(Action::OpenShortcuts));
 
@@ -6447,11 +8174,13 @@ mod tests {
         core.dispatch(Event::Run(Action::Nudge(1, 0)), &state);
         assert_eq!(core.board().unwrap().get("r1").unwrap().x, 51.);
 
-        // Double-clicking a video opens the media player.
+        // Double-clicking a video opens the media player (on the release: a press that drags moves it).
         let mut dbl = pointer([150., 150.]);
         dbl.clicks = 2;
         let state = core.ui_state(false, false);
-        core.dispatch(Event::PointerDown(dbl), &state);
+        core.dispatch(Event::PointerDown(dbl.clone()), &state);
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::PointerUp(dbl), &state);
         assert_eq!(core.media.active.as_deref(), Some("v1"));
 
         // TextKey handles Escape and Cmd+Enter to end inline text editing without hijacking other keys.
@@ -6623,7 +8352,7 @@ mod tests {
         // Action, shortcut, Insert menu, and empty-canvas context menu all emit Effect::CaptureRegion.
         let state = core.ui_state(false, false);
         assert_eq!(core.dispatch(Event::Run(Action::CaptureRegion), &state), vec![Effect::CaptureRegion]);
-        let chord = keys::parse_for("shift+mod+a", core.platform).unwrap();
+        let chord = keys::parse_for("shift+mod+x", core.platform).unwrap();
         assert_eq!(core.dispatch(Event::Key(chord), &state), vec![Effect::CaptureRegion]);
         let fx_menu = core.dispatch(Event::Ui(ui::Panel::MainMenu, "menu:insert:capture".into(), ui::Value::Click), &state);
         assert!(fx_menu.contains(&Effect::CaptureRegion), "{fx_menu:?}");
@@ -6782,14 +8511,15 @@ mod tests {
         assert_eq!(core.board().unwrap().get("img").unwrap().crop, Some([0.25, 0.25, 0.5, 0.5]));
         assert!(!core.board().unwrap().can_undo());
 
-        // 4. Alt+drag outside crop mode on a rotated cropped image pans in 1 undo step without moving the frame.
+        // 4. Held-V drag (PureRef pan cropping) outside crop mode on a rotated cropped image pans in 1 undo
+        // step without moving the frame.
         let mut rot = core.board().unwrap().get("img").unwrap().clone();
         rot.rotation = 90.0;
         core.commit_board(Command::Put { items: vec![rot] });
         let mut down = pointer([200., 150.]);
-        down.alt = true;
+        down.held = Some('v');
         let mut moved = pointer([200., 190.]); // +40 world Y = +40 local X at 90 deg CW
-        moved.alt = true;
+        moved.held = Some('v');
         core.dispatch(Event::PointerDown(down), &state);
         core.dispatch(Event::PointerMove(moved), &state);
         core.dispatch(Event::PointerUp(moved), &state);
@@ -6943,6 +8673,331 @@ mod tests {
             assert_eq!(b.get("line").unwrap().stroke_width, 14.0);
             assert_eq!(b.get("img").unwrap().stroke_width, 0.0);
         }
+    }
+
+    fn text_core() -> Core {
+        let mut core = Core::new(Box::new(MemoryStore::default()), 1);
+        core.dispatch(Event::Open(doc::Board::from_items("Board", vec![], 1).unwrap()), &Default::default());
+        core.dispatch(Event::Viewport([0., 0., 800., 600.]), &Default::default());
+        core
+    }
+
+    fn new_text(core: &mut Core) -> (String, Vec<Effect>) {
+        let state = core.ui_state(false, false);
+        let fx = core.dispatch(Event::Run(Action::NewText), &state);
+        let id = fx.iter().find_map(|e| if let Effect::BeginEdit(id) = e { Some(id.clone()) } else { None })
+            .expect("NewText begins an edit");
+        core.dispatch(Event::TextStart, &state);
+        (id, fx)
+    }
+
+    #[test]
+    fn new_text_shortcuts_split_from_new_tab() {
+        let state = action::State::default();
+        let resolve = |spec: &str| keys::resolve_for(&keys::parse_for(spec, Platform::Mac).unwrap(), &state, Platform::Mac);
+        assert_eq!(resolve("mod+n"), Some(Action::NewText));
+        assert_eq!(resolve("shift+mod+n"), Some(Action::NewTab));
+        assert_eq!(resolve("mod+k"), Some(Action::NewBoard));
+        assert_eq!(resolve("shift+alt+mod+n"), Some(Action::NewWindow));
+        assert_eq!(resolve("mod+t"), Some(Action::TransparentToMouse));
+    }
+
+    #[test]
+    fn new_text_lands_at_the_pointer_or_the_view_centre_and_starts_empty() {
+        let mut core = text_core();
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::PointerMove(pointer([300., 200.])), &state);
+        let (id, _) = new_text(&mut core);
+        let at = core.camera.to_world([300., 200.]);
+        let node = core.board().unwrap().get(&id).unwrap().clone();
+        assert_eq!((node.x, node.y), (at[0], at[1]));
+        assert!(node.text.is_empty());
+        assert_eq!(core.selection, vec![id]);
+
+        // Pointer off the canvas: the view centre.
+        let mut core = text_core();
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::PointerMove(pointer([2000., 200.])), &state);
+        let (id, _) = new_text(&mut core);
+        let at = core.camera.to_world([400., 300.]);
+        let node = core.board().unwrap().get(&id).unwrap().clone();
+        assert_eq!((node.x, node.y), (at[0], at[1]));
+    }
+
+    #[test]
+    fn empty_new_text_vanishes_on_edit_end_with_no_history() {
+        for end in ["esc", "click-away"] {
+            let mut core = text_core();
+            let (id, _) = new_text(&mut core);
+            let state = core.ui_state(false, true);
+            // Whitespace counts as empty.
+            core.dispatch(Event::Text(id.clone(), "  \n ".into()), &state);
+            let fx = if end == "esc" {
+                core.dispatch(Event::TextEnd, &state)
+            } else {
+                core.dispatch(Event::PointerDown(pointer([700., 500.])), &state)
+            };
+            assert!(fx.iter().any(|e| matches!(e, Effect::Items { deleted, .. } if deleted == &vec![id.clone()])), "{end}: {fx:?}");
+            assert!(core.board().unwrap().get(&id).is_none(), "{end}");
+            assert!(core.board().unwrap().items().is_empty(), "{end}");
+            assert!(!core.board().unwrap().can_undo(), "{end}");
+            assert!(!core.board().unwrap().can_redo(), "{end}");
+        }
+    }
+
+    #[test]
+    fn new_text_commits_on_first_character_and_coalesces_typing_into_one_undo_step() {
+        let mut core = text_core();
+        let (id, _) = new_text(&mut core);
+        let state = core.ui_state(false, true);
+        let before = core.board().unwrap().commit_rev();
+        core.dispatch(Event::Text(id.clone(), "  ".into()), &state);
+        assert_eq!(core.board().unwrap().commit_rev(), before);
+        core.dispatch(Event::Text(id.clone(), "h".into()), &state);
+        let board = core.board().unwrap();
+        assert_eq!(board.commit_rev(), before + 1);
+        assert_eq!(board.committed(&id).unwrap().text, "h");
+        assert!(board.can_undo());
+        assert!(!core.is_draft(&id));
+        core.dispatch(Event::Text(id.clone(), "hello".into()), &state);
+        let typed = core.board().unwrap().commit_rev();
+        core.dispatch(Event::TextEnd, &state);
+        assert_eq!(core.board().unwrap().commit_rev(), typed);
+        assert_eq!(core.board().unwrap().get(&id).unwrap().text, "hello");
+        core.dispatch(Event::Run(Action::Undo), &core.ui_state(false, false));
+        assert!(core.board().unwrap().items().is_empty());
+        assert!(!core.board().unwrap().can_undo());
+    }
+
+    #[test]
+    fn new_text_after_reopening_with_the_same_seed_does_not_reuse_an_existing_id() {
+        let mut core = text_core();
+        let (first, _) = new_text(&mut core);
+        let editing = core.ui_state(false, true);
+        core.dispatch(Event::Text(first.clone(), "first".into()), &editing);
+        let snapshot = core.board().unwrap().snapshot().unwrap();
+
+        let mut reopened = text_core();
+        let board = Board::from_snapshot(&snapshot, reopened.seed).unwrap();
+        reopened.dispatch(Event::Open(board), &Default::default());
+        let (second, _) = new_text(&mut reopened);
+        assert_ne!(first, second);
+        let editing = reopened.ui_state(false, true);
+        reopened.dispatch(Event::Text(second.clone(), "second".into()), &editing);
+        let board = reopened.board().unwrap();
+        assert_eq!(board.committed(&first).unwrap().text, "first");
+        assert_eq!(board.committed(&second).unwrap().text, "second");
+    }
+
+    #[test]
+    fn new_text_remembers_the_last_background() {
+        let mut core = text_core();
+        let (id, _) = new_text(&mut core);
+        let state = core.ui_state(false, true);
+        core.dispatch(Event::Text(id.clone(), "a".into()), &state);
+        core.dispatch(Event::Edit(vec![id.clone()], Edit::BoxFill("#112233".into())), &state);
+        core.dispatch(Event::TextEnd, &state);
+        let (second, _) = new_text(&mut core);
+        assert_eq!(core.board().unwrap().get(&second).unwrap().fill, "#112233");
+        // "No background" is a choice too, not a fall back to the default fill.
+        let state = core.ui_state(false, true);
+        core.dispatch(Event::Edit(vec![second.clone()], Edit::BoxFill("transparent".into())), &state);
+        core.dispatch(Event::TextEnd, &state);
+        let (third, _) = new_text(&mut core);
+        assert_eq!(core.board().unwrap().get(&third).unwrap().fill, "transparent");
+    }
+
+    #[test]
+    fn deleting_an_empty_draft_preserves_redo_and_only_committed_text_reaches_peers() {
+        let mut core = text_core();
+        let initial_snap = core.board().unwrap().snapshot().unwrap();
+        let mut peer = doc::Board::from_snapshot(&initial_snap, 2).unwrap();
+
+        // Create an item and undo it so the redo stack is non-empty.
+        let rect = item("r1", Kind::Rectangle, 50., 50.);
+        core.commit_board(Command::Put { items: vec![rect] });
+        core.dispatch(Event::Run(Action::Undo), &core.ui_state(false, false));
+        assert!(core.board().unwrap().can_redo(), "precondition: redo stack has an entry");
+        let synced_update = core.board().unwrap().updates_since(&peer.version()).unwrap();
+        if !synced_update.is_empty() {
+            peer.import(&synced_update).unwrap();
+        }
+        let peer_ver = peer.version();
+
+        // Cmd/Ctrl+N, type spaces, change style, pause, then leave: nothing enters history or sync.
+        let (draft_id, _) = new_text(&mut core);
+        let editing = core.ui_state(false, true);
+        core.dispatch(Event::Text(draft_id.clone(), "   ".into()), &editing);
+        core.dispatch(Event::Edit(vec![draft_id.clone()], Edit::BoxFill("#224466".into())), &editing);
+        assert!(core.board().unwrap().can_redo(), "draft edits must not clear redo");
+        assert_eq!(core.board().unwrap().version(), peer_ver, "draft must not advance document version while editing");
+        assert!(!core.board().unwrap().has_preview(), "draft must not enter gesture preview");
+
+        let fx = core.dispatch(Event::Ui(ui::Panel::Selection, "sel:more:delete".into(), ui::Value::Click), &editing);
+        assert!(fx.contains(&Effect::EndEdit));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Items { deleted, .. } if deleted == &vec![draft_id.clone()])));
+        assert!(core.board().unwrap().get(&draft_id).is_none());
+        assert!(core.selection().is_empty());
+        assert!(core.dispatch(Event::TextEnd, &editing).is_empty());
+        assert!(core.board().unwrap().can_redo(), "discarding an empty draft must preserve redo");
+        assert_eq!(core.board().unwrap().version(), peer_ver, "discarded draft must never reach peer");
+
+        // The first non-whitespace input reaches peers while the edit is still open.
+        let (kept_id, _) = new_text(&mut core);
+        let editing = core.ui_state(false, true);
+        core.dispatch(Event::Text(kept_id.clone(), "hello".into()), &editing);
+        assert_ne!(core.board().unwrap().version(), peer_ver);
+        let update = core.board().unwrap().updates_since(&peer_ver).unwrap();
+        let change = peer.import(&update).unwrap();
+        assert_eq!(change.changed, vec![kept_id.clone()]);
+        assert!(change.deleted.is_empty());
+        assert_eq!(peer.get(&kept_id).unwrap().text, "hello");
+    }
+
+    #[test]
+    fn camera_undo_and_redo_drop_empty_drafts_before_applying_board_history() {
+        let mut core = text_core();
+        let rect = item("r1", Kind::Rectangle, 50., 50.);
+        core.commit_board(Command::Put { items: vec![rect] });
+        for (control, exists) in [("camera:undo", false), ("camera:redo", true)] {
+            let (draft, _) = new_text(&mut core);
+            let editing = core.ui_state(false, true);
+            let effects = core.dispatch(Event::Ui(ui::Panel::Camera, control.into(), ui::Value::Click), &editing);
+            assert!(effects.contains(&Effect::EndEdit), "{control}");
+            let board = core.board().unwrap();
+            assert!(board.get(&draft).is_none(), "{control}");
+            assert_eq!(board.committed("r1").is_some(), exists, "{control}");
+            assert_eq!(board.can_redo(), !exists, "{control}");
+        }
+    }
+
+    #[test]
+    fn changing_capabilities_discards_an_empty_draft_and_preserves_committed_text() {
+        for content in ["   ", "first character"] {
+            let mut core = text_core();
+            let (id, _) = new_text(&mut core);
+            let editing = core.ui_state(false, true);
+            core.dispatch(Event::Text(id.clone(), content.into()), &editing);
+            let before = core.board().unwrap().version();
+            core.set_capabilities(Capabilities::viewer());
+            assert!(!core.editing_text);
+            assert!(core.text_draft_id.is_none());
+            let board = core.board().unwrap();
+            assert_eq!(board.get(&id).map(|item| item.text.as_str()), (!content.trim().is_empty()).then_some(content));
+            assert_eq!(board.version(), before);
+        }
+    }
+
+    #[test]
+    fn opening_a_peers_whitespace_text_and_pressing_escape_never_deletes_it() {
+        let mut core = text_core();
+        let snap = core.board().unwrap().snapshot().unwrap();
+        let mut peer = doc::Board::from_snapshot(&snap, 2).unwrap();
+
+        let mut peer_text = tool::place(Tool::Text, [200., 200.], 1., 0).unwrap();
+        peer_text.id = "peer-ws".into();
+        peer_text.text = "   ".into();
+        peer.commit(Command::Put { items: vec![peer_text] }).unwrap();
+        let update = peer.updates_since(&core.board().unwrap().version()).unwrap();
+        core.board.as_mut().unwrap().import(&update).unwrap();
+        let peer_ver = peer.version();
+
+        // Open the peer's whitespace-only text locally and press Escape (TextEnd) without editing.
+        core.selection = vec!["peer-ws".into()];
+        let editing = core.ui_state(false, true);
+        core.dispatch(Event::TextStart, &editing);
+        let fx = core.dispatch(Event::TextEnd, &editing);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Items { deleted, .. } if !deleted.is_empty())));
+        assert_eq!(core.board().unwrap().get("peer-ws").unwrap().text, "   ");
+        assert_eq!(core.board().unwrap().version(), peer_ver, "no Delete sent to peer");
+    }
+
+    #[test]
+    fn new_text_draft_survives_remote_import_and_preview_cleanup() {
+        let mut core = text_core();
+        let snap = core.board().unwrap().snapshot().unwrap();
+        let mut peer = doc::Board::from_snapshot(&snap, 2).unwrap();
+
+        // Start a NewText draft before typing any character.
+        let (draft_id, _) = new_text(&mut core);
+        assert!(core.board().unwrap().get(&draft_id).is_some());
+
+        // An unrelated remote update arrives and gesture preview is cleared.
+        let remote_rect = item("remote-1", Kind::Rectangle, 40., 40.);
+        peer.commit(Command::Put { items: vec![remote_rect] }).unwrap();
+        let update = peer.updates_since(&core.board().unwrap().version()).unwrap();
+        core.board.as_mut().unwrap().import_batch(&[update]).unwrap();
+        core.board.as_mut().unwrap().clear_preview();
+
+        // Draft survived intact and accepts subsequent text input.
+        assert!(core.board().unwrap().get(&draft_id).is_some(), "draft must survive import_batch and clear_preview");
+        let editing = core.ui_state(false, true);
+        core.dispatch(Event::Text(draft_id.clone(), "survived".into()), &editing);
+        core.dispatch(Event::TextEnd, &editing);
+        assert_eq!(core.board().unwrap().committed(&draft_id).unwrap().text, "survived");
+        assert!(core.board().unwrap().committed("remote-1").is_some());
+    }
+
+    #[test]
+    fn new_text_keeps_remembered_typography_on_first_characters() {
+        let mut core = text_core();
+        // Establish remembered font family and bold style on text tool defaults.
+        let (first, _) = new_text(&mut core);
+        let editing = core.ui_state(false, true);
+        core.dispatch(Event::Text(first.clone(), "seed".into()), &editing);
+        core.dispatch(Event::Edit(vec![first.clone()], Edit::FontFamily("IBM Plex Mono".into())), &editing);
+        core.dispatch(Event::Edit(vec![first.clone()], Edit::Bold(true)), &editing);
+        core.dispatch(Event::TextEnd, &editing);
+
+        // New Cmd/Ctrl+N text starts empty via `retext` and preserves the remembered typography.
+        let (second, _) = new_text(&mut core);
+        let editing = core.ui_state(false, true);
+        core.dispatch(Event::Text(second.clone(), "hi".into()), &editing);
+        core.dispatch(Event::TextEnd, &editing);
+        let node = core.board().unwrap().committed(&second).unwrap();
+        let fmt = node.text_format.as_ref().expect("remembered text_format preserved");
+        assert_eq!(fmt.runs.len(), 1);
+        assert_eq!(fmt.runs[0].font, "IBM Plex Mono");
+        assert!(fmt.runs[0].bold);
+        assert_eq!(fmt.runs[0].len, 2);
+    }
+
+    #[test]
+    fn remembered_text_background_is_per_board_and_persists_in_board_json() {
+        let mut core = Core::new(Box::new(MemoryStore::default()), 1);
+        core.dispatch(Event::Viewport([0., 0., 800., 600.]), &Default::default());
+
+        // Board A: set text background to #112233.
+        library::create(&mut core, "Board A", "");
+        let board_a = core.board_id().unwrap().to_owned();
+        let (t1, _) = new_text(&mut core);
+        let editing = core.ui_state(false, true);
+        core.dispatch(Event::Text(t1.clone(), "a".into()), &editing);
+        core.dispatch(Event::Edit(vec![t1], Edit::BoxFill("#112233".into())), &editing);
+        core.dispatch(Event::TextEnd, &editing);
+        let (t2, _) = new_text(&mut core);
+        assert_eq!(core.board().unwrap().get(&t2).unwrap().fill, "#112233");
+        core.dispatch(Event::TextEnd, &core.ui_state(false, true));
+
+        // Board B: starts with the default background (#e0e1e2), not Board A's #112233.
+        library::create(&mut core, "Board B", "");
+        let board_b = core.board_id().unwrap().to_owned();
+        let (tb1, _) = new_text(&mut core);
+        assert_eq!(core.board().unwrap().get(&tb1).unwrap().fill, "#e0e1e2");
+        let editing = core.ui_state(false, true);
+        core.dispatch(Event::Edit(vec![tb1], Edit::BoxFill("transparent".into())), &editing);
+        core.dispatch(Event::TextEnd, &editing);
+
+        // Reopen Board A: still remembers #112233 from its board.json.
+        library::open(&mut core, &board_a);
+        let (ta_reopen, _) = new_text(&mut core);
+        assert_eq!(core.board().unwrap().get(&ta_reopen).unwrap().fill, "#112233");
+        core.dispatch(Event::TextEnd, &core.ui_state(false, true));
+
+        // Reopen Board B: still remembers transparent from its board.json.
+        library::open(&mut core, &board_b);
+        let (tb_reopen, _) = new_text(&mut core);
+        assert_eq!(core.board().unwrap().get(&tb_reopen).unwrap().fill, "transparent");
     }
 
     #[test]
@@ -7379,6 +9434,447 @@ mod tests {
 
 }
 
+/// Eraser and annotate-on-image behaviour through the real pointer path.
+#[cfg(test)]
+mod ink_tests {
+    use super::*;
+    use crate::action::Action;
+    use crate::tool::{DrawMode, Tool};
+    use ref_editor::{Command, Group, Kind, Node};
+    use std::collections::BTreeMap;
+
+    fn core_with(items: Vec<Node>) -> Core {
+        let mut core = Core::new(Box::new(crate::library::tests::Memory::default()), 1);
+        core.dispatch(Event::Open(doc::Board::from_items("Ink", items, 1).unwrap()), &Default::default());
+        core
+    }
+
+    fn run(core: &mut Core, action: Action) -> Vec<Effect> {
+        let state = core.ui_state(false, false);
+        let effects = core.dispatch(Event::Run(action), &state);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Error(_))), "{effects:?}");
+        effects
+    }
+
+    fn pointer(at: [f64; 2], clicks: u32) -> gesture::Pointer {
+        gesture::Pointer {
+            at, button: gesture::Button::Left, shift: false, alt: false, cmd: false, ctrl: false,
+            clicks, space: false, held: None, pressure: None,
+        }
+    }
+
+    fn send(core: &mut Core, event: Event) -> Vec<Effect> {
+        let state = core.ui_state(false, false);
+        core.dispatch(event, &state)
+    }
+
+    fn drag(core: &mut Core, path: &[[f64; 2]]) {
+        send(core, Event::PointerDown(pointer(path[0], 1)));
+        for at in &path[1..] {
+            send(core, Event::PointerMove(pointer(*at, 1)));
+        }
+        send(core, Event::PointerUp(pointer(*path.last().unwrap(), 1)));
+    }
+
+    fn click(core: &mut Core, at: [f64; 2], clicks: u32) {
+        send(core, Event::PointerDown(pointer(at, clicks)));
+        send(core, Event::PointerUp(pointer(at, clicks)));
+    }
+
+    fn stroke(id: &str, points: &[[f64; 2]]) -> Node {
+        let min = points.iter().fold([f64::MAX; 2], |m, p| [m[0].min(p[0]), m[1].min(p[1])]);
+        let max = points.iter().fold([f64::MIN; 2], |m, p| [m[0].max(p[0]), m[1].max(p[1])]);
+        let mut n = crate::library::item(id, Kind::Path, min[0], min[1]);
+        n.points = points.iter().map(|p| [p[0] - min[0], p[1] - min[1]]).collect();
+        (n.width, n.height) = ((max[0] - min[0]).max(1.), (max[1] - min[1]).max(1.));
+        (n.stroke_width, n.stroke) = (4., "#222222".into());
+        n
+    }
+
+    fn vline(id: &str, x: f64) -> Node {
+        stroke(id, &[[x, 100.], [x, 200.]])
+    }
+
+    fn image(id: &str) -> Node {
+        let mut n = crate::library::item(id, Kind::Image, 100., 100.);
+        (n.width, n.height, n.asset) = (300., 200., Some("a".repeat(64)));
+        n
+    }
+
+    fn ids(core: &Core) -> Vec<String> {
+        let mut ids: Vec<String> = core.board().unwrap().items().iter().map(|n| n.id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
+    fn eraser(items: Vec<Node>) -> Core {
+        let mut core = core_with(items);
+        run(&mut core, Action::DrawMode(DrawMode::Eraser));
+        core
+    }
+
+    fn drawn_strokes(core: &Core) -> Vec<Node> {
+        core.board().unwrap().items().into_iter().filter(|n| n.kind == Kind::Path).cloned().collect()
+    }
+
+    fn group_of(core: &Core, id: &str) -> Option<String> {
+        core.board().unwrap().get(id).unwrap().group.clone()
+    }
+
+    #[test]
+    fn erase_drag_deletes_three_strokes_in_one_undo_step() {
+        let mut rect = crate::library::item("rect", Kind::Rectangle, 0., 130.);
+        (rect.width, rect.height) = (400., 40.);
+        let mut core = eraser(vec![vline("a", 100.), vline("b", 200.), vline("c", 300.), rect]);
+        drag(&mut core, &[[50., 150.], [350., 150.]]);
+        assert_eq!(ids(&core), vec!["rect"]);
+        run(&mut core, Action::Undo);
+        assert_eq!(ids(&core), vec!["a", "b", "c", "rect"]);
+    }
+
+    #[test]
+    fn erase_tap_removes_one_stroke() {
+        let mut core = eraser(vec![vline("a", 100.), vline("b", 200.)]);
+        click(&mut core, [100., 150.], 1);
+        assert_eq!(ids(&core), vec!["b"]);
+    }
+
+    #[test]
+    fn erase_spares_locked_and_hidden_strokes() {
+        let (mut locked, mut hidden) = (vline("locked", 100.), vline("hidden", 200.));
+        (locked.locked, hidden.hidden) = (true, true);
+        let mut core = eraser(vec![locked, hidden, vline("free", 300.)]);
+        drag(&mut core, &[[50., 150.], [350., 150.]]);
+        assert_eq!(ids(&core), vec!["hidden", "locked"]);
+    }
+
+    #[test]
+    fn erase_keeps_a_stroke_bound_by_a_locked_connector_and_drops_unlocked_ones() {
+        let mut rect = crate::library::item("rect", Kind::Rectangle, 0., 300.);
+        (rect.width, rect.height) = (40., 40.);
+        let bind = |id: &str, to: &str, locked: bool| {
+            let mut c = crate::library::item(id, Kind::Connector, 0., 300.);
+            (c.start_binding, c.end_binding, c.locked) = (Some(to.into()), Some("rect".into()), locked);
+            c.hidden = locked;
+            c.points = vec![[0., 0.], [50., 50.]];
+            c
+        };
+        let mut core = eraser(vec![
+            vline("pinned", 100.), vline("free", 300.), rect, bind("lock-c", "pinned", true), bind("free-c", "free", false),
+        ]);
+        send(&mut core, Event::PointerMove(pointer([100., 150.], 1)));
+        assert_eq!(core.erase_hover(), None);
+        send(&mut core, Event::PointerDown(pointer([50., 150.], 1)));
+        send(&mut core, Event::PointerMove(pointer([350., 150.], 1)));
+        assert_eq!(core.render_item_by_id("pinned").unwrap().opacity, 1.);
+        assert_eq!(core.render_item_by_id("free").unwrap().opacity, 0.25);
+        send(&mut core, Event::PointerUp(pointer([350., 150.], 1)));
+        assert_eq!(ids(&core), vec!["lock-c", "pinned", "rect"]);
+        run(&mut core, Action::Undo);
+        assert!(ids(&core).contains(&"free-c".to_owned()), "one undo step brings the stroke and its connector back");
+    }
+
+    #[test]
+    fn erase_hover_fades_the_stroke_clears_on_leave_and_stays_local() {
+        let (mut a, mut b, _) = crate::sync::tests::two_peers(vec![vline("a", 100.), vline("b", 300.)]);
+        run(&mut a, Action::DrawMode(DrawMode::Eraser));
+        let fx = send(&mut a, Event::PointerMove(pointer([100., 150.], 1)));
+        assert_eq!(a.erase_hover(), Some("a"));
+        assert!((a.render_item_by_id("a").unwrap().opacity - 0.25).abs() < 1e-9);
+        assert!(a.board().unwrap().preview_ids().is_empty(), "hover never enters the board preview");
+        let presence = fx.iter().rev().find_map(|e| match e {
+            Effect::Net(net::Out::Presence { presence, .. }) => Some(presence.clone()),
+            _ => None,
+        });
+        let presence = presence.expect("presence goes out with the move");
+        assert!(presence.live.is_empty(), "the peer is sent nothing for a hover");
+        sync::on_net(&mut b, net::In::Presence { board: "board-1".into(), node: a.device.node_id(), presence });
+        assert_eq!(b.render_item_by_id("a").unwrap().opacity, 1.);
+        send(&mut a, Event::PointerMove(pointer([200., 150.], 1)));
+        assert_eq!(a.erase_hover(), None);
+        assert_eq!(a.render_item_by_id("a").unwrap().opacity, 1.);
+        send(&mut a, Event::PointerMove(pointer([300., 150.], 1)));
+        assert_eq!(a.erase_hover(), Some("b"));
+        send(&mut a, Event::PointerCancel);
+        assert_eq!(a.erase_hover(), None);
+    }
+
+    #[test]
+    fn erase_on_a_read_only_board_does_nothing() {
+        let mut core = eraser(vec![vline("a", 100.)]);
+        send(&mut core, Event::PointerMove(pointer([100., 150.], 1)));
+        assert_eq!(core.render_item_by_id("a").unwrap().opacity, 0.25);
+        core.library.locked_by = Some("other-device".into());
+        assert_eq!(core.render_item_by_id("a").unwrap().opacity, 1.);
+        core.library.locked_by = None;
+        core.caps.edit = false;
+        assert_eq!(core.render_item_by_id("a").unwrap().opacity, 1.);
+        send(&mut core, Event::PointerMove(pointer([100., 150.], 1)));
+        assert_eq!(core.erase_hover(), None);
+        send(&mut core, Event::PointerDown(pointer([100., 150.], 1)));
+        assert!(core.board().unwrap().preview_ids().is_empty());
+        send(&mut core, Event::PointerUp(pointer([100., 150.], 1)));
+        assert_eq!(ids(&core), vec!["a"]);
+    }
+
+    #[test]
+    fn erase_cancel_restores_opacity_and_commits_nothing() {
+        let mut core = eraser(vec![vline("a", 100.)]);
+        send(&mut core, Event::PointerDown(pointer([100., 150.], 1)));
+        assert!((core.render_item_by_id("a").unwrap().opacity - 0.25).abs() < 1e-9);
+        send(&mut core, Event::PointerCancel);
+        assert_eq!(core.render_item_by_id("a").unwrap().opacity, 1.);
+        send(&mut core, Event::PointerUp(pointer([100., 150.], 1)));
+        assert_eq!(ids(&core), vec!["a"]);
+    }
+
+    #[test]
+    fn erase_peer_sees_the_marked_fade_then_the_delete() {
+        let (mut a, mut b, _) = crate::sync::tests::two_peers(vec![vline("a", 100.)]);
+        run(&mut a, Action::DrawMode(DrawMode::Eraser));
+        let relay = |a: &Core, fx: &[Effect], b: &mut Core| {
+            let presence = fx.iter().rev().find_map(|e| match e {
+                Effect::Net(net::Out::Presence { presence, .. }) => Some(presence.clone()),
+                _ => None,
+            });
+            sync::on_net(b, net::In::Presence { board: "board-1".into(), node: a.device.node_id(), presence: presence.unwrap() });
+        };
+        let fx = send(&mut a, Event::PointerDown(pointer([100., 150.], 1)));
+        relay(&a, &fx, &mut b);
+        assert!((b.render_item_by_id("a").unwrap().opacity - 0.25).abs() < 1e-3, "peer sees the stroke marked");
+        let fx = send(&mut a, Event::PointerUp(pointer([100., 150.], 1)));
+        relay(&a, &fx, &mut b);
+        let node = a.device.node_id();
+        for effect in sync::send_pending(&mut a) {
+            if let Effect::Net(net::Out::Doc { bytes, .. }) = effect {
+                sync::on_net(&mut b, net::In::DocUpdate { board: "board-1".into(), node: node.clone(), bytes });
+            }
+        }
+        assert!(b.board().unwrap().get("a").is_none(), "then the delete arrives");
+    }
+
+    #[test]
+    fn erase_an_attached_stroke_leaves_the_image() {
+        let mut img = image("img");
+        let mut s = stroke("s", &[[150., 150.], [350., 150.]]);
+        (img.group, s.group) = (Some("ink-img".into()), Some("ink-img".into()));
+        let mut core = eraser(vec![img, s]);
+        click(&mut core, [250., 150.], 1);
+        assert_eq!(ids(&core), vec!["img"]);
+    }
+
+    fn draw_on(core: &mut Core, path: &[[f64; 2]]) {
+        run(core, Action::Tool(Tool::Draw));
+        drag(core, path);
+    }
+
+    #[test]
+    fn attach_stroke_mostly_inside_gets_the_image_group_in_one_undo_step() {
+        let mut core = core_with(vec![image("img")]);
+        draw_on(&mut core, &[[150., 150.], [200., 170.], [300., 200.], [350., 250.]]);
+        let strokes = drawn_strokes(&core);
+        assert_eq!(strokes.len(), 1);
+        assert_eq!(strokes[0].group.as_deref(), Some("ink-img"));
+        assert_eq!(group_of(&core, "img").as_deref(), Some("ink-img"));
+        run(&mut core, Action::Undo);
+        assert!(drawn_strokes(&core).is_empty());
+        assert_eq!(group_of(&core, "img"), None, "one undo removes the stroke and the image's new group");
+    }
+
+    #[test]
+    fn attach_joins_an_existing_image_group() {
+        let mut img = image("img");
+        img.group = Some("g-user".into());
+        let mut core = core_with(vec![img]);
+        draw_on(&mut core, &[[150., 150.], [200., 170.], [300., 200.]]);
+        assert_eq!(drawn_strokes(&core)[0].group.as_deref(), Some("g-user"));
+    }
+
+    #[test]
+    fn attach_is_skipped_outside_locked_or_switched_off() {
+        // Starts on the image but ends mostly outside it.
+        let mut core = core_with(vec![image("img")]);
+        draw_on(&mut core, &[[390., 150.], [450., 150.], [500., 150.], [550., 150.]]);
+        assert_eq!(drawn_strokes(&core)[0].group, None);
+        assert_eq!(group_of(&core, "img"), None);
+        let mut locked = image("img");
+        locked.locked = true;
+        let mut core = core_with(vec![locked]);
+        draw_on(&mut core, &[[150., 150.], [200., 170.], [300., 200.]]);
+        assert_eq!(drawn_strokes(&core)[0].group, None);
+        let mut core = core_with(vec![image("img")]);
+        run(&mut core, Action::ToggleAttachInk);
+        assert!(!core.attach_to_image());
+        draw_on(&mut core, &[[150., 150.], [200., 170.], [300., 200.]]);
+        assert_eq!(drawn_strokes(&core)[0].group, None);
+    }
+
+    #[test]
+    fn attach_two_peers_annotating_the_same_image_share_one_group_and_move_together() {
+        let (mut a, mut b, _) = crate::sync::tests::two_peers(vec![image("img")]);
+        draw_on(&mut a, &[[150., 150.], [200., 170.], [250., 200.]]);
+        draw_on(&mut b, &[[150., 250.], [200., 260.], [250., 270.]]);
+        // Both edit before either update arrives, as two peers drawing at the same moment do.
+        let docs = |core: &mut Core| -> Vec<Vec<u8>> {
+            sync::send_pending(core).into_iter().filter_map(|e| match e {
+                Effect::Net(net::Out::Doc { bytes, .. }) => Some(bytes),
+                _ => None,
+            }).collect()
+        };
+        let (from_a, from_b) = (docs(&mut a), docs(&mut b));
+        for bytes in from_a {
+            sync::on_net(&mut b, net::In::DocUpdate { board: "board-1".into(), node: a.device.node_id(), bytes });
+        }
+        for bytes in from_b {
+            sync::on_net(&mut a, net::In::DocUpdate { board: "board-1".into(), node: b.device.node_id(), bytes });
+        }
+        for core in [&a, &b] {
+            let strokes = drawn_strokes(core);
+            assert_eq!(strokes.len(), 2, "{:?}", core.board().unwrap().items().iter().map(|n| (&n.id, &n.group)).collect::<Vec<_>>());
+            assert!(strokes.iter().all(|s| s.group.as_deref() == Some("ink-img")));
+            assert_eq!(group_of(core, "img").as_deref(), Some("ink-img"));
+        }
+        run(&mut a, Action::Tool(Tool::Select));
+        let before = a.board().unwrap().get("img").unwrap().x;
+        click(&mut a, [380., 120.], 1);
+        assert_eq!(a.selection.len(), 3, "selecting the image selects the group");
+        drag(&mut a, &[[380., 120.], [420., 120.]]);
+        let moved = a.board().unwrap().get("img").unwrap().x - before;
+        assert!(moved > 0.);
+        for s in drawn_strokes(&a) {
+            assert!((s.x - (150. + moved)).abs() < 1e-6, "stroke {} moved with the image", s.id);
+        }
+    }
+
+    #[test]
+    fn attach_select_move_and_flip_carry_the_stroke() {
+        let mut img = image("img");
+        let mut s = stroke("s", &[[120., 150.], [180., 150.]]);
+        (img.group, s.group) = (Some("ink-img".into()), Some("ink-img".into()));
+        let mut core = core_with(vec![img, s]);
+        click(&mut core, [380., 120.], 1);
+        let mut sel = core.selection.clone();
+        sel.sort();
+        assert_eq!(sel, vec!["img", "s"]);
+        run(&mut core, Action::FlipHorizontal);
+        let board = core.board().unwrap();
+        let (img, s) = (board.get("img").unwrap(), board.get("s").unwrap());
+        assert!(img.flip_x && s.flip_x);
+        // The stroke centre (150) mirrors about the image centre (250).
+        assert!((s.x + s.width / 2. - 350.).abs() < 1e-6, "stroke centre at {}", s.x + s.width / 2.);
+        drag(&mut core, &[[380., 120.], [400., 140.]]);
+        let (dx, dy) = (core.board().unwrap().get("img").unwrap().x - 100., core.board().unwrap().get("img").unwrap().y - 100.);
+        assert!(dx > 0. && dy > 0.);
+        let s = core.board().unwrap().get("s").unwrap();
+        assert!((s.x + s.width / 2. - (350. + dx)).abs() < 1e-6 && (s.y - (150. + dy)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn attach_detach_clears_only_the_strokes_group() {
+        let mut img = image("img");
+        let (mut s1, mut s2) = (stroke("s1", &[[120., 150.], [180., 150.]]), stroke("s2", &[[120., 170.], [180., 170.]]));
+        for n in [&mut img, &mut s1, &mut s2] {
+            n.group = Some("g-in".into());
+        }
+        let mut core = core_with(vec![img, s1, s2]);
+        let groups: BTreeMap<String, Group> = [
+            ("g-root".to_owned(), Group { name: "root".into(), parent: None, fill: None }),
+            ("g-in".to_owned(), Group { name: "in".into(), parent: Some("g-root".into()), fill: None }),
+        ].into();
+        core.commit_board(Command::PutGroups { groups: groups.clone() });
+        core.selection = vec!["s1".into()];
+        run(&mut core, Action::DetachInk);
+        assert_eq!(group_of(&core, "s1"), None);
+        assert_eq!(group_of(&core, "s2").as_deref(), Some("g-in"));
+        assert_eq!(group_of(&core, "img").as_deref(), Some("g-in"));
+        assert_eq!(core.board().unwrap().groups(), &groups, "both user groups stay");
+    }
+
+    #[test]
+    fn attach_detach_releases_the_image_from_its_own_ink_group_only_when_alone() {
+        for with_caption in [false, true] {
+            let (mut img, mut s) = (image("img"), stroke("s", &[[120., 150.], [180., 150.]]));
+            (img.group, s.group) = (Some("ink-img".into()), Some("ink-img".into()));
+            let mut items = vec![img, s];
+            if with_caption {
+                let mut caption = crate::library::item("caption", Kind::Note, 450., 100.);
+                caption.group = Some("ink-img".into());
+                items.push(caption);
+            }
+            let mut core = core_with(items);
+            core.selection = vec!["s".into()];
+            assert!(attach::can_detach(core.board().unwrap(), &core.selection));
+            run(&mut core, Action::DetachInk);
+            assert_eq!(group_of(&core, "s"), None);
+            assert_eq!(group_of(&core, "img").as_deref(), with_caption.then_some("ink-img"));
+            assert!(!attach::can_detach(core.board().unwrap(), &core.selection));
+        }
+    }
+
+    #[test]
+    fn attach_detach_last_stroke_keeps_the_image_in_its_outer_group() {
+        let caption = crate::library::item("caption", Kind::Note, 450., 100.);
+        let mut core = core_with(vec![image("img"), caption]);
+        draw_on(&mut core, &[[150., 150.], [200., 170.], [250., 200.]]);
+        let stroke = drawn_strokes(&core)[0].id.clone();
+        assert_eq!(group_of(&core, &stroke).as_deref(), Some("ink-img"));
+        core.selection = vec!["img".into(), "caption".into()];
+        run(&mut core, Action::Group);
+        let outer = group_of(&core, "caption").unwrap();
+        assert_eq!(core.board().unwrap().groups()["ink-img"].parent.as_deref(), Some(outer.as_str()));
+
+        core.selection = vec![stroke.clone()];
+        run(&mut core, Action::DetachInk);
+        assert_eq!(group_of(&core, &stroke), None);
+        assert_eq!(group_of(&core, "img").as_deref(), Some(outer.as_str()));
+        assert_eq!(group_of(&core, "caption").as_deref(), Some(outer.as_str()));
+    }
+
+    #[test]
+    fn attach_double_click_selects_the_image_alone_and_offers_crop() {
+        for user_group in [false, true] {
+            let (mut img, mut s) = (image("img"), stroke("s", &[[200., 150.], [300., 150.]]));
+            let group = if user_group { "g-user" } else { "ink-img" };
+            (img.group, s.group) = (Some(group.into()), Some(group.into()));
+            let mut core = core_with(vec![img, s]);
+            click(&mut core, [120., 120.], 1);
+            // Without canvas_first (web) a click on a group member selects the whole group.
+            assert_eq!(core.selection.len(), 2);
+            click(&mut core, [120., 120.], 2);
+            assert_eq!(core.selection, vec!["img"], "user_group = {user_group}");
+            assert!(core.panel(crate::ui::Panel::Selection).unwrap().find("sel:crop").is_some());
+        }
+    }
+
+    #[test]
+    fn attach_duplicate_and_paste_give_copies_their_own_group() {
+        let (mut img, mut s) = (image("img"), stroke("s", &[[150., 150.], [250., 150.]]));
+        (img.group, s.group) = (Some("ink-img".into()), Some("ink-img".into()));
+        let mut core = core_with(vec![img, s]);
+        core.selection = vec!["img".into(), "s".into()];
+        let copy = run(&mut core, Action::Copy);
+        let text = copy.iter().find_map(|e| match e {
+            Effect::CopyRich { text, .. } | Effect::CopyImage { text, .. } => Some(text.clone()),
+            _ => None,
+        }).unwrap();
+        run(&mut core, Action::Duplicate);
+        let dup = core.selection.clone();
+        send(&mut core, Event::Paste(text));
+        let pasted = core.selection.clone();
+        for copies in [dup, pasted] {
+            assert_eq!(copies.len(), 2);
+            let board = core.board().unwrap();
+            let new_img = copies.iter().find(|id| board.get(id).unwrap().kind == Kind::Image).unwrap();
+            let want = attach::group_id(new_img);
+            assert_ne!(want, "ink-img");
+            assert!(copies.iter().all(|id| board.get(id).unwrap().group.as_deref() == Some(want.as_str())));
+        }
+        // The original group holds only the original two, so moving it no longer moves the copies.
+        let in_original = core.board().unwrap().items().iter().filter(|n| n.group.as_deref() == Some("ink-img")).count();
+        assert_eq!(in_original, 2);
+    }
+}
+
 #[cfg(test)]
 mod viewer_tests {
     use super::*;
@@ -7396,7 +9892,7 @@ mod viewer_tests {
     }
 
     fn at(at: [f64; 2], clicks: u32) -> Pointer {
-        Pointer { at, button: Button::Left, shift: false, alt: false, cmd: false, ctrl: false, clicks, space: false, pressure: None }
+        Pointer { at, button: Button::Left, shift: false, alt: false, cmd: false, ctrl: false, clicks, space: false, held: None, pressure: None }
     }
 
     fn image(core: &Core) -> (String, [f64; 2], [f64; 2]) {
@@ -7738,4 +10234,299 @@ mod viewer_tests {
         assert!(core.selection().is_empty(), "viewer opening player must not select the item");
     }
 
+    #[test]
+    fn draw_session_persists_across_draw_shapes_and_drag_draws_ellipse() {
+        let mut core = Core::new(Box::new(crate::library::tests::Memory::default()), 1);
+        core.dispatch(Event::Open(doc::Board::from_items("Board", Vec::new(), 1).unwrap()), &Default::default());
+        core.dispatch(Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        core.camera = Camera { x: 0., y: 0., zoom: 1., flip_x: false };
+        assert!(!core.ui_state(false, false).draw_active);
+
+        // Enter draw mode via PureRef chord Shift+Mod+D.
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Key(keys::parse("shift+mod+d").unwrap()), &state);
+        assert_eq!(core.tool(), Tool::Draw);
+        assert!(core.ui_state(false, false).draw_active);
+
+        // Press C -> Ellipse shape inside the draw session, keeping draw_session active.
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Key(keys::parse("c").unwrap()), &state);
+        assert_eq!(core.tool(), Tool::Ellipse);
+        assert_eq!(core.shape_tool, tool::ShapeTool::Ellipse);
+        assert!(core.ui_state(false, false).draw_active);
+
+        // Drag-draw an ellipse; commit keeps tool = Ellipse and draw_session = true.
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::PointerDown(at([100., 100.], 1)), &state);
+        core.dispatch(Event::PointerMove(at([260., 220.], 1)), &state);
+        core.dispatch(Event::PointerUp(at([260., 220.], 1)), &state);
+        assert_eq!(core.tool(), Tool::Ellipse);
+        assert!(core.ui_state(false, false).draw_active);
+        let items = core.board().unwrap().items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, Kind::Ellipse);
+        assert!((items[0].width - 160.).abs() < 1e-6);
+        assert!((items[0].height - 120.).abs() < 1e-6);
+
+        // R, L, D, E all stay inside the draw session.
+        for (k, want_tool) in [("r", Tool::Rectangle), ("l", Tool::Rectangle), ("d", Tool::Draw), ("e", Tool::Draw)] {
+            let state = core.ui_state(false, false);
+            core.dispatch(Event::Key(keys::parse(k).unwrap()), &state);
+            assert_eq!(core.tool(), want_tool, "key `{k}`");
+            assert!(core.ui_state(false, false).draw_active, "key `{k}` keeps draw_active");
+        }
+
+        // Switching to a non-draw tool (Hand) or Escape clears the draw session.
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Key(keys::parse("h").unwrap()), &state);
+        assert_eq!(core.tool(), Tool::Hand);
+        assert!(!core.ui_state(false, false).draw_active);
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Key(keys::parse("r").unwrap()), &state);
+        assert_eq!(core.tool(), Tool::Rectangle);
+        assert!(!core.ui_state(false, false).draw_active);
+
+        // Escape leaves draw mode.
+        core.dispatch(Event::Key(keys::parse("shift+mod+d").unwrap()), &core.ui_state(false, false));
+        assert!(core.ui_state(false, false).draw_active);
+        core.dispatch(Event::Key(keys::parse("escape").unwrap()), &core.ui_state(false, false));
+        assert!(!core.ui_state(false, false).draw_active, "Escape ends the draw session");
+    }
+
+    /// Paths that set `tool` directly (eyedropper cancel, add page, PureRef page import) must not
+    /// leave a stale draw session that R / E / 1 would revive.
+    #[test]
+    fn stale_draw_session_does_not_survive_a_non_draw_tool() {
+        let mut core = Core::new(Box::new(crate::library::tests::Memory::default()), 1);
+        core.dispatch(Event::Open(doc::Board::from_items("Board", Vec::new(), 1).unwrap()), &Default::default());
+        core.dispatch(Event::Key(keys::parse("shift+mod+d").unwrap()), &core.ui_state(false, false));
+        assert!(core.ui_state(false, false).draw_active);
+
+        // Eyedropper armed mid-session (as `start_adjust_eyedropper` does), then cancelled by the tool switch.
+        core.adjust_pick = true;
+        core.tool = Tool::Eyedropper;
+        core.dispatch(Event::Run(Action::Tool(Tool::Rectangle)), &core.ui_state(false, false));
+        assert_eq!(core.tool(), Tool::Rectangle);
+        assert!(!core.ui_state(false, false).draw_active, "R after leaving draw tools is the plain Rectangle tool");
+        assert_eq!(keys::resolve_for_with(&keys::parse("e").unwrap(), &core.ui_state(false, false), crate::Platform::current(), &Default::default()),
+            Some(Action::Tool(Tool::Sticker)));
+
+        // Same through the shape picker.
+        core.dispatch(Event::Key(keys::parse("shift+mod+d").unwrap()), &core.ui_state(false, false));
+        core.tool = Tool::Select;
+        core.dispatch(Event::Run(Action::ShapeTool(tool::ShapeTool::Ellipse)), &core.ui_state(false, false));
+        assert_eq!(core.tool(), Tool::Ellipse);
+        assert!(!core.ui_state(false, false).draw_active);
+    }
+
+    #[test]
+    fn parity1_modifier_drags_commit_undo_in_one_step_and_show_opacity_hud() {
+        let mut core = Core::new(Box::new(crate::library::tests::Memory::default()), 1);
+        let asset = "c".repeat(64);
+        let mut img = tool::place(Tool::Rectangle, [0., 0.], 1., 0).unwrap();
+        img.id = "img".into();
+        img.kind = Kind::Image;
+        img.x = 100.;
+        img.y = 100.;
+        img.width = 200.;
+        img.height = 100.;
+        img.asset = Some(asset.clone());
+        let board = doc::Board::from_items("Board", vec![img], 1).unwrap();
+        core.dispatch(Event::Open(board), &Default::default());
+        core.dispatch(Event::Viewport([0., 0., 800., 600.]), &Default::default());
+
+        let ptr = |at, shift, alt, cmd| gesture::Pointer {
+            at, button: gesture::Button::Left, shift, alt, cmd, ctrl: false,
+            clicks: 1, space: false, held: None, pressure: None,
+        };
+        let s = core.ui_state(false, false);
+
+        // ⌥⇧⌘ Opacity drag: shows "Opacity 60 %" HUD, commits in one undo step, Escape cancels cleanly.
+        core.dispatch(Event::PointerDown(ptr([150., 150.], true, true, true)), &s);
+        core.dispatch(Event::PointerMove(ptr([70., 150.], true, true, true)), &s);
+        assert_eq!(core.hud_view().map(|h| h.text), Some("Opacity 60 %".into()));
+        // Escape cancels and restores original opacity without undo entry.
+        core.dispatch(Event::Key(keys::parse("escape").unwrap()), &s);
+        assert!(core.hud_view().is_none());
+        assert_eq!(core.board().unwrap().get("img").unwrap().opacity, 1.0);
+        assert!(!core.board().unwrap().can_undo());
+
+        // Commit opacity drag and undo in one step.
+        core.dispatch(Event::PointerDown(ptr([150., 150.], true, true, true)), &s);
+        core.dispatch(Event::PointerMove(ptr([70., 150.], true, true, true)), &s);
+        core.dispatch(Event::PointerUp(ptr([70., 150.], true, true, true)), &s);
+        assert!(core.hud_view().is_none());
+        assert!((core.board().unwrap().get("img").unwrap().opacity - 0.6).abs() < 1e-9);
+        assert_eq!(core.board().unwrap().get("img").unwrap().asset.as_deref(), Some(asset.as_str()));
+        core.dispatch(Event::Run(Action::Undo), &core.ui_state(false, false));
+        assert_eq!(core.board().unwrap().get("img").unwrap().opacity, 1.0);
+        assert!(!core.board().unwrap().can_undo());
+
+        // ⌥⇧ Flip and ⌥⌘ Scale each commit in one undo step and preserve asset.
+        core.dispatch(Event::PointerDown(ptr([150., 150.], true, true, false)), &s);
+        core.dispatch(Event::PointerMove(ptr([190., 150.], true, true, false)), &s);
+        core.dispatch(Event::PointerUp(ptr([190., 150.], true, true, false)), &s);
+        assert!(core.board().unwrap().get("img").unwrap().flip_x);
+        core.dispatch(Event::Run(Action::Undo), &core.ui_state(false, false));
+        assert!(!core.board().unwrap().get("img").unwrap().flip_x);
+
+        core.dispatch(Event::PointerDown(ptr([150., 150.], false, true, true)), &s);
+        core.dispatch(Event::PointerMove(ptr([230., 150.], false, true, true)), &s);
+        core.dispatch(Event::PointerUp(ptr([230., 150.], false, true, true)), &s);
+        assert!(core.board().unwrap().get("img").unwrap().width > 200.);
+        assert_eq!(core.board().unwrap().get("img").unwrap().asset.as_deref(), Some(asset.as_str()));
+        core.dispatch(Event::Run(Action::Undo), &core.ui_state(false, false));
+        assert!((core.board().unwrap().get("img").unwrap().width - 200.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parity1_held_letters_stationary_key_up_coords_and_color_probe() {
+        let mut core = Core::new(Box::new(crate::library::tests::Memory::default()), 1);
+        let asset = "d".repeat(64);
+        let mut img = tool::place(Tool::Rectangle, [0., 0.], 1., 0).unwrap();
+        img.id = "img".into();
+        img.kind = Kind::Image;
+        img.x = 100.;
+        img.y = 100.;
+        img.width = 200.;
+        img.height = 100.;
+        img.asset = Some(asset.clone());
+        let board = doc::Board::from_items("Board", vec![img], 1).unwrap();
+        core.dispatch(Event::Open(board), &Default::default());
+        core.dispatch(Event::Viewport([0., 0., 800., 600.]), &Default::default());
+        core.library.assets.insert(asset.clone(), library::Asset {
+            id: asset.clone(), name: "ref.png".into(), width: 400., height: 200.,
+            mime: "image/png".into(), size: 123, animated: false, duration: None,
+            poster: None, storage: "local".into(), dhash: None,
+        });
+
+        let held_ptr = |at, ch, shift| gesture::Pointer {
+            at, button: gesture::Button::Left, shift, alt: false, cmd: false, ctrl: false,
+            clicks: 1, space: false, held: Some(ch), pressure: None,
+        };
+        let s = core.ui_state(false, false);
+
+        // 1. Held S probe: live HUD + swatch on press/move (no copy/notice), copies hex ONCE on HeldKeyUp('s').
+        let fx_down = core.dispatch(Event::PointerDown(held_ptr([150., 125.], 's', false)), &s);
+        assert!(fx_down.iter().any(|e| matches!(e, Effect::PickPixel { asset: a, .. } if a == &asset)));
+        let fx_px = core.dispatch(Event::Pixel([0x12, 0x34, 0x56, 0xff]), &s);
+        assert!(!fx_px.iter().any(|e| matches!(e, Effect::Copy(_) | Effect::Notice(_))), "probe must not copy early");
+        let hud = core.hud_view().expect("color probe HUD");
+        assert_eq!(hud.text, "#123456");
+        assert_eq!(hud.swatch, Some([0x12, 0x34, 0x56]));
+        // Stationary HeldKeyUp('s') copies once and clears HUD; later PointerUp is a no-op.
+        let fx_up = core.dispatch(Event::HeldKeyUp('s'), &s);
+        assert!(fx_up.iter().any(|e| matches!(e, Effect::Copy(hex) if hex == "#123456")));
+        assert!(fx_up.iter().any(|e| matches!(e, Effect::Notice(_))));
+        assert!(core.hud_view().is_none());
+        let fx_ptr_up = core.dispatch(Event::PointerUp(held_ptr([150., 125.], 's', false)), &s);
+        assert!(!fx_ptr_up.iter().any(|e| matches!(e, Effect::Copy(_))), "no duplicate copy on pointer up");
+
+        // 2. Held D coordinates: respects flip_x and 90° rotation, clears on stationary HeldKeyUp('d').
+        core.dispatch(Event::PointerDown(held_ptr([150., 125.], 'd', false)), &s);
+        assert_eq!(core.hud_view().map(|h| h.text), Some("100, 50".into()));
+        core.dispatch(Event::HeldKeyUp('d'), &s);
+        assert!(core.hud_view().is_none());
+
+        // Flipped horizontally: u = 1 - 0.25 = 0.75 -> x = 300.
+        let mut flipped = core.board().unwrap().get("img").unwrap().clone();
+        flipped.flip_x = true;
+        core.commit_board(Command::Put { items: vec![flipped] });
+        core.dispatch(Event::PointerDown(held_ptr([150., 125.], 'd', false)), &s);
+        assert_eq!(core.hud_view().map(|h| h.text), Some("300, 50".into()));
+        core.dispatch(Event::HeldKeyUp('d'), &s);
+
+        // Rotated 90° CW around centre (200, 150): local top-left (0, 0) lands at world (250, 50).
+        let mut rotated = core.board().unwrap().get("img").unwrap().clone();
+        rotated.flip_x = false;
+        rotated.rotation = 90.;
+        core.commit_board(Command::Put { items: vec![rotated] });
+        core.dispatch(Event::PointerDown(held_ptr([250., 50.], 'd', false)), &s);
+        assert_eq!(core.hud_view().map(|h| h.text), Some("0, 0".into()));
+        core.dispatch(Event::HeldKeyUp('d'), &s);
+        assert!(core.hud_view().is_none());
+
+        // Reset rotation to test C and ⇧V stationary HeldKeyUp commits + 1-step undo.
+        let mut plain = core.board().unwrap().get("img").unwrap().clone();
+        plain.rotation = 0.;
+        core.commit_board(Command::Put { items: vec![plain] });
+
+        // 3. Held C: shows crop_outline() outside crop_mode, commits on stationary HeldKeyUp('c').
+        core.dispatch(Event::PointerDown(held_ptr([120., 110.], 'c', false)), &s);
+        core.dispatch(Event::PointerMove(held_ptr([220., 160.], 'c', false)), &s);
+        assert!(core.crop_outline().is_some(), "crop_outline visible during held-C drag");
+        core.dispatch(Event::HeldKeyUp('c'), &s);
+        assert!(core.crop_outline().is_none());
+        let crop_after_c = core.board().unwrap().get("img").unwrap().crop.expect("crop committed");
+        assert!((crop_after_c[0] - 0.1).abs() < 1e-6 && (crop_after_c[2] - 0.5).abs() < 1e-6);
+
+        // 4. Held ⇧V on cropped image: commits on stationary HeldKeyUp('v') and undoes in one step.
+        let before_zoom = core.board().unwrap().get("img").unwrap().crop.unwrap();
+        let center = [
+            core.board().unwrap().get("img").unwrap().x + core.board().unwrap().get("img").unwrap().width / 2.,
+            core.board().unwrap().get("img").unwrap().y + core.board().unwrap().get("img").unwrap().height / 2.,
+        ];
+        core.dispatch(Event::PointerDown(held_ptr(center, 'v', true)), &s);
+        core.dispatch(Event::PointerMove(held_ptr([center[0], center[1] - 60.], 'v', true)), &s);
+        core.dispatch(Event::HeldKeyUp('v'), &s);
+        let after_zoom = core.board().unwrap().get("img").unwrap().crop.unwrap();
+        assert!(after_zoom[2] < before_zoom[2], "⇧V zoomed inside crop");
+        core.dispatch(Event::Run(Action::Undo), &core.ui_state(false, false));
+        assert_eq!(core.board().unwrap().get("img").unwrap().crop, Some(before_zoom));
+
+        // 5. Releasing a held letter before any move still ends the gesture with a View (cursor reset).
+        core.dispatch(Event::PointerDown(held_ptr(center, 'c', false)), &s);
+        assert!(core.gesture_active());
+        let fx_release = core.dispatch(Event::HeldKeyUp('c'), &s);
+        assert!(!core.gesture_active());
+        assert!(fx_release.contains(&Effect::View), "stationary key-up must refresh the view: {fx_release:?}");
+    }
+
+    #[test]
+    fn parity1_shift_space_forces_neighbour_snap_and_active_drag_swallows_non_escape_keys() {
+        let mut core = Core::new(Box::new(crate::library::tests::Memory::default()), 1);
+        let mut a = tool::place(Tool::Rectangle, [0., 0.], 1., 0).unwrap();
+        a.id = "a".into();
+        a.x = 100.;
+        a.y = 100.;
+        a.width = 100.;
+        a.height = 100.;
+        let mut b = a.clone();
+        b.id = "b".into();
+        b.x = 300.;
+        b.y = 150.;
+        let board = doc::Board::from_items("Board", vec![a, b], 1).unwrap();
+        core.dispatch(Event::Open(board), &Default::default());
+        core.dispatch(Event::Viewport([0., 0., 800., 600.]), &Default::default());
+        core.dispatch(Event::Set("smartGuides".into(), settings::Value::Bool(false)), &Default::default());
+        core.dispatch(Event::Set("navPreset".into(), settings::Value::Text("miref".into())), &Default::default());
+
+        let s = core.ui_state(false, false);
+        let down = gesture::Pointer {
+            at: [150., 150.], button: gesture::Button::Left, shift: true, alt: false, cmd: false, ctrl: false,
+            clicks: 1, space: true, held: None, pressure: None,
+        };
+        core.dispatch(Event::PointerDown(down), &s);
+        assert!(core.gesture_active(), "⇧+Space starts Move even under space_pan preset");
+
+        // Non-Escape keys (Space, Shift+V repeat) are swallowed while a gesture is active.
+        assert!(core.dispatch(Event::Key(keys::parse("space").unwrap()), &s).is_empty());
+        assert!(core.dispatch(Event::Key(keys::parse("shift+v").unwrap()), &s).is_empty());
+        assert!(core.gesture_active(), "swallowed keys do not cancel the drag");
+
+        // Move diagonally near b's left (300 -> a.right 200 -> dx = 100) and top (150 -> dy = 50), off by 3 px.
+        let mut drag = down;
+        drag.at = [247., 197.]; // dx = 97 -> a.x = 197 (right = 297, 3 px from b.left=300), a.y = 147 (3 px from b.top=150)
+        core.dispatch(Event::PointerMove(drag), &s);
+        assert!(!core.align_guides.is_empty(), "⇧+Space forces smart guides even when smartGuides=false");
+        core.dispatch(Event::PointerUp(drag), &s);
+        let moved = core.board().unwrap().get("a").unwrap();
+        assert!((moved.x - 200.).abs() < 1e-6 && (moved.y - 150.).abs() < 1e-6, "snapped diagonally to neighbour: ({}, {})", moved.x, moved.y);
+
+        // Escape cancels an active drag and restores original position.
+        core.dispatch(Event::PointerDown(down), &s);
+        core.dispatch(Event::PointerMove(drag), &s);
+        core.dispatch(Event::Key(keys::parse("escape").unwrap()), &s);
+        assert!(!core.gesture_active());
+    }
 }

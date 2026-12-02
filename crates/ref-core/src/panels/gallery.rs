@@ -570,6 +570,7 @@ fn inputs_and_controls_group(g: &State) -> Node {
                     value: format!("{} px", g.stepper_value),
                     can_decrease: g.stepper_value > 8,
                     can_increase: g.stepper_value < 32,
+                    options: Vec::new(),
                 },
             ),
             Node::leaf(
@@ -579,6 +580,7 @@ fn inputs_and_controls_group(g: &State) -> Node {
                     value: "8 px".into(),
                     can_decrease: false,
                     can_increase: true,
+                    options: Vec::new(),
                 },
             ),
             Node::leaf(
@@ -588,6 +590,7 @@ fn inputs_and_controls_group(g: &State) -> Node {
                     value: "32 px".into(),
                     can_decrease: true,
                     can_increase: false,
+                    options: Vec::new(),
                 },
             ),
         ],

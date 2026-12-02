@@ -1,11 +1,11 @@
 // Shared types for web/src/media (drop, paste, file picker, clipboard, fetch, media worker).
-import type { App, PrepareMedia, ShellEffect } from '../api';
+import type { App, ImageEdit, PrepareMedia, ShellEffect } from '../api';
 
 /** Metadata returned by wasm `prepareMedia(bytes)` (spec 6.5 & 7). */
-export type PreparedMeta = ReturnType<PrepareMedia>;
+export type PreparedMeta = NonNullable<ReturnType<PrepareMedia>>;
 
 /** Synchronous wasm `prepareMedia` or an async injectable/fallback implementation for pre-E9 tests. */
-export type PrepareMediaLike = (bytes: Uint8Array) => PreparedMeta | Promise<PreparedMeta>;
+export type PrepareMediaLike = (bytes: Uint8Array) => PreparedMeta | null | Promise<PreparedMeta | null>;
 
 /** Converts HEIC/HEIF bytes into JPEG bytes (quality 0.92, same pixel size), or returns null if unsupported. */
 export type HeicConverter = (bytes: Uint8Array, mimeHint?: string) => Promise<Uint8Array | null>;
@@ -45,11 +45,14 @@ export interface MediaWorkerDeps {
 }
 
 export type WorkerRequest =
-  | { kind: 'init'; wasmModule?: WebAssembly.Module; fallbackHash?: boolean }
-  | { kind: 'prepare'; id: number; board: string | null; name: string; mimeHint: string; bytes: Uint8Array };
+  | { kind: 'init'; wasmModule?: WebAssembly.Module; fallbackHash?: boolean; noWasm?: boolean }
+  | { kind: 'prepare'; id: number; board: string | null; name: string; mimeHint: string; bytes: Uint8Array }
+  /** Render one edited output (`web/src/canvas/edit-output.ts`) from its original or an SVG raster. */
+  | { kind: 'edit'; id: number; source: Blob | ImageBitmap; edit: ImageEdit };
 
 export type WorkerResponse =
   | { kind: 'ready' }
+  | { kind: 'edited'; id: number; out?: Blob; error?: string }
   | {
       kind: 'result';
       id: number;
@@ -66,19 +69,21 @@ export interface MediaWorkerPool {
   readonly size: number;
   init(wasmModule?: WebAssembly.Module): void;
   prepare(req: PrepareJobRequest): Promise<PreparedFile>;
+  /** Edited PNG of one image output, rendered off the main thread (sequential per worker). */
+  edit(source: Blob | ImageBitmap, edit: ImageEdit): Promise<Blob>;
   destroy(): void;
 }
 
 /** Minimal slice of E14's `BlobStore` needed by `web/src/media`. */
 export interface MediaBlobIndex {
-  adopt(board: string, hash: string, size: number): void;
+  adopt(board: string, hash: string, size: number, pin?: boolean): void;
 }
 
 /** Minimal `App` slice required by `attachMediaIn`. */
 export type MediaApp = Pick<
   App,
   'dragFiles' | 'drop' | 'file' | 'fileFailed' | 'accepts' | 'primeMedia'
->;
+> & Partial<Pick<App, 'filePrepared'>>;
 
 export interface MediaInOptions {
   app: MediaApp;

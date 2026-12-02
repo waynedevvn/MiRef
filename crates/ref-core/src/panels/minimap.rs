@@ -227,11 +227,12 @@ pub fn build(core: &Core) -> Option<Node> {
         return None;
     }
     let board = core.board.as_ref()?;
+    let cam = core.shown_camera();
     let rev = items_key(core, board);
     let key = NodeKey {
         rev,
-        camera: [core.camera.x.to_bits(), core.camera.y.to_bits(), core.camera.zoom.to_bits()],
-        flip_x: core.camera.flip_x,
+        camera: [cam.x.to_bits(), cam.y.to_bits(), cam.zoom.to_bits()],
+        flip_x: cam.flip_x,
         viewport: core.viewport.map(f64::to_bits),
     };
     let mut cache = core.minimap_cache.borrow_mut();
@@ -243,7 +244,7 @@ pub fn build(core: &Core) -> Option<Node> {
             width: WIDTH,
             height: HEIGHT,
             items: cache.items.clone(),
-            viewport: mapping.viewport_rect(core.camera, core.viewport),
+            viewport: mapping.viewport_rect(cam, core.viewport),
         };
         let data = serde_json::to_string(&model).expect("minimap model serializes to JSON");
         Node::leaf("minimap:canvas", Widget::Custom { kind: "minimap".into(), data })
@@ -272,10 +273,12 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     let Some(mapping) = mapping else {
         return Vec::new();
     };
-    let Some(next) = mapping.center_camera(core.camera, core.viewport, nx, ny) else {
+    let cam = core.shown_camera();
+    let Some(next) = mapping.center_camera(cam, core.viewport, nx, ny) else {
         return Vec::new();
     };
-    if next == core.camera {
+    let settled = core.focus.settle();
+    if next == core.camera && !settled {
         return Vec::new();
     }
     sync::stop_following(core);

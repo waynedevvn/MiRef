@@ -25,6 +25,24 @@ const MAX_SVG_MEDIA_BYTES: usize = 64 * 1024 * 1024;
 /// Fixed uniform world-space padding around exported PNG content.
 pub const PNG_PADDING: f64 = 8.0;
 
+/// Decode an original for CPU export: the `image` formats as before, plus AVIF and SVG through
+/// `ref-pur`'s pure-Rust decoders on desktop (upright, bounded).
+#[cfg(feature = "cpu-export")]
+fn decode_source(bytes: &[u8]) -> Result<image::DynamicImage> {
+    // Crops and masks are normalized to the upright image (asset sizes are upright), so EXIF turns apply once here.
+    let decoded = (|| -> image::ImageResult<image::DynamicImage> {
+        let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(image::ImageError::IoError)?;
+        let mut decoder = reader.into_decoder()?;
+        let orientation = image::ImageDecoder::orientation(&mut decoder).unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut decoded = image::DynamicImage::from_decoder(decoder)?;
+        decoded.apply_orientation(orientation);
+        Ok(decoded)
+    })();
+    #[cfg(not(target_arch = "wasm32"))]
+    let decoded = decoded.or_else(|e| ref_pur::decode::upright_any(bytes, 16384).map_err(|_| e));
+    Ok(decoded?)
+}
+
 /// Sanitize a board title into a safe base filename matching Studio's export naming rules.
 pub fn safe_title(title: &str, max_len: usize) -> String {
     let cleaned: String = title
@@ -372,7 +390,7 @@ pub(super) fn svg_node(it: &Node, href: Option<&str>) -> String {
                 let contours = crate::markup::path_fill_contours(it, &stroke_paths);
                 let stroke = format!("#{rgb:06x}");
                 if it.shadow {
-                    if it.highlighter && !contours.is_empty() {
+                    if (it.highlighter || it.ink.is_some()) && !contours.is_empty() {
                         let d = svg_paths_d(&contours, true, SHADOW_OFFSET);
                         let _ = write!(body, "<path d=\"{d}\" fill=\"{SVG_SHADOW_COLOR}\" fill-rule=\"nonzero\" stroke=\"none\"/>");
                     } else {
@@ -632,22 +650,38 @@ pub fn build_svg(core: &Core, items: &[Node]) -> Result<String> {
                 if let std::collections::btree_map::Entry::Vacant(entry) = data_urls.entry(key.clone())
                     && let Some(mut bytes) = library::blob(core, id)
                 {
-                    let mime = if let Some(adjust) = adjust {
+                    let original_mime = super::output_mime(core.library.assets.get(id), Some(&bytes));
+                    // The SVG `<image>` stretches its href to the upright item size: an EXIF-turned original
+                    // or a format SVG viewers cannot show (QOI, HEIC, TIFF, …) is embedded as an upright PNG.
+                    let svg_safe = matches!(
+                        original_mime.as_str(),
+                        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml"
+                    );
+                    let turned = ref_pur::probe::probe(&bytes).is_some_and(|p| p.orientation > 1);
+                    let mime = if adjust.is_some() || !svg_safe || turned {
                         // Check the input before decoding and the embedded result after encoding.
                         ensure!(
                             media_bytes.saturating_add(bytes.len()) <= MAX_SVG_MEDIA_BYTES,
                             "{}",
                             tr("SVG media exceeds 64 MiB. Export a smaller selection or save the board instead.")
                         );
-                        let mut image = image::load_from_memory(&bytes)?.into_rgba8();
-                        adjust_source(&mut image, &adjust, it.crop);
-                        let mut encoded = Cursor::new(Vec::new());
-                        image.write_to(&mut encoded, image::ImageFormat::Png)?;
-                        bytes = encoded.into_inner();
-                        "image/png".to_owned()
+                        match decode_source(&bytes) {
+                            Ok(decoded) => {
+                                let mut image = decoded.into_rgba8();
+                                if let Some(adjust) = adjust {
+                                    adjust_source(&mut image, &adjust, it.crop);
+                                }
+                                let mut encoded = Cursor::new(Vec::new());
+                                image.write_to(&mut encoded, image::ImageFormat::Png)?;
+                                bytes = encoded.into_inner();
+                                "image/png".to_owned()
+                            }
+                            Err(e) if adjust.is_some() => return Err(e),
+                            // No decoder here (HEIC without a platform codec): embed the original as it is.
+                            Err(_) => original_mime,
+                        }
                     } else {
-                        core.library.assets.get(id).map(|a| a.mime.clone())
-                            .unwrap_or_else(|| library::sniff_mime_and_dims(&bytes).0)
+                        original_mime
                     };
                     media_bytes = media_bytes.saturating_add(bytes.len());
                     ensure!(
@@ -839,7 +873,129 @@ fn url_filename(url: &str) -> Option<String> {
     (!cleaned.is_empty()).then(|| cleaned.to_owned())
 }
 
-fn single_image_blob(core: &Core) -> Result<(&Node, Option<&library::Asset>, Vec<u8>)> {
+/// Full-frame normalized crop.
+const FULL_CROP: [f64; 4] = [0.0, 0.0, 1.0, 1.0];
+
+/// Pixel edits of one image item, captured when an output is requested. Crop and lasso mask are normalized to the
+/// upright source; [`edit_snapshot`] returns `None` when the item shows its source unchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditSnapshot {
+    /// Normalized `[x, y, width, height]` crop of the upright source.
+    pub crop: [f64; 4],
+    /// Crop outline.
+    pub shape: ref_editor::CropShape,
+    /// Lasso polygon in normalized crop coordinates (only for [`ref_editor::CropShape::Lasso`]).
+    pub mask: Option<Vec<[f64; 2]>>,
+    /// Mirror horizontally.
+    pub flip_x: bool,
+    /// Mirror vertically.
+    pub flip_y: bool,
+    /// Average RGB into gray.
+    pub grayscale: bool,
+    /// Non-identity Adjust Color settings.
+    pub adjust: Option<ref_editor::ImageAdjust>,
+}
+
+/// The edits an output of `item` must apply, or `None` when the original file may pass through untouched.
+///
+/// Board layout (position, size, rotation), scene opacity and sampling never count: they describe placement.
+pub fn edit_snapshot(item: &Node) -> Option<EditSnapshot> {
+    let crop = item.crop.unwrap_or(FULL_CROP);
+    let full = crop.iter().zip(FULL_CROP).all(|(a, b)| (a - b).abs() < 1e-9);
+    let adjust = item.adjust.filter(|adjust| !adjust.is_identity());
+    let shaped = match item.crop_shape {
+        ref_editor::CropShape::Rect => false,
+        ref_editor::CropShape::Ellipse => true,
+        ref_editor::CropShape::Lasso => item.crop_mask.is_some(),
+    };
+    if full && !shaped && !item.flip_x && !item.flip_y && !item.grayscale && adjust.is_none() {
+        return None;
+    }
+    Some(EditSnapshot {
+        crop,
+        shape: item.crop_shape,
+        mask: (item.crop_shape == ref_editor::CropShape::Lasso).then(|| item.crop_mask.clone()).flatten(),
+        flip_x: item.flip_x,
+        flip_y: item.flip_y,
+        grayscale: item.grayscale,
+        adjust,
+    })
+}
+
+/// Where a shell delivers [`Effect::ImageOutputs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputTarget {
+    /// Save each file (browser download).
+    Download,
+    /// Put the one image on the clipboard.
+    Clipboard,
+}
+
+/// `Event::FileFailed` purpose a shell uses to report how [`Effect::ImageOutputs`] went. The message is a
+/// code: `"<failed>"` (that many could not be delivered), `"<failed>/<total>"` (a download batch finished),
+/// or [`OUTPUT_COPIED_AS_PNG`].
+pub const OUTPUT_FAILED: &str = "image-output";
+/// `OUTPUT_FAILED` message: "Copy image" put a PNG rendition of a non-PNG original on the clipboard
+/// (the browser cannot write the original's type).
+pub const OUTPUT_COPIED_AS_PNG: &str = "png";
+
+/// Tell the user how a shell's per-image outputs went: what was saved, what could not be delivered (their
+/// originals were not reachable), or that a copy is a PNG rendition.
+pub(crate) fn output_failed(message: &str) -> Vec<Effect> {
+    let message = message.trim();
+    if message == OUTPUT_COPIED_AS_PNG {
+        return vec![
+            Effect::Notice(tr("Copied as PNG. Use Save original… for the original file.").into_owned()),
+            Effect::View,
+        ];
+    }
+    let (failed, total) = match message.split_once('/') {
+        Some((f, t)) => (f.trim().parse::<usize>().unwrap_or(0), t.trim().parse::<usize>().ok()),
+        None => (message.parse::<usize>().unwrap_or(1), None),
+    };
+    let mut effects = Vec::new();
+    if let Some(total) = total
+        && total > failed
+    {
+        effects.push(Effect::Notice(exported_notice(total - failed)));
+    }
+    if failed > 0 || total.is_none() {
+        let text = if failed <= 1 && total.is_none_or(|t| t <= 1) {
+            tr("Original image file is unavailable.").into_owned()
+        } else {
+            trf("Skipped {count} images without a source file", &[("count", &failed.to_string())])
+        };
+        effects.push(Effect::Error(text));
+    }
+    effects.push(Effect::View);
+    effects
+}
+
+/// "Exported 1 image" / "Exported {count} images", translated.
+fn exported_notice(count: usize) -> String {
+    if count == 1 {
+        tr("Exported 1 image").into_owned()
+    } else {
+        trf("Exported {count} images", &[("count", &count.to_string())])
+    }
+}
+
+/// One per-image output a shell resolves from its own blob store (web keeps media bytes out of the core).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageOutput {
+    /// Board the blob belongs to.
+    pub board: String,
+    /// Blob to read: the original, or the source frame the edits apply to (a GIF's poster).
+    pub hash: String,
+    /// Sniffed MIME of that blob.
+    pub mime: String,
+    /// File name with the extension of what is written (`.png` when `edit` is set).
+    pub name: String,
+    /// `None`: deliver the blob's exact bytes. `Some`: render a PNG at the crop's source resolution.
+    pub edit: Option<EditSnapshot>,
+}
+
+fn single_image_item(core: &Core) -> Result<(&Node, Option<&library::Asset>)> {
     let board = core.board.as_ref().context(tr("No board is open."))?;
     let [id] = core.selection.as_slice() else {
         anyhow::bail!("{}", tr("Select a single image or GIF."));
@@ -847,18 +1003,17 @@ fn single_image_blob(core: &Core) -> Result<(&Node, Option<&library::Asset>, Vec
     let item = board.get(id).context(tr("Select a single image or GIF."))?;
     ensure!(matches!(item.kind, Kind::Image | Kind::Gif), "{}", tr("Select a single image or GIF."));
     let asset_id = item.asset.as_deref().context(tr("Original image file is unavailable."))?;
-    let bytes = library::blob(core, asset_id).context(tr("Original image file is unavailable."))?;
-    let asset = core.library.assets.get(asset_id);
-    Ok((item, asset, bytes))
+    Ok((item, core.library.assets.get(asset_id)))
 }
 
-fn image_save_name(item: &Node, asset: Option<&library::Asset>, bytes: &[u8]) -> String {
-    let sniffed = library::sniff_mime_and_dims(bytes).0;
-    let mime = if sniffed != "application/octet-stream" {
-        sniffed
-    } else {
-        asset.map(|a| a.mime.clone()).unwrap_or(sniffed)
-    };
+/// The sniffed MIME of `bytes`, else the catalog's.
+fn output_mime(asset: Option<&library::Asset>, bytes: Option<&[u8]>) -> String {
+    let sniffed = bytes.map(|b| library::sniff_mime_and_dims(b).0).filter(|m| m != "application/octet-stream");
+    sniffed.or_else(|| asset.map(|a| a.mime.clone()).filter(|m| !m.is_empty()))
+        .unwrap_or_else(|| "application/octet-stream".to_owned())
+}
+
+fn image_save_name(item: &Node, asset: Option<&library::Asset>, mime: &str) -> String {
     let asset_name = asset.map(|a| a.name.trim()).filter(|s| !s.is_empty());
     let raw_candidate = if !item.name.trim().is_empty() {
         item.name.trim().to_owned()
@@ -872,13 +1027,13 @@ fn image_save_name(item: &Node, asset: Option<&library::Asset>, bytes: &[u8]) ->
     let sanitized = safe_filename_with_ext(&raw_candidate, "image");
     let orig_ext = asset_name
         .and_then(safe_ext)
-        .filter(|e| ext_matches_mime(e, &mime))
+        .filter(|e| ext_matches_mime(e, mime))
         .map(|e| e.to_ascii_lowercase())
-        .or_else(|| mime_to_ext(&mime).map(str::to_owned))
+        .or_else(|| mime_to_ext(mime).map(str::to_owned))
         .or_else(|| asset_name.and_then(safe_ext).map(|e| e.to_ascii_lowercase()))
         .unwrap_or_else(|| if item.kind == Kind::Gif { "gif".into() } else { "png".into() });
     if let Some(existing) = safe_ext(&sanitized) {
-        if ext_matches_mime(existing, &mime) {
+        if ext_matches_mime(existing, mime) {
             return sanitized;
         }
         let lower = existing.to_ascii_lowercase();
@@ -893,21 +1048,91 @@ fn image_save_name(item: &Node, asset: Option<&library::Asset>, bytes: &[u8]) ->
     format!("{sanitized}.{orig_ext}")
 }
 
-/// Validate a single selected image/GIF without reading its raw blob bytes from synchronous storage
-/// (browsers keep blobs in IndexedDB and render via Pixi).
-#[cfg(not(feature = "cpu-export"))]
-fn single_image_item(core: &Core) -> Result<(&Node, Option<&library::Asset>)> {
-    let board = core.board.as_ref().context(tr("No board is open."))?;
-    let [id] = core.selection.as_slice() else {
-        anyhow::bail!("{}", tr("Select a single image or GIF."));
-    };
-    let item = board.get(id).context(tr("Select a single image or GIF."))?;
-    ensure!(matches!(item.kind, Kind::Image | Kind::Gif), "{}", tr("Select a single image or GIF."));
-    let asset_id = item.asset.as_deref().context(tr("Original image file is unavailable."))?;
-    Ok((item, core.library.assets.get(asset_id)))
+/// "Save image as…" of an edited image keeps the item/source file name with a `.png` extension.
+fn image_png_save_name(item: &Node, asset: Option<&library::Asset>, mime: &str) -> String {
+    let original = image_save_name(item, asset, mime);
+    let stem = original.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(&original);
+    format!("{}.png", if stem.trim().is_empty() { "image" } else { stem })
 }
 
-/// World rect and 2x-capped scale for one image item (no outer padding, used when the shell renderer exports PNGs).
+/// The one identity-vs-edited decision behind Save image as…, Copy image, Export each and `Cmd/Ctrl+C`:
+/// an unedited item passes its original through, an edited one becomes a PNG of its upright source.
+pub fn image_output(core: &Core, item: &Node) -> Result<ImageOutput> {
+    ensure!(crate::transform::is_image(item), "{}", tr("Select a single image or GIF."));
+    let asset_id = item.asset.as_deref().context(tr("Original image file is unavailable."))?;
+    let asset = core.library.assets.get(asset_id);
+    let board = core.board_id.clone().unwrap_or_default();
+    let mime = output_mime(asset, None);
+    Ok(match edit_snapshot(item) {
+        None => ImageOutput { board, hash: asset_id.to_owned(), name: image_save_name(item, asset, &mime), mime, edit: None },
+        Some(edit) => {
+            let source = if matches!(item.kind, Kind::Gif | Kind::Video) {
+                asset.and_then(|a| a.poster.as_deref()).unwrap_or(asset_id)
+            } else {
+                asset_id
+            };
+            let source_mime = output_mime(core.library.assets.get(source), None);
+            ImageOutput {
+                board,
+                hash: source.to_owned(),
+                mime: source_mime,
+                name: image_png_save_name(item, asset, &mime),
+                edit: Some(edit),
+            }
+        }
+    })
+}
+
+/// "Save original…" always names the original file, edits or not.
+fn original_output(core: &Core, item: &Node) -> Result<ImageOutput> {
+    let asset_id = item.asset.as_deref().context(tr("Original image file is unavailable."))?;
+    let asset = core.library.assets.get(asset_id);
+    let mime = output_mime(asset, None);
+    Ok(ImageOutput {
+        board: core.board_id.clone().unwrap_or_default(),
+        hash: asset_id.to_owned(),
+        name: image_save_name(item, asset, &mime),
+        mime,
+        edit: None,
+    })
+}
+
+/// Bytes of one per-image output on desktop: the verified original (sniffed MIME and matching name), or the
+/// edited PNG at the crop's source resolution. Returns `(name, mime, bytes)`.
+#[cfg(feature = "cpu-export")]
+pub fn image_output_bytes(core: &Core, item: &Node) -> Result<(String, String, Vec<u8>)> {
+    let out = image_output(core, item)?;
+    let asset = item.asset.as_deref().and_then(|id| core.library.assets.get(id));
+    match out.edit {
+        None => {
+            let bytes = library::blob(core, &out.hash).context(tr("Original image file is unavailable."))?;
+            let mime = output_mime(asset, Some(&bytes));
+            Ok((image_save_name(item, asset, &mime), mime, bytes))
+        }
+        Some(_) => {
+            let png = processed_image(core, item).and_then(|image| png_bytes(&image))?;
+            Ok((out.name, "image/png".to_owned(), png))
+        }
+    }
+}
+
+/// Largest image a clipboard compatibility rendition is decoded for (a 32-bit bitmap of it is 160 MB).
+#[cfg(feature = "cpu-export")]
+pub const MAX_COMPAT_PIXELS: u64 = 40_000_000;
+
+/// Upright PNG rendition of an encoded non-PNG image for clipboard readers that only take PNG or bitmaps (Paint,
+/// chat apps). `None` when it cannot be decoded here (HEIC) or is larger than [`MAX_COMPAT_PIXELS`]; the exact
+/// bytes still go on the clipboard. Run it off the UI thread.
+#[cfg(feature = "cpu-export")]
+pub fn compat_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (_, w, h) = library::probe_media(bytes)?;
+    if w * h > MAX_COMPAT_PIXELS as f64 {
+        return None;
+    }
+    png_bytes(&decode_source(bytes).ok()?.into_rgba8()).ok()
+}
+
+/// World rect and 2x-capped scale for one image item (no outer padding): the shell's fallback render.
 #[cfg(not(feature = "cpu-export"))]
 fn single_image_render(item: &Node) -> Option<crate::PngRequest> {
     let b = item_bounds(item);
@@ -920,66 +1145,87 @@ fn single_image_render(item: &Node) -> Option<crate::PngRequest> {
     Some(crate::PngRequest { rect, scale, items: vec![item.id.clone()] })
 }
 
-/// Save the single selected image with its crop, mask, flip and adjustments applied as a PNG.
+/// Save the single selected image: its original when unedited, else a PNG with crop, mask, flip and adjustments.
 #[cfg(feature = "cpu-export")]
 pub fn save_image_as(core: &Core) -> Vec<Effect> {
-    let result = (|| -> Result<(String, Vec<u8>)> {
-        let (item, asset, bytes) = single_image_blob(core)?;
-        let image = processed_image(core, item)?;
-        Ok((image_png_save_name(item, asset, &bytes), png_bytes(&image)?))
-    })();
-    match result {
-        Ok((name, bytes)) => vec![Effect::SaveFile { name, bytes }],
+    match single_image_item(core).and_then(|(item, _)| image_output_bytes(core, item)) {
+        Ok((name, _, bytes)) => vec![Effect::SaveFile { name, bytes }],
         Err(err) => vec![Effect::Error(err.to_string())],
     }
 }
 
-/// Save the single selected image via the shell's GPU renderer when the CPU rasterizer is excluded (web).
+/// Web: the shell reads the blob from its own store (and renders edits in a worker).
 #[cfg(not(feature = "cpu-export"))]
 pub fn save_image_as(core: &Core) -> Vec<Effect> {
-    match single_image_item(core) {
-        Ok((item, asset)) => match single_image_render(item) {
-            Some(render) => vec![Effect::RenderPng {
-                name: format!("{}.png", image_original_stem(item, asset)),
-                rect: render.rect,
-                scale: render.scale,
-                items: render.items,
-            }],
-            None => vec![Effect::Error(tr("Add something to the board before exporting.").into_owned())],
-        },
+    match single_image_item(core).and_then(|(item, _)| image_output(core, item)) {
+        Ok(out) => vec![Effect::ImageOutputs { target: OutputTarget::Download, text: String::new(), items: vec![out], fallback: None }],
         Err(err) => vec![Effect::Error(err.to_string())],
     }
 }
 
 /// Save the single selected image or GIF using its untouched source blob bytes and file extension.
 pub fn save_original(core: &Core) -> Vec<Effect> {
-    match single_image_blob(core) {
-        Ok((item, asset, bytes)) => {
-            let name = image_save_name(item, asset, &bytes);
-            vec![Effect::SaveFile { name, bytes }]
+    let result = single_image_item(core).and_then(|(item, asset)| {
+        if !core.caps.media_bytes {
+            return original_output(core, item).map(|out| Effect::ImageOutputs {
+                target: OutputTarget::Download, text: String::new(), items: vec![out], fallback: None,
+            });
         }
+        let asset_id = item.asset.as_deref().unwrap_or_default();
+        let bytes = library::blob(core, asset_id).context(tr("Original image file is unavailable."))?;
+        let name = image_save_name(item, asset, &output_mime(asset, Some(&bytes)));
+        Ok(Effect::SaveFile { name, bytes })
+    });
+    match result {
+        Ok(effect) => vec![effect],
         Err(err) => vec![Effect::Error(err.to_string())],
     }
 }
 
-/// Copy the single selected image or GIF to the clipboard with the edits applied.
+/// Copy the single selected image or GIF: its original file when unedited, else the edited PNG.
 #[cfg(feature = "cpu-export")]
 pub fn copy_image(core: &Core) -> Vec<Effect> {
-    match single_image_blob(core).and_then(|(item, _, _)| processed_image(core, item).and_then(|image| png_bytes(&image))) {
-        Ok(png) => vec![Effect::CopyImage { png }],
+    match single_image_item(core).and_then(|(item, _)| image_output_bytes(core, item)) {
+        Ok((_, mime, bytes)) => vec![Effect::CopyImage { bytes, mime, text: String::new() }],
         Err(err) => vec![Effect::Error(err.to_string())],
     }
 }
 
-/// Copy the single selected image via the shell's GPU renderer when the CPU rasterizer is excluded (web).
+/// Web: the shell writes the original (or the worker's edited PNG) inside the clipboard gesture.
 #[cfg(not(feature = "cpu-export"))]
 pub fn copy_image(core: &Core) -> Vec<Effect> {
-    match single_image_item(core) {
-        Ok((item, _)) => match single_image_render(item) {
-            Some(render) => vec![Effect::CopyRich { text: String::new(), render: Some(render) }],
-            None => vec![Effect::Error(tr("Add something to the board before exporting.").into_owned())],
-        },
+    match single_image_item(core).and_then(|(item, _)| image_output(core, item).map(|out| (item, out))) {
+        Ok((item, out)) => vec![Effect::ImageOutputs {
+            target: OutputTarget::Clipboard,
+            text: String::new(),
+            items: vec![out],
+            fallback: single_image_render(item),
+        }],
         Err(err) => vec![Effect::Error(err.to_string())],
+    }
+}
+
+/// `Cmd/Ctrl+C` of one image: the same identity-vs-edited image as Copy image plus the `miref-items:v2` payload
+/// in ONE clipboard item. `None` when the selection is not one image (groups and mixed selections keep their render).
+pub(crate) fn copy_single_image(core: &Core, items: &[Node], text: &str) -> Option<Effect> {
+    let [item] = items else { return None };
+    if !crate::transform::is_image(item) || item.asset.is_none() {
+        return None;
+    }
+    #[cfg(feature = "cpu-export")]
+    {
+        let (_, mime, bytes) = image_output_bytes(core, item).ok()?;
+        Some(Effect::CopyImage { bytes, mime, text: text.to_owned() })
+    }
+    #[cfg(not(feature = "cpu-export"))]
+    {
+        let out = image_output(core, item).ok()?;
+        Some(Effect::ImageOutputs {
+            target: OutputTarget::Clipboard,
+            text: text.to_owned(),
+            items: vec![out],
+            fallback: selection_render(core),
+        })
     }
 }
 
@@ -1015,7 +1261,7 @@ fn selected_images<'a>(board: &'a Board, selection: &[String]) -> Vec<&'a Node> 
         .collect()
 }
 
-/// Write one PNG per selected image into the folder the user picked for `export-images`.
+/// Write one file per selected image into the folder the user picked for `export-images`.
 pub(crate) fn on_export_folder(core: &Core, folder: String) -> Vec<Effect> {
     let folder = folder.trim().to_owned();
     if folder.is_empty() {
@@ -1024,7 +1270,7 @@ pub(crate) fn on_export_folder(core: &Core, folder: String) -> Vec<Effect> {
     export_each_files(core, folder)
 }
 
-/// Render every selected image to its own PNG and hand the named files to the shell.
+/// Each selected image as its original (unedited) or edited PNG, handed to the shell as named files.
 #[cfg(feature = "cpu-export")]
 fn export_each_files(core: &Core, folder: String) -> Vec<Effect> {
     let Some(board) = core.board.as_ref() else {
@@ -1035,9 +1281,11 @@ fn export_each_files(core: &Core, folder: String) -> Vec<Effect> {
     let mut failed = 0usize;
     for item in selected_images(board, &core.selection) {
         let asset = item.asset.as_deref().and_then(|id| core.library.assets.get(id));
-        let stem = image_original_stem(item, asset);
-        match processed_image(core, item).and_then(|image| png_bytes(&image)) {
-            Ok(bytes) => files.push((dedup_file_name(&stem, "png", &mut used), bytes)),
+        match image_output_bytes(core, item) {
+            Ok((name, _, bytes)) => {
+                let ext = name.rsplit_once('.').map_or("png", |(_, ext)| ext);
+                files.push((dedup_file_name(&image_original_stem(item, asset), ext, &mut used), bytes));
+            }
             Err(_) => failed += 1,
         }
     }
@@ -1047,10 +1295,10 @@ fn export_each_files(core: &Core, folder: String) -> Vec<Effect> {
             Effect::View,
         ];
     }
-    let count = files.len().to_string();
+    let notice = exported_notice(files.len());
     let mut effects = vec![
         Effect::SaveFiles { folder, files },
-        Effect::Notice(trf("Exported {count} images", &[("count", &count)])),
+        Effect::Notice(notice),
         Effect::View,
     ];
     if failed > 0 {
@@ -1059,57 +1307,40 @@ fn export_each_files(core: &Core, folder: String) -> Vec<Effect> {
     effects
 }
 
-/// Request one GPU-rendered PNG download per selected image when the CPU rasterizer is excluded (web).
+/// Web: one batch of per-image outputs captured now; the shell reads each blob and reports partial failures.
 #[cfg(not(feature = "cpu-export"))]
 fn export_each_files(core: &Core, _folder: String) -> Vec<Effect> {
     let Some(board) = core.board.as_ref() else {
         return vec![Effect::Error(tr("No board is open.").into_owned())];
     };
     let mut used = BTreeSet::new();
-    let mut effects = Vec::new();
-    let mut exported = 0usize;
+    let mut items = Vec::new();
     let mut failed = 0usize;
     for item in selected_images(board, &core.selection) {
-        let Some(asset_id) = item.asset.as_deref() else {
-            failed += 1;
-            continue;
-        };
-        let asset = core.library.assets.get(asset_id);
-        let stem = image_original_stem(item, asset);
-        match single_image_render(item) {
-            Some(render) => {
-                effects.push(Effect::RenderPng {
-                    name: dedup_file_name(&stem, "png", &mut used),
-                    rect: render.rect,
-                    scale: render.scale,
-                    items: render.items,
-                });
-                exported += 1;
+        let asset = item.asset.as_deref().and_then(|id| core.library.assets.get(id));
+        match image_output(core, item) {
+            Ok(mut out) => {
+                let ext = out.name.rsplit_once('.').map_or("png", |(_, ext)| ext).to_owned();
+                out.name = dedup_file_name(&image_original_stem(item, asset), &ext, &mut used);
+                items.push(out);
             }
-            None => failed += 1,
+            Err(_) => failed += 1,
         }
     }
-    if exported == 0 {
+    if items.is_empty() {
         return vec![
             Effect::Error(tr("No images could be exported.").into_owned()),
             Effect::View,
         ];
     }
+    let mut effects = Vec::new();
     if failed > 0 {
-        effects.insert(0, Effect::Notice(trf("Skipped {count} images without a source file", &[("count", &failed.to_string())])));
+        effects.push(Effect::Notice(trf("Skipped {count} images without a source file", &[("count", &failed.to_string())])));
     }
-    let count = exported.to_string();
-    effects.push(Effect::Notice(trf("Exported {count} images", &[("count", &count)])));
+    // "Exported N images" comes once the shell has read every blob (`OUTPUT_FAILED` with `"<failed>/<total>"`).
+    effects.push(Effect::ImageOutputs { target: OutputTarget::Download, text: String::new(), items, fallback: None });
     effects.push(Effect::View);
     effects
-}
-
-/// "Save image as…" keeps the item/source file name and replaces the extension with `.png`.
-#[cfg(feature = "cpu-export")]
-fn image_png_save_name(item: &Node, asset: Option<&library::Asset>, bytes: &[u8]) -> String {
-    let original = image_save_name(item, asset, bytes);
-    let stem = original.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(&original);
-    format!("{}.png", if stem.trim().is_empty() { "image" } else { stem })
 }
 
 /// Base file name for an image: the asset's original file name without its extension.
@@ -1154,7 +1385,7 @@ fn decode_item_source(core: &Core, item: &Node) -> Result<image::RgbaImage> {
         asset_id
     };
     let bytes = library::blob(core, blob_id).context(tr("Original image file is unavailable."))?;
-    let decoded = image::load_from_memory(&bytes).context(tr("This image format can't be opened"))?;
+    let decoded = decode_source(&bytes).context(tr("This image format can't be opened"))?;
     Ok(decoded.to_rgba8())
 }
 
@@ -1368,7 +1599,7 @@ fn draw_filled_polygon(canvas: &mut image::RgbaImage, poly: &[[f64; 2]], color: 
     draw_filled_contours(canvas, [poly], color, 1);
 }
 
-fn draw_highlighter_fill(
+fn draw_path_fill(
     canvas: &mut image::RgbaImage,
     contours: &[Vec<[f32; 2]>],
     item: &Node,
@@ -1743,7 +1974,7 @@ fn rasterize_items(
                 let decoded = blob_id.and_then(|id| {
                     decoded_blobs.entry(id.to_owned()).or_insert_with(|| {
                         let bytes = library::blob(core, id)?;
-                        let img = image::load_from_memory(&bytes).ok()?;
+                        let img = decode_source(&bytes).ok()?;
                         // Pre-downsample huge sources so bilinear sampling stays crisp and fast.
                         let img = if img.width() as f64 > max_source || img.height() as f64 > max_source {
                             img.resize(1024, 1024, image::imageops::FilterType::Triangle)
@@ -1838,8 +2069,8 @@ fn rasterize_items(
                     let contours = crate::markup::path_fill_contours(it, &stroke_paths);
                     if it.shadow {
                         let shadow_col = [0, 0, 0, (38.0f64 * opacity).round() as u8];
-                        if it.highlighter && !contours.is_empty() {
-                            draw_highlighter_fill(canvas, &contours, it, origin, scale, SHADOW_OFFSET, shadow_col);
+                        if (it.highlighter || it.ink.is_some()) && !contours.is_empty() {
+                            draw_path_fill(canvas, &contours, it, origin, scale, SHADOW_OFFSET, shadow_col);
                         } else {
                             draw_polylines(canvas, &stroke_paths, false, it, origin, scale, SHADOW_OFFSET, w_px, shadow_col);
                         }
@@ -1847,8 +2078,8 @@ fn rasterize_items(
                     }
                     if contours.is_empty() {
                         draw_polylines(canvas, &stroke_paths, false, it, origin, scale, [0.0, 0.0], w_px, stroke);
-                    } else if it.highlighter {
-                        draw_highlighter_fill(canvas, &contours, it, origin, scale, [0.0, 0.0], stroke);
+                    } else if it.highlighter || it.ink.is_some() {
+                        draw_path_fill(canvas, &contours, it, origin, scale, [0.0, 0.0], stroke);
                     } else {
                         let poly: Vec<_> = contours[0].iter().map(|&[x, y]| {
                             local_to_pixel(f64::from(x), f64::from(y), it, origin, scale)
@@ -1955,6 +2186,7 @@ fn build_bundle(
             library::Asset {
                 id: aid.clone(),
                 name: aid.clone(),
+                animated: library::is_animated(&mime, &bytes),
                 mime,
                 size: bytes.len() as u64,
                 width,
@@ -2252,6 +2484,18 @@ mod tests {
     }
 
     #[test]
+    fn svg_embeds_an_unadjusted_turned_original_upright() {
+        // Encoded 120 × 80 with EXIF 6: the item is 80 × 120, so a raw embed would be stretched sideways.
+        let (mut core, _, _) = setup();
+        let item = add_export_image(&mut core, crate::library::tests::portrait_jpeg());
+        assert!(item.adjust.is_none());
+        let svg = build_svg(&core, &[item]).unwrap();
+        assert!(!svg.contains("data:image/jpeg"), "the turned JPEG is not embedded raw");
+        let images = svg_embedded_images(&svg);
+        assert_eq!(images.iter().map(|i| i.dimensions()).collect::<Vec<_>>(), [(80, 120)]);
+    }
+
+    #[test]
     fn image_adjust_thumbnail_grayscale_matches_the_shader_average() {
         let src = image::RgbaImage::from_pixel(1, 1, image::Rgba([220, 167, 78, 255]));
         let mut canvas = image::RgbaImage::new(1, 1);
@@ -2470,8 +2714,12 @@ mod tests {
         b.group = Some("g1".into());
         src.commit_board(Command::Put { items: vec![a, b] });
         let mut groups = BTreeMap::new();
-        groups.insert("g1".to_owned(), ref_editor::Group { name: "Ships".into(), parent: None });
-        src.commit_board(Command::PutGroups { groups });
+        groups.insert("g1".to_owned(), ref_editor::Group {
+            name: "Ships".into(),
+            fill: Some("#22334480".into()),
+            ..Default::default()
+        });
+        src.commit_board(Command::PutGroups { groups: groups.clone() });
         src.selection = vec!["a".into(), "b".into()];
         let bytes_of = |effects: Vec<Effect>| {
             effects
@@ -2492,7 +2740,7 @@ mod tests {
             let board = dst.board().unwrap();
             assert_eq!(board.items().len(), 2, "{label}");
             assert!(board.items().into_iter().all(|n| n.group.as_deref() == Some("g1")), "{label}");
-            assert_eq!(board.groups().get("g1").map(|g| g.name.as_str()), Some("Ships"), "{label}");
+            assert_eq!(board.groups(), &groups, "{label}");
         }
     }
 
@@ -2528,7 +2776,7 @@ mod tests {
     }
 
     #[test]
-    fn save_image_applies_edits_as_png_and_save_original_keeps_raw_bytes() {
+    fn unedited_outputs_keep_the_original_and_edits_become_a_source_sized_png() {
         let (mut core, _, _) = setup();
         library::create(&mut core, "Refs", "");
         let img = image::RgbaImage::from_pixel(8, 6, image::Rgba([40, 120, 200, 255]));
@@ -2541,19 +2789,15 @@ mod tests {
         );
         let id = core.selection()[0].clone();
 
-        // A renamed item saves as PNG under its own name, with the same pixels.
+        // A renamed, unedited item saves its original bytes under its own name with the real extension.
         let mut renamed = core.board().unwrap().get(&id).unwrap().clone();
         renamed.name = "Hero Pose".into();
         core.commit_board(Command::Put { items: vec![renamed] });
-        let fx = save_image_as(&core);
-        let [Effect::SaveFile { name, bytes }]: [Effect; 1] = fx.try_into().unwrap() else { panic!("expected SaveFile") };
-        assert_eq!(name, "Hero Pose.png");
-        let decoded = image::load_from_memory(&bytes).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (8, 6));
-        // "Save original…" keeps the untouched source bytes and extension.
-        assert_eq!(save_original(&core), vec![Effect::SaveFile { name: "Hero Pose.webp".into(), bytes: raw_webp.clone() }]);
+        let webp = || vec![Effect::SaveFile { name: "Hero Pose.webp".into(), bytes: raw_webp.clone() }];
+        assert_eq!(save_image_as(&core), webp());
+        assert_eq!(save_original(&core), webp());
 
-        // Empty item name falls back to the source URL filename.
+        // Empty item name falls back to the source URL filename, with the extension of the bytes.
         let mut from_url = core.board().unwrap().get(&id).unwrap().clone();
         from_url.name = String::new();
         from_url.url = Some("https://cdn.example.com/art/dragon_01.jpg?w=1200#top".into());
@@ -2562,14 +2806,22 @@ mod tests {
             Effect::SaveFile { name, .. } => Some(name),
             _ => None,
         }).unwrap();
-        assert_eq!(name, "dragon_01.png");
+        assert_eq!(name, "dragon_01.webp");
 
-        // Copy image puts a PNG of the same pixels on the clipboard.
-        let fx: [Effect; 1] = copy_image(&core).try_into().unwrap();
-        let [Effect::CopyImage { png }] = fx else { panic!("expected CopyImage") };
-        let (a, b) = (image::load_from_memory(&png).unwrap(), image::load_from_memory(&raw_webp).unwrap());
-        assert!(png.starts_with(b"\x89PNG"));
-        assert_eq!((a.width(), a.height()), (b.width(), b.height()));
+        // Copy image of the unedited item is the original file with its MIME.
+        assert_eq!(copy_image(&core), vec![Effect::CopyImage { bytes: raw_webp.clone(), mime: "image/webp".into(), text: String::new() }]);
+
+        // Grayscale is an edit: a PNG at the source size, named `.png`; Save original still gives the WebP.
+        let mut gray = core.board().unwrap().get(&id).unwrap().clone();
+        gray.grayscale = true;
+        core.commit_board(Command::Put { items: vec![gray] });
+        let [Effect::SaveFile { name, bytes }]: [Effect; 1] = save_image_as(&core).try_into().unwrap() else { panic!("expected SaveFile") };
+        assert_eq!(name, "dragon_01.png");
+        assert!(bytes.starts_with(b"\x89PNG"));
+        assert_eq!(image::load_from_memory(&bytes).unwrap().into_rgba8().dimensions(), (8, 6));
+        let [Effect::CopyImage { mime, .. }]: [Effect; 1] = copy_image(&core).try_into().unwrap() else { panic!("expected CopyImage") };
+        assert_eq!(mime, "image/png");
+        assert!(matches!(&save_original(&core)[..], [Effect::SaveFile { bytes, .. }] if *bytes == raw_webp));
     }
 
     #[test]
@@ -2817,6 +3069,27 @@ mod tests {
     }
 
     #[test]
+    fn ink_exports_all_parts_to_svg_and_thumbnail() {
+        let (core, _, _) = setup();
+        let mut stroke = library::item("ink", Kind::Path, 0., 0.);
+        stroke.stroke = "#f0af30".into();
+        stroke.stroke_width = 10.;
+        stroke.ink = Some(crate::ink::PenPreset::Marker.params().0);
+        stroke.width = 280.;
+        stroke.height = 1.;
+        stroke.points = (0..=280).map(|i| [f64::from(i), 0.0]).collect();
+        let svg = svg_node(&stroke, None);
+        assert!(svg.contains(r##"fill="#f0af30" fill-rule="nonzero" stroke="none""##));
+        assert_eq!(svg.matches('M').count(), 3, "all three contours in one fill");
+
+        let png = render_thumbnail_png(&core, &[stroke]).unwrap();
+        let image = image::load_from_memory(&png).unwrap().into_rgba8();
+        let y = image.height() / 2;
+        let painted: Vec<_> = (0..image.width()).filter(|&x| image.get_pixel(x, y).0 == [240, 175, 48, 255]).collect();
+        assert!(painted.len() > (image.width() * 3 / 4) as usize, "the painted row spans every part");
+    }
+
+    #[test]
     fn svg_uses_shaped_crop_clip_and_pressure_ribbon() {
         let (_core, _, _) = setup();
         let mut image = library::item("img", Kind::Image, 0., 0.);
@@ -3018,5 +3291,23 @@ mod tests {
         assert!((c1.x + c1.points[1][0] - exp_b[0]).abs() < 1e-6);
         let c2 = resolved.iter().find(|n| n.id == "c2").unwrap();
         assert_eq!(c2, &legacy, "legacy unbound connector renders unchanged");
+    }
+
+    #[test]
+    fn shell_output_reports_become_one_notice_each() {
+        let texts = |msg: &str| -> Vec<String> {
+            output_failed(msg).into_iter().filter_map(|e| match e {
+                Effect::Notice(t) => Some(format!("notice: {t}")),
+                Effect::Error(t) => Some(format!("error: {t}")),
+                _ => None,
+            }).collect()
+        };
+        assert_eq!(texts("1"), ["error: Original image file is unavailable."]);
+        assert_eq!(texts("3"), ["error: Skipped 3 images without a source file"]);
+        assert_eq!(texts("0/3"), ["notice: Exported 3 images"]);
+        assert_eq!(texts("0/1"), ["notice: Exported 1 image"]);
+        assert_eq!(texts("1/3"), ["notice: Exported 2 images", "error: Skipped 1 images without a source file"]);
+        assert_eq!(texts("3/3"), ["error: Skipped 3 images without a source file"]);
+        assert_eq!(texts("png"), ["notice: Copied as PNG. Use Save original… for the original file."]);
     }
 }

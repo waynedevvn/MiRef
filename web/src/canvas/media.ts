@@ -1,12 +1,14 @@
 // GIF and video playback for IMAGE nodes with media 1 / 2 and the "playing" flag. Ported from the rules of
 // the earlier media-pool implementation: largest on screen plays first, per-kind caps (spec section 8: 1 video / 6 GIFs on a
 // phone, 2 / 12 on desktop), players kept a few seconds after they stop, frames composed at the size shown.
-// GIF: `ImageDecoder` (WebCodecs) where present. Without it the item shows its first frame (the static decode);
+// GIF and animated WebP: `ImageDecoder` (WebCodecs) with the file's real MIME where present. Without it, animated
+// WebP plays through the decode worker (`webp-anim.ts`) and a GIF shows its first frame (the static decode);
 // Studio's gif.worker needs gifuct-js, which web/ does not depend on (see the task summary).
 // Video: one `<video playsinline muted loop>` per playing item from a blob URL, once the whole file is here.
 // A video that does not play shows a poster: its first frame, grabbed once.
 import { CanvasSource, ImageSource, Texture, VideoSource, type Renderer } from 'pixi.js';
-import type { AssetSource } from './textures';
+import { newDecodeWorker, type AssetSource } from './textures';
+import { animType, webpFrames, type ImageDecoderLike } from './webp-anim';
 
 export interface MediaLimits {
   videos: number; gifs: number; minPlayPx: number; keepMs: number; posters: number; gifMinSide: number;
@@ -91,12 +93,6 @@ interface Player {
 }
 
 interface Poster { texture?: Texture; lastSeen: number; loading: boolean; bytes: number }
-
-type ImageDecoderLike = {
-  tracks: { ready: Promise<void>; selectedTrack?: { frameCount: number } };
-  decode(o: { frameIndex: number }): Promise<{ image: VideoFrame }>;
-  close(): void;
-};
 
 export class MediaPool {
   private players = new Map<string, Player>();
@@ -210,9 +206,12 @@ export class MediaPool {
     p.stop();
   }
 
+  /** Assets whose animation this browser cannot play (a GIF without `ImageDecoder`): their still stays. */
+  private stills = new Set<string>();
+
   private gif(c: MediaCandidate): Player | null {
     const Decoder = (globalThis as { ImageDecoder?: new (o: { data: ArrayBuffer; type: string }) => ImageDecoderLike }).ImageDecoder;
-    if (!Decoder) return null;
+    if (this.stills.has(c.asset)) return null;
     const player: Player = { asset: c.asset, kind: 'gif', lastSeen: performance.now(), running: true, stop: () => { stopped = true; } };
     let stopped = false;
     // Set from player.control (a closure): typed this way so the frame loop below is not narrowed to null.
@@ -239,7 +238,11 @@ export class MediaPool {
       if (!blob || stopped || this.dead) { this.failed(player); return; }
       let dec: ImageDecoderLike;
       try {
-        dec = new Decoder({ data: await blob.arrayBuffer(), type: 'image/gif' });
+        // The file's real type from its header (animated WebP as well as GIF), not the stored label.
+        const type = animType(new Uint8Array(await blob.slice(0, 16).arrayBuffer()), blob.type);
+        if (Decoder) dec = new Decoder({ data: await blob.arrayBuffer(), type });
+        else if (type === 'image/webp') dec = webpFrames(blob, newDecodeWorker);
+        else { this.stills.add(c.asset); this.failed(player); return; }
         await dec.tracks.ready;
       } catch { this.failed(player); return; }
       const count = dec.tracks.selectedTrack?.frameCount ?? 1;
@@ -259,7 +262,7 @@ export class MediaPool {
             player.texture = undefined;
           }
           ctx.clearRect(0, 0, cw, chh);
-          ctx.drawImage(image as unknown as CanvasImageSource, 0, 0, cw, chh);
+          ctx.drawImage(image.source ?? (image as unknown as CanvasImageSource), 0, 0, cw, chh);
           const delay = Math.max(20, (image.duration ?? 100_000) / 1000);
           image.close();
           if (stopped) break;

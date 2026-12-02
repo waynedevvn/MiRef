@@ -6,7 +6,7 @@ use crate::select::{self, Handle, Marquee, RotateEdge};
 use crate::tool::{DrawMode, SelectMode, Tool};
 use crate::transform;
 use ref_editor::{CropShape, Group, Kind, Node};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// Mouse button associated with a pointer event.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,8 +40,61 @@ pub struct Pointer {
     pub clicks: u32,
     /// Whether the Space key is currently held.
     pub space: bool,
+    /// Letter held for a PureRef "Left MB + key" control (see [`HeldKeys`]), lowercase.
+    pub held: Option<char>,
     /// Normalized pen pressure, with 0.5 used when the shell has no pressure reading.
     pub pressure: Option<f32>,
+}
+
+/// Tracks the letter held for PureRef 2.1 "Left MB + key" controls: V pans a crop (⇧V zooms inside a crop),
+/// Z zooms the camera, S probes and copies the colour under the pointer, C crops a selection, and D reads out
+/// source image coordinates. Shells feed key and focus events and copy [`HeldKeys::get`] into [`Pointer::held`].
+/// A held letter survives several drags; a missed key-up is healed by cancel, blur or focus loss.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeldKeys {
+    letter: Option<char>,
+}
+
+impl HeldKeys {
+    /// Letters that act while held during a left drag.
+    pub const LETTERS: [char; 5] = ['c', 'd', 's', 'v', 'z'];
+
+    /// Record a key press; returns whether the key is a tracked held letter.
+    pub fn key_down(&mut self, key: &str) -> bool {
+        let letter = held_letter(key);
+        if letter.is_some() {
+            self.letter = letter;
+        }
+        letter.is_some()
+    }
+
+    /// Record a key release; only the held letter itself clears it.
+    /// Returns the letter that was cleared, if any.
+    pub fn key_up(&mut self, key: &str) -> Option<char> {
+        if let Some(ch) = held_letter(key)
+            && Some(ch) == self.letter
+        {
+            self.letter = None;
+            return Some(ch);
+        }
+        None
+    }
+
+    /// Forget the held letter (pointer cancel, modal open, window blur or focus loss).
+    pub fn clear(&mut self) {
+        self.letter = None;
+    }
+
+    /// The letter currently held, if any.
+    pub fn get(&self) -> Option<char> {
+        self.letter
+    }
+}
+
+fn held_letter(key: &str) -> Option<char> {
+    let mut chars = key.chars();
+    let c = chars.next()?.to_ascii_lowercase();
+    (chars.next().is_none() && HeldKeys::LETTERS.contains(&c)).then_some(c)
 }
 
 impl Pointer {
@@ -79,8 +132,12 @@ pub struct Ctx<'a> {
     pub items: &'a [&'a Node],
     /// Members of the selected outermost group outside the current view, for group transforms.
     pub unshown_group_members: &'a [&'a Node],
+    /// Items protected from erasure by committed locked connectors, including hidden ones.
+    pub erase_pinned: HashSet<&'a str>,
     /// Board group hierarchy map (group ID -> name and optional parent).
     pub groups: &'a BTreeMap<String, Group>,
+    /// Group background fills in draw order; an exposed one is a target for its whole group.
+    pub group_fills: &'a [crate::group_fill::FillRect],
     /// Currently selected item identifiers.
     pub selection: &'a [String],
     /// Current camera transform.
@@ -91,12 +148,19 @@ pub struct Ctx<'a> {
     pub shape_tool: crate::tool::ShapeTool,
     /// Active drawing mode.
     pub draw_mode: DrawMode,
+    /// Whether a draw session is active (bounded shapes drag-draw instead of stamping).
+    pub draw_session: bool,
     /// Active board marquee mode.
     pub select_mode: SelectMode,
     /// Shape to draw while in image crop mode.
     pub crop_shape: CropShape,
     /// Remembered per-tool style defaults keyed by tool slot.
     pub tool_defaults: &'a BTreeMap<String, crate::tool::ToolStyleDefaults>,
+    /// Per-board remembered text background fill (`#rrggbb` or `"transparent"`), if set on this board.
+    pub board_text_fill: Option<&'a str>,
+    /// Desktop canvas-first chrome: PureRef group click semantics (a member click selects the member alone).
+    /// The web viewer keeps the older rule (a grouped item selects its whole outermost group).
+    pub canvas_first: bool,
     /// Whether camera navigation is locked.
     pub canvas_locked: bool,
     /// Whether image crop handles are active.
@@ -141,6 +205,8 @@ pub enum Outcome {
     Select(Vec<String>),
     /// Live preview nodes, or empty to clear preview.
     Preview(Vec<Node>),
+    /// The live ink overlay changed.
+    LiveInk,
     /// Final modified nodes to commit as one undo step.
     Commit(Vec<Node>),
     /// Current marquee box in world coordinates (`[x, y, w, h]`), or `None` to hide.
@@ -155,15 +221,24 @@ pub enum Outcome {
     OpenPlayer(String),
     /// Show the named image full-screen (read-only viewer double click / double tap).
     OpenImage(String),
+    /// Double-click on an image, GIF, video or frame: zoom the view onto it, or back to the view before.
+    FocusToggle(String),
+    /// Double-click on a group's frame/empty area: zoom the view onto the whole group, or back to the view before.
+    FocusGroup(String),
     /// Place a new item at the given world coordinates.
     Place([f64; 2]),
     /// Ask the core to sample a colour under the screen pointer.
-    /// The second field is the mode: 0 copy only, 1 (Shift) drop a chip, 2 (Alt) recolour selection or drop a swatch.
+    /// The second field is the mode: 0 copy only, 1 (Shift) drop a chip, 2 (Alt) recolour selection or drop a swatch,
+    /// 3 (held S) live colour probe updating the pointer HUD without copying until release.
     PickPixel([f64; 2], u8),
+    /// Finish a held-S colour probe, copying the last sampled hex once and clearing the HUD.
+    FinishColorProbe,
     /// Open the context menu at the given screen coordinates (emitted by E2 on touch hold-then-release).
     ContextMenu([f64; 2]),
     /// Show the one-time hint when pressing on empty canvas with the Connector tool.
     ConnectorHint,
+    /// The eraser was released over these strokes: clear the preview and delete them in one step.
+    Erase(Vec<String>),
 }
 
 /// Screen-pixel movement threshold distinguishing a coarse touch tap or hold-lift from a drag.
@@ -172,8 +247,23 @@ const TOUCH_DRAG_PX: f64 = 4.0;
 /// used to start a move: the bars hid, the dock dimmed and the X/Y readout showed for a few frames
 /// (a flash on every selection change, 26/11), and the release committed a 1 px nudge.
 const MOUSE_DRAG_PX: f64 = 3.0;
+/// Screen-pixel drag threshold past which an ⌥⇧ flip drag mirrors the selection on its dominant axis.
+const FLIP_DRAG_PX: f64 = 24.0;
+/// Horizontal screen pixels corresponding to a full `1.0` opacity change during an ⌥⇧⌘ drag.
+const OPACITY_DRAG_PX: f64 = 200.0;
 /// Cubic subdivision can produce up to four points per sampled span.
 const MAX_POINTER_SAMPLES: usize = 4096;
+
+/// Kind of selection modifier drag (`⌥⇧`, `⌥⇧⌘`, `⌥⌘`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModDragKind {
+    /// Mirror on the dominant drag axis once travel exceeds [`FLIP_DRAG_PX`].
+    Flip,
+    /// Adjust opacity by horizontal drag distance (`dx / 200 px`).
+    Opacity,
+    /// Uniformly scale the selection about its centre (`nav::drag_zoom_factor`).
+    Scale,
+}
 
 /// What a coarse-pointer tap (release without dragging) selects or clears.
 pub(crate) enum TapTarget {
@@ -194,10 +284,10 @@ impl TransformTarget {
         }
     }
 
-    fn resize(&self, handle: Handle, start: [f64; 2], end: [f64; 2], shift: bool) -> Vec<Node> {
+    fn resize(&self, handle: Handle, start: [f64; 2], end: [f64; 2], shift: bool, zoom: f64) -> Vec<Node> {
         match self {
             Self::Item(item) => vec![resize::resize(item, handle, start, end, shift)],
-            Self::Group { frame, members } => resize::resize_group(frame, members, handle, start, end),
+            Self::Group { frame, members } => resize::resize_group_at_zoom(frame, members, handle, start, end, zoom),
         }
     }
 
@@ -270,12 +360,57 @@ pub(crate) enum State {
         rotation: f64,
         pointer: [f64; 2],
         had_preview: bool,
+        /// Press point of a body (⌘-drag) rotate, which waits out the click slop; `None` for edge rotates.
+        start_screen: Option<[f64; 2]>,
     },
     Crop { original: Node, edge: usize, start: [f64; 2], had_preview: bool },
     /// The source follows the drag behind a fixed crop window.
-    CropPan { original: Node, start: [f64; 2], had_preview: bool },
+    CropPan { original: Node, start: [f64; 2], last_world: [f64; 2], had_preview: bool },
+    /// Vertical drag scales the image inside its fixed crop window (held `⇧V`).
+    CropZoom {
+        original: Node,
+        start_screen: [f64; 2],
+        anchor_world: [f64; 2],
+        last_screen: [f64; 2],
+        had_preview: bool,
+    },
+    /// Live colour readout under the pointer while holding `S`; copies hex on release.
+    ColorProbe { at: [f64; 2] },
+    /// Live read-only source pixel coordinate readout while holding `D`.
+    CoordProbe { item_id: String, at: [f64; 2], world: [f64; 2] },
+    /// Modifier drag on the selection (`⌥⇧` flip, `⌥⇧⌘` opacity, `⌥⌘` scale).
+    ModDrag {
+        kind: ModDragKind,
+        originals: Vec<Node>,
+        frame: Option<Node>,
+        start_screen: [f64; 2],
+        pointer: [f64; 2],
+        opacity_pct: Option<u8>,
+        had_preview: bool,
+    },
     /// `line`: Shift was held while drawing, so the stroke is a straight start-to-end line.
-    Create { tool: Tool, points: Vec<[f64; 2]>, pressures: Vec<f32>, line: bool },
+    Create {
+        tool: Tool,
+        start: [f64; 2],
+        end: [f64; 2],
+        /// Raw pointer samples retained for `DrawMode::Sketch` shape recognition.
+        sketch_points: Vec<[f64; 2]>,
+        /// Incremental freehand smoother shared by live preview and commit.
+        smoother: Option<crate::sketch::IncrementalSmoother>,
+        ink: Option<Box<crate::ink::InkBuilder>>,
+        /// Last freehand preview, updated from the smoother's settled prefix onwards.
+        preview: Option<FreehandPreview>,
+        last_pressure: f32,
+        line: bool,
+        /// Camera zoom at pointer-down: fixes the stroke's world width across preview and commit.
+        zoom: f64,
+    },
+    /// Dragging the eraser. `hit` holds the strokes marked so far, as they were when first touched.
+    Erase {
+        last: [f64; 2],
+        hit: Vec<Node>,
+        cache: select::EraseCache,
+    },
     /// Dragging from an item to another item with the Connector tool.
     Connect {
         start_id: String,
@@ -297,6 +432,7 @@ pub(crate) enum State {
         shape: CropShape,
         start_screen: [f64; 2],
         points: Vec<[f64; 2]>,
+        from_held: bool,
     },
     Marquee {
         start_screen: [f64; 2],
@@ -304,11 +440,19 @@ pub(crate) enum State {
         dragged: bool,
         mode: SelectMode,
         points: Vec<[f64; 2]>,
+        /// Selection when the press happened: what Shift adds to while the marquee selects live.
+        base: Vec<String>,
     },
 }
 
 /// Transient preview ID used while dragging a freehand drawing or connector before commit.
 pub(crate) const PREVIEW_CREATE_ID: &str = "__preview_create";
+
+#[derive(Clone, Debug)]
+enum PendingFocus {
+    Item(String),
+    Group { root: String, members: Option<Vec<String>> },
+}
 
 /// Stateful pointer gesture recognizer for pan, move, resize, and marquee.
 #[derive(Default)]
@@ -316,6 +460,13 @@ pub struct Gesture {
     pub(crate) state: State,
     active_button: Option<Button>,
     group_click: Option<(String, [f64; 2])>,
+    /// Outermost group whose frame/empty area received the previous completed click.
+    group_frame_click: Option<(String, [f64; 2])>,
+    /// Item or group a double-click press will focus on release, unless the press drags instead.
+    pending_focus: Option<PendingFocus>,
+    /// A plain press on a grouped item inside a larger selection: a release without a drag narrows to it.
+    narrow_to: Option<String>,
+    ink_serial: u64,
 }
 
 impl Gesture {
@@ -324,6 +475,8 @@ impl Gesture {
         let mut outcomes = match &self.state {
             State::Marquee { mode, .. } => vec![clear_marquee(*mode)],
             State::CropRegion { .. } => vec![Outcome::CropOutline(None)],
+            State::Create { ink: Some(_), .. } => vec![Outcome::LiveInk],
+            State::Erase { .. } => vec![Outcome::Preview(Vec::new())],
             _ => Vec::new(),
         };
         outcomes.extend(self.down_inner(p, ctx));
@@ -333,10 +486,102 @@ impl Gesture {
 
     fn down_inner(&mut self, p: &Pointer, ctx: &Ctx) -> Vec<Outcome> {
         let last_group_click = self.group_click.take().filter(|_| self.active_button.is_none());
+        let last_group_frame_click = self.group_frame_click.take().filter(|_| self.active_button.is_none());
+        self.pending_focus = None;
+        self.narrow_to = None;
         self.state = State::Idle;
         self.active_button = None;
-        let act = ctx.nav.preset.act(p.button, crate::nav::mods(p.shift, p.alt, p.ctrl, p.cmd));
-        let act = if p.button == Button::Left && (ctx.tool == Tool::Hand || p.space) { Some(Act::Pan) } else { act };
+        // Left-button bindings (PureRef Alt+drag pan) and held letters only apply to the Select tool outside
+        // crop mode and text editing, so other tools keep their own Alt/Shift gestures.
+        let plain_left = p.button == Button::Left && ctx.tool == Tool::Select && !ctx.crop_mode && !ctx.editing_text;
+        let primary = p.cmd || p.ctrl;
+        // Selection modifier drags (⌥⇧ flip, ⌥⇧⌘ opacity, ⌥⌘ scale) take precedence over nav-preset
+        // Alt-pan. Like PureRef they act on the current selection wherever the press lands (empty canvas too,
+        // keeping the selection); with nothing selected a press on an item selects it first, and empty canvas
+        // falls through to today's preset behaviour.
+        if plain_left && !ctx.read_only && p.alt && (p.shift || primary) {
+            let world = ctx.camera.to_world(p.at);
+            // A selection that holds only locked items / bound connectors keeps the selection and does nothing:
+            // no re-selection, no marquee, no pan.
+            if !ctx.selection.is_empty() && unlocked_originals(ctx.selection, ctx).is_empty() {
+                return Vec::new();
+            }
+            let selected = unlocked_originals(ctx.selection, ctx);
+            // With nothing selected, resolve the press like ⌘ rotate: an unlocked item (same hit as held `V`: a
+            // locked item on top never hides the unlocked one below), else a group's exposed fill or empty interior.
+            let (hit, fill_ids) = if selected.is_empty() {
+                let top = select::hit_at(ctx.items, world, ctx.camera.zoom).map(|idx| ctx.items[idx]);
+                match fill_press_target(ctx, world, top) {
+                    Some(ids) => (None, Some(ids)),
+                    None => match top {
+                        Some(item) => (Some(item), None),
+                        None => {
+                            let slop = if ctx.coarse { TOUCH_DRAG_PX } else { MOUSE_DRAG_PX };
+                            (None, group_frame_hit(ctx, world, None, p.at, slop).map(|(_, ids, _)| ids))
+                        }
+                    },
+                }
+            } else {
+                (None, None)
+            };
+            if !selected.is_empty() || hit.is_some() || fill_ids.is_some() {
+                let (originals, outcomes) = match (hit, fill_ids) {
+                    (Some(item), _) => {
+                        let (next_selection, outcomes) = select_for_press(item, false, ctx);
+                        (unlocked_originals(&next_selection, ctx), outcomes)
+                    }
+                    (None, Some(ids)) => (unlocked_originals(&ids, ctx), vec![Outcome::Select(ids)]),
+                    (None, None) => (selected, Vec::new()),
+                };
+                if originals.is_empty() {
+                    return outcomes;
+                }
+                let kind = match (p.shift, primary) {
+                    (true, true) => ModDragKind::Opacity,
+                    (true, false) => ModDragKind::Flip,
+                    (false, true) => ModDragKind::Scale,
+                    (false, false) => unreachable!(),
+                };
+                let frame = matches!(kind, ModDragKind::Scale | ModDragKind::Flip)
+                    .then(|| transform::group_frame(originals.iter()));
+                // The opacity readout appears once the drag passes the slop, like the preview.
+                self.state = State::ModDrag {
+                    kind,
+                    originals,
+                    frame,
+                    start_screen: p.at,
+                    pointer: p.at,
+                    opacity_pct: None,
+                    had_preview: false,
+                };
+                return outcomes;
+            }
+            if select::hit_any_at(ctx.items, world, ctx.camera.zoom).is_some() {
+                // Only locked items here: no modifier drag, and no preset Alt-pan either.
+                return Vec::new();
+            }
+        }
+        let held = if plain_left && !ctx.read_only { p.held } else { None };
+        let act = if p.button != Button::Left || plain_left {
+            ctx.nav.preset.act(p.button, crate::nav::mods(p.shift, p.alt, p.ctrl, p.cmd))
+        } else {
+            None
+        };
+        // Bypass space-pan when Shift+Space presses on an unlocked item in Select mode so ⇧+Space starts
+        // a 2D neighbour-snapping move under presets that use Space for panning (miref/blender/maya/photoshop).
+        let space_pan = p.space
+            && ctx.nav.preset.space_pan
+            && !(plain_left
+                && !ctx.read_only
+                && p.shift
+                && select::hit_at(ctx.items, ctx.camera.to_world(p.at), ctx.camera.zoom).is_some());
+        let act = if p.button == Button::Left && (ctx.tool == Tool::Hand || space_pan) {
+            Some(Act::Pan)
+        } else if held == Some('z') {
+            Some(Act::Zoom)
+        } else {
+            act
+        };
         if ctx.read_only && act.is_none() && p.button == Button::Left {
             // Locks guard edits, so a viewer opens locked media too: the topmost content item under the pointer.
             let world = ctx.camera.to_world(p.at);
@@ -375,7 +620,8 @@ impl Gesture {
                 self.state = match act {
                     Some(Act::Pan) => State::Pan { start: p.at, camera: ctx.camera, coarse_tap: None, dragged: true },
                     Some(Act::Zoom) => State::Zoom { start: p.at, camera: ctx.camera },
-                    None => State::Idle,
+                    // The shell moves the window; a click without travel still opens the context menu.
+                    Some(Act::MoveWindow) | None => State::Idle,
                 };
             }
             return Vec::new();
@@ -397,20 +643,105 @@ impl Gesture {
                 vec![Outcome::ConnectorHint]
             };
         }
-        if ctx.tool == Tool::Draw || (ctx.tool == Tool::Rectangle && ctx.shape_tool.is_line()) {
-            let line = p.shift || (ctx.tool == Tool::Rectangle && ctx.shape_tool.is_line());
+        if ctx.tool == Tool::Draw && ctx.draw_mode == DrawMode::Eraser {
+            if !is_finite_point(world) {
+                return Vec::new();
+            }
+            let mut hit = Vec::new();
+            let mut cache = select::EraseCache::default();
+            let marked = erase_mark(ctx, world, world, &mut hit, &mut cache);
+            let out = if marked { vec![Outcome::Preview(faded(&hit))] } else { Vec::new() };
+            self.state = State::Erase { last: world, hit, cache };
+            return out;
+        }
+        let is_draw_shape = ctx.draw_session
+            && matches!(ctx.tool, Tool::Rectangle | Tool::Ellipse)
+            && !ctx.shape_tool.is_line();
+        if ctx.tool == Tool::Draw || (ctx.tool == Tool::Rectangle && ctx.shape_tool.is_line()) || is_draw_shape {
+            if !is_finite_point(world) {
+                return Vec::new();
+            }
+            let line = p.shift || (ctx.tool == Tool::Rectangle && ctx.shape_tool.is_line()) || is_draw_shape;
+            let pressure = p.pressure();
+            let zoom = ctx.camera.zoom;
+            let ink = if ctx.tool == Tool::Draw && !line && ctx.draw_mode == DrawMode::Pen {
+                self.ink_serial = self.ink_serial.wrapping_add(1);
+                start_ink(world, p, ctx, self.ink_serial).map(Box::new)
+            } else {
+                None
+            };
+            let smoother = (ctx.tool == Tool::Draw && !line && ink.is_none()).then(|| {
+                let mut smoother =
+                    crate::sketch::IncrementalSmoother::new(zoom, ctx.draw_mode == DrawMode::Pen);
+                smoother.push(world, pressure);
+                smoother
+            });
+            let sketch_points = if ctx.tool == Tool::Draw && !line && ctx.draw_mode == DrawMode::Sketch {
+                vec![world]
+            } else {
+                Vec::new()
+            };
+            // A freehand stroke shows its dot right away, so a tap commits what was on screen.
+            let mut preview = None;
+            let out = match &smoother {
+                Some(smoother) => {
+                    vec![Outcome::Preview(vec![refresh_freehand_preview(&mut preview, smoother, ctx, zoom)])]
+                }
+                None if ink.is_some() => vec![Outcome::LiveInk],
+                None => Vec::new(),
+            };
             self.state = State::Create {
                 tool: ctx.tool,
-                points: vec![world],
-                pressures: vec![p.pressure()],
+                start: world,
+                end: world,
+                sketch_points,
+                smoother,
+                ink,
+                preview,
+                last_pressure: pressure,
                 line,
+                zoom,
             };
-            return Vec::new();
+            return out;
         }
         if ctx.tool != Tool::Select {
             return vec![Outcome::Place(world)];
         }
-        if !ctx.crop_mode && !ctx.editing_text && p.button == Button::Left && p.alt && !p.cmd && !p.ctrl {
+        if held == Some('s') {
+            self.state = State::ColorProbe { at: p.at };
+            return vec![Outcome::PickPixel(p.at, 3)];
+        }
+        if held == Some('c') {
+            if let Some(idx) = select::hit_at(ctx.items, world, ctx.camera.zoom) {
+                let item = ctx.items[idx];
+                if !item.locked && transform::crop_capable(item) {
+                    let mut outcomes = Vec::new();
+                    if ctx.selection != [item.id.as_str()] {
+                        outcomes.push(Outcome::Select(vec![item.id.clone()]));
+                    }
+                    let uv = crop_uv_clamped(item, world, true);
+                    self.state = State::CropRegion {
+                        original: item.clone(),
+                        shape: CropShape::Rect,
+                        start_screen: p.at,
+                        points: vec![uv],
+                        from_held: true,
+                    };
+                    return outcomes;
+                }
+            }
+            return Vec::new();
+        }
+        if held == Some('d') {
+            if let Some(idx) = select::hit_at(ctx.items, world, ctx.camera.zoom) {
+                let item = ctx.items[idx];
+                if !item.locked && transform::crop_capable(item) {
+                    self.state = State::CoordProbe { item_id: item.id.clone(), at: p.at, world };
+                }
+            }
+            return Vec::new();
+        }
+        if held == Some('v') && p.shift {
             if let Some(idx) = select::hit_at(ctx.items, world, ctx.camera.zoom) {
                 let item = ctx.items[idx];
                 if !item.locked && transform::crop_capable(item) && item.crop.is_some() {
@@ -418,7 +749,33 @@ impl Gesture {
                     if ctx.selection != [item.id.as_str()] {
                         outcomes.push(Outcome::Select(vec![item.id.clone()]));
                     }
-                    self.state = State::CropPan { original: item.clone(), start: world, had_preview: false };
+                    self.state = State::CropZoom {
+                        original: item.clone(),
+                        start_screen: p.at,
+                        anchor_world: world,
+                        last_screen: p.at,
+                        had_preview: false,
+                    };
+                    return outcomes;
+                }
+            }
+            return Vec::new();
+        }
+        // Held V pans the crop (Option/Alt + drag pans the camera in every preset).
+        if held == Some('v') && !p.shift {
+            if let Some(idx) = select::hit_at(ctx.items, world, ctx.camera.zoom) {
+                let item = ctx.items[idx];
+                if !item.locked && transform::crop_capable(item) && item.crop.is_some() {
+                    let mut outcomes = Vec::new();
+                    if ctx.selection != [item.id.as_str()] {
+                        outcomes.push(Outcome::Select(vec![item.id.clone()]));
+                    }
+                    self.state = State::CropPan {
+                        original: item.clone(),
+                        start: world,
+                        last_world: world,
+                        had_preview: false,
+                    };
                     return outcomes;
                 }
             }
@@ -430,6 +787,9 @@ impl Gesture {
             select::hit_at(ctx.items, world, ctx.camera.zoom)
         }
         .map(|idx| ctx.items[idx]);
+        // An exposed group fill selects and moves its whole group; it is never an item hit.
+        let fill = fill_press_target(ctx, world, hit).or_else(|| frame_press_target(ctx, world, hit));
+        let hit = if fill.is_some() { None } else { hit };
         let slop = if ctx.coarse { TOUCH_DRAG_PX } else { MOUSE_DRAG_PX };
         let double_click = |item: &Node| {
             // The platform counts nearby presses, including presses on other canvas targets.
@@ -439,11 +799,25 @@ impl Gesture {
                 .is_some_and(|(id, start)| id == &item.id && screen_dist(p.at, *start) <= slop)
                 && ctx.selection.contains(&item.id);
             if p.clicks >= 2 && !p.shift && !item.locked && (item.group.is_none() || same_group_member) {
-                double_click_outcome(item)
+                // A grouped stroke has no double-click action: it drills in, so it can be detached.
+                let drilled_in = ctx.selection == [item.id.as_str()];
+                double_click_outcome(item, drilled_in).or_else(|| {
+                    (item.group.is_some() && item.kind == Kind::Path)
+                        .then(|| Outcome::Select(vec![item.id.clone()]))
+                })
             } else {
                 None
             }
         };
+        // Focus is view-only, so a double-click on a locked image, GIF, video or frame on top still zooms to it
+        // (locks guard edits; a locked member cannot be drilled into, so it focuses at once).
+        if !ctx.crop_mode && !ctx.editing_text && p.clicks >= 2 && !p.shift && p.button == Button::Left
+            && let Some(item) = select::hit_any_at(ctx.items, world, ctx.camera.zoom).map(|idx| ctx.items[idx])
+            && item.locked
+            && matches!(item.kind, Kind::Image | Kind::Gif | Kind::Video | Kind::Frame)
+        {
+            return vec![Outcome::FocusToggle(item.id.clone())];
+        }
         if !ctx.crop_mode && !ctx.editing_text
             && let Some(item) = hit
             && ctx.coarse
@@ -458,13 +832,14 @@ impl Gesture {
                         if ctx.crop_shape != CropShape::Rect || item.crop_shape != CropShape::Rect {
                             if let Some(uv) = transform::crop_start_uv(item, world, ctx.camera.zoom) {
                                 self.state = if p.alt && item.crop.is_some() {
-                                    State::CropPan { original: item.clone(), start: world, had_preview: false }
+                                    State::CropPan { original: item.clone(), start: world, last_world: world, had_preview: false }
                                 } else {
                                     State::CropRegion {
                                         original: item.clone(),
                                         shape: ctx.crop_shape,
                                         start_screen: p.at,
                                         points: vec![uv],
+                                        from_held: false,
                                     }
                                 };
                                 return Vec::new();
@@ -475,7 +850,7 @@ impl Gesture {
                         } else if transform::point_in_crop_frame(item, world)
                             || (p.alt && transform::crop_start_uv(item, world, ctx.camera.zoom).is_some())
                         {
-                            self.state = State::CropPan { original: item.clone(), start: world, had_preview: false };
+                            self.state = State::CropPan { original: item.clone(), start: world, last_world: world, had_preview: false };
                             return Vec::new();
                         }
                     }
@@ -496,7 +871,7 @@ impl Gesture {
                         };
                         return Vec::new();
                     }
-                    match handle_hit_at(item, &ctx.camera, p.at, metrics) {
+                    match handle_hit_at(item, &ctx.camera, p.at, metrics, p.clicks < 2) {
                         Some(HandleHit::Param(kind)) => {
                             self.state = State::ParamHandle {
                                 original: item.clone(),
@@ -532,7 +907,7 @@ impl Gesture {
             let mut frame = transform::group_frame(members.iter().copied());
             frame.locked |= ctx.unshown_group_members.iter().any(|item| item.locked);
             let metrics = select::handle_metrics(ctx.coarse);
-            let handle = select::handle_at_with(&frame, &ctx.camera, p.at, metrics);
+            let handle = select::handle_at_with_band(&frame, &ctx.camera, p.at, metrics, p.clicks < 2);
             let edge = select::rotate_zone_at_with(&frame, &ctx.camera, p.at, metrics);
             if handle.is_some() || edge.is_some() {
                 let members = members.into_iter()
@@ -547,6 +922,143 @@ impl Gesture {
                 };
                 return Vec::new();
             }
+        }
+        // Ungrouped multi-selection: one box, any handle scales every item uniformly (PureRef).
+        if !ctx.crop_mode && !ctx.editing_text && ctx.selection.len() >= 2
+            && crate::doc::selected_group(ctx.groups, ctx.items, ctx.unshown_group_members, ctx.selection).is_none()
+        {
+            let sel_ids: std::collections::HashSet<&str> = ctx.selection.iter().map(String::as_str).collect();
+            let selected: Vec<&Node> = ctx.items.iter().copied().filter(|item| sel_ids.contains(item.id.as_str())).collect();
+            if let Some((frame, members)) = multi_scale(&selected, ctx.unshown_group_members) {
+                let metrics = select::handle_metrics(ctx.coarse);
+                if let Some(handle) = select::handle_at_with_band(&frame, &ctx.camera, p.at, metrics, p.clicks < 2) {
+                    let members = members.into_iter().cloned().collect();
+                    self.state = State::Resize {
+                        target: TransformTarget::Group { frame, members },
+                        handle,
+                        start: world,
+                        had_preview: false,
+                    };
+                    return Vec::new();
+                }
+            }
+        }
+        // PureRef "Left MB + ⌘/Ctrl" rotates the item under the pointer (free); with Shift it snaps to 15°.
+        // After every handle check, so ⌘-drag on a handle keeps its snap-disabled resize / param / connector end.
+        // macOS Ctrl+click is a right-click, so only ⌘ counts there.
+        if plain_left && !ctx.read_only && !p.alt && p.held.is_none()
+            && (p.cmd || (p.ctrl && !cfg!(target_os = "macos")))
+        {
+            // Like PureRef, ⌘-drag turns the current selection around its centre wherever the press lands (empty
+            // canvas too, keeping the selection). With nothing selected: the item under the pointer, else a group's
+            // exposed fill or empty interior/padding (a group always turns as a whole).
+            let has_selection = !ctx.selection.is_empty();
+            let item = select::hit_at(ctx.items, world, ctx.camera.zoom).map(|idx| ctx.items[idx]);
+            let pressed = match (item, &fill) {
+                _ if has_selection => Some((ctx.selection.to_vec(), None)),
+                (_, Some(ids)) => Some((ids.clone(), None)),
+                (Some(item), None) if item.kind != Kind::Connector => Some((Vec::new(), Some(item))),
+                (Some(_), None) => None,
+                (None, None) => group_frame_hit(ctx, world, None, p.at, slop).map(|(_, ids, _)| (ids, None)),
+            };
+            if let Some((ids, item)) = pressed {
+                let (next_selection, outcomes) = match item {
+                    Some(item) => select_for_press(item, false, ctx),
+                    None if same_set(ctx.selection, &ids) => (ids, Vec::new()),
+                    None => (ids.clone(), vec![Outcome::Select(ids)]),
+                };
+                let originals: Vec<Node> = unlocked_originals(&next_selection, ctx)
+                    .into_iter()
+                    .filter(|n| n.kind != Kind::Connector)
+                    .collect();
+                if originals.is_empty() {
+                    return outcomes;
+                }
+                let target = match originals.as_slice() {
+                    [only] => TransformTarget::Item(only.clone()),
+                    _ => {
+                        let members: Vec<Node> = originals
+                            .into_iter()
+                            .chain(ctx.unshown_group_members.iter().copied().cloned())
+                            .collect();
+                        TransformTarget::Group { frame: transform::group_frame(members.iter()), members }
+                    }
+                };
+                self.state = rotate_state(target, RotateEdge::Right, world, p.at);
+                if let State::Rotate { start_screen, .. } = &mut self.state {
+                    *start_screen = Some(p.at);
+                }
+                return outcomes;
+            }
+        }
+        if let Some(ids) = fill {
+            let same = same_set(ctx.selection, &ids);
+            // Double-click on an exposed fill zooms to the group on release (a drag moves it instead).
+            if p.clicks >= 2 && !p.shift && p.button == Button::Left
+                && let Some(root) = ctx.items.iter().find(|i| i.id == ids[0]).and_then(|i| i.group.as_deref())
+                    .map(|g| crate::doc::outermost_group_id(ctx.groups, g).to_owned())
+            {
+                let any_unlocked = ctx.items.iter().any(|i| !i.locked && ids.contains(&i.id));
+                self.pending_focus = Some(PendingFocus::Group { root, members: any_unlocked.then(|| ids.clone()) });
+            }
+            if ctx.coarse {
+                if same {
+                    let originals = unlocked_originals(&ids, ctx);
+                    if !originals.is_empty() {
+                        self.state = State::Move {
+                            start: world,
+                            start_screen: p.at,
+                            originals,
+                            had_preview: false,
+                            coarse: true,
+                            held_at: None,
+                        };
+                    }
+                } else {
+                    self.state = State::Pan {
+                        start: p.at,
+                        camera: ctx.camera,
+                        coarse_tap: Some(TapTarget::Item { id: ids[0].clone(), group_ids: ids }),
+                        dragged: false,
+                    };
+                }
+                return Vec::new();
+            }
+            let mut outcomes = Vec::new();
+            let next = if p.shift && !p.space {
+                let mut next = ctx.selection.to_vec();
+                if ids.iter().all(|id| next.contains(id)) {
+                    next.retain(|id| !ids.contains(id));
+                } else {
+                    for id in &ids {
+                        if !next.contains(id) {
+                            next.push(id.clone());
+                        }
+                    }
+                }
+                outcomes.push(Outcome::Select(next.clone()));
+                next
+            } else if same {
+                ctx.selection.to_vec()
+            } else {
+                outcomes.push(Outcome::Select(ids.clone()));
+                ids
+            };
+            let originals = unlocked_originals(&next, ctx);
+            if !originals.is_empty() {
+                self.state = State::Move {
+                    start: world,
+                    start_screen: p.at,
+                    originals,
+                    had_preview: false,
+                    coarse: false,
+                    held_at: None,
+                };
+            } else if let Some(PendingFocus::Group { root, members }) = self.pending_focus.take() {
+                // Nothing can move (fully locked group): the double-click focuses at once.
+                outcomes.extend(group_focus_outcomes(ctx, root, members));
+            }
+            return outcomes;
         }
         if ctx.coarse {
             if let Some(item) = hit {
@@ -579,6 +1091,30 @@ impl Gesture {
                 };
                 return Vec::new();
             }
+            if !ctx.crop_mode && !ctx.editing_text && !p.shift {
+                if p.clicks >= 2
+                    && let Some((root, members, any_unlocked)) =
+                        group_frame_hit(ctx, world, last_group_frame_click.as_ref(), p.at, slop)
+                {
+                    // Focus waits for the release: a double-tap press that drags pans instead.
+                    self.pending_focus = Some(PendingFocus::Group {
+                        root,
+                        members: any_unlocked.then_some(members),
+                    });
+                    self.state = State::Pan {
+                        start: p.at,
+                        camera: ctx.camera,
+                        coarse_tap: Some(TapTarget::Empty),
+                        dragged: false,
+                    };
+                    return Vec::new();
+                }
+                if p.clicks == 1
+                    && let Some((root, _, _)) = group_frame_hit(ctx, world, None, p.at, slop)
+                {
+                    self.group_frame_click = Some((root, p.at));
+                }
+            }
             self.state = State::Pan {
                 start: p.at,
                 camera: ctx.camera,
@@ -598,14 +1134,27 @@ impl Gesture {
                 }
                 return outcomes;
             }
-            if let Some(outcome) = double_click(item) {
-                return vec![outcome];
-            }
+            // Focus waits for the release: a double-click press that drags moves the item instead.
+            let focus = match double_click(item) {
+                Some(Outcome::FocusToggle(id)) => Some(id),
+                Some(outcome) => return vec![outcome],
+                None => None,
+            };
             if !p.shift && item.group.is_some() {
                 self.group_click = Some((item.id.clone(), p.at));
+                if ctx.canvas_first && ctx.selection.len() > 1 && ctx.selection.contains(&item.id) {
+                    self.narrow_to = Some(item.id.clone());
+                }
             }
-            let (next_selection, outcomes) = select_for_press(item, p.shift, ctx);
+            let (next_selection, mut outcomes) = select_for_press(item, p.shift && !p.space, ctx);
             let originals = unlocked_originals(&next_selection, ctx);
+            if let Some(id) = focus {
+                if originals.is_empty() {
+                    outcomes.push(Outcome::FocusToggle(id));
+                    return outcomes;
+                }
+                self.pending_focus = Some(PendingFocus::Item(id));
+            }
             if !originals.is_empty() {
                 self.state = State::Move {
                     start: world,
@@ -623,6 +1172,31 @@ impl Gesture {
             }
             return outcomes;
         }
+        if !ctx.crop_mode && !ctx.editing_text && !p.shift {
+            if p.clicks >= 2
+                && let Some((root, members, any_unlocked)) =
+                    group_frame_hit(ctx, world, last_group_frame_click.as_ref(), p.at, slop)
+            {
+                self.pending_focus = Some(PendingFocus::Group {
+                    root,
+                    members: any_unlocked.then_some(members),
+                });
+                self.state = State::Marquee {
+                    start_screen: p.at,
+                    held_at: None,
+                    dragged: false,
+                    mode: ctx.select_mode,
+                    points: vec![world],
+                    base: ctx.selection.to_vec(),
+                };
+                return Vec::new();
+            }
+            if p.clicks == 1
+                && let Some((root, _, _)) = group_frame_hit(ctx, world, None, p.at, slop)
+            {
+                self.group_frame_click = Some((root, p.at));
+            }
+        }
         let mut outcomes = Vec::new();
         if !p.shift && !ctx.selection.is_empty() {
             outcomes.push(Outcome::Select(Vec::new()));
@@ -633,6 +1207,7 @@ impl Gesture {
             dragged: true,
             mode: ctx.select_mode,
             points: vec![world],
+            base: ctx.selection.to_vec(),
         };
         outcomes
     }
@@ -668,14 +1243,21 @@ impl Gesture {
                 if !*had_preview && screen_dist(p.at, *start_screen) <= if *coarse { TOUCH_DRAG_PX } else { MOUSE_DRAG_PX } {
                     return Vec::new();
                 }
-                let dx = world[0] - start[0];
-                let dy = world[1] - start[1];
+                let (dx, dy) = move_delta(p, *start, *start_screen, &ctx.camera);
                 if dx == 0. && dy == 0. && !*had_preview {
                     return Vec::new();
                 }
                 *had_preview = true;
                 *held_at = None;
                 vec![Outcome::Preview(shifted(originals, dx, dy))]
+            }
+            State::Erase { last, hit, cache } => {
+                if !is_finite_point(world) {
+                    return Vec::new();
+                }
+                let marked = erase_mark(ctx, *last, world, hit, cache);
+                *last = world;
+                if marked { vec![Outcome::Preview(faded(hit))] } else { Vec::new() }
             }
             State::DragCopyOnly { start_screen, dragged, .. } => {
                 if !*dragged && screen_dist(p.at, *start_screen) > MOUSE_DRAG_PX {
@@ -688,7 +1270,7 @@ impl Gesture {
                     return Vec::new();
                 }
                 *had_preview = true;
-                vec![Outcome::Preview(target.resize(*handle, *start, world, p.shift))]
+                vec![Outcome::Preview(target.resize(*handle, *start, world, p.shift, ctx.camera.zoom))]
             }
             State::ParamHandle { original, kind, start, had_preview } => {
                 if world == *start && !*had_preview {
@@ -700,7 +1282,11 @@ impl Gesture {
                 crate::markup::apply_param_handle_drag(&mut next, *kind, local);
                 vec![Outcome::Preview(vec![next])]
             }
-            State::Rotate { target, start_angle, rotation, pointer, had_preview, .. } => {
+            State::Rotate { target, start_angle, rotation, pointer, had_preview, start_screen, .. } => {
+                // A body rotate (⌘-drag) waits out the click slop; edge rotates start at once.
+                if !*had_preview && start_screen.is_some_and(|s| screen_dist(p.at, s) <= drag_slop(ctx)) {
+                    return Vec::new();
+                }
                 *rotation = drag_rotation(target.frame(), *start_angle, world, p.shift);
                 *pointer = p.at;
                 *had_preview = true;
@@ -711,7 +1297,8 @@ impl Gesture {
                 let next = transform::crop_drag(original, *edge, [world[0]-start[0], world[1]-start[1]]);
                 vec![Outcome::Preview(vec![next])]
             }
-            State::CropPan { original, start, had_preview } => {
+            State::CropPan { original, start, last_world, had_preview } => {
+                *last_world = world;
                 if world == *start && !*had_preview {
                     return Vec::new();
                 }
@@ -719,10 +1306,97 @@ impl Gesture {
                 let next = transform::crop_pan(original, [world[0] - start[0], world[1] - start[1]]);
                 vec![Outcome::Preview(vec![next])]
             }
-            State::Create { tool, points, pressures, line } => {
+            State::CropZoom { original, start_screen, anchor_world, last_screen, had_preview } => {
+                *last_screen = p.at;
+                let dy = p.at[1] - start_screen[1];
+                // A release tremor within the click slop never zooms the crop.
+                if !*had_preview && screen_dist(p.at, *start_screen) <= drag_slop(ctx) {
+                    return Vec::new();
+                }
+                *had_preview = true;
+                let factor = crate::nav::drag_zoom_factor(0.0, dy, &ctx.nav);
+                let next = transform::crop_scale(original, *anchor_world, factor, false);
+                vec![Outcome::Preview(vec![next])]
+            }
+            State::ColorProbe { at } => {
+                *at = p.at;
+                vec![Outcome::PickPixel(p.at, 3)]
+            }
+            State::CoordProbe { item_id, at, world: probe_world } => {
+                *at = p.at;
+                *probe_world = world;
+                if let Some(idx) = select::hit_at(ctx.items, world, ctx.camera.zoom) {
+                    let item = ctx.items[idx];
+                    if !item.locked && transform::crop_capable(item) {
+                        *item_id = item.id.clone();
+                    }
+                }
+                Vec::new()
+            }
+            State::ModDrag { kind, originals, frame, start_screen, pointer, opacity_pct, had_preview } => {
+                *pointer = p.at;
+                // A release tremor within the click slop never scales, fades or flips.
+                if !*had_preview && screen_dist(p.at, *start_screen) <= drag_slop(ctx) {
+                    return Vec::new();
+                }
+                let Some(next) = apply_mod_drag(*kind, originals, frame.as_ref(), *start_screen, p.at, ctx) else {
+                    return if *had_preview {
+                        vec![Outcome::Preview(originals.clone())]
+                    } else {
+                        Vec::new()
+                    };
+                };
+                if *kind == ModDragKind::Opacity {
+                    *opacity_pct = Some(opacity_percent(&next));
+                }
+                *had_preview = true;
+                vec![Outcome::Preview(next)]
+            }
+            State::Create { tool, start, end, sketch_points, smoother, ink, preview, last_pressure, line, zoom } => {
+                if !is_finite_point(world) {
+                    return Vec::new();
+                }
+                let became_line = p.shift && !*line;
                 *line |= p.shift;
-                sample_stroke(points, pressures, world, p.pressure(), *line);
-                vec![Outcome::Preview(vec![build_create_node(*tool, points, ctx, true)])]
+                let pressure = p.pressure();
+                let moved = world != *end;
+                if *line || moved {
+                    *last_pressure = pressure;
+                }
+                *end = world;
+                if *line {
+                    if !moved && !became_line {
+                        return Vec::new();
+                    }
+                    let mut outcomes = Vec::new();
+                    if ink.take().is_some() {
+                        outcomes.push(Outcome::LiveInk);
+                    }
+                    *smoother = None;
+                    *preview = None;
+                    sketch_points.clear();
+                    outcomes.push(Outcome::Preview(vec![build_create_node(*tool, &[*start, *end], None, ctx, *zoom, true)]));
+                    return outcomes;
+                }
+                if let Some(builder) = ink {
+                    return if builder.push(world, p.pressure.filter(|v| v.is_finite()).map(|_| pressure)) {
+                        vec![Outcome::LiveInk]
+                    } else {
+                        Vec::new()
+                    };
+                }
+                if ctx.draw_mode == DrawMode::Sketch {
+                    sample_contour(sketch_points, world, false);
+                }
+                let Some(smoother) = smoother.as_mut() else {
+                    return vec![Outcome::Preview(vec![build_create_node(*tool, &[*start, *end], None, ctx, *zoom, true)])];
+                };
+                smoother.set_zoom(ctx.camera.zoom);
+                if !smoother.push(world, pressure) {
+                    // Same position again: the ink on screen is already current.
+                    return Vec::new();
+                }
+                vec![Outcome::Preview(vec![refresh_freehand_preview(preview, smoother, ctx, *zoom)])]
             }
             State::Connect { start_id, current, hover_id, had_preview } => {
                 *current = world;
@@ -746,14 +1420,14 @@ impl Gesture {
                 *hover_id = target.map(|item| item.id.clone());
                 vec![Outcome::Preview(vec![reconnected_node(original, *end, target, world, ctx)])]
             }
-            State::CropRegion { original, shape, start_screen, points } => {
+            State::CropRegion { original, shape, start_screen, points, from_held } => {
                 if screen_dist(p.at, *start_screen) <= TOUCH_DRAG_PX && points.len() == 1 {
                     return Vec::new();
                 }
-                sample_crop(points, original, *shape, world);
+                sample_crop(points, original, *shape, world, *from_held);
                 vec![Outcome::CropOutline(transform::crop_outline(original, *shape, points))]
             }
-            State::Marquee { start_screen, held_at, dragged, mode, points } => {
+            State::Marquee { start_screen, held_at, dragged, mode, points, base } => {
                 if !*dragged {
                     if screen_dist(p.at, *start_screen) <= TOUCH_DRAG_PX {
                         return Vec::new();
@@ -775,7 +1449,15 @@ impl Gesture {
                         Outcome::ShapedMarquee(Some(Marquee::Lasso(points.clone())))
                     }
                 };
-                vec![outline]
+                // Live selection: the same hit rule as on release, only sent when the set changed.
+                let mut sampled = points.clone();
+                sample_contour(&mut sampled, world, *mode != SelectMode::Lasso);
+                let ids = marquee_ids(ctx, *mode, &sampled, base, p.shift);
+                let mut outcomes = vec![outline];
+                if ids.as_slice() != ctx.selection {
+                    outcomes.push(Outcome::Select(ids));
+                }
+                outcomes
             }
         }
     }
@@ -790,10 +1472,15 @@ impl Gesture {
         self.clear_dragged_group_click(p, ctx);
         self.active_button = None;
         let world = ctx.camera.to_world(p.at);
+        let pending_focus = self.pending_focus.take();
+        let narrow_to = self.narrow_to.take();
         match std::mem::take(&mut self.state) {
             State::Pan { start, coarse_tap: Some(target), dragged: false, .. }
                 if screen_dist(p.at, start) <= TOUCH_DRAG_PX =>
             {
+                if let Some(PendingFocus::Group { root, members }) = pending_focus {
+                    return group_focus_outcomes(ctx, root, members);
+                }
                 resolve_tap(target, p, ctx)
             }
             State::Idle | State::Pan { .. } | State::Zoom { .. } | State::DragCopyOnly { .. } => Vec::new(),
@@ -802,10 +1489,13 @@ impl Gesture {
                     return vec![Outcome::ContextMenu(at)];
                 }
                 if !had_preview && screen_dist(p.at, start_screen) <= if coarse { TOUCH_DRAG_PX } else { MOUSE_DRAG_PX } {
-                    return Vec::new();
+                    return match pending_focus {
+                        Some(PendingFocus::Item(id)) => vec![Outcome::FocusToggle(id)],
+                        Some(PendingFocus::Group { root, members }) => group_focus_outcomes(ctx, root, members),
+                        _ => narrow_to.map(|id| vec![Outcome::Select(vec![id])]).unwrap_or_default(),
+                    };
                 }
-                let dx = world[0] - start[0];
-                let dy = world[1] - start[1];
+                let (dx, dy) = move_delta(p, start, start_screen, &ctx.camera);
                 if dx == 0. && dy == 0. {
                     return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
                 }
@@ -815,7 +1505,7 @@ impl Gesture {
                 if world == start {
                     return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
                 }
-                let next = target.resize(handle, start, world, p.shift);
+                let next = target.resize(handle, start, world, p.shift, ctx.camera.zoom);
                 if next == target.originals() {
                     return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
                 }
@@ -833,12 +1523,13 @@ impl Gesture {
                 }
                 vec![Outcome::Commit(vec![next])]
             }
-            State::Rotate { target, start_angle, had_preview, .. } => {
+            State::Rotate { target, start_angle, had_preview, start_screen, .. } => {
+                if !had_preview && start_screen.is_some() { return Vec::new(); }
                 let frame = target.frame();
                 let angle = angle_to(frame, world);
                 if !had_preview && angle == start_angle { return Vec::new(); }
                 let next = target.rotate(drag_rotation(frame, start_angle, world, p.shift));
-                if matches!(target, TransformTarget::Group { .. }) && next == target.originals() {
+                if next == target.originals() {
                     return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
                 }
                 vec![Outcome::Commit(next)]
@@ -847,7 +1538,7 @@ impl Gesture {
                 if !had_preview { return Vec::new(); }
                 vec![Outcome::Commit(vec![transform::crop_drag(&original, edge, [world[0]-start[0], world[1]-start[1]])])]
             }
-            State::CropPan { original, start, had_preview } => {
+            State::CropPan { original, start, had_preview, .. } => {
                 if world == start {
                     return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
                 }
@@ -857,21 +1548,92 @@ impl Gesture {
                 }
                 vec![Outcome::Commit(vec![next])]
             }
-            State::Create { tool, mut points, mut pressures, line } => {
-                let line = line || p.shift;
+            State::CropZoom { original, start_screen, anchor_world, had_preview, .. } => {
+                let dy = p.at[1] - start_screen[1];
+                if !had_preview || dy == 0.0 {
+                    return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
+                }
+                let factor = crate::nav::drag_zoom_factor(0.0, dy, &ctx.nav);
+                let next = transform::crop_scale(&original, anchor_world, factor, false);
+                if next == original {
+                    return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
+                }
+                vec![Outcome::Commit(vec![next])]
+            }
+            State::ColorProbe { .. } => vec![Outcome::FinishColorProbe],
+            State::CoordProbe { .. } => Vec::new(),
+            State::ModDrag { kind, originals, frame, start_screen, had_preview, .. } => {
+                if had_preview
+                    && let Some(next) = apply_mod_drag(kind, &originals, frame.as_ref(), start_screen, p.at, ctx)
+                    && next != originals
+                {
+                    vec![Outcome::Commit(next)]
+                } else if had_preview {
+                    vec![Outcome::Preview(Vec::new())]
+                } else {
+                    Vec::new()
+                }
+            }
+            State::Create { tool, start, end, mut sketch_points, mut smoother, ink, last_pressure, line, zoom, .. } => {
+                // Shift first seen on release is ignored: the preview never showed a line.
                 // Pointer Events report zero pressure after the pointer is released.
                 let pressure = if p.pressure == Some(0.0) {
-                    pressures.last().copied().unwrap_or_else(|| p.pressure())
+                    last_pressure
                 } else {
                     p.pressure()
                 };
-                sample_stroke(&mut points, &mut pressures, world, pressure, line);
+                let end = if is_finite_point(world) { world } else { end };
+                if let Some(mut builder) = ink {
+                    builder.push(end, p.pressure.filter(|&p| p.is_finite() && p > 0.0).map(|_| pressure));
+                    let live = builder.live();
+                    let (ink, width, stroke, shadow) = (live.ink, live.width, live.stroke.to_owned(), live.shadow);
+                    let (points, pressures) = builder.finish();
+                    let mut node = build_create_node(tool, &points, None, ctx, zoom, false);
+                    node.ink = Some(ink);
+                    node.pressures = Some(pressures);
+                    node.stroke_width = width;
+                    node.stroke = stroke;
+                    node.shadow = shadow;
+                    node.stroke_style = ref_editor::StrokeStyle::Solid;
+                    node.start_head = None;
+                    node.end_head = None;
+                    return vec![Outcome::Commit(vec![node]), Outcome::LiveInk];
+                }
+                if !line && ctx.draw_mode == DrawMode::Sketch {
+                    sample_contour(&mut sketch_points, end, false);
+                }
                 let node = if tool == Tool::Draw && !line {
-                    finish_freehand(&points, &pressures, ctx)
+                    if ctx.draw_mode == DrawMode::Sketch
+                        && let Some(shape) = crate::sketch::recognize_at_zoom(&sketch_points, ctx.camera.zoom)
+                    {
+                        let mut node = build_create_node(Tool::Draw, &sketch_points, None, ctx, zoom, false);
+                        crate::edit::apply_recognized_shape(&mut node, shape);
+                        if node.kind != Kind::Path
+                            && let Some(fill) = ctx.tool_defaults.get(DrawMode::Sketch.slot()).and_then(|d| d.fill_color.as_ref())
+                        {
+                            node.fill.clone_from(fill);
+                        }
+                        node
+                    } else if let Some(smoother) = smoother.as_mut() {
+                        smoother.finish(end, pressure);
+                        build_freehand_node(smoother, ctx, zoom, false)
+                    } else {
+                        build_create_node(tool, &[start, end], None, ctx, zoom, false)
+                    }
                 } else {
-                    build_create_node(tool, &points, ctx, false)
+                    build_create_node(tool, &[start, end], None, ctx, zoom, false)
                 };
                 vec![Outcome::Commit(vec![node])]
+            }
+            State::Erase { last, mut hit, mut cache } => {
+                if is_finite_point(world) {
+                    erase_mark(ctx, last, world, &mut hit, &mut cache);
+                }
+                if hit.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Outcome::Erase(hit.into_iter().map(|n| n.id).collect())]
+                }
             }
             State::Connect { start_id, had_preview, .. } => {
                 let start_item = ctx.items.iter().copied().find(|i| i.id == start_id);
@@ -906,13 +1668,18 @@ impl Gesture {
                     Vec::new()
                 }
             }
-            State::CropRegion { original, shape, start_screen, mut points } => {
+            State::CropRegion { original, shape, start_screen, mut points, from_held } => {
                 let mut outcomes = vec![Outcome::CropOutline(None)];
-                if ctx.crop_mode && ctx.selection == [original.id.as_str()]
-                    && !ctx.read_only && (points.len() > 1 || screen_dist(p.at, start_screen) > TOUCH_DRAG_PX)
+                if (ctx.crop_mode || from_held)
+                    && (from_held || ctx.selection == [original.id.as_str()])
+                    && !ctx.read_only
+                    && (points.len() > 1 || screen_dist(p.at, start_screen) > TOUCH_DRAG_PX)
                     && let Some(&current) = ctx.items.iter().find(|i| i.id == original.id && !i.locked && transform::crop_capable(i))
                 {
-                    sample_crop(&mut points, &original, shape, world);
+                    sample_crop(&mut points, &original, shape, world, from_held);
+                    if from_held {
+                        clamp_crop_points(&mut points, current);
+                    }
                     if let Some(next) = transform::crop_region(current, shape, &points)
                         && next != *current
                     {
@@ -921,29 +1688,20 @@ impl Gesture {
                 }
                 outcomes
             }
-            State::Marquee { start_screen, held_at, dragged, mode, mut points } => {
+            State::Marquee { start_screen, held_at, dragged, mode, mut points, base } => {
                 if let Some(at) = held_at && !dragged && screen_dist(p.at, start_screen) <= TOUCH_DRAG_PX {
                     return vec![Outcome::ContextMenu(at)];
                 }
+                if !dragged
+                    && screen_dist(p.at, start_screen) <= MOUSE_DRAG_PX
+                    && let Some(PendingFocus::Group { root, members }) = pending_focus
+                {
+                    return group_focus_outcomes(ctx, root, members);
+                }
                 let mut outcomes = vec![clear_marquee(mode)];
                 sample_contour(&mut points, world, mode != SelectMode::Lasso);
-                let rect = select::contour_bounds(&points).expect("marquee has a start point");
-                if rect[2] * ctx.camera.zoom > TOUCH_DRAG_PX || rect[3] * ctx.camera.zoom > TOUCH_DRAG_PX {
-                    let hits = match mode {
-                        SelectMode::Rect | SelectMode::SmartLasso => select::in_rect(ctx.items, rect),
-                        SelectMode::Ellipse => {
-                            let (center, radii) = ellipse_from_rect(rect);
-                            select::items_in_ellipse(ctx.items, center, radii)
-                        }
-                        SelectMode::Lasso => select::items_in_lasso(ctx.items, &points),
-                    };
-                    let mut ids = if p.shift { ctx.selection.to_vec() } else { Vec::new() };
-                    for idx in hits {
-                        let id = &ctx.items[idx].id;
-                        if !ids.iter().any(|existing| existing == id) {
-                            ids.push(id.clone());
-                        }
-                    }
+                let ids = marquee_ids(ctx, mode, &points, &base, p.shift);
+                if ids.as_slice() != ctx.selection {
                     outcomes.push(Outcome::Select(ids));
                 }
                 outcomes
@@ -970,7 +1728,26 @@ impl Gesture {
         }
         self.group_click = None;
         let world = ctx.camera.to_world(p.at);
-        if let Some(idx) = select::hit_at(ctx.items, world, ctx.camera.zoom) {
+        let hit = select::hit_at(ctx.items, world, ctx.camera.zoom);
+        if let Some(ids) = fill_press_target(ctx, world, hit.map(|idx| ctx.items[idx])) {
+            let mut outcomes = Vec::new();
+            if !same_set(ctx.selection, &ids) {
+                outcomes.push(Outcome::Select(ids.clone()));
+            }
+            let originals = unlocked_originals(&ids, ctx);
+            if !originals.is_empty() {
+                self.state = State::Move {
+                    start: world,
+                    start_screen: p.at,
+                    originals,
+                    had_preview: false,
+                    coarse: true,
+                    held_at: Some(p.at),
+                };
+            }
+            return outcomes;
+        }
+        if let Some(idx) = hit {
             let item = ctx.items[idx];
             let mut outcomes = Vec::new();
             let next_selection = if ctx.selection.iter().any(|id| id == &item.id) {
@@ -997,24 +1774,98 @@ impl Gesture {
             dragged: false,
             mode: ctx.select_mode,
             points: vec![world],
+            base: ctx.selection.to_vec(),
         };
         Vec::new()
+    }
+
+    /// Finish an active held-letter gesture immediately when its key is released,
+    /// even if the pointer is stationary.
+    pub fn finish_held_key(&mut self, ch: char, ctx: &Ctx) -> Vec<Outcome> {
+        let ch = ch.to_ascii_lowercase();
+        let matches_state = matches!(
+            (ch, &self.state),
+            ('c', State::CropRegion { from_held: true, .. })
+                | ('v', State::CropZoom { .. } | State::CropPan { .. })
+                | ('s', State::ColorProbe { .. })
+                | ('d', State::CoordProbe { .. })
+        );
+        if !matches_state {
+            return Vec::new();
+        }
+        self.active_button = None;
+        self.pending_focus = None;
+        match std::mem::take(&mut self.state) {
+            State::CropRegion { original, shape, mut points, from_held: true, .. } => {
+                let mut outcomes = vec![Outcome::CropOutline(None)];
+                if !ctx.read_only
+                    && points.len() > 1
+                    && let Some(&current) = ctx.items.iter().find(|i| i.id == original.id && !i.locked && transform::crop_capable(i))
+                {
+                    clamp_crop_points(&mut points, current);
+                    if let Some(next) = transform::crop_region(current, shape, &points)
+                        && next != *current
+                    {
+                        outcomes.push(Outcome::Commit(vec![next]));
+                    }
+                }
+                outcomes
+            }
+            State::CropZoom { original, start_screen, anchor_world, last_screen, had_preview } => {
+                let dy = last_screen[1] - start_screen[1];
+                if !had_preview || dy == 0.0 {
+                    return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
+                }
+                let factor = crate::nav::drag_zoom_factor(0.0, dy, &ctx.nav);
+                let next = transform::crop_scale(&original, anchor_world, factor, false);
+                if next == original {
+                    return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
+                }
+                vec![Outcome::Commit(vec![next])]
+            }
+            State::CropPan { original, start, last_world, had_preview } => {
+                if last_world == start {
+                    return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
+                }
+                let next = transform::crop_pan(&original, [last_world[0] - start[0], last_world[1] - start[1]]);
+                if next == original {
+                    return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
+                }
+                vec![Outcome::Commit(vec![next])]
+            }
+            State::ColorProbe { .. } => vec![Outcome::FinishColorProbe],
+            State::CoordProbe { .. } => Vec::new(),
+            _ => Vec::new(),
+        }
     }
 
     /// Abort the active gesture and drop any live preview or marquee.
     pub fn cancel(&mut self) -> Vec<Outcome> {
         self.active_button = None;
         self.group_click = None;
+        self.group_frame_click = None;
+        self.pending_focus = None;
+        self.narrow_to = None;
         match std::mem::take(&mut self.state) {
-            State::Idle | State::DragCopyOnly { .. } => Vec::new(),
+            State::Idle | State::DragCopyOnly { .. } | State::ColorProbe { .. } | State::CoordProbe { .. } => Vec::new(),
+            State::Create { ink: Some(_), .. } => vec![Outcome::LiveInk],
             State::Pan { .. } | State::Zoom { .. } | State::Move { .. } | State::Resize { .. }
             | State::ParamHandle { .. } | State::Rotate { .. } | State::Crop { .. } | State::CropPan { .. }
-            | State::Create { .. } | State::Connect { .. } | State::Reconnect { .. } => {
+            | State::CropZoom { .. } | State::ModDrag { .. }
+            | State::Create { .. } | State::Connect { .. } | State::Reconnect { .. } | State::Erase { .. } => {
                 vec![Outcome::Preview(Vec::new())]
             }
-            State::Marquee { mode, .. } => vec![clear_marquee(mode), Outcome::Preview(Vec::new())],
+            State::Marquee { mode, base, .. } => vec![clear_marquee(mode), Outcome::Select(base), Outcome::Preview(Vec::new())],
             State::CropRegion { .. } => vec![Outcome::CropOutline(None)],
         }
+    }
+
+    pub(crate) fn is_color_probe(&self) -> bool {
+        matches!(self.state, State::ColorProbe { .. })
+    }
+
+    pub(crate) fn is_held_crop_region(&self) -> bool {
+        matches!(self.state, State::CropRegion { from_held: true, .. })
     }
 
     /// Whether a pointer drag gesture is currently in progress.
@@ -1058,8 +1909,25 @@ impl Gesture {
         matches!(self.state, State::Resize { target: TransformTarget::Item(_), .. })
     }
 
+    /// Whether the active resize drag re-wraps a note or text (single-item resize without keeping
+    /// its ratio); Shift-resized text and group resizes scale their type instead.
+    pub(crate) fn is_rewrap_resize(&self, shift: bool) -> bool {
+        match &self.state {
+            State::Resize { target: TransformTarget::Item(item), .. } => {
+                crate::resize::rewraps_text(item, shift)
+            }
+            _ => false,
+        }
+    }
+
+    /// A double-click press is waiting for its release to focus an item.
+    pub(crate) fn focus_pending(&self) -> bool {
+        self.pending_focus.is_some()
+    }
+
     pub(crate) fn clear_group_click(&mut self) {
         self.group_click = None;
+        self.group_frame_click = None;
     }
 
     fn clear_dragged_group_click(&mut self, p: &Pointer, ctx: &Ctx) {
@@ -1068,6 +1936,14 @@ impl Gesture {
             && self.group_click.as_ref().is_some_and(|(_, start)| screen_dist(p.at, *start) > slop)
         {
             self.group_click = None;
+        }
+        if self.active_button.is_some()
+            && self
+                .group_frame_click
+                .as_ref()
+                .is_some_and(|(_, start)| screen_dist(p.at, *start) > slop)
+        {
+            self.group_frame_click = None;
         }
     }
 
@@ -1091,6 +1967,7 @@ fn rotate_state(target: TransformTarget, edge: RotateEdge, world: [f64; 2], poin
         edge,
         pointer,
         had_preview: false,
+        start_screen: None,
     }
 }
 
@@ -1150,60 +2027,263 @@ fn thin_samples<T>(samples: &mut Vec<T>) {
     });
 }
 
-fn sample_stroke(
-    points: &mut Vec<[f64; 2]>,
-    pressures: &mut Vec<f32>,
-    point: [f64; 2],
-    pressure: f32,
-    line: bool,
-) {
-    if !line && points.last() == Some(&point) {
-        return;
+/// Mark the strokes the eraser touches between `a` and `b`; true when a new one was marked.
+fn erase_mark(ctx: &Ctx, a: [f64; 2], b: [f64; 2], hit: &mut Vec<Node>, cache: &mut select::EraseCache) -> bool {
+    let mut marked = false;
+    for index in select::erase_hits(ctx.items, a, b, ctx.camera.zoom, &ctx.erase_pinned, cache) {
+        let item = ctx.items[index];
+        if !hit.iter().any(|n| n.id == item.id) {
+            hit.push(item.clone());
+            marked = true;
+        }
     }
-    if !line && points.len() == MAX_POINTER_SAMPLES {
-        thin_samples(pressures);
-    }
-    sample_contour(points, point, line);
-    pressures.truncate(points.len() - 1);
-    pressures.push(pressure);
+    marked
 }
 
-fn finish_freehand(points: &[[f64; 2]], pressures: &[f32], ctx: &Ctx) -> Node {
-    if ctx.draw_mode == DrawMode::Sketch
-        && let Some(shape) = crate::sketch::recognize_at_zoom(points, ctx.camera.zoom)
-    {
-        let mut node = build_create_node(Tool::Draw, points, ctx, false);
-        crate::edit::apply_recognized_shape(&mut node, shape);
-        if node.kind != Kind::Path
-            && let Some(fill) = ctx.tool_defaults.get(DrawMode::Sketch.slot()).and_then(|d| d.fill_color.as_ref())
-        {
-            node.fill.clone_from(fill);
-        }
-        return node;
+/// The marked strokes as the preview shows them: faded to a quarter of their opacity.
+fn faded(hit: &[Node]) -> Vec<Node> {
+    hit.iter().map(|n| Node { opacity: n.opacity * 0.25, ..n.clone() }).collect()
+}
+
+fn is_finite_point(p: [f64; 2]) -> bool {
+    p.iter().all(|v| v.is_finite())
+}
+
+fn start_ink(world: [f64; 2], p: &Pointer, ctx: &Ctx, serial: u64) -> Option<crate::ink::InkBuilder> {
+    use crate::ink::{BuildOpts, InkBuilder, MAX_POINTS, MAX_UNRETAINED_POINTS};
+    use ref_editor::{LineEnd, StrokeStyle};
+
+    if world.iter().any(|v| v.abs() > 1e8) {
+        return None;
     }
-    let pressures = if ctx.draw_mode == DrawMode::Pen {
-        let count = pressures.len() as f32;
-        let mean = pressures.iter().sum::<f32>() / count;
-        let variance = pressures.iter().map(|p| (p - mean).powi(2)).sum::<f32>() / count;
-        // A 5% standard deviation preserves light tapers while ignoring minor sensor noise.
-        (variance > 0.05_f32.powi(2)).then(|| {
-            pressures.iter().map(|p| (p.clamp(0.05, 1.0) * 255.0).round() as u8).collect::<Vec<_>>()
-        })
-    } else {
-        None
+    let defaults = ctx.tool_defaults.get(DrawMode::Pen.slot());
+    if defaults.is_some_and(|d| {
+        d.stroke_style != StrokeStyle::Solid || d.start_head != LineEnd::None || d.end_head != LineEnd::None
+    }) {
+        return None;
+    }
+    let stroke = defaults.and_then(|d| d.stroke_color.as_deref())
+        .or_else(|| (!ctx.pen_color.is_empty()).then_some(ctx.pen_color))
+        .unwrap_or(crate::theme::ACCENT_DEFAULT_HEX);
+    let shadow = defaults.is_some_and(|d| d.shadow);
+    let width = defaults.map_or(ctx.pen_width, |d| d.stroke_width);
+    let width = if width.is_finite() && width > 0.0 { width } else { 2.0 };
+    let retained = !shadow && crate::theme::parse_hex_rgba(stroke).is_some_and(|rgba| rgba & 255 == 255);
+    let (ink, streamline) = defaults.map_or_else(crate::ink::PenPreset::default, |d| d.pen_preset).params();
+    let opts = BuildOpts {
+        streamline,
+        size: (width * crate::tool::spawn_scale(ctx.camera.zoom)).clamp(0.5, 4096.0),
+        min_step: 0.75 / ctx.camera.zoom,
+        ink,
+        retained,
+        max_points: if retained { MAX_POINTS } else { MAX_UNRETAINED_POINTS },
     };
-    let (smoothed, pressures) = crate::sketch::smooth_freehand(points, pressures.as_deref(), ctx.camera.zoom);
-    let mut node = build_create_node(Tool::Draw, if smoothed.len() < 2 { points } else { &smoothed }, ctx, false);
-    node.pressures = pressures.filter(|samples| samples.windows(2).any(|pair| pair[0] != pair[1]));
+    let mut builder = InkBuilder::new(world, p.pressure.filter(|v| v.is_finite()).map(|_| p.pressure()), opts);
+    builder.set_style(serial, stroke.to_owned(), shadow);
+    Some(builder)
+}
+
+/// The smoother only holds finite samples, so a node built from it never carries NaN.
+/// A single accepted sample becomes a dot.
+fn build_freehand_node(
+    smoother: &crate::sketch::IncrementalSmoother,
+    ctx: &Ctx,
+    zoom: f64,
+    preview: bool,
+) -> Node {
+    let mut node = build_create_node(Tool::Draw, smoother.points(), smoother.bounds(), ctx, zoom, preview);
+    apply_freehand_pressures(&mut node, smoother.pressure_slice(), ctx);
+    node
+}
+
+fn apply_freehand_pressures(node: &mut Node, pressures: Option<&[u8]>, ctx: &Ctx) {
+    let pressures = pressures.filter(|p| {
+        ctx.draw_mode == DrawMode::Pen
+            && node.stroke_style == ref_editor::StrokeStyle::Solid
+            && node.heads() == [ref_editor::LineEnd::None; 2]
+            && p.len() == node.points.len()
+    });
+    match (&mut node.pressures, pressures) {
+        (Some(current), Some(next)) => {
+            current.clear();
+            current.extend_from_slice(next);
+        }
+        (slot, next) => *slot = next.map(<[u8]>::to_vec),
+    }
     if node.pressures.is_some() {
         node.start_head = None;
         node.end_head = None;
     }
+}
+
+/// Last freehand preview node plus what it was built from, so the next preview only
+/// re-translates the smoother's live tail instead of the whole stroke.
+#[derive(Clone, Debug)]
+pub(crate) struct FreehandPreview {
+    node: Node,
+    origin: [f64; 2],
+    prefix_epoch: u64,
+    settled_len: usize,
+    /// Points re-translated by the last refresh (deterministic work measure for tests).
+    #[cfg(test)]
+    last_translated: usize,
+}
+
+fn refresh_freehand_preview(
+    cache: &mut Option<FreehandPreview>,
+    smoother: &crate::sketch::IncrementalSmoother,
+    ctx: &Ctx,
+    zoom: f64,
+) -> Node {
+    let points = smoother.points();
+    let bounds = smoother.bounds();
+    let reusable = match (cache.as_ref(), bounds) {
+        (Some(c), Some([min_x, min_y, ..])) => {
+            c.origin == [min_x, min_y]
+                && c.prefix_epoch == smoother.prefix_epoch()
+                && c.settled_len <= smoother.settled_len()
+                && c.settled_len <= c.node.points.len()
+                && points.len() >= 2
+                && c.node.points.len() >= 2
+                && c.node.pressures.is_some() == smoother.pressure_slice().is_some()
+        }
+        _ => false,
+    };
+    if let (true, Some(c), Some([min_x, min_y, max_x, max_y])) = (reusable, cache.as_mut(), bounds) {
+        let from = c.settled_len;
+        c.node.points.truncate(from);
+        c.node.points.extend(points[from..].iter().map(|p| [p[0] - min_x, p[1] - min_y]));
+        c.node.width = (max_x - min_x).max(1.0);
+        c.node.height = (max_y - min_y).max(1.0);
+        match (c.node.pressures.as_mut(), smoother.pressure_slice()) {
+            (Some(current), Some(next)) if next.len() == c.node.points.len() && from <= current.len() => {
+                current.truncate(from);
+                current.extend_from_slice(&next[from..]);
+            }
+            _ => apply_freehand_pressures(&mut c.node, smoother.pressure_slice(), ctx),
+        }
+        c.settled_len = smoother.settled_len();
+        #[cfg(test)]
+        {
+            c.last_translated = points.len() - from;
+        }
+        return c.node.clone();
+    }
+    let node = build_freehand_node(smoother, ctx, zoom, true);
+    *cache = bounds.map(|[min_x, min_y, ..]| FreehandPreview {
+        node: node.clone(),
+        origin: [min_x, min_y],
+        prefix_epoch: smoother.prefix_epoch(),
+        settled_len: smoother.settled_len(),
+        #[cfg(test)]
+        last_translated: points.len(),
+    });
     node
 }
 
-fn sample_crop(points: &mut Vec<[f64; 2]>, item: &Node, shape: CropShape, world: [f64; 2]) {
-    let uv = transform::crop_uv(item, world).map(|v| v.clamp(0.0, 1.0));
+fn move_delta(p: &Pointer, start: [f64; 2], start_screen: [f64; 2], camera: &Camera) -> (f64, f64) {
+    if p.shift && !p.space {
+        let sdx = p.at[0] - start_screen[0];
+        let sdy = p.at[1] - start_screen[1];
+        let locked_screen = if sdx.abs() >= sdy.abs() {
+            [p.at[0], start_screen[1]]
+        } else {
+            [start_screen[0], p.at[1]]
+        };
+        let world = camera.to_world(locked_screen);
+        return (world[0] - start[0], world[1] - start[1]);
+    }
+    let world = camera.to_world(p.at);
+    (world[0] - start[0], world[1] - start[1])
+}
+
+fn opacity_percent(nodes: &[Node]) -> u8 {
+    if nodes.is_empty() {
+        return 100;
+    }
+    let avg = nodes.iter().map(|n| n.opacity.clamp(0.0, 1.0)).sum::<f64>() / nodes.len() as f64;
+    (avg * 100.0).round().clamp(0.0, 100.0) as u8
+}
+
+fn apply_mod_drag(
+    kind: ModDragKind,
+    originals: &[Node],
+    frame: Option<&Node>,
+    start_screen: [f64; 2],
+    pointer: [f64; 2],
+    ctx: &Ctx,
+) -> Option<Vec<Node>> {
+    match kind {
+        ModDragKind::Flip => {
+            let dx = pointer[0] - start_screen[0];
+            let dy = pointer[1] - start_screen[1];
+            if dx.abs().max(dy.abs()) <= FLIP_DRAG_PX {
+                return None;
+            }
+            let horizontal = dx.abs() >= dy.abs();
+            let next = if originals.len() == 1 {
+                vec![transform::flip(&originals[0], horizontal)]
+            } else {
+                let pivot = frame
+                    .map(transform::center)
+                    .unwrap_or_else(|| transform::center(&transform::group_frame(originals.iter())));
+                originals.iter().map(|n| transform::flip_about(n, pivot, horizontal)).collect()
+            };
+            Some(next)
+        }
+        ModDragKind::Opacity => {
+            let delta = (pointer[0] - start_screen[0]) / OPACITY_DRAG_PX;
+            let next = originals
+                .iter()
+                .map(|orig| {
+                    let mut n = orig.clone();
+                    n.opacity = (orig.opacity + delta).clamp(0.0, 1.0);
+                    n
+                })
+                .collect();
+            Some(next)
+        }
+        ModDragKind::Scale => {
+            let dx = pointer[0] - start_screen[0];
+            let dy = pointer[1] - start_screen[1];
+            let factor = crate::nav::drag_zoom_factor(dx, dy, &ctx.nav);
+            let fallback;
+            let frame = match frame {
+                Some(f) => f,
+                None => {
+                    fallback = transform::group_frame(originals.iter());
+                    &fallback
+                }
+            };
+            Some(resize::scale_group_about_center(frame, originals, factor, ctx.camera.zoom))
+        }
+    }
+}
+
+fn crop_uv_clamped(item: &Node, world: [f64; 2], clamp_to_crop: bool) -> [f64; 2] {
+    let uv = transform::crop_uv(item, world);
+    if clamp_to_crop
+        && let Some([cx, cy, cw, ch]) = item.crop
+    {
+        [uv[0].clamp(cx, (cx + cw).min(1.0)), uv[1].clamp(cy, (cy + ch).min(1.0))]
+    } else {
+        [uv[0].clamp(0.0, 1.0), uv[1].clamp(0.0, 1.0)]
+    }
+}
+
+fn clamp_crop_points(points: &mut [[f64; 2]], item: &Node) {
+    if let Some([cx, cy, cw, ch]) = item.crop {
+        let max_x = (cx + cw).min(1.0);
+        let max_y = (cy + ch).min(1.0);
+        for pt in points {
+            pt[0] = pt[0].clamp(cx, max_x);
+            pt[1] = pt[1].clamp(cy, max_y);
+        }
+    }
+}
+
+fn sample_crop(points: &mut Vec<[f64; 2]>, item: &Node, shape: CropShape, world: [f64; 2], clamp_to_crop: bool) {
+    let uv = crop_uv_clamped(item, world, clamp_to_crop);
     sample_contour(points, uv, shape != CropShape::Lasso);
 }
 
@@ -1300,14 +2380,22 @@ fn reconnected_node(
     next
 }
 
-fn build_create_node(tool: Tool, points: &[[f64; 2]], ctx: &Ctx, preview: bool) -> Node {
+fn build_create_node(
+    tool: Tool,
+    points: &[[f64; 2]],
+    precomputed_bounds: Option<[f64; 4]>,
+    ctx: &Ctx,
+    // Camera zoom when the gesture started: sizes the stroke the same in preview and commit.
+    zoom: f64,
+    preview: bool,
+) -> Node {
     let start_world = points.first().copied().unwrap_or([0.0, 0.0]);
     let end_world = points.last().copied().unwrap_or(start_world);
     let is_shape_line = tool == Tool::Rectangle && ctx.shape_tool.is_line();
     let max_z = ctx.items.iter().map(|item| item.z).max_by(f64::total_cmp).unwrap_or(0.0);
 
     if is_shape_line {
-        let mut node = crate::tool::place(Tool::Draw, [0.0, 0.0], ctx.camera.zoom, 0)
+        let mut node = crate::tool::place(Tool::Draw, [0.0, 0.0], zoom, 0)
             .unwrap_or_else(|| panic!("tool template"));
         if preview {
             node.id = PREVIEW_CREATE_ID.into();
@@ -1315,7 +2403,7 @@ fn build_create_node(tool: Tool, points: &[[f64; 2]], ctx: &Ctx, preview: bool) 
         node.z = max_z + 1.0;
         let dist = screen_dist(ctx.camera.to_screen(start_world), ctx.camera.to_screen(end_world));
         if !preview && dist < 4.0 {
-            let scale = crate::tool::spawn_scale(ctx.camera.zoom);
+            let scale = crate::tool::spawn_scale(zoom);
             let width = 200.0 * scale;
             node.x = start_world[0] - width * 0.5;
             node.y = start_world[1];
@@ -1336,27 +2424,37 @@ fn build_create_node(tool: Tool, points: &[[f64; 2]], ctx: &Ctx, preview: bool) 
                 [end_world[0] - min_x, end_world[1] - min_y],
             ];
         }
-        crate::tool::stamp_defaults(&mut node, tool, ctx.shape_tool, ctx.draw_mode, ctx.camera.zoom, ctx.tool_defaults);
+        crate::tool::stamp_defaults(&mut node, tool, ctx.shape_tool, ctx.draw_mode, zoom, ctx.tool_defaults);
+        crate::tool::apply_text_fill(&mut node, ctx.board_text_fill);
         return node;
     }
 
-    let (min_x, min_y, max_x, max_y, raw_points): (f64, f64, f64, f64, Vec<[f64; 2]>) =
+    let connector_points = [start_world, end_world];
+    let (min_x, min_y, max_x, max_y, raw_points): (f64, f64, f64, f64, &[[f64; 2]]) =
         if tool == Tool::Connector {
             (
                 start_world[0].min(end_world[0]),
                 start_world[1].min(end_world[1]),
                 start_world[0].max(end_world[0]),
                 start_world[1].max(end_world[1]),
-                vec![start_world, end_world],
+                &connector_points,
             )
+        } else if let Some([min_x, min_y, max_x, max_y]) = precomputed_bounds {
+            (min_x, min_y, max_x, max_y, points)
         } else {
-            let min_x = points.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
-            let min_y = points.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
-            let max_x = points.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
-            let max_y = points.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
-            (min_x, min_y, max_x, max_y, points.to_vec())
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for p in points {
+                min_x = min_x.min(p[0]);
+                min_y = min_y.min(p[1]);
+                max_x = max_x.max(p[0]);
+                max_y = max_y.max(p[1]);
+            }
+            (min_x, min_y, max_x, max_y, points)
         };
-    let mut node = crate::tool::place(tool, [0.0, 0.0], ctx.camera.zoom, 0)
+    let mut node = crate::tool::place(tool, [0.0, 0.0], zoom, 0)
         .unwrap_or_else(|| panic!("tool template"));
     if preview {
         node.id = PREVIEW_CREATE_ID.into();
@@ -1366,7 +2464,9 @@ fn build_create_node(tool: Tool, points: &[[f64; 2]], ctx: &Ctx, preview: bool) 
     node.y = min_y;
     node.width = (max_x - min_x).max(1.0);
     node.height = (max_y - min_y).max(1.0);
-    node.points = raw_points.into_iter().map(|p| [p[0] - min_x, p[1] - min_y]).collect();
+    if matches!(tool, Tool::Draw | Tool::Connector) {
+        node.points = raw_points.iter().map(|p| [p[0] - min_x, p[1] - min_y]).collect();
+    }
     if tool == Tool::Draw {
         if node.points.len() == 1 {
             node.points.push(node.points[0]);
@@ -1375,7 +2475,7 @@ fn build_create_node(tool: Tool, points: &[[f64; 2]], ctx: &Ctx, preview: bool) 
             node.stroke = ctx.pen_color.to_owned();
         }
         if ctx.draw_mode == DrawMode::Pen && ctx.pen_width.is_finite() && ctx.pen_width > 0.0 {
-            node.stroke_width = (ctx.pen_width * crate::tool::spawn_scale(ctx.camera.zoom)).clamp(0.5, 4096.0);
+            node.stroke_width = (ctx.pen_width * crate::tool::spawn_scale(zoom)).clamp(0.5, 4096.0);
         }
     }
     if tool == Tool::Connector {
@@ -1384,7 +2484,8 @@ fn build_create_node(tool: Tool, points: &[[f64; 2]], ctx: &Ctx, preview: bool) 
         node.end_binding = select::hit_at(ctx.items, end_world, ctx.camera.zoom)
             .map(|index| ctx.items[index].id.clone());
     }
-    crate::tool::stamp_defaults(&mut node, tool, ctx.shape_tool, ctx.draw_mode, ctx.camera.zoom, ctx.tool_defaults);
+    crate::tool::stamp_defaults(&mut node, tool, ctx.shape_tool, ctx.draw_mode, zoom, ctx.tool_defaults);
+    crate::tool::apply_text_fill(&mut node, ctx.board_text_fill);
     node
 }
 
@@ -1398,9 +2499,10 @@ pub(crate) fn handle_hit_at(
     camera: &Camera,
     screen: [f64; 2],
     metrics: select::HandleMetrics,
+    band: bool,
 ) -> Option<HandleHit> {
     let param = param_handle_at_dist(item, camera, screen, metrics);
-    let resize = select::handle_at_with_dist(item, camera, screen, metrics);
+    let resize = select::handle_at_with_dist(item, camera, screen, metrics, band);
     match (param, resize) {
         (Some((kind, pd)), Some((handle, rd))) => {
             if pd < rd {
@@ -1479,45 +2581,255 @@ fn shifted(originals: &[Node], dx: f64, dy: f64) -> Vec<Node> {
         .collect()
 }
 
+/// What a marquee over `points` selects: the items it touches (the press-time selection too when Shift is held).
+/// A marquee no larger than a touch slop selects nothing and keeps the pre-existing selection untouched.
+fn marquee_ids(ctx: &Ctx, mode: SelectMode, points: &[[f64; 2]], base: &[String], shift: bool) -> Vec<String> {
+    let rect = select::contour_bounds(points).expect("marquee has a start point");
+    let mut ids = if shift { base.to_vec() } else { Vec::new() };
+    if rect[2] * ctx.camera.zoom <= TOUCH_DRAG_PX && rect[3] * ctx.camera.zoom <= TOUCH_DRAG_PX {
+        return ids;
+    }
+    let hits = match mode {
+        SelectMode::Rect | SelectMode::SmartLasso => select::in_rect(ctx.items, rect),
+        SelectMode::Ellipse => {
+            let (center, radii) = ellipse_from_rect(rect);
+            select::items_in_ellipse(ctx.items, center, radii)
+        }
+        SelectMode::Lasso => select::items_in_lasso(ctx.items, points),
+    };
+    for idx in hits {
+        let id = &ctx.items[idx].id;
+        if !ids.iter().any(|existing| existing == id) {
+            ids.push(id.clone());
+        }
+    }
+    ids
+}
 fn marquee_rect(a: [f64; 2], b: [f64; 2]) -> [f64; 4] {
     [a[0].min(b[0]), a[1].min(b[1]), (b[0] - a[0]).abs(), (b[1] - a[1]).abs()]
+}
+
+/// Click slop before a modifier drag starts: wider for touch, like a move.
+fn drag_slop(ctx: &Ctx) -> f64 {
+    if ctx.coarse { TOUCH_DRAG_PX } else { MOUSE_DRAG_PX }
 }
 
 fn screen_dist(a: [f64; 2], b: [f64; 2]) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
-fn double_click_outcome(item: &Node) -> Option<Outcome> {
+/// Frame and members an ungrouped multi-selection's handles scale: the resolved visible selected
+/// items (`selected`) plus the hidden members of wholly selected groups (`unshown`). Locks are
+/// computed from the full membership first (so a locked bound connector still blocks scaling), then
+/// any visible or hidden connector bound to an endpoint outside the moving set is left out so it
+/// follows its bindings instead of scaling. Returns `None` when fewer than two visible items are
+/// selected or no visible member can scale.
+pub(crate) fn multi_scale<'a>(
+    selected: &[&'a Node],
+    unshown: &[&'a Node],
+) -> Option<(Node, Vec<&'a Node>)> {
+    if selected.len() < 2 {
+        return None;
+    }
+    let locked = selected.iter().chain(unshown.iter()).any(|item| item.locked);
+    let moving_ids: std::collections::HashSet<&str> = selected
+        .iter()
+        .chain(unshown.iter())
+        .map(|item| item.id.as_str())
+        .collect();
+    let follows = |item: &Node| {
+        item.kind == Kind::Connector
+            && [&item.start_binding, &item.end_binding]
+                .into_iter()
+                .flatten()
+                .any(|id| !moving_ids.contains(id.as_str()))
+    };
+    let scaled_visible: Vec<&Node> = selected.iter().copied().filter(|item| !follows(item)).collect();
+    if scaled_visible.is_empty() {
+        return None;
+    }
+    let mut frame = transform::group_frame(scaled_visible.iter().copied());
+    frame.locked = locked;
+    let members = scaled_visible
+        .into_iter()
+        .chain(unshown.iter().copied().filter(|item| !follows(item)))
+        .collect();
+    Some((frame, members))
+}
+
+/// Double-click action of an unlocked item. A grouped image, GIF, video or frame drills in first
+/// (`Select`); once it is the only selected item (`drilled_in`), the next double-click focuses it.
+fn double_click_outcome(item: &Node, drilled_in: bool) -> Option<Outcome> {
     match item.kind {
         Kind::Text | Kind::Note | Kind::Table | Kind::Rectangle | Kind::Ellipse => {
             Some(Outcome::BeginEdit(item.id.clone()))
         }
-        Kind::Gif | Kind::Video | Kind::Embed => Some(Outcome::OpenPlayer(item.id.clone())),
+        Kind::Image | Kind::Gif | Kind::Video | Kind::Frame
+            if item.group.is_some() && !drilled_in =>
+        {
+            Some(Outcome::Select(vec![item.id.clone()]))
+        }
+        Kind::Image | Kind::Gif | Kind::Video | Kind::Frame => {
+            Some(Outcome::FocusToggle(item.id.clone()))
+        }
+        Kind::Embed => Some(Outcome::OpenPlayer(item.id.clone())),
         _ => None,
     }
 }
 
+/// The visible members to select when a Select-tool press at `world` lands on an exposed group fill.
+pub(crate) fn fill_press_target(ctx: &Ctx, world: [f64; 2], hit: Option<&Node>) -> Option<Vec<String>> {
+    if ctx.tool != Tool::Select || ctx.read_only || ctx.crop_mode || ctx.editing_text || ctx.group_fills.is_empty() {
+        return None;
+    }
+    crate::group_fill::fill_target(ctx.group_fills, ctx.items, ctx.groups, world, hit)
+}
+
+/// The visible members of a group when a Select-tool press lands on its empty space (padding or a gap inside
+/// its frame, no member and no fill): PureRef selects and moves the whole group from there.
+fn frame_press_target(ctx: &Ctx, world: [f64; 2], hit: Option<&Node>) -> Option<Vec<String>> {
+    if !ctx.canvas_first || hit.is_some() || ctx.tool != Tool::Select || ctx.read_only || ctx.crop_mode || ctx.editing_text {
+        return None;
+    }
+    group_frame_hit(ctx, world, None, [0., 0.], 0.).map(|(_, ids, _)| ids)
+}
+
+fn same_set(selection: &[String], ids: &[String]) -> bool {
+    selection.len() == ids.len() && ids.iter().all(|id| selection.contains(id))
+}
+
+/// Border hit tolerance for a group's selection frame in screen pixels (matches `CONTAINER_EDGE_TOL`).
+const GROUP_FRAME_EDGE_TOL: f64 = 8.0;
+
+fn point_in_frame(frame: &Node, world: [f64; 2], tol: f64) -> bool {
+    world[0] >= frame.x - tol
+        && world[0] <= frame.x + frame.width + tol
+        && world[1] >= frame.y - tol
+        && world[1] <= frame.y + frame.height + tol
+}
+
+fn group_members_by_root<'a>(ctx: &Ctx<'a>, root: &str) -> Vec<&'a Node> {
+    ctx.items
+        .iter()
+        .copied()
+        .filter(|i| {
+            !i.hidden
+                && i.group
+                    .as_deref()
+                    .is_some_and(|g| crate::doc::outermost_group_id(ctx.groups, g) == root)
+        })
+        .collect()
+}
+
+/// Resolve a group whose frame or empty interior contains `world` when no member item was hit.
+/// Returns `(outermost_group_id, visible_member_ids, any_member_unlocked)`.
+fn group_frame_hit(
+    ctx: &Ctx,
+    world: [f64; 2],
+    last_click: Option<&(String, [f64; 2])>,
+    screen: [f64; 2],
+    slop: f64,
+) -> Option<(String, Vec<String>, bool)> {
+    let edge_tol = GROUP_FRAME_EDGE_TOL / ctx.camera.zoom.max(0.05);
+    let build = |root: &str, members: &[&Node]| {
+        let ids = members.iter().map(|i| i.id.clone()).collect();
+        let any_unlocked = members.iter().any(|i| !i.locked);
+        (root.to_owned(), ids, any_unlocked)
+    };
+    // 1. Currently selected outermost group (frame interior or border edge).
+    if let Some(members) = crate::doc::selected_group(
+        ctx.groups, ctx.items, ctx.unshown_group_members, ctx.selection,
+    ) && let Some(root) = members[0]
+        .group
+        .as_deref()
+        .map(|g| crate::doc::outermost_group_id(ctx.groups, g))
+    {
+        let frame = transform::group_frame(members.iter().copied());
+        if point_in_frame(&frame, world, edge_tol) {
+            return Some(build(root, &members));
+        }
+    }
+    // 2. Group whose frame/empty area received the first click of this double-click
+    //    (click 1 deselected it so single-click-to-deselect keeps working).
+    if let Some((root, start)) = last_click
+        && screen_dist(screen, *start) <= slop
+    {
+        let members = group_members_by_root(ctx, root);
+        if !members.is_empty() {
+            let frame = transform::group_frame(members.iter().copied());
+            if point_in_frame(&frame, world, edge_tol) {
+                return Some(build(root, &members));
+            }
+        }
+    }
+    // 3. Any multi-item outermost group whose bounding box contains `world` (empty interior),
+    //    picking the topmost group (highest max z, tie-break smallest frame area).
+    let mut by_root: BTreeMap<&str, Vec<&Node>> = BTreeMap::new();
+    for &item in ctx.items {
+        if !item.hidden
+            && let Some(g) = item.group.as_deref()
+        {
+            let root = crate::doc::outermost_group_id(ctx.groups, g);
+            by_root.entry(root).or_default().push(item);
+        }
+    }
+    let mut best: Option<(&str, Vec<&Node>, f64, f64)> = None;
+    for (root, members) in by_root {
+        if members.len() < 2 {
+            continue;
+        }
+        let frame = transform::group_frame(members.iter().copied());
+        if !point_in_frame(&frame, world, 0.0) {
+            continue;
+        }
+        let top_z = members.iter().map(|i| i.z).fold(f64::NEG_INFINITY, f64::max);
+        let area = (frame.width * frame.height).max(0.0);
+        let replace = match &best {
+            None => true,
+            Some((_, _, bz, ba)) => top_z > *bz || (top_z == *bz && area < *ba),
+        };
+        if replace {
+            best = Some((root, members, top_z, area));
+        }
+    }
+    best.map(|(root, members, _, _)| build(root, &members))
+}
+
+/// A press, tap or shift-click on a group member acts on that member alone (PureRef); the whole group is
+/// selected from its empty space instead. An image's attached ink group stays one unit.
 fn group_ids_for(item: &Node, ctx: &Ctx) -> Vec<String> {
-    if let Some(g) = item.group.as_deref() {
+    if !ctx.canvas_first {
+        let Some(g) = item.group.as_deref() else { return vec![item.id.clone()] };
         let root = crate::doc::outermost_group_id(ctx.groups, g);
         let mut members: Vec<String> = ctx
             .items
             .iter()
             .copied()
-            .filter(|i| {
-                i.group
-                    .as_deref()
-                    .is_some_and(|ig| crate::doc::outermost_group_id(ctx.groups, ig) == root)
-            })
+            .filter(|i| i.group.as_deref().is_some_and(|ig| crate::doc::outermost_group_id(ctx.groups, ig) == root))
             .map(|i| i.id.clone())
             .collect();
         if !members.contains(&item.id) {
             members.push(item.id.clone());
         }
-        members
-    } else {
-        vec![item.id.clone()]
+        return members;
     }
+    let ink_root = item
+        .group
+        .as_deref()
+        .map(|g| crate::doc::outermost_group_id(ctx.groups, g))
+        .filter(|root| root.starts_with(crate::attach::PREFIX));
+    let Some(root) = ink_root else { return vec![item.id.clone()] };
+    let mut members: Vec<String> = ctx
+        .items
+        .iter()
+        .copied()
+        .filter(|i| i.group.as_deref().is_some_and(|ig| crate::doc::outermost_group_id(ctx.groups, ig) == root))
+        .map(|i| i.id.clone())
+        .collect();
+    if !members.contains(&item.id) {
+        members.push(item.id.clone());
+    }
+    members
 }
 
 fn select_for_press(item: &Node, shift: bool, ctx: &Ctx) -> (Vec<String>, Vec<Outcome>) {
@@ -1556,6 +2868,22 @@ fn unlocked_originals(selection: &[String], ctx: &Ctx) -> Vec<Node> {
         })
         .cloned()
         .collect()
+}
+
+/// Select the group's members (when any is unlocked and they are not already selected) and focus it.
+fn group_focus_outcomes(ctx: &Ctx, root: String, members: Option<Vec<String>>) -> Vec<Outcome> {
+    let mut outcomes = Vec::new();
+    if let Some(members) = members
+        && !same_ids(ctx.selection, &members)
+    {
+        outcomes.push(Outcome::Select(members));
+    }
+    outcomes.push(Outcome::FocusGroup(root));
+    outcomes
+}
+
+fn same_ids(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().all(|x| b.contains(x))
 }
 
 fn resolve_tap(target: TapTarget, p: &Pointer, ctx: &Ctx) -> Vec<Outcome> {
@@ -1612,7 +2940,7 @@ mod tests {
             cmd: false,
             ctrl: false,
             clicks: 1,
-            space: false,
+            space: false, held: None,
             pressure: None,
         }
     }
@@ -1624,16 +2952,21 @@ mod tests {
         Ctx {
             items,
             unshown_group_members: &[],
+            erase_pinned: HashSet::new(),
             groups: EMPTY.get_or_init(BTreeMap::new),
+            group_fills: &[],
             selection,
             camera: Camera::default(),
             tool,
             shape_tool: crate::tool::ShapeTool::default(),
             tool_defaults: EMPTY_DEFAULTS.get_or_init(BTreeMap::new),
+            board_text_fill: None,
+            canvas_first: false,
             canvas_locked: false,
             crop_mode: false,
             crop_shape: CropShape::Rect,
             draw_mode: DrawMode::Pen,
+            draw_session: false,
             select_mode: SelectMode::Rect,
             editing_text: false,
             pen_color: crate::theme::ACCENT_DEFAULT_HEX,
@@ -1705,6 +3038,125 @@ mod tests {
         let mut editing = ctx(&items, &selected, Tool::Select);
         editing.editing_text = true;
         g.down(&pointer(start), &editing);
+        assert!(!g.is_rotating());
+    }
+
+    #[test]
+    fn primary_modifier_body_drag_rotates_free_and_snaps_with_shift() {
+        let mut image = node(Tool::Rectangle, "img", 100., 100., false);
+        image.kind = Kind::Image;
+        let items = [&image];
+        let selected: [String; 0] = [];
+        let c = ctx(&items, &selected, Tool::Select);
+        for (shift, expect) in [(false, 100.), (true, 105.)] {
+            let mut g = Gesture::default();
+            let mut down = pointer([320., 180.]); // body, right of centre [220, 180]
+            down.cmd = true;
+            down.shift = shift;
+            g.down(&down, &c);
+            assert!(g.is_rotating());
+            let a = 100f64.to_radians();
+            let mut mv = pointer([220. + 100. * a.cos(), 180. + 100. * a.sin()]);
+            mv.cmd = true;
+            mv.shift = shift;
+            g.moved(&mv, &c);
+            let committed = g.up(&mv, &c);
+            let [Outcome::Commit(nodes)] = committed.as_slice() else { panic!("expected rotate commit") };
+            assert!((nodes[0].rotation - expect).abs() < 1e-6, "{shift}: {}", nodes[0].rotation);
+        }
+    }
+
+    #[test]
+    fn primary_drag_on_group_member_or_empty_interior_rotates_whole_group() {
+        // Two grouped images side by side with a gap: frame [100, 100]–[500, 200], centre [300, 150].
+        let mut a = node(Tool::Rectangle, "a", 100., 100., false);
+        let mut b = node(Tool::Rectangle, "b", 400., 100., false);
+        for (n, x) in [(&mut a, 100.), (&mut b, 400.)] {
+            (n.kind, n.x, n.width, n.height, n.group) = (Kind::Image, x, 100., 100., Some("g".into()));
+        }
+        let items = [&a, &b];
+        let none: [String; 0] = [];
+        let both = ["a".to_string(), "b".to_string()];
+        // Press on a member of the selected group, on the gap between members, and on the gap of the selected group.
+        for (press, selection, shift, expect) in [
+            ([150., 150.], &both[..], false, 90.),
+            ([300., 120.], &none[..], false, 90.),
+            ([300., 120.], &both[..], true, 90.),
+        ] {
+            let c = ctx(&items, selection, Tool::Select);
+            let mut g = Gesture::default();
+            let mut down = pointer(press);
+            (down.cmd, down.shift) = (true, shift);
+            let out = g.down(&down, &c);
+            assert!(g.is_rotating(), "{press:?}");
+            if selection.is_empty() {
+                assert_eq!(out, vec![Outcome::Select(both.to_vec())], "{press:?}");
+            }
+            // Turn the press point by +88° around the group centre; Shift snaps to 90°.
+            let (r, a0) = ((press[0] - 300f64).hypot(press[1] - 150.), (press[1] - 150f64).atan2(press[0] - 300.));
+            let t = a0 + if shift { 88f64 } else { 90f64 }.to_radians();
+            let mut mv = pointer([300. + r * t.cos(), 150. + r * t.sin()]);
+            (mv.cmd, mv.shift) = (true, shift);
+            g.moved(&mv, &c);
+            let up = g.up(&mv, &c);
+            let [Outcome::Commit(nodes)] = up.as_slice() else { panic!("expected group rotate commit") };
+            assert_eq!(nodes.len(), 2);
+            for n in nodes {
+                let off = (n.rotation - expect).rem_euclid(360.);
+                assert!(off.min(360. - off) < 1e-6, "{press:?} {}: {}", n.id, n.rotation);
+            }
+        }
+    }
+
+    #[test]
+    fn primary_body_rotate_skips_handles_connectors_and_tremor() {
+        let mut image = node(Tool::Rectangle, "img", 100., 100., false);
+        image.kind = Kind::Image;
+        let selected = ["img".to_string()];
+        let items = [&image];
+        let c = ctx(&items, &selected, Tool::Select);
+        // ⌘ on the selected image's corner handle resizes (snap disabled upstream) rather than rotating.
+        let mut down = pointer([image.x + image.width - 2., image.y + image.height - 2.]);
+        down.cmd = true;
+        let mut g = Gesture::default();
+        g.down(&down, &c);
+        assert!(!g.is_rotating(), "handle press must not rotate");
+        // Tremor within the slop neither previews nor commits.
+        let unsel: [String; 0] = [];
+        let c = ctx(&items, &unsel, Tool::Select);
+        let mut down = pointer([320., 180.]);
+        down.cmd = true;
+        let mut g = Gesture::default();
+        g.down(&down, &c);
+        assert!(g.is_rotating());
+        let mut mv = pointer([320., 181.]);
+        mv.cmd = true;
+        assert!(g.moved(&mv, &c).is_empty());
+        assert!(g.up(&mv, &c).is_empty());
+        // Unbound connectors never rotate.
+        let mut line = node(Tool::Rectangle, "ln", 100., 100., false);
+        line.kind = Kind::Connector;
+        let items = [&line];
+        let c = ctx(&items, &unsel, Tool::Select);
+        let mut g = Gesture::default();
+        let mut down = pointer([line.x + 50., line.y + 50.]);
+        down.cmd = true;
+        g.down(&down, &c);
+        assert!(!g.is_rotating());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn ctrl_click_never_rotates_on_macos() {
+        let mut image = node(Tool::Rectangle, "img", 100., 100., false);
+        image.kind = Kind::Image;
+        let items = [&image];
+        let unsel: [String; 0] = [];
+        let c = ctx(&items, &unsel, Tool::Select);
+        let mut down = pointer([320., 180.]);
+        down.ctrl = true;
+        let mut g = Gesture::default();
+        g.down(&down, &c);
         assert!(!g.is_rotating());
     }
 
@@ -1793,11 +3245,35 @@ mod tests {
         let c = ctx(&items, &[], Tool::Select);
         let mut g = Gesture::default();
         assert!(g.down(&pointer([50., 50.]), &c).is_empty());
-        assert_eq!(g.moved(&pointer([380., 300.]), &c), vec![Outcome::Marquee(Some([50., 50., 330., 250.]))]);
+        // The marquee selects live on every move, and release gives the same set.
+        assert_eq!(
+            g.moved(&pointer([380., 300.]), &c),
+            vec![Outcome::Marquee(Some([50., 50., 330., 250.])), Outcome::Select(vec!["in".into()])],
+        );
         assert_eq!(
             g.up(&pointer([380., 300.]), &c),
             vec![Outcome::Marquee(None), Outcome::Select(vec!["in".into()])],
         );
+        // Once the selection is already live nothing is re-sent; Shift keeps what was selected at the press.
+        let live = ["in".to_string()];
+        let c_live = ctx(&items, &live, Tool::Select);
+        let mut g2 = Gesture::default();
+        g2.down(&pointer([50., 50.]), &c_live);
+        assert_eq!(g2.moved(&pointer([380., 300.]), &c_live), vec![Outcome::Marquee(Some([50., 50., 330., 250.]))]);
+        assert_eq!(
+            g2.moved(&pointer([60., 60.]), &c_live),
+            vec![Outcome::Marquee(Some([50., 50., 10., 10.])), Outcome::Select(Vec::new())],
+            "shrinking the rectangle deselects live",
+        );
+        let mut shift = pointer([50., 50.]);
+        shift.shift = true;
+        let base = ["out".to_string()];
+        let c_base = ctx(&items, &base, Tool::Select);
+        let mut g3 = Gesture::default();
+        g3.down(&shift, &c_base);
+        shift.at = [380., 300.];
+        let moved = g3.moved(&shift, &c_base);
+        assert!(moved.contains(&Outcome::Select(vec!["out".into(), "in".into()])), "{moved:?}");
 
         // Tall narrow marquee (width <= 4px, height > 4px) selects intersecting items.
         assert!(g.down(&pointer([150., 50.]), &c).is_empty());
@@ -1838,7 +3314,10 @@ mod tests {
         let items = [&a];
         let mut p = pointer([150., 150.]);
         p.space = true;
-        let c = ctx(&items, &[], Tool::Select);
+        let mut c = ctx(&items, &[], Tool::Select);
+        // PureRef (default) keeps Space for Focus image: a Space+left press on an item selects it.
+        assert!(!Gesture::default().down(&p, &c).is_empty());
+        c.nav.preset = crate::nav::preset("miref");
         let mut g = Gesture::default();
         assert!(g.down(&p, &c).is_empty());
         assert!(g.active());
@@ -1865,7 +3344,7 @@ mod tests {
         let items: [&Node; 0] = [];
         let sel: [String; 0] = [];
         let mut c = ctx(&items, &sel, Tool::Select);
-        let at = |x, y, button, alt| Pointer { at: [x, y], button, shift: false, alt, cmd: false, ctrl: false, clicks: 1, space: false, pressure: None };
+        let at = |x, y, button, alt| Pointer { at: [x, y], button, shift: false, alt, cmd: false, ctrl: false, clicks: 1, space: false, held: None, pressure: None };
         c.nav.preset = crate::nav::preset("maya");
         let mut g = Gesture::default();
         // Maya: plain middle does nothing, Alt+RMB zooms (right = in), invert flips.
@@ -1960,33 +3439,93 @@ mod tests {
     }
 
     #[test]
-    fn alt_drag_outside_crop_mode_pans_cropped_image_and_skips_uncropped() {
+    fn held_keys_track_one_letter_and_clear() {
+        let mut held = HeldKeys::default();
+        assert!(!held.key_down("x") && !held.key_down("shift") && held.get().is_none());
+        assert!(held.key_down("V"));
+        assert_eq!(held.get(), Some('v'));
+        held.key_up("z");
+        assert_eq!(held.get(), Some('v'), "another key-up keeps V");
+        held.key_up("v");
+        assert_eq!(held.get(), None);
+        // Blur, focus loss, pointer up/cancel and modals all clear a letter whose key-up was missed.
+        held.key_down("z");
+        held.clear();
+        assert_eq!(held.get(), None);
+    }
+
+    #[test]
+    fn held_letters_drive_pureref_left_drags() {
+        let mut img = node(Tool::Rectangle, "img", 100., 100., false);
+        img.kind = Kind::Image;
+        let items = [&img];
+        let mut c = ctx(&items, &[], Tool::Select);
+        let mut p = pointer([150., 150.]);
+        // Z + left drag zooms the camera.
+        p.held = Some('z');
+        let mut g = Gesture::default();
+        assert!(g.down(&p, &c).is_empty());
+        assert!(matches!(g.state, State::Zoom { .. }));
+        // S + left press starts a live colour probe (mode 3) and finishes on release.
+        p.held = Some('s');
+        let mut sg = Gesture::default();
+        assert_eq!(sg.down(&p, &c), vec![Outcome::PickPixel([150., 150.], 3)]);
+        assert!(sg.is_color_probe());
+        assert_eq!(sg.up(&p, &c), vec![Outcome::FinishColorProbe]);
+        // Other tools ignore held letters.
+        c.tool = Tool::Rectangle;
+        assert_eq!(Gesture::default().down(&p, &c), vec![Outcome::Place(c.camera.to_world([150., 150.]))]);
+    }
+
+    #[test]
+    fn right_drag_is_left_to_the_shell_under_pureref() {
+        let items: [&Node; 0] = [];
+        let c = ctx(&items, &[], Tool::Select);
+        let mut p = pointer([150., 150.]);
+        p.button = Button::Right;
+        let mut g = Gesture::default();
+        assert!(g.down(&p, &c).is_empty());
+        assert!(!g.active(), "MoveWindow leaves the canvas camera alone");
+    }
+
+    #[test]
+    fn held_v_drag_outside_crop_mode_pans_cropped_image_and_skips_uncropped() {
         let mut cropped = node(Tool::Rectangle, "cropped", 100., 100., false);
         cropped.kind = Kind::Image;
         cropped.crop = Some([0.25, 0.25, 0.5, 0.5]);
         let mut uncropped = node(Tool::Rectangle, "full", 400., 100., false);
         uncropped.kind = Kind::Image;
         let items = [&cropped, &uncropped];
-        let c = ctx(&items, &[], Tool::Select);
+        let mut c = ctx(&items, &[], Tool::Select);
         let mut g = Gesture::default();
 
-        // Alt+drag on unselected cropped image selects it and pans its crop in one commit.
+        // Held-V drag (PureRef pan cropping) on unselected cropped image selects it and pans its crop in one commit.
         let mut down = pointer([220., 180.]);
-        down.alt = true;
+        down.held = Some('v');
         assert_eq!(g.down(&down, &c), vec![Outcome::Select(vec!["cropped".into()])]);
         let mut moved = pointer([268., 180.]);
-        moved.alt = true;
+        moved.held = Some('v');
         assert!(matches!(g.moved(&moved, &c).as_slice(), [Outcome::Preview(n)] if (n[0].x, n[0].y) == (100., 100.)));
         let up = g.up(&moved, &c);
         let [Outcome::Commit(nodes)] = up.as_slice() else { panic!("expected crop-pan commit") };
         assert_eq!((nodes[0].x, nodes[0].y, nodes[0].width, nodes[0].height), (100., 100., 240., 160.));
         assert!((nodes[0].crop.unwrap()[0] - 0.15).abs() < 1e-9);
 
-        // Alt+drag on an uncropped image outside crop mode falls through to normal Move.
+        // Held V on an uncropped image outside crop mode falls through to normal Move.
         let mut down_full = pointer([450., 150.]);
-        down_full.alt = true;
+        down_full.held = Some('v');
         assert_eq!(g.down(&down_full, &c), vec![Outcome::Select(vec!["full".into()])]);
         assert!(g.is_moving());
+
+        // Option/Alt + left drag on an item pans the camera in every preset (PureRef: no Hand tool needed).
+        let mut alt = pointer([220., 180.]);
+        alt.alt = true;
+        for preset in crate::nav::PRESETS {
+            c.nav.preset = preset;
+            let mut g = Gesture::default();
+            assert!(g.down(&alt, &c).is_empty(), "{}", preset.id);
+            assert!(matches!(g.state, State::Pan { .. }), "{}: Option-drag pans", preset.id);
+        }
     }
 
     #[test]
@@ -2097,6 +3636,47 @@ mod tests {
     }
 
     #[test]
+    fn dragging_a_side_away_from_its_midpoint_scales_uniformly_from_the_opposite_side() {
+        let media = |id: &str, kind: Kind, x: f64| {
+            let mut n = node(Tool::Rectangle, id, x, 100., false);
+            n.kind = kind;
+            n
+        };
+        // (selected items, selection ids): a single image, a GIF and a two-item multi-selection.
+        let cases = [
+            (vec![media("i", Kind::Image, 100.)], "single image"),
+            (vec![media("g", Kind::Gif, 100.)], "gif"),
+            (vec![media("a", Kind::Image, 100.), media("b", Kind::Video, 400.)], "multi-selection"),
+        ];
+        for (nodes, case) in cases {
+            let items: Vec<&Node> = nodes.iter().collect();
+            let selection: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+            let c = ctx(&items, &selection, Tool::Select);
+            let right = nodes.iter().map(|n| n.x + n.width).fold(f64::MIN, f64::max);
+            let (left, top, bottom) = (100., 100., 260.);
+            let mut g = Gesture::default();
+            // 30 px below the top edge: well off the midpoint handle.
+            assert!(g.down(&pointer([right - 2., top + 30.]), &c).is_empty(), "{case}");
+            assert!(matches!(g.state, State::Resize { handle: select::Handle::Right, .. }), "{case}");
+            let up = g.up(&pointer([right + 98., top + 30.]), &c);
+            let [Outcome::Commit(out)] = up.as_slice() else { panic!("{case}: expected a commit") };
+            let scale = (out[0].width / nodes[0].width).max(out[0].height / nodes[0].height);
+            assert!(scale > 1.1, "{case}: grew by {scale}");
+            let span = right - left;
+            for (before, after) in nodes.iter().zip(out) {
+                assert!((after.width / before.width - after.height / before.height).abs() < 1e-9, "{case}: aspect kept");
+                assert!((after.width / before.width - (span + 100.) / span).abs() < 1e-9, "{case}: one uniform scale");
+            }
+            // The left side stays where it was; the box is centred on its old middle vertically.
+            let min_x = out.iter().map(|n| n.x).fold(f64::MAX, f64::min);
+            assert!((min_x - left).abs() < 1e-9, "{case}: left edge anchored");
+            let mid = (top + bottom) / 2.;
+            let (lo, hi) = out.iter().fold((f64::MAX, f64::MIN), |(lo, hi), n| (lo.min(n.y), hi.max(n.y + n.height)));
+            assert!(((lo + hi) / 2. - mid).abs() < 1e-9, "{case}: vertical centre kept");
+        }
+    }
+
+    #[test]
     fn param_handle_does_not_steal_closer_resize_handles_on_desktop_or_touch() {
         let mut rr = node(Tool::Rectangle, "rr", 100., 100., false);
         rr.width = 200.;
@@ -2146,6 +3726,527 @@ mod tests {
         let mut c_tiny = ctx(&tiny_items, &sel, Tool::Select);
         c_tiny.coarse = true;
         // short_side / 4.0 = 10 px; [116, 115] is 15 px from CornerRadius [116, 100] (<= 22 px uncapped, > 10 px capped).
-        assert!(handle_hit_at(&tiny, &c_tiny.camera, [116., 115.], select::handle_metrics(true)).is_none());
+        assert!(handle_hit_at(&tiny, &c_tiny.camera, [116., 115.], select::handle_metrics(true), true).is_none());
+    }
+
+    #[test]
+    fn freehand_long_stroke_bounds_preview_work_and_matches_release() {
+        let items: [&Node; 0] = [];
+        let mut c = ctx(&items, &[], Tool::Draw);
+        c.draw_mode = DrawMode::Highlighter;
+        let mut g = Gesture::default();
+        // Monotone stroke from its own bottom-left corner, so the node origin never moves.
+        let point_at = |i: usize| -> [f64; 2] {
+            let x = i as f64 * 1.8;
+            [x, 0.0005 * x * x + (i % 3) as f64 * 0.3]
+        };
+
+        let down = g.down(&pointer(point_at(0)), &c);
+        assert!(matches!(down.as_slice(), [Outcome::Preview(n)] if n[0].points.len() == 2), "dot preview on down");
+        let mut last_preview = None;
+        for i in 1..5_000usize {
+            let out = g.moved(&pointer(point_at(i)), &c);
+            let State::Create { preview: Some(cache), .. } = &g.state else { panic!("freehand preview cache") };
+            // Deterministic work bound: only the live tail is re-translated per move.
+            assert!(i < 8 || cache.last_translated <= 200, "i={i} re-translated {}", cache.last_translated);
+            let [Outcome::Preview(nodes)] = out.as_slice() else { panic!("expected preview") };
+            last_preview = Some(nodes[0].clone());
+            // Repeating the same position is free: no preview rebuild at all.
+            if i == 4_000 {
+                assert!(g.moved(&pointer(point_at(i)), &c).is_empty());
+            }
+        }
+        let last_pt = point_at(4_999);
+        let committed_out = g.up(&pointer(last_pt), &c);
+        let [Outcome::Commit(cnodes)] = committed_out.as_slice() else { panic!("expected commit") };
+        let preview = last_preview.unwrap();
+        let committed = &cnodes[0];
+        assert_eq!((preview.x, preview.y, preview.width, preview.height), (committed.x, committed.y, committed.width, committed.height));
+        assert_eq!(preview.points, committed.points, "incremental preview == full rebuild at commit");
+        let end = committed.points.last().unwrap();
+        assert_eq!([committed.x + end[0], committed.y + end[1]], last_pt);
+    }
+
+    #[test]
+    fn ink_gesture_switches_to_a_straight_line_with_shift() {
+        let context = ctx(&[], &[], Tool::Draw);
+        let mut gesture = Gesture::default();
+        assert!(matches!(gesture.down(&pointer([10., 10.]), &context).as_slice(), [Outcome::LiveInk]));
+        assert!(matches!(gesture.moved(&pointer([35., 40.]), &context).as_slice(), [Outcome::LiveInk]));
+        let end = pointer([70., 25.]);
+        let line = gesture.moved(&Pointer { shift: true, ..end }, &context);
+        let [Outcome::LiveInk, Outcome::Preview(items)] = line.as_slice() else {
+            panic!("the live overlay should clear when the line preview replaces it");
+        };
+        assert_eq!(items[0].points, [[0., 0.], [60., 15.]]);
+        let result = gesture.up(&end, &context);
+        let [Outcome::Commit(items)] = result.as_slice() else { panic!("expected a line") };
+        assert!(items[0].ink.is_none() && items[0].pressures.is_none());
+        assert_eq!(items[0].points, [[0., 0.], [60., 15.]]);
+    }
+
+    #[test]
+    fn styled_pen_keeps_its_dashes_or_head_with_either_device() {
+        use ref_editor::{LineEnd, StrokeStyle};
+        for real_pressure in [false, true] {
+            for dashed in [false, true] {
+                let slot = DrawMode::Pen.slot();
+                let mut defaults = crate::tool::ToolStyleDefaults::for_slot(slot);
+                if dashed {
+                    defaults.stroke_style = StrokeStyle::Dashed;
+                } else {
+                    defaults.end_head = LineEnd::Arrow;
+                }
+                let defaults = BTreeMap::from([(slot.into(), defaults)]);
+                let mut context = ctx(&[], &[], Tool::Draw);
+                context.tool_defaults = &defaults;
+                let mut gesture = Gesture::default();
+                for i in 0..5 {
+                    let sample = Pointer {
+                        pressure: real_pressure.then_some((i + 1) as f32 / 5.0),
+                        ..pointer([f64::from(i) * 20.0, 0.0])
+                    };
+                    let events = if i == 0 { gesture.down(&sample, &context) } else { gesture.moved(&sample, &context) };
+                    assert!(matches!(events.as_slice(), [Outcome::Preview(_)]));
+                }
+                let result = gesture.up(&pointer([100., 0.]), &context);
+                let [Outcome::Commit(items)] = result.as_slice() else { panic!("expected styled stroke") };
+                let stroke = &items[0];
+                assert!(stroke.ink.is_none() && stroke.pressures.is_none());
+                if dashed {
+                    assert_eq!(stroke.stroke_style, StrokeStyle::Dashed);
+                    let raw = vec![stroke.points.iter().map(|p| p.map(|x| x as f32)).collect()];
+                    let dashes = crate::markup::expand_stroke_style(
+                        &raw, stroke.stroke_style, stroke.stroke_width as f32, "styled-pen", false,
+                    );
+                    assert!(dashes.len() > 1);
+                    assert!(crate::markup::path_fill_contours(stroke, &dashes).is_empty());
+                } else {
+                    assert_eq!(stroke.heads()[1], LineEnd::Arrow);
+                    assert!(!crate::heads::shapes(stroke).is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn freehand_ignores_non_finite_samples_and_keeps_tap_dot() {
+        let items: [&Node; 0] = [];
+        let c = ctx(&items, &[], Tool::Draw);
+        let mut g = Gesture::default();
+        g.down(&pointer([10.0, 10.0]), &c);
+        assert!(g.moved(&pointer([f64::NAN, 10.0]), &c).is_empty());
+        let out = g.up(&pointer([f64::NAN, 10.0]), &c);
+        let [Outcome::Commit(nodes), Outcome::LiveInk] = out.as_slice() else { panic!("expected commit") };
+        let node = &nodes[0];
+        assert!(node.x.is_finite() && node.y.is_finite());
+        assert_eq!(node.points, [[0.0, 0.0], [0.0, 0.0]]);
+
+        // A non-finite pointer-down starts nothing.
+        let mut g = Gesture::default();
+        assert!(g.down(&pointer([f64::NAN, 0.0]), &c).is_empty());
+        assert!(!g.active());
+    }
+
+    #[test]
+    fn pen_style_dotted_and_arrow_commit_styled_path_while_solid_commits_ink() {
+        use ref_editor::{LineEnd, StrokeStyle};
+        let items: [&Node; 0] = [];
+        for (style, end_head, expect_ink) in [
+            (StrokeStyle::Solid, LineEnd::None, true),
+            (StrokeStyle::Dotted, LineEnd::None, false),
+            (StrokeStyle::Solid, LineEnd::Arrow, false),
+        ] {
+            let mut defaults = BTreeMap::new();
+            defaults.insert(
+                DrawMode::Pen.slot().into(),
+                crate::tool::ToolStyleDefaults {
+                    stroke_style: style,
+                    end_head,
+                    ..crate::tool::ToolStyleDefaults::for_slot(DrawMode::Pen.slot())
+                },
+            );
+            let mut context = ctx(&items, &[], Tool::Draw);
+            context.tool_defaults = &defaults;
+            let mut g = Gesture::default();
+            g.down(&pointer([10., 10.]), &context);
+            g.moved(&pointer([60., 10.]), &context);
+            g.moved(&pointer([110., 30.]), &context);
+            let out = g.up(&pointer([150., 40.]), &context);
+            let stroke = out.iter().find_map(|o| match o {
+                Outcome::Commit(nodes) => nodes.first(),
+                _ => None,
+            }).expect("committed stroke");
+            assert_eq!(stroke.kind, Kind::Path);
+            assert_eq!(stroke.ink.is_some(), expect_ink, "{style:?}/{end_head:?}");
+            assert_eq!(stroke.stroke_style, style);
+            assert_eq!(stroke.heads()[1], end_head);
+        }
+    }
+
+    #[test]
+    fn draw_session_bounded_shape_drags_instead_of_placing() {
+        let items: [&Node; 0] = [];
+        let mut outside = ctx(&items, &[], Tool::Ellipse);
+        outside.shape_tool = crate::tool::ShapeTool::Ellipse;
+        outside.draw_session = false;
+        assert!(matches!(
+            Gesture::default().down(&pointer([40., 40.]), &outside).as_slice(),
+            [Outcome::Place(_)]
+        ));
+
+        let mut inside = ctx(&items, &[], Tool::Ellipse);
+        inside.shape_tool = crate::tool::ShapeTool::Ellipse;
+        inside.draw_session = true;
+        let mut g = Gesture::default();
+        assert!(g.down(&pointer([40., 50.]), &inside).is_empty());
+        assert!(matches!(g.moved(&pointer([160., 130.]), &inside).as_slice(), [Outcome::Preview(_)]));
+        let out = g.up(&pointer([160., 130.]), &inside);
+        let [Outcome::Commit(nodes)] = out.as_slice() else { panic!("expected drag-drawn ellipse") };
+        let ellipse = &nodes[0];
+        assert_eq!(ellipse.kind, Kind::Ellipse);
+        assert!(ellipse.points.is_empty());
+        assert!((ellipse.width - 120.).abs() < 1e-6);
+        assert!((ellipse.height - 80.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn modifier_drags_flip_opacity_scale_preserve_asset_and_empty_canvas_pans() {
+        let asset_hash = "a".repeat(64);
+        let mut img = node(Tool::Rectangle, "img", 100., 100., false);
+        img.kind = Kind::Image;
+        img.width = 200.;
+        img.height = 100.;
+        img.asset = Some(asset_hash.clone());
+        let mut txt = node(Tool::Text, "txt", 400., 100., false);
+        txt.width = 100.;
+        txt.height = 40.;
+        let mut locked = node(Tool::Rectangle, "locked", 700., 100., true);
+        locked.kind = Kind::Image;
+        let items = [&img, &txt, &locked];
+        let c = ctx(&items, &[], Tool::Select);
+
+        // 1. ⌥⇧ Flip on unselected item: selects it, flips past 24 px, un-flips back inside, commits once past 24 px.
+        let mut g = Gesture::default();
+        let mut down = pointer([150., 150.]);
+        down.alt = true;
+        down.shift = true;
+        assert_eq!(g.down(&down, &c), vec![Outcome::Select(vec!["img".into()])]);
+        let mut past = down;
+        past.at = [180., 155.];
+        let prev = g.moved(&past, &c);
+        assert!(matches!(prev.as_slice(), [Outcome::Preview(n)] if n[0].flip_x && !n[0].flip_y && n[0].asset.as_deref() == Some(asset_hash.as_str())));
+        let mut back = down;
+        back.at = [160., 150.];
+        assert!(matches!(g.moved(&back, &c).as_slice(), [Outcome::Preview(n)] if !n[0].flip_x));
+        // Releasing back inside clears preview and commits nothing.
+        assert_eq!(g.up(&back, &c), vec![Outcome::Preview(Vec::new())]);
+        // Vertical flip past 24 px commits once and leaves asset untouched.
+        assert_eq!(g.down(&down, &c), vec![Outcome::Select(vec!["img".into()])]);
+        let mut vert = down;
+        vert.at = [155., 185.];
+        assert!(matches!(g.moved(&vert, &c).as_slice(), [Outcome::Preview(n)] if n[0].flip_y && !n[0].flip_x));
+        let commit = g.up(&vert, &c);
+        let [Outcome::Commit(flipped)] = commit.as_slice() else { panic!("expected flip commit") };
+        assert!(flipped[0].flip_y && !flipped[0].flip_x);
+        assert_eq!(flipped[0].asset.as_deref(), Some(asset_hash.as_str()));
+
+        // Multi-selection ⌥⇧ flip uses transform::flip_about the selection centre.
+        let sel_both = vec!["img".into(), "txt".into()];
+        let c_both = ctx(&items, &sel_both, Tool::Select);
+        assert!(g.down(&down, &c_both).is_empty());
+        assert!(matches!(g.moved(&past, &c_both).as_slice(), [Outcome::Preview(_)]));
+        let commit_both = g.up(&past, &c_both);
+        let [Outcome::Commit(both)] = commit_both.as_slice() else { panic!("expected multi flip commit") };
+        assert_eq!(both.len(), 2);
+        assert!(both[0].flip_x && both[1].flip_x);
+        assert!(both[0].x > both[1].x, "horizontal flip_about swaps left/right positions");
+
+        // 2. ⌥⇧⌘ Opacity: opacity = original + dx / 200 px, clamped to 0..=1, asset unchanged.
+        let mut op_down = down;
+        op_down.cmd = true;
+        assert_eq!(g.down(&op_down, &c), vec![Outcome::Select(vec!["img".into()])]);
+        let mut op_move = op_down;
+        op_move.at = [70., 150.]; // dx = -80 -> -0.4 -> 0.6
+        let op_prev = g.moved(&op_move, &c);
+        let [Outcome::Preview(op_nodes)] = op_prev.as_slice() else { panic!("expected opacity preview") };
+        assert!((op_nodes[0].opacity - 0.6).abs() < 1e-9);
+        assert_eq!(op_nodes[0].asset.as_deref(), Some(asset_hash.as_str()));
+        let op_commit = g.up(&op_move, &c);
+        let [Outcome::Commit(op_final)] = op_commit.as_slice() else { panic!("expected opacity commit") };
+        assert!((op_final[0].opacity - 0.6).abs() < 1e-9);
+        assert_eq!(op_final[0].asset.as_deref(), Some(asset_hash.as_str()));
+
+        // 3. ⌥⌘ Scale: uniform about selection centre via resize.rs (text_scale scales too), asset unchanged.
+        let mut sc_down = pointer([150., 150.]);
+        sc_down.alt = true;
+        sc_down.cmd = true;
+        assert!(g.down(&sc_down, &c_both).is_empty());
+        let mut sc_move = sc_down;
+        sc_move.at = [250., 150.]; // right zooms in (factor > 1)
+        let sc_prev = g.moved(&sc_move, &c_both);
+        let [Outcome::Preview(sc_nodes)] = sc_prev.as_slice() else { panic!("expected scale preview") };
+        assert!(sc_nodes[0].width > img.width && sc_nodes[1].text_scale > 1.0);
+        let sc_commit = g.up(&sc_move, &c_both);
+        let [Outcome::Commit(sc_final)] = sc_commit.as_slice() else { panic!("expected scale commit") };
+        assert_eq!(sc_final[0].asset.as_deref(), Some(asset_hash.as_str()));
+        let orig_center = transform::center(&transform::group_frame([&img, &txt].into_iter()));
+        let new_center = transform::center(&transform::group_frame(sc_final.iter()));
+        assert!((orig_center[0] - new_center[0]).abs() < 1e-6 && (orig_center[1] - new_center[1]).abs() < 1e-6);
+
+        // 4. ⌥⇧ on empty canvas still pans with PureRef preset.
+        let mut empty = down;
+        empty.at = [10., 10.];
+        assert!(g.down(&empty, &c).is_empty());
+        assert!(matches!(g.state, State::Pan { .. }));
+
+        // 5. Locked item and read-only board start nothing for modifier drags.
+        let mut on_locked = down;
+        on_locked.at = [750., 150.];
+        assert!(g.down(&on_locked, &c).is_empty());
+        assert!(!g.active());
+
+        let mut ro = ctx(&items, &[], Tool::Select);
+        ro.read_only = true;
+        ro.nav.preset = crate::nav::preset("miref");
+        assert!(g.down(&op_down, &ro).is_empty());
+        assert!(matches!(g.state, State::Pan { .. }), "read-only never starts ModDrag");
+    }
+
+    #[test]
+    fn modifier_drag_on_empty_canvas_acts_on_selection_and_keeps_it() {
+        // PureRef: ⌘ / ⇧⌘ / ⌥⌘ / ⌥⇧ / ⌥⇧⌘ drags act on the current selection wherever the press lands.
+        let mut img = node(Tool::Rectangle, "img", 100., 100., false); // centre [150, 150]
+        (img.kind, img.width, img.height) = (Kind::Image, 100., 100.);
+        let items = [&img];
+        let sel = ["img".to_string()];
+        let c = ctx(&items, &sel, Tool::Select);
+        let press = [400., 150.]; // empty canvas, angle 0 around the centre
+        type Check = fn(&Node) -> bool;
+        let cases: [(&str, [bool; 3], [f64; 2], Check); 5] = [
+            // (name, [cmd, alt, shift], move to, expected committed node)
+            ("rotate", [true, false, false], [150., 400.], |n| (n.rotation - 90.).abs() < 1e-6),
+            ("snapped rotate", [true, false, true], [150. + 250. * 88f64.to_radians().cos(), 150. + 250. * 88f64.to_radians().sin()],
+                |n| (n.rotation - 90.).abs() < 1e-6),
+            ("scale", [true, true, false], [500., 150.], |n| n.width > 100. && (n.x + n.width / 2. - 150.).abs() < 1e-6),
+            ("flip", [false, true, true], [430., 150.], |n| n.flip_x && !n.flip_y),
+            ("opacity", [true, true, true], [320., 150.], |n| (n.opacity - 0.6).abs() < 1e-9),
+        ];
+        for (name, [cmd, alt, shift], to, check) in cases {
+            let mut g = Gesture::default();
+            let mut down = pointer(press);
+            (down.cmd, down.alt, down.shift) = (cmd, alt, shift);
+            assert!(g.down(&down, &c).is_empty(), "{name}: press keeps the selection");
+            assert!(matches!(g.state, State::Rotate { .. } | State::ModDrag { .. }), "{name}: no marquee");
+            let mut mv = down;
+            mv.at = to;
+            assert!(matches!(g.moved(&mv, &c).as_slice(), [Outcome::Preview(_)]), "{name}");
+            let up = g.up(&mv, &c);
+            let [Outcome::Commit(nodes)] = up.as_slice() else { panic!("{name}: expected commit, got {up:?}") };
+            assert!(nodes.len() == 1 && check(&nodes[0]), "{name}: {:?}", nodes[0]);
+        }
+        // ⌥ alone still pans with a selection.
+        let mut g = Gesture::default();
+        let mut alt = pointer(press);
+        alt.alt = true;
+        assert!(g.down(&alt, &c).is_empty());
+        assert!(matches!(g.state, State::Pan { .. }));
+    }
+
+    #[test]
+    fn modifier_press_with_locked_or_connector_selection_keeps_it_and_does_nothing() {
+        let mut locked = node(Tool::Rectangle, "locked", 100., 100., true);
+        locked.kind = Kind::Image;
+        let mut free = node(Tool::Rectangle, "free", 700., 100., false);
+        free.kind = Kind::Image;
+        let mut line = node(Tool::Rectangle, "ln", 100., 500., false);
+        line.kind = Kind::Connector;
+        line.start_binding = Some(Default::default());
+        let items = [&locked, &free, &line];
+        for sel in [vec!["locked".to_string()], vec!["ln".to_string()]] {
+            let c = ctx(&items, &sel, Tool::Select);
+            // (cmd, alt, shift); empty canvas, and over the other unlocked item.
+            for (cmd, alt, shift) in [(true, false, false), (true, true, false), (false, true, true), (true, true, true)] {
+                for at in [[1500., 1500.], [750., 150.]] {
+                    let mut g = Gesture::default();
+                    let mut down = pointer(at);
+                    (down.cmd, down.alt, down.shift) = (cmd, alt, shift);
+                    assert!(g.down(&down, &c).is_empty(), "{sel:?} {down:?}: selection kept");
+                    assert!(matches!(g.state, State::Idle), "{sel:?} {at:?}: no marquee/pan/transform");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alt_modifier_drags_on_unselected_group_fill_or_interior_select_and_act_on_the_group() {
+        let mut a = node(Tool::Rectangle, "a", 100., 100., false);
+        let mut b = node(Tool::Rectangle, "b", 400., 100., false);
+        for (n, x) in [(&mut a, 100.), (&mut b, 400.)] {
+            (n.kind, n.x, n.width, n.height, n.group) = (Kind::Image, x, 100., 100., Some("g".into()));
+        }
+        let items = [&a, &b];
+        let none: [String; 0] = [];
+        let c = ctx(&items, &none, Tool::Select);
+        // Gap between the members (empty group interior); ⌥⌘ scale, ⌥⇧ flip, ⌥⇧⌘ opacity.
+        for (cmd, shift) in [(true, false), (false, true), (true, true)] {
+            let mut g = Gesture::default();
+            let mut down = pointer([300., 120.]);
+            (down.cmd, down.alt, down.shift) = (cmd, true, shift);
+            let out = g.down(&down, &c);
+            assert_eq!(out, vec![Outcome::Select(vec!["a".into(), "b".into()])], "{cmd} {shift}");
+            let State::ModDrag { originals, .. } = &g.state else { panic!("{cmd} {shift}: expected ModDrag") };
+            assert_eq!(originals.len(), 2);
+        }
+    }
+
+    #[test]
+    fn held_c_and_shift_v_and_d_respect_locks_clamping_and_stationary_key_up() {
+        let mut img = node(Tool::Rectangle, "img", 100., 100., false);
+        img.kind = Kind::Image;
+        img.width = 200.;
+        img.height = 100.;
+        img.crop = Some([0.2, 0.2, 0.6, 0.6]);
+        let mut locked = img.clone();
+        locked.id = "locked".into();
+        locked.x = 500.;
+        locked.locked = true;
+        let items = [&img, &locked];
+        let c = ctx(&items, &[], Tool::Select);
+
+        // Held C outside crop_mode crops and clamps inside the existing [0.2..0.8] crop.
+        let mut g = Gesture::default();
+        let mut c_down = pointer([150., 125.]);
+        c_down.held = Some('c');
+        assert_eq!(g.down(&c_down, &c), vec![Outcome::Select(vec!["img".into()])]);
+        let mut c_drag = c_down;
+        c_drag.at = [400., 300.]; // past right/bottom edge of img [100..300, 100..200]
+        assert!(matches!(g.moved(&c_drag, &c).as_slice(), [Outcome::CropOutline(Some(_))]));
+        // Stationary HeldKeyUp('c') commits immediately and clears outline.
+        let fin = g.finish_held_key('c', &c);
+        assert_eq!(fin.len(), 2);
+        assert_eq!(fin[0], Outcome::CropOutline(None));
+        let Outcome::Commit(cropped) = &fin[1] else { panic!("expected crop commit") };
+        let rect = cropped[0].crop.expect("cropped");
+        assert!(rect[0] >= 0.2 - 1e-9 && rect[0] + rect[2] <= 0.8 + 1e-9, "clamped X: {rect:?}");
+        assert!(rect[1] >= 0.2 - 1e-9 && rect[1] + rect[3] <= 0.8 + 1e-9, "clamped Y: {rect:?}");
+
+        // Held ⇧V zooms inside crop and commits on stationary HeldKeyUp('v').
+        let mut sv_down = pointer([200., 150.]);
+        sv_down.held = Some('v');
+        sv_down.shift = true;
+        assert_eq!(g.down(&sv_down, &c), vec![Outcome::Select(vec!["img".into()])]);
+        let mut sv_up = sv_down;
+        sv_up.at = [200., 90.]; // upward drag magnifies (shrinks crop rect)
+        assert!(matches!(g.moved(&sv_up, &c).as_slice(), [Outcome::Preview(n)] if n[0].crop.unwrap()[2] < 0.6));
+        let sv_fin = g.finish_held_key('v', &c);
+        assert!(matches!(sv_fin.as_slice(), [Outcome::Commit(n)] if n[0].crop.unwrap()[2] < 0.6));
+
+        // Locked item starts nothing for C, ⇧V, or D.
+        for (ch, shift) in [('c', false), ('v', true), ('d', false)] {
+            let mut lp = pointer([550., 150.]);
+            lp.held = Some(ch);
+            lp.shift = shift;
+            assert!(g.down(&lp, &c).is_empty());
+            assert!(!g.active(), "locked item must not start held {ch}");
+        }
+    }
+
+    #[test]
+    fn modifier_and_crop_zoom_drags_ignore_release_tremor_and_reach_under_a_locked_overlay() {
+        let mut img = node(Tool::Rectangle, "img", 100., 100., false);
+        img.kind = Kind::Image;
+        img.width = 200.;
+        img.height = 100.;
+        img.asset = Some("a".repeat(64));
+        img.crop = Some([0.2, 0.2, 0.6, 0.6]);
+        // A locked annotation on top of the image (last = topmost).
+        let mut overlay = node(Tool::Rectangle, "note", 120., 120., true);
+        overlay.width = 100.;
+        overlay.height = 60.;
+        let items = [&img, &overlay];
+        let c = ctx(&items, &[], Tool::Select);
+        let press = |alt, shift, cmd, held| {
+            let mut p = pointer([150., 150.]);
+            (p.alt, p.shift, p.cmd, p.held) = (alt, shift, cmd, held);
+            p
+        };
+        // (⌥⇧⌘ opacity, ⌥⌘ scale, held ⇧V crop zoom): a 1 px tremor never commits.
+        for (name, down) in [
+            ("opacity", press(true, true, true, None)),
+            ("scale", press(true, false, true, None)),
+            ("crop zoom", press(false, true, false, Some('v'))),
+        ] {
+            let mut g = Gesture::default();
+            assert_eq!(g.down(&down, &c), vec![Outcome::Select(vec!["img".into()])], "{name}: hits the image under the lock");
+            assert!(g.active(), "{name} starts");
+            assert!(!matches!(g.state, State::ModDrag { opacity_pct: Some(_), .. }), "{name}: no readout before the drag passes the slop");
+            let mut tremor = down;
+            tremor.at = [151., 150.];
+            assert!(g.moved(&tremor, &c).is_empty(), "{name}: tremor shows no preview");
+            assert!(g.up(&tremor, &c).is_empty(), "{name}: tremor commits nothing");
+            // Without any move event the release still commits nothing.
+            g.down(&down, &c);
+            assert!(g.up(&tremor, &c).is_empty(), "{name}: release-only tremor commits nothing");
+        }
+        // Held ⇧V released by key after a tremor commits nothing either.
+        let mut g = Gesture::default();
+        let down = press(false, true, false, Some('v'));
+        g.down(&down, &c);
+        let mut tremor = down;
+        tremor.at = [150., 151.];
+        g.moved(&tremor, &c);
+        assert!(g.finish_held_key('v', &c).is_empty());
+        // Held C and D also reach the image under the locked overlay, like held V.
+        for ch in ['c', 'd'] {
+            let mut g = Gesture::default();
+            g.down(&press(false, false, false, Some(ch)), &c);
+            assert!(g.active(), "held {ch} starts on the unlocked image under the lock");
+        }
+    }
+
+    #[test]
+    fn shift_axis_locks_move_while_shift_space_moves_diagonally_under_space_pan_preset() {
+        let rect = node(Tool::Rectangle, "a", 100., 100., false);
+        let locked = node(Tool::Rectangle, "l", 450., 100., true);
+        let items = [&rect, &locked];
+        let sel = vec!["a".into()];
+        let mut c = ctx(&items, &sel, Tool::Select);
+        c.nav.preset = crate::nav::preset("miref"); // space_pan = true
+
+        // ⇧ alone axis-locks move to dominant axis (horizontal here).
+        let mut g = Gesture::default();
+        assert!(g.down(&pointer([150., 150.]), &c).is_empty());
+        let mut moved = pointer([210., 165.]);
+        moved.shift = true;
+        let out = g.moved(&moved, &c);
+        let [Outcome::Preview(nodes)] = out.as_slice() else { panic!("expected preview") };
+        assert!((nodes[0].x - 160.).abs() < 1e-6 && (nodes[0].y - 100.).abs() < 1e-6, "Y locked to 0");
+        let commit = g.up(&moved, &c);
+        let [Outcome::Commit(done)] = commit.as_slice() else { panic!("expected commit") };
+        assert!((done[0].x - 160.).abs() < 1e-6 && (done[0].y - 100.).abs() < 1e-6);
+
+        // ⇧+Space on already-selected unlocked item bypasses space_pan, keeps selection, moves freely in 2D.
+        let mut ss_down = pointer([150., 150.]);
+        ss_down.shift = true;
+        ss_down.space = true;
+        assert!(g.down(&ss_down, &c).is_empty(), "must not deselect already-selected item");
+        assert!(g.is_moving());
+        let mut ss_move = ss_down;
+        ss_move.at = [210., 175.];
+        let ss_out = g.moved(&ss_move, &c);
+        let [Outcome::Preview(ss_nodes)] = ss_out.as_slice() else { panic!("expected 2D preview") };
+        assert!((ss_nodes[0].x - 160.).abs() < 1e-6 && (ss_nodes[0].y - 125.).abs() < 1e-6, "free 2D move");
+        g.cancel();
+
+        // ⇧+Space on empty canvas or locked item still pans under space_pan preset.
+        let mut ss_empty = ss_down;
+        ss_empty.at = [10., 10.];
+        assert!(g.down(&ss_empty, &c).is_empty());
+        assert!(matches!(g.state, State::Pan { .. }));
+        let mut ss_locked = ss_down;
+        ss_locked.at = [500., 150.];
+        assert!(g.down(&ss_locked, &c).is_empty());
+        assert!(matches!(g.state, State::Pan { .. }));
     }
 }

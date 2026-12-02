@@ -63,7 +63,6 @@
     onpointermove={handlePointerMove}
     onpointerup={handlePointerUp}
     onpointercancel={handlePointerUp}
-    onwheel={(e) => e.stopPropagation()}
   >
     <svg viewBox={`0 0 ${model.width} ${model.height}`} aria-hidden="true">
       {#each model.items as item, idx (idx)}

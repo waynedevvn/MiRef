@@ -708,9 +708,14 @@ impl Services {
         let target_root = library_root.clone();
         let target_board = board.clone();
         let spawned = std::thread::Builder::new().name("miref-fetch".into()).spawn(move || {
-            let result = fetch_url(&url);
+            // PureRef clipboard sources are automatic, untrusted requests: public hosts only.
+            let result = if purpose.starts_with(ref_core::media::PUREREF_FETCH_PREFIX) {
+                fetch_public_url(&url, ref_core::media::PUREREF_FETCH_MAX_BYTES)
+            } else {
+                fetch_url(&url)
+            };
             let event = match result {
-                Ok((name, bytes)) => match board.as_deref() {
+                Ok((name, bytes)) => match board.as_deref().filter(|_| crate::media_prep::may_prepare_fetch(&purpose, &bytes)) {
                     Some(board) => match prepare_fetched_guarded(
                         &config_root,
                         &library_coord,
@@ -773,7 +778,7 @@ impl Services {
         window: &mut Window,
         cx: &mut Context<Studio>,
     ) {
-        let multiple = !matches!(purpose.as_str(), "import" | "replace");
+        let multiple = !matches!(purpose.as_str(), "import" | "import-page" | "replace");
         let slot = Slot::for_pick(&purpose);
         let start = self.start_dir(slot, None);
         let receiver = platform::open_file_dialog_for_window(Some(window), &extensions, multiple, start);
@@ -801,7 +806,7 @@ impl Services {
         sender: SessionSender,
         cx: &mut App,
     ) {
-        let multiple = !matches!(purpose.as_str(), "import" | "replace");
+        let multiple = !matches!(purpose.as_str(), "import" | "import-page" | "replace");
         let slot = Slot::for_pick(&purpose);
         let start = self.start_dir(slot, None);
         delivery::pick_file_for_session(
@@ -1336,9 +1341,33 @@ impl Services {
         platform::write_clipboard_text(text, cx);
     }
 
-    /// Copy a PNG image to the system clipboard.
-    pub fn copy_image(&self, png: Vec<u8>, cx: &mut Context<Studio>) {
-        platform::write_clipboard_png(png, cx);
+    /// Put one image on the clipboard as ONE item: its exact bytes under their type, the MiRef payload when `text`
+    /// is set, and next to non-PNG bytes a bounded PNG rendition decoded off the UI thread first.
+    pub fn copy_image(&self, bytes: Vec<u8>, mime: String, text: String, cx: &mut Context<Studio>) {
+        if mime == "image/png" {
+            platform::write_clipboard_image(text, mime, bytes, None, cx);
+            return;
+        }
+        // Claim the clipboard now (payload text + exact bytes) so an immediate paste gets this copy; the bitmap
+        // rendition is decoded off the UI thread and added only while nothing newer was copied, here or elsewhere.
+        platform::write_clipboard_image(text.clone(), mime.clone(), bytes.clone(), None, cx);
+        let claimed = platform::clipboard_stamp();
+        cx.spawn(async move |this, cx| {
+            let (bytes, compat) = cx
+                .background_executor()
+                .spawn(async move {
+                    let compat = platform::compat_png(&bytes);
+                    (bytes, compat)
+                })
+                .await;
+            let Some(compat) = compat else { return };
+            let _ = this.update(cx, |_, cx| {
+                if platform::clipboard_stamp() == claimed {
+                    platform::write_clipboard_image(text, mime, bytes, Some(compat), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Run an interactive screen region capture using `platform::hide_all_for_capture` /
@@ -1607,7 +1636,7 @@ async fn import_paths_task(
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "pur" | "mir"));
-        let limit = if purpose == "import" || (purpose == "drop" && is_board) {
+        let limit = if matches!(purpose.as_str(), "import" | "import-page") || (purpose == "drop" && is_board) {
             MAX_FILE_BYTES
         } else {
             MAX_MEDIA_FILE_BYTES
@@ -1637,7 +1666,7 @@ async fn import_paths_task(
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_owned();
-        let show_reading = purpose == "import" || (purpose == "drop" && is_board);
+        let show_reading = matches!(purpose.as_str(), "import" | "import-page") || (purpose == "drop" && is_board);
         if show_reading {
             let label = ref_core::panels::import_progress::reading_label(&name);
             let _ = this.update_in(cx, |studio, _, cx| {
@@ -1709,6 +1738,80 @@ fn fetch_url(url: &str) -> Result<(String, Vec<u8>), String> {
         .header(reqwest::header::ACCEPT, ref_core::media::MEDIA_ACCEPT_HEADER)
         .send()
         .map_err(|e| ref_core::media::download_error(url, Some(&e.to_string())))?;
+    read_media_response(url, &parsed, response, MAX_MEDIA_FILE_BYTES)
+}
+
+/// DNS resolver for automatic fetches: the system resolver, keeping only public addresses, so a
+/// public-looking name (or a redirect to one) can never connect to a loopback or private host.
+struct PublicOnlyResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0))?
+                .filter(|a| ref_core::media::is_public_ip(a.ip()))
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("{host} has no public address").into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Fetch an automatic (not user-typed) media URL: public http(s) only — checked on the canonical
+/// URL before the first request and at every redirect (so an IP literal, which skips DNS, is judged
+/// before any connection), on every resolved address by the resolver, and on the connected peer —
+/// with no proxy (the peer must be the host itself) and at most `max_bytes` kept.
+fn fetch_public_url(url: &str, max_bytes: u64) -> Result<(String, Vec<u8>), String> {
+    // The canonical form is what reqwest connects to, so it is also what was checked.
+    let checked = ref_core::media::validate_public_http_url(url)?;
+    let parsed = reqwest::Url::parse(&checked).map_err(|_| ref_core::i18n::tr("Invalid media URL.").into_owned())?;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::blocking::Client::builder()
+        .tls_backend_rustls()
+        .user_agent(ref_core::media::BROWSER_USER_AGENT)
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicOnlyResolver))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("too many redirects")
+            } else if ref_core::media::validate_public_http_url(attempt.url().as_str()).is_ok() {
+                attempt.follow()
+            } else {
+                attempt.error("redirect to a non-public address")
+            }
+        }))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| ref_core::media::download_error(url, Some(&e.to_string())))?;
+    let response = client
+        .get(parsed.clone())
+        .header(reqwest::header::ACCEPT, ref_core::media::MEDIA_ACCEPT_HEADER)
+        .send()
+        .map_err(|e| ref_core::media::download_error(url, Some(&e.to_string())))?;
+    if !response.remote_addr().is_some_and(|a| ref_core::media::is_public_ip(a.ip())) {
+        return Err(ref_core::media::download_error(url, Some("non-public address")));
+    }
+    read_media_response(url, &parsed, response, max_bytes)
+}
+
+/// Read a media download of at most `max_bytes` (refused early on a larger `Content-Length`).
+fn read_media_response(
+    url: &str,
+    parsed: &reqwest::Url,
+    response: reqwest::blocking::Response,
+    max_bytes: u64,
+) -> Result<(String, Vec<u8>), String> {
+    let too_large = || {
+        if max_bytes == MAX_MEDIA_FILE_BYTES {
+            return ref_core::i18n::tr("This media file is too large to import (max 512 MB).").into_owned();
+        }
+        let mb = (max_bytes / 1024 / 1024).to_string();
+        ref_core::i18n::trf("This file is too large to import (max {mb} MB).", &[("mb", &mb)])
+    };
     let status = response.status();
     if !status.is_success() {
         return Err(ref_core::media::download_error(
@@ -1716,17 +1819,17 @@ fn fetch_url(url: &str) -> Result<(String, Vec<u8>), String> {
             Some(&format!("HTTP {}", status.as_u16())),
         ));
     }
-    if response.content_length().is_some_and(|n| n > MAX_MEDIA_FILE_BYTES) {
-        return Err(ref_core::i18n::tr("This media file is too large to import (max 512 MB).").into_owned());
+    if response.content_length().is_some_and(|n| n > max_bytes) {
+        return Err(too_large());
     }
     let header_name = response.headers().get(reqwest::header::CONTENT_DISPOSITION)
         .and_then(|v| v.to_str().ok()).and_then(|v| v.split("filename=").nth(1)).map(safe_name);
     let mut bytes = Vec::new();
-    let mut limited = response.take(MAX_MEDIA_FILE_BYTES + 1);
+    let mut limited = response.take(max_bytes + 1);
     std::io::Read::read_to_end(&mut limited, &mut bytes)
         .map_err(|e| ref_core::media::download_error(url, Some(&e.to_string())))?;
-    if bytes.len() as u64 > MAX_MEDIA_FILE_BYTES {
-        return Err(ref_core::i18n::tr("This media file is too large to import (max 512 MB).").into_owned());
+    if bytes.len() as u64 > max_bytes {
+        return Err(too_large());
     }
     let name = header_name
         .or_else(|| parsed.path_segments().and_then(|mut s| s.next_back()).map(safe_name))
@@ -2288,7 +2391,7 @@ pub fn import_paths_for_session(
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "pur" | "mir"));
-            let limit = if purpose == "import" || (purpose == "drop" && is_board) {
+            let limit = if matches!(purpose.as_str(), "import" | "import-page") || (purpose == "drop" && is_board) {
                 MAX_FILE_BYTES
             } else {
                 MAX_MEDIA_FILE_BYTES
@@ -2319,7 +2422,7 @@ pub fn import_paths_for_session(
                 .and_then(|n| n.to_str())
                 .unwrap_or_default()
                 .to_owned();
-            let show_reading = purpose == "import" || (purpose == "drop" && is_board);
+            let show_reading = matches!(purpose.as_str(), "import" | "import-page") || (purpose == "drop" && is_board);
             if show_reading {
                 let label = ref_core::panels::import_progress::reading_label(&name);
                 let _ = worker_sender.send(SessionEvent::Reading(Some(label)));
@@ -2534,6 +2637,25 @@ mod tests {
     use super::*;
     use crate::services::delivery::DeliveryHub;
     use crate::workspace::WindowId;
+
+    #[test]
+    fn automatic_fetch_never_connects_to_a_private_destination() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Literal, shorthand, full-width-digit and trailing-dot forms of the loopback listener.
+        for host in ["127.0.0.1", "127.1", "0x7f.0.0.1", "\u{ff11}\u{ff12}\u{ff17}.0.0.1", "127.0.0.1.", "[::ffff:127.0.0.1]"] {
+            let url = format!("http://{host}:{port}/a.png");
+            assert!(fetch_public_url(&url, 1024).is_err(), "{url}");
+        }
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "a refused destination received no connection"
+        );
+        // Names are resolved through the public-only resolver (redirect hops included).
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        assert!(futures::executor::block_on(reqwest::dns::Resolve::resolve(&PublicOnlyResolver, name)).is_err());
+    }
 
     #[test]
     fn service_wake_survives_transient_owner_failures_and_stops_when_closed() {

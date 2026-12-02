@@ -157,6 +157,14 @@ mod tests {
     }
 
     #[test]
+    fn arrow_styled_freehand_stroke_gets_an_end_head_only() {
+        let pts: Vec<[f64; 2]> = (0..12).map(|i| [i as f64 * 8., (i as f64 * 0.7).sin() * 10.]).collect();
+        let node = path_node(&pts, None, Some(LineEnd::Arrow));
+        let heads = shapes(&node);
+        assert_eq!(heads.len(), 1, "one end head on a multi-point stroke");
+    }
+
+    #[test]
     fn closed_path_emits_no_heads() {
         let closed = path_node(
             &[[0., 0.], [50., 0.], [50., 50.], [0.2, 0.2]],

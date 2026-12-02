@@ -769,7 +769,8 @@ impl Core {
 
     /// Screen rectangle `[x, y, w, h]` around an item as drawn (keep-size items at their screen size).
     pub fn screen_rect(&self, item: &ref_editor::Node) -> [f64; 4] {
-        self.camera.rect_to_screen(crate::arrange::bounds(&crate::text::on_screen(item, self.camera.zoom)))
+        let cam = self.shown_camera();
+        cam.rect_to_screen(crate::arrange::bounds(&crate::text::on_screen(item, cam.zoom)))
     }
 }
 

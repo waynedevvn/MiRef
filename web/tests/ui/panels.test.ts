@@ -19,6 +19,7 @@ const FIXTURE_NAMES = [
   'slideshow',
   'player',
   'empty',
+  'importChoice',
 ] as const;
 
 function loadFixture(name: string): Record<string, unknown> {

@@ -17,7 +17,7 @@ use crate::drop_order::DropOrder;
 use crate::services;
 use crate::services::delivery::SessionStamp;
 use ref_canvas::{Board, Bounds, Renderer};
-use ref_core::{Effect, Event, action::Action, theme};
+use ref_core::{Effect, Event, action::Action};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -113,6 +113,10 @@ pub(crate) struct BoardSession {
     pub(crate) mounted: bool,
     /// View effects arrived while no window was bound; the next mount rebuilds the full scene.
     pub(crate) dirty_view: bool,
+    /// A focus-toggle camera animation was running at the last frame (one more frame settles it).
+    pub(crate) view_anim: bool,
+    /// The window was active at the last render; the OS reduced-motion setting is re-read on activation.
+    pub(crate) motion_active: bool,
     /// `Effect::BoardChanged` arrived while hidden; the next mount must clear and rebind cleanly.
     pub(crate) pending_board_changed: bool,
     /// Maps renderer media node IDs to core item IDs for the current `binding_gen`.
@@ -131,7 +135,8 @@ impl BoardSession {
     ///
     /// Building the core (store, device, capabilities, initial source) stays with the caller; the
     /// session owns it from here on and is the only thing that closes it.
-    pub(crate) fn init(core: ref_core::Core, session_id: u64) -> Self {
+    pub(crate) fn init(mut core: ref_core::Core, session_id: u64) -> Self {
+        core.set_reduced_motion(crate::platform::reduced_motion());
         Self {
             core,
             scene: ref_scene::SceneBuilder::new([0., 0.], 2.),
@@ -144,6 +149,8 @@ impl BoardSession {
             sent: false,
             mounted: false,
             dirty_view: false,
+            view_anim: false,
+            motion_active: false,
             pending_board_changed: false,
             media_aliases: HashMap::new(),
             last_send: None,
@@ -302,12 +309,9 @@ impl BoardSession {
     /// mounted `scene.size` and for unmounted background-hydrated targets whose `scene.size` is
     /// still `[0, 0]`).
     pub(crate) fn viewport_area_for_size(&self, size: [f32; 2]) -> [f64; 4] {
-        let ix = f64::from(theme::VIEW_INSET_X);
-        let strip = if self.strip_visible() { f64::from(theme::TITLEBAR_H) } else { 0.0 };
-        let top = f64::from(theme::TITLEBAR_H + theme::VIEW_INSET_TOP) + strip;
-        let bottom = f64::from(theme::VIEW_INSET_BOTTOM);
+        // Canvas-first: the canvas owns the whole window; chrome floats over it and never moves the camera.
         let [width, height] = size.map(f64::from);
-        [ix, top, (width - ix * 2.).max(1.), (height - top - bottom).max(1.)]
+        [0., 0., width.max(1.), height.max(1.)]
     }
 
     pub(crate) fn resize_canvas(&mut self, bounds: Bounds, state: &ref_core::action::State) -> Vec<Effect> {
@@ -667,7 +671,7 @@ mod tests {
         let start = Pointer {
             at: session.core.camera().to_screen([before.x + before.width / 2., before.y + before.height / 2.]),
             button: Button::Left, shift: false, alt: false, cmd: false, ctrl: false,
-            clicks: 1, space: false, pressure: None,
+            clicks: 1, space: false, held: None, pressure: None,
         };
         let end = Pointer { at: [start.at[0] + 90., start.at[1] + 80.], ..start };
         session.core.dispatch(Event::PointerDown(start), &state);
@@ -692,7 +696,7 @@ mod tests {
         let state = session.core.ui_state(false, false);
         let empty = Pointer {
             at: [700., 470.], button: Button::Left, shift: false, alt: false, cmd: false, ctrl: false,
-            clicks: 1, space: false, pressure: None,
+            clicks: 1, space: false, held: None, pressure: None,
         };
         session.resize_canvas(FIRST_BOUNDS, &state);
         session.core.dispatch(Event::PointerDown(empty), &state);
@@ -773,28 +777,20 @@ mod tests {
     }
 
     #[test]
-    fn viewport_area_adds_titlebar_height_only_while_strip_is_visible() {
+    fn viewport_area_is_the_full_window_whatever_chrome_shows() {
         let (mut session, _, _) = edited_session();
         session.scene.size = [1200., 800.];
-        let base_top = f64::from(theme::TITLEBAR_H + theme::VIEW_INSET_TOP);
-        let strip_top = base_top + f64::from(theme::TITLEBAR_H);
+        assert_eq!(session.viewport_area(), [0., 0., 1200., 800.]);
 
-        // Single-board / harness mode: unchanged layout.
-        assert!(!session.strip_visible());
-        assert_eq!(session.viewport_area()[1], base_top);
-
-        // Desktop tab strip visible: top inset grows by TITLEBAR_H so fitted content clears islands at y 56..96.
+        // The tab strip, hover reveals and focus mode never move the camera's viewport.
         session.tabs_chrome_enabled = true;
         assert!(session.strip_visible());
-        let with_strip = session.viewport_area();
-        assert_eq!(with_strip[1], strip_top);
-        assert_eq!(with_strip[3], 800. - strip_top - f64::from(theme::VIEW_INSET_BOTTOM));
-
-        // Focus mode hides chrome -> strip disappears and top inset returns to base.
+        assert_eq!(session.viewport_area(), [0., 0., 1200., 800.]);
         let state = session.core.ui_state(false, false);
         session.core.dispatch(Event::Run(Action::FocusMode), &state);
         assert!(!session.strip_visible());
-        assert_eq!(session.viewport_area()[1], base_top);
+        assert_eq!(session.viewport_area(), [0., 0., 1200., 800.]);
+        assert_eq!(session.viewport_area_for_size([0., 0.]), [0., 0., 1., 1.]);
     }
 
     #[test]

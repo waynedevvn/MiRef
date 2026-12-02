@@ -263,9 +263,10 @@ mod ole {
     };
     use windows::Win32::System::Ole::{
         CF_DIB, CF_DIBV5, CF_HDROP, CF_TEXT, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY,
-        DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl, OleInitialize, RegisterDragDrop,
+        DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl, OleGetClipboard, OleInitialize, RegisterDragDrop,
         ReleaseStgMedium, RevokeDragDrop,
     };
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
     use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Shell::{
@@ -884,10 +885,25 @@ mod ole {
         clipboard::url_preview_label(&valid).map(|label| (label, 0))
     }
 
-    fn extract_data_object(data_obj: &IDataObject) -> SyncSnapshot {
+    /// File promises on the clipboard, read like a drop's: promised files plus the URLs (or local paths)
+    /// of promised `.url` shortcuts. Needs OLE on this thread (the UI STA); anywhere else
+    /// `OleGetClipboard` fails and nothing is read.
+    pub(in super::super) fn clipboard_promised_files() -> SyncItem {
+        let available = [*CF_FILE_GROUP_DESCRIPTOR_W, *CF_FILE_GROUP_DESCRIPTOR_A]
+            .into_iter()
+            .any(|fmt| unsafe { IsClipboardFormatAvailable(fmt) }.is_ok());
+        if !available {
+            return SyncItem::default();
+        }
+        let Ok(data_obj) = (unsafe { OleGetClipboard() }) else { return SyncItem::default() };
         let mut item = SyncItem::default();
+        read_promised_files(&data_obj, &mut item);
+        item
+    }
 
-        // 1. File promises (FileGroupDescriptorW + FileContents).
+    /// File promises (`FileGroupDescriptorW` + `FileContents`), each bounded by its size limit; a
+    /// promised `.url` shortcut becomes a URL.
+    fn read_promised_files(data_obj: &IDataObject, item: &mut SyncItem) {
         let descriptors = read_file_group_descriptors(data_obj);
         let total = descriptors.len();
         for (idx, desc) in descriptors.into_iter().enumerate() {
@@ -902,23 +918,30 @@ mod ole {
             if let Some(bytes) = read_file_contents(data_obj, idx as i32, total, desc.size, limit) {
                 if desc.name.to_ascii_lowercase().ends_with(".url") {
                     if let Some(url) = clipboard::parse_internet_shortcut_url(&bytes) {
-                        clipboard::push_url_or_file(&mut item, &url);
+                        clipboard::push_url_or_file(item, &url);
                     }
                 } else {
                     item.promised_files.push(DropFile { name: desc.name, bytes });
                 }
             }
         }
+    }
+
+    fn extract_data_object(data_obj: &IDataObject) -> SyncSnapshot {
+        let mut item = SyncItem::default();
+
+        // 1. File promises (FileGroupDescriptorW + FileContents).
+        read_promised_files(data_obj, &mut item);
 
         // 2. Local files (CF_HDROP).
         if has_hglobal_format(data_obj, CF_HDROP.0 as u32) {
             item.local_paths = read_data_hdrop(data_obj);
         }
 
-        // 3. Raw images (priority order: GIF > WebP > PNG > JPEG > CF_DIBV5 > CF_DIB).
+        // 3. Raw images (registered encoded formats, then CF_DIBV5 > CF_DIB).
         for (fmt, uti) in clipboard::registered_image_formats() {
             if let Some(bytes) = read_hglobal_bytes(data_obj, fmt)
-                && ref_core::library::sniff_mime_and_dims(&bytes).0.starts_with("image/")
+                && ref_core::library::probe_media(&bytes).is_some_and(|(mime, _, _)| mime.starts_with("image/"))
             {
                 item.images.push(RawImage { uti: uti.to_owned(), bytes });
                 break;
@@ -982,7 +1005,7 @@ mod ole {
 pub use ole::DragHookGuard;
 
 #[cfg(target_os = "windows")]
-pub(super) use ole::{register_child_hwnd, unregister_child_hwnd, unregister_window_hwnd};
+pub(super) use ole::{clipboard_promised_files, register_child_hwnd, unregister_child_hwnd, unregister_window_hwnd};
 
 #[cfg(test)]
 mod tests {

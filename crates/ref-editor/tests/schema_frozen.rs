@@ -1,8 +1,108 @@
 //! Schema freeze (web edit spec 6.11): the serialized keys of `Node` and its parts equal the list recorded from
 //! commit 85b82c8 (Beta 8). Adding a key fails here.
-use ref_editor::{LineEnd, Node};
+use loro::{ExportMode, LoroDoc};
+use ref_editor::{Command, Editor, Group, LineEnd, Node};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+
+// The group reader from released builds. The Loro writer must keep this JSON shape.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReleasedGroup {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    parent: Option<String>,
+}
+
+#[test]
+fn released_group_reader_accepts_filled_snapshots_and_updates() {
+    let mut editor = Editor::new("board", "Board").unwrap();
+    let original = editor.snapshot().unwrap();
+    let version = editor.version();
+    let mut group = Group {
+        name: "Header".into(),
+        parent: Some("root".into()),
+        fill: Some("#ff000080".into()),
+    };
+    editor
+        .execute(Command::PutGroups {
+            groups: [("child".into(), group.clone())].into(),
+        })
+        .unwrap();
+
+    let snapshot = editor.snapshot().unwrap();
+    let updates = editor.updates_since(&version).unwrap();
+    for (bytes, base) in [(&snapshot, None), (&updates, Some(&original))] {
+        let released = LoroDoc::new();
+        if let Some(base) = base {
+            released.import(base).unwrap();
+        }
+        released.import(bytes).unwrap();
+        let map = released.get_map("studio:groups");
+        let value = map.get("child").unwrap().get_deep_value();
+        let serialized = value.as_string().unwrap().as_str();
+        let group: ReleasedGroup = serde_json::from_str(serialized).unwrap();
+        assert_eq!(group.name, "Header");
+        assert_eq!(group.parent.as_deref(), Some("root"));
+        assert_eq!(
+            serde_json::from_str::<Value>(serialized).unwrap(),
+            json!({"name": "Header", "parent": "root"})
+        );
+    }
+
+    let released = LoroDoc::new();
+    released.import(&snapshot).unwrap();
+    let old_version = released.oplog_vv();
+    let legacy_groups = released.get_map("studio:groups");
+    let rename = ReleasedGroup {
+        name: "Renamed".into(),
+        parent: group.parent.clone(),
+    };
+    legacy_groups
+        .insert("child", serde_json::to_string(&rename).unwrap())
+        .unwrap();
+    released.commit();
+    let rename_update = released.export(ExportMode::updates(&old_version)).unwrap();
+    let renamed_view = Editor::from_snapshot(&snapshot)
+        .unwrap()
+        .import_updates(&rename_update)
+        .unwrap();
+    assert_eq!(renamed_view.groups["child"].name, "Renamed");
+    assert_eq!(renamed_view.groups["child"].fill, group.fill);
+
+    group.fill = Some("#0000ff".into());
+    editor
+        .execute(Command::PutGroups {
+            groups: [("child".into(), group.clone())].into(),
+        })
+        .unwrap();
+    let merged = editor.import_updates(&rename_update).unwrap();
+    assert_eq!(merged.groups["child"].name, "Renamed");
+    assert_eq!(merged.groups["child"].fill, group.fill);
+
+    released.import(&editor.snapshot().unwrap()).unwrap();
+    legacy_groups.delete("child").unwrap();
+    released.commit();
+    assert!(
+        editor
+            .merge(&released.export(ExportMode::Snapshot).unwrap())
+            .unwrap()
+            .groups
+            .is_empty()
+    );
+    assert!(released.get_map("studio:groupFills").get("child").is_some());
+
+    // A legacy undo restores only the group record and makes the orphan visible again.
+    legacy_groups
+        .insert("child", serde_json::to_string(&rename).unwrap())
+        .unwrap();
+    released.commit();
+    let restored = editor
+        .merge(&released.export(ExportMode::Snapshot).unwrap())
+        .unwrap();
+    assert_eq!(restored.groups["child"].fill, group.fill);
+}
 
 const RULE: &str = "Schema rule (web edit design, 6.11): a new document \
 field ships in a desktop release first; the web build that writes it comes one release later. If you meant to \

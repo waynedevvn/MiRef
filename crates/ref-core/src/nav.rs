@@ -9,6 +9,8 @@ pub enum Act {
     Pan,
     /// Drag zooms around the press point (right/up zooms in).
     Zoom,
+    /// Drag moves the app window (PureRef right drag); the shell owns it and a click still opens the menu.
+    MoveWindow,
 }
 
 /// Shift modifier bit.
@@ -36,21 +38,33 @@ pub struct Preset {
     pub id: &'static str,
     /// Bindings; the one with the most required modifiers wins.
     pub binds: &'static [Bind],
+    /// Holding Space turns a left drag into a pan (PureRef uses Space for Focus image instead).
+    pub space_pan: bool,
 }
 
 const fn b(button: Button, need: u8, act: Act) -> Bind {
     Bind { button, need, act }
 }
-use Act::{Pan, Zoom};
-use Button::{Aux, Middle, Right};
+use Act::{MoveWindow, Pan, Zoom};
+use Button::{Aux, Left, Middle, Right};
 
-/// All presets. Back/forward (`Aux`) buttons pan everywhere so pen barrel buttons work.
+/// Id of the default preset (PureRef 2.1 controls; most MiRef users come from PureRef).
+pub const DEFAULT_PRESET: &str = "pureref";
+
+/// All presets. Back/forward (`Aux`) buttons pan everywhere so pen barrel buttons work, and Left + Alt/Option
+/// pans everywhere (PureRef: "just hold Option and drag"), so the Hand tool is never needed.
+/// `Left` binds only apply with the Select tool outside crop mode (other tools keep their modifier gestures).
 pub static PRESETS: &[Preset] = &[
-    Preset { id: "miref", binds: &[b(Middle, 0, Pan), b(Right, 0, Pan), b(Aux, 0, Pan)] },
-    Preset { id: "pureref", binds: &[b(Middle, 0, Pan), b(Right, 0, Pan), b(Right, ALT, Zoom), b(Aux, 0, Pan)] },
-    Preset { id: "blender", binds: &[b(Middle, 0, Pan), b(Middle, CTRL, Zoom), b(Aux, 0, Pan)] },
-    Preset { id: "maya", binds: &[b(Middle, ALT, Pan), b(Right, ALT, Zoom), b(Aux, 0, Pan)] },
-    Preset { id: "photoshop", binds: &[b(Middle, 0, Pan), b(Middle, ALT, Zoom), b(Right, CTRL, Zoom), b(Aux, 0, Pan)] },
+    Preset { id: "pureref", binds: &[b(Middle, 0, Pan), b(Left, ALT, Pan), b(Right, 0, MoveWindow), b(Aux, 0, Pan)],
+        space_pan: false },
+    Preset { id: "miref", binds: &[b(Middle, 0, Pan), b(Left, ALT, Pan), b(Right, 0, Pan), b(Aux, 0, Pan)],
+        space_pan: true },
+    Preset { id: "blender", binds: &[b(Middle, 0, Pan), b(Middle, CTRL, Zoom), b(Left, ALT, Pan), b(Aux, 0, Pan)],
+        space_pan: true },
+    Preset { id: "maya", binds: &[b(Middle, ALT, Pan), b(Right, ALT, Zoom), b(Left, ALT, Pan), b(Aux, 0, Pan)],
+        space_pan: true },
+    Preset { id: "photoshop", binds: &[b(Middle, 0, Pan), b(Middle, ALT, Zoom), b(Right, CTRL, Zoom), b(Left, ALT, Pan),
+        b(Aux, 0, Pan)], space_pan: true },
 ];
 
 /// Resolved navigation configuration used by the gesture recognizer.
@@ -64,11 +78,11 @@ pub struct Nav {
 
 impl Default for Nav {
     fn default() -> Self {
-        Nav { preset: &PRESETS[0], invert: false }
+        Nav { preset: preset(DEFAULT_PRESET), invert: false }
     }
 }
 
-/// Look a preset up by id, falling back to the MiRef one.
+/// Look a preset up by id, falling back to the default (PureRef) one.
 pub fn preset(id: &str) -> &'static Preset {
     PRESETS.iter().find(|p| p.id == id).unwrap_or(&PRESETS[0])
 }
@@ -110,8 +124,15 @@ mod tests {
         let a = |id, btn, m| preset(id).act(btn, m);
         assert_eq!(a("miref", Middle, 0), Some(Pan));
         assert_eq!(a("miref", Right, ALT), Some(Pan));
-        assert_eq!(a("pureref", Right, 0), Some(Pan));
-        assert_eq!(a("pureref", Right, ALT | SHIFT), Some(Zoom));
+        assert_eq!(a("miref", Left, ALT), Some(Pan));
+        assert!(preset("miref").space_pan && !preset("pureref").space_pan);
+        // PureRef 2.1: Pan = Middle MB or Left MB + Alt; Right MB moves the window.
+        assert_eq!(a("pureref", Middle, 0), Some(Pan));
+        assert_eq!(a("pureref", Left, ALT), Some(Pan));
+        assert_eq!(a("pureref", Left, ALT | CTRL), Some(Pan));
+        assert_eq!(a("pureref", Left, 0), None);
+        assert_eq!(a("pureref", Right, 0), Some(MoveWindow));
+        assert_eq!(a("pureref", Right, ALT | SHIFT), Some(MoveWindow));
         assert_eq!(a("blender", Middle, 0), Some(Pan));
         assert_eq!(a("blender", Middle, CTRL), Some(Zoom));
         assert_eq!(a("blender", Right, 0), None);
@@ -120,14 +141,14 @@ mod tests {
         assert_eq!(a("maya", Right, ALT), Some(Zoom));
         assert_eq!(a("photoshop", Middle, ALT), Some(Zoom));
         assert_eq!(a("photoshop", Right, CTRL), Some(Zoom));
-        assert_eq!(a("photoshop", Left, ALT), None);
         for p in PRESETS {
             assert_eq!(p.act(Aux, 0), Some(Pan), "{} pans on aux/pen buttons", p.id);
+            assert_eq!(p.act(Left, ALT), Some(Pan), "{}: Option/Alt + left drag pans", p.id);
+            assert_eq!(p.act(Left, 0), None, "{}: a plain left drag selects", p.id);
         }
-        assert_eq!(preset("nope").id, "miref");
+        assert_eq!(preset("nope").id, DEFAULT_PRESET);
+        assert_eq!(Nav::default().preset.id, "pureref");
     }
-
-    use crate::gesture::Button::Left;
 
     #[test]
     fn invert_flips_drag_zoom() {

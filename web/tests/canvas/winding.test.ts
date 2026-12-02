@@ -6,13 +6,21 @@ const contour = (...points: number[]): Subpath => ({ closed: true, points: new F
 const area = (bands: number[][]) => bands.reduce((sum, [lt, top, rt, , rb, bottom, lb]) =>
   sum + ((rt - lt) + (rb - lb)) * (bottom - top) / 2, 0);
 
-it('fills the overlap of highlighter segments once', () => {
+it('fills the overlap of highlighter segments once and merges slabs with the same boundary edges', () => {
   const horizontal = contour(0, 0, 12, 0, 12, 4, 0, 4);
   const vertical = contour(8, 2, 12, 2, 12, 12, 8, 12);
   expect(windingBands([horizontal, vertical])).toEqual([
-    [0, 0, 12, 0, 12, 2, 0, 2],
-    [0, 2, 12, 2, 12, 4, 0, 4],
+    [0, 0, 12, 0, 12, 4, 0, 4],
     [8, 4, 12, 4, 12, 12, 8, 12],
+  ]);
+});
+
+it('keeps separate runs when opposite winding cancels the fill between them', () => {
+  const stroke = contour(0, 0, 4, 0, 4, 12, 0, 12);
+  const gap = contour(0, 4, 0, 8, 4, 8, 4, 4);
+  expect(windingBands([stroke, gap])).toEqual([
+    [0, 0, 4, 0, 4, 4, 0, 4],
+    [0, 8, 4, 8, 4, 12, 0, 12],
   ]);
 });
 

@@ -36,6 +36,10 @@ export interface App {
     visibleW?: number,
     visibleH?: number,
   ): void;
+  /** Skip view animations (the OS reduced-motion preference); optional so older builds and mocks work. */
+  setReducedMotion?(on: boolean): void;
+  /** Dev/e2e-only local editable board fixture (absent from release builds). */
+  openLocalFixture?(boardId: string, hashes: string[]): void;
   tick(nowMs: number): void;
   sendNow(nowMs: number): number;                              // send local edits now; ms to wait before retrying (0 = none)
   pointer(kind: 'down' | 'move' | 'up' | 'cancel' | 'hold', id: number, x: number, y: number,
@@ -82,15 +86,19 @@ export interface App {
   dragFiles(over: boolean): void;
   drop(payload: DropPayload): void;                            // files, urls, html, text, at, fromPaste
   file(purpose: string, name: string, bytes: Uint8Array): void;   // after pickFile or fetch
+  /** A fetch reply or `replace` pick already stored in IndexedDB: metadata only, no bytes into wasm. False: send `file`. */
+  filePrepared?(purpose: string, name: string, prepared: PreparedDropMeta): boolean;
   fileFailed(purpose: string, message: string): void;
   accepts(name: string, size: number): string | null;          // null: ok, else the core's message
   primeMedia(hash: string, dhash: bigint | null): void;
   overlay(): string | null;                                    // ref_scene::overlay as JSON, with the cursor name
   flush(): void;                                               // save and send now
-  pending(): { unsent: boolean; uploads: string[] };                    // hashes no peer has received yet
+  pending(): { unsent: boolean; uploads: string[]; pins?: string[] };  // uploads: hashes no peer has received yet; pins: originals only this device holds
   addFont(ttf: Uint8Array): void;                                          // Plus Jakarta Sans, IBM Plex Mono, fallbacks
   /** Redial the relay and peers now (network back, page shown again). */
   reconnect(): void;
+  /** Fetch one missing original of the open `board` now (an output needs it; `BlobStore.requestBlob`). */
+  requestBlob?(board: string, hash: string): void;
   status(): { state: 'idle' | 'connecting' | 'waiting' | 'live' | 'offline' | 'denied', peers: number };
 }
 
@@ -109,6 +117,27 @@ export interface PngRender {
   nodeIds: number[];
 }
 
+/** Adjust Color settings (`ref_editor::ImageAdjust`, camelCase). */
+export interface ImageAdjust {
+  exposure: number; contrast: number; highlights: number; shadows: number; saturation: number;
+  temperature: number; tint: number; sepia: number; sharpness: number;
+  levelsBlack?: number; levelsMid?: number; levelsWhite?: number;
+}
+
+/** Pixel edits of one image output, normalized to the upright source (`ref_core::export::EditSnapshot`). */
+export interface ImageEdit {
+  crop: [number, number, number, number];
+  shape: 'rect' | 'ellipse' | 'lasso';
+  mask: [number, number][] | null;
+  flipX: boolean;
+  flipY: boolean;
+  grayscale: boolean;
+  adjust: ImageAdjust | null;
+}
+
+/** One per-image output: the blob's exact bytes (`edit: null`) or a PNG rendered from it with `edit`. */
+export interface ImageOutput { board: string; hash: string; mime: string; name: string; edit: ImageEdit | null }
+
 // Types the spec names but does not define (section 7). Shapes are the closest sound reading; W6 may adjust.
 export type ShellEffect =
   | { kind: 'openUrl'; url: string }
@@ -121,6 +150,11 @@ export type ShellEffect =
   | { kind: 'renderPng'; name: string; render: PngRender }
   /** Save one file via a browser download (`Effect::SaveFile`). */
   | { kind: 'download'; name: string; bytes: Uint8Array }
+  /**
+   * Per-image outputs read from the browser blob store (`Effect::ImageOutputs`): downloads, or ONE clipboard item
+   * with `text` (the MiRef payload of Cmd/Ctrl+C). `fallback` renders the selection when the original is not here.
+   */
+  | { kind: 'imageOutputs'; target: 'download' | 'clipboard'; text: string; items: ImageOutput[]; fallback: PngRender | null }
   /** Save several files as sequential downloads (`Effect::SaveFiles`; no zip, no folder picker on web). */
   | { kind: 'downloadFiles'; files: { name: string; bytes: Uint8Array }[] }
   | { kind: 'fullscreen'; on: boolean }
@@ -167,6 +201,8 @@ export interface PreparedDropMeta {
   height: number;
   size: number;
   dhash: bigint | null;
+  /** Several frames under a still-image MIME (animated WebP): placed as an animated item. */
+  animated?: boolean;
 }
 
 /** What was dropped or pasted (spec 7). The core decides what to accept; TS only gathers it. Closest sound reading. */
@@ -180,5 +216,6 @@ export interface DropPayload {
 }
 
 /** For the media worker, no App needed (spec 7). Exported by the wasm module. */
+/** `null` when the bytes are not media or their header is malformed: the core then refuses the file. */
 export type PrepareMedia = (bytes: Uint8Array) =>
-  { hash: string; mime: string; width: number; height: number; dhash: bigint | null };
+  { hash: string; mime: string; width: number; height: number; dhash: bigint | null; animated?: boolean } | null;

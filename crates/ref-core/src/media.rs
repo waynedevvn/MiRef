@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 
 /// File extensions offered when picking local media or replacing an existing media item.
 pub const MEDIA_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "webp", "gif", "avif", "bmp", "tif", "tiff", "qoi", "mp4", "webm",
+    "png", "jpg", "jpeg", "webp", "gif", "avif", "heic", "heif", "bmp", "tif", "tiff", "qoi", "svg", "ico",
+    "mp4", "webm",
 ];
 
 /// Playback rates cycled by the media player speed button.
@@ -78,8 +79,9 @@ impl Playback {
 /// Desktop browser User-Agent sent by shell URL downloads so CDNs (Pinterest, ArtStation, etc.) do not block requests.
 pub const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 
-/// Accept header sent by shell URL downloads.
-pub const MEDIA_ACCEPT_HEADER: &str = "image/avif,image/webp,image/apng,image/*,video/*,*/*;q=0.8";
+/// Accept header sent by shell URL downloads. Neutral on purpose: an image-first list makes CDNs
+/// negotiate a re-encoded WebP/AVIF instead of the file the URL names.
+pub const MEDIA_ACCEPT_HEADER: &str = "*/*";
 
 /// Default size for a newly placed hosted video embed item.
 pub const EMBED_WIDTH: f64 = 480.0;
@@ -91,26 +93,11 @@ pub const PLACE_SCREEN_SHARE: f64 = 0.9;
 
 /// World scale for media placed by a drop, paste, picker or URL fetch.
 ///
-/// A picture lands at its own pixel size ON SCREEN whatever the zoom (a retina screenshot shows
-/// big, a thumbnail small), like PureRef: on a zoomed-out board it is not lost as a speck, and
-/// zoomed in it does not fill the view. A drop too big for the view shrinks to fit
-/// [`PLACE_SCREEN_SHARE`] of it. Every item in `sizes` takes one common factor, from the
-/// largest, so a batch keeps its relative sizes; aspect ratios are untouched.
-pub(crate) fn placement_scale(core: &Core, sizes: &[(f64, f64)]) -> f64 {
-    let valid = |side: &f64| side.is_finite() && *side > 0.0;
-    let max_w = sizes.iter().map(|(w, _)| *w).filter(valid).fold(0.0f64, f64::max);
-    let max_h = sizes.iter().map(|(_, h)| *h).filter(valid).fold(0.0f64, f64::max);
-    if max_w <= 0.0 || max_h <= 0.0 {
-        return 1.0;
-    }
-    let zoom = core.camera.zoom.max(1e-6);
-    // On-screen factor: 1 = the picture's own pixels.
-    let mut screen = 1.0f64;
-    let [_, _, vw, vh] = core.viewport;
-    if vw.is_finite() && vh.is_finite() && vw > 0.0 && vh > 0.0 {
-        screen = screen.min(vw * PLACE_SCREEN_SHARE / max_w).min(vh * PLACE_SCREEN_SHARE / max_h);
-    }
-    screen / zoom
+/// Always 1: a picture lands at its raw size (one image pixel = one world unit) whatever the
+/// zoom, like PureRef (owner 02/12: the zoom-dependent size was wrong). `sizes` is kept so callers
+/// stay unchanged.
+pub(crate) fn placement_scale(_core: &Core, _sizes: &[(f64, f64)]) -> f64 {
+    1.0
 }
 
 /// World scale for a selection copied to another board at a different zoom.
@@ -168,6 +155,63 @@ pub(crate) fn scale_media_node(core: &Core, node: &mut Node, scale: f64) {
     node.y = cy - node.height / 2.0;
 }
 
+/// Exact world-space placement captured from a PureRef clipboard item, bypassing auto-scale and packing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExactPlacement {
+    /// Index of the item in the parsed PureRef scene.
+    pub index: usize,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub rotation: f64,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub crop: Option<[f64; 4]>,
+    /// Lasso outline normalized inside `crop` for a non-rectangular PureRef crop.
+    pub crop_mask: Option<Vec<[f64; 2]>>,
+    pub opacity: f64,
+    pub z: f64,
+    pub name: String,
+    pub group: Option<String>,
+    /// Axis-aligned bounding box in PureRef world space `[min_x, min_y, max_x, max_y]`, used to
+    /// crop this item from the clipboard composite if its source URL fails to download.
+    pub world_bounds: [f64; 4],
+    /// Source pixel size PureRef recorded; a source of another size takes the fallback.
+    pub expected: Option<(u32, u32)>,
+    /// The PureRef transform is a plain scale/rotate/flip (no skew or projection), so the item's
+    /// composite region can be cut back into its own image.
+    pub exact: bool,
+}
+
+/// Active multi-item PureRef clipboard paste awaiting async URL fetches and fallback resolution.
+#[derive(Clone, Debug)]
+pub struct PureRefBatch {
+    pub target: [f64; 2],
+    /// World offset from PureRef scene coordinates to the board.
+    pub offset: [f64; 2],
+    pub scene_bounds: [f64; 4],
+    /// World bounds of every copied item by scene index (overlap test for composite recovery).
+    pub all_bounds: Vec<[f64; 4]>,
+    pub composite: Option<crate::drop::DropFile>,
+    pub placed_ids: Vec<String>,
+    pub failed: Vec<ExactPlacement>,
+    /// Image records the parser could not decode; counted in the summary toast.
+    pub unrecoverable: usize,
+    /// Composite regions with no decoded bounds (see `ClipboardScene::unknown_regions`); while any
+    /// exist no failed item is recovered from a composite crop.
+    pub unknown_regions: usize,
+    /// Distinct `(source URL, recorded size)` pairs not yet requested, each with every item that
+    /// shows it.
+    pub queue: std::collections::VecDeque<(String, Vec<ExactPlacement>)>,
+    /// This batch's downloads running now. All batches together run at most
+    /// [`PUREREF_MAX_CONCURRENT_FETCHES`].
+    pub in_flight: usize,
+    /// PureRef groups not on the board yet. Each one is committed with the first nodes that use it
+    /// (and their ancestors), in the same undo step, so a paste never leaves an empty group.
+    pub groups: BTreeMap<String, ref_editor::Group>,
+}
+
 /// Pending URL download initiated by [`request_url`] or a web drop and awaiting `Event::File`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingFetch {
@@ -183,12 +227,19 @@ pub struct PendingFetch {
     pub batch: Option<u64>,
     /// True after an HTML response already yielded `og:image` / `twitter:image` candidates (prevents loops).
     pub og_tried: bool,
-    /// Thumbnail bytes the payload already had, placed if every URL fails (Google grid cards).
-    pub local_fallback: Option<crate::drop::DropFile>,
+    /// Bitmap or thumbnail the payload already had, placed if every URL fails.
+    pub local_fallback: Option<crate::drop::FetchFallback>,
     /// Board open when the fetch was requested. A reply for another board cannot reference the blob it
     /// stored (and its placement point belongs to a board the user has left), so it is dropped instead
     /// of landing on whatever board is open now.
     pub board: Option<String>,
+    /// Exact world placements of the PureRef clipboard items this download serves (skips
+    /// auto-scale and `pack_centered`); empty for every other fetch.
+    pub exacts: Vec<ExactPlacement>,
+    /// PureRef clipboard batch ID this fetch belongs to.
+    pub pureref_batch: Option<u64>,
+    /// Bytes reserved from the shared PureRef budget for this download (`0` for other fetches).
+    pub reserved: u64,
 }
 
 /// Shared anchor and placed item IDs for a multi-item drop that includes async URL fetches.
@@ -220,6 +271,11 @@ pub struct State {
     pub pending_fetches: BTreeMap<String, PendingFetch>,
     /// Active multi-item drop batches awaiting async URL downloads.
     pub drop_batches: BTreeMap<u64, DropBatch>,
+    /// Active PureRef clipboard batches awaiting async URL downloads and fallback resolution.
+    pub pureref_batches: BTreeMap<u64, PureRefBatch>,
+    /// Bytes the active PureRef pastes may still download, shared by every batch and reset to
+    /// [`PUREREF_BATCH_BYTES`] when a paste starts with no other batch active.
+    pub pureref_bytes_left: u64,
     next_fetch: u64,
     next_batch: u64,
     /// Whether external files are currently being dragged over the canvas window.
@@ -708,6 +764,8 @@ pub fn reset(core: &mut Core) -> Vec<Effect> {
     core.media.replace_targets.clear();
     core.media.pending_fetches.clear();
     core.media.drop_batches.clear();
+    // Abandoned PureRef pastes (and the composite each holds) must not outlive the board.
+    core.media.pureref_batches.clear();
     core.sync.import_media.fetching = None;
     if is_fetching_busy(core) {
         core.media.busy = None;
@@ -768,6 +826,27 @@ pub fn start_replace(core: &mut Core) -> Vec<Effect> {
 
 /// Replace queued (or selected) unlocked media items with a local file in a single undo step.
 pub fn replace_with_file(core: &mut Core, name: &str, bytes: Vec<u8>) -> Vec<Effect> {
+    replace_with(core, name, |core| {
+        library::validate_media_bytes(core, &bytes).map_err(anyhow::Error::msg)?;
+        library::store_blob(core, name, &bytes)
+    })
+}
+
+/// Like [`replace_with_file`] for a picked file the shell already stored and primed under `hash`
+/// (`Core::prime_media`), so its bytes never cross into the core.
+pub fn replace_with_prepared(core: &mut Core, name: &str, hash: &str) -> Vec<Effect> {
+    replace_with(core, name, |core| {
+        let supported = core.library.primed.get(hash).is_some_and(|meta| library::is_supported_media_mime(&meta.mime));
+        ensure!(supported, "{}", tr("Unsupported media format"));
+        library::store_primed_blob(core, name, hash, false).map_err(anyhow::Error::msg)
+    })
+}
+
+fn replace_with(
+    core: &mut Core,
+    name: &str,
+    store: impl FnOnce(&mut Core) -> Result<library::Asset>,
+) -> Vec<Effect> {
     let target_ids = std::mem::take(&mut core.media.replace_targets);
     if target_ids.is_empty() {
         return Vec::new();
@@ -775,15 +854,8 @@ pub fn replace_with_file(core: &mut Core, name: &str, bytes: Vec<u8>) -> Vec<Eff
     let result = (|| -> Result<Vec<Effect>> {
         ensure!(!sync::read_only(core), "{}", tr("You have view access to this board."));
         ensure!(core.board.is_some(), "{}", tr("Open a board before replacing media."));
-        library::validate_media_bytes(core, &bytes).map_err(anyhow::Error::msg)?;
-        let asset = library::store_blob(core, name, &bytes)?;
-        let kind = if asset.mime == "image/gif" {
-            Kind::Gif
-        } else if asset.mime.starts_with("video/") {
-            Kind::Video
-        } else {
-            Kind::Image
-        };
+        let asset = store(core)?;
+        let kind = asset.kind();
         let updated: Vec<Node> = {
             let board = core.board.as_ref().unwrap();
             target_ids
@@ -960,7 +1032,7 @@ pub(crate) fn request_url_with_fallback(
     target: Option<[f64; 2]>,
     fallbacks: Vec<String>,
     batch: Option<u64>,
-    local_fallback: Option<crate::drop::DropFile>,
+    local_fallback: Option<crate::drop::FetchFallback>,
 ) -> Result<Vec<Effect>, String> {
     request_url_inner(core, raw_url, kind, target, fallbacks, batch, false, local_fallback)
 }
@@ -973,7 +1045,7 @@ fn request_url_inner(
     fallbacks: Vec<String>,
     batch: Option<u64>,
     og_tried: bool,
-    local_fallback: Option<crate::drop::DropFile>,
+    local_fallback: Option<crate::drop::FetchFallback>,
 ) -> Result<Vec<Effect>, String> {
     let url = validate_http_url(raw_url)?;
     if sync::read_only(core) {
@@ -986,10 +1058,722 @@ fn request_url_inner(
     let purpose = format!("media-url:{}", core.media.next_fetch);
     core.media.pending_fetches.insert(
         purpose.clone(),
-        PendingFetch { url: url.clone(), kind, target, fallbacks, batch, og_tried, local_fallback, board: core.board_id.clone() },
+        PendingFetch {
+            url: url.clone(),
+            kind,
+            target,
+            fallbacks,
+            batch,
+            og_tried,
+            local_fallback,
+            board: core.board_id.clone(),
+            exacts: Vec::new(),
+            pureref_batch: None,
+            reserved: 0,
+        },
     );
     core.media.busy = Some(tr("Fetching media…").into_owned());
     Ok(vec![Effect::Fetch { url, purpose }, Effect::View])
+}
+
+/// Most PureRef clipboard downloads that run at the same time, across every active paste.
+pub const PUREREF_MAX_CONCURRENT_FETCHES: usize = 6;
+/// Total downloaded bytes one PureRef paste may take; later sources fall back once it is spent.
+pub const PUREREF_BATCH_BYTES: u64 = 768 * 1024 * 1024;
+/// Largest single PureRef clipboard download the shell keeps.
+pub const PUREREF_FETCH_MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// `Effect::Fetch` purpose prefix of PureRef clipboard downloads. Shells fetch these as automatic,
+/// untrusted requests: public http(s) destinations only, checked again at every redirect and on
+/// every resolved address, capped at [`PUREREF_FETCH_MAX_BYTES`]. A `:{w}x{h}` suffix names the
+/// pixel size PureRef recorded (see [`pureref_fetch_expectation`]).
+pub const PUREREF_FETCH_PREFIX: &str = "media-url:pureref:";
+
+/// What a PureRef clipboard download must be before a shell stores it: `None` for any other
+/// fetch, `Some(None)` for an image of any size, `Some(Some((w, h)))` for an image of that size.
+pub fn pureref_fetch_expectation(purpose: &str) -> Option<Option<(u32, u32)>> {
+    let rest = purpose.strip_prefix(PUREREF_FETCH_PREFIX)?;
+    Some(rest.split_once(':').and_then(|(_, dims)| {
+        let (w, h) = dims.split_once('x')?;
+        Some((w.parse().ok()?, h.parse().ok()?))
+    }))
+}
+
+/// Whether `ip` is a globally routable unicast address an automatic fetch may connect to.
+///
+/// IPv4 refuses every special-purpose block (RFC 6890 registry: private, loopback, link-local,
+/// CGNAT, benchmarking, documentation, 6to4 relay, reserved). IPv6 accepts only global unicast
+/// `2000::/3` and refuses its special blocks (`2001::/23` IETF assignments incl. Teredo and
+/// benchmarking, `2001:db8::/32` and `3fff::/20` documentation, `2002::/16` 6to4); IPv4-mapped
+/// addresses are judged as IPv4.
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || a == 0
+                || (a == 100 && (64..128).contains(&b)) // CGNAT 100.64/10
+                || (a == 192 && b == 0 && c == 0) // IETF protocol assignments
+                || (a == 192 && b == 88 && c == 99) // 6to4 relay anycast
+                || (a == 198 && (b == 18 || b == 19)) // benchmarking 198.18/15
+                || a >= 240) // reserved 240/4
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            (seg[0] & 0xe000) == 0x2000 // global unicast 2000::/3
+                && !((seg[0] == 0x2001 && seg[1] < 0x0200) // IETF special 2001::/23
+                    || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation
+                    || seg[0] == 0x2002 // 6to4 embeds IPv4
+                    || (seg[0] & 0xfff0) == 0x3ff0) // documentation 3fff::/20
+        }
+    }
+}
+
+/// Validate an automatic (not user-typed) download URL and return its canonical form, the exact
+/// URL the shell must request. [`validate_http_url`] runs first; the URL is then parsed and
+/// normalised by the WHATWG `url` parser (the one reqwest uses), so the host checked here is the
+/// host connected to: IP literals in any notation (`127.1`, `0x7f.1`, full-width digits) become
+/// addresses and must be public; names must be fully qualified and not a local-only suffix. The
+/// shell still filters every resolved address, since a public name can point inward.
+pub fn validate_public_http_url(raw: &str) -> Result<String, String> {
+    let checked = validate_http_url(raw)?;
+    let refuse = || tr("Only public http:// and https:// URLs can be fetched automatically.").into_owned();
+    let url = url::Url::parse(&checked).map_err(|_| refuse())?;
+    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+        return Err(refuse());
+    }
+    let public = match url.host() {
+        Some(url::Host::Ipv4(v4)) => is_public_ip(v4.into()),
+        Some(url::Host::Ipv6(v6)) => is_public_ip(v6.into()),
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.');
+            const LOCAL_SUFFIXES: &[&str] =
+                &["localhost", "local", "internal", "intranet", "lan", "home", "corp", "home.arpa", "localdomain"];
+            let last = host.rsplit('.').next().unwrap_or("");
+            host.contains('.')
+                && !last.is_empty()
+                && !last.chars().all(|c| c.is_ascii_digit())
+                && !LOCAL_SUFFIXES.iter().any(|s| host == *s || host.ends_with(&format!(".{s}")))
+        }
+        None => false,
+    };
+    if public { Ok(url.into()) } else { Err(refuse()) }
+}
+
+fn node_from_exact_placement(
+    id: String,
+    asset: library::Asset,
+    url: Option<String>,
+    exact: &ExactPlacement,
+) -> Node {
+    let kind = if asset.kind() == Kind::Gif { Kind::Gif } else { Kind::Image };
+    let mut node = library::item(&id, kind, exact.x, exact.y);
+    node.width = exact.width.max(1.0);
+    node.height = exact.height.max(1.0);
+    node.z = exact.z;
+    node.opacity = exact.opacity.clamp(0.0, 1.0);
+    node.name = exact.name.clone();
+    node.group = exact.group.clone();
+    node.asset = Some(asset.id);
+    node.url = url;
+    node.rotation = exact.rotation;
+    node.flip_x = exact.flip_x;
+    node.flip_y = exact.flip_y;
+    node.crop = exact.crop;
+    if let Some(mask) = &exact.crop_mask {
+        node.crop_shape = ref_editor::CropShape::Lasso;
+        node.crop_mask = Some(mask.clone());
+    }
+    node
+}
+
+/// Whether a stored asset is the image PureRef recorded: a thumbnail or a replaced file with other
+/// pixel dimensions would be stretched to the board size and must take the fallback instead.
+fn matches_expected(exact: &ExactPlacement, width: f64, height: f64) -> bool {
+    exact.expected.is_none_or(|(w, h)| f64::from(w) == width && f64::from(h) == height)
+}
+
+/// Whether downloaded media may back the items of one PureRef download: an image (never a video),
+/// within its reserved bytes, of the size PureRef recorded.
+fn pureref_media_fits(exacts: &[ExactPlacement], mime: &str, width: f64, height: f64, size: u64, reserved: u64) -> bool {
+    size <= reserved
+        && library::is_supported_image_mime(mime)
+        && exacts.iter().all(|e| matches_expected(e, width, height))
+}
+
+/// A mirror decomposes as a horizontal flip plus a rotation (`Aff::parts`), so a vertical flip
+/// arrives as `flip_x` at 180°. Both are the same picture about the item's centre: report one flip
+/// at 180° as the other flip at 0°, so a mirrored item stays upright (and can be cut from the
+/// composite).
+fn upright_flips(rotation: f64, flip_x: bool, flip_y: bool) -> (f64, bool, bool) {
+    let r = rotation.rem_euclid(360.0);
+    if flip_x != flip_y && (r - 180.0).abs() < 0.01 { (0.0, !flip_x, !flip_y) } else { (rotation, flip_x, flip_y) }
+}
+
+/// Apply a parsed PureRef clipboard scene at `target`, preserving exact relative positions,
+/// on-board sizes, rotation, flip, crop (rectangle or lasso), opacity, z-order and groups.
+///
+/// Only `http(s)` sources are used: a file path in the payload is ignored, since any app can write
+/// this clipboard format. Each distinct URL is downloaded once for every item that shows it; all
+/// pastes together run at most [`PUREREF_MAX_CONCURRENT_FETCHES`] downloads within one shared
+/// [`PUREREF_BATCH_BYTES`] budget. Items that cannot be placed exactly take the composite fallback.
+pub(crate) fn apply_pureref_clipboard(
+    core: &mut Core,
+    scene: ref_pur::ClipboardScene,
+    composite: Option<crate::drop::DropFile>,
+    target: [f64; 2],
+    base_z: &mut f64,
+) -> Vec<Effect> {
+    if scene.items.len() > core.media_limits.max_files {
+        let limit = core.media_limits.max_files.to_string();
+        return vec![Effect::Error(trf(
+            "Too many files at once (max {limit}). Add larger batches in the desktop app.",
+            &[("limit", &limit)],
+        ))];
+    }
+    if sync::read_only(core) {
+        return vec![Effect::Error(tr("You have view access to this board.").into_owned())];
+    }
+    if core.board.is_none() {
+        return vec![Effect::Error(tr("Open a board before adding media.").into_owned())];
+    }
+
+    let mut effects = Vec::new();
+    let cx = scene.bounds[0] + scene.bounds[2] / 2.0;
+    let cy = scene.bounds[1] + scene.bounds[3] / 2.0;
+    let offset = [target[0] - cx, target[1] - cy];
+
+    // Recreate PureRef groups (names and nesting) if the payload carried them.
+    let mut group_map: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+    let mut pending_groups: BTreeMap<String, ref_editor::Group> = BTreeMap::new();
+    if !scene.groups.is_empty() && let Some(board) = core.board.as_mut() {
+        for g in &scene.groups {
+            group_map.insert(g.id, board.new_id());
+        }
+        let mut put_groups: BTreeMap<String, ref_editor::Group> = BTreeMap::new();
+        for g in &scene.groups {
+            if let Some(new_id) = group_map.get(&g.id) {
+                put_groups.insert(
+                    new_id.clone(),
+                    ref_editor::Group {
+                        name: g.name.clone(),
+                        parent: g.parent_id.and_then(|pid| group_map.get(&pid).cloned()),
+                        fill: None,
+                    },
+                );
+            }
+        }
+        pending_groups = put_groups;
+    }
+
+    // Preserve exact PureRef stacking order above all existing items on the board.
+    let mut z_order: Vec<usize> = (0..scene.items.len()).collect();
+    z_order.sort_by(|&a, &b| scene.items[a].z.total_cmp(&scene.items[b].z).then(a.cmp(&b)));
+    let mut z_rank = vec![0usize; scene.items.len()];
+    for (rank, &idx) in z_order.iter().enumerate() {
+        z_rank[idx] = rank;
+    }
+    let z_start = *base_z + 1.0;
+    *base_z += scene.items.len() as f64;
+
+    let all_bounds: Vec<[f64; 4]> = scene.items.iter().map(|i| i.world_bounds).collect();
+    let mut failed: Vec<ExactPlacement> = Vec::new();
+    // Exact download of the URL PureRef stored (no Pinterest/ArtStation upgrade), once per distinct
+    // URL and recorded size. Local paths and non-public URLs take the fallback.
+    let mut queue: std::collections::VecDeque<(String, Vec<ExactPlacement>)> = Default::default();
+    for (idx, item) in scene.items.into_iter().enumerate() {
+        let (rotation, flip_x, flip_y) = upright_flips(item.rotation, item.scale_x < 0.0, item.scale_y < 0.0);
+        let exact = ExactPlacement {
+            index: idx,
+            x: item.x + offset[0],
+            y: item.y + offset[1],
+            width: item.width,
+            height: item.height,
+            rotation,
+            flip_x,
+            flip_y,
+            crop: item.crop.map(|c| c.map(f64::from)),
+            crop_mask: item.crop_mask,
+            opacity: item.opacity.clamp(0.0, 1.0),
+            z: z_start + z_rank[idx] as f64,
+            name: item.name,
+            group: item.group_id.and_then(|gid| group_map.get(&gid).cloned()),
+            world_bounds: item.world_bounds,
+            expected: (item.source_width > 0 && item.source_height > 0)
+                .then_some((item.source_width, item.source_height)),
+            exact: item.exact,
+        };
+        let url = if item.exact && ref_pur::is_http_url(&item.source) {
+            validate_public_http_url(&item.source).ok()
+        } else {
+            None
+        };
+        let Some(url) = url else {
+            failed.push(exact);
+            continue;
+        };
+        match queue.iter_mut().find(|(u, list)| *u == url && list[0].expected == exact.expected) {
+            Some((_, list)) => list.push(exact),
+            None => queue.push_back((url, vec![exact])),
+        }
+    }
+
+    if core.media.pureref_batches.is_empty() {
+        core.media.pureref_bytes_left = PUREREF_BATCH_BYTES;
+    }
+    core.media.next_batch = core.media.next_batch.wrapping_add(1).max(1);
+    let batch_id = core.media.next_batch;
+    core.media.pureref_batches.insert(
+        batch_id,
+        PureRefBatch {
+            target,
+            offset,
+            scene_bounds: scene.bounds,
+            all_bounds,
+            composite,
+            placed_ids: Vec::new(),
+            failed,
+            unrecoverable: scene.skipped_images,
+            unknown_regions: scene.unknown_regions,
+            queue,
+            in_flight: 0,
+            groups: pending_groups,
+        },
+    );
+    effects.extend(pump_pureref_batches(core));
+    effects
+}
+
+/// Start queued downloads of every active PureRef batch up to the shared concurrency cap, reserving
+/// each download's bytes from the shared budget first (items fail once it is spent), and finalize
+/// each batch with nothing queued or running.
+fn pump_pureref_batches(core: &mut Core) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    let mut started = false;
+    let ids: Vec<u64> = core.media.pureref_batches.keys().copied().collect();
+    for batch_id in ids {
+        loop {
+            let running: usize = core.media.pureref_batches.values().map(|b| b.in_flight).sum();
+            if running >= PUREREF_MAX_CONCURRENT_FETCHES {
+                break;
+            }
+            let reserved = core.media.pureref_bytes_left.min(PUREREF_FETCH_MAX_BYTES);
+            let Some(batch) = core.media.pureref_batches.get_mut(&batch_id) else { break };
+            let Some((url, exacts)) = batch.queue.pop_front() else { break };
+            if reserved == 0 {
+                batch.failed.extend(exacts);
+                continue;
+            }
+            batch.in_flight += 1;
+            core.media.pureref_bytes_left -= reserved;
+            core.media.next_fetch = core.media.next_fetch.wrapping_add(1).max(1);
+            let purpose = match exacts[0].expected {
+                Some((w, h)) => format!("{PUREREF_FETCH_PREFIX}{}:{w}x{h}", core.media.next_fetch),
+                None => format!("{PUREREF_FETCH_PREFIX}{}", core.media.next_fetch),
+            };
+            core.media.pending_fetches.insert(
+                purpose.clone(),
+                PendingFetch {
+                    url: url.clone(),
+                    kind: Kind::Image,
+                    target: None,
+                    fallbacks: Vec::new(),
+                    batch: None,
+                    og_tried: true,
+                    local_fallback: None,
+                    board: core.board_id.clone(),
+                    exacts,
+                    pureref_batch: Some(batch_id),
+                    reserved,
+                },
+            );
+            started = true;
+            effects.push(Effect::Fetch { url, purpose });
+        }
+        let idle = core.media.pureref_batches.get(&batch_id).is_some_and(|b| b.in_flight == 0 && b.queue.is_empty());
+        if idle {
+            effects.extend(finalize_pureref_batch(core, batch_id));
+        }
+    }
+    if started {
+        core.media.busy = Some(tr("Fetching media…").into_owned());
+        effects.push(Effect::View);
+    }
+    effects
+}
+
+/// One PureRef download finished: place its items with `asset` (one node each) or record them for
+/// the fallback, return the unused part of its reservation (`used` bytes stay charged; a failed
+/// read keeps the whole reservation, since the shell may have read that much), and start the next
+/// queued downloads.
+fn finish_pureref_fetch(
+    core: &mut Core,
+    pending: PendingFetch,
+    asset: Option<library::Asset>,
+    used: Option<u64>,
+) -> Vec<Effect> {
+    let Some(batch_id) = pending.pureref_batch else { return Vec::new() };
+    let mut effects = Vec::new();
+    let mut misfit = Vec::new();
+    let mut placed = Vec::new();
+    let mut no_groups = BTreeMap::new();
+    let groups = core.media.pureref_batches.get_mut(&batch_id).map_or(&mut no_groups, |b| &mut b.groups);
+    match (asset, core.board.as_mut()) {
+        (Some(asset), Some(board)) => {
+            let nodes: Vec<Node> = pending
+                .exacts
+                .iter()
+                .map(|e| node_from_exact_placement(board.new_id(), asset.clone(), Some(pending.url.clone()), e))
+                .collect();
+            match commit_pureref_nodes(board, groups, nodes) {
+                Ok(change) => {
+                    core.library.dirty = true;
+                    placed = change.changed.clone();
+                    effects.push(Effect::Items { changed: change.changed, deleted: change.deleted });
+                }
+                Err(_) => misfit = pending.exacts,
+            }
+        }
+        _ => misfit = pending.exacts,
+    }
+    let refund = used.map_or(0, |n| pending.reserved.saturating_sub(n));
+    core.media.pureref_bytes_left = core.media.pureref_bytes_left.saturating_add(refund).min(PUREREF_BATCH_BYTES);
+    if let Some(batch) = core.media.pureref_batches.get_mut(&batch_id) {
+        batch.in_flight = batch.in_flight.saturating_sub(1);
+        if !placed.is_empty() {
+            batch.placed_ids.extend(placed);
+            core.selection = batch.placed_ids.clone();
+            effects.push(Effect::Selection);
+        }
+        batch.failed.extend(misfit);
+    }
+    effects.extend(pump_pureref_batches(core));
+    if core.media.pending_fetches.is_empty() && is_fetching_busy(core) {
+        effects.extend(clear_busy(core));
+    }
+    effects
+}
+
+/// Commit pasted PureRef nodes as one undo step, together with the not-yet-committed groups they
+/// (or their ancestor groups) use, which then leave `pending`.
+fn commit_pureref_nodes(
+    board: &mut crate::doc::Board,
+    pending: &mut BTreeMap<String, ref_editor::Group>,
+    items: Vec<Node>,
+) -> Result<crate::doc::Change> {
+    let mut groups = BTreeMap::new();
+    for node in &items {
+        let mut next = node.group.clone();
+        while let Some(id) = next {
+            if groups.contains_key(&id) {
+                break;
+            }
+            let Some(group) = pending.get(&id) else { break };
+            next = group.parent.clone();
+            groups.insert(id, group.clone());
+        }
+    }
+    let change = if groups.is_empty() {
+        board.commit(Command::Put { items })?
+    } else {
+        board.commit(Command::PutBundle { groups: groups.clone(), items })?
+    };
+    pending.retain(|id, _| !groups.contains_key(id));
+    Ok(change)
+}
+
+/// Store the clipboard composite with its original bytes (a TIFF stays a TIFF).
+fn store_composite(core: &mut Core, comp: &crate::drop::DropFile) -> Option<library::Asset> {
+    let (mime, width, height) = library::validate_media_bytes(core, &comp.bytes).ok()?;
+    let hash = blake3::hash(&comp.bytes).to_hex().to_string();
+    library::store_blob_precomputed(core, &comp.name, &comp.bytes, hash, mime, width, height, true).ok()
+}
+
+/// Whether a failed item can be cut from the composite without capturing another item: it is
+/// upright, exactly representable (no skew or projection), and its world box overlaps no other
+/// copied item.
+fn isolated_region(exact: &ExactPlacement, all_bounds: &[[f64; 4]]) -> bool {
+    upright(exact)
+        && all_bounds
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == exact.index || !crate::purclip::boxes_touch(&exact.world_bounds, b))
+}
+
+/// An exact item at 0°: its world box is its picture, and its crop and lasso map onto it directly.
+fn upright(exact: &ExactPlacement) -> bool {
+    let r = exact.rotation.rem_euclid(360.0);
+    exact.exact && (r < 0.01 || r > 359.99)
+}
+
+/// A failed, isolated item rebuilt as its own image from the decoded composite: its region,
+/// resampled to the size PureRef recorded for its source when the composite holds that resolution,
+/// as lossless PNG bytes within the board's pixel and file limits, and whether its opacity was
+/// taken out of the pixels. Only for items whose original bytes are not on the clipboard;
+/// originals are always stored unchanged.
+fn split_png(
+    core: &Core,
+    scene_bounds: &[f64; 4],
+    exact: &ExactPlacement,
+    comp: &image::RgbaImage,
+    premultiplied: bool,
+) -> Option<(Vec<u8>, bool)> {
+    let rect = ref_pur::composite_crop_rect(*scene_bounds, exact.world_bounds, comp.width(), comp.height())?;
+    // The composite shows only the cropped part: that part of the source is the target.
+    let target = exact.expected.map(|(sw, sh)| match exact.crop {
+        Some([_, _, cw, ch]) => (
+            ((cw * f64::from(sw)).round() as u32).max(1),
+            ((ch * f64::from(sh)).round() as u32).max(1),
+        ),
+        None => (sw, sh),
+    });
+    let split = crate::purclip::split_item(comp, premultiplied, rect, target, exact.flip_x, exact.flip_y, exact.opacity);
+    let (w, h) = split.image.dimensions();
+    library::validate_image_pixels_for(core, f64::from(w), f64::from(h)).ok()?;
+    let png = crate::purclip::png(&split.image)?;
+    library::validate_media_size_with_limit(png.len() as u64, core.media_limits.max_file_bytes).ok()?;
+    Some((png, split.opacity_restored))
+}
+
+/// Store a [`split_png`] and place it at the item's PureRef bounds with its flips, z, opacity,
+/// name, group and lasso.
+fn split_node(core: &mut Core, offset: [f64; 2], exact: &ExactPlacement, png: &[u8], opacity_restored: bool) -> Option<Node> {
+    let label = if exact.name.trim().is_empty() { "image.png" } else { exact.name.trim() };
+    let asset = library::store_blob(core, label, png).ok()?;
+    let [wx0, wy0, wx1, wy1] = exact.world_bounds;
+    let id = core.board.as_mut()?.new_id();
+    let mut node = library::item(&id, Kind::Image, wx0 + offset[0], wy0 + offset[1]);
+    node.width = (wx1 - wx0).max(1.0);
+    node.height = (wy1 - wy0).max(1.0);
+    node.z = exact.z;
+    node.opacity = if opacity_restored { exact.opacity.clamp(0.0, 1.0) } else { 1.0 };
+    node.name = exact.name.clone();
+    node.group = exact.group.clone();
+    node.asset = Some(asset.id);
+    node.flip_x = exact.flip_x;
+    node.flip_y = exact.flip_y;
+    // The pixels are the crop rectangle, unflipped like a source: the lasso (normalized in that
+    // rectangle, in source orientation) applies as it is. On an opaque composite the area outside
+    // the lasso shows the background, so it must stay.
+    if let Some(mask) = &exact.crop_mask {
+        node.crop_shape = ref_editor::CropShape::Lasso;
+        node.crop_mask = Some(mask.clone());
+    }
+    Some(node)
+}
+
+/// A node showing the world box `bounds` of the composite asset through a node crop, clipped to
+/// `mask` (normalized in `bounds`, display orientation) when given.
+#[allow(clippy::too_many_arguments)]
+fn composite_crop_node(
+    core: &mut Core,
+    scene_bounds: &[f64; 4],
+    offset: [f64; 2],
+    bounds: [f64; 4],
+    asset: &library::Asset,
+    z: f64,
+    name: String,
+    group: Option<String>,
+    mask: Option<Vec<[f64; 2]>>,
+) -> Option<Node> {
+    let (cw, ch) = (asset.width.round() as u32, asset.height.round() as u32);
+    let [rx, ry, rw, rh] = ref_pur::composite_crop_rect(*scene_bounds, bounds, cw, ch)?;
+    let [wx0, wy0, wx1, wy1] = bounds;
+    let id = core.board.as_mut()?.new_id();
+    let mut node = library::item(&id, Kind::Image, wx0 + offset[0], wy0 + offset[1]);
+    node.width = (wx1 - wx0).max(1.0);
+    node.height = (wy1 - wy0).max(1.0);
+    node.z = z;
+    // The composite already shows the items at their PureRef opacity: apply it once.
+    node.opacity = 1.0;
+    node.name = name;
+    node.group = group;
+    node.asset = Some(asset.id.clone());
+    let (fw, fh) = (f64::from(cw), f64::from(ch));
+    node.crop = Some([f64::from(rx) / fw, f64::from(ry) / fh, f64::from(rw) / fw, f64::from(rh) / fh]);
+    if let Some(mask) = mask {
+        node.crop_shape = ref_editor::CropShape::Lasso;
+        node.crop_mask = Some(mask);
+    }
+    Some(node)
+}
+
+/// The lasso of an upright item in its composite region: the mask is in source orientation, the
+/// composite shows the item flipped.
+fn display_mask(exact: &ExactPlacement) -> Option<Vec<[f64; 2]>> {
+    let mask = exact.crop_mask.as_ref().filter(|_| upright(exact))?;
+    Some(
+        mask.iter()
+            .map(|&[x, y]| [if exact.flip_x { 1.0 - x } else { x }, if exact.flip_y { 1.0 - y } else { y }])
+            .collect(),
+    )
+}
+
+/// Composite regions for the items that stay in the composite: each group of touching ones becomes
+/// one region (`overlap_clusters`). A region may be concave in what it covers but its box is
+/// a rectangle, so an item cut out on its own whose box touches a region would show twice: it
+/// moves from `split` back into the region, until no cut-out item touches any region. Returns the
+/// regions as member indices into `unsplit` and their union box.
+fn settle_regions<'a, T>(
+    unsplit: &mut Vec<&'a ExactPlacement>,
+    split: &mut Vec<(&'a ExactPlacement, T)>,
+) -> Vec<(Vec<usize>, [f64; 4])> {
+    loop {
+        let boxes: Vec<[f64; 4]> = unsplit.iter().map(|e| e.world_bounds).collect();
+        let clusters = crate::purclip::overlap_clusters(&boxes);
+        let before = split.len();
+        let mut kept = Vec::with_capacity(before);
+        for (e, t) in split.drain(..) {
+            if clusters.iter().any(|(_, b)| crate::purclip::boxes_touch(b, &e.world_bounds)) {
+                unsplit.push(e);
+            } else {
+                kept.push((e, t));
+            }
+        }
+        *split = kept;
+        if split.len() == before {
+            return clusters;
+        }
+    }
+}
+
+fn pureref_failure_message(count: usize) -> String {
+    if count == 1 {
+        tr("Could not fetch 1 image from PureRef.").into_owned()
+    } else {
+        trf("Could not fetch {count} images from PureRef.", &[("count", &count.to_string())])
+    }
+}
+
+fn finalize_pureref_batch(core: &mut Core, batch_id: u64) -> Vec<Effect> {
+    let Some(batch) = core.media.pureref_batches.remove(&batch_id) else {
+        return Vec::new();
+    };
+    if core.board.is_none() || sync::read_only(core) {
+        return Vec::new();
+    }
+
+    let nothing_fetched = batch.placed_ids.is_empty();
+    let mut skipped = batch.unrecoverable;
+    let mut effects = Vec::new();
+    let mut all_ids = batch.placed_ids;
+    // Each failed item that is isolated in the composite becomes its own image cut from it (see
+    // `purclip`: only items whose original bytes are not on the clipboard ever get here). Isolation
+    // is only known when every composite region has decoded bounds.
+    let (recoverable, mut unsplit): (Vec<&ExactPlacement>, Vec<&ExactPlacement>) = if batch.unknown_regions == 0 {
+        batch.failed.iter().partition(|e| isolated_region(e, &batch.all_bounds))
+    } else {
+        (Vec::new(), batch.failed.iter().collect())
+    };
+    let decoded = match (&batch.composite, recoverable.is_empty()) {
+        (Some(comp), false) => ref_import::decode_rgba(&comp.bytes).ok(),
+        _ => None,
+    };
+    let mut pngs: Vec<(&ExactPlacement, (Vec<u8>, bool))> = Vec::new();
+    match &decoded {
+        Some((img, premultiplied)) => {
+            for exact in recoverable {
+                match split_png(core, &batch.scene_bounds, exact, img, *premultiplied) {
+                    Some(png) => pngs.push((exact, png)),
+                    None => unsplit.push(exact),
+                }
+            }
+        }
+        None => unsplit.extend(recoverable),
+    }
+    drop(decoded);
+
+    // Nothing came from a URL: the items that are not cut out stay visible as regions of the
+    // composite (original bytes, node crop), one per group of touching ones; no item is ever
+    // dropped. With URL items placed a region could show them twice, so the rest are counted in
+    // one summary toast instead.
+    let regions = nothing_fetched && batch.unknown_regions == 0 && batch.composite.is_some();
+    let mut clusters = if regions { settle_regions(&mut unsplit, &mut pngs) } else { Vec::new() };
+    let mut split: Vec<(&ExactPlacement, Node)> = Vec::new();
+    let mut late_failure = false;
+    for (exact, (png, opacity_restored)) in pngs {
+        match split_node(core, batch.offset, exact, &png, opacity_restored) {
+            Some(node) => split.push((exact, node)),
+            None => {
+                unsplit.push(exact);
+                late_failure = true;
+            }
+        }
+    }
+    if regions && late_failure {
+        // A store that failed late puts its item back in a region: settle again (a node pulled
+        // back leaves only an unreferenced blob, which board cleanup frees).
+        clusters = settle_regions(&mut unsplit, &mut split);
+    }
+    let mut nodes: Vec<Node> = split.into_iter().map(|(_, node)| node).collect();
+
+    // Nothing placed and nothing split: paste the whole composite (original bytes) as one image.
+    if nothing_fetched && nodes.is_empty() {
+        if let Some(comp) = &batch.composite
+            && let Some(asset) = store_composite(core, comp)
+        {
+            let board = core.board.as_mut().unwrap();
+            let mut node = library::item(&board.new_id(), Kind::Image, 0.0, 0.0);
+            node.width = asset.width;
+            node.height = asset.height;
+            node.name = comp.name.clone();
+            node.asset = Some(asset.id);
+            node.z = board.items().iter().map(|n| n.z).fold(0.0f64, f64::max) + 1.0;
+            return place_fetched_node(core, node, Some(batch.target), None);
+        }
+        let n = (batch.failed.len() + batch.unrecoverable).max(1);
+        return vec![Effect::Error(pureref_failure_message(n)), Effect::View];
+    }
+
+    if regions {
+        let comp_asset = batch.composite.as_ref().and_then(|comp| store_composite(core, comp));
+        for (members, bounds) in clusters {
+            let node = comp_asset.as_ref().and_then(|asset| {
+                let z = members.iter().map(|&m| unsplit[m].z).fold(f64::MIN, f64::max);
+                let group = unsplit[members[0]].group.clone();
+                let group = members.iter().all(|&m| unsplit[m].group == group).then_some(group).flatten();
+                let (name, mask) = match members[..] {
+                    [only] => (unsplit[only].name.clone(), display_mask(unsplit[only])),
+                    _ => (asset.name.clone(), None),
+                };
+                composite_crop_node(core, &batch.scene_bounds, batch.offset, bounds, asset, z, name, group, mask)
+            });
+            match node {
+                Some(node) => nodes.push(node),
+                None => skipped += members.len(),
+            }
+        }
+    } else {
+        skipped += unsplit.len();
+    }
+
+    let mut groups = batch.groups;
+    if !nodes.is_empty() && let Some(board) = core.board.as_mut() {
+        match commit_pureref_nodes(board, &mut groups, nodes) {
+            Ok(change) => {
+                core.library.dirty = true;
+                all_ids.extend(change.changed.iter().cloned());
+                effects.push(Effect::Items { changed: change.changed, deleted: change.deleted });
+            }
+            Err(err) => effects.push(Effect::Error(err.to_string())),
+        }
+    }
+    core.selection = all_ids;
+    effects.push(Effect::Selection);
+    if skipped > 0 {
+        effects.push(Effect::Error(pureref_failure_message(skipped)));
+    }
+    effects.push(Effect::View);
+    effects
 }
 
 fn looks_like_html(bytes: &[u8]) -> bool {
@@ -1010,8 +1794,6 @@ fn place_fetched_media(
     name: &str,
     bytes: Vec<u8>,
     mime: &str,
-    width: f64,
-    height: f64,
     hint: Kind,
     target: Option<[f64; 2]>,
     batch: Option<u64>,
@@ -1021,9 +1803,6 @@ fn place_fetched_media(
     ensure!(core.board.is_some(), "{}", tr("Open a board before adding media."));
     library::validate_media_size_with_limit(bytes.len() as u64, max_bytes).map_err(anyhow::Error::msg)?;
     ensure!(library::is_supported_media_mime(mime), "{}", download_error(url, None));
-    if library::is_supported_image_mime(mime) {
-        library::validate_image_pixels_for(core, width, height).map_err(anyhow::Error::msg)?;
-    }
     let label = if !name.trim().is_empty() { name.trim().to_owned() } else { url_filename(url) };
     let asset = library::store_blob(core, &label, &bytes)?;
     Ok(place_asset_media(core, url, &label, asset, hint, target, batch))
@@ -1047,26 +1826,62 @@ fn place_fetched_primed(
     Ok(place_asset_media(core, url, &label, asset, hint, target, batch))
 }
 
+/// Whether a fetch's local fallback is media the board can place.
+fn local_fallback_supported(core: &Core, fallback: &crate::drop::FetchFallback) -> bool {
+    match fallback {
+        crate::drop::FetchFallback::Bytes(file) => {
+            library::probe_media(&file.bytes).is_some_and(|(mime, _, _)| library::is_supported_media_mime(&mime))
+        }
+        crate::drop::FetchFallback::Prepared(file) => {
+            core.library.primed.get(&file.hash).is_some_and(|meta| library::is_supported_media_mime(&meta.mime))
+        }
+    }
+}
+
+/// Place the bitmap or thumbnail a drop arrived with once every URL for its original failed, and say
+/// that the original could not be fetched.
+fn place_local_fallback(
+    core: &mut Core,
+    pending: &PendingFetch,
+    fallback: crate::drop::FetchFallback,
+    max_bytes: u64,
+) -> Result<Vec<Effect>> {
+    ensure!(local_fallback_supported(core, &fallback), "{}", download_error(&pending.url, None));
+    let mut fx = match fallback {
+        crate::drop::FetchFallback::Bytes(file) => {
+            let mime = library::probe_media(&file.bytes).map(|(mime, _, _)| mime).unwrap_or_default();
+            place_fetched_media(
+                core,
+                &pending.url,
+                &file.name,
+                file.bytes,
+                &mime,
+                pending.kind,
+                pending.target,
+                pending.batch,
+                max_bytes,
+            )?
+        }
+        crate::drop::FetchFallback::Prepared(file) => {
+            place_fetched_primed(core, &pending.url, &file.name, &file.hash, pending.kind, pending.target, pending.batch)?
+        }
+    };
+    fx.push(Effect::Notice(tr("The original could not be downloaded; added the copy that came with it.").into_owned()));
+    Ok(fx)
+}
+
 /// Turn a stored board asset into a placed fetched item (kind, duplicate check, node, placement).
 fn place_asset_media(
     core: &mut Core,
     url: &str,
     label: &str,
     asset: library::Asset,
-    hint: Kind,
+    _hint: Kind,
     target: Option<[f64; 2]>,
     batch: Option<u64>,
 ) -> Vec<Effect> {
-    let kind = if asset.mime == "image/gif" {
-        Kind::Gif
-    } else if asset.mime.starts_with("video/") {
-        Kind::Video
-    } else {
-        match hint {
-            Kind::Gif if asset.mime == "image/gif" => Kind::Gif,
-            _ => Kind::Image,
-        }
-    };
+    // The stored bytes decide: a `.gif` URL that serves a still PNG is an image.
+    let kind = asset.kind();
     let existing_dup = crate::dedup::find_existing_match(
         core,
         &asset.id,
@@ -1103,12 +1918,27 @@ pub(crate) fn finish_fetch_with_limit(
     // A reply for a board the user has left while the download ran is stale, not a failure: it must
     // not place anything, start the old board's fallbacks, or toast an error on the board open now.
     if pending.board != core.board_id {
-        return discard_stale_fetch(core, purpose, pending.batch);
+        return discard_stale_fetch(core, purpose, pending.batch, pending.pureref_batch);
     }
-    let mut bytes = bytes;
-    let mut name = name.to_owned();
-    let (mut mime, mut width, mut height) = library::sniff_mime_and_dims(&bytes);
-    let mut is_media = library::is_supported_media_mime(&mime);
+    if pending.pureref_batch.is_some() {
+        let size = bytes.len() as u64;
+        // Validated before anything is stored, so a rejected download never enters the asset index.
+        let asset = if !sync::read_only(core) && core.board.is_some() {
+            let (mime, width, height) =
+                library::probe_media(&bytes).unwrap_or_else(|| ("application/octet-stream".into(), 0., 0.));
+            let ok = size <= max_bytes
+                && pureref_media_fits(&pending.exacts, &mime, width, height, size, pending.reserved);
+            let label = if !name.trim().is_empty() { name.trim().to_owned() } else { url_filename(&pending.url) };
+            if ok { library::store_blob(core, &label, &bytes).ok() } else { None }
+        } else {
+            None
+        };
+        return finish_pureref_fetch(core, pending, asset, Some(size));
+    }
+    let name = name.to_owned();
+    // A malformed image header is not media: never place it at an invented size.
+    let (mime, _, _) = library::probe_media(&bytes).unwrap_or_else(|| ("application/octet-stream".into(), 0., 0.));
+    let is_media = library::is_supported_media_mime(&mime);
     if !is_media && !sync::read_only(core) && core.board.is_some() {
         if !pending.og_tried && looks_like_html(&bytes) {
             let head = &bytes[..bytes.len().min(512 * 1024)];
@@ -1143,18 +1973,20 @@ pub(crate) fn finish_fetch_with_limit(
             return fallback_fx;
         }
     }
-    // Every URL was exhausted: keep the thumbnail bytes the drop arrived with.
+    // Every URL was exhausted: place the representation the drop arrived with.
     if !is_media
         && pending.fallbacks.is_empty()
-        && let Some(file) = pending.local_fallback.take()
+        && let Some(fallback) = pending.local_fallback.take()
     {
-        bytes = file.bytes;
-        name = file.name;
-        let (next_mime, next_width, next_height) = library::sniff_mime_and_dims(&bytes);
-        mime = next_mime;
-        width = next_width;
-        height = next_height;
-        is_media = library::is_supported_media_mime(&mime);
+        let batch = pending.batch;
+        let done = core.media.pending_fetches.is_empty() && is_fetching_busy(core);
+        if done { core.media.busy = None; }
+        let from_picker = core.sync.import_media.fetching.as_deref() == Some(purpose);
+        if from_picker {
+            core.sync.import_media.fetching = None;
+        }
+        let result = place_local_fallback(core, &pending, fallback, max_bytes);
+        return finish_fetch_tail(core, from_picker, done, batch, result);
     }
     let batch = pending.batch;
     let done = core.media.pending_fetches.is_empty() && is_fetching_busy(core);
@@ -1169,8 +2001,6 @@ pub(crate) fn finish_fetch_with_limit(
         &name,
         bytes,
         &mime,
-        width,
-        height,
         pending.kind,
         pending.target,
         batch,
@@ -1225,7 +2055,8 @@ pub fn finish_fetch_prepared(core: &mut Core, purpose: &str, name: &str, hash: &
     // fallback URLs (or place its `local_fallback` thumbnail) there.
     if pending.board != core.board_id {
         let batch = pending.batch;
-        return discard_stale_fetch(core, purpose, batch);
+        let pureref_batch = pending.pureref_batch;
+        return discard_stale_fetch(core, purpose, batch, pureref_batch);
     }
     let prepared_media = core
         .library
@@ -1241,6 +2072,22 @@ pub fn finish_fetch_prepared(core: &mut Core, purpose: &str, name: &str, hash: &
     let batch = pending.batch;
     let done = core.media.pending_fetches.is_empty() && is_fetching_busy(core);
     if done { core.media.busy = None; }
+    if pending.pureref_batch.is_some() {
+        let label = if !name.trim().is_empty() { name.trim().to_owned() } else { url_filename(&pending.url) };
+        let meta = core.library.primed.get(hash).cloned();
+        let size = meta.as_ref().map(|m| m.size);
+        // The shell only prepares an image of the recorded size; checked again before the asset is
+        // registered, so a mismatch never enters the board's asset index.
+        let fits = meta.as_ref().is_some_and(|m| {
+            pureref_media_fits(&pending.exacts, &m.mime, m.width, m.height, m.size, pending.reserved)
+        });
+        let asset = if fits && !sync::read_only(core) && core.board.is_some() {
+            library::store_primed_blob(core, &label, hash, true).ok()
+        } else {
+            None
+        };
+        return finish_pureref_fetch(core, pending, asset, size);
+    }
     let from_picker = core.sync.import_media.fetching.as_deref() == Some(purpose);
     if from_picker {
         core.sync.import_media.fetching = None;
@@ -1259,12 +2106,22 @@ pub fn finish_fetch_prepared(core: &mut Core, purpose: &str, name: &str, hash: &
 
 /// Drop a reply whose fetch belonged to a board (or library folder) the user has since left: forget the
 /// request, release the fetching state it held, prune its batch, and place or report nothing.
-fn discard_stale_fetch(core: &mut Core, purpose: &str, batch: Option<u64>) -> Vec<Effect> {
+fn discard_stale_fetch(
+    core: &mut Core,
+    purpose: &str,
+    batch: Option<u64>,
+    pureref_batch: Option<u64>,
+) -> Vec<Effect> {
     core.media.pending_fetches.remove(purpose);
     if core.sync.import_media.fetching.as_deref() == Some(purpose) {
         core.sync.import_media.fetching = None;
     }
     prune_finished_batch(core, batch);
+    // `reset` drops PureRef batches on a board switch; a batch that somehow survived its board is
+    // dropped here with its composite and queue, never finalized onto the board open now.
+    if let Some(pid) = pureref_batch {
+        core.media.pureref_batches.remove(&pid);
+    }
     if core.media.pending_fetches.is_empty() && is_fetching_busy(core) {
         clear_busy(core)
     } else {
@@ -1277,6 +2134,17 @@ pub fn fail_fetch(core: &mut Core, purpose: &str, message: &str) -> Vec<Effect> 
     let Some(pending) = core.media.pending_fetches.remove(purpose) else {
         return fail_shell_file(core, purpose, message);
     };
+    if let Some(pureref_batch) = pending.pureref_batch {
+        if pending.board != core.board_id {
+            return discard_stale_fetch(core, purpose, pending.batch, Some(pureref_batch));
+        }
+        return finish_pureref_fetch(core, pending, None, None);
+    }
+    // A failure for a board the user has left must not try the old board's fallbacks or place its
+    // bitmap on the board open now.
+    if pending.board != core.board_id {
+        return discard_stale_fetch(core, purpose, pending.batch, None);
+    }
     let from_picker = core.sync.import_media.fetching.as_deref() == Some(purpose);
     if from_picker {
         core.sync.import_media.fetching = None;
@@ -1292,34 +2160,20 @@ pub fn fail_fetch(core: &mut Core, purpose: &str, message: &str) -> Vec<Effect> 
         return fallback_fx;
     }
     if pending.fallbacks.is_empty()
-        && let Some(file) = pending.local_fallback.clone()
+        && let Some(fallback) = pending.local_fallback.clone()
+        && local_fallback_supported(core, &fallback)
     {
-        let (mime, width, height) = library::sniff_mime_and_dims(&file.bytes);
-        if library::is_supported_media_mime(&mime) {
-            let result = place_fetched_media(
-                core,
-                &pending.url,
-                &file.name,
-                file.bytes,
-                &mime,
-                width,
-                height,
-                pending.kind,
-                pending.target,
-                pending.batch,
-                core.media_limits.max_file_bytes,
-            );
-            // Pruned only after placing, so the fallback still takes its batch's shared scale.
-            prune_finished_batch(core, pending.batch);
-            let mut effects = match result {
-                Ok(fx) => fx,
-                Err(e) => vec![Effect::Error(e.to_string()), Effect::View],
-            };
-            if core.media.pending_fetches.is_empty() && is_fetching_busy(core) {
-                effects.extend(clear_busy(core));
-            }
-            return effects;
+        let result = place_local_fallback(core, &pending, fallback, core.media_limits.max_file_bytes);
+        // Pruned only after placing, so the fallback still takes its batch's shared scale.
+        prune_finished_batch(core, pending.batch);
+        let mut effects = match result {
+            Ok(fx) => fx,
+            Err(e) => vec![Effect::Error(e.to_string()), Effect::View],
+        };
+        if core.media.pending_fetches.is_empty() && is_fetching_busy(core) {
+            effects.extend(clear_busy(core));
         }
+        return effects;
     }
     prune_finished_batch(core, pending.batch);
     let err_msg = shell_file_message(message).unwrap_or_else(|| download_error(&pending.url, None));
@@ -1424,6 +2278,85 @@ pub fn has_source_url(core: &Core) -> bool {
         .and_then(|b| b.get(id))
         .and_then(|it| it.url.as_deref())
         .is_some_and(|u| validate_http_url(u).is_ok())
+}
+
+/// Release decoded media memory (PureRef 2.1 Canvas ▸ Optimize): the shell drops its image textures and
+/// decoded cache and reloads the visible assets on demand, so only what is on screen stays resident.
+pub fn optimize_canvas(core: &Core) -> Vec<Effect> {
+    if core.board.is_none() { return Vec::new(); }
+    vec![Effect::ReleaseImageCache]
+}
+
+/// Pack every item with the smart fit layout, bring the packed block into view, then release media memory
+/// (PureRef 2.1 Canvas ▸ Pack all and optimize).
+///
+/// The whole-board selection is temporary: the user's selection comes back before the effects run, and the
+/// pack is one undo step.
+pub fn pack_all_and_optimize(core: &mut Core) -> Vec<Effect> {
+    let Some(ids) = core.board.as_ref().map(|board| board.items().into_iter().map(|node| node.id.clone()).collect::<Vec<_>>()) else {
+        return Vec::new();
+    };
+    if ids.len() < 2 { return Vec::new(); }
+    if crate::sync::read_only(core) {
+        return vec![Effect::Error(tr("You have view access to this board.").into_owned()), Effect::View];
+    }
+    let previous = std::mem::replace(&mut core.selection, ids);
+    let mut effects = crate::arrange::run(core, crate::arrange::Layout::Fit);
+    core.selection = previous;
+    if effects.iter().any(|effect| matches!(effect, Effect::Items { .. })) {
+        // The packed block sits at the old content origin: bring it into view like PureRef does.
+        effects.extend(crate::modes::fit(core, false));
+    }
+    effects.push(Effect::ReleaseImageCache);
+    effects
+}
+
+/// PureRef 2.1 Images ▸ Manage images.
+///
+/// MiRef has no separate media dialog (that panel is out of this task's files), so this selects every media
+/// item, opens the existing Layers hierarchy on desktop and reports the image count and stored size; a
+/// missing blob adds the relink hint. A phone sheet keeps the selection and the report only.
+pub fn manage_images(core: &mut Core) -> Vec<Effect> {
+    let Some((media, hashes)) = core.board.as_ref().map(|board| {
+        let media: Vec<String> = board
+            .items()
+            .into_iter()
+            .filter(|node| matches!(node.kind, Kind::Image | Kind::Gif | Kind::Video | Kind::Embed))
+            .map(|node| node.id.clone())
+            .collect();
+        let hashes: std::collections::BTreeSet<String> = board
+            .items()
+            .into_iter()
+            .filter_map(|node| node.asset.clone().filter(|hash| library::valid_blob_hash(hash)))
+            .collect();
+        (media, hashes)
+    }) else {
+        return Vec::new();
+    };
+    if media.is_empty() {
+        return vec![Effect::Notice(tr("Add images, GIFs, videos, or web links.").into_owned()), Effect::View];
+    }
+    let bytes: u64 = hashes.iter().filter_map(|hash| core.library.assets.get(hash)).map(|asset| asset.size).sum();
+    let size = library::format_bytes(bytes);
+    let count = media.len();
+    let notice = if count == 1 {
+        trf("Manage images: 1 image ({size}).", &[("size", &size)])
+    } else {
+        let count = count.to_string();
+        trf("Manage images: {count} images ({size}).", &[("count", &count), ("size", &size)])
+    };
+    let mut effects = Vec::new();
+    if !library::missing_media(core).is_empty() {
+        effects.push(Effect::Notice(tr("Some media files are missing from this device.").into_owned()));
+    }
+    effects.push(Effect::Notice(notice));
+    core.selection = media;
+    effects.push(Effect::Selection);
+    if !core.compact && core.dialog != Some(crate::ui::Panel::Layers) {
+        core.dialog = Some(crate::ui::Panel::Layers);
+    }
+    effects.push(Effect::View);
+    effects
 }
 
 /// Build the six Studio sample board items centered around `center` for dark or light themes.
@@ -1531,6 +2464,38 @@ mod tests {
     use crate::library::tests::setup;
     use crate::Event;
 
+    #[test]
+    fn split_png_honours_the_board_file_limit() {
+        let (mut core, _, _) = setup();
+        let noise = image::RgbaImage::from_fn(64, 64, |x, y| {
+            let n = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)).wrapping_mul(2_246_822_519).to_le_bytes();
+            image::Rgba([n[0], n[1], n[2], 255])
+        });
+        let exact = ExactPlacement {
+            index: 0,
+            x: 0.0,
+            y: 0.0,
+            width: 64.0,
+            height: 64.0,
+            rotation: 0.0,
+            flip_x: false,
+            flip_y: false,
+            crop: None,
+            crop_mask: None,
+            opacity: 1.0,
+            z: 1.0,
+            name: "noise".into(),
+            group: None,
+            world_bounds: [0.0, 0.0, 64.0, 64.0],
+            expected: Some((64, 64)),
+            exact: true,
+        };
+        let bounds = [0.0, 0.0, 64.0, 64.0];
+        let (png, _) = split_png(&core, &bounds, &exact, &noise, false).expect("fits the default limit");
+        core.media_limits.max_file_bytes = png.len() as u64 - 1;
+        assert!(split_png(&core, &bounds, &exact, &noise, false).is_none());
+    }
+
     fn tiny_png(w: u32, h: u32, color: [u8; 4]) -> Vec<u8> {
         let img = image::RgbaImage::from_pixel(w, h, image::Rgba(color));
         let mut out = std::io::Cursor::new(Vec::new());
@@ -1562,7 +2527,7 @@ mod tests {
             None,
             Vec::new(),
             None,
-            thumbnail.map(|bytes| crate::drop::DropFile { name: "thumb.png".into(), bytes }),
+            thumbnail.map(|bytes| crate::drop::FetchFallback::Bytes(crate::drop::DropFile { name: "thumb.png".into(), bytes })),
         )
         .unwrap();
         let purpose = fetch_purpose(&effects);
@@ -1587,7 +2552,7 @@ mod tests {
         let hash = blake3::hash(&bytes).to_hex().to_string();
         store.files.borrow_mut().insert(library::blob_path(Some(&board), &hash).unwrap(), bytes.clone());
         core.prime_media(crate::library::PrimedMedia {
-            hash: hash.clone(), mime: "image/png".into(), width: 8., height: 5., size: bytes.len() as u64, dhash: None,
+            hash: hash.clone(), mime: "image/png".into(), width: 8., height: 5., size: bytes.len() as u64, dhash: None, animated: false
         });
         let decodes = crate::dedup::dhash_decode_count();
 
@@ -1617,7 +2582,7 @@ mod tests {
         let hash = blake3::hash(&bytes).to_hex().to_string();
         store.files.borrow_mut().insert(library::blob_path(Some(&board), &hash).unwrap(), bytes.clone());
         core.prime_media(crate::library::PrimedMedia {
-            hash: hash.clone(), mime: "image/png".into(), width: 4., height: 3., size: bytes.len() as u64, dhash: None,
+            hash: hash.clone(), mime: "image/png".into(), width: 4., height: 3., size: bytes.len() as u64, dhash: None, animated: false
         });
         // The user opens another board before the download finishes: the blob belongs to the old one,
         // so the late reply is stale (exactly like a late `Event::File`).
@@ -1764,7 +2729,7 @@ mod tests {
 
     #[test]
     fn replace_media_one_undo() {
-        let (mut core, _, _) = setup();
+        let (mut core, store, _) = setup();
         library::create(&mut core, "Replace test", "");
         let first = tiny_png(20, 10, [200, 10, 10, 255]);
         let second = tiny_png(10, 20, [10, 200, 10, 255]);
@@ -1794,6 +2759,87 @@ mod tests {
         assert_eq!(undone.name, "before.png");
         assert_eq!(undone.asset, orig.asset);
         assert_eq!((undone.width, undone.height), (orig.width, orig.height));
+
+        // A pick the shell already stored and primed replaces by hash, with no bytes crossing over.
+        let board = core.board_id().unwrap().to_owned();
+        let third = tiny_png(30, 10, [10, 10, 200, 255]);
+        let hash = blake3::hash(&third).to_hex().to_string();
+        store.files.borrow_mut().insert(library::blob_path(Some(&board), &hash).unwrap(), third.clone());
+        core.prime_media(crate::library::PrimedMedia {
+            hash: hash.clone(), mime: "image/png".into(), width: 30., height: 10., size: third.len() as u64, dhash: None, animated: false
+        });
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Run(Action::ReplaceMedia), &state);
+        let replaced = core.dispatch(Event::FilePrepared { purpose: "replace".into(), name: "third.png".into(), hash: hash.clone() }, &state);
+        assert!(replaced.iter().any(|e| matches!(e, Effect::Notice(m) if m == "Media replaced")), "{replaced:?}");
+        let now = core.board().unwrap().get(&id).unwrap();
+        assert_eq!((now.name.as_str(), now.asset.as_deref()), ("third.png", Some(hash.as_str())));
+        assert_eq!(MEDIA_ACCEPT_HEADER, "*/*", "desktop downloads negotiate nothing away from the original");
+    }
+
+    #[test]
+    fn optimize_and_pack_all_release_the_image_cache() {
+        let (mut core, _, _) = setup();
+        assert!(optimize_canvas(&core).is_empty(), "Home has no canvas to optimize");
+        library::tests::successful(library::create(&mut core, "Optimize", ""));
+        assert_eq!(optimize_canvas(&core), vec![Effect::ReleaseImageCache]);
+
+        // Three spread images: pack all arranges them, brings the block into view, restores the selection
+        // and releases the cache, in one undoable command.
+        let image = |id: &str, x: f64| {
+            let mut node = library::item(id, Kind::Image, x, 0.);
+            node.width = 100.;
+            node.height = 100.;
+            node
+        };
+        library::tests::successful(core.commit_board(Command::Put { items: vec![image("a", 0.), image("b", 500.), image("c", 1000.)] }));
+        core.selection = vec!["b".into()];
+        core.viewport = [0., 0., 800., 600.];
+        core.camera.x = 5000.;
+        let effects = pack_all_and_optimize(&mut core);
+        assert!(effects.iter().any(|e| matches!(e, Effect::ReleaseImageCache)), "{effects:?}");
+        assert!(effects.iter().any(|e| matches!(e, Effect::Items { .. })), "one packed command: {effects:?}");
+        assert_eq!(core.selection, vec!["b".to_owned()], "the user's selection is restored");
+        assert_ne!(core.camera.x, 5000., "the packed block is brought into view");
+        let xs: Vec<f64> = core.board().unwrap().items().into_iter().map(|node| node.x).collect();
+        assert!(xs.iter().all(|x| (0.0..800.0).contains(x)), "{xs:?}");
+        assert!(xs.iter().copied().fold(f64::NEG_INFINITY, f64::max) < 700., "the spread shrinks: {xs:?}");
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Run(Action::Undo), &state);
+        let restored: Vec<f64> = core.board().unwrap().items().into_iter().map(|node| node.x).collect();
+        assert!(restored.contains(&1000.), "one undo step restores the packed images: {restored:?}");
+    }
+
+    #[test]
+    fn manage_images_selects_media_and_reports_missing_files() {
+        let (mut core, store, _) = setup();
+        library::tests::successful(library::create(&mut core, "Manage", ""));
+        assert!(
+            matches!(manage_images(&mut core).as_slice(), [Effect::Notice(m), Effect::View] if m == "Add images, GIFs, videos, or web links."),
+            "an empty board points at the import entry points"
+        );
+        let png = tiny_png(8, 6, [10, 20, 30, 255]);
+        library::tests::successful(library::file(&mut core, "add-media", "one.png", png.clone()));
+        let image = core.selection[0].clone();
+        let mut note = library::item("note", Kind::Note, 400., 0.);
+        note.text = "caption".into();
+        library::tests::successful(core.commit_board(Command::Put { items: vec![note] }));
+
+        let effects = manage_images(&mut core);
+        let size = library::format_bytes(png.len() as u64);
+        let expected = format!("Manage images: 1 image ({size}).");
+        assert!(effects.iter().any(|e| matches!(e, Effect::Notice(m) if m == &expected)), "{effects:?}");
+        assert_eq!(core.selection, vec![image.clone()], "only media items are selected");
+        assert_eq!(core.dialog, Some(crate::ui::Panel::Layers), "the hierarchy opens to manage them");
+
+        // A blob this device lost adds the relink hint.
+        let hash = core.board().unwrap().get(&image).unwrap().asset.clone().unwrap();
+        crate::Store::remove(&store, &library::blob_path(core.board_id.as_deref(), &hash).unwrap()).unwrap();
+        let effects = manage_images(&mut core);
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::Notice(m) if m == "Some media files are missing from this device.")),
+            "{effects:?}"
+        );
     }
 
     #[test]
@@ -1817,7 +2863,7 @@ mod tests {
         let (mut core, _, _) = setup();
         library::tests::successful(library::create(&mut core, "Ext test", ""));
         let expected: Vec<String> = MEDIA_EXTENSIONS.iter().map(|s| (*s).to_owned()).collect();
-        for ext in ["avif", "bmp", "tif", "tiff", "qoi"] {
+        for ext in ["avif", "heic", "heif", "bmp", "tif", "tiff", "qoi", "svg"] {
             assert!(expected.iter().any(|e| e == ext), "missing {ext}");
         }
 

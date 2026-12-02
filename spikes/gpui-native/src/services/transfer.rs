@@ -320,6 +320,7 @@ fn synthesize_asset_from_blob(
         return Ok(Some(Asset {
             id: hash.to_owned(),
             name: hash.to_owned(),
+            animated: library::is_animated(&mime, &header),
             mime,
             size: meta.len(),
             width,
@@ -1167,6 +1168,7 @@ mod tests {
             poster,
             storage: "native".into(),
             dhash: None,
+            animated: false,
         }
     }
 

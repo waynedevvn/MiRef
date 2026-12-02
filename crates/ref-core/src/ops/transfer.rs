@@ -151,15 +151,16 @@ pub fn snapshot(core: &Core, grab: [f64; 2]) -> Option<Snapshot> {
     if items.is_empty() {
         return None;
     }
-    let zoom = if core.camera.zoom.is_finite() && core.camera.zoom > 0.0 {
-        core.camera.zoom
+    let cam = core.shown_camera();
+    let zoom = if cam.zoom.is_finite() && cam.zoom > 0.0 {
+        cam.zoom
     } else {
         1.0
     };
     let copied: BTreeSet<String> = items.iter().map(|item| item.id.clone()).collect();
     bake_dangling_connectors(board, &copied, zoom, &mut items);
     let bounds = selection_bounds(&items, zoom)?;
-    let world = core.camera.to_world(grab);
+    let world = cam.to_world(grab);
     let groups = ancestor_groups(board, &items);
     let (assets, asset_meta) = media_refs(core, &items);
     Some(Snapshot {
@@ -569,6 +570,7 @@ mod tests {
             poster: None,
             storage: String::new(),
             dhash: None,
+            animated: false,
         }
     }
 
@@ -689,6 +691,7 @@ mod tests {
                 poster: Some("d".repeat(64)),
                 storage: String::new(),
                 dhash: None,
+                animated: false,
             },
         );
         core.selection = vec!["thumb".into()];
@@ -1140,7 +1143,11 @@ mod tests {
                 ("g1".to_string(), Group::default()),
                 (
                     "g2".to_string(),
-                    Group { name: "Pair".into(), parent: Some("g1".to_string()) },
+                    Group {
+                        name: "Pair".into(),
+                        parent: Some("g1".to_string()),
+                        fill: Some("#aabbcc80".into()),
+                    },
                 ),
             ]),
         })
@@ -1174,5 +1181,6 @@ mod tests {
         assert_eq!(target.groups().len(), 2);
         let note = target.items().into_iter().find(|n| n.text == "one").unwrap().clone();
         assert_eq!(note.group.as_deref(), Some(leaf.as_str()));
+        assert_eq!(target.groups()[&leaf].fill.as_deref(), Some("#aabbcc80"));
     }
 }

@@ -300,6 +300,48 @@ describe('E11 PanelHost anchors, synchronous effects, uiKey, focusUi & keepTextF
     expect(result.uiIds).toEqual(['sel:bold', 'sel:italic', 'sel:underline']);
   });
 
+  it('keeps font presets clear of the scrolling toolbar and returns Escape to the text editor', async () => {
+    const selection = loadFixture('editor-selection-note') as { children: Array<{ id: string; widget: Record<string, unknown> }> };
+    const stepper = selection.children.find(({ id }) => id === 'sel:font-size')!;
+    stepper.widget.options = Array.from({ length: 30 }, (_, i) => ({ label: String(i + 12), value: String(i + 12) }));
+    await page.evaluate((selection) => {
+      const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+      api.mount({
+        panels: { selection },
+        anchors: { selectionBox: [400, 320, 260, 140] },
+        textEditing: true,
+      });
+      api.focusTextSink('Hello world', 0, 5);
+    }, selection);
+
+    const bar = page.getByRole('toolbar').filter({ has: page.getByRole('combobox', { name: 'Font size' }) });
+    await bar.evaluate((el) => { el.style.maxWidth = '220px'; });
+    expect(await bar.evaluate((el) => el.scrollWidth)).toBeGreaterThan(await bar.evaluate((el) => el.clientWidth));
+    const input = bar.getByRole('combobox', { name: 'Font size' });
+    await input.focus();
+    await input.press('ArrowDown');
+    const list = page.getByRole('listbox', { name: 'Font size' });
+    await expect.poll(() => list.evaluate((el) => getComputedStyle(el).position)).toBe('fixed');
+    const [toolbar, popup] = await Promise.all([bar.boundingBox(), list.boundingBox()]);
+    expect(popup!.y >= toolbar!.y + toolbar!.height || popup!.y + popup!.height <= toolbar!.y).toBe(true);
+
+    await input.press('End');
+    expect(await input.evaluate((el) => el.matches(':focus-visible'))).toBe(true);
+    const last = list.getByRole('option', { name: '41', exact: true });
+    expect(await input.getAttribute('aria-activedescendant')).toBe(await last.getAttribute('id'));
+    await expect.poll(async () => {
+      const [lastRect, listRect] = await Promise.all([last.boundingBox(), list.boundingBox()]);
+      return {
+        topClipped: Math.max(0, listRect!.y - lastRect!.y),
+        bottomClipped: Math.max(0, lastRect!.y + lastRect!.height - listRect!.y - listRect!.height),
+      };
+    }).toEqual({ topClipped: 0, bottomClipped: 0 });
+
+    await input.press('Escape');
+    expect(await list.count()).toBe(0);
+    expect(await page.evaluate(() => document.activeElement?.id)).toBe('text-sink');
+  });
+
   it('hides phone chrome while textEditing is true and restores it on end, leaving desktop unchanged', async () => {
     const panels = {
       topBar: loadFixture('editor-topBar'),

@@ -16,7 +16,9 @@ fn pur_fixture_deduplicates_resources_and_retains_image_appearance() {
     assert!(converted.items.iter().any(|n| n.crop.is_some()));
     assert_eq!(converted.groups.len(), 40);
     assert!(converted.groups.values().any(|g| g.name == "Header" && g.parent.is_some()));
-    assert!(converted.groups.values().any(|g| g.name == "Overview Sheet" && g.parent.is_none()));
+    let overview = converted.groups.values().find(|g| g.name == "Overview Sheet").unwrap();
+    assert_eq!(overview.parent, None);
+    assert_eq!(overview.fill.as_deref(), Some("#171717"));
     assert!(converted.warnings.iter().all(|w| !w.contains("Nested hierarchy")));
     let mut editor = Editor::new("fixture", "Imported").unwrap();
     editor

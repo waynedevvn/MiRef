@@ -129,6 +129,8 @@ pub enum DrawMode {
     Sketch,
     /// Draw a wide translucent stroke.
     Highlighter,
+    /// Remove whole ink strokes.
+    Eraser,
 }
 
 impl DrawMode {
@@ -138,8 +140,147 @@ impl DrawMode {
             Self::Pen => "draw:pen",
             Self::Sketch => "draw:sketch",
             Self::Highlighter => "draw:highlighter",
+            Self::Eraser => "draw:eraser",
         }
     }
+}
+
+/// Pen stroke style shortcut presets for draw mode (`1` / `2` / `3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PenStyle {
+    /// Solid variable-width ink stroke.
+    #[default]
+    Solid,
+    /// Dotted smoothed path stroke.
+    Dotted,
+    /// Smoothed path stroke ending with an arrowhead.
+    Arrow,
+}
+
+impl PenStyle {
+    /// All pen style presets in shortcut order (`1`, `2`, `3`).
+    pub const ALL: [PenStyle; 3] = [Self::Solid, Self::Dotted, Self::Arrow];
+
+    /// Stable kebab-case identifier used in action IDs.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Dotted => "dotted",
+            Self::Arrow => "arrow",
+        }
+    }
+
+    /// Sentence-case UI label for this pen style.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Solid => tr_key("Solid pen"),
+            Self::Dotted => tr_key("Dotted pen"),
+            Self::Arrow => tr_key("Arrow pen"),
+        }
+    }
+}
+
+/// Pen stroke width presets for draw mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PenWidth {
+    /// Small stroke width preset.
+    Small,
+    /// Medium stroke width preset.
+    #[default]
+    Medium,
+    /// Large stroke width preset.
+    Large,
+}
+
+impl PenWidth {
+    /// All pen width presets in ascending size order.
+    pub const ALL: [PenWidth; 3] = [Self::Small, Self::Medium, Self::Large];
+
+    /// Stable kebab-case identifier used in action IDs.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+
+    /// Sentence-case UI label for this pen width preset.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Small => tr_key("Small pen"),
+            Self::Medium => tr_key("Medium pen"),
+            Self::Large => tr_key("Large pen"),
+        }
+    }
+}
+
+/// Slots the pen style and width presets write to.
+const PEN_SLOTS: [&str; 3] = ["draw:pen", "draw:sketch", "shape:line"];
+
+impl PenWidth {
+    /// Stroke width in item units: three steps taken from [`LINE_WIDTH_PRESETS`] (closest to 2 / 6 / 12).
+    pub const fn stroke_width(self) -> f64 {
+        match self {
+            Self::Small => 2.0,
+            Self::Medium => 6.0,
+            Self::Large => 14.0,
+        }
+    }
+
+    /// Preset whose width equals `width`, if any.
+    pub fn from_stroke_width(width: f64) -> Option<Self> {
+        Self::ALL.into_iter().find(|w| (w.stroke_width() - width).abs() < 1e-6)
+    }
+}
+
+impl PenStyle {
+    /// Preset matching a slot's remembered stroke style and end head.
+    pub fn from_defaults(d: &ToolStyleDefaults) -> Self {
+        if d.end_head == LineEnd::Arrow {
+            Self::Arrow
+        } else if d.stroke_style == StrokeStyle::Dotted {
+            Self::Dotted
+        } else {
+            Self::Solid
+        }
+    }
+}
+
+/// Set the pen stroke style (`stroke_style` + `end_head`) of the pen, sketch and line slots.
+pub fn set_pen_style(core: &mut crate::Core, style: PenStyle) -> Vec<crate::Effect> {
+    let (stroke_style, end_head) = match style {
+        PenStyle::Solid => (StrokeStyle::Solid, LineEnd::None),
+        PenStyle::Dotted => (StrokeStyle::Dotted, LineEnd::None),
+        PenStyle::Arrow => (StrokeStyle::Solid, LineEnd::Arrow),
+    };
+    for slot in PEN_SLOTS {
+        let d = core.tool_defaults.entry(slot.into()).or_insert_with(|| ToolStyleDefaults::for_slot(slot));
+        d.stroke_style = stroke_style;
+        d.end_head = end_head;
+    }
+    let _ = core.persist_tool_defaults();
+    vec![crate::Effect::View]
+}
+
+/// Set the pen stroke width of the pen, sketch and line slots and the `penWidth` setting.
+pub fn set_pen_width(core: &mut crate::Core, width: PenWidth) -> Vec<crate::Effect> {
+    let w = width.stroke_width();
+    for slot in PEN_SLOTS {
+        core.tool_defaults.entry(slot.into()).or_insert_with(|| ToolStyleDefaults::for_slot(slot)).stroke_width = w;
+    }
+    let _ = core.persist_tool_defaults();
+    let state = core.ui_state(false, false);
+    let mut effects = core.dispatch(
+        crate::Event::Set("penWidth".into(), crate::settings::Value::Int(w as i64)),
+        &state,
+    );
+    if !effects.contains(&crate::Effect::View) {
+        effects.push(crate::Effect::View);
+    }
+    effects
 }
 
 /// Marquee behavior while the Select tool is active.
@@ -172,9 +313,15 @@ pub struct ToolStyleDefaults {
     /// Fill colour hex (`#rrggbb`); `None` or `Some("transparent")` means transparent.
     #[serde(default)]
     pub fill_color: Option<String>,
+    /// The user last chose "no background": `fill_color` is `None` on purpose, not unset.
+    #[serde(default)]
+    pub fill_cleared: bool,
     /// Stroke width in item units (`2.0` default; `22.0` for highlighter).
     #[serde(default = "default_stroke_width")]
     pub stroke_width: f64,
+    /// Outline preset used for new Pen ink strokes.
+    #[serde(default)]
+    pub pen_preset: crate::ink::PenPreset,
     /// Stroke pattern (`Solid`, `Dashed`, `Dotted`, `Sketchy`).
     #[serde(default)]
     pub stroke_style: StrokeStyle,
@@ -212,7 +359,9 @@ impl Default for ToolStyleDefaults {
         Self {
             stroke_color: None,
             fill_color: None,
+            fill_cleared: false,
             stroke_width: default_stroke_width(),
+            pen_preset: crate::ink::PenPreset::default(),
             stroke_style: StrokeStyle::Solid,
             start_head: LineEnd::None,
             end_head: LineEnd::None,
@@ -367,7 +516,8 @@ impl ToolStyleDefaults {
             | Edit::Color(ColorTarget::BoxFill, color)
             | Edit::BoxFill(color) => {
                 let norm = normalize_clearable_color(color);
-                self.fill_color = if norm == "transparent" { None } else { Some(norm) };
+                self.fill_cleared = norm == "transparent";
+                self.fill_color = if self.fill_cleared { None } else { Some(norm) };
                 true
             }
             Edit::Color(ColorTarget::TextColor, color) | Edit::TextColor(color) => {
@@ -526,7 +676,7 @@ pub fn slot_for_item(item: &Node) -> Option<&'static str> {
             ShapeKind::Polygon => "shape:polygon",
         }),
         Kind::Path if item.highlighter => Some(DrawMode::Highlighter.slot()),
-        Kind::Path if item.pressures.is_some() => Some(DrawMode::Pen.slot()),
+        Kind::Path if item.ink.is_some() || item.pressures.is_some() => Some(DrawMode::Pen.slot()),
         Kind::Path => {
             if item.points.len() == 2 && !item.is_closed_path() {
                 let [s, e] = item.heads();
@@ -696,14 +846,20 @@ pub fn stamp_defaults(
                 if let Some(tc) = &d.text_color {
                     crate::edit::set_text_color(item, tc.clone());
                 }
-                if let Some(fc) = &d.fill_color {
-                    crate::edit::set_box_fill(item, fc.clone());
-                }
                 apply_text_defaults(item, d);
                 crate::text::fit_centered(item);
             }
         }
         _ => {}
+    }
+}
+
+/// Apply the board's remembered text background fill (per-board default) to a newly created text item.
+pub fn apply_text_fill(item: &mut Node, fill: Option<&str>) {
+    if item.kind == Kind::Text
+        && let Some(fill) = fill
+    {
+        crate::edit::set_box_fill(item, fill.into());
     }
 }
 
@@ -758,7 +914,8 @@ impl Tool {
     /// Return default shortcut strings for action metadata.
     pub fn keys(self) -> &'static [&'static str] {
         match self {
-            Self::Select => &["v"],
+            // PureRef holds V/C/S during a left drag (pan crop / crop / colour code), so these tools need Shift.
+            Self::Select => &["shift+v"],
             Self::Hand => &["h"],
             Self::Rectangle => &["r"],
             Self::Ellipse => &["o"],
@@ -766,11 +923,11 @@ impl Tool {
             Self::Text => &["t"],
             Self::Frame => &["f"],
             Self::Page => &["a"],
-            Self::Swatch => &["s"],
+            Self::Swatch => &["shift+s"],
             Self::Chip => &["k"],
             Self::Table => &["b"],
-            Self::Draw => &["p"],
-            Self::Connector => &["c"],
+            Self::Draw => &["shift+mod+d"],
+            Self::Connector => &["shift+c"],
             Self::Sticker => &["e"],
             Self::Eyedropper => &["i"],
         }
@@ -790,7 +947,7 @@ impl Tool {
             Self::Swatch => "S",
             Self::Chip => "K",
             Self::Table => "B",
-            Self::Draw => "P",
+            Self::Draw => "⇧⌘D",
             Self::Connector => "C",
             Self::Sticker => "E",
             Self::Eyedropper => "I",
@@ -841,6 +998,9 @@ impl Tool {
 }
 
 /// Create a centered item with Studio defaults, or nothing for navigation tools.
+/// New pages start dark (owner 02/12): lighter than the PureRef group fill #171717 so groups still show.
+pub const PAGE_FILL: &str = "#222222";
+
 pub fn place(tool: Tool, at: [f64; 2], zoom: f64, pages: usize) -> Option<Node> {
     let scale = spawn_scale(zoom);
     let (kind, width, height) = match tool {
@@ -889,7 +1049,7 @@ pub fn place(tool: Tool, at: [f64; 2], zoom: f64, pages: usize) -> Option<Node> 
             } else {
                 tr("Frame").into_owned()
             };
-            item.fill = if kind == Kind::Page { "#ffffff" } else { "transparent" }.into();
+            item.fill = if kind == Kind::Page { PAGE_FILL } else { "transparent" }.into();
             item.stroke = "#a3aebe".into();
         }
         Kind::Swatch => {
@@ -1019,5 +1179,40 @@ mod tests {
         assert_eq!(star.stroke_color.as_deref(), Some("#2458d3"), "invalid stroke color falls back to slot default");
         assert_eq!(star.fill_color.as_deref(), Some("#00ff00"));
         assert_eq!(star.shape_points, 24);
+    }
+
+    #[test]
+    fn pen_style_and_width_write_all_three_slots_and_the_pen_width_setting() {
+        use super::{LINE_WIDTH_PRESETS, PEN_SLOTS, PenStyle, PenWidth};
+        use crate::{Action, Core, Event};
+        use ref_editor::{LineEnd, StrokeStyle};
+        #[derive(Clone)]
+        struct NullStore;
+        impl crate::Store for NullStore {
+            fn read(&self, _: &str) -> Option<Vec<u8>> { None }
+            fn write(&self, _: &str, _: &[u8]) -> std::io::Result<()> { Ok(()) }
+        }
+        let mut core = Core::new(Box::new(NullStore), 1);
+        core.dispatch(Event::Open(crate::doc::Board::from_items("B", vec![], 1).unwrap()), &Default::default());
+        let state = core.ui_state(false, false);
+        for (style, st, head) in [
+            (PenStyle::Dotted, StrokeStyle::Dotted, LineEnd::None),
+            (PenStyle::Arrow, StrokeStyle::Solid, LineEnd::Arrow),
+            (PenStyle::Solid, StrokeStyle::Solid, LineEnd::None),
+        ] {
+            core.dispatch(Event::Run(Action::PenStyle(style)), &state);
+            for slot in PEN_SLOTS {
+                let d = core.defaults_for_slot(slot);
+                assert_eq!((d.stroke_style, d.end_head), (st, head), "{slot} {style:?}");
+            }
+        }
+        for width in PenWidth::ALL {
+            core.dispatch(Event::Run(Action::PenWidth(width)), &state);
+            assert_eq!(core.pen_width(), width.stroke_width());
+            for slot in PEN_SLOTS {
+                assert_eq!(core.defaults_for_slot(slot).stroke_width, width.stroke_width(), "{slot}");
+            }
+            assert!(LINE_WIDTH_PRESETS.contains(&width.stroke_width()));
+        }
     }
 }

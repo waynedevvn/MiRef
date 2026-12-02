@@ -7,24 +7,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_BOARD_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Resolve the outermost ancestor group ID for `group_id` (missing entry = top-level group).
+///
+/// A merged parent cycle loses the parent edge of its lowest group ID, so every group in or leading into the cycle
+/// resolves to that ID. Painting (`group_fill::layout_parents`) uses the same rule.
 pub(crate) fn outermost_group_id<'a>(groups: &'a BTreeMap<String, Group>, group_id: &'a str) -> &'a str {
-    let Some(first) = groups.get(group_id).and_then(|g| g.parent.as_deref()) else {
-        return group_id;
-    };
-    if first == group_id {
-        return group_id;
-    }
-    let Some(second) = groups.get(first).and_then(|g| g.parent.as_deref()) else {
-        return first;
-    };
-    if second == first || second == group_id {
-        return first;
-    }
-    let mut cur = second;
-    let mut seen = HashSet::from([group_id, first, second]);
+    let mut cur = group_id;
+    let mut path: Vec<&'a str> = Vec::new();
     while let Some(parent) = groups.get(cur).and_then(|g| g.parent.as_deref()) {
-        if !seen.insert(parent) {
-            break;
+        path.push(cur);
+        if let Some(at) = path.iter().position(|s| *s == parent) {
+            return path[at..].iter().copied().min().unwrap_or(parent);
         }
         cur = parent;
     }
@@ -79,6 +71,8 @@ pub struct Board {
     committed_index: HashMap<String, usize>,
     groups: BTreeMap<String, Group>,
     preview: BTreeMap<String, Node>,
+    /// Locally created text draft being edited before first commit; survives `clear_preview` and `import_batch`.
+    draft: Option<Node>,
     can_undo: bool,
     can_redo: bool,
     seed: u64,
@@ -87,6 +81,8 @@ pub struct Board {
     rev: u64,
     commit_rev: u64,
     preview_rev: u64,
+    /// Group records changed since the last [`Board::take_groups_changed`] (a fill-only edit has no item change).
+    groups_changed: bool,
 }
 
 fn index_by_id(items: &[Node]) -> HashMap<String, usize> {
@@ -115,6 +111,7 @@ impl Board {
             committed_index,
             groups: view.groups,
             preview: BTreeMap::new(),
+            draft: None,
             can_undo: view.undo,
             can_redo: view.redo,
             seed,
@@ -123,6 +120,7 @@ impl Board {
             rev: 0,
             commit_rev: 0,
             preview_rev: 0,
+            groups_changed: false,
         })
     }
 
@@ -144,6 +142,7 @@ impl Board {
             committed_index,
             groups: view.groups,
             preview: BTreeMap::new(),
+            draft: None,
             can_undo: view.undo,
             can_redo: view.redo,
             seed,
@@ -152,6 +151,7 @@ impl Board {
             rev: 0,
             commit_rev: 0,
             preview_rev: 0,
+            groups_changed: false,
         })
     }
 
@@ -173,6 +173,11 @@ impl Board {
     /// Return the board-level comment thread (encoded like item comments).
     pub fn comment(&self) -> &str {
         &self.comment
+    }
+
+    /// Whether group records (name, parent or fill) changed since the last call; clears the flag.
+    pub(crate) fn take_groups_changed(&mut self) -> bool {
+        std::mem::take(&mut self.groups_changed)
     }
 
     /// Return the board's group hierarchy map (group ID -> name and optional parent).
@@ -207,7 +212,7 @@ impl Board {
     }
 
     /// Return items in stable z then ID order, with previews replacing committed nodes
-    /// and any transient preview-only nodes (e.g. live draw/connector strokes) appended.
+    /// and any transient preview-only or edit-session draft nodes appended.
     pub fn items(&self) -> Vec<&Node> {
         let mut out: Vec<&Node> = self
             .committed
@@ -219,17 +224,24 @@ impl Board {
                 out.push(node);
             }
         }
+        if let Some(draft) = &self.draft
+            && !self.committed_index.contains_key(&draft.id)
+            && !self.preview.contains_key(&draft.id)
+        {
+            out.push(draft);
+        }
         out
     }
 
-    /// Return an item by ID, preferring its preview value.
+    /// Return an item by ID, preferring its preview or edit-session draft value.
     pub fn get(&self, id: &str) -> Option<&Node> {
         self.preview
             .get(id)
+            .or_else(|| self.draft.as_ref().filter(|d| d.id == id))
             .or_else(|| self.committed_index.get(id).and_then(|&i| self.committed.get(i)))
     }
 
-    /// Look up an item ignoring transient previews.
+    /// Look up an item ignoring transient previews and edit-session drafts.
     pub fn committed(&self, id: &str) -> Option<&Node> {
         self.committed_index.get(id).and_then(|&i| self.committed.get(i))
     }
@@ -243,7 +255,7 @@ impl Board {
             .unwrap_or(0.)
     }
 
-    /// Return the stable item index for an ID, including transient preview-only nodes.
+    /// Return the stable item index for an ID, including transient preview-only and draft nodes.
     pub fn index_of(&self, id: &str) -> Option<usize> {
         if let Some(&pos) = self.committed_index.get(id) {
             return Some(pos);
@@ -257,7 +269,34 @@ impl Board {
                 extra += 1;
             }
         }
+        if let Some(draft) = &self.draft
+            && !self.committed_index.contains_key(&draft.id)
+            && !self.preview.contains_key(&draft.id)
+            && draft.id == id
+        {
+            return Some(self.committed.len() + extra);
+        }
         None
+    }
+
+    /// Return the active local edit-session text draft, if any.
+    pub(crate) fn draft(&self) -> Option<&Node> {
+        self.draft.as_ref()
+    }
+
+    /// Store or update the local edit-session text draft without touching history, previews, or sync.
+    pub(crate) fn set_draft(&mut self, node: Node) {
+        self.draft = Some(node);
+        self.rev = self.rev.wrapping_add(1);
+    }
+
+    /// Remove and return the local edit-session text draft, if any.
+    pub(crate) fn take_draft(&mut self) -> Option<Node> {
+        let taken = self.draft.take();
+        if taken.is_some() {
+            self.rev = self.rev.wrapping_add(1);
+        }
+        taken
     }
 
     /// Generate a unique board-local item ID.
@@ -321,6 +360,7 @@ impl Board {
         if let Some(view) = delta.board {
             let old = std::mem::replace(&mut self.committed, view.items);
             self.rebuild_index();
+            self.groups_changed |= self.groups != view.groups;
             self.groups = view.groups;
             self.title = view.title;
             self.comment = view.comment;
@@ -336,15 +376,18 @@ impl Board {
                 .filter(|item| !self.committed_index.contains_key(&item.id))
                 .map(|item| item.id.clone())
                 .collect();
+            if self.draft.as_ref().is_some_and(|d| self.committed_index.contains_key(&d.id)) {
+                self.draft = None;
+            }
             return Ok(Change { changed, deleted });
         }
         self.title = delta.title;
         self.comment = delta.comment;
         for id in &delta.deleted_groups {
-            self.groups.remove(id);
+            self.groups_changed |= self.groups.remove(id).is_some();
         }
         for (id, group) in delta.groups {
-            self.groups.insert(id, group);
+            self.groups_changed |= self.groups.insert(id, group.clone()).as_ref() != Some(&group);
         }
         if !delta.deleted.is_empty() {
             self.committed.retain(|item| !delta.deleted.contains(&item.id));
@@ -363,6 +406,9 @@ impl Board {
         }
         self.committed.sort_by(|a, b| a.z.total_cmp(&b.z).then(a.id.cmp(&b.id)));
         self.rebuild_index();
+        if self.draft.as_ref().is_some_and(|d| self.committed_index.contains_key(&d.id)) {
+            self.draft = None;
+        }
         Ok(Change { changed, deleted: delta.deleted })
     }
 
@@ -413,6 +459,7 @@ impl Board {
             .map(|item| item.id.clone()).collect();
         self.committed = view.items;
         self.committed_index = next_index;
+        self.groups_changed |= self.groups != view.groups;
         self.groups = view.groups;
         self.title = view.title;
         self.comment = view.comment;
@@ -522,23 +569,25 @@ mod tests {
     #[test]
     fn outermost_group_id_handles_nesting_and_cycles() {
         let mut groups = BTreeMap::new();
-        groups.insert("root".into(), Group { name: "Root".into(), parent: None });
-        groups.insert("mid".into(), Group { name: "Mid".into(), parent: Some("root".into()) });
-        groups.insert("leaf".into(), Group { name: "Leaf".into(), parent: Some("mid".into()) });
-        groups.insert("self".into(), Group { name: "Self".into(), parent: Some("self".into()) });
-        groups.insert("c1".into(), Group { name: "C1".into(), parent: Some("c2".into()) });
-        groups.insert("c2".into(), Group { name: "C2".into(), parent: Some("c1".into()) });
-        groups.insert("t1".into(), Group { name: "T1".into(), parent: Some("t2".into()) });
-        groups.insert("t2".into(), Group { name: "T2".into(), parent: Some("t3".into()) });
-        groups.insert("t3".into(), Group { name: "T3".into(), parent: Some("t1".into()) });
+        groups.insert("root".into(), Group { name: "Root".into(), parent: None, fill: None });
+        groups.insert("mid".into(), Group { name: "Mid".into(), parent: Some("root".into()), fill: None });
+        groups.insert("leaf".into(), Group { name: "Leaf".into(), parent: Some("mid".into()), fill: None });
+        groups.insert("self".into(), Group { name: "Self".into(), parent: Some("self".into()), fill: None });
+        groups.insert("c1".into(), Group { name: "C1".into(), parent: Some("c2".into()), fill: None });
+        groups.insert("c2".into(), Group { name: "C2".into(), parent: Some("c1".into()), fill: None });
+        groups.insert("t1".into(), Group { name: "T1".into(), parent: Some("t2".into()), fill: None });
+        groups.insert("t2".into(), Group { name: "T2".into(), parent: Some("t3".into()), fill: None });
+        groups.insert("t3".into(), Group { name: "T3".into(), parent: Some("t1".into()), fill: None });
 
         assert_eq!(outermost_group_id(&groups, "missing"), "missing");
         assert_eq!(outermost_group_id(&groups, "root"), "root");
         assert_eq!(outermost_group_id(&groups, "mid"), "root");
         assert_eq!(outermost_group_id(&groups, "leaf"), "root");
         assert_eq!(outermost_group_id(&groups, "self"), "self");
-        assert_eq!(outermost_group_id(&groups, "c1"), "c2");
-        assert_eq!(outermost_group_id(&groups, "t1"), "t3");
+        assert_eq!(outermost_group_id(&groups, "c1"), "c1");
+        assert_eq!(outermost_group_id(&groups, "c2"), "c1");
+        assert_eq!(outermost_group_id(&groups, "t1"), "t1");
+        assert_eq!(outermost_group_id(&groups, "t3"), "t1");
     }
 
     #[test]

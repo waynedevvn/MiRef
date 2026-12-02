@@ -21,8 +21,9 @@
           "id": "sel:color:text:trigger",
           "widget": {
             "type": "swatchButton",
-            "label": "Text colour",
+            "label": "Text color",
             "swatch": "#241e12",
+            "style": "text",
             "selected": false,
             "disabled": false
           },
@@ -185,8 +186,9 @@
           "id": "sel:color:box:trigger",
           "widget": {
             "type": "swatchButton",
-            "label": "Box fill",
+            "label": "Background",
             "swatch": "#ebd89c",
+            "style": "fill",
             "selected": false,
             "disabled": false
           },
@@ -348,7 +350,89 @@
         "label": "Font size",
         "value": "12",
         "canDecrease": true,
-        "canIncrease": true
+        "canIncrease": true,
+        "options": [
+          {
+            "value": "8",
+            "label": "8",
+            "icon": null
+          },
+          {
+            "value": "10",
+            "label": "10",
+            "icon": null
+          },
+          {
+            "value": "12",
+            "label": "12",
+            "icon": null
+          },
+          {
+            "value": "14",
+            "label": "14",
+            "icon": null
+          },
+          {
+            "value": "16",
+            "label": "16",
+            "icon": null
+          },
+          {
+            "value": "18",
+            "label": "18",
+            "icon": null
+          },
+          {
+            "value": "20",
+            "label": "20",
+            "icon": null
+          },
+          {
+            "value": "24",
+            "label": "24",
+            "icon": null
+          },
+          {
+            "value": "28",
+            "label": "28",
+            "icon": null
+          },
+          {
+            "value": "32",
+            "label": "32",
+            "icon": null
+          },
+          {
+            "value": "36",
+            "label": "36",
+            "icon": null
+          },
+          {
+            "value": "48",
+            "label": "48",
+            "icon": null
+          },
+          {
+            "value": "64",
+            "label": "64",
+            "icon": null
+          },
+          {
+            "value": "72",
+            "label": "72",
+            "icon": null
+          },
+          {
+            "value": "96",
+            "label": "96",
+            "icon": null
+          },
+          {
+            "value": "128",
+            "label": "128",
+            "icon": null
+          }
+        ]
       },
       "children": []
     },

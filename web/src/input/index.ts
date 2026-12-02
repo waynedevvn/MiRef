@@ -87,6 +87,19 @@ export function attachInput(
     doc: options.doc,
   });
 
+  // The focus toggle animates the camera; reduced motion makes transitions immediate and settles any in-flight ease.
+  let stopMotionWatch = () => {};
+  if (typeof matchMedia === 'function' && typeof app.setReducedMotion === 'function') {
+    const mq = matchMedia('(prefers-reduced-motion: reduce)');
+    app.setReducedMotion(mq.matches);
+    const onMotion = (e: MediaQueryListEvent) => {
+      app.setReducedMotion?.(e.matches);
+      loop.wake();
+    };
+    mq.addEventListener?.('change', onMotion);
+    stopMotionWatch = () => mq.removeEventListener?.('change', onMotion);
+  }
+
   const drainAfterInput = (): boolean => {
     if (!options.afterInput) return false;
     const effects = app.takeEffects();
@@ -164,6 +177,7 @@ export function attachInput(
     },
     loop,
     destroy() {
+      stopMotionWatch();
       keyboard.destroy();
       wheel.destroy();
       pointer.destroy();

@@ -134,6 +134,14 @@ pub fn specs() -> &'static [Spec] {
             default: Default::Str(""),
         },
         Spec {
+            key: "appOpacity",
+            label: "",
+            group: "Internal",
+            scope: Scope::User,
+            kind: Kind::Int { min: theme::MIN_APP_OPACITY, max: 100 },
+            default: Default::Int(100),
+        },
+        Spec {
             key: "grid",
             label: tr_key("Canvas grid"),
             group: tr_key("Canvas"),
@@ -164,12 +172,12 @@ pub fn specs() -> &'static [Spec] {
             scope: Scope::User,
             kind: Kind::Choice(&[
                 ("miref", tr_key("MiRef: MMB or RMB drag pans")),
-                ("pureref", tr_key("PureRef: MMB or RMB drag pans, Alt+RMB drag zooms")),
+                ("pureref", tr_key("PureRef: MMB or Alt+LMB drag pans, RMB drag moves the window")),
                 ("blender", tr_key("Blender: MMB drag pans, Ctrl+MMB drag zooms")),
                 ("maya", tr_key("Maya: Alt+MMB drag pans, Alt+RMB drag zooms")),
                 ("photoshop", tr_key("Photoshop-like: MMB drag pans, Alt+MMB or Ctrl+RMB drag zooms")),
             ]),
-            default: Default::Str("miref"),
+            default: Default::Str(crate::nav::DEFAULT_PRESET),
         },
         Spec {
             key: "invertZoom",
@@ -227,6 +235,15 @@ pub fn specs() -> &'static [Spec] {
             kind: Kind::Shortcuts,
             default: Default::Shortcuts,
         },
+        // Last group background the user picked: "" never picked, "none" for No fill, else `#rrggbb[aa]`.
+        Spec {
+            key: "groupFill",
+            label: "",
+            group: "Internal",
+            scope: Scope::User,
+            kind: Kind::Text { max_len: 16 },
+            default: Default::Str(""),
+        },
         Spec {
             key: "tableStyles",
             label: "",
@@ -242,6 +259,14 @@ pub fn specs() -> &'static [Spec] {
             scope: Scope::User,
             kind: Kind::Text { max_len: 65_536 },
             default: Default::Str("{}"),
+        },
+        Spec {
+            key: "attachInkToImage",
+            label: "",
+            group: "Internal",
+            scope: Scope::User,
+            kind: Kind::Bool,
+            default: Default::Bool(true),
         },
         Spec {
             key: "overlayOpacity",
@@ -298,6 +323,14 @@ pub fn specs() -> &'static [Spec] {
             scope: Scope::User,
             kind: Kind::Bool,
             default: Default::Bool(true),
+        },
+        Spec {
+            key: "normalizeFromFirst",
+            label: tr_key("Normalize from first"),
+            group: tr_key("Canvas"),
+            scope: Scope::User,
+            kind: Kind::Bool,
+            default: Default::Bool(false),
         },
         Spec {
             key: "canvasFlipX",
@@ -359,6 +392,30 @@ pub fn specs() -> &'static [Spec] {
             key: "minimap",
             label: tr_key("Show minimap"),
             group: tr_key("View"),
+            scope: Scope::User,
+            kind: Kind::Bool,
+            default: Default::Bool(false),
+        },
+        Spec {
+            key: "pinToolbars",
+            label: tr_key("Pin toolbars"),
+            group: tr_key("Canvas"),
+            scope: Scope::User,
+            kind: Kind::Bool,
+            default: Default::Bool(false),
+        },
+        Spec {
+            key: "dragIntoGroups",
+            label: tr_key("Add items dropped into a group"),
+            group: tr_key("Canvas"),
+            scope: Scope::User,
+            kind: Kind::Bool,
+            default: Default::Bool(true),
+        },
+        Spec {
+            key: "dragOutOfGroups",
+            label: tr_key("Remove items dragged out of a group"),
+            group: tr_key("Canvas"),
             scope: Scope::User,
             kind: Kind::Bool,
             default: Default::Bool(false),
@@ -519,6 +576,9 @@ impl std::fmt::Display for SettingError {
 
 impl std::error::Error for SettingError {}
 
+/// Hidden marker (not a schema key) saved once the old "miref" navigation default moved to "pureref".
+const NAV_MIGRATED: &str = "navPresetMigrated";
+
 /// Current validated settings, including all defaults.
 pub struct Settings {
     values: BTreeMap<String, Value>,
@@ -545,7 +605,9 @@ impl Settings {
                 Default::TableStyles => Value::TableStyles(Vec::new()),
             };
             (spec.key.into(), value)
-        }).collect();
+        }).collect::<BTreeMap<String, Value>>();
+        let mut values = values;
+        values.insert(NAV_MIGRATED.into(), Value::Bool(true));
         Self {
             values,
             ui_section: None,
@@ -661,8 +723,13 @@ impl Settings {
     pub fn from_json(text: &str) -> Self {
         let mut settings = Self::new();
         let mut has_view_filter = false;
+        let mut nav_migrated = false;
         if let Ok(serde_json::Value::Object(values)) = serde_json::from_str(text) {
             for (key, raw) in values {
+                if key == NAV_MIGRATED {
+                    nav_migrated = true;
+                    continue;
+                }
                 if key == "shortcuts" {
                     if let Ok(report) = crate::keys::import_json_value(&raw) {
                         let _ = settings.set("shortcuts", Value::Shortcuts(report.overrides));
@@ -694,6 +761,16 @@ impl Settings {
                     }
                 }
             }
+        }
+        // One-time move off the old default "miref" preset (no Option-drag pan) to PureRef controls. The marker
+        // is written with every save, so a user who picks "miref" again afterwards keeps it.
+        if !nav_migrated && settings.get("navPreset") == Some(&Value::Text("miref".into())) {
+            let _ = settings.set("navPreset", Value::Text(crate::nav::DEFAULT_PRESET.into()));
+        }
+        // The dark default canvas moved from warm #171513 to PureRef's #181818: only a stored copy of the old
+        // default goes back to "theme default"; any other colour the user chose stays.
+        if matches!(settings.get("canvasBackground"), Some(Value::Text(v)) if v.eq_ignore_ascii_case(crate::theme::OLD_VOID_DARK_HEX)) {
+            let _ = settings.set("canvasBackground", Value::Text(String::new()));
         }
         // Keep legacy `canvasGray` and `viewFilter` consistent across restarts.
         if !has_view_filter && settings.get("canvasGray") == Some(&Value::Bool(true)) {
@@ -835,6 +912,16 @@ mod tests {
     use crate::Store;
 
     #[test]
+    fn old_default_canvas_background_migrates_but_custom_colours_stay() {
+        let old = Settings::from_json(r##"{"canvasBackground":"#171513"}"##);
+        assert_eq!(old.get("canvasBackground"), Some(&Value::Text("".into())));
+        let custom = Settings::from_json(r##"{"canvasBackground":"#123456"}"##);
+        assert_eq!(custom.get("canvasBackground"), Some(&Value::Text("#123456".into())));
+        assert_eq!(crate::theme::VOID_DARK, 0x1818_18ff, "PureRef canvas #181818");
+        assert_eq!(crate::theme::SHEET_DARK, 0x1d1d_1dff, "PureRef Canvas region #1d1d1d");
+    }
+
+    #[test]
     fn defaults_match_studio() {
         let settings = Settings::new();
         assert_eq!(settings.get("canvasBackground"), Some(&Value::Text("".into())));
@@ -850,6 +937,19 @@ mod tests {
         assert_eq!(settings.get("sharpText"), Some(&Value::Bool(true)));
         assert_eq!(settings.get("displayName"), Some(&Value::Text("Me".into())));
         assert_eq!(settings.get("userColor"), Some(&Value::Text("#2458d3".into())));
+        assert_eq!(settings.get("appOpacity"), Some(&Value::Int(100)));
+    }
+
+    #[test]
+    fn application_opacity_defaults_to_opaque_and_clamps_to_the_safe_range() {
+        let mut settings = Settings::new();
+        assert_eq!(settings.set("appOpacity", Value::Int(40)), Ok(()));
+        assert_eq!(settings.get("appOpacity"), Some(&Value::Int(40)));
+        assert_eq!(settings.set("appOpacity", Value::Int(1)), Ok(()));
+        assert_eq!(settings.get("appOpacity"), Some(&Value::Int(theme::MIN_APP_OPACITY)));
+        assert_eq!(settings.set("appOpacity", Value::Int(250)), Ok(()));
+        assert_eq!(settings.get("appOpacity"), Some(&Value::Int(100)));
+        assert_eq!(settings.set("appOpacity", Value::Text("80".into())), Err(SettingError::WrongType));
     }
 
     #[test]
@@ -882,6 +982,21 @@ mod tests {
         assert_eq!(damaged.get("snap"), Some(&Value::Bool(true)));
         assert_eq!(damaged.get("grid"), Some(&Value::Text("dots".into())));
         assert_eq!(damaged.get("displayName"), Some(&Value::Text("Me".into())));
+    }
+
+    #[test]
+    fn old_miref_nav_default_moves_to_pureref_once() {
+        let nav = |s: &Settings| s.get("navPreset").cloned();
+        let text = |v: &str| Some(Value::Text(v.into()));
+        // A file from before the migration keeps the old default: it moves to PureRef (Option-drag pans).
+        let migrated = Settings::from_json(r#"{"navPreset":"miref","snap":true}"#);
+        assert_eq!(nav(&migrated), text("pureref"));
+        assert_eq!(nav(&Settings::from_json(r#"{"navPreset":"maya"}"#)), text("maya"));
+        // Picking "miref" afterwards (from a migrated file or a fresh install) survives a restart.
+        for mut s in [migrated, Settings::new()] {
+            s.set("navPreset", Value::Text("miref".into())).unwrap();
+            assert_eq!(nav(&Settings::from_json(&s.to_json())), text("miref"));
+        }
     }
 
     #[test]

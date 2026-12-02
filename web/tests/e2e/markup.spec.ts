@@ -187,7 +187,7 @@ function along(poly: Pt[], per = 8): Pt[] {
   return out;
 }
 
-async function pickDraw(page: Page, mode: 'pen' | 'sketch' | 'highlighter'): Promise<void> {
+async function pickDraw(page: Page, mode: 'pen' | 'sketch' | 'highlighter' | 'eraser'): Promise<void> {
   await node(page, 'dock:draw:trigger').click();
   await node(page, `dock:draw:${mode}`).click();
   await expect(node(page, `dock:draw:${mode}`)).toHaveCount(0); // the menu closed after the pick
@@ -199,9 +199,9 @@ async function emptySpot(page: Page): Promise<Pt> {
   return { x: c.x + c.width * 0.62, y: c.y + c.height * 0.2 };
 }
 
-/** Zoom to 100 % (key `1`) and wait for the zoom pill. */
+/** Zoom to 100 % (⌘0 / Ctrl+0, PureRef's Reset camera zoom) and wait for the zoom pill. */
 async function actualSize(page: Page): Promise<void> {
-  await page.keyboard.press('1');
+  await page.keyboard.press('ControlOrMeta+0');
   await expect(page.getByText('100%', { exact: true }).first()).toBeVisible();
   await frames(page);
 }
@@ -259,7 +259,8 @@ test('draw: pen with pressure, highlighter and sketch each add one item and undo
     const slab = (f0: number, f1: number) => polys.reduce((s, v) => s + area(clip(v, lo + span * f0, lo + span * f1)), 0);
     return [slab(0, 1 / 3), slab(2 / 3, 1)];
   });
-  expect(last / first, 'pen pressure widens the ribbon').toBeGreaterThan(1.4);
+  // ink v1: the default Fine liner has thinning 0.25 (plan §2.4), so the last third is ~1.3× the first, not ~2×.
+  expect(last / first, 'pen pressure widens the ribbon').toBeGreaterThan(1.2);
   await shot(page, 'draw-pen');
   await undo(page);
   await expect.poll(async () => (await newItems(editHost, before)).length, { message: 'one undo removes the stroke' }).toBe(0);
@@ -400,6 +401,7 @@ test('crop: ellipse and lasso shapes, Reset crop, one undo per commit', async ({
   const t = (await imageRects(page)).reduce((a, b) => (b.w * b.h > a.w * a.h ? b : a));
   await page.mouse.click(t.x + t.w / 2, t.y + t.h / 2);
   await expect.poll(() => selection(page)).not.toBeNull();
+  await node(page, 'sel:more:trigger').click();
   await node(page, 'sel:crop').click();
   const pills = node(page, 'sel:crop-shape');
   await expect(pills).toBeVisible();
@@ -696,14 +698,14 @@ test('connector: empty start/end creates nothing, endpoints clip to shape outlin
 
 // ---------------------------------------------------------------- Beta 27: steady floating bars + grip drag
 
-test('floating bars: the tool bar keeps its width across Pen/Sketch/Highlighter; the selection grip moves the bar and nothing on the canvas', async ({ page, editHost, baseURL }) => {
+test('floating bars: the tool bar keeps its width across Pen/Sketch/Highlighter/Eraser; the selection grip moves the bar and nothing on the canvas', async ({ page, editHost, baseURL }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await openLive(page, editHost.link, baseURL!);
   const bar = page.locator('[data-panel="selection"]').first();
   await pickDraw(page, 'pen');
   await expect(bar).toBeVisible();
   const widths: number[] = [];
-  for (const mode of ['pen', 'sketch', 'highlighter'] as const) {
+  for (const mode of ['pen', 'sketch', 'highlighter', 'eraser'] as const) {
     if (mode !== 'pen') await pickDraw(page, mode);
     await frames(page);
     widths.push(Math.round((await bar.boundingBox())!.width));
@@ -745,4 +747,166 @@ test('floating bars: the tool bar keeps its width across Pen/Sketch/Highlighter;
   const b2 = (await bar.boundingBox())!;
   expect(b2.x).toBeGreaterThanOrEqual(-1);
   expect(b2.y).toBeGreaterThanOrEqual(-1);
+});
+
+/** Every ribbon polygon in the scene as flat [x,y,…] arrays, keyed by node id (draws of op 3 with geometry tag 3 or 5). */
+async function ribbons(page: Page): Promise<Record<string, number[][]>> {
+  return page.evaluate(() => {
+    const out: Record<string, number[][]> = {};
+    for (const [id, n] of window.__miref!.viewer!.player.scene.nodes.entries()) {
+      const c = n.content as { op?: number; draws?: { geometry: { tag: number; paths?: { points: Record<string, number> }[] } }[] } | null;
+      if (c?.op !== 3) continue;
+      const polys: number[][] = [];
+      for (const d of c.draws ?? []) {
+        if (d.geometry.tag !== 3 && d.geometry.tag !== 5) continue;
+        for (const p of d.geometry.paths ?? []) polys.push(Object.values(p.points));
+      }
+      if (polys.length) out[String(id)] = polys;
+    }
+    return out;
+  });
+}
+
+test('draw: a Pen zig-zag + loop keeps the same shape from the last move to the commit and ends at the pointer', async ({ page, editHost, baseURL }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openLive(page, editHost.link, baseURL!);
+  await expect(node(page, 'dock:draw:trigger')).toBeVisible();
+  await actualSize(page); // 100 %: one screen pixel is one world unit
+  const o = await emptySpot(page);
+  await pickDraw(page, 'pen');
+  const known = new Set(Object.keys(await ribbons(page)));
+  const fresh = async () => Object.entries(await ribbons(page)).filter(([id]) => !known.has(id));
+
+  // Zig-zag, then a loop, one mouse move per ~3 px.
+  const route: Pt[] = [];
+  for (let i = 0; i < 24; i++) route.push({ x: o.x + i * 4, y: o.y + 30 + (i % 2 ? 28 : -28) });
+  for (let i = 0; i <= 40; i++) {
+    const a = (i / 40) * Math.PI * 2;
+    route.push({ x: o.x + 100 + Math.sin(a) * 30 + i * 1.5, y: o.y + 30 + 30 - Math.cos(a) * 30 });
+  }
+  await page.mouse.move(route[0].x, route[0].y);
+  await page.mouse.down();
+  for (const p of route.slice(1)) await page.mouse.move(p.x, p.y);
+  await frames(page);
+  const live = await fresh();
+  expect(live.length, 'one preview node while drawing').toBe(1);
+  const before = await hostItems(editHost);
+  await page.mouse.up();
+  await expect.poll(async () => (await hostItems(editHost)).filter((i) => i.kind === 'path').length).toBeGreaterThan(before.filter((i) => i.kind === 'path').length);
+  await frames(page, 4);
+  const done = await fresh();
+  expect(done.length, 'one committed ribbon node').toBe(1);
+
+  const flat = (r: [string, number[][]][]) => r[0][1].flat();
+  const a = flat(live), b = flat(done);
+  expect(b.length, 'same number of ribbon vertices').toBe(a.length);
+  const worst = Math.max(...a.map((v, i) => Math.abs(v - b[i])));
+  expect(worst, 'every ribbon vertex stays put on release (world units)').toBeLessThan(0.75);
+
+  // The stroke ends where the pointer was released: the committed ribbon reaches the last pointer x (plus half the width) and no further.
+  const xs = b.filter((_, i) => i % 2 === 0);
+  const span = Math.max(...xs) - Math.min(...xs);
+  const expected = Math.max(...route.map((p) => p.x)) - Math.min(...route.map((p) => p.x));
+  expect(span, 'ribbon spans the pointer path').toBeGreaterThan(expected - 1);
+  expect(span, 'and overshoots by at most the pen width').toBeLessThan(expected + 14);
+});
+
+// ink v1 (docs/plans/2026-12-01-ink-v1.md §2.8): release parity, the stroke eraser and attach-to-image, through the real page.
+
+/** Pixels that differ by more than `tol` in any channel between two PNG screenshots. */
+async function changedPixels(page: Page, a: Buffer, b: Buffer, tol = 24): Promise<number> {
+  return page.evaluate(async ({ a, b, tol }) => {
+    const decode = async (b64: string) => {
+      const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+      const c = new OffscreenCanvas(bmp.width, bmp.height);
+      const ctx = c.getContext('2d')!;
+      ctx.drawImage(bmp, 0, 0);
+      return ctx.getImageData(0, 0, bmp.width, bmp.height);
+    };
+    const [x, y] = [await decode(a), await decode(b)];
+    if (x.width !== y.width || x.height !== y.height) return Number.MAX_SAFE_INTEGER;
+    let n = 0;
+    for (let i = 0; i < x.data.length; i += 4) {
+      if (Math.max(Math.abs(x.data[i] - y.data[i]), Math.abs(x.data[i + 1] - y.data[i + 1]), Math.abs(x.data[i + 2] - y.data[i + 2])) > tol) n++;
+    }
+    return n;
+  }, { a: a.toString('base64'), b: b.toString('base64'), tol });
+}
+
+const mouseStroke = async (page: Page, route: Pt[], release = true): Promise<void> => {
+  await page.mouse.move(route[0].x, route[0].y);
+  await page.mouse.down();
+  for (const p of route.slice(1)) await page.mouse.move(p.x, p.y);
+  if (release) await page.mouse.up();
+};
+const pathCount = async (host: Host) => (await hostItems(host)).filter((i) => i.kind === 'path').length;
+const swirl = (o: Pt): Pt[] => Array.from({ length: 36 }, (_, i) => ({ x: o.x + i * 4, y: o.y + 40 + Math.sin(i / 3) * 24 }));
+
+test('ink: a Pen stroke looks the same just before and just after release', async ({ page, editHost, baseURL }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openLive(page, editHost.link, baseURL!);
+  await expect(node(page, 'dock:draw:trigger')).toBeVisible();
+  await actualSize(page);
+  const o = await emptySpot(page);
+  await pickDraw(page, 'pen');
+  const count = await pathCount(editHost);
+  await mouseStroke(page, swirl(o), false);
+  await frames(page, 3);
+  // Only the stroke's area: the rest of the canvas (zoom pill, toasts) changes for reasons that are not ink.
+  const route = swirl(o);
+  const clip = { x: o.x - 30, y: o.y - 10, width: 4 * route.length + 60, height: 100 };
+  const beforeRelease = await page.screenshot({ clip });
+  await page.mouse.up();
+  await expect.poll(() => pathCount(editHost)).toBe(count + 1);
+  await frames(page, 4);
+  const afterRelease = await page.screenshot({ clip });
+  expect(await changedPixels(page, beforeRelease, afterRelease), 'visible pixels that changed on release').toBeLessThanOrEqual(12);
+});
+
+test('ink: the Eraser deletes a Pen stroke in one undo step', async ({ page, editHost, baseURL }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openLive(page, editHost.link, baseURL!);
+  await expect(node(page, 'dock:draw:trigger')).toBeVisible();
+  await actualSize(page);
+  const o = await emptySpot(page);
+  const count = await pathCount(editHost);
+  await pickDraw(page, 'pen');
+  const route = swirl(o);
+  await mouseStroke(page, route);
+  await expect.poll(() => pathCount(editHost)).toBe(count + 1);
+  await pickDraw(page, 'eraser');
+  await mouseStroke(page, [{ x: route[10].x, y: o.y - 20 }, route[10], { x: route[10].x, y: o.y + 100 }]);
+  await expect.poll(() => pathCount(editHost), { message: 'the erased stroke is gone' }).toBe(count);
+  await undo(page);
+  await expect.poll(() => pathCount(editHost), { message: 'one undo brings it back' }).toBe(count + 1);
+});
+
+test('ink: a stroke drawn on an image moves with the image', async ({ page, editHost, baseURL }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openLive(page, editHost.link, baseURL!);
+  await expect(node(page, 'dock:draw:trigger')).toBeVisible();
+  await expect.poll(async () => (await imageRects(page)).length, { timeout: 30000 }).toBeGreaterThan(0);
+  const t = (await imageRects(page)).reduce((a, b) => (b.w * b.h > a.w * a.h ? b : a));
+  const start = { x: t.x + t.w * 0.25, y: t.y + t.h * 0.3 };
+  const before = await hostItems(editHost);
+  await pickDraw(page, 'pen');
+  await mouseStroke(page, Array.from({ length: 20 }, (_, i) => ({ x: start.x + i * 3, y: start.y + Math.sin(i / 3) * 10 })));
+  await expect.poll(async () => (await newItems(editHost, before)).map((i) => i.kind)).toEqual(['path']);
+  const imageId = before.filter((i) => i.kind === 'image').reduce((a, b) => (b.width * b.height > a.width * a.height ? b : a)).id;
+  const pos = async () => {
+    const items = await hostItems(editHost);
+    const stroke = items.find((i) => i.kind === 'path' && !before.some((b) => b.id === i.id))!;
+    const image = items.find((i) => i.id === imageId)!;
+    return { sx: stroke.x, sy: stroke.y, ix: image.x, iy: image.y };
+  };
+  const p0 = await pos();
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('v');
+  const grab = { x: t.x + t.w * 0.8, y: t.y + t.h * 0.8 };
+  await mouseStroke(page, [grab, { x: grab.x + 20, y: grab.y + 15 }, { x: grab.x + 60, y: grab.y + 40 }]);
+  await expect.poll(async () => Math.abs((await pos()).ix - p0.ix), { message: 'the image moved' }).toBeGreaterThan(10);
+  const p1 = await pos();
+  expect(p1.sx - p0.sx, 'the stroke moved by the same x').toBeCloseTo(p1.ix - p0.ix, 0);
+  expect(p1.sy - p0.sy, 'and the same y').toBeCloseTo(p1.iy - p0.iy, 0);
 });

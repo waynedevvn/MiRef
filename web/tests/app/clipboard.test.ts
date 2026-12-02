@@ -1,6 +1,10 @@
 // The rich clipboard write path: one ClipboardItem with text and PNG, with a text-only fallback.
 import { describe, expect, it } from 'vitest';
-import { writeRichClipboard, type ClipboardItemClass } from '../../src/app/clipboard';
+import type { ImageOutput } from '../../src/api';
+import {
+  copyOutput, downloadOutputs, writeRichClipboard, type ClipboardItemClass, type OutputSources,
+} from '../../src/app/clipboard';
+import { editRgba, IDENTITY_EDIT } from '../../src/canvas/edit-output';
 
 const payload = 'miref-items:v2:{"items":[]}';
 const png = new Uint8Array([137, 80, 78, 71, 1, 2, 3]);
@@ -69,5 +73,137 @@ describe('writeRichClipboard', () => {
     expect(await writeRichClipboard(payload, rendered, { clipboard: c.clipboard, ClipboardItem: c.Item })).toBe('rich');
     expect(Object.keys(c.entries[0])).toEqual(['text/plain', 'image/png']);
     expect(c.entries[0]['image/png']).toBe(rendered);
+  });
+});
+
+// ---- Per-image outputs (`imageOutputs`) ----
+
+const webp = new Uint8Array([82, 73, 70, 70, 9, 9]);
+const item = (over: Partial<ImageOutput> = {}): ImageOutput =>
+  ({ board: 'b1', hash: 'h1', mime: 'image/webp', name: 'cat.webp', edit: null, ...over });
+
+/** Promise-aware ClipboardItem recorder with a `supports` list. */
+function promiseHarness(supported: string[] = []) {
+  const entries: Record<string, Blob | Promise<Blob>>[] = [];
+  class Item {
+    static supports(type: string) { return supported.includes(type); }
+    constructor(items: Record<string, Blob | Promise<Blob>>) { entries.push(items); }
+  }
+  const texts: string[] = [];
+  // Like a browser: the write settles with its promise entries and fails when one rejects.
+  const clipboard = {
+    writeText: async (t: string) => { texts.push(t); },
+    write: async () => { await Promise.all(Object.values(entries.at(-1) ?? {})); },
+  };
+  return { entries, texts, deps: { clipboard, ClipboardItem: Item as unknown as ClipboardItemClass } };
+}
+
+/** Output sources over an in-memory store; records what was read, edited and downloaded. */
+function sources(stored: Record<string, Uint8Array>, local = true) {
+  const log: string[] = [];
+  const failures: string[] = [];
+  const src: OutputSources = {
+    has: () => local,
+    read: async (_board, hash, mime) => {
+      log.push(`read:${hash}`);
+      const bytes = stored[hash];
+      if (!bytes) throw new Error('timeout');
+      return new Blob([bytes as Uint8Array<ArrayBuffer>], { type: mime });
+    },
+    edit: async (_source, it) => { log.push(`edit:${it.hash}`); return new Blob(['edited'], { type: 'image/png' }); },
+    toPng: async () => { log.push('toPng'); return new Blob(['compat'], { type: 'image/png' }); },
+    render: async () => { log.push('render'); return new Blob(['render'], { type: 'image/png' }); },
+    download: (name) => { log.push(`download:${name}`); },
+    failed: (n, total) => { failures.push(total === undefined ? String(n) : `${n}/${total}`); },
+    copiedAsPng: () => { log.push('copiedAsPng'); },
+  };
+  return { src, log, failures };
+}
+
+describe('copyOutput', () => {
+  it('puts the exact original next to a PNG rendition only when ClipboardItem.supports accepts its type', async () => {
+    const yes = promiseHarness(['web image/webp']);
+    const s = sources({ h1: webp });
+    expect(await copyOutput(payload, item(), null, s.src, yes.deps)).toBe('rich');
+    expect(Object.keys(yes.entries[0])).toEqual(['text/plain', 'web image/webp', 'image/png']);
+    expect(new Uint8Array(await (await yes.entries[0]['web image/webp']).arrayBuffer())).toEqual(webp);
+    expect(await (await yes.entries[0]['image/png']).text()).toBe('compat');
+
+    expect(s.log).not.toContain('copiedAsPng'); // the exact type went along
+
+    // Without the original's type, "Copy image" writes the PNG rendition and says so.
+    const no = promiseHarness([]);
+    const t = sources({ h1: webp });
+    await copyOutput('', item(), null, t.src, no.deps);
+    expect(Object.keys(no.entries[0])).toEqual(['image/png']);
+    expect(t.log.at(-1)).toBe('copiedAsPng');
+  });
+
+  it('"Copy image" of an unreadable original fails instead of copying a screen render', async () => {
+    const c = promiseHarness();
+    const s = sources({});
+    const fallback = { rect: [0, 0, 10, 10] as [number, number, number, number], scale: 1, nodeIds: [1] };
+    expect(await copyOutput('', item(), fallback, s.src, c.deps)).toBe('none');
+    expect(s.log).not.toContain('render');
+    expect(s.failures).toEqual(['1']);
+  });
+
+  it('writes an edited image as its PNG only', async () => {
+    const c = promiseHarness(['image/webp']);
+    const s = sources({ h1: webp });
+    await copyOutput('', item({ edit: IDENTITY_EDIT, name: 'cat.png' }), null, s.src, c.deps);
+    expect(Object.keys(c.entries[0])).toEqual(['image/png']);
+    expect(await (await c.entries[0]['image/png']).text()).toBe('edited');
+    expect(s.log).toEqual(['read:h1', 'edit:h1']);
+  });
+
+  it('Cmd/Ctrl+C of an original that is not stored here writes the payload now, with the render, never fetching', async () => {
+    const c = promiseHarness();
+    const s = sources({}, false);
+    const fallback = { rect: [0, 0, 10, 10] as [number, number, number, number], scale: 1, nodeIds: [1] };
+    expect(await copyOutput(payload, item(), fallback, s.src, c.deps)).toBe('rich');
+    expect(Object.keys(c.entries[0])).toEqual(['text/plain', 'image/png']);
+    expect(await (await c.entries[0]['image/png']).text()).toBe('render');
+    expect(s.log).toEqual(['render']);
+  });
+});
+
+describe('downloadOutputs', () => {
+  it('downloads in order and reports the outputs whose original could not be read', async () => {
+    const s = sources({ a: webp, c: webp });
+    const batch = [item({ hash: 'a', name: 'a.webp' }), item({ hash: 'b', name: 'b.webp' }),
+      item({ hash: 'c', name: 'c.png', edit: IDENTITY_EDIT })];
+    expect(await downloadOutputs(batch, s.src)).toBe(1);
+    expect(s.log.filter((l) => l.startsWith('download'))).toEqual(['download:a.webp', 'download:c.png']);
+    expect(s.failures).toEqual(['1/3']); // once, after every blob was read
+  });
+});
+
+describe('editRgba', () => {
+  /** 4 x 2: left half red, right half blue. */
+  const surface = () => {
+    const data = new Uint8ClampedArray(4 * 2 * 4);
+    for (let i = 0; i < 8; i++) data.set(i % 4 < 2 ? [220, 40, 40, 255] : [40, 40, 220, 255], i * 4);
+    return { width: 4, height: 2, data };
+  };
+
+  it('crops at source resolution, flips, masks and grays like the desktop export', () => {
+    // Same case as the Rust `save_image_applies_crop_flip_mask_and_adjust`: the flipped right half starts blue.
+    const right = editRgba(surface(), { ...IDENTITY_EDIT, crop: [0.5, 0, 0.5, 1], flipX: true });
+    expect([right.width, right.height]).toEqual([2, 2]);
+    expect([...right.data.slice(0, 3)]).toEqual([40, 40, 220]);
+    const square = { width: 4, height: 4, data: new Uint8ClampedArray(64).fill(255) };
+    const oval = editRgba(square, { ...IDENTITY_EDIT, shape: 'ellipse' });
+    expect([oval.data[3], oval.data[(2 * 4 + 2) * 4 + 3]]).toEqual([0, 255]);
+    const gray = editRgba(surface(), { ...IDENTITY_EDIT, grayscale: true });
+    expect([...gray.data.slice(0, 3)]).toEqual([100, 100, 100]);
+  });
+
+  it('applies Adjust Color with the core transfer (+0.5 exposure doubles a dark value)', () => {
+    const data = new Uint8ClampedArray([64, 64, 64, 255]);
+    const adjust = { exposure: 0.5, contrast: 0, highlights: 0, shadows: 0, saturation: 0, temperature: 0, tint: 0,
+      sepia: 0, sharpness: 0 };
+    const out = editRgba({ width: 1, height: 1, data }, { ...IDENTITY_EDIT, adjust });
+    expect([...out.data]).toEqual([128, 128, 128, 255]);
   });
 });

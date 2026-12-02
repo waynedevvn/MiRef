@@ -176,6 +176,8 @@ pub enum Edit {
     SyncTableSize,
     /// Set the item name.
     Name(String),
+    /// Set or clear the item's source link (`Node::url`); a note uses it for "insert link".
+    Link(Option<String>),
     /// Set whether an item is free ratio.
     FreeRatio(bool),
     /// Set grayscale state.
@@ -311,7 +313,7 @@ pub fn is_compatible(item: &Node, edit: &Edit) -> bool {
             item.kind,
             Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse | Kind::Chip | Kind::Table
         ),
-        Edit::Name(_) | Edit::FreeRatio(_) | Edit::Grayscale(_) | Edit::Locked(_) => true,
+        Edit::Name(_) | Edit::Link(_) | Edit::FreeRatio(_) | Edit::Grayscale(_) | Edit::Locked(_) => true,
         Edit::ImageAdjust(_) => matches!(item.kind, Kind::Image | Kind::Gif | Kind::Video),
     }
 }
@@ -352,6 +354,7 @@ pub fn apply(item: &mut Node, edit: &Edit) {
                 sync_table_size(item);
             }
         }
+        Edit::Link(url) => item.url = url.clone(),
         Edit::FreeRatio(value) => item.free_ratio = *value,
         Edit::Grayscale(value) => item.grayscale = *value,
         Edit::HeaderRow(value) => {
@@ -428,6 +431,9 @@ pub fn apply(item: &mut Node, edit: &Edit) {
         Edit::StrokeStyle(style) => {
             if is_compatible(item, edit) {
                 item.stroke_style = *style;
+                if *style != StrokeStyle::Solid && item.ink.take().is_some() {
+                    item.pressures = None;
+                }
             }
         }
         Edit::LineHeads(start, end) => {

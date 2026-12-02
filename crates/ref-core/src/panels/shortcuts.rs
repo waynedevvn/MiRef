@@ -71,28 +71,43 @@ fn sections() -> &'static [DialogSection] {
             title: "Canvas & navigation",
             entries: &[
                 DialogEntry {
+                    label: "Move window",
+                    kind: H(&[K("Right drag")], &[K("Right drag")]),
+                },
+                DialogEntry {
+                    label: "Open context menu",
+                    kind: H(&[K("Right click")], &[K("Right click")]),
+                },
+                DialogEntry {
+                    label: "Select / marquee",
+                    kind: H(&[K("Left click / drag")], &[K("Left click / drag")]),
+                },
+                DialogEntry {
                     label: "Zoom at cursor",
                     kind: H(&[K("Wheel"), S("/"), K("Pinch")], &[K("Wheel"), S("/"), K("Pinch")]),
                 },
                 DialogEntry {
                     label: "Pan canvas",
-                    kind: H(&[K("Space"), S("+"), K("Drag")], &[K("Space"), S("+"), K("Drag")]),
+                    kind: H(&[K("Middle"), S("/"), K("⌥"), S("+"), K("Drag")], &[K("Middle"), S("/"), K("Alt"), S("+"), K("Drag")]),
                 },
                 DialogEntry {
                     label: "Pan with wheel",
                     kind: H(&[K("⇧"), S("+"), K("Wheel")], &[K("Shift"), S("+"), K("Wheel")]),
                 },
                 DialogEntry {
-                    label: "Snap rotate to 15°",
-                    kind: H(&[K("⇧"), S("+"), K("Rotate")], &[K("Shift"), S("+"), K("Rotate")]),
+                    label: "Rotate / snapped 15°",
+                    kind: H(&[K("LMB+⌘"), S("/"), K("LMB+⇧⌘")], &[K("LMB+Ctrl"), S("/"), K("LMB+Ctrl+Shift")]),
                 },
                 DialogEntry {
                     label: "Straight line (Draw tool)",
                     kind: H(&[K("⇧"), S("+"), K("Drag")], &[K("Shift"), S("+"), K("Drag")]),
                 },
+                DialogEntry { label: "Focus image", kind: A(Action::FocusImage) },
+                DialogEntry { label: "Focus next image", kind: A(Action::FocusNextImage) },
+                DialogEntry { label: "Focus previous image", kind: A(Action::FocusPreviousImage) },
+                DialogEntry { label: "Focus canvas / fit all", kind: A(Action::FitAll) },
                 DialogEntry { label: "Fit selection or board", kind: A(Action::FitSelection) },
-                DialogEntry { label: "Fit all", kind: A(Action::FitAll) },
-                DialogEntry { label: "Actual size (100%)", kind: A(Action::ActualSize) },
+                DialogEntry { label: "Reset camera zoom (100%)", kind: A(Action::ActualSize) },
                 DialogEntry { label: "Reset camera", kind: A(Action::ResetCamera) },
                 DialogEntry { label: "Zoom in", kind: A(Action::ZoomIn) },
                 DialogEntry { label: "Zoom out", kind: A(Action::ZoomOut) },
@@ -111,17 +126,31 @@ fn sections() -> &'static [DialogSection] {
             column: 0,
             title: "Modes & panels",
             entries: &[
+                DialogEntry { label: "Command palette", kind: A(Action::CommandPalette) },
                 DialogEntry { label: "Focus mode", kind: A(Action::FocusMode) },
                 DialogEntry { label: "Next tab", kind: A(Action::NextTab) },
                 DialogEntry { label: "Previous tab", kind: A(Action::PrevTab) },
                 DialogEntry { label: "Overlay mode (assets only)", kind: A(Action::OverlayMode) },
                 DialogEntry { label: "Slideshow", kind: A(Action::Slideshow) },
+                DialogEntry { label: "Toggle grid", kind: A(Action::ToggleGrid) },
                 DialogEntry { label: "Layers & pages", kind: A(Action::ToggleLayers) },
                 DialogEntry { label: "Canvas grayscale", kind: A(Action::CanvasGrayscale) },
                 DialogEntry { label: "Flip view horizontally", kind: A(Action::FlipView) },
                 DialogEntry { label: "Lock canvas camera", kind: A(Action::LockCamera) },
                 DialogEntry { label: "Snap to grid", kind: A(Action::SnapToGrid) },
+                DialogEntry { label: "Transparent to mouse", kind: A(Action::TransparentToMouse) },
                 DialogEntry { label: "Always on top", kind: A(Action::AlwaysOnTop) },
+                DialogEntry { label: "Always on bottom", kind: A(Action::AlwaysOnBottom) },
+                DialogEntry { label: "Always on top of…", kind: A(Action::AlwaysOnTopOf) },
+                DialogEntry { label: "Maximize window", kind: A(Action::Maximize) },
+                DialogEntry { label: "Minimize window", kind: A(Action::Minimize) },
+                DialogEntry { label: "Resize to selection", kind: A(Action::ResizeToSelection) },
+                DialogEntry { label: "Lock window", kind: A(Action::LockWindow) },
+                DialogEntry { label: "Theme preset: Dark", kind: A(Action::ThemePreset(crate::action::ThemePreset::Dark)) },
+                DialogEntry { label: "Theme preset: Light", kind: A(Action::ThemePreset(crate::action::ThemePreset::Light)) },
+                DialogEntry { label: "Theme preset: Glass", kind: A(Action::ThemePreset(crate::action::ThemePreset::Glass)) },
+                DialogEntry { label: "Decrease application opacity", kind: A(Action::DecreaseAppOpacity) },
+                DialogEntry { label: "Increase application opacity", kind: A(Action::IncreaseAppOpacity) },
                 DialogEntry { label: "Properties", kind: A(Action::OpenProperties) },
                 DialogEntry { label: "Board comments", kind: A(Action::BoardComments) },
                 DialogEntry { label: "Keyboard shortcuts", kind: A(Action::OpenShortcuts) },
@@ -134,14 +163,31 @@ fn sections() -> &'static [DialogSection] {
             column: 1,
             title: "Files & boards",
             entries: &[
+                DialogEntry { label: "New text", kind: A(Action::NewText) },
                 DialogEntry { label: "New board", kind: A(Action::NewBoard) },
                 DialogEntry { label: "New tab", kind: A(Action::NewTab) },
+                DialogEntry { label: "New window", kind: A(Action::NewWindow) },
                 DialogEntry { label: "Close tab", kind: A(Action::CloseTab) },
+                DialogEntry {
+                    label: "Close / Quit",
+                    kind: H(&[K("⌘Q")], &[K("Ctrl+Q")]),
+                },
                 DialogEntry { label: "Move tab to new window", kind: A(Action::MoveTabToNewWindow) },
                 DialogEntry { label: "Open board", kind: A(Action::ImportFile) },
+                DialogEntry { label: "Open images", kind: A(Action::ImportMedia) },
+                DialogEntry { label: "Open most recent", kind: A(Action::OpenMostRecent) },
+                DialogEntry { label: "Open scene location", kind: A(Action::OpenSceneLocation) },
+                DialogEntry { label: "Open source URL", kind: A(Action::OpenSourceUrl) },
                 DialogEntry { label: "Your boards", kind: A(Action::OpenLibrary) },
                 DialogEntry { label: "Save board file", kind: A(Action::SaveBoardFile) },
+                DialogEntry { label: "Export PNG", kind: A(Action::ExportPng) },
                 DialogEntry { label: "Export selection (.mir)", kind: A(Action::ExportSelection) },
+                DialogEntry { label: "Export all original media", kind: A(Action::ExportMedia) },
+                DialogEntry { label: "Export each image", kind: A(Action::ExportEachImage) },
+                DialogEntry { label: "Optimize canvas", kind: A(Action::OptimizeCanvas) },
+                DialogEntry { label: "Pack all and optimize", kind: A(Action::PackAllAndOptimize) },
+                DialogEntry { label: "Manage images", kind: A(Action::ManageImages) },
+                DialogEntry { label: "Relink missing images", kind: A(Action::RelinkMissingImages) },
                 DialogEntry { label: "Capture screen region", kind: A(Action::CaptureRegion) },
                 DialogEntry { label: "Version history", kind: A(Action::VersionHistory) },
                 DialogEntry { label: "Share", kind: A(Action::Share) },
@@ -163,7 +209,9 @@ fn sections() -> &'static [DialogSection] {
                 DialogEntry { label: "Select duplicates", kind: A(Action::SelectDuplicates) },
                 DialogEntry { label: "Group", kind: A(Action::Group) },
                 DialogEntry { label: "Ungroup", kind: A(Action::Ungroup) },
-                DialogEntry { label: "Bring to front", kind: A(Action::BringToFront) },
+                DialogEntry { label: "Parent items", kind: A(Action::ParentItems) },
+                DialogEntry { label: "Detach from image", kind: A(Action::DetachInk) },
+                DialogEntry { label: "Send to front", kind: A(Action::BringToFront) },
                 DialogEntry { label: "Bring forward", kind: A(Action::BringForward) },
                 DialogEntry { label: "Send backward", kind: A(Action::SendBackward) },
                 DialogEntry { label: "Send to back", kind: A(Action::SendToBack) },
@@ -178,6 +226,8 @@ fn sections() -> &'static [DialogSection] {
                 DialogEntry { label: "Crop image", kind: A(Action::Crop) },
                 DialogEntry { label: "Reset crop", kind: A(Action::ResetCrop) },
                 DialogEntry { label: "Reset transform", kind: A(Action::ResetTransform) },
+                DialogEntry { label: "Equal scale", kind: A(Action::Arrange(crate::arrange::Layout::Scale)) },
+                DialogEntry { label: "Normalize from first", kind: A(Action::NormalizeFromFirst) },
             ],
         },
         DialogSection {
@@ -196,6 +246,13 @@ fn sections() -> &'static [DialogSection] {
                 DialogEntry { label: "Rectangle", kind: A(Action::Tool(Tool::Rectangle)) },
                 DialogEntry { label: "Ellipse", kind: A(Action::Tool(Tool::Ellipse)) },
                 DialogEntry { label: "Draw", kind: A(Action::Tool(Tool::Draw)) },
+                DialogEntry { label: "Pen color", kind: A(Action::PenColor) },
+                DialogEntry { label: "Pen", kind: A(Action::DrawMode(crate::tool::DrawMode::Pen)) },
+                DialogEntry { label: "Eraser", kind: A(Action::DrawMode(crate::tool::DrawMode::Eraser)) },
+                DialogEntry { label: "Line", kind: A(Action::ShapeTool(crate::tool::ShapeTool::Line)) },
+                DialogEntry { label: "Solid pen", kind: A(Action::PenStyle(crate::tool::PenStyle::Solid)) },
+                DialogEntry { label: "Dotted pen", kind: A(Action::PenStyle(crate::tool::PenStyle::Dotted)) },
+                DialogEntry { label: "Arrow pen", kind: A(Action::PenStyle(crate::tool::PenStyle::Arrow)) },
                 DialogEntry { label: "Connector", kind: A(Action::Tool(Tool::Connector)) },
                 DialogEntry { label: "Frame", kind: A(Action::Tool(Tool::Frame)) },
                 DialogEntry { label: "Page", kind: A(Action::Tool(Tool::Page)) },
@@ -208,6 +265,14 @@ fn sections() -> &'static [DialogSection] {
             title: "Components",
             entries: &[
                 DialogEntry { label: "Edit component", kind: A(Action::EditText) },
+                DialogEntry {
+                    label: "Note formatting (B/I/U/S/Link)",
+                    kind: H(&[K("⌘B"), K("I"), K("U"), K("⌥⇧S"), K("⌘K")], &[K("Ctrl+B"), K("I"), K("U"), K("Alt+Shift+S"), K("Ctrl+K")]),
+                },
+                DialogEntry {
+                    label: "Note align (L/C/R/J)",
+                    kind: H(&[K("⇧⌘L"), K("E"), K("R"), K("J")], &[K("Ctrl+Shift+L"), K("E"), K("R"), K("J")]),
+                },
                 DialogEntry {
                     label: "Open media player",
                     kind: H(&[K("Double-click")], &[K("Double-click")]),
@@ -232,7 +297,10 @@ fn entry_allowed(core: &Core, entry: &DialogEntry) -> bool {
     match entry.kind {
         EntryKind::Action(action) => core.caps.allows(action),
         EntryKind::Hint(_, _) => match entry.label {
-            "Snap rotate to 15°" | "Straight line (Draw tool)" => core.caps.edit,
+            "Rotate / snapped 15°"
+            | "Straight line (Draw tool)"
+            | "Note formatting (B/I/U/S/Link)"
+            | "Note align (L/C/R/J)" => core.caps.edit,
             _ => true,
         },
     }
@@ -623,8 +691,14 @@ pub(crate) fn capture_key(core: &mut Core, chord: &Chord) -> Option<Vec<Effect>>
     }
     core.shortcuts.recording = None;
     core.shortcuts.conflict = None;
-    core.shortcuts.row_error = None;
-    Some(apply_binding(core, target, vec![spec], &[]))
+    let shadowed = keys::find_shadowed(target, &spec, core.platform, core.settings.shortcuts());
+    let effects = apply_binding(core, target, vec![spec], &[]);
+    // Applied, but warn: in a draw session the Draw-scope binding hides the Canvas one.
+    core.shortcuts.row_error = shadowed.first().map(|&other| {
+        let other_label = action::label(other);
+        (target, trf("Also used by {other_label} — in draw mode the draw key wins.", &[("other_label", &other_label)]))
+    });
+    Some(effects)
 }
 
 /// Validate and apply a JSON shortcuts file chosen by the user.
@@ -833,6 +907,15 @@ mod tests {
         handle(&mut core, "shortcuts:bind:new-board", Value::Click);
         core.dispatch(Event::Key(keys::parse_for("backspace", Platform::Mac).unwrap()), &state);
         assert_eq!(core.settings.shortcuts().get("new-board"), Some(&Vec::new()));
+
+        // A key a Draw-scope action uses is bound, with a warning that draw mode hides it.
+        handle(&mut core, "shortcuts:bind:new-board", Value::Click);
+        core.dispatch(Event::Key(keys::parse_for("2", Platform::Mac).unwrap()), &state);
+        assert_eq!(core.settings.shortcuts().get("new-board"), Some(&vec!["2".to_owned()]));
+        assert!(matches!(
+            &build(&core).unwrap().find("shortcuts:row-error").unwrap().widget,
+            Widget::Text { text, .. } if text.starts_with("Also used by Dotted pen")
+        ));
 
         // Per-row reset restores default; Reset all clears remaining overrides.
         handle(&mut core, "shortcuts:reset:new-board", Value::Click);

@@ -1639,7 +1639,7 @@ pub(crate) mod tests {
         // Board is not hit-testable while waiting.
         let down = crate::gesture::Pointer {
             at: [100., 100.], button: crate::gesture::Button::Left,
-            shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false,
+            shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, held: None,
                                                                           pressure: None,
         };
         let state = guest.ui_state(false, false);

@@ -40,7 +40,7 @@ fn ms(n: u32, mut f: impl FnMut()) -> f64 {
 }
 
 fn ptr(at: [f64; 2]) -> Pointer {
-    Pointer { at, button: Button::Left, shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, pressure: None }
+    Pointer { at, button: Button::Left, shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, held: None, pressure: None }
 }
 
 /// A board of `n` items on a grid, one in ten a note, the web editor capabilities, viewport 1280 x 800.

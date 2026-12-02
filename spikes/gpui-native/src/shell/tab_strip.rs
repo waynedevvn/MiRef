@@ -33,7 +33,7 @@ use crate::workspace::{TabId, WindowId};
 use crate::{Studio, col, ui_view};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, ElementId, MouseButton, MouseDownEvent, ScrollDelta, ScrollEvent, Window,
+    AnyElement, Context, ElementId, Entity, KeyDownEvent, MouseButton, MouseDownEvent, ScrollDelta, ScrollEvent, Window,
     ObjectFit, WindowControlArea, div, img, px, svg,
 };
 use ref_core::{Platform, action::Action, i18n::tr, theme};
@@ -45,7 +45,7 @@ const FAVICON_RADIUS: f32 = 3.0;
 pub(crate) const STRIP_H: f32 = theme::TITLEBAR_H;
 /// Space above the tab row; tabs run from here to the strip's bottom edge (Chrome-style), so the
 /// active tab joins the board area below it.
-const TAB_TOP: f32 = 6.0;
+pub(crate) const TAB_TOP: f32 = 6.0;
 /// Tab height inside the strip: from `TAB_TOP` down to the strip's bottom edge.
 pub(crate) const TAB_H: f32 = STRIP_H - TAB_TOP;
 /// Gap between two tabs and between the last tab and `+` (tabs touch; dividers separate them).
@@ -62,6 +62,8 @@ const CONTENT_CY: f32 = 19.0;
 const CONTENT_PAD_B: f32 = 2.0 * (TAB_TOP + TAB_H - CONTENT_CY) - TAB_H;
 /// macOS traffic-light group origin x (see `WindowHost` window options).
 pub(crate) const LIGHTS_X: f32 = 13.0;
+/// Native traffic-light top inset in points (also re-applied whenever the buttons are shown).
+pub(crate) const LIGHTS_Y: f32 = 13.5;
 /// Width of the three macOS traffic lights.
 const LIGHTS_W: f32 = 58.0;
 /// Gap between the traffic lights and the first tab.
@@ -139,6 +141,8 @@ pub(crate) struct TabView {
     /// Thumbnail of the board's lead image, painted instead of the board icon (compared by
     /// board + blob hash, never by pixels).
     pub favicon: Option<Favicon>,
+    /// The board title is being renamed inline: the tab paints this editor instead of the title.
+    pub rename: Option<Entity<gpui_kit::component::input::InputState>>,
 }
 
 /// Per-window strip state owned by [`WindowHost`].
@@ -191,7 +195,7 @@ pub(crate) enum MenuCommand {
 /// off (`tabs_enabled` already folds in the check, gallery and `MIREF_SCREEN` harnesses) or the
 /// view hides window chrome (focus, overlay, slideshow).
 pub(crate) fn visible(studio: &Studio) -> bool {
-    is_visible(studio.tabs_enabled(), studio.core.modes().hides_chrome())
+    is_visible(studio.tabs_enabled(), studio.core.modes().hides_chrome()) && studio.titlebar_revealed()
 }
 
 /// Pure form of [`visible`]: the strip exists only with tab capabilities and visible window chrome.
@@ -616,6 +620,10 @@ fn titlebar_drag_area(id: impl Into<ElementId>, rect: [f32; 4], windows: bool) -
     } else {
         area.on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
+            // A locked window neither moves nor zooms from its titlebar.
+            if crate::platform::window_locked(window) {
+                return;
+            }
             match event.click_count {
                 1 => window.start_window_move(),
                 // AppKit's automatic titlebar double-click zoom only fires for areas GPUI does not
@@ -749,6 +757,7 @@ fn tab_element(
 ) -> AnyElement {
     let tab_id = tab.id;
     let active = tab.active;
+    let can_rename = tab.kind == TabKind::Board && tab.rename.is_none();
     // Chrome-style: the active tab takes the board's own background and joins it; inactive tabs
     // sit flat on the darker strip and only get a soft fill on hover.
     let (fill, ink) = if active {
@@ -815,9 +824,18 @@ fn tab_element(
                 cx.notify();
             }
         }))
-        .on_mouse_down(MouseButton::Left, cx.listener(move |host, _: &MouseDownEvent, _, cx| {
+        .on_mouse_down(MouseButton::Left, cx.listener(move |host, event: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
             host.strip.menu = None;
+            if event.click_count == 2 && active && can_rename {
+                // Double-click renames the board in place; same core path as `Action::RenameBoard`.
+                if let Some(studio) = crate::window_host::live_studio(id, tab_id, cx) {
+                    studio.update(cx, |studio, cx| {
+                        studio.dispatch_event(ref_core::Event::Run(Action::RenameBoard), window, cx);
+                    });
+                }
+                return;
+            }
             activate(id, tab_id, cx);
         }))
         .on_mouse_down(MouseButton::Right, cx.listener(move |host, _: &MouseDownEvent, _, cx| {
@@ -855,12 +873,32 @@ fn tab_element(
                 .min_w_0()
                 .flex_1()
                 .overflow_hidden()
-                .child(
-                    text.whitespace_nowrap()
+                .child(match tab.rename.clone() {
+                    Some(input) => div()
+                        .capture_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                if let Some(studio) = crate::window_host::live_studio(id, tab_id, cx) {
+                                    studio.update(cx, |studio, cx| ui_view::cancel_title_rename(studio, window, cx));
+                                }
+                                host.strip.menu = None;
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(ui_view::style_input(
+                            gpui_kit::component::input::Input::new(&input),
+                            theme::TYPE_CAPTION_MEDIUM,
+                            theme::INK_STRONG,
+                        ))
+                        .into_any_element(),
+                    None => text
+                        .whitespace_nowrap()
                         .text_color(col(ink))
-                        .child(tab.title.clone()),
-                )
-                .child(
+                        .child(tab.title.clone())
+                        .into_any_element(),
+                })
+                .when(tab.rename.is_none(), |d| d.child(
                     div()
                         .absolute()
                         .top_0()
@@ -872,7 +910,7 @@ fn tab_element(
                             gpui_kit::linear_color_stop(fade_clear, 0.0),
                             gpui_kit::linear_color_stop(fade_bg, 1.0),
                         )),
-                ),
+                )),
         )
         .child(close_button(id, tab_id, close_shown(active, hovered), cx))
         .into_any_element()
@@ -1121,6 +1159,16 @@ fn menu_elements(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn context_submenu_sits_beside_trigger_row_and_flips_left() {
+        use super::super::submenu_origin;
+        let (l, t) = submenu_origin(100., 240., 236., 1200., 40.);
+        assert_eq!((l, t), (100. + 236. + theme::SPACE_6, 240.));
+        let (l, _) = submenu_origin(900., 240., 236., 1200., 40.);
+        assert_eq!(l, 900. - 236. - theme::SPACE_6);
+        assert_eq!(submenu_origin(100., 10., 236., 1200., 40.).1, 40.);
+    }
+
     use super::*;
 
     fn windows_insets() -> (f32, f32) {
@@ -1177,6 +1225,7 @@ mod tests {
                 active: Some(id) == active,
                 can_accept_transfer: true,
                 favicon: None,
+                rename: None,
             })
             .collect()
     }
@@ -1426,6 +1475,7 @@ mod tests {
             active: false,
             can_accept_transfer: true,
             favicon: None,
+            rename: None,
         };
         let rows = menu_model(&target, Some(source), false, &[]);
         assert_eq!(rows.len(), 4);
@@ -1465,6 +1515,7 @@ mod tests {
             active: true,
             can_accept_transfer: false,
             favicon: None,
+            rename: None,
         };
         let destinations = [(first, "Alpha".into()), (second, "Beta".into())];
         let rows = menu_model(&target, Some(target.id), false, &destinations);

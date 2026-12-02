@@ -7,6 +7,15 @@ interface Edge {
   endX: number;
   slope: number;
   winding: number;
+  midX: number;
+  run?: BandRun;
+}
+
+interface BandRun {
+  left: Edge;
+  right: Edge;
+  top: number;
+  bottom: number;
 }
 
 const xAt = (edge: Edge, y: number) => {
@@ -39,7 +48,7 @@ export function windingBands(paths: Subpath[]): number[][] {
       if (ay === by) continue;
       const forward = ay < by;
       const [x, top, endX, bottom] = forward ? [ax, ay, bx, by] : [bx, by, ax, ay];
-      edges.push({ top, bottom, x, endX, slope: (endX - x) / (bottom - top), winding: forward ? 1 : -1 });
+      edges.push({ top, bottom, x, endX, slope: (endX - x) / (bottom - top), winding: forward ? 1 : -1, midX: x });
       cuts.add(top);
       cuts.add(bottom);
     }
@@ -62,31 +71,54 @@ export function windingBands(paths: Subpath[]): number[][] {
   }
 
   const heights = [...cuts].sort((a, b) => a - b);
-  const bands: number[][] = [];
+  const runs: BandRun[] = [];
   active = [];
   let next = 0;
   for (let i = 1; i < heights.length; i++) {
     const [top, bottom] = [heights[i - 1], heights[i]];
     const mid = top + (bottom - top) / 2;
-    active = active.filter(edge => edge.bottom > top);
+    let remaining = 0;
+    for (const edge of active) {
+      if (edge.bottom > top) active[remaining++] = edge;
+    }
+    active.length = remaining;
     while (next < edges.length && edges[next].top <= top) active.push(edges[next++]);
-    const crossings = active.map(edge => ({ edge, x: xAt(edge, mid) })).sort((a, b) => a.x - b.x);
+    // Reuse the previous slab's order. Only newly active or crossing edges need to move.
+    for (let j = 0; j < active.length; j++) {
+      const edge = active[j];
+      edge.midX = xAt(edge, mid);
+      let k = j;
+      while (k > 0 && active[k - 1].midX > edge.midX) {
+        active[k] = active[k - 1];
+        k--;
+      }
+      active[k] = edge;
+    }
     let winding = 0;
-    let left = crossings[0];
-    for (let j = 0; j < crossings.length;) {
-      const right = crossings[j];
+    let left = active[0];
+    for (let j = 0; j < active.length;) {
+      const right = active[j];
       if (winding === 0) left = right;
       do {
-        winding += crossings[j++].edge.winding;
-      } while (j < crossings.length && crossings[j].x === right.x);
-      if (winding === 0 && right.x > left.x) {
-        const lt = xAt(left.edge, top), rt = xAt(right.edge, top);
-        const lb = xAt(left.edge, bottom), rb = xAt(right.edge, bottom);
-        bands.push(transpose
-          ? [top, lt, top, rt, bottom, rb, bottom, lb]
-          : [lt, top, rt, top, rb, bottom, lb, bottom]);
+        winding += active[j++].winding;
+      } while (j < active.length && active[j].midX === right.midX);
+      if (winding === 0 && right.midX > left.midX) {
+        // The two straight boundary edges still describe one trapezoid across this cut.
+        const run = left.run;
+        if (run?.right === right && run.bottom === top) {
+          run.bottom = bottom;
+        } else {
+          left.run = { left, right, top, bottom };
+          runs.push(left.run);
+        }
       }
     }
   }
-  return bands;
+  return runs.map(({ left, right, top, bottom }) => {
+    const lt = xAt(left, top), rt = xAt(right, top);
+    const lb = xAt(left, bottom), rb = xAt(right, bottom);
+    return transpose
+      ? [top, lt, top, rt, bottom, rb, bottom, lb]
+      : [lt, top, rt, top, rb, bottom, lb, bottom];
+  });
 }

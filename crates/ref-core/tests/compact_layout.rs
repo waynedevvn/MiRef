@@ -256,7 +256,7 @@ fn canvas_tap_closes_compact_menus() {
         cmd: false,
         ctrl: false,
         clicks: 1,
-        space: false,
+        space: false, held: None,
         pressure: None,
     };
     core.dispatch(Event::PointerDown(p), &state);
@@ -272,7 +272,7 @@ fn touch(at: [f64; 2]) -> ref_core::gesture::Pointer {
         cmd: false,
         ctrl: false,
         clicks: 1,
-        space: false,
+        space: false, held: None,
         pressure: None,
     }
 }

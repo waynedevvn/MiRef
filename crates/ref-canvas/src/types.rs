@@ -270,23 +270,69 @@ pub(crate) fn rgba_to_bgra(bytes: &mut [u8]) {
     }
 }
 
+struct SampleCache {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    pixels: Pixels,
+    #[cfg(test)]
+    decodes: usize,
+}
+
+static SAMPLE_CACHE: std::sync::Mutex<Option<SampleCache>> = std::sync::Mutex::new(None);
+
+fn sample_from_pixels(pixels: &Pixels, uv: [f64; 2]) -> Option<[u8; 4]> {
+    let (w, h) = (pixels.width as usize, pixels.height as usize);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let x = ((uv[0].clamp(0., 1.) * w as f64) as usize).min(w - 1);
+    let y = ((uv[1].clamp(0., 1.) * h as f64) as usize).min(h - 1);
+    let i = (y * w + x) * 4;
+    if i + 4 > pixels.bytes.len() {
+        return None;
+    }
+    // Bitmaps are premultiplied BGRA (alpha first, 32-bit little endian).
+    let [b, g, r, a] = [pixels.bytes[i], pixels.bytes[i + 1], pixels.bytes[i + 2], pixels.bytes[i + 3]];
+    let un = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8 };
+    Some([un(r), un(g), un(b), a])
+}
+
 /// Reads one straight-alpha RGBA pixel of an image file at normalized `uv` (0..1, top-left origin).
+/// Keeps a 1-entry decoded 1024 px image cache so live `S`-probe pointer moves never re-decode per event.
 pub fn sample_pixel(path: &Path, uv: [f64; 2]) -> Option<[u8; 4]> {
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    {
+        let guard = SAMPLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref()
+            && cached.path == path
+            && cached.len == len
+            && cached.modified == modified
+        {
+            return sample_from_pixels(&cached.pixels, uv);
+        }
+    }
     #[cfg(target_os = "macos")]
     let (pixels, _, _) = crate::macos::raster::decode_image(path, 1024, 0).ok()?;
     #[cfg(target_os = "windows")]
     let (pixels, _, _) = crate::windows::raster::decode_image(path, 1024, 0).ok()?;
     #[cfg(target_os = "linux")]
     let (pixels, _, _) = crate::linux::raster::decode_image(path, 1024, 0).ok()?;
-    let (w, h) = (pixels.width as usize, pixels.height as usize);
-    if w == 0 || h == 0 { return None; }
-    let x = ((uv[0].clamp(0., 1.) * w as f64) as usize).min(w - 1);
-    let y = ((uv[1].clamp(0., 1.) * h as f64) as usize).min(h - 1);
-    let i = (y * w + x) * 4;
-    // Bitmaps are premultiplied BGRA (alpha first, 32-bit little endian).
-    let [b, g, r, a] = [pixels.bytes[i], pixels.bytes[i + 1], pixels.bytes[i + 2], pixels.bytes[i + 3]];
-    let un = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8 };
-    Some([un(r), un(g), un(b), a])
+    let rgba = sample_from_pixels(&pixels, uv);
+    let mut guard = SAMPLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(test)]
+    let decodes = guard.as_ref().map_or(0, |c| c.decodes) + 1;
+    *guard = Some(SampleCache {
+        path: path.to_path_buf(),
+        len,
+        modified,
+        pixels,
+        #[cfg(test)]
+        decodes,
+    });
+    rgba
 }
 
 #[cfg(test)]
@@ -367,5 +413,34 @@ mod tests {
             resolve_set_text_mode(TextMode::Raster, TextMode::Field, Some(TextMode::Field), false, false, true),
             TextMode::Raster
         );
+    }
+
+    /// Serializes tests that reset and count the process-wide `SAMPLE_CACHE`.
+    static SAMPLE_CACHE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn sample_pixel_caches_decoded_image_for_repeated_probes() {
+        // `SAMPLE_CACHE` is process-wide: any test that counts its decodes takes this lock first.
+        let _serial = SAMPLE_CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut img = image::RgbaImage::new(2, 1);
+        img.put_pixel(0, 0, image::Rgba([200, 40, 20, 255]));
+        img.put_pixel(1, 0, image::Rgba([10, 180, 240, 255]));
+        let path = std::env::temp_dir().join(format!("miref-sample-pixel-cache-{}.png", std::process::id()));
+        img.save(&path).expect("write temp png");
+
+        {
+            *SAMPLE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        let p0 = sample_pixel(&path, [0.1, 0.5]).expect("first sample");
+        let decodes_after_first = SAMPLE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().unwrap().decodes;
+        let p1 = sample_pixel(&path, [0.9, 0.5]).expect("second cached sample");
+        let decodes_after_second = SAMPLE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().unwrap().decodes;
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(decodes_after_first, 1);
+        assert_eq!(decodes_after_second, 1, "second probe on same path must reuse the 1-entry cache");
+        assert!(p0[0] > p0[2] && p0[3] == 255, "left pixel red-dominant: {p0:?}");
+        assert!(p1[2] > p1[0] && p1[3] == 255, "right pixel blue-dominant: {p1:?}");
+        assert_ne!(p0, p1);
     }
 }

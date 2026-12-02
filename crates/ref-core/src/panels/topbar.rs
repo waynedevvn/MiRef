@@ -32,18 +32,22 @@ const COMPACT_FACES: usize = 2;
 /// Build the top-left and top-right board islands, or `None` when no board is open.
 pub fn build(core: &Core) -> Option<Node> {
     if core.waiting_for_access() || (!core.caps.library && core.board.is_none()) {
-        let mut left_children = vec![
-            Node::leaf("topbar:brand", Widget::Brand { kind: crate::ui::BrandKind::Mark }),
-        ];
+        // Canvas-first chrome drops the brand here too.
+        let mut left_children = Vec::new();
+        if !core.canvas_first() {
+            left_children.push(Node::leaf("topbar:brand", Widget::Brand { kind: crate::ui::BrandKind::Mark }));
+        }
         if core.caps.library {
             left_children.push(Node::leaf("topbar:waiting-home", Widget::Text { text: tr("Your boards").into_owned(), tone: Tone::Normal }));
         }
-        let left = Node::with(
-            "topbar:left",
-            Widget::Island { solid: false, gap: theme::SPACE_3 },
-            left_children,
-        );
-        let mut children = vec![left];
+        let mut children = Vec::new();
+        if !left_children.is_empty() {
+            children.push(Node::with(
+                "topbar:left",
+                Widget::Island { solid: false, gap: theme::SPACE_3 },
+                left_children,
+            ));
+        }
         if let Some(user) = &core.auth.user {
             let right = Node::with(
                 "topbar:right",
@@ -75,10 +79,13 @@ pub fn build(core: &Core) -> Option<Node> {
     let save_label = save_status_text(core, note);
     let save_tone = if core.library.save_failed { Tone::Error } else { Tone::Muted };
 
-    let mut left_children = vec![
-        Node::leaf("topbar:brand", Widget::Brand { kind: crate::ui::BrandKind::Mark }),
-    ];
-    if caps.allows(Action::OpenLibrary) {
+    // Canvas-first chrome drops the logo, boards button and title chip: the board name lives in the window title.
+    let canvas_first = core.canvas_first();
+    let mut left_children = Vec::new();
+    if !canvas_first {
+        left_children.push(Node::leaf("topbar:brand", Widget::Brand { kind: crate::ui::BrandKind::Mark }));
+    }
+    if caps.allows(Action::OpenLibrary) && !canvas_first {
         left_children.push(icon_btn("topbar:boards", "boards-grid.svg", &tr("Your boards"), false, false));
     }
     // The web viewer has no main menu panel; its few actions sit in the top bar instead.
@@ -86,18 +93,20 @@ pub fn build(core: &Core) -> Option<Node> {
     if (caps.edit || caps.library) && !caps.system_menu {
         left_children.push(icon_btn("topbar:menu", "menu.svg", &tr("App menu"), core.menu_open(), false));
     }
-    left_children.push(Node::leaf("topbar:sep-title", Widget::Divider));
-    left_children.push(Node::leaf(
-        "topbar:title",
-        Widget::Field {
-            label: String::new(),
-            value: board.title().to_owned(),
-            placeholder: tr("Untitled board").into_owned(),
-            max_len: TITLE_MAX_LEN,
-            error: String::new(),
-            disabled: read_only || !caps.edit,
-        },
-    ));
+    if !canvas_first {
+        left_children.push(Node::leaf("topbar:sep-title", Widget::Divider));
+        left_children.push(Node::leaf(
+            "topbar:title",
+            Widget::Field {
+                label: String::new(),
+                value: board.title().to_owned(),
+                placeholder: tr("Untitled board").into_owned(),
+                max_len: TITLE_MAX_LEN,
+                error: String::new(),
+                disabled: read_only || !caps.edit,
+            },
+        ));
+    }
     if caps.library || caps.edit {
         // Saving is automatic, so a settled save shows nothing; only "Saving…", a failure or a note appear.
         if !save_label.is_empty() {
@@ -119,7 +128,8 @@ pub fn build(core: &Core) -> Option<Node> {
     if let Some(badge) = keep_badge(core, false) {
         left_children.push(badge);
     }
-    let left = Node::with("topbar:left", Widget::Island { solid: false, gap: theme::SPACE_3 }, left_children);
+    let left = (!left_children.is_empty())
+        .then(|| Node::with("topbar:left", Widget::Island { solid: false, gap: theme::SPACE_3 }, left_children));
 
     let mut right_children = Vec::new();
     let peers = peer_avatars(core);
@@ -176,7 +186,8 @@ pub fn build(core: &Core) -> Option<Node> {
         right_children,
     );
 
-    let mut children = vec![left, right];
+    let mut children: Vec<Node> = left.into_iter().collect();
+    children.push(right);
     children.extend(following_island(core));
     Some(Node::with("topbar", Widget::Row { gap: 0. }, children))
 }
@@ -184,7 +195,9 @@ pub fn build(core: &Core) -> Option<Node> {
 /// Outer window width as the user sees it: `Event::Viewport` carries the canvas working area the shell
 /// already inset by `2 * VIEW_INSET_X` on each side.
 fn window_width(core: &Core) -> f32 {
-    core.viewport[2] as f32 + 2. * theme::VIEW_INSET_X
+    // Canvas-first reports the whole window; otherwise the inset canvas area.
+    let inset = if core.canvas_first() { 0. } else { 2. * theme::VIEW_INSET_X };
+    core.viewport[2] as f32 + inset
 }
 
 /// Whether tab chrome makes the top bar too narrow for its full desktop row.
@@ -197,7 +210,7 @@ fn narrow_tabs(core: &Core) -> bool {
 
 /// The one-row top bar with the overflow menu: phones, and narrow desktop windows with tab chrome.
 fn uses_compact_topbar(core: &Core) -> bool {
-    core.compact || narrow_tabs(core)
+    core.compact || (!core.canvas_first() && narrow_tabs(core))
 }
 
 /// Widest box the shell gives the inline title field when it lays the top bar out.
@@ -846,7 +859,7 @@ mod tests {
 
     fn pointer(at: [f64; 2]) -> crate::gesture::Pointer {
         crate::gesture::Pointer {
-            at, button: crate::gesture::Button::Left, shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: true,
+            at, button: crate::gesture::Button::Middle, shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, held: None,
                                                                                                                     pressure: None,
         }
     }
@@ -1063,5 +1076,14 @@ mod tests {
         let session = guest.sync.sessions.get_mut(KB).unwrap();
         session.peers.insert(owner_id, Default::default());
         assert_eq!(guest_offline_note(&guest), None);
+    }
+
+    #[test]
+    fn waiting_top_bar_has_no_brand_under_canvas_first() {
+        let mut core = Core::new(Box::new(NullStore), 1);
+        core.caps.library = false;
+        assert!(build(&core).unwrap().find("topbar:brand").is_some());
+        core.set_capabilities(core.capabilities().with_canvas_first());
+        assert!(build(&core).unwrap().find("topbar:brand").is_none());
     }
 }

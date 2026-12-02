@@ -1,6 +1,7 @@
 //! Hit testing, marquee intersection, resize handles, and edge-midpoint rotate zones.
 use crate::camera::Camera;
 use ref_editor::{Kind, Node};
+use std::collections::HashSet;
 
 /// Hit radius for corner resize handles in screen pixels.
 const CORNER_HANDLE_RADIUS: f64 = 8.0;
@@ -110,6 +111,15 @@ impl Handle {
 /// line of text, a straight arrow) keeps just the handles at the ends of its long axis, far apart.
 pub const THIN_PATH_BOX_PX: f64 = 24.0;
 
+/// Screen-pixel side length below which an edge-midpoint handle is dropped: three handles' worth
+/// (two corners and the midpoint between them), so small items keep reachable corner handles.
+pub const SIDE_HANDLES_MIN_PX: f64 = 36.0;
+
+/// Screen-pixel long side below which corner resize handles are suppressed: opposite corners would
+/// sit within two fine corner hit radii of each other and swallow the item's centre, making a tiny
+/// item impossible to drag-move.
+pub const CORNER_HANDLES_MIN_PX: f64 = 18.0;
+
 /// Whether an open path's inked selection box is too thin on screen to keep eight handles apart.
 fn thin_selection_box(item: &Node, zoom: f64) -> bool {
     if !crate::markup::is_open_path(item) {
@@ -123,7 +133,9 @@ fn thin_selection_box(item: &Node, zoom: f64) -> bool {
 ///
 /// Open paths use [`crate::markup::ink_bounds`], so the frame and handles cover the ink rather than
 /// the centreline. A box thinner than [`THIN_PATH_BOX_PX`] on screen keeps only the two handles at
-/// the ends of its long axis (left/right for a wide box, top/bottom for a tall one).
+/// the ends of its long axis (left/right for a wide box, top/bottom for a tall one). A non-path
+/// box whose longest screen side is below [`CORNER_HANDLES_MIN_PX`] suppresses all handles so its
+/// centre remains draggable to move.
 pub(crate) fn resize_handles(item: &Node, zoom: f64) -> Vec<(Handle, [f64; 2])> {
     let [bx, by, bw, bh] = crate::markup::ink_bounds(item);
     let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
@@ -134,16 +146,28 @@ pub(crate) fn resize_handles(item: &Node, zoom: f64) -> Vec<(Handle, [f64; 2])> 
             vec![(Handle::Top, [cx, by]), (Handle::Bottom, [cx, by + bh])]
         };
     }
-    vec![
-        (Handle::TopLeft, [bx, by]),
-        (Handle::Top, [cx, by]),
-        (Handle::TopRight, [bx + bw, by]),
-        (Handle::Right, [bx + bw, cy]),
-        (Handle::BottomRight, [bx + bw, by + bh]),
-        (Handle::Bottom, [cx, by + bh]),
-        (Handle::BottomLeft, [bx, by + bh]),
-        (Handle::Left, [bx, cy]),
+    let (sw, sh) = (bw * zoom, bh * zoom);
+    if sw.max(sh) < CORNER_HANDLES_MIN_PX {
+        return Vec::new();
+    }
+    // A side handle needs room beside its two corners: on a box narrower than SIDE_HANDLES_MIN_PX
+    // the top and bottom handles would crowd the corners, so only the corners (and the side
+    // handles of the long axis) stay.
+    let wide = sw >= SIDE_HANDLES_MIN_PX;
+    let tall = sh >= SIDE_HANDLES_MIN_PX;
+    [
+        (Handle::TopLeft, [bx, by], true),
+        (Handle::Top, [cx, by], wide),
+        (Handle::TopRight, [bx + bw, by], true),
+        (Handle::Right, [bx + bw, cy], tall),
+        (Handle::BottomRight, [bx + bw, by + bh], true),
+        (Handle::Bottom, [cx, by + bh], wide),
+        (Handle::BottomLeft, [bx, by + bh], true),
+        (Handle::Left, [bx, cy], tall),
     ]
+    .into_iter()
+    .filter_map(|(handle, at, shown)| shown.then_some((handle, at)))
+    .collect()
 }
 
 /// Axis-aligned world bounds `[x0, y0, x1, y1]` of an item's selection ink, rotation included.
@@ -638,7 +662,19 @@ pub fn handle_at_with(
     screen: [f64; 2],
     metrics: HandleMetrics,
 ) -> Option<Handle> {
-    handle_at_with_dist(item, camera, screen, metrics).map(|(handle, _)| handle)
+    handle_at_with_dist(item, camera, screen, metrics, true).map(|(handle, _)| handle)
+}
+
+/// Like [`handle_at_with`], but a press that is part of a double-click (`band == false`) skips the
+/// grab band along the sides, so double-clicking a border still focuses.
+pub(crate) fn handle_at_with_band(
+    item: &Node,
+    camera: &Camera,
+    screen: [f64; 2],
+    metrics: HandleMetrics,
+    band: bool,
+) -> Option<Handle> {
+    handle_at_with_dist(item, camera, screen, metrics, band).map(|(handle, _)| handle)
 }
 
 /// Like [`handle_at_with`], also returning the screen-pixel distance to the winning resize handle.
@@ -647,6 +683,7 @@ pub(crate) fn handle_at_with_dist(
     camera: &Camera,
     screen: [f64; 2],
     metrics: HandleMetrics,
+    band: bool,
 ) -> Option<(Handle, f64)> {
     if item.locked || item.kind == Kind::Connector {
         return None;
@@ -674,8 +711,55 @@ pub(crate) fn handle_at_with_dist(
             return best;
         }
     }
+    if !band || thin_selection_box(item, camera.zoom) {
+        return None;
+    }
+    side_band_hit(item, camera, screen, cap.then_some(short_side / 4.0), &handles)
+}
+
+/// Screen-pixel depth of the grab band inside each side of a selection box (PureRef: any point on a
+/// side scales, not only its midpoint handle). Shallower than [`ROTATE_ZONE_INNER`], so the rotate
+/// zones outside the midpoints stay reachable.
+pub const SIDE_BAND_PX: f64 = 5.0;
+/// Screen pixels the band reaches outside the side, so the drawn border line itself is grabbed.
+const SIDE_BAND_OUT_PX: f64 = 1.0;
+
+/// The side handle whose whole edge (not only its midpoint) lies under `screen`. Only sides that
+/// show a midpoint handle take part, so a small box keeps its centre for moving; `cap` shrinks the
+/// band on coarse pointers like the other hit radii. The distance ranks after every point handle.
+fn side_band_hit(
+    item: &Node,
+    camera: &Camera,
+    screen: [f64; 2],
+    cap: Option<f64>,
+    handles: &[(Handle, [f64; 2])],
+) -> Option<(Handle, f64)> {
+    let depth = cap.map_or(SIDE_BAND_PX, |c| SIDE_BAND_PX.min(c));
+    let [bx, by, bw, bh] = crate::markup::ink_bounds(item);
+    let [lx, ly] = to_local(item, camera.to_world(screen));
+    let z = camera.zoom;
+    // (handle, pixels inside the side, position along the side within the box)
+    let sides = [
+        (Handle::Top, (ly - by) * z, lx >= bx && lx <= bx + bw),
+        (Handle::Bottom, (by + bh - ly) * z, lx >= bx && lx <= bx + bw),
+        (Handle::Left, (lx - bx) * z, ly >= by && ly <= by + bh),
+        (Handle::Right, (bx + bw - lx) * z, ly >= by && ly <= by + bh),
+    ];
+    let mut best: Option<(Handle, f64)> = None;
+    for (handle, inside, along) in sides {
+        if !along || !(-SIDE_BAND_OUT_PX..=depth).contains(&inside) || !handles.iter().any(|(h, _)| *h == handle) {
+            continue;
+        }
+        let dist = SIDE_BAND_RANK + inside.abs();
+        if best.is_none_or(|(_, prev)| dist < prev) {
+            best = Some((handle, dist));
+        }
+    }
     best
 }
+
+/// Offset that ranks a side-band hit after any corner, midpoint or shape-parameter handle.
+const SIDE_BAND_RANK: f64 = 1000.0;
 
 /// Screen-space geometry and labels for the canvas-side selection overlay (`15-selection-image.html`).
 #[derive(Clone, Debug, PartialEq)]
@@ -808,6 +892,125 @@ fn point_in_triangle(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool
     let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
     let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
     !(has_neg && has_pos)
+}
+
+/// Eraser radius in screen pixels.
+pub const ERASE_RADIUS_PX: f64 = 6.0;
+
+/// Fill contours of the strokes an eraser gesture has looked at, in item-local units (computed once each).
+#[derive(Default)]
+pub struct EraseCache(std::collections::HashMap<String, Vec<Vec<[f64; 2]>>>);
+
+/// Strokes the eraser can remove: visible, unlocked paths.
+fn erasable(item: &Node) -> bool {
+    item.kind == Kind::Path && !item.locked && !item.hidden && !item.points.is_empty()
+}
+
+fn erase_local(item: &Node, world: [f64; 2]) -> [f64; 2] {
+    let mut local = to_local(item, world);
+    if item.flip_x {
+        local[0] = item.width - local[0];
+    }
+    if item.flip_y {
+        local[1] = item.height - local[1];
+    }
+    local
+}
+
+fn fill_contours(item: &Node) -> Vec<Vec<[f64; 2]>> {
+    let centerlines: Vec<Vec<[f32; 2]>> = if item.highlighter {
+        vec![item.points.iter().map(|p| [p[0] as f32, p[1] as f32]).collect()]
+    } else {
+        Vec::new()
+    };
+    crate::markup::path_fill_contours(item, &centerlines)
+        .into_iter()
+        .map(|c| c.into_iter().map(|[x, y]| [f64::from(x), f64::from(y)]).collect())
+        .collect()
+}
+
+fn point_segment_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let t = (dot([p[0] - a[0], p[1] - a[1]], d) / dot(d, d).max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+    (p[0] - a[0] - t * d[0]).hypot(p[1] - a[1] - t * d[1])
+}
+
+fn segments_cross(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let side = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+    side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0
+}
+
+fn segment_dist(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
+    if segments_cross(a, b, c, d) {
+        return 0.0;
+    }
+    point_segment_dist(a, c, d)
+        .min(point_segment_dist(b, c, d))
+        .min(point_segment_dist(c, a, b))
+        .min(point_segment_dist(d, a, b))
+}
+
+fn inside_contour(p: [f64; 2], contour: &[[f64; 2]]) -> bool {
+    let mut winding = 0;
+    for (&a, &b) in contour.iter().zip(contour.iter().cycle().skip(1)) {
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] {
+            winding += if b[1] > a[1] { 1 } else { -1 };
+        }
+    }
+    winding != 0
+}
+
+/// Whether the eraser swept from `a` to `b` (world points, radius `radius` world units) touches ink of `item`.
+///
+/// A stroke with fill contours (ink, pressure ribbon, highlighter) is hit only where ink is drawn, so a
+/// tapered tip is not hit beside it; any other path is hit within half its width of the centreline.
+fn erase_hits_item(item: &Node, a: [f64; 2], b: [f64; 2], radius: f64, cache: &mut EraseCache) -> bool {
+    let [x0, y0, x1, y1] = world_ink_bounds(item);
+    let (lo, hi) = ([a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])]);
+    if hi[0] < x0 - radius || lo[0] > x1 + radius || hi[1] < y0 - radius || lo[1] > y1 + radius {
+        return false;
+    }
+    let (la, lb) = (erase_local(item, a), erase_local(item, b));
+    let contours = cache.0.entry(item.id.clone()).or_insert_with(|| fill_contours(item));
+    if !contours.is_empty() {
+        return contours.iter().any(|c| {
+            inside_contour(la, c)
+                || inside_contour(lb, c)
+                || (0..c.len()).any(|i| segment_dist(la, lb, c[i], c[(i + 1) % c.len()]) <= radius)
+        });
+    }
+    let reach = item.stroke_width.max(0.0) / 2.0 + radius;
+    let points = &item.points;
+    if points.len() == 1 {
+        return point_segment_dist(points[0], la, lb) <= reach;
+    }
+    points.windows(2).any(|w| segment_dist(la, lb, w[0], w[1]) <= reach)
+}
+
+/// Item ids protected from erasure by locked connectors.
+pub(crate) fn locked_connector_bindings<'a>(items: impl IntoIterator<Item = &'a Node>) -> HashSet<&'a str> {
+    items.into_iter()
+        .filter(|item| item.kind == Kind::Connector && item.locked)
+        .flat_map(|item| [item.start_binding.as_deref(), item.end_binding.as_deref()])
+        .flatten()
+        .collect()
+}
+
+/// Indices of the eligible strokes the eraser touches between world points `a` and `b`, topmost last.
+pub fn erase_hits(
+    items: &[&Node], a: [f64; 2], b: [f64; 2], zoom: f64, pinned: &HashSet<&str>, cache: &mut EraseCache,
+) -> Vec<usize> {
+    let radius = ERASE_RADIUS_PX / zoom.max(0.05);
+    let mut hits: Vec<usize> = (0..items.len())
+        .filter(|&i| erasable(items[i]) && !pinned.contains(items[i].id.as_str()) && erase_hits_item(items[i], a, b, radius, cache))
+        .collect();
+    hits.sort_by(|&x, &y| items[x].z.total_cmp(&items[y].z).then(x.cmp(&y)));
+    hits
+}
+
+/// The topmost stroke under the eraser at world point `at`.
+pub fn erase_top(items: &[&Node], at: [f64; 2], zoom: f64, pinned: &HashSet<&str>, cache: &mut EraseCache) -> Option<usize> {
+    erase_hits(items, at, at, zoom, pinned, cache).pop()
 }
 
 pub(crate) fn point_in_item(item: &Node, world: [f64; 2]) -> bool {
@@ -997,7 +1200,7 @@ mod tests {
         let from = to_world(&path, handles[1].1);
         assert_eq!(from, [411., 100.5]);
         // Dragging the inflated right handle by 20 units only widens the path by 20 units.
-        let next = crate::resize::resize(&path, handles[1].0, from, [from[0] + 20., from[1]], true);
+        let next = crate::resize::resize(&path, handles[1].0, from, [from[0] + 20., from[1]], false);
         assert_eq!((next.x, next.y, next.width, next.height), (100., 100., 320., 1.));
         assert_eq!(next.stroke_width, 22.);
         assert_eq!(next.points, vec![[0., 0.], [320., 0.]]);
@@ -1092,6 +1295,36 @@ mod tests {
     }
 
     #[test]
+    fn side_band_grabs_the_whole_edge_inside_without_stealing_rotate_zones_or_small_boxes() {
+        let cam = Camera { x: 0., y: 0., zoom: 1., flip_x: false };
+        let mut item = node(Tool::Rectangle, "img", 100., 200., 1., false);
+        item.kind = Kind::Image;
+        let (w, h) = (item.width, item.height);
+        let (right, bottom) = (item.x + w, item.y + h);
+        // Anywhere along a side, a few pixels inside it, not only at the midpoint handle.
+        assert_eq!(handle_at(&item, &cam, [right - 3., item.y + 40.]), Some(Handle::Right));
+        assert_eq!(handle_at(&item, &cam, [item.x + 30., item.y + 3.]), Some(Handle::Top));
+        assert_eq!(handle_at(&item, &cam, [item.x + 30., bottom - 3.]), Some(Handle::Bottom));
+        assert_eq!(handle_at(&item, &cam, [item.x + 3., item.y + 40.]), Some(Handle::Left));
+        // Corner wins at the corner; the interior and the outside beyond 1 px do not resize.
+        assert_eq!(handle_at(&item, &cam, [right - 3., item.y + 3.]), Some(Handle::TopRight));
+        assert_eq!(handle_at(&item, &cam, [right - 12., item.y + 40.]), None);
+        assert_eq!(handle_at(&item, &cam, [right + 3., item.y + 40.]), None);
+        // The double-click press skips the band so a border double-click still focuses.
+        let m = handle_metrics(false);
+        assert_eq!(handle_at_with_band(&item, &cam, [right - 3., item.y + 40.], m, false), None);
+        // A rotated item's band follows its side.
+        item.rotation = 90.;
+        let [cx, cy] = [item.x + w / 2., item.y + h / 2.];
+        // Local Right side maps to the world bottom side after a quarter turn.
+        assert_eq!(handle_at(&item, &cam, [cx + 30., cy + w / 2. - 3.]), Some(Handle::Right));
+        // A side shorter than SIDE_HANDLES_MIN_PX on screen keeps its centre for moving.
+        let tiny = Camera { zoom: 0.2, ..cam };
+        item.rotation = 0.;
+        assert_eq!(handle_at(&item, &tiny, tiny.to_screen([right - 2., item.y + 80.])), None);
+    }
+
+    #[test]
     fn overlay_computes_eight_handles_rotate_zones_dims_and_caption() {
         let mut item = node(Tool::Rectangle, "img", 100., 200., 1., false);
         item.kind = Kind::Image;
@@ -1178,5 +1411,66 @@ mod tests {
             in_rect(&items_rot, [tail_mid_world[0] - 5., tail_mid_world[1] - 5., 10., 10.]),
             vec![0]
         );
+    }
+
+    fn line_stroke(id: &str, ink: Option<ref_editor::Ink>) -> Node {
+        let mut n = crate::fixtures::item(id, Kind::Path, 100., 100.);
+        n.points = (0..=30).map(|i| [f64::from(i) * 10., 50.]).collect();
+        (n.width, n.height, n.stroke_width, n.stroke) = (300., 100., 30., "#112233".into());
+        n.ink = ink;
+        n
+    }
+
+    fn erase_once(item: &Node, a: [f64; 2], b: [f64; 2]) -> bool {
+        !erase_hits(&[item], a, b, 1., &HashSet::new(), &mut EraseCache::default()).is_empty()
+    }
+
+    #[test]
+    fn erase_hit_uses_the_drawn_contour_not_the_widest_point() {
+        let brush = line_stroke("brush", Some(ref_editor::Ink { thinning: 0.6, smoothing: 0.55, taper_start: 4., taper_end: 6. }));
+        // Centreline y = 150. A pass over the thick middle hits.
+        assert!(erase_once(&brush, [250., 135.], [250., 165.]));
+        // 8 px beside the thin start tip misses: the contour there is only a pixel or two wide.
+        assert!(!erase_once(&brush, [101., 158.], [101., 190.]));
+        // The same pass beside a plain stroke of the same width (half width 15) hits.
+        let plain = line_stroke("plain", None);
+        assert!(erase_once(&plain, [101., 158.], [101., 190.]));
+    }
+
+    #[test]
+    fn erase_contour_uses_nonzero_winding_in_self_overlap() {
+        let square = [[0., 0.], [20., 0.], [20., 20.], [0., 20.]];
+        let doubled: Vec<_> = square.iter().copied().cycle().take(8).collect();
+        assert!(inside_contour([10., 10.], &doubled));
+        assert!(!inside_contour([30., 10.], &doubled));
+    }
+
+    #[test]
+    fn erase_hit_follows_rotation_and_flip() {
+        let mut stroke = line_stroke("s", None);
+        stroke.points = (0..=10).map(|i| [f64::from(i) * 10., 10.]).collect();
+        (stroke.width, stroke.height, stroke.stroke_width) = (100., 20., 4.);
+        // Local line (0..100, y 10) at x=100,y=100 turned a quarter: drawn as a vertical line through
+        // the box centre (150, 110), from y 60 to 160.
+        stroke.rotation = 90.;
+        assert!(erase_once(&stroke, [150., 70.], [150., 70.]));
+        assert!(!erase_once(&stroke, [110., 70.], [110., 70.]));
+        // A line on the top edge of its box is drawn on the bottom edge after a vertical flip.
+        stroke.rotation = 0.;
+        stroke.points = vec![[0., 0.], [100., 0.]];
+        stroke.flip_y = true;
+        assert!(erase_once(&stroke, [150., 120.], [150., 120.]));
+        assert!(!erase_once(&stroke, [150., 100.], [150., 100.]));
+    }
+
+    #[test]
+    fn erase_skips_locked_hidden_and_non_stroke_items() {
+        let (mut locked, mut hidden) = (line_stroke("l", None), line_stroke("h", None));
+        (locked.locked, hidden.hidden) = (true, true);
+        let rect = crate::fixtures::item("r", Kind::Rectangle, 100., 100.);
+        let ok = line_stroke("ok", None);
+        let items = [&locked, &hidden, &rect, &ok];
+        let hits = erase_hits(&items, [200., 150.], [200., 150.], 1., &HashSet::new(), &mut EraseCache::default());
+        assert_eq!(hits, vec![3]);
     }
 }

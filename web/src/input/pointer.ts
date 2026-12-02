@@ -594,7 +594,16 @@ export function attachPointer(
     }
   };
 
-  const onBlur = () => cancelAll();
+  const onBlur = () => {
+    const pressed = single !== null && !single.held;
+    cancelAll();
+    // No pointer was pressed: still tell the core so a held Space or V/Z/S/C/D letter whose key-up the
+    // blurred window never saw does not stick.
+    if (!pressed) {
+      app.pointer('cancel', 0, 0, 0, 0, 0, 'mouse', 0, 0.5);
+      notify();
+    }
+  };
 
   surface.addEventListener('pointerdown', onPointerDown);
   surface.addEventListener('pointermove', onPointerMove);

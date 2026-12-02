@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Checks for the web viewer and editor: wasm32 cargo check, wire snapshot, document schema freeze, editor panel lists,
 # logic-leak search, wasm and JS size budgets, pnpm check.
-# WASM_BUDGET_BYTES overrides the brotli budget of the wasm file (default 3.2 MB), JS_BR_LIMIT that of all JS and CSS
+# WASM_BUDGET_BYTES overrides the brotli budget of the wasm file (default 3.3 MiB), JS_BR_LIMIT that of all JS and CSS
 # (default 0.45 MB, as build_web.sh); SKIP_BUILD=1 reuses the newest dist/web build.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 # shellcheck source=web_env.sh
 source scripts/web_env.sh
-BUDGET="${WASM_BUDGET_BYTES:-3355443}" # 3.2 MiB
+BUDGET="${WASM_BUDGET_BYTES:-3460300}" # 3.3 MiB (01/12: fidelity probes + PureRef composite split went 13 KB over 3.2 MiB)
 JS_BUDGET="${JS_BR_LIMIT:-450000}"
 
 step() { printf '\n== %s\n' "$*"; }

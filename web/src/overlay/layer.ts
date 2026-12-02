@@ -153,6 +153,14 @@ export class OverlayLayer {
   private lastCursorName = '';
   private lastOverlay: Overlay | null = null;
   private destroyed = false;
+  private readonly onWindowFocus = () => {
+    this.root.classList.toggle('is-unfocused', !this.root.ownerDocument.hasFocus());
+    if (this.root.ownerDocument.hasFocus()) {
+      this.root.querySelectorAll('.miref-ov-caret').forEach((caret) => {
+        caret.getAnimations().forEach((animation) => { animation.currentTime = 0; });
+      });
+    }
+  };
 
   constructor(options: OverlayLayerOptions) {
     this.cursorTarget = options.cursorTarget ?? null;
@@ -162,6 +170,9 @@ export class OverlayLayer {
     root.setAttribute('aria-hidden', 'true');
     options.host.appendChild(root);
     this.root = root;
+    doc.defaultView?.addEventListener('focus', this.onWindowFocus);
+    doc.defaultView?.addEventListener('blur', this.onWindowFocus);
+    this.onWindowFocus();
   }
 
   /** Replace the element whose CSS `cursor` is updated from `Overlay.cursor`. */
@@ -259,6 +270,8 @@ export class OverlayLayer {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.root.ownerDocument.defaultView?.removeEventListener('focus', this.onWindowFocus);
+    this.root.ownerDocument.defaultView?.removeEventListener('blur', this.onWindowFocus);
     this.clearNodes();
     if (this.cursorTarget && this.lastCursorName) {
       this.cursorTarget.style.cursor = '';
@@ -684,6 +697,7 @@ export class OverlayLayer {
       node.y = y;
       node.angle = angle;
       s.transform = placeTransform(x, y, angle);
+      if (!force) node.el.getAnimations().forEach((animation) => { animation.currentTime = 0; });
     }
     if (force || w !== node.w) {
       node.w = w;

@@ -78,6 +78,8 @@ impl DesktopWorkspace {
         let custom_folder = custom.is_some();
         let initial_root = custom.unwrap_or_else(|| config_root.clone());
         let library_root = Arc::new(RwLock::new(initial_root.clone()));
+        // Page-import scratch folders left by a crash or a tab closed mid-import (no tab is open yet).
+        ref_core::library::sweep_page_import_staging(&store::FileStore::with_roots(config_root.clone(), library_root.clone()));
         let library_coord = Arc::new(Mutex::new(
             crate::workspace::library::LibraryCoordinator::new(initial_root),
         ));
@@ -127,7 +129,7 @@ impl DesktopWorkspace {
                             if let Some((_, view)) = &host.mounted {
                                 view.update(cx, |studio, cx| {
                                     let modes = studio.core.modes();
-                                    if modes.overlay && modes.click_through {
+                                    if modes.effective_click_through() {
                                         studio.dispatch_event(click_through_off(), window, cx);
                                     }
                                 });
@@ -336,6 +338,13 @@ impl DesktopWorkspace {
                         (tab_strip::TabKind::Failed, Some(title.clone().unwrap_or_else(|| message.clone())), false, None)
                     }
                 };
+                let rename = match slot {
+                    TabSlot::Live { handle, .. } => {
+                        let studio = handle.read(cx);
+                        studio.title_rename.then(|| studio.ui_inputs.get("topbar:title").cloned()).flatten()
+                    }
+                    _ => None,
+                };
                 tab_strip::TabView {
                     id: tab.id(),
                     title: tab_title(title),
@@ -343,6 +352,7 @@ impl DesktopWorkspace {
                     active: Some(tab.id()) == active,
                     can_accept_transfer,
                     favicon,
+                    rename: rename.clone(),
                 }
             })
             .collect()
@@ -479,11 +489,32 @@ impl WindowHost {
             if window.is_window_active() {
                 cx.global_mut::<DesktopWorkspace>().tabs.focus(host.id);
                 if let Some((_, view)) = &host.mounted {
-                    view.update(cx, |studio, cx| studio.refresh_native_menus(window, cx));
+                    view.update(cx, |studio, cx| {
+                        // PureRef: activating the window from Dock/taskbar/Cmd+Tab restores pointer input.
+                        if studio.core.modes().transparent_to_mouse {
+                            studio.dispatch_event(click_through_off(), window, cx);
+                        }
+                        studio.refresh_native_menus(window, cx);
+                    });
                 }
             } else {
                 if let Some((_, view)) = &host.mounted {
-                    view.update(cx, |studio, _| studio.shell_ui.dragging_bar = None);
+                    view.update(cx, |studio, cx| {
+                        studio.shell_ui.dragging_bar = None;
+                        studio.shell_ui.right_down = None;
+                        studio.shell_ui.right_move_grab = None;
+                        studio.shell_ui.right_drag_pan = false;
+                        studio.shell_ui.locked_left_pan = false;
+                        studio.held_keys.clear();
+                        studio.space = false;
+                        // The key/mouse release happens in the other app: cancel the drag so its
+                        // preview reverts and the HUD and key swallowing end.
+                        if studio.core.gesture_active() {
+                            studio.dispatch_event(Event::PointerCancel, window, cx);
+                            studio.sync_cursor(window);
+                        }
+                        cx.notify();
+                    });
                 }
                 #[cfg(target_os = "linux")]
                 tab_move::local_capture_lost(host.id, cx);
@@ -593,8 +624,10 @@ impl WindowHost {
             self._view_changed = Some(cx.observe(&view, |_, _, cx| cx.notify()));
             self.mounted = Some((tab, view));
         } else {
-            platform::set_window_flags(window, false, false, false, 1.);
+            // Opening/lazy/failed slots keep the window-wide app opacity instead of flashing to 1.0.
+            platform::set_window_flags(window, ref_core::modes::WindowLevel::Normal, false, false, app_opacity());
             platform::set_click_through_hotkey_for_window(window, false);
+            platform::set_window_locked(window, false);
             platform::set_window_buttons(window, false);
             set_stage_fullscreen(&self.stage_claim, false, window);
         }
@@ -714,9 +747,14 @@ impl Render for WindowHost {
         let mut insets = tab_strip::default_insets(window.is_fullscreen(), platform);
         let mut windows = platform.is_windows();
         let mut has_selection = false;
+        let mut strip_alpha = 1.0_f32;
         if let Some(view) = &view {
             let studio = view.read(cx);
             strip_visible = tab_strip::visible(studio);
+            strip_alpha = studio.top_alpha();
+            if studio.edge_fading() {
+                window.request_animation_frame();
+            }
             if strip_visible {
                 insets = tab_strip::insets(
                     studio.core.traffic_light_clear_w(),
@@ -724,6 +762,25 @@ impl Render for WindowHost {
                 );
                 windows = studio.core.platform().is_windows();
                 has_selection = strip_has_selection(&studio.core);
+            }
+        }
+        let mut actions: Option<AnyElement> = None;
+        if strip_visible && let Some(view) = &view {
+            let shown = view.update(cx, |studio, scx| studio.strip_actions(window, scx));
+            if let Some((el, w)) = shown {
+                // Tabs yield the room the actions take; the actions sit at the strip's trailing edge.
+                actions = Some(
+                    div()
+                        .absolute()
+                        .top(px(tab_strip::TAB_TOP))
+                        .right(px(insets.1))
+                        .h(px(tab_strip::TAB_H))
+                        .flex()
+                        .items_center()
+                        .child(el)
+                        .into_any_element(),
+                );
+                insets.1 += w;
             }
         }
         let content: AnyElement = match view {
@@ -744,6 +801,7 @@ impl Render for WindowHost {
                 window,
                 cx,
             );
+            layer.extend(actions);
             // The strip is an opaque titlebar row: the platform caption controls must be painted
             // above it (and above the studio's own copy, which the strip covers) so Minimise,
             // Maximise/Snap and Close stay visible and hit-testable on every tab kind.
@@ -756,6 +814,10 @@ impl Render for WindowHost {
         // The strip and its buttons occlude mouse hitboxes behind them. Observe the capture
         // phase without adding a hitbox so caption buttons, close, + and menus still own presses.
         let root = root.when(strip_visible, |root| root.child(tab_move::pointer_listener(self.id)));
+        if strip_alpha < 1. {
+            // The edge reveal fades the strip together with the islands.
+            return root.child(content).child(div().absolute().inset_0().opacity(strip_alpha).children(layer));
+        }
         root.child(content).children(layer)
     }
 }
@@ -921,11 +983,29 @@ pub(crate) fn set_stage_fullscreen(claim: &Cell<bool>, stage: bool, window: &Win
     }
 }
 
-fn click_through_off() -> Event {
+thread_local! {
+    /// Last applied window-wide app opacity (`appOpacity`, 0..=1) for slots with no mounted Studio.
+    static APP_OPACITY: std::cell::Cell<f64> = const { std::cell::Cell::new(1.) };
+}
+
+/// Remember the window-wide app opacity a Studio last applied (normal, non-overlay windows).
+pub(crate) fn remember_app_opacity(opacity: f64) {
+    if opacity.is_finite() {
+        APP_OPACITY.with(|cell| cell.set(opacity.clamp(0., 1.)));
+    }
+}
+
+/// Window-wide app opacity to apply when no Studio is mounted in a window.
+pub(crate) fn app_opacity() -> f64 {
+    APP_OPACITY.with(std::cell::Cell::get)
+}
+
+/// Idempotent "turn click-through off" event: safe to send from several exits in one turn.
+pub(crate) fn click_through_off() -> Event {
     Event::Ui(
         ref_core::ui::Panel::Overlay,
-        "overlay:click-through".into(),
-        ref_core::ui::Value::Bool(false),
+        ref_core::modes::CLICK_THROUGH_OFF.into(),
+        ref_core::ui::Value::Click,
     )
 }
 
@@ -963,7 +1043,7 @@ pub(crate) fn open_window(
         titlebar: Some(TitlebarOptions {
             title: Some("MiRef".into()),
             appears_transparent: true,
-            traffic_light_position: cfg!(target_os = "macos").then(|| point(px(crate::shell::tab_strip::LIGHTS_X), px(13.5))),
+            traffic_light_position: cfg!(target_os = "macos").then(|| point(px(crate::shell::tab_strip::LIGHTS_X), px(crate::shell::tab_strip::LIGHTS_Y))),
         }),
         app_owns_titlebar_drag: true,
         focus,
@@ -1061,6 +1141,15 @@ pub(crate) fn refresh_tab_binding(tab: TabId, cx: &mut App) {
             }
         });
     }
+}
+
+/// The live studio session behind a tab, if it has one.
+pub(crate) fn live_studio(id: WindowId, tab: TabId, cx: &App) -> Option<Entity<Studio>> {
+    let registry = cx.global::<DesktopWorkspace>().tabs.window(id)?;
+    registry.tabs().iter().find(|t| t.id() == tab).and_then(|t| match t.slot() {
+        TabSlot::Live { handle, .. } => Some(handle.clone()),
+        _ => None,
+    })
 }
 
 pub(crate) fn activate(id: WindowId, tab: TabId, cx: &mut App) {
@@ -1395,6 +1484,217 @@ pub(crate) fn new_home_tab(id: WindowId, cx: &mut App) {
     rebalance_later(cx);
 }
 
+/// How a right-button drag past the click slop should be routed on desktop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RightDragAction {
+    /// Start an OS window move (PureRef default when windowed and unlocked).
+    MoveWindow,
+    /// Pan the canvas (PureRef: Pan while maximized = Right MB).
+    PanCanvas,
+    /// Do not intercept (either another nav preset owns RMB or the window is locked).
+    Ignore,
+}
+
+/// Screen point of a right-press made at window-local `start`: the window origin plus the offset, so the grab
+/// never mixes the queued event position with a later live cursor sample.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn right_grab_origin(window_xy: [f32; 2], start: [f32; 2]) -> [f32; 2] {
+    [window_xy[0] + start[0], window_xy[1] + start[1]]
+}
+
+/// Window frame `[x, y, w, h]` that keeps the grabbed point under the cursor at screen position `m`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn right_grab_frame(mouse0: [f32; 2], frame: [f32; 4], m: [f32; 2]) -> [f32; 4] {
+    [frame[0] + m[0] - mouse0[0], frame[1] + m[1] - mouse0[1], frame[2], frame[3]]
+}
+
+/// Decide how a right-button drag past the slop threshold should behave given the nav preset
+/// and current window state (`maximized` / `locked`).
+pub(crate) fn route_right_drag(
+    drag_moves_window: bool,
+    window_maximized: bool,
+    window_locked: bool,
+) -> RightDragAction {
+    if !drag_moves_window {
+        RightDragAction::Ignore
+    } else if window_maximized {
+        RightDragAction::PanCanvas
+    } else if window_locked {
+        RightDragAction::Ignore
+    } else {
+        RightDragAction::MoveWindow
+    }
+}
+
+/// One Left-MB press on the board canvas, as seen by [`should_pan_left_while_locked`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LeftPress {
+    pub window_locked: bool,
+    /// `canvasLocked` (Lock camera): panning is off, so presses go to the board as usual.
+    pub canvas_locked: bool,
+    pub tool: ref_core::tool::Tool,
+    pub crop_mode: bool,
+    pub editing_text: bool,
+    /// Any of Shift / Alt / Ctrl / Cmd held.
+    pub modifiers: bool,
+    pub held: Option<char>,
+    pub clicks: usize,
+    /// No item, handle, rotate zone or connector end under the press ([`ref_core::Core::empty_canvas_at`]).
+    pub empty_canvas: bool,
+}
+
+/// PureRef "Pan (while locked): Left MB" — while the window is locked, a plain single Left-MB press
+/// on EMPTY canvas pans. Items, handles, double-clicks, modifier drags, held-letter tools, crop
+/// mode and text editing keep their normal behaviour, and a locked camera never pans.
+pub(crate) fn should_pan_left_while_locked(press: LeftPress) -> bool {
+    press.window_locked
+        && !press.canvas_locked
+        && press.tool == ref_core::tool::Tool::Select
+        && !press.crop_mode
+        && !press.editing_text
+        && !press.modifiers
+        && press.held.is_none()
+        && press.clicks < 2
+        && press.empty_canvas
+}
+
+/// Target window frame (global top-left logical points) and matching camera for `Action::ResizeToSelection`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ResizeToSelectionPlan {
+    /// Global top-left logical rectangle `[x, y, width, height]` clamped to the display work area.
+    pub frame: [f32; 4],
+    /// Camera placing the selection centered in the resized window (preserving zoom when it fits).
+    pub camera: ref_core::camera::Camera,
+}
+
+/// Compute the target window frame and camera to wrap tightly around world-space `extent`
+/// (`[min_x, min_y, max_x, max_y]`), centered on its current screen location and clamped inside `work_area`.
+/// `top_inset` is opaque window chrome over the canvas top (the desktop tab strip): the selection
+/// is placed in the visible area below it.
+pub(crate) fn plan_resize_to_selection(
+    win_rect: [f32; 4],
+    extent: [f64; 4],
+    camera: ref_core::camera::Camera,
+    work_area: [f32; 4],
+    min_size: [f32; 2],
+    pad: f32,
+    top_inset: f32,
+) -> Option<ResizeToSelectionPlan> {
+    if !win_rect.iter().all(|v| v.is_finite())
+        || !extent.iter().all(|v| v.is_finite())
+        || !work_area.iter().all(|v| v.is_finite())
+        || !camera.zoom.is_finite()
+        || camera.zoom <= 0.0
+        || work_area[2] < 1.0
+        || work_area[3] < 1.0
+    {
+        return None;
+    }
+    let pad = if pad.is_finite() { pad.max(0.0) } else { 0.0 };
+    let top = if top_inset.is_finite() { top_inset.max(0.0) } else { 0.0 };
+    let [ax, ay, aw, ah] = work_area;
+    let a = camera.to_screen([extent[0], extent[1]]);
+    let b = camera.to_screen([extent[2], extent[3]]);
+    let sx = a[0].min(b[0]);
+    let sy = a[1].min(b[1]);
+    let sw = (a[0] - b[0]).abs();
+    let sh = (a[1] - b[1]).abs();
+
+    let min_w = min_size[0].max(1.0).min(aw);
+    let min_h = min_size[1].max(1.0).min(ah);
+    let target_w = (sw as f32 + pad * 2.0).clamp(min_w, aw).round();
+    let target_h = (sh as f32 + pad * 2.0 + top).clamp(min_h, ah).round();
+
+    let center_x = win_rect[0] + sx as f32 + sw as f32 * 0.5;
+    let center_y = win_rect[1] + sy as f32 + sh as f32 * 0.5;
+    let max_x = (ax + aw - target_w).max(ax);
+    let max_y = (ay + ah - target_h).max(ay);
+    let target_x = (center_x - target_w * 0.5).clamp(ax, max_x).round();
+    let target_y = (center_y - top - (target_h - top) * 0.5).clamp(ay, max_y).round();
+
+    let ew = (extent[2] - extent[0]).max(1.0);
+    let eh = (extent[3] - extent[1]).max(1.0);
+    let inner_w = (f64::from(target_w) - f64::from(pad) * 2.0).max(1.0);
+    let inner_h = (f64::from(target_h) - f64::from(pad) * 2.0 - f64::from(top)).max(1.0);
+    let zoom = if sw <= inner_w + 0.5 && sh <= inner_h + 0.5 {
+        camera.zoom
+    } else {
+        (inner_w / ew)
+            .min(inner_h / eh)
+            .min(camera.zoom)
+            .clamp(ref_core::camera::ZOOM_MIN, ref_core::camera::ZOOM_MAX)
+    };
+    let wcx = (extent[0] + extent[2]) * 0.5;
+    let wcy = (extent[1] + extent[3]) * 0.5;
+    let scale_x = if camera.flip_x { -zoom } else { zoom };
+    let next_camera = ref_core::camera::Camera {
+        x: f64::from(target_w) * 0.5 - wcx * scale_x,
+        y: f64::from(top) + (f64::from(target_h) - f64::from(top)) * 0.5 - wcy * zoom,
+        zoom,
+        flip_x: camera.flip_x,
+    };
+    Some(ResizeToSelectionPlan {
+        frame: [target_x, target_y, target_w, target_h],
+        camera: next_camera,
+    })
+}
+
+/// Compute initial bounds for a freshly spawned desktop window (`Action::NewWindow`), staggered from
+/// `origin` when available and always unmaximized.
+pub(crate) fn next_new_window_rect(
+    origin: Option<platform::WindowRect>,
+    default_size: [f32; 2],
+) -> platform::WindowRect {
+    const STAGGER: f32 = 28.0;
+    match origin {
+        Some(mut rect) => {
+            rect.x += STAGGER;
+            rect.y += STAGGER;
+            rect.maximized = false;
+            rect
+        }
+        None => platform::WindowRect {
+            x: 0.0,
+            y: 0.0,
+            width: default_size[0],
+            height: default_size[1],
+            maximized: false,
+            display_uuid: None,
+        },
+    }
+}
+
+/// Open a new desktop window hosting a fresh Home/Library tab (`Action::NewWindow`, `⌥⇧⌘N`).
+pub(crate) fn open_new_window(origin: Option<AnyWindowHandle>, cx: &mut App) {
+    let wanted = [theme::WINDOW_DEFAULT_W, theme::WINDOW_DEFAULT_H];
+    let origin_rect = origin.and_then(|handle| {
+        handle
+            .update(cx, |_, window, _| platform::query_window_bounds(window))
+            .ok()
+            .flatten()
+    });
+    let (bounds, display) = if origin_rect.is_some() {
+        platform::clamp_window_bounds(next_new_window_rect(origin_rect, wanted), wanted, cx)
+    } else {
+        (
+            WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(wanted[0]), px(wanted[1])),
+                cx,
+            )),
+            None,
+        )
+    };
+    let _ = open_window(
+        Some((Source::Library, None, false)),
+        bounds,
+        display,
+        true,
+        false,
+        cx,
+    );
+}
+
 /// Publish the tab strip's explicit "Copy selection to this board" command.
 ///
 /// Wave 4 records the intent on the workspace so the menu row is translated, focus-safe and
@@ -1721,6 +2021,17 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn right_grab_keeps_the_press_point_under_the_cursor_from_the_first_frame() {
+        // Window at (100, 50), pressed at local (30, 20) => grab point (130, 70) on screen.
+        let mouse0 = right_grab_origin([100., 50.], [30., 20.]);
+        assert_eq!(mouse0, [130., 70.]);
+        // Cursor still on the press point: the window has not moved (no lag offset).
+        assert_eq!(right_grab_frame(mouse0, [100., 50., 800., 600.], [130., 70.]), [100., 50., 800., 600.]);
+        // Cursor moved by (+6, -4): the very first frame already moves the window by the same delta.
+        assert_eq!(right_grab_frame(mouse0, [100., 50., 800., 600.], [136., 66.]), [106., 46., 800., 600.]);
+    }
+
+    #[test]
     fn visible_hosts_and_harness_drive_budget_division() {
         let budget = 256 * 1024 * 1024;
         // Hidden/occluded hosts do not dilute visible windows' texture budget.
@@ -1757,7 +2068,7 @@ mod tests {
 
         for platform in [Platform::Mac, Platform::Windows, Platform::Linux] {
             let cases = [
-                ("mod+t", Action::NewTab),
+                ("shift+mod+n", Action::NewTab),
                 ("mod+w", Action::CloseTab),
                 ("ctrl+tab", Action::NextTab),
                 ("ctrl+pagedown", Action::NextTab),
@@ -2524,6 +2835,7 @@ mod tests {
                 let (win_id, tab1, view1) = open_visible_test_window(cx);
                 view1.update(cx, |studio, cx| {
                     studio.core.set_device(Box::new(TestDevice));
+                    studio.core.set_capabilities(ref_core::Capabilities::all().with_canvas_first());
                     library::create_fixture(&mut studio.core, "Original Title", Vec::new());
                     let _ = library::save(&mut studio.core);
                     studio.record_board_identity(cx);
@@ -2540,14 +2852,28 @@ mod tests {
             }
         });
 
-        // Render tab1 once so ui_view builds the `topbar:title` InputState and InputMeta.
+        // Double-clicking the active tab (or "Rename board…") dispatches `Action::RenameBoard`; the
+        // tab strip then shows the inline editor backed by the `topbar:title` input.
+        let (win_id, tab1, view1, tab2, view2) = state_slot.borrow().clone().unwrap();
+        handle.update(|cx| {
+            update_host(win_id, cx, |_, window, cx| {
+                view1.update(cx, |studio, cx| {
+                    studio.dispatch_event(Event::Run(ref_core::action::Action::RenameBoard), window, cx);
+                });
+            })
+            .unwrap();
+        });
         platform.request_frame();
         platform.drain_foreground();
+        handle.update(|cx| {
+            let views = cx.global::<DesktopWorkspace>().tab_views(win_id, cx);
+            let shown = views.iter().find(|t| t.id == tab1).unwrap();
+            assert!(shown.rename.is_some(), "tab strip shows the inline title editor");
+        });
 
-        let (win_id, tab1, view1, tab2, view2) = state_slot.borrow().clone().unwrap();
         let broker = broker_slot.borrow().clone().unwrap();
 
-        // Type a new title in tab1's topbar:title input, disconnect the library drive, then switch to tab2.
+        // Type a new title in the tab's inline editor, disconnect the library drive, then switch to tab2.
         handle.update(|cx| {
             update_host(win_id, cx, |_, window, cx| {
                 view1.update(cx, |studio, cx| {
@@ -2680,5 +3006,118 @@ mod tests {
 
         broker.shutdown();
         drop(handle);
+    }
+
+    #[test]
+    fn mouse_routing_while_maximized_and_locked() {
+        // Right-drag routing table: PureRef preset moves window when normal, pans when maximized,
+        // and refuses to move when locked; non-MoveWindow presets (e.g. MiRef) are never intercepted.
+        for (moves_win, max, locked, want) in [
+            (true, false, false, RightDragAction::MoveWindow),
+            (true, true, false, RightDragAction::PanCanvas),
+            (true, true, true, RightDragAction::PanCanvas),
+            (true, false, true, RightDragAction::Ignore),
+            (false, false, false, RightDragAction::Ignore),
+            (false, true, false, RightDragAction::Ignore),
+            (false, false, true, RightDragAction::Ignore),
+        ] {
+            assert_eq!(
+                route_right_drag(moves_win, max, locked),
+                want,
+                "route_right_drag({moves_win}, {max}, {locked})"
+            );
+        }
+
+        // Left-drag pan while locked only engages for a plain single press on empty canvas.
+        use ref_core::tool::Tool;
+        let base = LeftPress {
+            window_locked: true,
+            canvas_locked: false,
+            tool: Tool::Select,
+            crop_mode: false,
+            editing_text: false,
+            modifiers: false,
+            held: None,
+            clicks: 1,
+            empty_canvas: true,
+        };
+        assert!(should_pan_left_while_locked(base));
+        let blocked: [(&str, LeftPress); 9] = [
+            ("unlocked", LeftPress { window_locked: false, ..base }),
+            ("camera locked", LeftPress { canvas_locked: true, ..base }),
+            ("other tool", LeftPress { tool: Tool::Draw, ..base }),
+            ("crop", LeftPress { crop_mode: true, ..base }),
+            ("text edit", LeftPress { editing_text: true, ..base }),
+            ("modifier", LeftPress { modifiers: true, ..base }),
+            ("held tool", LeftPress { held: Some('c'), ..base }),
+            ("double-click", LeftPress { clicks: 2, ..base }),
+            ("on item/handle", LeftPress { empty_canvas: false, ..base }),
+        ];
+        for (name, press) in blocked {
+            assert!(!should_pan_left_while_locked(press), "{name}");
+        }
+    }
+
+    #[test]
+    fn resize_to_selection_geometry_and_new_window_stagger() {
+        let work = [0.0_f32, 25.0, 1440.0, 875.0];
+        let min = [320.0_f32, 240.0];
+        let win = [100.0_f32, 100.0, 1200.0, 800.0];
+
+        // Fits at current zoom: preserves zoom, centers selection inside padded window.
+        let cam = ref_core::camera::Camera { x: 200.0, y: 150.0, zoom: 1.5, flip_x: false };
+        let extent = [100.0, 100.0, 400.0, 300.0]; // 300x200 world -> 450x300 screen
+        let plan = plan_resize_to_selection(win, extent, cam, work, min, 16.0, 0.0).unwrap();
+        assert_eq!(plan.frame[2], 482.0);
+        assert_eq!(plan.frame[3], 332.0);
+        assert!((plan.camera.zoom - 1.5).abs() < 1e-9);
+        let centered = plan.camera.to_screen([250.0, 200.0]);
+        assert!((centered[0] - 241.0).abs() < 1e-6);
+        assert!((centered[1] - 166.0).abs() < 1e-6);
+
+        // Tiny selection clamps up to min window size while keeping selection centered.
+        let tiny = plan_resize_to_selection(win, [0.0, 0.0, 40.0, 30.0], cam, work, min, 16.0, 0.0).unwrap();
+        assert_eq!(tiny.frame[2], 320.0);
+        assert_eq!(tiny.frame[3], 240.0);
+        assert!((tiny.camera.zoom - 1.5).abs() < 1e-9);
+
+        // Oversized selection clamps to work area and scales zoom down to fit with padding.
+        let huge = plan_resize_to_selection(win, [0.0, 0.0, 2000.0, 1500.0], cam, work, min, 16.0, 0.0).unwrap();
+        assert_eq!(huge.frame, [0.0, 25.0, 1440.0, 875.0]);
+        assert!(huge.camera.zoom < cam.zoom);
+        let top_left = huge.camera.to_screen([0.0, 0.0]);
+        let bot_right = huge.camera.to_screen([2000.0, 1500.0]);
+        assert!(top_left[0] >= 15.5 && bot_right[0] <= 1424.5);
+        assert!(top_left[1] >= 15.5 && bot_right[1] <= 859.5);
+
+        // Horizontally flipped camera keeps flip_x and centers the world extent accurately.
+        let flipped_cam = ref_core::camera::Camera { x: 800.0, y: 100.0, zoom: 1.0, flip_x: true };
+        let flipped = plan_resize_to_selection(win, [100.0, 50.0, 500.0, 350.0], flipped_cam, work, min, 16.0, 0.0).unwrap();
+        assert!(flipped.camera.flip_x);
+        let fc = flipped.camera.to_screen([300.0, 200.0]);
+        assert!((fc[0] - f64::from(flipped.frame[2]) * 0.5).abs() < 1e-6);
+        assert!((fc[1] - f64::from(flipped.frame[3]) * 0.5).abs() < 1e-6);
+
+        // A 38 px tab strip on top: the selection sits fully below it, centered in the visible area.
+        let strip = plan_resize_to_selection(win, extent, cam, work, min, 16.0, 38.0).unwrap();
+        assert_eq!((strip.frame[2], strip.frame[3]), (482.0, 370.0));
+        let top_left = strip.camera.to_screen([100.0, 100.0]);
+        let bottom = strip.camera.to_screen([400.0, 300.0]);
+        assert!((top_left[1] - (38.0 + 16.0)).abs() < 1e-6, "{top_left:?}");
+        assert!((bottom[1] - (370.0 - 16.0)).abs() < 1e-6, "{bottom:?}");
+        // Same screen spot as without the strip: the visible area's centre maps to the old centre.
+        assert_eq!(strip.frame[1] + 38.0 + (370.0 - 38.0) * 0.5, plan.frame[1] + 332.0 * 0.5);
+
+        // New window staggers from origin and clears maximized state.
+        let origin = platform::WindowRect {
+            x: 100.0,
+            y: 80.0,
+            width: 1100.0,
+            height: 700.0,
+            maximized: true,
+            display_uuid: Some("d1".into()),
+        };
+        let next = next_new_window_rect(Some(origin), [1280.0, 800.0]);
+        assert_eq!((next.x, next.y, next.width, next.height, next.maximized), (128.0, 108.0, 1100.0, 700.0, false));
     }
 }

@@ -3,6 +3,8 @@
 // for a texture (it breaks premultiplied alpha on soft edges); always `createImageBitmap` with premultiply.
 import { imageSize } from './image-size';
 import { desaturateRgba } from './desaturate';
+import { animHandler, type AnimRequest, type AnimResponse } from './webp-anim';
+import { SVG_HEAD_BYTES, isSvgHead, svgBitmap } from './svg';
 
 export interface DecodeRequest {
   id: number;
@@ -32,11 +34,16 @@ export interface DecodeResponse {
 }
 
 const scope = self as unknown as {
-  onmessage: ((e: MessageEvent<DecodeRequest>) => void) | null;
-  postMessage(msg: DecodeResponse, transfer?: Transferable[]): void;
+  onmessage: ((e: MessageEvent<DecodeRequest | AnimRequest>) => void) | null;
+  postMessage(msg: DecodeResponse | AnimResponse, transfer?: Transferable[]): void;
 };
 
 export async function decode(req: DecodeRequest): Promise<Omit<DecodeResponse, 'id'>> {
+  if (isSvgHead(new Uint8Array(await req.blob.slice(0, SVG_HEAD_BYTES).arrayBuffer()))) {
+    // `createImageBitmap` rejects SVG in workers: only the main-thread path (no workers) can draw it here.
+    if (typeof document === 'undefined') throw new Error('SVG decodes on the main thread');
+    return { ...(await svgBitmap(req.blob, req.side, req.gray, req.nearest)), path: 'direct' };
+  }
   const native = await imageSize(req.blob);
   let w: number, h: number;
   if (native) {
@@ -92,8 +99,15 @@ export async function decode(req: DecodeRequest): Promise<Omit<DecodeResponse, '
 }
 
 if (typeof (globalThis as { WorkerGlobalScope?: unknown }).WorkerGlobalScope !== 'undefined') {
+  const anim = animHandler();
   scope.onmessage = async (e) => {
     const { id } = e.data;
+    if ('anim' in e.data) {
+      // Animated WebP frames for the GIF player where `ImageDecoder` is missing.
+      const out = await anim(e.data).catch((err: unknown) => ({ id, error: String(err) }) as AnimResponse);
+      scope.postMessage(out, out.bitmap ? [out.bitmap] : []);
+      return;
+    }
     try {
       const out = await decode(e.data);
       scope.postMessage({ id, ...out }, out.bitmap ? [out.bitmap] : []);

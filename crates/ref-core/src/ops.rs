@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 /// Cross-board copy: selection snapshots and zoom-ratio placement for the target board.
 pub mod transfer;
 
-fn fresh_id(board: &mut Board) -> String {
+pub(crate) fn fresh_id(board: &mut Board) -> String {
     loop {
         let id = board.new_id();
         if board.get(&id).is_none()
@@ -54,6 +54,9 @@ pub fn duplicate(board: &mut Board, ids: &[String], zoom: f64) -> Option<Command
         } else {
             let mut copy = edit::duplicate_item(item, zoom);
             copy.id = id_map[&item.id].clone();
+            if let Some(group) = crate::attach::remap_group(item.group.as_deref(), &id_map) {
+                copy.group = group;
+            }
             copies.push(copy);
         }
     }
@@ -124,6 +127,41 @@ pub fn delete(board: &Board, ids: &[String]) -> Option<Command> {
                 || item.end_binding.as_deref().is_some_and(|b| deleted_set.contains(b)))
         {
             deleted.push(item.id.clone());
+        }
+    }
+    Some(Command::Delete { ids: deleted })
+}
+
+/// What the eraser removes, as one exact delete (one undo step).
+///
+/// Re-reads the committed board: a path that is gone, locked, hidden, no longer a path, or bound by a
+/// locked connector is skipped. Unlocked connectors bound to an erased path go in the same step so no
+/// binding dangles. Nothing else is added: no group expansion, so an attached stroke leaves its image.
+pub fn erase(board: &Board, ids: &[String]) -> Option<Command> {
+    let connectors: Vec<&Node> = board
+        .items()
+        .into_iter()
+        .filter_map(|item| board.committed(&item.id))
+        .filter(|item| item.kind == Kind::Connector)
+        .collect();
+    let pinned = crate::select::locked_connector_bindings(connectors.iter().copied());
+    let mut deleted: Vec<String> = Vec::new();
+    for id in ids {
+        let Some(item) = board.committed(id) else { continue };
+        if item.kind == Kind::Path && !item.locked && !item.hidden && !pinned.contains(id.as_str()) && !deleted.contains(id) {
+            deleted.push(id.clone());
+        }
+    }
+    if deleted.is_empty() {
+        return None;
+    }
+    let erased: HashSet<String> = deleted.iter().cloned().collect();
+    for connector in connectors {
+        if !connector.locked
+            && (connector.start_binding.as_deref().is_some_and(|b| erased.contains(b))
+                || connector.end_binding.as_deref().is_some_and(|b| erased.contains(b)))
+        {
+            deleted.push(connector.id.clone());
         }
     }
     Some(Command::Delete { ids: deleted })
@@ -418,7 +456,10 @@ pub fn paste(core: &mut crate::Core, text: &str) -> Vec<crate::Effect> {
     for (k, mut item) in items.into_iter().enumerate() {
         let had_binding = item.start_binding.is_some() || item.end_binding.is_some();
         item.id = ids[&item.id].clone();
-        item.group = item.group.as_ref().map(|g| group_remap.entry(g.clone()).or_insert_with(|| fresh_id(board)).clone());
+        item.group = match crate::attach::remap_group(item.group.as_deref(), &ids) {
+            Some(group) => group,
+            None => item.group.as_ref().map(|g| group_remap.entry(g.clone()).or_insert_with(|| fresh_id(board)).clone()),
+        };
         item.start_binding = item.start_binding.as_ref().and_then(|id| ids.get(id).cloned());
         item.end_binding = item.end_binding.as_ref().and_then(|id| ids.get(id).cloned());
         if copied
@@ -458,8 +499,8 @@ pub fn paste(core: &mut crate::Core, text: &str) -> Vec<crate::Effect> {
             pasted_groups.insert(
                 new_id.clone(),
                 Group {
-                    name: group.name,
                     parent: group.parent.and_then(|p| group_remap.get(&p).cloned()),
+                    ..group
                 },
             );
         }
@@ -519,9 +560,13 @@ pub fn copy(core: &mut crate::Core, cut: bool) -> Vec<crate::Effect> {
         Err(error) => return vec![crate::Effect::Error(error.to_string())],
     };
     // A cut deletes the items before shells run, so only a copy can render the selection PNG.
-    let render = if cut { None } else { crate::export::selection_render(core) };
+    // One image copies its original (or edited) image with the payload; anything else keeps the selection render.
+    let single = if cut { None } else { crate::export::copy_single_image(core, &bundle.items, &json) };
     let command = cut.then(|| delete(board, &core.selection)).flatten();
-    let mut effects = vec![crate::Effect::CopyRich { text: json, render }];
+    let mut effects = vec![single.unwrap_or_else(|| {
+        let render = if cut { None } else { crate::export::selection_render(core) };
+        crate::Effect::CopyRich { text: json, render }
+    })];
     if let Some(command) = command { effects.extend(core.commit_board(command)); }
     effects
 }
@@ -531,6 +576,7 @@ pub fn group(core: &mut crate::Core, ungroup: bool) -> Vec<crate::Effect> {
     if crate::sync::read_only(core) {
         return vec![crate::Effect::Error(crate::i18n::tr("You can view this board but not edit it.").into_owned())];
     }
+    let new_fill = core.new_group_fill();
     let Some(board) = &mut core.board else { return Vec::new() };
     let selection = selected(board, &core.selection);
     if ungroup {
@@ -623,7 +669,7 @@ pub fn group(core: &mut crate::Core, ungroup: bool) -> Vec<crate::Effect> {
     }
     let new_gid = fresh_id(board);
     let mut put_groups: BTreeMap<String, Group> = BTreeMap::new();
-    put_groups.insert(new_gid.clone(), Group::default());
+    put_groups.insert(new_gid.clone(), Group { fill: new_fill, ..Group::default() });
     let mut locked_roots: BTreeSet<String> = BTreeSet::new();
     for root in &touched_roots {
         let has_locked = board
@@ -776,8 +822,13 @@ mod g1_tests {
         core.board = Some(Board::from_items("G1", nodes, 42).unwrap());
         run(&mut core, Action::Group);
         let original = snapshot(&core);
+        let original_group = original[0].group.clone().unwrap();
+        let group = Group { fill: Some("#123456".into()), ..Group::default() };
+        library::tests::successful(core.commit_board(Command::PutGroups {
+            groups: BTreeMap::from([(original_group, group.clone())]),
+        }));
         let json = run(&mut core, Action::Copy).into_iter().find_map(|e| match e {
-            Effect::CopyRich { text, .. } => Some(text), _ => None,
+            Effect::CopyRich { text, .. } | Effect::CopyImage { text, .. } => Some(text), _ => None,
         }).unwrap();
         library::tests::successful(paste(&mut core, &json));
         assert_eq!(snapshot(&core).len(), 6);
@@ -785,6 +836,7 @@ mod g1_tests {
         assert_eq!(pasted[1].x - pasted[0].x, original[1].x - original[0].x);
         assert_ne!(pasted[0].group, original[0].group);
         assert_eq!(pasted[0].group, pasted[1].group);
+        assert_eq!(core.board().unwrap().groups()[pasted[0].group.as_ref().unwrap()], group);
         assert_eq!(pasted[2].start_binding.as_deref(), Some(pasted[0].id.as_str()));
         assert_eq!(pasted[2].end_binding.as_deref(), Some(pasted[1].id.as_str()));
         run(&mut core, Action::Undo);
@@ -843,6 +895,7 @@ mod g1_tests {
     #[test]
     fn nested_group_click_selects_outermost_and_ungroup_peels_one_level() {
         let mut core = setup();
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
         // Group n0 + n1 into inner group g1.
         core.selection = vec!["n0".into(), "n1".into()];
         run(&mut core, Action::Group);
@@ -869,28 +922,30 @@ mod g1_tests {
             cmd: false,
             ctrl: false,
             clicks: 1,
-            space: false,
+            space: false, held: None,
             pressure: None,
         };
         for coarse in [false, true] {
             core.selection.clear();
             core.set_coarse_pointer(coarse);
             let (inside, outside) = if coarse {
-                ([20., 15.], [-3., 23.])
+                ([20., 15.], [-80., 23.])
             } else {
-                ([10., 2.], [10., -2.])
+                ([10., 2.], [10., -80.])
             };
             let sibling_b = [110., 85.];
             let sibling_b_far = [140., 85.];
+            // A member click selects that member; the group's empty space selects the outermost group.
+            let gap = [200., 50.];
             for (at, clicks, expected) in [
-                (inside, 1, &["n0", "n1", "n2"][..]),
-                (sibling_b, 2, &["n0", "n1", "n2"][..]),
-                (sibling_b_far, 2, &["n0", "n1", "n2"][..]),
+                (inside, 1, &["n0"][..]),
+                (gap, 1, &["n0", "n1", "n2"][..]),
                 (outside, 1, &[][..]),
-                (inside, 2, &["n0", "n1", "n2"][..]),
+                (sibling_b, 2, &["n1"][..]),
+                (outside, 1, &[][..]),
                 (inside, 2, &["n0"][..]),
+                (gap, 1, &["n0", "n1", "n2"][..]),
                 (outside, 1, &[][..]),
-                (inside, 1, &["n0", "n1", "n2"][..]),
             ] {
                 let state = core.ui_state(false, false);
                 let press = crate::gesture::Pointer { at, clicks, ..click };
@@ -918,7 +973,7 @@ mod g1_tests {
                 core.dispatch(Event::PointerUp(p2), &state);
                 let mut sel = core.selection.clone();
                 sel.sort();
-                assert_eq!(sel, vec!["n0", "n1", "n2"], "{kind} must clear group_click (coarse {coarse})");
+                assert_eq!(sel, vec!["n0"], "{kind} must clear group_click (coarse {coarse})");
             }
 
             // On desktop, pressing the group's 8px corner handle with clicks=2 resizes instead of editing.
@@ -942,7 +997,7 @@ mod g1_tests {
         }
         core.set_coarse_pointer(false);
 
-        // Double-clicking a grouped video after selecting the group opens the player.
+        // Double-clicking a grouped video drills in first; the next double-click focuses it and plays it in place.
         let mut vid = library::item("v0", Kind::Video, 500., 100.);
         vid.width = 100.;
         vid.height = 80.;
@@ -963,6 +1018,8 @@ mod g1_tests {
         let p2 = crate::gesture::Pointer { at: v_at, clicks: 2, ..click };
         core.dispatch(Event::PointerDown(p2), &state);
         core.dispatch(Event::PointerUp(p2), &state);
+        // A member click selects it alone, so the double-click plays it at once.
+        assert_eq!(core.selection(), &["v0".to_owned()][..]);
         assert_eq!(core.active_media(), Some("v0"));
         core.media.active = None;
         core.commit_board(Command::Delete { ids: vec!["v0".into(), "v1".into()] });
@@ -1124,7 +1181,7 @@ mod g1_tests {
         let copied = copy(&mut core, false)
             .into_iter()
             .find_map(|e| match e {
-                Effect::CopyRich { text, .. } => Some(text),
+                Effect::CopyRich { text, .. } | Effect::CopyImage { text, .. } => Some(text),
                 _ => None,
             })
             .unwrap();
@@ -1286,7 +1343,7 @@ mod g1_tests {
             core.library.assets.insert(id.clone(), library::Asset {
                 id, name: format!("{hash}.png"), mime: "image/png".into(), size: 1024,
                 width: w, height: h, duration: None, poster: None, storage: "local".into(),
-                dhash: None,
+                dhash: None, animated: false,
             });
         }
         let original = snapshot(&core);

@@ -2,7 +2,7 @@ import type { App } from '../api';
 import {
   DEFAULT_PANEL_SELECTOR,
   eventMods,
-  isPanelTarget,
+  shouldBlockCanvasWheel,
   surfacePoint,
 } from './mods';
 
@@ -65,13 +65,56 @@ export function attachWheel(
 
   let gestureScale: number | null = null;
   let destroyed = false;
+  const handled = new WeakSet<Event>();
 
-  const isIgnoredPanel = (target: EventTarget | null) =>
-    isPanelTarget(target, surface, panelSelector, options.isPanelTarget);
+  const matchesOverlayTarget = (
+    target: EventTarget | null,
+    clientX?: number,
+    clientY?: number,
+    fromSurface?: boolean,
+  ): boolean => {
+    if (fromSurface) return true;
+    if (target === surface) return true;
+    const node = target as Node | null;
+    if (node && typeof surface.contains === 'function' && surface.contains(node)) return true;
+    const host = (surface as { parentElement?: { contains?: (n: unknown) => boolean } | null }).parentElement;
+    const inHost = Boolean(host && node && typeof host.contains === 'function' && host.contains(node));
+    const el = target as { closest?: (sel: string) => Element | null } | null;
+    const inPanel = Boolean(panelSelector && el?.closest?.(panelSelector) != null);
+    if (!inHost && !inPanel) return false;
+    if (
+      typeof clientX === 'number' &&
+      typeof clientY === 'number' &&
+      Number.isFinite(clientX) &&
+      Number.isFinite(clientY)
+    ) {
+      const rect = surface.getBoundingClientRect();
+      if (
+        rect.width > 0 &&
+        rect.height > 0 &&
+        (clientX < rect.left ||
+          clientX > rect.left + rect.width ||
+          clientY < rect.top ||
+          clientY > rect.top + rect.height)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
 
-  const onWheel = (e: WheelEvent) => {
-    if (destroyed) return;
-    if (isIgnoredPanel(e.target)) return;
+  const isBlocked = (target: EventTarget | null, isPinch: boolean) =>
+    shouldBlockCanvasWheel(target, surface, {
+      isPinch,
+      customCheck: options.isPanelTarget,
+      win,
+    });
+
+  const handleWheel = (e: WheelEvent, fromSurface: boolean) => {
+    if (destroyed || handled.has(e)) return;
+    if (!matchesOverlayTarget(e.target, e.clientX, e.clientY, fromSurface)) return;
+    handled.add(e);
+    if (isBlocked(e.target, e.ctrlKey)) return;
 
     e.preventDefault();
 
@@ -101,27 +144,31 @@ export function attachWheel(
     notify();
   };
 
-  const onGestureStart = (raw: Event) => {
-    if (destroyed) return;
-    if (isIgnoredPanel(raw.target)) return;
+  const handleGestureStart = (raw: Event, fromSurface: boolean) => {
+    if (destroyed || handled.has(raw)) return;
+    const g = raw as SafariGestureEvent;
+    if (!matchesOverlayTarget(raw.target, g.clientX, g.clientY, fromSurface)) return;
+    handled.add(raw);
+    if (isBlocked(raw.target, true)) return;
     raw.preventDefault();
     if (options.isTouchPinching?.()) {
       gestureScale = null;
       return;
     }
-    const g = raw as SafariGestureEvent;
     gestureScale = Number.isFinite(g.scale) && g.scale > 0 ? g.scale : 1;
   };
 
-  const onGestureChange = (raw: Event) => {
-    if (destroyed) return;
-    if (isIgnoredPanel(raw.target)) return;
+  const handleGestureChange = (raw: Event, fromSurface: boolean) => {
+    if (destroyed || handled.has(raw)) return;
+    const g = raw as SafariGestureEvent;
+    if (!matchesOverlayTarget(raw.target, g.clientX, g.clientY, fromSurface)) return;
+    handled.add(raw);
+    if (isBlocked(raw.target, true)) return;
     raw.preventDefault();
     if (options.isTouchPinching?.()) {
       gestureScale = null;
       return;
     }
-    const g = raw as SafariGestureEvent;
     if (gestureScale === null || !Number.isFinite(g.scale) || g.scale <= 0) return;
 
     const ratio = g.scale / gestureScale;
@@ -140,13 +187,25 @@ export function attachWheel(
     notify();
   };
 
-  const onGestureEnd = (raw: Event) => {
-    if (destroyed) return;
-    if (!isIgnoredPanel(raw.target)) {
+  const handleGestureEnd = (raw: Event, fromSurface: boolean) => {
+    if (destroyed || handled.has(raw)) return;
+    const g = raw as SafariGestureEvent;
+    if (!matchesOverlayTarget(raw.target, g.clientX, g.clientY, fromSurface)) return;
+    handled.add(raw);
+    if (!isBlocked(raw.target, true)) {
       raw.preventDefault();
     }
     gestureScale = null;
   };
+
+  const onSurfaceWheel = (e: WheelEvent) => handleWheel(e, true);
+  const onDocWheelForward = (e: WheelEvent) => handleWheel(e, false);
+  const onSurfaceGestureStart = (e: Event) => handleGestureStart(e, true);
+  const onDocGestureStartForward = (e: Event) => handleGestureStart(e, false);
+  const onSurfaceGestureChange = (e: Event) => handleGestureChange(e, true);
+  const onDocGestureChangeForward = (e: Event) => handleGestureChange(e, false);
+  const onSurfaceGestureEnd = (e: Event) => handleGestureEnd(e, true);
+  const onDocGestureEndForward = (e: Event) => handleGestureEnd(e, false);
 
   // Document-level Safari zoom guard so pinch gestures never scale `visualViewport`.
   const onDocGesture = (e: Event) => {
@@ -162,10 +221,14 @@ export function attachWheel(
     gestureScale = null;
   };
 
-  surface.addEventListener('wheel', onWheel, { passive: false });
-  surface.addEventListener('gesturestart', onGestureStart, { passive: false });
-  surface.addEventListener('gesturechange', onGestureChange, { passive: false });
-  surface.addEventListener('gestureend', onGestureEnd, { passive: false });
+  surface.addEventListener('wheel', onSurfaceWheel, { passive: false });
+  surface.addEventListener('gesturestart', onSurfaceGestureStart, { passive: false });
+  surface.addEventListener('gesturechange', onSurfaceGestureChange, { passive: false });
+  surface.addEventListener('gestureend', onSurfaceGestureEnd, { passive: false });
+  doc.addEventListener('wheel', onDocWheelForward, { passive: false });
+  doc.addEventListener('gesturestart', onDocGestureStartForward, { passive: false });
+  doc.addEventListener('gesturechange', onDocGestureChangeForward, { passive: false });
+  doc.addEventListener('gestureend', onDocGestureEndForward, { passive: false });
   win.addEventListener('blur', onBlur);
 
   if (lockPageZoom) {
@@ -179,10 +242,14 @@ export function attachWheel(
     destroy() {
       if (destroyed) return;
       destroyed = true;
-      surface.removeEventListener('wheel', onWheel);
-      surface.removeEventListener('gesturestart', onGestureStart);
-      surface.removeEventListener('gesturechange', onGestureChange);
-      surface.removeEventListener('gestureend', onGestureEnd);
+      surface.removeEventListener('wheel', onSurfaceWheel);
+      surface.removeEventListener('gesturestart', onSurfaceGestureStart);
+      surface.removeEventListener('gesturechange', onSurfaceGestureChange);
+      surface.removeEventListener('gestureend', onSurfaceGestureEnd);
+      doc.removeEventListener('wheel', onDocWheelForward);
+      doc.removeEventListener('gesturestart', onDocGestureStartForward);
+      doc.removeEventListener('gesturechange', onDocGestureChangeForward);
+      doc.removeEventListener('gestureend', onDocGestureEndForward);
       win.removeEventListener('blur', onBlur);
       if (lockPageZoom) {
         doc.removeEventListener('gesturestart', onDocGesture);

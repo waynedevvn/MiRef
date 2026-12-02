@@ -38,6 +38,8 @@ pub struct DropItem {
     pub html: Vec<String>,
     /// Plain text from `public.utf8-plain-text` (priority 5).
     pub text: Option<String>,
+    /// Raw PureRef clipboard payload (`pureref/binary` / `com.trolltech.anymime.pureref--binary`).
+    pub pureref_binary: Option<Vec<u8>>,
 }
 
 /// Complete external drop or clipboard paste payload delivered by the shell in one event.
@@ -60,6 +62,16 @@ pub struct PreparedDropFile {
     pub name: String,
     /// Content hash (`blake3`, 64 lowercase hex characters) already stored in `core.store`.
     pub hash: String,
+}
+
+/// The representation a payload already carried for an image whose original is being fetched: placed
+/// once, only when every URL fails (a browser's re-encoded bitmap, a grid thumbnail).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FetchFallback {
+    /// Raw bytes still to be stored.
+    Bytes(DropFile),
+    /// A blob the shell already stored and primed (`Core::prime_media`) on the drop's board.
+    Prepared(PreparedDropFile),
 }
 
 /// Drop or paste whose prepared media blobs live in `core.store` already (no bytes copied into wasm),
@@ -150,11 +162,17 @@ pub enum ResolvedEntry {
         hint_kind: Kind,
         /// Lower-priority fallback URLs (e.g. HTML `<img src>` when `public.url` is an `<a href>`).
         fallbacks: Vec<String>,
-        /// Thumbnail bytes the payload already had, placed if every URL fails (Google grid cards).
-        local_fallback: Option<DropFile>,
+        /// Bitmap or thumbnail the payload already had, placed if every URL fails.
+        local_fallback: Option<FetchFallback>,
     },
     /// Plain text / MiRef items JSON fallback (paste only).
     PasteText(String),
+    /// Parsed PureRef clipboard scene (individual items with exact transforms and the optional
+    /// composite fallback image).
+    PureRefClipboard {
+        scene: ref_pur::ClipboardScene,
+        composite: Option<DropFile>,
+    },
 }
 
 /// Output of resolving all representations in a [`DropPayload`] before mutating the board.
@@ -194,6 +212,10 @@ impl ResolvedDrop {
                 let ResolvedEntry::Media { file, hash, mime, width, height } = &mut self.entries[index] else {
                     continue;
                 };
+                // An unreadable header stays in place: applying the drop reports it, nothing is stored.
+                if !library::is_supported_media_mime(mime) {
+                    continue;
+                }
                 let resolved = ResolvedMedia {
                     file: DropFile { name: file.name.clone(), bytes: std::mem::take(&mut file.bytes) },
                     hash: std::mem::take(hash),
@@ -217,21 +239,30 @@ impl ResolvedDrop {
 /// Own a media file from a borrowed payload together with the hash and header the core would
 /// otherwise compute twice.
 fn resolved_media(file: DropFile) -> ResolvedEntry {
-    let (mime, width, height) = library::sniff_mime_and_dims(&file.bytes);
+    let (mime, width, height) = library::probe_or_unknown(&file.bytes);
     let hash = blake3::hash(&file.bytes).to_hex().to_string();
     ResolvedEntry::Media { file, hash, mime, width, height }
 }
 
-/// Priority rank for raw pasteboard image UTIs (lower is preferred).
+/// Priority rank for raw pasteboard image UTIs / registered clipboard formats (lower is preferred).
+///
+/// Encoded files a source registered under their own type come first; the bitmaps a pasteboard
+/// synthesizes from them (`public.tiff` on macOS, `CF_DIB`/`CF_DIBV5` on Windows) come last, so a
+/// copied AVIF, HEIC, BMP, QOI or SVG arrives as its own bytes rather than as a converted bitmap.
 fn raw_image_rank(uti: &str) -> u8 {
     match uti.to_ascii_lowercase().as_str() {
         "com.compuserve.gif" | "image/gif" => 0,
         "org.webmproject.webp" | "public.webp" | "image/webp" => 1,
-        "public.png" | "image/png" => 2,
-        "public.jpeg" | "public.jpg" | "image/jpeg" => 3,
-        "public.tiff" | "image/tiff" => 4,
-        "com.microsoft.bmp" | "image/bmp" => 5,
-        _ => 6,
+        "public.avif" | "image/avif" => 2,
+        "public.heic" | "public.heif" | "image/heic" | "image/heif" => 3,
+        "public.png" | "image/png" => 4,
+        "public.jpeg" | "public.jpg" | "image/jpeg" => 5,
+        "public.svg-image" | "image/svg+xml" => 6,
+        "org.qoiformat.qoi" | "image/qoi" => 7,
+        "com.microsoft.bmp" | "image/bmp" => 8,
+        "public.tiff" | "image/tiff" => 9,
+        "cf_dibv5" | "cf_dib" => 10,
+        _ => 11,
     }
 }
 
@@ -244,6 +275,10 @@ fn synthetic_name_for_mime(mime: &str, uti: &str) -> String {
         "image/tiff" => "tiff",
         "image/bmp" => "bmp",
         "image/avif" => "avif",
+        "image/heic" => "heic",
+        "image/heif" => "heif",
+        "image/svg+xml" => "svg",
+        "image/qoi" => "qoi",
         "video/mp4" => "mp4",
         "video/webm" => "webm",
         _ => match uti.to_ascii_lowercase().as_str() {
@@ -265,16 +300,13 @@ fn is_board_filename(name: &str) -> bool {
 }
 
 fn is_supported_media_bytes(bytes: &[u8]) -> bool {
-    let mime = library::sniff_mime_and_dims(bytes).0;
+    let mime = library::probe_or_unknown(bytes).0;
     library::is_supported_media_mime(&mime)
 }
 
-/// Pick the single highest-priority valid raw image from a pasteboard item's image representations.
-pub fn pick_best_raw_image(images: &[RawImage]) -> Option<DropFile> {
-    pick_best_raw_image_with_limit(images, library::MAX_MEDIA_FILE_BYTES)
-}
-
-fn pick_best_raw_image_with_limit(images: &[RawImage], max_file_bytes: u64) -> Option<DropFile> {
+/// Pick the single highest-priority valid raw image without converting TIFF to PNG (used to defer
+/// large composite TIFF decoding when a PureRef binary payload is present).
+fn pick_raw_image_unconverted(images: &[RawImage], max_file_bytes: u64) -> Option<DropFile> {
     let mut ranked: Vec<(u8, usize, &RawImage)> = images
         .iter()
         .enumerate()
@@ -283,18 +315,49 @@ fn pick_best_raw_image_with_limit(images: &[RawImage], max_file_bytes: u64) -> O
         .collect();
     ranked.sort_by_key(|(rank, idx, _)| (*rank, *idx));
     for (_, _, img) in ranked {
+        // An over-limit composite is refused before it is cloned, so a fetch batch never holds it.
         if (img.bytes.len() as u64) > max_file_bytes {
-            return Some(DropFile {
-                name: synthetic_name_for_mime("", &img.uti),
-                bytes: img.bytes.clone(),
-            });
+            continue;
         }
-        let mime = library::sniff_mime_and_dims(&img.bytes).0;
+        let mime = library::probe_or_unknown(&img.bytes).0;
         if library::is_supported_media_mime(&mime) {
             return Some(DropFile {
                 name: synthetic_name_for_mime(&mime, &img.uti),
                 bytes: img.bytes.clone(),
             });
+        }
+    }
+    None
+}
+
+/// Pick the single highest-priority valid raw image from a pasteboard item's image representations.
+///
+/// The original bytes are kept as they are (a TIFF stays a TIFF); the renderers derive the display
+/// texture, including associated-alpha correction, from them.
+pub fn pick_best_raw_image(images: &[RawImage]) -> Option<DropFile> {
+    pick_best_raw_image_with_limit(images, library::MAX_MEDIA_FILE_BYTES)?.ok()
+}
+
+/// Like [`pick_best_raw_image`]; an image over `max_file_bytes` is reported as the size error
+/// without copying its bytes.
+fn pick_best_raw_image_with_limit(images: &[RawImage], max_file_bytes: u64) -> Option<Result<DropFile, String>> {
+    let mut ranked: Vec<(u8, usize, &RawImage)> = images
+        .iter()
+        .enumerate()
+        .filter(|(_, img)| !img.bytes.is_empty())
+        .map(|(idx, img)| (raw_image_rank(&img.uti), idx, img))
+        .collect();
+    ranked.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+    for (_, _, img) in ranked {
+        if let Err(msg) = library::validate_media_size_with_limit(img.bytes.len() as u64, max_file_bytes) {
+            return Some(Err(msg));
+        }
+        let mime = library::probe_or_unknown(&img.bytes).0;
+        if library::is_supported_media_mime(&mime) {
+            return Some(Ok(DropFile {
+                name: synthetic_name_for_mime(&mime, &img.uti),
+                bytes: img.bytes.clone(),
+            }));
         }
     }
     None
@@ -308,7 +371,7 @@ fn names_media_file(url: &str) -> bool {
     let Some((_, ext)) = last.rsplit_once('.') else { return false };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "avif" | "bmp" | "tif" | "tiff" | "heic" | "svg" | "mp4" | "webm" | "mov" | "m4v"
+        "jpg" | "jpeg" | "jfif" | "png" | "gif" | "webp" | "avif" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "qoi" | "svg" | "mp4" | "webm" | "mov" | "m4v"
     )
 }
 
@@ -344,7 +407,7 @@ pub fn decode_data_image(raw: &str) -> Option<DropFile> {
         .decode(compact.as_bytes())
         .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(compact.as_bytes()))
         .ok()?;
-    let (sniffed, _, _) = library::sniff_mime_and_dims(&bytes);
+    let (sniffed, _, _) = library::probe_or_unknown(&bytes);
     if !library::is_supported_image_mime(&sniffed) {
         return None;
     }
@@ -1215,6 +1278,22 @@ fn google_anchors_in(html: &str, base_url: Option<&str>) -> Vec<GoogleAnchor> {
 
 /// Ordered fetch chain for one direct URL: the URL's own upgraded candidates first, then the Google
 /// result's full image / source page / thumbnail, and finally the URL itself as a last resort.
+/// Whether an item's URL or HTML names the original of the raw bitmap next to it, so that bitmap (a
+/// browser re-encode, a grid thumbnail) waits as the last fallback behind the download.
+///
+/// A dragged or copied browser image carries its `src` as a URL naming a media file, or as the one
+/// `<img>` of its HTML. A page link alone is not evidence, and an HTML selection with several
+/// pictures is a rich-text copy whose bitmap stays the item.
+fn names_bitmap_original(urls: &[String], html_media: &[HtmlMedia], anchors: &[GoogleAnchor]) -> bool {
+    let google = urls.iter().any(|url| unwrap_google_imgres(url).is_some())
+        || anchors.iter().any(|anchor| anchor.image.is_some())
+        || (anchors.iter().any(|anchor| anchor.thumb.is_some()) && urls.iter().any(|url| is_google_thumbnail(url)));
+    let direct = |url: &str| matches!(classify_url(url), UrlKind::DirectMedia { .. });
+    google
+        || urls.iter().any(|url| names_media_file(url) && direct(url))
+        || matches!(html_media, [HtmlMedia::Url(url)] if direct(url) && !is_google_thumbnail(url))
+}
+
 fn direct_media_chain(
     url: &str,
     single: bool,
@@ -1333,6 +1412,15 @@ fn resolve_payload_with_limit(
             resolved.entries.push(ResolvedEntry::PasteText(text.to_owned()));
             continue;
         }
+        // PureRef binary clipboard: parse individual items and keep the raw composite for fallback.
+        if payload.from_paste
+            && let Some(raw_bin) = item.pureref_binary.as_deref()
+            && let Ok(scene) = ref_pur::parse_clipboard(raw_bin)
+        {
+            let composite = pick_raw_image_unconverted(&item.images, max_file_bytes);
+            resolved.entries.push(ResolvedEntry::PureRefClipboard { scene, composite });
+            continue;
+        }
         // Priority 1: File promises.
         if !item.promised_files.is_empty() {
             let mut accepted = false;
@@ -1363,25 +1451,24 @@ fn resolve_payload_with_limit(
         for fragment in &item.html {
             html_media.extend(extract_html_media(fragment, base_url));
         }
-        // A Google grid card often carries its gstatic thumbnail as raw pasteboard image data too;
-        // keep those bytes as the last resort while the anchor gives a full-size candidate.
-        let mut local_fallback: Option<DropFile> = None;
-        let google_full_source = item.local_files.is_empty()
-            && (item.urls.iter().any(|url| unwrap_google_imgres(url).is_some())
-                || anchors.iter().any(|anchor| anchor.image.is_some())
-                || (anchors.iter().any(|anchor| anchor.thumb.is_some())
-                    && item.urls.iter().any(|url| is_google_thumbnail(url))));
+        // A browser image (or a Google grid card) carries a bitmap next to the URL of its original:
+        // fetch the original first and keep those bytes as the last resort.
+        let mut local_fallback: Option<FetchFallback> = None;
+        let original_url = item.local_files.is_empty() && names_bitmap_original(&item.urls, &html_media, &anchors);
 
         // Priority 2: Raw image data (single highest-priority valid format per item). A file on
         // disk beats it: the raw data next to a file is a preview (Finder icon, the screenshot
         // thumbnail's small TIFF), smaller and blurrier than the file itself.
-        if let Some(img) = item.local_files.is_empty().then(|| pick_best_raw_image_with_limit(&item.images, max_file_bytes)).flatten() {
-            if let Err(msg) = library::validate_media_size_with_limit(img.bytes.len() as u64, max_file_bytes) {
-                resolved.errors.push(msg);
-                continue;
-            }
-            if google_full_source {
-                local_fallback = Some(img);
+        if let Some(picked) = item.local_files.is_empty().then(|| pick_best_raw_image_with_limit(&item.images, max_file_bytes)).flatten() {
+            let img = match picked {
+                Ok(img) => img,
+                Err(msg) => {
+                    resolved.errors.push(msg);
+                    continue;
+                }
+            };
+            if original_url {
+                local_fallback = Some(FetchFallback::Bytes(img));
             } else {
                 let hash = blake3::hash(&img.bytes).to_hex().to_string();
                 if seen_hashes.insert(hash) {
@@ -1583,7 +1670,7 @@ fn resolve_payload_with_limit(
         }
 
         // No fetch could carry the deferred raw thumbnail (no usable URL): place it as usual.
-        if let Some(file) = local_fallback.take() {
+        if let Some(FetchFallback::Bytes(file)) = local_fallback.take() {
             let hash = blake3::hash(&file.bytes).to_hex().to_string();
             if seen_hashes.insert(hash) {
                 resolved.entries.push(resolved_media(file));
@@ -1616,6 +1703,15 @@ fn resolve_owned_with_limit(
             entries.push(ResolvedEntry::PasteText(text.to_owned()));
             continue;
         }
+        // PureRef binary clipboard: parse individual items and keep the raw composite for fallback.
+        if from_paste
+            && let Some(raw_bin) = item.pureref_binary.as_deref()
+            && let Ok(scene) = ref_pur::parse_clipboard(raw_bin)
+        {
+            let composite = pick_raw_image_unconverted(&item.images, max_file_bytes);
+            entries.push(ResolvedEntry::PureRefClipboard { scene, composite });
+            continue;
+        }
         if !item.promised_files.is_empty() {
             let mut accepted = false;
             for file in item.promised_files {
@@ -1626,7 +1722,7 @@ fn resolve_owned_with_limit(
                     errors.push(msg);
                     accepted = true;
                 } else {
-                    let (mime, width, height) = library::sniff_mime_and_dims(&file.bytes);
+                    let (mime, width, height) = library::probe_or_unknown(&file.bytes);
                     if library::is_supported_media_mime(&mime) {
                         let hash = blake3::hash(&file.bytes).to_hex().to_string();
                         if seen_hashes.insert(hash.clone()) {
@@ -1647,24 +1743,23 @@ fn resolve_owned_with_limit(
         for fragment in &item.html {
             html_media.extend(extract_html_media(fragment, base_url));
         }
-        // Keep a raw thumbnail as last resort while the Google anchor gives a full-size candidate.
-        let mut local_fallback: Option<DropFile> = None;
-        let google_full_source = item.local_files.is_empty()
-            && (item.urls.iter().any(|url| unwrap_google_imgres(url).is_some())
-                || anchors.iter().any(|anchor| anchor.image.is_some())
-                || (anchors.iter().any(|anchor| anchor.thumb.is_some())
-                    && item.urls.iter().any(|url| is_google_thumbnail(url))));
+        // Keep the raw bitmap as last resort while a URL names its original (see the first resolver).
+        let mut local_fallback: Option<FetchFallback> = None;
+        let original_url = item.local_files.is_empty() && names_bitmap_original(&item.urls, &html_media, &anchors);
 
         // A file on disk beats the raw preview next to it (see the first resolver).
-        if let Some(img) = item.local_files.is_empty().then(|| pick_best_raw_image_with_limit(&item.images, max_file_bytes)).flatten() {
-            if let Err(msg) = library::validate_media_size_with_limit(img.bytes.len() as u64, max_file_bytes) {
-                errors.push(msg);
-                continue;
-            }
-            if google_full_source {
-                local_fallback = Some(img);
+        if let Some(picked) = item.local_files.is_empty().then(|| pick_best_raw_image_with_limit(&item.images, max_file_bytes)).flatten() {
+            let img = match picked {
+                Ok(img) => img,
+                Err(msg) => {
+                    errors.push(msg);
+                    continue;
+                }
+            };
+            if original_url {
+                local_fallback = Some(FetchFallback::Bytes(img));
             } else {
-                let (mime, width, height) = library::sniff_mime_and_dims(&img.bytes);
+                let (mime, width, height) = library::probe_or_unknown(&img.bytes);
                 let hash = blake3::hash(&img.bytes).to_hex().to_string();
                 if seen_hashes.insert(hash.clone()) {
                     entries.push(ResolvedEntry::Media { file: img, hash, mime, width, height });
@@ -1683,7 +1778,7 @@ fn resolve_owned_with_limit(
                     errors.push(msg);
                     accepted = true;
                 } else {
-                    let (mime, width, height) = library::sniff_mime_and_dims(&file.bytes);
+                    let (mime, width, height) = library::probe_or_unknown(&file.bytes);
                     if library::is_supported_media_mime(&mime) {
                         let hash = blake3::hash(&file.bytes).to_hex().to_string();
                         if seen_hashes.insert(hash.clone()) {
@@ -1743,7 +1838,7 @@ fn resolve_owned_with_limit(
                         accepted = true;
                     }
                     UrlKind::DataImage(file) => {
-                        let (mime, width, height) = library::sniff_mime_and_dims(&file.bytes);
+                        let (mime, width, height) = library::probe_or_unknown(&file.bytes);
                         let hash = blake3::hash(&file.bytes).to_hex().to_string();
                         if seen_hashes.insert(hash.clone()) {
                             entries.push(ResolvedEntry::Media { file, hash, mime, width, height });
@@ -1767,7 +1862,7 @@ fn resolve_owned_with_limit(
             for candidate in html_media {
                 match candidate {
                     HtmlMedia::Data(file) => {
-                        let (mime, width, height) = library::sniff_mime_and_dims(&file.bytes);
+                        let (mime, width, height) = library::probe_or_unknown(&file.bytes);
                         let hash = blake3::hash(&file.bytes).to_hex().to_string();
                         if seen_hashes.insert(hash.clone()) {
                             entries.push(ResolvedEntry::Media { file, hash, mime, width, height });
@@ -1796,7 +1891,7 @@ fn resolve_owned_with_limit(
                             accepted = true;
                         }
                         UrlKind::DataImage(file) => {
-                            let (mime, width, height) = library::sniff_mime_and_dims(&file.bytes);
+                            let (mime, width, height) = library::probe_or_unknown(&file.bytes);
                             let hash = blake3::hash(&file.bytes).to_hex().to_string();
                             if seen_hashes.insert(hash.clone()) {
                                 entries.push(ResolvedEntry::Media { file, hash, mime, width, height });
@@ -1846,7 +1941,7 @@ fn resolve_owned_with_limit(
                         }
                     }
                     UrlKind::DataImage(file) => {
-                        let (mime, width, height) = library::sniff_mime_and_dims(&file.bytes);
+                        let (mime, width, height) = library::probe_or_unknown(&file.bytes);
                         let hash = blake3::hash(&file.bytes).to_hex().to_string();
                         if seen_hashes.insert(hash.clone()) {
                             entries.push(ResolvedEntry::Media { file, hash, mime, width, height });
@@ -1865,8 +1960,8 @@ fn resolve_owned_with_limit(
             }
         }
 
-        if let Some(file) = local_fallback.take() {
-            let (mime, width, height) = library::sniff_mime_and_dims(&file.bytes);
+        if let Some(FetchFallback::Bytes(file)) = local_fallback.take() {
+            let (mime, width, height) = library::probe_or_unknown(&file.bytes);
             let hash = blake3::hash(&file.bytes).to_hex().to_string();
             if seen_hashes.insert(hash.clone()) {
                 entries.push(ResolvedEntry::Media { file, hash, mime, width, height });
@@ -1951,6 +2046,23 @@ pub fn handle_prepared(core: &mut Core, payload: PreparedDropPayload) -> Vec<Eff
         return effects;
     }
 
+    // MiRef's own rich clipboard: the items payload wins over its prepared preview PNG.
+    if from_paste
+        && let Some(text) = payload.text.as_deref().filter(|t| t.trim_start().starts_with("miref-items:v2:"))
+    {
+        let entries = vec![ResolvedEntry::PasteText(text.to_owned())];
+        return apply_resolved_drop(core, entries, Vec::new(), at, paste_target, None, was_dragging, from_paste);
+    }
+
+    // One prepared image next to a URL or HTML naming its original (a browser "Copy image" re-encodes
+    // it to PNG): fetch the original first and keep the stored copy as the last fallback.
+    if let [file] = payload.files.as_slice()
+        && payload.fallback_files.is_empty()
+        && let Some(entries) = prepared_with_original_url(core, file, &payload.urls, payload.html.as_deref())
+    {
+        return apply_resolved_drop(core, entries, Vec::new(), at, paste_target, None, was_dragging, from_paste);
+    }
+
     let mut seen_hashes = HashSet::new();
     let mut entries = Vec::with_capacity(payload.files.len());
     for f in payload.files {
@@ -1984,6 +2096,32 @@ pub fn handle_prepared(core: &mut Core, payload: PreparedDropPayload) -> Vec<Eff
     };
 
     apply_resolved_drop(core, entries, errors, at, paste_target, None, was_dragging, from_paste)
+}
+
+/// Entries for one prepared image whose URL or HTML names its original: a fetch of that original
+/// carrying the prepared blob as its fallback. `None` when the alternatives give no such fetch.
+fn prepared_with_original_url(
+    core: &Core,
+    file: &PreparedDropFile,
+    urls: &[String],
+    html: Option<&str>,
+) -> Option<Vec<ResolvedEntry>> {
+    let html: Vec<String> = html.map(str::to_owned).into_iter().collect();
+    let base_url = urls.first().map(String::as_str);
+    let anchors = google_anchors(&html, base_url);
+    let html_media: Vec<HtmlMedia> = html.iter().flat_map(|fragment| extract_html_media(fragment, base_url)).collect();
+    if !names_bitmap_original(urls, &html_media, &anchors) {
+        return None;
+    }
+    let item = DropItem { urls: urls.to_vec(), html, ..Default::default() };
+    let payload = DropPayload { items: vec![item], errors: Vec::new(), at: None, from_paste: false };
+    let (mut entries, _) =
+        resolve_owned_with_limit(payload, core.media_limits.max_file_bytes, &mut HashSet::new(), core.caps.tabs);
+    entries.retain(|entry| matches!(entry, ResolvedEntry::Fetch { .. }));
+    let ResolvedEntry::Fetch { local_fallback, .. } = entries.first_mut()? else { return None };
+    *local_fallback = Some(FetchFallback::Prepared(file.clone()));
+    entries.truncate(1);
+    Some(entries)
 }
 
 /// One media file of a drop that resolved to plain bytes, with its hash and sniffed header.
@@ -2052,14 +2190,15 @@ pub fn accepts_drop(core: &Core) -> bool {
 /// now, so a later pan or a second positioned paste cannot move the items while their blobs are
 /// prepared. Falls back to the viewport centre.
 pub fn drop_target(core: &mut Core, at: Option<[f64; 2]>, from_paste: bool) -> [f64; 2] {
+    let cam = core.shown_camera();
     if from_paste {
         if let Some(pt) = core.paste_at.take() {
             return pt;
         }
     } else if let Some(screen) = at {
-        return core.camera.to_world(screen);
+        return cam.to_world(screen);
     }
-    core.camera.to_world(core.viewport_center())
+    cam.to_world(core.viewport_center())
 }
 
 fn apply_resolved_drop(
@@ -2121,8 +2260,12 @@ fn apply_resolved_drop(
     {
         let mut effects: Vec<Effect> = errors.into_iter().map(Effect::Error).collect();
         let mut opened_legacy = false;
+        // On an open board a `.pur`/`.mir` first asks: into this board, or new board.
+        let ask_page = crate::pur_page::can_import_here(core);
+        let mut page_files = Vec::new();
         for entry in entries {
             match entry {
+                ResolvedEntry::Board(file) if ask_page => page_files.push((file.name, file.bytes)),
                 ResolvedEntry::Board(file) if core.caps.tabs && core.caps.library => {
                     effects.push(Effect::OpenIntent(crate::OpenIntent {
                         source: crate::OpenSource::BoardFile { name: file.name, bytes: file.bytes },
@@ -2147,6 +2290,9 @@ fn apply_resolved_drop(
                 }
                 _ => {}
             }
+        }
+        if !page_files.is_empty() {
+            effects.extend(crate::pur_page::request(core, page_files));
         }
         if was_dragging && !effects.contains(&Effect::View) {
             effects.push(Effect::View);
@@ -2188,21 +2334,22 @@ fn apply_resolved_drop(
         false
     };
 
+    let cam = core.shown_camera();
     let target = if created_board {
-        core.camera.to_world(core.viewport_center())
+        cam.to_world(core.viewport_center())
     } else if let Some(world) = world {
         world
     } else if let Some(screen) = at {
-        core.camera.to_world(screen)
+        cam.to_world(screen)
     } else if let Some(pt) = paste_target {
         pt
     } else {
-        core.camera.to_world(core.viewport_center())
+        cam.to_world(core.viewport_center())
     };
 
     let mut sync_nodes: Vec<Node> = Vec::new();
     let mut existing_dup: Option<String> = None;
-    let mut fetches: Vec<(String, Kind, Vec<String>, Option<DropFile>)> = Vec::new();
+    let mut fetches: Vec<(String, Kind, Vec<String>, Option<FetchFallback>)> = Vec::new();
     let mut stored_any_asset = false;
     let mut base_z = core
         .board
@@ -2220,13 +2367,7 @@ fn apply_resolved_drop(
         asset: crate::library::Asset,
     ) {
         *stored_any_asset = true;
-        let kind = if asset.mime == "image/gif" {
-            Kind::Gif
-        } else if asset.mime.starts_with("video/") {
-            Kind::Video
-        } else {
-            Kind::Image
-        };
+        let kind = asset.kind();
         if existing_dup.is_none() {
             *existing_dup = crate::dedup::find_existing_match(
                 core,
@@ -2257,10 +2398,10 @@ fn apply_resolved_drop(
                     effects.push(Effect::Error(tr("Unsupported media format").into_owned()));
                     continue;
                 }
-                if library::is_supported_image_mime(&mime)
-                    && let Err(msg) = library::validate_image_pixels_for(core, width, height)
-                {
-                    effects.push(Effect::Error(msg));
+                // Pixel ceilings bound derived decodes only; a malformed image header is refused
+                // instead of placed at an invented size.
+                if library::is_supported_image_mime(&mime) && library::probe_media(&file.bytes).is_none() {
+                    effects.push(Effect::Error(tr("Unsupported media format").into_owned()));
                     continue;
                 }
                 match library::store_blob_precomputed(core, &file.name, &file.bytes, hash, mime, width, height, false) {
@@ -2288,6 +2429,9 @@ fn apply_resolved_drop(
             ResolvedEntry::Fetch { url, hint_kind, fallbacks, local_fallback } => {
                 fetches.push((url, hint_kind, fallbacks, local_fallback));
             }
+            ResolvedEntry::PureRefClipboard { scene, composite } => {
+                effects.extend(media::apply_pureref_clipboard(core, scene, composite, target, &mut base_z));
+            }
             ResolvedEntry::Board(_) | ResolvedEntry::BoardLink(_) | ResolvedEntry::PasteText(_) => {}
         }
     }
@@ -2310,7 +2454,7 @@ fn apply_resolved_drop(
         for node in &mut sync_nodes {
             media::scale_media_node(core, node, scale);
         }
-        let gap = f64::from(theme::ARRANGE_GAP) / core.camera.zoom.max(1e-6);
+        let gap = f64::from(theme::ARRANGE_GAP) / core.shown_camera().zoom.max(1e-6);
         arrange::pack_centered(&mut sync_nodes, target, gap);
         let board = core.board.as_mut().unwrap();
         match board.commit(Command::Put { items: sync_nodes }) {
@@ -2527,7 +2671,7 @@ mod tests {
         let hash = blake3::hash(&bytes).to_hex().to_string();
         store.files.borrow_mut().insert(library::blob_path(Some(&board), &hash).unwrap(), bytes.clone());
         core.prime_media(crate::library::PrimedMedia {
-            hash: hash.clone(), mime: "image/png".into(), width: 8., height: 6., size: bytes.len() as u64, dhash: None,
+            hash: hash.clone(), mime: "image/png".into(), width: 8., height: 6., size: bytes.len() as u64, dhash: None, animated: false
         });
         // The user pans and a second positioned paste moves `paste_at` while the worker runs.
         core.camera.x = 5_000.;
@@ -2582,7 +2726,7 @@ mod tests {
         let hash = blake3::hash(&copy).to_hex().to_string();
         store.files.borrow_mut().insert(library::blob_path(Some(&board), &hash).unwrap(), copy.clone());
         core.prime_media(crate::library::PrimedMedia {
-            hash: hash.clone(), mime: "image/png".into(), width: 32., height: 24., size: copy.len() as u64, dhash: Some(dhash),
+            hash: hash.clone(), mime: "image/png".into(), width: 32., height: 24., size: copy.len() as u64, dhash: Some(dhash), animated: false
         });
         let st = core.ui_state(false, false);
         let effects = core.dispatch(
@@ -2679,7 +2823,7 @@ mod tests {
     }
 
     #[test]
-    fn media_drop_lands_at_its_own_pixel_size_on_screen() {
+    fn media_drop_lands_at_raw_size() {
         fn drop_sizes(zoom: f64, viewport: [f64; 4], files: &[(u32, u32)]) -> Vec<(f64, f64)> {
             let (mut core, _, _) = setup();
             library::create(&mut core, "Sizing", "");
@@ -2712,29 +2856,15 @@ mod tests {
             sizes
         }
 
-        // A 200×150 picture lands at its own 200 px on screen at every zoom.
-        for (zoom, expected_w) in [(0.05, 4000.0), (0.5, 400.0), (1.0, 200.0), (4.0, 50.0)] {
-            let sizes = drop_sizes(zoom, [0., 0., 1200., 800.], &[(200, 150)]);
-            assert_eq!(sizes.len(), 1, "zoom {zoom}");
-            assert!((sizes[0].0 - expected_w).abs() < 1e-6, "zoom {zoom}: {:?}", sizes[0]);
-            assert!((sizes[0].1 - expected_w * 0.75).abs() < 1e-6, "zoom {zoom}: {:?}", sizes[0]);
-        }
-
-        // Too big for the view: it shrinks to 90% of the view (400×300 -> 360×270 on screen).
-        let sizes = drop_sizes(1.0, [0., 0., 400., 300.], &[(800, 600)]);
-        assert!((sizes[0].0 - 360.0).abs() < 1e-6, "{sizes:?}");
-        assert!((sizes[0].1 - 270.0).abs() < 1e-6, "{sizes:?}");
-        let sizes = drop_sizes(0.5, [0., 0., 400., 300.], &[(800, 600)]);
-        assert!((sizes[0].0 - 720.0).abs() < 1e-6, "{sizes:?}");
-
-        // A batch takes one factor from its largest item, so 100×50 and 400×200 stay 1:4.
-        for (zoom, largest_w) in [(0.05, 8000.0), (0.5, 800.0), (1.0, 400.0), (4.0, 100.0)] {
-            let sizes = drop_sizes(zoom, [0., 0., 1200., 800.], &[(100, 50), (400, 200)]);
-            assert_eq!(sizes.len(), 2, "zoom {zoom}");
-            assert!((sizes[0].0 - largest_w / 4.0).abs() < 1e-6, "zoom {zoom}: {sizes:?}");
-            assert!((sizes[1].0 - largest_w).abs() < 1e-6, "zoom {zoom}: {sizes:?}");
-            assert!((sizes[0].1 - largest_w / 8.0).abs() < 1e-6, "zoom {zoom}: {sizes:?}");
-            assert!((sizes[1].1 - largest_w / 2.0).abs() < 1e-6, "zoom {zoom}: {sizes:?}");
+        // Raw size (one image pixel = one world unit) at every zoom, whatever the view, batches included.
+        for zoom in [0.05, 0.5, 1.0, 4.0] {
+            assert_eq!(drop_sizes(zoom, [0., 0., 1200., 800.], &[(200, 150)]), vec![(200.0, 150.0)], "zoom {zoom}");
+            assert_eq!(drop_sizes(zoom, [0., 0., 400., 300.], &[(800, 600)]), vec![(800.0, 600.0)], "zoom {zoom}");
+            assert_eq!(
+                drop_sizes(zoom, [0., 0., 1200., 800.], &[(100, 50), (400, 200)]),
+                vec![(100.0, 50.0), (400.0, 200.0)],
+                "zoom {zoom}"
+            );
         }
     }
 
@@ -2847,7 +2977,7 @@ mod tests {
         );
         assert!(landed.iter().any(|e| matches!(e, Effect::Items { changed, .. } if changed.len() == 1)));
         let placed = core.board().unwrap().get(&core.selection()[0]).unwrap();
-        assert_eq!((placed.width, placed.height), (900.0, 675.0), "a full image bigger than the view fits 90% of it");
+        assert_eq!((placed.width, placed.height), (1600.0, 1200.0), "a full image lands at its raw size, even bigger than the view");
 
         // Page without og:image: the grid thumbnail is kept, scaled up on screen.
         let (mut core, _, _) = setup();
@@ -2944,7 +3074,7 @@ mod tests {
         );
         assert!(fx.iter().any(|e| matches!(e, Effect::Items { changed, .. } if changed.len() == 1)), "{fx:?}");
         let placed = core.board().unwrap().get(&core.selection()[0]).unwrap();
-        assert_eq!((placed.width, placed.height), (400.0, 300.0), "its own 200 px on screen at zoom 0.5");
+        assert_eq!((placed.width, placed.height), (200.0, 150.0), "raw size at zoom 0.5");
     }
 
     #[test]
@@ -2988,10 +3118,10 @@ mod tests {
             .collect();
         sizes.sort_by(|a, b| a.0.total_cmp(&b.0));
         assert_eq!(sizes.len(), 2);
-        assert!((sizes[0].0 - 2000.0).abs() < 1e-6, "small item rescaled to the common factor: {sizes:?}");
-        assert!((sizes[1].0 - 8000.0).abs() < 1e-6, "largest item sets the common factor: {sizes:?}");
-        assert!((sizes[0].1 - 1000.0).abs() < 1e-6, "{sizes:?}");
-        assert!((sizes[1].1 - 4000.0).abs() < 1e-6, "{sizes:?}");
+        assert!((sizes[0].0 - 100.0).abs() < 1e-6, "raw size: {sizes:?}");
+        assert!((sizes[1].0 - 400.0).abs() < 1e-6, "raw size: {sizes:?}");
+        assert!((sizes[0].1 - 50.0).abs() < 1e-6, "{sizes:?}");
+        assert!((sizes[1].1 - 200.0).abs() < 1e-6, "{sizes:?}");
     }
 
     #[test]
@@ -3012,6 +3142,7 @@ mod tests {
                 urls: vec!["https://example.com/photo.png".into()],
                 html: vec![r#"<img src="https://example.com/photo.png">"#.into()],
                 text: Some("https://example.com/photo.png".into()),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -3019,14 +3150,16 @@ mod tests {
         assert_eq!(resolved.entries.len(), 1);
         assert!(matches!(&resolved.entries[0], ResolvedEntry::Media { file: f, .. } if f.name == "anim.gif"));
 
-        // 2. Raw image beats local file, URL, and HTML; GIF beats PNG beats TIFF without duplicates.
+        // 2. A browser image: the URL naming its original is fetched first; the best raw bitmap
+        // (GIF beats PNG beats TIFF) waits as its one fallback, without duplicates.
+        let images = vec![
+            RawImage { uti: "public.tiff".into(), bytes: tiff.clone() },
+            RawImage { uti: "public.png".into(), bytes: png.clone() },
+            RawImage { uti: "com.compuserve.gif".into(), bytes: gif.clone() },
+        ];
         let payload = DropPayload {
             items: vec![DropItem {
-                images: vec![
-                    RawImage { uti: "public.tiff".into(), bytes: tiff.clone() },
-                    RawImage { uti: "public.png".into(), bytes: png.clone() },
-                    RawImage { uti: "com.compuserve.gif".into(), bytes: gif.clone() },
-                ],
+                images: images.clone(),
                 urls: vec!["https://example.com/photo.png".into()],
                 html: vec![r#"<img src="https://example.com/photo.png">"#.into()],
                 ..Default::default()
@@ -3035,7 +3168,24 @@ mod tests {
         };
         let resolved = resolve_payload(&payload);
         assert_eq!(resolved.entries.len(), 1);
-        assert!(matches!(&resolved.entries[0], ResolvedEntry::Media { file: f, .. } if f.name == "image.gif"));
+        assert!(matches!(&resolved.entries[0], ResolvedEntry::Fetch {
+            url, local_fallback: Some(FetchFallback::Bytes(f)), ..
+        } if url == "https://example.com/photo.png" && f.name == "image.gif"));
+
+        // 2b. No evidence of an original (a bare page link, or a rich-text HTML selection with
+        // several pictures): the bitmap is the item.
+        for (urls, html) in [
+            (vec!["https://example.com/article".to_owned()], Vec::new()),
+            (Vec::new(), vec![r#"<img src="https://a.example/1.png"><p>x</p><img src="https://a.example/2.png">"#.to_owned()]),
+        ] {
+            let payload = DropPayload {
+                items: vec![DropItem { images: images.clone(), urls, html, ..Default::default() }],
+                ..Default::default()
+            };
+            let resolved = resolve_payload(&payload);
+            assert_eq!(resolved.entries.len(), 1);
+            assert!(matches!(&resolved.entries[0], ResolvedEntry::Media { file: f, .. } if f.name == "image.gif"));
+        }
 
         // 3. A page link around an <img>: the picture (largest srcset entry) first, the page after.
         let payload = DropPayload {
@@ -3290,12 +3440,76 @@ mod tests {
     }
 
     #[test]
+    fn encoded_clipboard_flavors_rank_ahead_of_synthesized_bitmaps() {
+        let order = [
+            "com.compuserve.gif", "public.webp", "public.avif", "public.heic", "public.png", "public.jpeg",
+            "public.svg-image", "org.qoiformat.qoi", "com.microsoft.bmp", "public.tiff", "CF_DIBV5", "x-unknown",
+        ];
+        let ranks: Vec<u8> = order.iter().map(|uti| raw_image_rank(uti)).collect();
+        assert!(ranks.windows(2).all(|w| w[0] < w[1]), "{order:?} -> {ranks:?}");
+        assert_eq!(raw_image_rank("image/avif"), raw_image_rank("public.avif"));
+        assert_eq!(raw_image_rank("CF_DIB"), raw_image_rank("cf_dibv5"));
+    }
+
+    #[test]
+    fn names_media_file_covers_every_imported_extension() {
+        for ext in ["jpg", "jfif", "png", "heic", "heif", "qoi", "avif", "svg", "TIFF"] {
+            assert!(names_media_file(&format!("https://x.test/a.{ext}?w=1")), "{ext}");
+        }
+        assert!(!names_media_file("https://x.test/page.html"));
+    }
+
+    #[test]
+    fn a_prepared_browser_image_fetches_its_original_and_keeps_the_stored_copy_as_fallback() {
+        let (mut core, store, _) = setup();
+        library::create(&mut core, "Prepared alt", "");
+        core.dispatch(Event::Viewport([0., 0., 1000., 800.]), &Default::default());
+        let board = core.board_id().unwrap().to_owned();
+        let png = tiny_png(30, 20, [1, 2, 3, 255]);
+        let hash = blake3::hash(&png).to_hex().to_string();
+        store.files.borrow_mut().insert(library::blob_path(Some(&board), &hash).unwrap(), png.clone());
+        core.prime_media(crate::library::PrimedMedia {
+            hash: hash.clone(), mime: "image/png".into(), width: 30., height: 20., size: png.len() as u64, dhash: None, animated: false
+        });
+        let paste = || Event::DropPrepared(PreparedDropPayload {
+            files: vec![PreparedDropFile { name: "image.png".into(), hash: hash.clone() }],
+            html: Some(r#"<img src="https://example.com/original.jpg">"#.into()),
+            from_paste: true,
+            ..Default::default()
+        });
+        let fetch_purpose = |fx: &[Effect]| fx.iter().find_map(|e| match e {
+            Effect::Fetch { url, purpose } if url == "https://example.com/original.jpg" => Some(purpose.clone()),
+            _ => None,
+        });
+
+        // The original is fetched; nothing is placed yet. Every URL fails: the stored copy is placed once.
+        let fx = core.dispatch(paste(), &Default::default());
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Items { .. })), "{fx:?}");
+        let purpose = fetch_purpose(&fx).expect("the original is fetched first");
+        let fx = core.dispatch(Event::FileFailed { purpose, message: "network".into() }, &Default::default());
+        assert!(fx.iter().any(|e| matches!(e, Effect::Notice(_))), "{fx:?}");
+        let items = core.board().unwrap().items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].asset.as_deref(), Some(hash.as_str()));
+
+        // The user switched boards while the download ran: the failure places nothing anywhere.
+        let fx = core.dispatch(paste(), &Default::default());
+        let purpose = fetch_purpose(&fx).unwrap();
+        library::create(&mut core, "Other board", "");
+        let fx = core.dispatch(Event::FileFailed { purpose, message: "network".into() }, &Default::default());
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Items { .. } | Effect::Error(_))), "{fx:?}");
+        assert!(core.board().unwrap().items().is_empty());
+        assert!(core.media.pending_fetches.is_empty());
+    }
+
+    #[test]
     fn paste_uses_same_drop_path_for_web_image_url_and_text() {
         let (mut core, _, _) = setup();
         library::create(&mut core, "Paste test", "");
         core.dispatch(Event::Viewport([0., 0., 1000., 800.]), &Default::default());
 
-        // Pasting a copied web image (PNG + HTML + plain text URL) imports the PNG once, no duplicate.
+        // Pasting a copied web image (re-encoded PNG + HTML + plain text URL) fetches the original;
+        // when it cannot be downloaded the PNG is placed once, with a notice saying so.
         let fx = core.dispatch(
             Event::Drop(DropPayload {
                 items: vec![DropItem {
@@ -3309,8 +3523,15 @@ mod tests {
             }),
             &Default::default(),
         );
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Items { .. })));
+        let purpose = fx.iter().find_map(|e| match e {
+            Effect::Fetch { url, purpose } if url == "https://example.com/copied.png" => Some(purpose.clone()),
+            _ => None,
+        }).expect("the original is fetched first");
+        let fx = core.dispatch(Event::FileFailed { purpose, message: "network".into() }, &Default::default());
         assert!(fx.iter().any(|e| matches!(e, Effect::Items { changed, .. } if changed.len() == 1)));
-        assert!(!fx.iter().any(|e| matches!(e, Effect::Fetch { .. })));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Notice(_))));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Error(_))));
 
         // Pasting a YouTube link creates an Embed item immediately.
         let fx = core.dispatch(
@@ -3372,35 +3593,51 @@ mod tests {
         let payload = crate::ops::copy(&mut source, false)
             .into_iter()
             .find_map(|e| match e {
-                Effect::CopyRich { text, .. } => Some(text),
+                Effect::CopyRich { text, .. } | Effect::CopyImage { text, .. } => Some(text),
                 _ => None,
             })
             .expect("rich clipboard payload");
         assert!(payload.starts_with("miref-items:v2:"));
 
-        let (mut core, _, _) = setup();
-        library::create(&mut core, "Target", "");
-        core.dispatch(Event::Viewport([0., 0., 1000., 800.]), &Default::default());
-        let before = core.board().unwrap().items().len();
-        let fx = core.dispatch(
+        // Desktop paste (raw images) and web DOM paste (the worker already stored the preview PNG).
+        let png = tiny_png(30, 20, [1, 2, 3, 255]);
+        let hash = blake3::hash(&png).to_hex().to_string();
+        let events = [
             Event::Drop(DropPayload {
                 items: vec![DropItem {
-                    images: vec![RawImage { uti: "public.png".into(), bytes: tiny_png(30, 20, [1, 2, 3, 255]) }],
-                    text: Some(payload),
+                    images: vec![RawImage { uti: "public.png".into(), bytes: png.clone() }],
+                    text: Some(payload.clone()),
                     ..Default::default()
                 }],
                 from_paste: true,
                 ..Default::default()
             }),
-            &Default::default(),
-        );
-        assert!(!fx.iter().any(|e| matches!(e, Effect::Fetch { .. })), "{fx:?}");
-        let items = core.board().unwrap().items();
-        assert_eq!(items.len(), before + 1, "one pasted note, no clipboard image item");
-        let pasted = core.board().unwrap().get(&core.selection()[0]).unwrap();
-        assert_eq!(pasted.kind, Kind::Note);
-        assert_eq!(pasted.text, "Copied note");
-        assert!(items.iter().all(|n| n.kind != Kind::Image), "the preview PNG stays out of the board");
+            Event::DropPrepared(PreparedDropPayload {
+                files: vec![PreparedDropFile { name: "image.png".into(), hash: hash.clone() }],
+                text: Some(payload.clone()),
+                from_paste: true,
+                ..Default::default()
+            }),
+        ];
+        for event in events {
+            let (mut core, store, _) = setup();
+            library::create(&mut core, "Target", "");
+            core.dispatch(Event::Viewport([0., 0., 1000., 800.]), &Default::default());
+            let board = core.board_id().unwrap().to_owned();
+            store.files.borrow_mut().insert(library::blob_path(Some(&board), &hash).unwrap(), png.clone());
+            core.prime_media(crate::library::PrimedMedia {
+                hash: hash.clone(), mime: "image/png".into(), width: 30., height: 20., size: png.len() as u64, dhash: None, animated: false
+            });
+            let before = core.board().unwrap().items().len();
+            let fx = core.dispatch(event, &Default::default());
+            assert!(!fx.iter().any(|e| matches!(e, Effect::Fetch { .. })), "{fx:?}");
+            let items = core.board().unwrap().items();
+            assert_eq!(items.len(), before + 1, "one pasted note, no clipboard image item");
+            let pasted = core.board().unwrap().get(&core.selection()[0]).unwrap();
+            assert_eq!(pasted.kind, Kind::Note);
+            assert_eq!(pasted.text, "Copied note");
+            assert!(items.iter().all(|n| n.kind != Kind::Image), "the preview PNG stays out of the board");
+        }
     }
 
     #[test]
@@ -3636,5 +3873,950 @@ mod tests {
         );
         assert!(!done.iter().any(|e| matches!(e, Effect::Fetch { .. })));
         assert!(done.iter().any(|e| matches!(e, Effect::Error(m) if m.contains("Couldn't download the image from cdn.loop.example.net"))), "{done:?}");
+    }
+
+    /// Build a minimal big-endian multi-strip RGBA8 TIFF with `ExtraSamples = 1 (AssociatedAlpha)`
+    /// (matching macOS PureRef's `public.tiff` layout: uncompressed, multiple strips, premultiplied).
+    fn synth_assoc_alpha_tiff(w: u32, h: u32, rows_per_strip: u32, premul_rgba: &[u8]) -> Vec<u8> {
+        assert_eq!(premul_rgba.len(), (w * h * 4) as usize);
+        let num_strips = h.div_ceil(rows_per_strip);
+        let mut out = Vec::new();
+        // Big-endian TIFF header ("MM", 42, IFD offset filled below)
+        out.extend_from_slice(b"MM\x00\x2a\x00\x00\x00\x00");
+        let mut strip_offsets = Vec::with_capacity(num_strips as usize);
+        let mut strip_counts = Vec::with_capacity(num_strips as usize);
+        let row_bytes = (w * 4) as usize;
+        for s in 0..num_strips {
+            let y0 = (s * rows_per_strip) as usize;
+            let y1 = ((s + 1) * rows_per_strip).min(h) as usize;
+            strip_offsets.push(out.len() as u32);
+            let slice = &premul_rgba[y0 * row_bytes..y1 * row_bytes];
+            strip_counts.push(slice.len() as u32);
+            out.extend_from_slice(slice);
+        }
+        // Align to 2 bytes
+        if out.len() % 2 != 0 {
+            out.push(0);
+        }
+        let bps_off = out.len() as u32;
+        for _ in 0..4 {
+            out.extend_from_slice(&8u16.to_be_bytes());
+        }
+        let offsets_off = out.len() as u32;
+        for &o in &strip_offsets {
+            out.extend_from_slice(&o.to_be_bytes());
+        }
+        let counts_off = out.len() as u32;
+        for &c in &strip_counts {
+            out.extend_from_slice(&c.to_be_bytes());
+        }
+        let ifd_off = out.len() as u32;
+        out[4..8].copy_from_slice(&ifd_off.to_be_bytes());
+
+        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+            (256, 4, 1, w),                                          // ImageWidth
+            (257, 4, 1, h),                                          // ImageLength
+            (258, 3, 4, bps_off),                                    // BitsPerSample [8,8,8,8]
+            (259, 3, 1, 1u32 << 16),                                 // Compression = None
+            (262, 3, 1, 2u32 << 16),                                 // Photometric = RGB
+            (273, 4, num_strips, if num_strips == 1 { strip_offsets[0] } else { offsets_off }),
+            (277, 3, 1, 4u32 << 16),                                 // SamplesPerPixel = 4
+            (278, 4, 1, rows_per_strip),                             // RowsPerStrip
+            (279, 4, num_strips, if num_strips == 1 { strip_counts[0] } else { counts_off }),
+            (284, 3, 1, 1u32 << 16),                                 // PlanarConfiguration = Chunky
+            (338, 3, 1, 1u32 << 16),                                 // ExtraSamples = 1 (AssociatedAlpha)
+        ];
+        entries.sort_by_key(|e| e.0);
+        out.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        for (tag, typ, cnt, val) in entries {
+            out.extend_from_slice(&tag.to_be_bytes());
+            out.extend_from_slice(&typ.to_be_bytes());
+            out.extend_from_slice(&cnt.to_be_bytes());
+            out.extend_from_slice(&val.to_be_bytes());
+        }
+        out.extend_from_slice(&0u32.to_be_bytes()); // next IFD = 0
+        out
+    }
+
+    type PinItem<'a> = (&'a str, &'a str, f64, ref_pur::PurAffine, u32, f64, u32, u32, Option<[f64; 4]>);
+
+    fn build_pureref_bin(items: &[PinItem]) -> Vec<u8> {
+        build_pureref_bin_with(items, &|_| None)
+    }
+
+    /// [`build_pureref_bin`] with a crop polygon (item-local, centred) for the items `lasso` names.
+    fn build_pureref_bin_with(items: &[PinItem], lasso: &dyn Fn(usize) -> Option<Vec<(f64, f64)>>) -> Vec<u8> {
+        let put_qstr = |out: &mut Vec<u8>, s: &str| {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            out.extend_from_slice(&((units.len() * 2) as u32).to_be_bytes());
+            for u in units {
+                out.extend_from_slice(&u.to_be_bytes());
+            }
+        };
+        let put_qt = |out: &mut Vec<u8>, a: ref_pur::PurAffine| {
+            for v in [a.a, a.b, 0.0, a.c, a.d, 0.0, a.tx, a.ty, 1.0] {
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+        };
+        let mut out = Vec::new();
+        put_qstr(&mut out, "308363475da24be28c94064c59ea1223");
+        out.extend_from_slice(&(items.len() as u32).to_be_bytes());
+        for _ in 0..4 {
+            out.extend_from_slice(&0.0f64.to_be_bytes());
+        }
+        for (n, &(source, name, opacity, aff, id, z, w, h, crop)) in items.iter().enumerate() {
+            let start = out.len();
+            out.extend_from_slice(&[0u8; 8]);
+            put_qstr(&mut out, "GraphicsImageItem");
+            put_qstr(&mut out, source);
+            put_qstr(&mut out, name);
+            out.extend_from_slice(&opacity.to_be_bytes());
+            put_qt(&mut out, aff);
+            out.extend_from_slice(&id.to_be_bytes());
+            out.extend_from_slice(&z.to_be_bytes());
+            let (hw, hh) = (f64::from(w) / 2.0, f64::from(h) / 2.0);
+            put_qt(&mut out, ref_pur::PurAffine::translate(-hw, -hh));
+            let [x0, y0, x1, y1] = crop.unwrap_or([-hw, -hh, hw, hh]);
+            let pts = lasso(n).unwrap_or_else(|| vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]);
+            out.extend_from_slice(&(pts.len() as u32).to_be_bytes());
+            for (i, &(px, py)) in pts.iter().enumerate() {
+                out.extend_from_slice(&u32::from(i != 0).to_be_bytes());
+                out.extend_from_slice(&px.to_be_bytes());
+                out.extend_from_slice(&py.to_be_bytes());
+            }
+            out.extend_from_slice(&0.0f64.to_be_bytes());
+            out.extend_from_slice(&1u32.to_be_bytes());
+            out.push(1);
+            out.extend_from_slice(&w.to_be_bytes());
+            out.extend_from_slice(&h.to_be_bytes());
+            let end = out.len() as u64;
+            out[start..start + 8].copy_from_slice(&end.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn tiff_paste_stores_the_original_tiff_bytes() {
+        // Premultiplied (associated-alpha) TIFF as macOS PureRef publishes it: the stored asset is
+        // the TIFF itself; renderers derive the straight-alpha display texture from it.
+        let pixels = [[100u8, 50, 25, 128], [240, 180, 60, 255], [0, 0, 0, 0]].repeat(16).concat();
+        let tiff = synth_assoc_alpha_tiff(8, 6, 2, &pixels);
+        let picked = pick_best_raw_image(&[RawImage { uti: "public.tiff".into(), bytes: tiff.clone() }]).unwrap();
+        assert_eq!(picked.bytes, tiff);
+
+        let (mut core, _, _) = setup();
+        library::create(&mut core, "TIFF paste", "");
+        core.dispatch(Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        core.dispatch(
+            Event::Drop(DropPayload {
+                items: vec![DropItem {
+                    images: vec![RawImage { uti: "public.tiff".into(), bytes: tiff.clone() }],
+                    ..Default::default()
+                }],
+                from_paste: true,
+                ..Default::default()
+            }),
+            &Default::default(),
+        );
+        let placed = core.board().unwrap().get(&core.selection()[0]).unwrap();
+        let id = placed.asset.clone().unwrap();
+        let asset = core.library.assets.get(&id).unwrap();
+        assert_eq!((asset.mime.as_str(), asset.width, asset.height), ("image/tiff", 8.0, 6.0));
+        assert_eq!(library::blob(&core, &id).unwrap(), tiff);
+
+        // The board input limit sees the original size, never a smaller re-encode, and an image
+        // over it is reported without copying its bytes.
+        let over = pick_best_raw_image_with_limit(&[RawImage { uti: "public.tiff".into(), bytes: tiff.clone() }], tiff.len() as u64 - 1);
+        assert!(over.unwrap().is_err());
+    }
+
+    #[test]
+    fn pureref_paste_fetches_exact_urls_and_preserves_layout_transforms() {
+        const PIN_URL: &str = "https://i.pinimg.com/736x/0c/76/d4/0c76d4a9fdb62c295b0de901d73dbcc8.jpg";
+        const AS_URL: &str = "https://cdna.artstation.com/p/assets/images/images/026/459/760/large/kudos.jpg?123";
+        let aff0 = ref_pur::PurAffine::from_parts(-1.5, 1.5, 25.0, 1000.0, 500.0);
+        let aff1 = ref_pur::PurAffine::from_parts(0.5, 0.5, 0.0, 1600.0, 700.0);
+        let bin = build_pureref_bin(&[
+            (PIN_URL, "pin_item", 0.8, aff0, 10, 1.0, 200, 100, Some([-50.0, -25.0, 50.0, 25.0])),
+            (AS_URL, "art_item", 1.0, aff1, 20, 5.0, 400, 200, None),
+        ]);
+
+        let (mut core, _, _) = setup();
+        library::create(&mut core, "PureRef exact", "");
+        core.dispatch(Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        let fx = core.dispatch(
+            Event::Drop(DropPayload {
+                items: vec![DropItem {
+                    pureref_binary: Some(bin),
+                    ..Default::default()
+                }],
+                from_paste: true,
+                ..Default::default()
+            }),
+            &Default::default(),
+        );
+        let fetches: Vec<(String, String)> = fx
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Fetch { url, purpose } => Some((url.clone(), purpose.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fetches.len(), 2, "both items fetched: {fetches:?}");
+        // Must download EXACT URLs stored by PureRef (never upgrade /736x/ -> /originals/ or /large/ -> /4k/).
+        assert_eq!(fetches[0].0, PIN_URL);
+        assert_eq!(fetches[1].0, AS_URL);
+
+        // Deliver full-resolution source images (200x100 and 400x200).
+        core.dispatch(
+            Event::File { purpose: fetches[0].1.clone(), name: "pin.png".into(), bytes: tiny_png(200, 100, [10, 20, 30, 255]) },
+            &Default::default(),
+        );
+        core.dispatch(
+            Event::File { purpose: fetches[1].1.clone(), name: "art.png".into(), bytes: tiny_png(400, 200, [40, 50, 60, 255]) },
+            &Default::default(),
+        );
+        assert!(core.busy().is_none());
+
+        let board = core.board().unwrap();
+        let mut nodes: Vec<&Node> = board.items().into_iter().collect();
+        nodes.sort_by(|a, b| a.z.total_cmp(&b.z));
+        assert_eq!(nodes.len(), 2);
+
+        let n0 = nodes[0];
+        let n1 = nodes[1];
+        assert_eq!(n0.name, "pin_item");
+        assert_eq!(n1.name, "art_item");
+        assert!(n0.z < n1.z, "z-order preserved");
+        // Original asset pixel dimensions kept.
+        let a0 = core.library.assets.get(n0.asset.as_deref().unwrap()).unwrap();
+        let a1 = core.library.assets.get(n1.asset.as_deref().unwrap()).unwrap();
+        assert_eq!((a0.width, a0.height), (200.0, 100.0));
+        assert_eq!((a1.width, a1.height), (400.0, 200.0));
+        // On-board sizes & transforms match PureRef exactly (cropped 100x50 * 1.5 = 150x75; 400x200 * 0.5 = 200x100).
+        assert!((n0.width - 150.0).abs() < 1e-6 && (n0.height - 75.0).abs() < 1e-6);
+        assert!((n1.width - 200.0).abs() < 1e-6 && (n1.height - 100.0).abs() < 1e-6);
+        assert!((n0.rotation - 25.0).abs() < 1e-6 && n0.flip_x && !n0.flip_y);
+        assert!((n0.opacity - 0.8).abs() < 1e-6);
+        assert!(n0.crop.is_some());
+        // Relative centre offset between n0 and n1 matches PureRef's (600, 200).
+        let c0 = [n0.x + n0.width / 2.0, n0.y + n0.height / 2.0];
+        let c1 = [n1.x + n1.width / 2.0, n1.y + n1.height / 2.0];
+        assert!(((c1[0] - c0[0]) - 600.0).abs() < 1e-5, "dx={}", c1[0] - c0[0]);
+        assert!(((c1[1] - c0[1]) - 200.0).abs() < 1e-5, "dy={}", c1[1] - c0[1]);
+    }
+
+    fn paste_pureref(core: &mut crate::Core, item: DropItem) -> Vec<Effect> {
+        core.dispatch(
+            Event::Drop(DropPayload { items: vec![item], from_paste: true, ..Default::default() }),
+            &Default::default(),
+        )
+    }
+
+    fn fetches(fx: &[Effect]) -> Vec<(String, String)> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::Fetch { url, purpose } => Some((url.clone(), purpose.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn errors(fx: &[Effect]) -> Vec<String> {
+        fx.iter().filter_map(|e| match e { Effect::Error(m) => Some(m.clone()), _ => None }).collect()
+    }
+
+    #[test]
+    fn pureref_paste_fallback_rules_all_fail_partial_crop_skip_and_garbage() {
+        // 1. All URLs fail -> each isolated item is cut from the composite, silently. PureRef
+        // downscaled this composite (10x10 px per 100x100 source), so each keeps the region size.
+        let bin = build_pureref_bin(&[
+            ("https://dead.example.com/a.jpg", "a", 1.0, ref_pur::PurAffine::translate(50.0, 50.0), 1, 0.0, 100, 100, None),
+            ("https://dead.example.com/b.jpg", "b", 1.0, ref_pur::PurAffine::translate(150.0, 50.0), 2, 1.0, 100, 100, None),
+        ]);
+        let comp_px = vec![200u8, 100, 50, 255].repeat(20 * 10);
+        let comp_tiff = synth_assoc_alpha_tiff(20, 10, 5, &comp_px);
+        let (mut core, _, _) = setup();
+        library::create(&mut core, "All fail", "");
+        core.dispatch(Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        let fx = paste_pureref(&mut core, DropItem {
+            pureref_binary: Some(bin),
+            images: vec![RawImage { uti: "public.tiff".into(), bytes: comp_tiff.clone() }],
+            ..Default::default()
+        });
+        let purposes: Vec<String> = fetches(&fx).into_iter().map(|f| f.1).collect();
+        assert_eq!(purposes.len(), 2);
+        assert!(purposes.iter().all(|p| p.starts_with(crate::media::PUREREF_FETCH_PREFIX)));
+        let f1 = core.dispatch(Event::FileFailed { purpose: purposes[0].clone(), message: "timeout".into() }, &Default::default());
+        assert!(errors(&f1).is_empty(), "no per-item error spam");
+        let f2 = core.dispatch(Event::FileFailed { purpose: purposes[1].clone(), message: "timeout".into() }, &Default::default());
+        assert!(errors(&f2).is_empty(), "composite fallback succeeds silently");
+        let items = core.board().unwrap().items();
+        assert_eq!(items.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        for n in items {
+            let asset = core.library.assets.get(n.asset.as_deref().unwrap()).unwrap();
+            assert_eq!((asset.mime.as_str(), asset.width, asset.height), ("image/png", 10.0, 10.0));
+            assert_eq!((n.width, n.height, n.crop), (100.0, 100.0, None), "placed at the PureRef size");
+        }
+
+        // 2. Partial failure. Items 0 and 4 share one URL (fetched once, placed twice); item 1 is
+        // isolated -> shown from the composite asset; item 2 is rotated and item 3 overlaps item 4
+        // -> both ambiguous, counted in one summary toast. Item 5 names a local file: never opened,
+        // and partly outside the composite, so it cannot be cropped from it either.
+        const SHARED: &str = "https://cdn.example.com/local.png";
+        let bin_partial = build_pureref_bin(&[
+            (SHARED, "local_ok", 1.0, ref_pur::PurAffine::translate(50.0, 50.0), 1, 0.0, 100, 100, None),
+            ("https://dead.example.com/cropme.jpg", "crop_me", 0.5, ref_pur::PurAffine::translate(150.0, 50.0), 2, 1.0, 100, 100, None),
+            ("https://dead.example.com/rot.jpg", "rot_skip", 1.0, ref_pur::PurAffine::from_parts(1.0, 1.0, 30.0, 250.0, 50.0), 3, 2.0, 60, 60, None),
+            ("https://dead.example.com/under.jpg", "under", 1.0, ref_pur::PurAffine::translate(400.0, 50.0), 4, 3.0, 100, 100, None),
+            (SHARED, "local_again", 1.0, ref_pur::PurAffine::translate(450.0, 50.0), 5, 4.0, 100, 100, None),
+            ("/Users/someone/private.png", "path_only", 1.0, ref_pur::PurAffine::translate(50.0, 250.0), 6, 5.0, 100, 100, None),
+        ]);
+        let mut bin_partial = bin_partial;
+        let full = ref_pur::parse_clipboard(&bin_partial).unwrap().bounds;
+        // The header names a frame showing only the top row (y 0..100): item 5 at y 200..300 is
+        // outside the composite. Header bounds follow the 68-byte scene id and the 4-byte count.
+        for (i, v) in [full[0], full[1], full[2], 100.0].into_iter().enumerate() {
+            bin_partial[72 + i * 8..80 + i * 8].copy_from_slice(&v.to_be_bytes());
+        }
+        let parsed = ref_pur::parse_clipboard(&bin_partial).unwrap();
+        assert_eq!(parsed.bounds[3], 100.0);
+        let cw = parsed.bounds[2].round() as u32;
+        let ch = parsed.bounds[3].round() as u32;
+        let mut comp_img = image::RgbaImage::from_pixel(cw, ch, image::Rgba([20, 20, 20, 255]));
+        let rect = ref_pur::composite_crop_rect(parsed.bounds, parsed.items[1].world_bounds, cw, ch).unwrap();
+        for y in rect[1]..rect[1] + rect[3] {
+            for x in rect[0]..rect[0] + rect[2] {
+                comp_img.put_pixel(x, y, image::Rgba([0, 220, 0, 255]));
+            }
+        }
+        let mut comp_png = Vec::new();
+        comp_img.write_to(&mut std::io::Cursor::new(&mut comp_png), image::ImageFormat::Png).unwrap();
+
+        let (mut core, _, _) = setup();
+        library::create(&mut core, "Partial fail", "");
+        core.dispatch(Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        let fx = paste_pureref(&mut core, DropItem {
+            pureref_binary: Some(bin_partial),
+            images: vec![RawImage { uti: "public.png".into(), bytes: comp_png.clone() }],
+            ..Default::default()
+        });
+        let found = fetches(&fx);
+        assert_eq!(found.len(), 4, "one shared download + items 1-3; the local path is never read: {found:?}");
+        let mut fin = Vec::new();
+        for (url, p) in &found {
+            fin = if url == SHARED {
+                core.dispatch(Event::File { purpose: p.clone(), name: "l.png".into(), bytes: tiny_png(100, 100, [255, 0, 0, 255]) }, &Default::default())
+            } else {
+                core.dispatch(Event::FileFailed { purpose: p.clone(), message: "404".into() }, &Default::default())
+            };
+        }
+        let errs = errors(&fin);
+        assert_eq!(errs.len(), 1, "one summary toast: {errs:?}");
+        assert!(errs[0].contains('3'), "toast counts the rotated, the overlapped and the clipped item: {errs:?}");
+        let items = core.board().unwrap().items();
+        assert_eq!(items.len(), 3, "local_ok + local_again + crop_me");
+        let locals: Vec<_> = items.iter().filter(|n| n.name.starts_with("local")).collect();
+        assert_eq!(locals.len(), 2);
+        assert_eq!(locals[0].asset, locals[1].asset, "one stored asset for a shared source");
+        assert!(!items.iter().any(|n| n.name == "path_only"));
+        let cropped = items.iter().find(|n| n.name == "crop_me").expect("isolated item recovered");
+        let asset = core.library.assets.get(cropped.asset.as_deref().unwrap()).unwrap();
+        assert_eq!((asset.mime.as_str(), asset.width, asset.height), ("image/png", f64::from(rect[2]), f64::from(rect[3])));
+        let png = image::load_from_memory(&library::blob(&core, &asset.id).unwrap()).unwrap().into_rgba8();
+        assert!(png.pixels().all(|p| p.0 == [0, 220, 0, 255]), "exactly its own region of the composite");
+        assert_eq!(cropped.opacity, 1.0, "opaque composite already carries the PureRef opacity");
+        assert_eq!(cropped.crop, None);
+
+        // 3. Garbage pureref_binary falls back to raw image cleanly.
+        let (mut core, _, _) = setup();
+        library::create(&mut core, "Garbage bin", "");
+        core.dispatch(Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        paste_pureref(&mut core, DropItem {
+            pureref_binary: Some(b"not a pureref stream".to_vec()),
+            images: vec![RawImage { uti: "public.png".into(), bytes: tiny_png(16, 12, [9, 9, 9, 255]) }],
+            ..Default::default()
+        });
+        assert_eq!(core.board().unwrap().items().len(), 1);
+    }
+
+    #[test]
+    fn pureref_downloads_are_deduped_queued_size_checked_and_public_only() {
+        // 8 public URLs (one shown twice), a private one and a zero-opacity item.
+        let mut spec: Vec<(String, String, f64)> = (0..8)
+            .map(|i| (format!("https://cdn.example.com/{i}.png"), format!("n{i}"), 1.0))
+            .collect();
+        spec.push(("https://cdn.example.com/0.png".into(), "dup".into(), 0.0));
+        spec.push(("http://192.168.1.20/private.png".into(), "private".into(), 1.0));
+        let items: Vec<_> = spec
+            .iter()
+            .enumerate()
+            .map(|(i, (u, n, o))| {
+                (u.as_str(), n.as_str(), *o, ref_pur::PurAffine::translate(i as f64 * 200.0, 0.0), i as u32, i as f64, 20, 10, None)
+            })
+            .collect();
+        let bin = build_pureref_bin(&items);
+        let (mut core, _, _) = setup();
+        library::create(&mut core, "Queue", "");
+        core.dispatch(Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        let fx = paste_pureref(&mut core, DropItem { pureref_binary: Some(bin), ..Default::default() });
+        let first = fetches(&fx);
+        assert_eq!(first.len(), crate::media::PUREREF_MAX_CONCURRENT_FETCHES, "bounded concurrency");
+        assert!(first.iter().all(|(u, _)| !u.contains("192.168")), "private address never requested");
+
+        // Item 0's URL returns a 10x5 thumbnail instead of the 20x10 original: both items showing it
+        // take the fallback; every other source answers with the recorded size.
+        let mut pending = first;
+        let mut seen = Vec::new();
+        let mut last = Vec::new();
+        while let Some((url, purpose)) = pending.pop() {
+            seen.push(url.clone());
+            let bytes = if url.ends_with("/0.png") { tiny_png(10, 5, [1, 2, 3, 255]) } else { tiny_png(20, 10, [1, 2, 3, 255]) };
+            last = core.dispatch(Event::File { purpose, name: "x.png".into(), bytes }, &Default::default());
+            pending.extend(fetches(&last));
+        }
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 8, "one download per distinct public URL");
+        assert!(core.busy().is_none());
+        let names: Vec<String> = core.board().unwrap().items().iter().map(|n| n.name.clone()).collect();
+        assert_eq!(names.len(), 7, "n1..n7 placed: {names:?}");
+        assert!(!names.iter().any(|n| n == "n0" || n == "dup" || n == "private"));
+        let errs = errors(&last);
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains('3'), "thumbnail x2 + private: {errs:?}");
+        assert!(core.media.pureref_batches.is_empty());
+    }
+
+    #[test]
+    fn pureref_zero_opacity_and_board_switch_drop_the_batch() {
+        let bin = build_pureref_bin(&[
+            ("https://cdn.example.com/a.png", "a", 0.0, ref_pur::PurAffine::translate(0.0, 0.0), 1, 0.0, 20, 10, None),
+            ("https://cdn.example.com/b.png", "b", 1.0, ref_pur::PurAffine::translate(100.0, 0.0), 2, 1.0, 20, 10, None),
+        ]);
+        let (mut core, _, _) = setup();
+        library::create(&mut core, "Opacity", "");
+        core.dispatch(Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        let fx = paste_pureref(&mut core, DropItem {
+            pureref_binary: Some(bin.clone()),
+            images: vec![RawImage { uti: "public.png".into(), bytes: tiny_png(40, 20, [5, 5, 5, 255]) }],
+            ..Default::default()
+        });
+        for (_, purpose) in fetches(&fx) {
+            core.dispatch(Event::File { purpose, name: "x.png".into(), bytes: tiny_png(20, 10, [1, 2, 3, 255]) }, &Default::default());
+        }
+        let a = core.board().unwrap().items().into_iter().find(|n| n.name == "a").unwrap().clone();
+        assert_eq!(a.opacity, 0.0, "a deliberately invisible item stays invisible");
+
+        // Switch boards before the last reply: the batch and its composite are released, and the
+        // late reply places nothing on the new board.
+        let fx = paste_pureref(&mut core, DropItem {
+            pureref_binary: Some(bin),
+            images: vec![RawImage { uti: "public.png".into(), bytes: tiny_png(40, 20, [5, 5, 5, 255]) }],
+            ..Default::default()
+        });
+        let purposes = fetches(&fx);
+        core.dispatch(Event::File { purpose: purposes[0].1.clone(), name: "x.png".into(), bytes: tiny_png(20, 10, [1, 2, 3, 255]) }, &Default::default());
+        assert_eq!(core.media.pureref_batches.len(), 1);
+        library::create(&mut core, "Elsewhere", "");
+        assert!(core.media.pureref_batches.is_empty(), "board switch drops the batch");
+        let late = core.dispatch(Event::FileFailed { purpose: purposes[1].1.clone(), message: "x".into() }, &Default::default());
+        assert!(errors(&late).is_empty());
+        assert!(core.board().unwrap().items().is_empty());
+    }
+
+    fn grid_bin(prefix: &str, n: usize) -> Vec<u8> {
+        let urls: Vec<String> = (0..n).map(|i| format!("https://cdn.example.com/{prefix}{i}.png")).collect();
+        let items: Vec<_> = urls
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (u.as_str(), "n", 1.0, ref_pur::PurAffine::translate(i as f64 * 100.0, 0.0), i as u32, i as f64, 20, 10, None))
+            .collect();
+        build_pureref_bin(&items)
+    }
+
+    #[test]
+    fn pureref_paste_shares_one_download_budget_across_clipboard_items() {
+        let (mut core, _, _) = setup();
+        library::create(&mut core, "Budget", "");
+        core.dispatch(Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        // Two PureRef clipboard items in one paste share the concurrency cap and the byte budget.
+        let fx = core.dispatch(
+            Event::Drop(DropPayload {
+                items: vec![
+                    DropItem { pureref_binary: Some(grid_bin("a", 5)), ..Default::default() },
+                    DropItem { pureref_binary: Some(grid_bin("b", 5)), ..Default::default() },
+                ],
+                from_paste: true,
+                ..Default::default()
+            }),
+            &Default::default(),
+        );
+        let first = fetches(&fx);
+        assert_eq!(first.len(), crate::media::PUREREF_MAX_CONCURRENT_FETCHES, "6 in flight for the whole paste");
+        assert_eq!(crate::media::pureref_fetch_expectation(&first[0].1), Some(Some((20, 10))));
+        assert_eq!(core.media.pureref_bytes_left, crate::media::PUREREF_BATCH_BYTES - 6 * crate::media::PUREREF_FETCH_MAX_BYTES);
+
+        // A success returns the unused part of its reservation, so the next download starts.
+        let fx = core.dispatch(Event::File { purpose: first[0].1.clone(), name: "x.png".into(), bytes: tiny_png(20, 10, [1, 2, 3, 255]) }, &Default::default());
+        let next = fetches(&fx);
+        assert_eq!(next.len(), 1);
+        // A failed read keeps its whole reservation (the shell may have read that much): after the
+        // other five fail, five reservations are spent and only 128 MiB is left for one download.
+        let mut started = next;
+        for (_, p) in &first[1..] {
+            let fx = core.dispatch(Event::FileFailed { purpose: p.clone(), message: "reset".into() }, &Default::default());
+            started.extend(fetches(&fx));
+        }
+        assert_eq!(started.len(), 1, "no budget left for more downloads: {started:?}");
+        let fx = core.dispatch(Event::FileFailed { purpose: started[0].1.clone(), message: "reset".into() }, &Default::default());
+        assert!(fetches(&fx).is_empty());
+        assert!(core.media.pureref_batches.is_empty(), "both batches finalized");
+        assert!(core.busy().is_none());
+        assert_eq!(core.board().unwrap().items().len(), 1, "only the one successful item");
+    }
+
+    #[test]
+    fn pureref_prepared_downloads_are_checked_before_their_asset_is_registered() {
+        let bin = grid_bin("p", 2);
+        let (mut core, _, _) = setup();
+        library::create(&mut core, "Prepared", "");
+        core.dispatch(Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        let found = fetches(&paste_pureref(&mut core, DropItem { pureref_binary: Some(bin), ..Default::default() }));
+        assert_eq!(found.len(), 2);
+        // A video of the right size and an image of another size: neither is registered or placed.
+        for ((_, purpose), (mime, w, seed)) in found.iter().zip([("video/mp4", 20.0, b"v"), ("image/png", 40.0, b"i")]) {
+            let hash = blake3::hash(seed).to_hex().to_string();
+            core.prime_media(library::PrimedMedia { hash: hash.clone(), mime: mime.into(), width: w, height: 10.0, size: 64, dhash: None, animated: false });
+            core.dispatch(Event::FilePrepared { purpose: purpose.clone(), name: "x".into(), hash: hash.clone() }, &Default::default());
+            assert!(!core.library.assets.contains_key(&hash), "{mime} not registered");
+        }
+        assert!(core.board().unwrap().items().is_empty());
+        assert!(core.media.pureref_batches.is_empty());
+    }
+
+    /// PureRef 2.x payload: two named groups (child inside parent) and one image in the child,
+    /// 20x10 at world box [90, 95, 110, 105].
+    fn grouped_bin(source: &str) -> Vec<u8> {
+        fn put_qstr(out: &mut Vec<u8>, s: &str) {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            out.extend_from_slice(&((units.len() * 2) as u32).to_be_bytes());
+            for u in units {
+                out.extend_from_slice(&u.to_be_bytes());
+            }
+        }
+        fn f(out: &mut Vec<u8>, vals: &[f64]) {
+            vals.iter().for_each(|v| out.extend_from_slice(&v.to_be_bytes()));
+        }
+        fn record(out: &mut Vec<u8>, kind: &str, body: impl FnOnce(&mut Vec<u8>)) {
+            let start = out.len();
+            out.extend_from_slice(&[0u8; 8]);
+            put_qstr(out, kind);
+            body(out);
+            let end = out.len() as u64;
+            out[start..start + 8].copy_from_slice(&end.to_be_bytes());
+        }
+        let mut out = Vec::new();
+        put_qstr(&mut out, "308363475da24be28c94064c59ea1223");
+        out.extend_from_slice(&3u32.to_be_bytes());
+        f(&mut out, &[0.0; 4]);
+        for (id, name, parent) in [(50u32, "Refs", -1i32), (51, "Faces", 50)] {
+            record(&mut out, "GraphicsGroupItem", |out| {
+                put_qstr(out, name);
+                f(out, &[1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+                out.extend_from_slice(&id.to_be_bytes());
+                f(out, &[0.0, 0.0]);
+                out.extend_from_slice(&parent.to_be_bytes());
+            });
+        }
+        record(&mut out, "GraphicsImageItem", |out| {
+            put_qstr(out, source);
+            put_qstr(out, "face");
+            f(out, &[1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 100.0, 100.0, 1.0]);
+            out.extend_from_slice(&1u32.to_be_bytes());
+            f(out, &[0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -10.0, -5.0, 1.0]);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            f(out, &[0.0]);
+            out.extend_from_slice(&1u32.to_be_bytes());
+            out.push(1);
+            out.extend_from_slice(&20u32.to_be_bytes());
+            out.extend_from_slice(&10u32.to_be_bytes());
+            out.extend_from_slice(&[0u8; 53]);
+            out.extend_from_slice(&51i32.to_be_bytes());
+        });
+        out
+    }
+
+    #[test]
+    fn pureref_paste_restores_named_nested_groups() {
+        let (mut core, _, _) = setup();
+        library::create(&mut core, "Groups", "");
+        core.dispatch(Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        let bin = grouped_bin("https://cdn.example.com/face.png");
+        let found = fetches(&paste_pureref(&mut core, DropItem { pureref_binary: Some(bin), ..Default::default() }));
+        assert_eq!(found.len(), 1);
+        assert!(core.board().unwrap().groups().is_empty(), "no group before its first member");
+        core.dispatch(Event::File { purpose: found[0].1.clone(), name: "f.png".into(), bytes: tiny_png(20, 10, [1, 2, 3, 255]) }, &Default::default());
+        assert_nested_groups_then_one_undo(&mut core);
+    }
+
+    /// The pasted "face" sits in "Faces" inside "Refs", and one undo removes the item and both groups.
+    fn assert_nested_groups_then_one_undo(core: &mut crate::Core) {
+        let board = core.board().unwrap();
+        let node = board.items().into_iter().find(|n| n.name == "face").unwrap().clone();
+        let groups = board.groups();
+        let child = groups.get(node.group.as_deref().unwrap()).unwrap();
+        assert_eq!(child.name, "Faces");
+        let parent = groups.get(child.parent.as_deref().unwrap()).unwrap();
+        assert_eq!((parent.name.as_str(), parent.parent.as_deref()), ("Refs", None));
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Run(crate::action::Action::Undo), &state);
+        let board = core.board().unwrap();
+        assert!(board.items().is_empty() && board.groups().is_empty(), "one paste is one undo step: {} items, {:?}", board.items().len(), board.groups());
+    }
+
+    #[test]
+    fn pureref_split_paste_restores_groups_in_one_undo_step() {
+        let bin = grouped_bin("");
+        let scene = ref_pur::parse_clipboard(&bin).unwrap();
+        let (cw, ch) = (scene.bounds[2].round() as u32, scene.bounds[3].round() as u32);
+        let comp = image::RgbaImage::from_pixel(cw, ch, image::Rgba([7, 8, 9, 255]));
+        let (mut core, _, _) = setup();
+        library::create(&mut core, "Split groups", "");
+        core.dispatch(Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        let fx = paste_pureref(&mut core, DropItem {
+            pureref_binary: Some(bin),
+            images: vec![RawImage { uti: "public.tiff".into(), bytes: synth_assoc_alpha_tiff(cw, ch, 16, comp.as_raw()) }],
+            ..Default::default()
+        });
+        assert!(fetches(&fx).is_empty() && errors(&fx).is_empty(), "{fx:?}");
+        let face = core.board().unwrap().items().into_iter().find(|n| n.name == "face").unwrap().clone();
+        assert_eq!(core.library.assets.get(face.asset.as_deref().unwrap()).unwrap().mime, "image/png");
+        assert_nested_groups_then_one_undo(&mut core);
+    }
+
+    #[test]
+    fn pureref_paste_without_urls_splits_the_composite_per_item() {
+        // Images pasted into PureRef from local data carry no URL: the composite is the only copy.
+        // a: 40x20 source shown at 2x; b: 30x30 mirrored at opacity 0.5; c and d overlap.
+        let bin = build_pureref_bin(&[
+            ("", "a", 1.0, ref_pur::PurAffine::from_parts(2.0, 2.0, 0.0, 50.0, 30.0), 1, 0.0, 40, 20, None),
+            ("", "b", 0.5, ref_pur::PurAffine::from_parts(-1.0, 1.0, 0.0, 150.0, 30.0), 2, 1.0, 30, 30, None),
+            ("", "c", 1.0, ref_pur::PurAffine::translate(60.0, 120.0), 3, 2.0, 20, 20, None),
+            ("", "d", 1.0, ref_pur::PurAffine::translate(70.0, 125.0), 4, 3.0, 20, 20, None),
+        ]);
+        let scene = ref_pur::parse_clipboard(&bin).unwrap();
+        let (cw, ch) = (scene.bounds[2].round() as u32, scene.bounds[3].round() as u32);
+        // Premultiplied composite at 1 px per world unit, transparent outside the items.
+        let mut comp = image::RgbaImage::new(cw, ch);
+        let rect = |i: usize| ref_pur::composite_crop_rect(scene.bounds, scene.items[i].world_bounds, cw, ch).unwrap();
+        let [ax, ay, aw, ah] = rect(0);
+        let [bx, by, bw, bh] = rect(1);
+        for (x, y, px) in comp.enumerate_pixels_mut() {
+            if (ax..ax + aw).contains(&x) && (ay..ay + ah).contains(&y) {
+                px.0 = if x < ax + aw / 2 { [255, 0, 0, 255] } else { [0, 255, 0, 255] };
+            } else if (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y) {
+                px.0 = if x < bx + bw / 2 { [0, 0, 128, 128] } else { [128, 128, 128, 128] };
+            } else {
+                px.0 = [90, 90, 90, 255];
+            }
+        }
+        let tiff = synth_assoc_alpha_tiff(cw, ch, 16, comp.as_raw());
+        let (mut core, _, _) = setup();
+        library::create(&mut core, "No URLs", "");
+        core.dispatch(Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        let fx = paste_pureref(&mut core, DropItem {
+            pureref_binary: Some(bin),
+            images: vec![RawImage { uti: "public.tiff".into(), bytes: tiff.clone() }],
+            ..Default::default()
+        });
+        assert!(fetches(&fx).is_empty() && errors(&fx).is_empty(), "{fx:?}");
+        let items = core.board().unwrap().items();
+        let by_name = |n: &str| items.iter().find(|i| i.name == n).unwrap();
+        let pixels = |node: &ref_editor::Node| {
+            let asset = core.library.assets.get(node.asset.as_deref().unwrap()).unwrap();
+            assert_eq!(asset.mime, "image/png");
+            image::load_from_memory(&library::blob(&core, &asset.id).unwrap()).unwrap().into_rgba8()
+        };
+        // a: 80x40 region resampled to its 40x20 source, placed at 80x40.
+        let a = by_name("a");
+        let img = pixels(a);
+        assert_eq!(img.dimensions(), (40, 20));
+        assert_eq!((a.width, a.height, a.opacity), (80.0, 40.0, 1.0));
+        assert_eq!((img.get_pixel(3, 10).0, img.get_pixel(36, 10).0), ([255, 0, 0, 255], [0, 255, 0, 255]));
+        // b: source size, mirror undone in the pixels and kept on the node, opacity moved to the node.
+        let b = by_name("b");
+        let img = pixels(b);
+        assert_eq!(img.dimensions(), (30, 30));
+        assert!(b.flip_x && b.opacity == 0.5, "{b:?}");
+        assert_eq!((img.get_pixel(2, 5).0, img.get_pixel(27, 5).0), ([255, 255, 255, 255], [0, 0, 255, 255]));
+        // c and d overlap: one region of the original composite instead of two guesses.
+        assert_eq!(items.len(), 3, "{:?}", items.iter().map(|n| &n.name).collect::<Vec<_>>());
+        let rest = items.iter().find(|n| n.name != "a" && n.name != "b").unwrap();
+        assert_eq!(rest.asset.as_deref(), Some(blake3::hash(&tiff).to_hex().as_str()));
+        assert!(rest.crop.is_some());
+        assert_eq!((rest.width, rest.height), (30.0, 25.0));
+    }
+
+    /// A no-URL paste of `bin` with a 1-px-per-world-unit composite painted by `paint(item, x, y)`
+    /// inside each item's region (transparent elsewhere). Returns the composite TIFF and effects.
+    fn paste_split(core: &mut crate::Core, bin: Vec<u8>, paint: &dyn Fn(usize, u32, u32) -> [u8; 4]) -> (Vec<u8>, Vec<Effect>) {
+        let scene = ref_pur::parse_clipboard(&bin).unwrap();
+        let (cw, ch) = (scene.bounds[2].round() as u32, scene.bounds[3].round() as u32);
+        let rects: Vec<[u32; 4]> = scene
+            .items
+            .iter()
+            .map(|i| ref_pur::composite_crop_rect(scene.bounds, i.world_bounds, cw, ch).unwrap())
+            .collect();
+        let comp = image::RgbaImage::from_fn(cw, ch, |x, y| {
+            let hit = rects.iter().position(|&[rx, ry, rw, rh]| (rx..rx + rw).contains(&x) && (ry..ry + rh).contains(&y));
+            image::Rgba(hit.map_or([0, 0, 0, 0], |i| paint(i, x - rects[i][0], y - rects[i][1])))
+        });
+        let tiff = synth_assoc_alpha_tiff(cw, ch, 16, comp.as_raw());
+        let fx = paste_pureref(core, DropItem {
+            pureref_binary: Some(bin),
+            images: vec![RawImage { uti: "public.tiff".into(), bytes: tiff.clone() }],
+            ..Default::default()
+        });
+        (tiff, fx)
+    }
+
+    #[test]
+    fn pureref_split_rules_flip_y_crop_lasso_skew_and_concave_regions() {
+        // c1 and c2 overlap in an L; s is isolated but inside their union box; fy is flipped
+        // vertically; cr shows the top-left quarter of a 60x40 source at 2x; la has a triangular
+        // lasso; sk is skewed.
+        let skew = ref_pur::PurAffine { a: 1.0, b: 0.0, c: 0.5, d: 1.0, tx: 520.0, ty: 20.0 };
+        let t = ref_pur::PurAffine::translate;
+        let bin = build_pureref_bin_with(
+            &[
+                ("", "c1", 1.0, t(50.0, 10.0), 1, 0.0, 100, 20, None),
+                ("", "c2", 1.0, t(10.0, 57.5), 2, 1.0, 20, 85, None),
+                ("", "s", 1.0, t(70.0, 70.0), 3, 2.0, 40, 40, None),
+                ("", "fy", 1.0, ref_pur::PurAffine::from_parts(1.0, -1.0, 0.0, 220.0, 15.0), 4, 3.0, 40, 30, None),
+                ("", "cr", 1.0, ref_pur::PurAffine::from_parts(2.0, 2.0, 0.0, 360.0, 60.0), 5, 4.0, 60, 40, Some([-30.0, -20.0, 0.0, 0.0])),
+                ("", "la", 1.0, t(420.0, 20.0), 6, 5.0, 40, 40, None),
+                ("", "sk", 1.0, skew, 7, 6.0, 20, 20, None),
+            ],
+            &|i| (i == 5).then(|| vec![(-20.0, -20.0), (20.0, -20.0), (-20.0, 20.0), (-20.0, -20.0)]),
+        );
+        let (mut core, _, _) = setup();
+        library::create(&mut core, "Split rules", "");
+        core.dispatch(Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        // Display pixels: fy red on top, blue below; everything else green.
+        let (tiff, fx) = paste_split(&mut core, bin, &|i, _, y| if i == 3 && y >= 15 { [0, 0, 255, 255] } else if i == 3 { [255, 0, 0, 255] } else { [0, 200, 0, 255] });
+        assert!(errors(&fx).is_empty(), "nothing lost: {fx:?}");
+        let items = core.board().unwrap().items();
+        let by_name = |n: &str| items.iter().find(|i| i.name == n).unwrap_or_else(|| panic!("{n} missing"));
+        let png = |node: &ref_editor::Node| {
+            let asset = core.library.assets.get(node.asset.as_deref().unwrap()).unwrap();
+            assert_eq!(asset.mime, "image/png", "{}", node.name);
+            image::load_from_memory(&library::blob(&core, &asset.id).unwrap()).unwrap().into_rgba8()
+        };
+        let comp_hash = blake3::hash(&tiff).to_hex().to_string();
+        // A vertical flip is flip_y at 0° (not flip_x at 180°): cut out, pixels in source orientation.
+        let fy = by_name("fy");
+        assert_eq!((fy.rotation, fy.flip_x, fy.flip_y), (0.0, false, true));
+        let img = png(fy);
+        assert_eq!((img.dimensions(), img.get_pixel(5, 2).0, img.get_pixel(5, 27).0), ((40, 30), [0, 0, 255, 255], [255, 0, 0, 255]));
+        // The crop is in the pixels: the 30x20 cropped source, shown at 60x40.
+        let cr = by_name("cr");
+        assert_eq!((png(cr).dimensions(), cr.crop, cr.width, cr.height), ((30, 20), None, 60.0, 40.0));
+        // The lasso stays on the node: the composite may be opaque outside it.
+        let la = by_name("la");
+        assert_eq!(png(la).dimensions(), (40, 40));
+        assert_eq!((la.crop_shape, la.crop_mask.as_ref().map(Vec::len)), (ref_editor::CropShape::Lasso, Some(3)));
+        // Skewed: never resampled into a guess, shown as its composite region.
+        let sk = by_name("sk");
+        assert_eq!(sk.asset.as_deref(), Some(comp_hash.as_str()));
+        assert!(sk.crop.is_some());
+        // The L region's box holds s, so s joins it instead of being cut out (and c1, c2 are kept).
+        assert_eq!(items.len(), 5, "{:?}", items.iter().map(|n| &n.name).collect::<Vec<_>>());
+        let l = items.iter().find(|n| !["fy", "cr", "la", "sk"].contains(&n.name.as_str())).unwrap();
+        assert_eq!((l.asset.as_deref(), l.width, l.height), (Some(comp_hash.as_str()), 100.0, 100.0));
+    }
+
+    #[test]
+    fn pureref_unknown_regions_block_composite_recovery() {
+        // Item 0 fails; it looks isolated, but a note record with no decoded bounds is also in the
+        // composite and may overlap it, so it is counted instead of cropped.
+        let mut bin = build_pureref_bin(&[
+            ("https://dead.example.com/a.jpg", "a", 1.0, ref_pur::PurAffine::translate(50.0, 50.0), 1, 0.0, 100, 100, None),
+            ("https://cdn.example.com/b.png", "b", 1.0, ref_pur::PurAffine::translate(250.0, 50.0), 2, 1.0, 100, 100, None),
+        ]);
+        bin[68..72].copy_from_slice(&3u32.to_be_bytes());
+        let start = bin.len();
+        bin.extend_from_slice(&[0u8; 8]);
+        let kind: Vec<u16> = "GraphicsTextItem".encode_utf16().collect();
+        bin.extend_from_slice(&((kind.len() * 2) as u32).to_be_bytes());
+        kind.iter().for_each(|u| bin.extend_from_slice(&u.to_be_bytes()));
+        bin.extend_from_slice(&[9u8; 32]);
+        let end = bin.len() as u64;
+        bin[start..start + 8].copy_from_slice(&end.to_be_bytes());
+
+        let (mut core, _, _) = setup();
+        library::create(&mut core, "Unknown", "");
+        core.dispatch(Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        let found = fetches(&paste_pureref(&mut core, DropItem {
+            pureref_binary: Some(bin),
+            images: vec![RawImage { uti: "public.png".into(), bytes: tiny_png(300, 100, [5, 5, 5, 255]) }],
+            ..Default::default()
+        }));
+        let mut last = Vec::new();
+        for (url, p) in found {
+            last = if url.contains("dead") {
+                core.dispatch(Event::FileFailed { purpose: p, message: "404".into() }, &Default::default())
+            } else {
+                core.dispatch(Event::File { purpose: p, name: "b.png".into(), bytes: tiny_png(100, 100, [1, 2, 3, 255]) }, &Default::default())
+            };
+        }
+        let names: Vec<String> = core.board().unwrap().items().iter().map(|n| n.name.clone()).collect();
+        assert_eq!(names, vec!["b".to_owned()]);
+        assert!(errors(&last).iter().any(|e| e.contains('1')), "{:?}", errors(&last));
+    }
+
+    const PUREREF_SAMPLE: &[u8] = include_bytes!("../../ref-pur/tests/fixtures/pureref-clip.bin");
+    /// The composite PureRef published with the sample, downscaled 8x (tracked, so the check can
+    /// never be skipped).
+    const PUREREF_SAMPLE_COMPOSITE: &[u8] = include_bytes!("../../ref-pur/tests/fixtures/pureref-clip-composite.png");
+
+    /// Paste the real PureRef sample through the paste entry point, answering each download with
+    /// `answer(url, recorded size)`, and return the core holding the pasted board.
+    fn paste_real_sample(mut answer: impl FnMut(&str, Option<(u32, u32)>) -> Vec<u8>) -> crate::Core {
+        let (mut core, _, _) = setup();
+        library::create(&mut core, "PureRef sample", "");
+        core.dispatch(Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        let mut pending = fetches(&paste_pureref(&mut core, DropItem { pureref_binary: Some(PUREREF_SAMPLE.to_vec()), ..Default::default() }));
+        while let Some((url, purpose)) = pending.pop() {
+            let dims = crate::media::pureref_fetch_expectation(&purpose).flatten();
+            let bytes = answer(&url, dims);
+            let fx = core.dispatch(Event::File { purpose, name: "s.img".into(), bytes }, &Default::default());
+            pending.extend(fetches(&fx));
+        }
+        assert!(core.media.pureref_batches.is_empty());
+        core
+    }
+
+    /// Pasted nodes in PureRef stacking order with the scale and origin mapping board space onto
+    /// the composite (the union of the sample's items is the copied frame).
+    fn sample_nodes_on(core: &crate::Core, comp_w: u32) -> (Vec<Node>, f64, [f64; 2]) {
+        let mut nodes: Vec<Node> = core.board().unwrap().items().into_iter().cloned().collect();
+        assert_eq!(nodes.len(), 13, "every sample item placed exactly");
+        nodes.sort_by(|a, b| a.z.total_cmp(&b.z));
+        let x0 = nodes.iter().map(|n| n.x).fold(f64::INFINITY, f64::min);
+        let y0 = nodes.iter().map(|n| n.y).fold(f64::INFINITY, f64::min);
+        let x1 = nodes.iter().map(|n| n.x + n.width).fold(f64::NEG_INFINITY, f64::max);
+        (nodes, f64::from(comp_w) / (x1 - x0), [x0, y0])
+    }
+
+    /// Every edge of a pasted node whose outside neighbour is canvas background must show the
+    /// transition in the composite within one pixel (at 1/8 scale).
+    #[test]
+    fn pureref_sample_paste_edges_match_the_composite() {
+        let comp = image::load_from_memory(PUREREF_SAMPLE_COMPOSITE).expect("tracked composite decodes").to_rgba8();
+        let core = paste_real_sample(|_, dims| {
+            let (w, h) = dims.expect("sample records sizes");
+            tiny_png(w, h, [200, 200, 200, 255])
+        });
+        let (comp_w, comp_h) = comp.dimensions();
+        let (nodes, scale, [ox, oy]) = sample_nodes_on(&core, comp_w);
+        let bg = comp.get_pixel(0, 0).0;
+        let px = |x: i64, y: i64| -> Option<[u8; 4]> {
+            (x >= 0 && y >= 0 && x < i64::from(comp_w) && y < i64::from(comp_h)).then(|| comp.get_pixel(x as u32, y as u32).0)
+        };
+        let (mut measured, mut items_hit, mut max_err) = (0usize, 0usize, 0i64);
+        for n in &nodes {
+            assert!(n.rotation.abs() < 1e-9, "sample items are upright");
+            let x0 = ((n.x - ox) * scale).round() as i64;
+            let y0 = ((n.y - oy) * scale).round() as i64;
+            let x1 = ((n.x + n.width - ox) * scale).round() as i64;
+            let y1 = ((n.y + n.height - oy) * scale).round() as i64;
+            let mut hit = false;
+            for frac in [0.25, 0.5, 0.75] {
+                let mx = x0 + ((x1 - x0) as f64 * frac) as i64;
+                let my = y0 + ((y1 - y0) as f64 * frac) as i64;
+                for (ex, ey, dx, dy) in [(mx, y0, 0, -1), (mx, y1 - 1, 0, 1), (x0, my, -1, 0), (x1 - 1, my, 1, 0)] {
+                    if px(ex + 3 * dx, ey + 3 * dy) != Some(bg) {
+                        continue;
+                    }
+                    // Walk from outside inward; the first non-background pixel is the edge.
+                    let k = (-3i64..=3)
+                        .rev()
+                        .find(|&k| px(ex + k * dx, ey + k * dy).is_some_and(|p| p != bg))
+                        .unwrap_or_else(|| panic!("{}: expected edge at ({ex},{ey}) not found", n.name));
+                    assert!(k.abs() <= 1, "{}: edge at ({ex},{ey}) off by {k}px", n.name);
+                    max_err = max_err.max(k.abs());
+                    measured += 1;
+                    hit = true;
+                }
+            }
+            items_hit += usize::from(hit);
+        }
+        eprintln!("pureref sample edges: {measured} on {items_hit}/13 items, max error {max_err}px");
+        assert!(measured >= 12 && items_hit >= 6, "too few observed edges: {measured} on {items_hit} items");
+    }
+
+    /// Live comparison (network): download each source, paste through the entry point, render the
+    /// resulting nodes (position, size, crop, flips) and compare with the tracked composite. Run
+    /// with `cargo test -p ref-core -- --ignored pureref_sample_live`.
+    #[test]
+    #[ignore = "downloads 13 images; run manually"]
+    fn pureref_sample_live_render_matches_the_composite() {
+        let comp = image::load_from_memory(PUREREF_SAMPLE_COMPOSITE).unwrap().to_rgba8();
+        let core = paste_real_sample(|url, _| {
+            let out = std::process::Command::new("curl").args(["-fsSL", "--max-time", "20", url]).output().unwrap();
+            assert!(out.status.success(), "download {url}");
+            out.stdout
+        });
+        let (comp_w, comp_h) = comp.dimensions();
+        let (nodes, scale, [ox, oy]) = sample_nodes_on(&core, comp_w);
+        let mut rendered = image::RgbaImage::from_pixel(comp_w, comp_h, *comp.get_pixel(0, 0));
+        for n in &nodes {
+            let bytes = library::blob(&core, n.asset.as_deref().unwrap()).unwrap();
+            let mut src = image::load_from_memory(&bytes).unwrap().to_rgba8();
+            if let Some([cx, cy, cw, ch]) = n.crop {
+                let (sw, sh) = (f64::from(src.width()), f64::from(src.height()));
+                src = image::imageops::crop_imm(&src, (cx * sw) as u32, (cy * sh) as u32, ((cw * sw) as u32).max(1), ((ch * sh) as u32).max(1)).to_image();
+            }
+            if n.flip_x {
+                src = image::imageops::flip_horizontal(&src);
+            }
+            if n.flip_y {
+                src = image::imageops::flip_vertical(&src);
+            }
+            let w = ((n.width * scale).round() as u32).max(1);
+            let h = ((n.height * scale).round() as u32).max(1);
+            let resized = image::imageops::resize(&src, w, h, image::imageops::FilterType::Triangle);
+            image::imageops::overlay(&mut rendered, &resized, ((n.x - ox) * scale).round() as i64, ((n.y - oy) * scale).round() as i64);
+        }
+        let sum: u64 = rendered.pixels().zip(comp.pixels()).map(|(a, b)| (0..3).map(|c| u64::from(a[c].abs_diff(b[c]))).sum::<u64>()).sum();
+        let similarity = 1.0 - sum as f64 / (f64::from(comp_w) * f64::from(comp_h) * 3.0 * 255.0);
+        eprintln!("pureref live render similarity {:.2}%", similarity * 100.0);
+        assert!(similarity > 0.95, "expected >95% similarity, got {:.2}%", similarity * 100.0);
+    }
+
+    #[test]
+    fn automatic_fetch_urls_must_be_public() {
+        use crate::media::validate_public_http_url as v;
+        for ok in ["https://i.pinimg.com/a.jpg", "http://8.8.8.8/x.png", "https://[2606:4700::1]/a.png"] {
+            assert!(v(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://localhost/a.png", "http://127.0.0.1/a.png", "http://127.1/a.png", "http://0x7f.1/a.png",
+            "http://10.0.0.5/a.png", "http://172.16.3.4/a.png", "http://192.168.0.1/a.png", "http://169.254.169.254/latest",
+            "http://100.64.0.1/a.png", "http://[::1]/a.png", "http://[fd00::1]/a.png", "http://[fe80::1]/a.png",
+            "http://[::ffff:10.0.0.1]/a.png", "http://intranet/a.png", "http://nas.local/a.png", "http://svc.internal/a.png",
+            "http://2130706433/a.png", "file:///etc/passwd",
+            // Normalised by the URL parser before the check: full-width digits, a trailing dot.
+            "http://\u{ff11}\u{ff12}\u{ff17}.0.0.1/a.png", "http://127.0.0.1./a.png", "http://localhost./a.png",
+            // Non-global IPv6 and IPv4 special blocks: benchmarking, Teredo, 6to4, documentation.
+            "http://[2001:2::1]/a.png", "http://[2001::1]/a.png", "http://[2002:7f00:1::1]/a.png",
+            "http://[2001:db8::1]/a.png", "http://[3fff::1]/a.png", "http://[100::1]/a.png",
+            "http://198.18.0.1/a.png", "http://192.88.99.1/a.png",
+        ] {
+            assert!(v(bad).is_err(), "{bad}");
+        }
+        // The canonical URL is what the shell requests.
+        assert_eq!(v("HTTPS://I.PINIMG.COM/a.jpg").unwrap(), "https://i.pinimg.com/a.jpg");
     }
 }

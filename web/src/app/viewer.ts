@@ -11,8 +11,13 @@ import { attachInput, type InputController } from '../input';
 import { OverlayLayer } from '../overlay';
 import { openPlatform, type Platform } from '../platform';
 import { PanelHost } from '../ui';
+import type { PanelAnchors } from '../ui/context';
 import { createEditing, isEditing, mediaLimits } from './edit';
 import { assetBase, bootCard, DEFAULT_NAME, type BootCard } from './boot';
+import { IDENTITY_EDIT } from '../canvas/edit-output';
+import { workerEditSource } from '../canvas/svg';
+import { createMediaWorkerPool } from '../media';
+import { downloadBlob, type OutputSources } from './clipboard';
 import { createEffects } from './effects';
 import { scheduleCanvasFonts } from './fonts';
 import { coreFiles, createHost, NAME_FILE, readyBlob } from './host';
@@ -135,15 +140,13 @@ async function mountViewer(
 
   const overlay = new OverlayLayer({ host: surface, cursorTarget: surface });
 
-  type Anchors = { selectionBox: [number, number, number, number] | null; topLabelLift: number;
-    contextMenuAt: [number, number] | null };
   const panels = mount(PanelHost, {
     target: panelsEl,
     props: { app: core, touch, iconBase: `${base}icons/` },
   }) as {
     refresh(names?: string[]): void;
     setInput(c: InputController | null): void;
-    setAnchors(a: Anchors | null): void;
+    setAnchors(a: PanelAnchors | null): void;
     setTextEditing(editing: boolean): void;
     applyEffects(e: ShellEffect[]): void;
   };
@@ -165,7 +168,27 @@ async function mountViewer(
     loadBoardFonts();
   };
 
-  const effects = createEffects(root, core, wake, (req) => frames.renderSelectionPng(req));
+  // Per-image outputs read originals from the blob store (asking the core for missing ones) and render edits in an
+  // edit-only worker (no second wasm instance); SVG sources are rasterized here first (workers cannot decode SVG).
+  platform.blobs.requestBlob = (board, hash) => { core.requestBlob?.(board, hash); wake(); };
+  window.addEventListener('pagehide', () => platform.blobs.dispose());
+  const editPool = createMediaWorkerPool({ count: 1, noWasm: true });
+  const workerSource = workerEditSource;
+  const outputs: OutputSources = {
+    has: (board, hash) => platform.blobs.has(board, hash),
+    read: (board, hash, mime) => platform.blobs.readOriginal(board, hash, { type: mime }),
+    edit: async (source, item) => editPool.edit(await workerSource(source, item.mime), item.edit ?? IDENTITY_EDIT),
+    toPng: async (source, mime) => editPool.edit(await workerSource(source, mime), IDENTITY_EDIT),
+    render: (req) => frames.renderSelectionPng(req),
+    download: (name, blob) => downloadBlob(name, blob),
+    failed: (count, total) => {
+      if (total === undefined && count === 0) return;
+      core.fileFailed('image-output', total === undefined ? String(count) : `${count}/${total}`);
+      wake();
+    },
+    copiedAsPng: () => { core.fileFailed('image-output', 'png'); wake(); },
+  };
+  const effects = createEffects(root, core, wake, (req) => frames.renderSelectionPng(req), outputs);
   const reconnect = () => {
     core.reconnect();
     core.tick(Date.now());
@@ -199,8 +222,9 @@ async function mountViewer(
   let anchorKey = '';
   const applyOverlay = (json: string | null) => {
     const o = overlay.apply(json);
-    const a: Anchors | null = o
-      ? { selectionBox: o.selectionBox, topLabelLift: o.topLabelLift, contextMenuAt: o.contextMenuAt }
+    const a: PanelAnchors | null = o
+      ? { selectionBox: o.selectionBox, topLabelLift: o.topLabelLift, selectionEditKey: o.selectionEditKey,
+          contextMenuAt: o.contextMenuAt }
       : null;
     const key = JSON.stringify(a);
     if (key !== anchorKey) { anchorKey = key; panels.setAnchors(a); }

@@ -212,24 +212,23 @@ fn glyph_cover(p: vec2f, shift: f32, scale: f32) -> f32 {
         result = mix(s.stroke, texel * s.fill, fade) * mask;
     }
     if s.params.y == 3.0 {
+        // PureRef grid: every mark is exactly one device pixel (snapped to the pixel grid), one ink for all of
+        // them (no major/minor fade). White at 0.2345 over the #1d1d1d Canvas is PureRef's #525252; the outside layer is drawn at half alpha (0.117 over #181818 = #333333).
         let spacing = max(s.grid.x,1e-5);
         let cell = (in.local-s.grid.yz)/spacing;
         let nearest_cell = round(cell);
-        let delta = (cell-nearest_cell)*spacing;
-        let major_x = abs(nearest_cell.x-round(nearest_cell.x/4.0)*4.0)<0.01;
-        let major_y = abs(nearest_cell.y-round(nearest_cell.y/4.0)*4.0)<0.01;
         let dark = camera.state.z > 0.5;
-        let grid_pixel = max(length(vec2f(dpdx(in.local.x),dpdy(in.local.x))),1e-10);
-        var opacity: f32;
+        let px = max(length(vec2f(dpdx(in.local.x),dpdy(in.local.x))),1e-10);
+        let centre = (floor((s.grid.yz+nearest_cell*spacing)/px)+0.5)*px;
+        let delta = abs(in.local-centre);
+        let half = px*0.6;
+        var mark: f32;
         if s.grid.w == 1.0 {
-            let major = major_x && major_y;
-            let r = select(0.95,1.4,major)*spacing/32.0;
-            opacity = coverage(length(delta)-r,grid_pixel)*select(select(0.09,0.075,dark),select(0.16,0.14,dark),major);
+            mark = select(0.0,1.0,delta.x < half && delta.y < half);
         } else {
-            let cx = coverage(abs(delta.x)-spacing/64.0,grid_pixel)*select(select(0.045,0.04,dark),select(0.1,0.09,dark),major_x);
-            let cy = coverage(abs(delta.y)-spacing/64.0,grid_pixel)*select(select(0.045,0.04,dark),select(0.1,0.09,dark),major_y);
-            opacity = cx+cy-cx*cy;
+            mark = select(0.0,1.0,delta.x < half || delta.y < half);
         }
+        let opacity = mark*select(0.12,0.2345,dark);
         result = s.fill*opacity*fill_coverage;
     }
     if s.params.y == 4.0 { result = s.fill*clamp(in.edge,0.0,1.0); }

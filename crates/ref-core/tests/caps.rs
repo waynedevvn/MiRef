@@ -60,7 +60,7 @@ impl Device for FixedDevice {
     }
 }
 
-const ALL_PANELS: [Panel; 28] = [
+const ALL_PANELS: [Panel; 30] = [
     Panel::MainMenu,
     Panel::Settings,
     Panel::Selection,
@@ -80,6 +80,7 @@ const ALL_PANELS: [Panel; 28] = [
     Panel::Toasts,
     Panel::ImportMedia,
     Panel::ImportProgress,
+    Panel::ImportChoice,
     Panel::Properties,
     Panel::Layers,
     Panel::Comments,
@@ -89,6 +90,7 @@ const ALL_PANELS: [Panel; 28] = [
     Panel::Slideshow,
     Panel::Player,
     Panel::Empty,
+    Panel::Palette,
 ];
 
 /// Blake3 hashes of `format!("{:?}", core.panel(panel))` under `Capabilities::all()`: the baseline the
@@ -102,9 +104,9 @@ const BASELINE_HASHES: &[(&str, &str)] = &[
     ("board_default::Versions", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("board_default::Share", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("board_default::Lan", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
-    ("board_default::Gallery", "36273a430fa91b039232bd448f4609136a50211dd8c4ec3873a4a7c96e82f667"),
+    ("board_default::Gallery", "a352768f598984d1c90e381b0313e2b8123c5af106ffd96643651281be163824"),
     ("board_default::TopBar", "e7965e8e64d159645428c62c31fcdfcf33b291b1ed414d4867afe6d5054bbb2d"),
-    ("board_default::Dock", "c5c4db50afe2f7b9f3c83dbe777bab280c1d859fce0538a6e3825643d5db757e"),
+    ("board_default::Dock", "2925d52e1f81f6dbcc8d64fb60606a7bac436571989b23bdfb738180ec35fa0c"),
     ("board_default::Camera", "30ae8ba7456c3b5d87863911242c4380d3afb1e20350c99c365814e6468a696b"),
     ("board_default::Minimap", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("board_default::Pages", "22b23c5e93cfcb9434339038af227f1eb898c3cee588ba3ff418293d372b37b5"),
@@ -114,6 +116,7 @@ const BASELINE_HASHES: &[(&str, &str)] = &[
     ("board_default::Toasts", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("board_default::ImportMedia", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("board_default::ImportProgress", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
+    ("board_default::ImportChoice", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("board_default::Properties", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("board_default::Layers", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("board_default::Comments", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
@@ -123,55 +126,57 @@ const BASELINE_HASHES: &[(&str, &str)] = &[
     ("board_default::Slideshow", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("board_default::Player", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("board_default::Empty", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
-    ("menu_file::MainMenu", "8cbf15a028ecc79c6a00396f0cf337114454e4ff2ae4c11468fa853dbeac234c"),
+    ("board_default::Palette", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
+    ("menu_file::MainMenu", "6a4bc42474ca5921d680699f88cb80dce3268725034900a62a2f4467ab016554"),
     ("menu_file::TopBar", "354972420f5a95ce631f313729307672b04a0d8d3c8c82b9900f106ff05684ce"),
     ("menu_edit::MainMenu", "f851be0478350daf786531bcf36d532c7e0fb7cfe808e5d625443bb521c9b0aa"),
     ("menu_edit::TopBar", "354972420f5a95ce631f313729307672b04a0d8d3c8c82b9900f106ff05684ce"),
-    ("menu_insert::MainMenu", "6c40efe216bc6052a4992ea545768c1f63d7021207c8fe75100618a4fce3d594"),
+    ("menu_insert::MainMenu", "2161b11b8f5d8974ec88d4691ff90a18b21bb78a3909b2d444d0ee88df802a83"),
     ("menu_insert::TopBar", "354972420f5a95ce631f313729307672b04a0d8d3c8c82b9900f106ff05684ce"),
-    ("menu_object::MainMenu", "ae56b84288f767ea1efa8e9f3e90a151a5a9d7f202d89bc88de09702ab15920e"),
+    ("menu_object::MainMenu", "b7d3a4f2975be1a16c15c645011eaf1f7a5304284dbbc44e39bf497d721627ab"),
     ("menu_object::TopBar", "354972420f5a95ce631f313729307672b04a0d8d3c8c82b9900f106ff05684ce"),
-    ("menu_view::MainMenu", "c110f0305d0d5f134e568548d6739677b359a8bf8e273066f6b5b63faade5fa8"),
+    ("menu_view::MainMenu", "1295863bd46f169b3ef75ebabff93c26e94f5a1b6966825f8532813c433b3362"),
     ("menu_view::TopBar", "354972420f5a95ce631f313729307672b04a0d8d3c8c82b9900f106ff05684ce"),
-    ("menu_help::MainMenu", "21048dfca3c6827645a37bc750b9f5b25758297585dad04bab866d4628833d29"),
+    ("menu_help::MainMenu", "49e9d26ab611a4a918d1a4650604c0d63f675b502333b1a535973fbd4f40b166"),
     ("menu_help::TopBar", "354972420f5a95ce631f313729307672b04a0d8d3c8c82b9900f106ff05684ce"),
-    ("submenu_file_recent::MainMenu", "5d4fbcb508328a2935a5709aadfdb816e8c64e0ab7ff40eaf5f97c7749196416"),
-    ("submenu_file_templates::MainMenu", "871ff4b37ad3c10ccf4518e69e9cf2d0f1c93c83c51ba12511136980b2298669"),
-    ("submenu_file_export::MainMenu", "8fbef5a8863cfc83465c84aae95e175ecd7fc2c81823b3f4f9150aa155dda12f"),
-    ("submenu_object_arrange::MainMenu", "bcc0ea58d069fc3b69a04a1ccf4a7f8ca2b95f10d20f88cf41bc918e6f5d2a14"),
-    ("submenu_object_align::MainMenu", "7998e3184f687ffc27ba7ac7a062a09216791adfa5fc74ec70d23359d9e12153"),
-    ("submenu_object_equal::MainMenu", "07739bf3b3133cbccf624c3fd3d079fdd9a44fae74fba52f2dca0af24d15f03a"),
-    ("submenu_object_sort::MainMenu", "d5b044271b40c8d3f066f728cbb77999118276f5d303eb36a3a559e54ec5633f"),
-    ("submenu_object_image::MainMenu", "627751b724e5a40c72eaf50f73812674a3f0d9c0fca547d4cf9471beeaba7e4c"),
-    ("submenu_view_filter::MainMenu", "3038891b0fb2c9cf361ec0e891c665c8313357ddc4e138adcbbeb72023883ac2"),
-    ("ctx_canvas::ContextMenu", "de2ad72ea513319652f80630584fe2a96780540bb39cb69fab6fa260172f67e6"),
-    ("ctx_item_single::ContextMenu", "d74703ed2830efc44c5ca1bd166a12d9a9ee458950bf0a3b8c67d3625cf3ae56"),
+    ("submenu_file_recent::MainMenu", "df0b3fd581d4c003384caf47c814ea06c64a16966470399272273086061f2674"),
+    ("submenu_file_templates::MainMenu", "d1c95f86e0b607f7501cd88fdbae2cda0a5231cdf1011c44ed19b7d4314cb047"),
+    ("submenu_file_export::MainMenu", "69a5deb6ac92f1d378c5aad3abc45d630d7e17e5b3556d2132500e2ffa5928d4"),
+    ("submenu_object_arrange::MainMenu", "0f15e758a1a7e8729daaf3145dc45a3dd1c3d7c5f41c90c2723fa9d2c6cd9c11"),
+    ("submenu_object_align::MainMenu", "f84cc2985815f5c7a1b80cfa5818ee317650c3204f6b9f3d49c4a92928dbe0c5"),
+    ("submenu_object_equal::MainMenu", "2156a6056392ae27152917c28c50ee7ea166792af2e516b9452e0160a50d6b08"),
+    ("submenu_object_sort::MainMenu", "863d3f5a7acd85376bf86c80be0f40bde0e81b78d9782ff59c25ccf9a16edf0c"),
+    ("submenu_object_image::MainMenu", "cd87109397375d68296a926c2540b3bb31437e264ecd624114374f1f7d0e7e59"),
+    ("submenu_view_filter::MainMenu", "786c11d481bde640c53c7ea708fa7c6807e9b67c767c8c0f11ec9f007a1d57b6"),
+    ("ctx_canvas::ContextMenu", "d61394920fb8cbd11d3fc20fd050ceabca95b0e882c646c45a96d25904ce3be9"),
+    ("ctx_item_single::ContextMenu", "a7e102c9e348497896fec7385e99ee603adcb7f5a500a38b3f4ebd741849d0ec"),
     ("ctx_item_single::Selection", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
-    ("ctx_item_multi::ContextMenu", "de2ad72ea513319652f80630584fe2a96780540bb39cb69fab6fa260172f67e6"),
+    ("ctx_item_multi::ContextMenu", "d61394920fb8cbd11d3fc20fd050ceabca95b0e882c646c45a96d25904ce3be9"),
     ("ctx_item_multi::Selection", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("empty_board::Empty", "2a0f70c8519998bf3029a65e107003b56acf0ee601142e93081a8ac697210cd1"),
     ("empty_board::TopBar", "6c32379f3df1e9578b9163b50eb85c9f040e4faa2d5983bedbb3967406ae0bae"),
-    ("empty_board::Dock", "798595f5a1034477fdf76f73d2bd5f1113779ec7d0341a270b8471cec43866e1"),
+    ("empty_board::Dock", "97f3bb9eb3481b9e49f01782ff42598dfc9692f33bebfb2b6d94bc01ace2fc1b"),
     ("empty_board::Camera", "914f3bcde7b3897a9c1f87730ca2e0901825fe39e04ad9fd7f23d9f610ee5ce5"),
     ("empty_board_drag::Empty", "98f45c4f0b7f78a058f3c043e95630daab624d78099e9fe8efd2cc01ab2de273"),
     ("guest_waiting::TopBar", "590676e3e2a72af379eb11254cdcf99d8758f3637e52d2cbe9f22967469d1fab"),
     ("guest_waiting::Share", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("guest_waiting::Toasts", "981bde41f3644bcaaf658e34a8c36cd1be48c72d8d3b3147894dd7a0cdad69bc"),
-    ("dialog_settings::Settings", "4b5ffc47adc909380b10d9f55923baba1c5318171440f36391391adea5984eea"),
-    ("dialog_shortcuts::Shortcuts", "357de3bc1a6c52aeabb92b83ae91c8f95169f8fcd3510e036953a91ea6572c6f"),
+    ("dialog_settings::Settings", "b9f9a6ae0db395cb32d3b7d2e4d0cbc4ea2d865c76ca49f3fdfaa6133524cdd3"),
+    ("dialog_shortcuts::Shortcuts", "af3df7641e5b666f512bc5c32d1d420656ad4ffa04abf55ff4afc7de7f3385ff"),
     ("dialog_about::About", "f63a76e1978ee284bf7b26894b507ed7f3d1bd1fe06fd97b0afb0e77ec8e6616"),
     ("dialog_about::Toasts", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("dialog_share::Share", "d5f9f804f69f50995e1ba221db38b0695043574335a13c276839fbc98d1b0c19"),
     ("dialog_lan::Lan", "4eb1d2bbd3975b79a5599044a67f130dd681338326335520433c8c299badf450"),
     ("mode_slideshow::Slideshow", "1cdaf2a35b17720f222c2d6d90ffe740c0860de33a503c02646fa49b1ed6cf5f"),
     ("mode_slideshow::TopBar", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
-    ("mode_overlay::Overlay", "5d2d90bcc99490d19b9c084a395343122fce60c78648d25d892156b78d4e54b4"),
+    ("mode_overlay::Overlay", "59194fb2f509650c3f6b6b9b7c29e243ee95c92b697a8caec92a399013307ce9"),
     ("mode_overlay::TopBar", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("mode_focus::Overlay", "cb47beecfdfc6e9399bbd6e39366e0747b8ea078f218d116be915655f97c5e21"),
     ("mode_focus::TopBar", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("panel_properties::Properties", "28e462abbd0824bee7ac4af8fe508a8bfd6d5ab63cfb204a64f32f313ecc9237"),
     ("panel_layers::Layers", "72e840f0d5977e66750f8e9311000b52206e34d9f8464f938066d906c4e9d15a"),
-    ("panel_comments::Comments", "6483b5554abd52828f2fa1a57330385fa47b99bd1ada3395851dd37bd04bc3d9"),];
+    ("panel_comments::Comments", "6483b5554abd52828f2fa1a57330385fa47b99bd1ada3395851dd37bd04bc3d9"),
+];
 
 fn make_core() -> Core {
     let mut core = Core::new(Box::new(MemStore::default()), 1);
@@ -562,13 +567,14 @@ fn viewer_dock_context_and_empty_omit_missing_capabilities() {
     assert!(core.dispatch(Event::Ui(Panel::Dock, "dock:import".into(), Value::Click), &state).is_empty());
     assert_eq!(core.tool(), Tool::Select);
 
-    // Canvas context menu omits Add component, import, paste, edit tools, shortcuts, dividers; keeps fit and settings.
+    // Canvas context menu omits Add component, import, paste, edit tools, shortcuts, window levels, dividers;
+    // keeps fit, palette, and settings.
     let state = core.ui_state(false, false);
     core.dispatch(Event::Ui(Panel::ContextMenu, "ctx:open:10,10".into(), Value::Click), &state);
     let canvas_ctx = core.panel(Panel::ContextMenu).unwrap();
     assert_clean_dividers(&canvas_ctx);
     let canvas_ctx_ids: Vec<&str> = canvas_ctx.children.iter().map(|n| n.id.as_str()).collect();
-    assert_eq!(canvas_ctx_ids, vec!["ctx:fit", "ctx:settings"]);
+    assert_eq!(canvas_ctx_ids, vec!["ctx:fit", "ctx:palette", "ctx:settings"]);
 
     // Static image item context menu has no viewer actions, so no empty menu is shown.
     core.dispatch(Event::Ui(Panel::ContextMenu, "ctx:open:600,300".into(), Value::Click), &state);
@@ -624,6 +630,16 @@ fn viewer_actions_and_shortcuts_block_missing_capabilities_and_allow_viewer_acti
         Action::LanSync,
         Action::OverlayMode,
         Action::AlwaysOnTop,
+        Action::AlwaysOnBottom,
+        Action::AlwaysOnTopOf,
+        Action::NormalizeFromFirst,
+        Action::Arrange(ref_core::arrange::Layout::Scale),
+        Action::PenStyle(ref_core::tool::PenStyle::Solid),
+        Action::PenStyle(ref_core::tool::PenStyle::Dotted),
+        Action::PenStyle(ref_core::tool::PenStyle::Arrow),
+        Action::PenWidth(ref_core::tool::PenWidth::Small),
+        Action::PenWidth(ref_core::tool::PenWidth::Medium),
+        Action::PenWidth(ref_core::tool::PenWidth::Large),
         Action::Share,
         Action::Tool(Tool::Rectangle),
         Action::Delete,
@@ -635,7 +651,7 @@ fn viewer_actions_and_shortcuts_block_missing_capabilities_and_allow_viewer_acti
     }
 
     // Disallowed shortcuts do nothing; viewer shortcuts (Focus, Slideshow, Zoom, Fit) still work.
-    for blocked_key in ["mod+n", "mod+o", "alt+o", "r", "mod+t", "mod+w", "ctrl+tab", "ctrl+shift+tab"] {
+    for blocked_key in ["shift+alt+mod+n", "mod+o", "alt+o", "r", "shift+mod+n", "mod+w", "ctrl+tab", "ctrl+shift+tab"] {
         let chord = keys::parse_for(blocked_key, Platform::Mac).unwrap();
         assert!(core.dispatch(Event::Key(chord), &state).is_empty(), "shortcut {blocked_key} should be blocked");
     }
@@ -715,11 +731,11 @@ fn default_submenu_anchor_indices_follow_the_visible_rows() {
         ("file", "recent", 6),
         ("file", "templates", 7),
         ("file", "export", 10),
-        ("object", "arrange", 6),
-        ("object", "align", 7),
-        ("object", "equal", 8),
-        ("object", "sort", 9),
-        ("object", "image", 10),
+        ("object", "arrange", 7),
+        ("object", "align", 8),
+        ("object", "equal", 9),
+        ("object", "sort", 10),
+        ("object", "image", 11),
         // View now starts with the tab pair and a divider, then counts only non-divider rows.
         ("view", "filter", 17),
     ] {
@@ -779,7 +795,7 @@ fn viewer_camera_toasts_settings_and_shortcuts_omit_disabled_capabilities() {
         assert!(!shortcut_ids.contains(&forbidden.to_owned()), "shortcuts should omit {forbidden}");
     }
     let dbg = format!("{shortcuts:?}");
-    assert!(!dbg.contains("Snap rotate to 15°"));
+    assert!(!dbg.contains("Rotate / snapped 15°"));
     assert!(!dbg.contains("Straight line (Draw tool)"));
     for required in ["shortcuts:bind:fit-all", "shortcuts:bind:slideshow", "shortcuts:bind:focus-mode", "shortcuts:reset-all"] {
         assert!(shortcut_ids.contains(&required.to_owned()), "shortcuts should keep {required}");
@@ -812,145 +828,10 @@ fn viewer_topbar_has_a_slideshow_button_and_desktop_does_not() {
     assert!(desktop.modes().slideshow.is_some(), "the button starts the slideshow");
 }
 
-/// Exhaustive list of every `Action` variant (including every tool and arrange layout).
+/// Every `Action` value in `action::specs()`; `action.rs`'s exhaustiveness test proves the specs
+/// cover every variant (each tool, layout and parametrised family).
 fn all_actions() -> Vec<Action> {
-    use ref_core::arrange::Layout;
-    use ref_core::tool::{DrawMode, SelectMode};
-    use ref_editor::CropShape;
-    let mut actions: Vec<Action> = action::specs().into_iter().map(|s| s.action).collect();
-    // Slideshow playback and markup sub-modes are handled outside `specs()`.
-    actions.push(Action::SlideshowPlay);
-    actions.extend([Action::AutoLevels, Action::ResetAdjust, Action::AdjustEyedropper]);
-    actions.extend([Action::CopyAsImage, Action::SaveOriginal, Action::ExportEachImage]);
-    for shape in ref_core::tool::ShapeTool::ALL {
-        actions.push(Action::ShapeTool(shape));
-    }
-    actions.extend([DrawMode::Pen, DrawMode::Sketch, DrawMode::Highlighter].map(Action::DrawMode));
-    actions.extend([SelectMode::Rect, SelectMode::Ellipse, SelectMode::Lasso, SelectMode::SmartLasso].map(Action::SelectMode));
-    actions.extend([CropShape::Rect, CropShape::Ellipse, CropShape::Lasso].map(Action::CropShape));
-    // Compile-time guard: ensure every `Action` variant is covered in the table below.
-    let assert_exhaustive = |a: Action| match a {
-        Action::FocusMode
-        | Action::OverlayMode
-        | Action::Slideshow
-        | Action::NextSlide
-        | Action::PreviousSlide
-        | Action::SlideshowPlay
-        | Action::CanvasGrayscale
-        | Action::FlipView
-        | Action::LockCamera
-        | Action::SnapToGrid
-        | Action::ToggleMinimap
-        | Action::PixelArtSharp
-        | Action::AlwaysOnTop
-        | Action::ReleaseImageCache
-        | Action::CleanUnusedMedia
-        | Action::FitSelection
-        | Action::NewBoard
-        | Action::OpenLibrary
-        | Action::ImportFile
-        | Action::ImportMedia
-        | Action::AddMediaUrl
-        | Action::CaptureRegion
-        | Action::ReplaceMedia
-        | Action::OpenSourceUrl
-        | Action::ToggleMediaPlay
-        | Action::OpenPlayer
-        | Action::SaveBoardFile
-        | Action::ExportPng
-        | Action::ExportSvg
-        | Action::ExportPur
-        | Action::ExportSelection
-        | Action::ExportBoardFolder
-        | Action::ExportMedia
-        | Action::SaveImageAs
-        | Action::CopyImage
-        | Action::SaveOriginal
-        | Action::ExportEachImage
-        | Action::CopyAsImage
-        | Action::SampleBoard
-        | Action::CheckUpdates
-        | Action::VersionHistory
-        | Action::Share
-        | Action::LanSync
-        | Action::NewTab
-        | Action::CloseTab
-        | Action::NextTab
-        | Action::PrevTab
-        | Action::MoveTabToNewWindow
-        | Action::Tool(_)
-        | Action::ShapeTool(_)
-        | Action::DrawMode(_)
-        | Action::SelectMode(_)
-        | Action::CropShape(_)
-        | Action::ActualSize
-        | Action::FitAll
-        | Action::ResetCamera
-        | Action::ZoomIn
-        | Action::ZoomOut
-        | Action::Copy
-        | Action::Cut
-        | Action::Paste
-        | Action::Group
-        | Action::Ungroup
-        | Action::Arrange(_)
-        | Action::Nudge(_, _)
-        | Action::Duplicate
-        | Action::BringToFront
-        | Action::BringForward
-        | Action::SendBackward
-        | Action::SendToBack
-        | Action::Delete
-        | Action::ToggleLock
-        | Action::ToggleGrayscale
-        | Action::AutoLevels
-        | Action::ResetAdjust
-        | Action::AdjustEyedropper
-        | Action::EditText
-        | Action::ClosePopover
-        | Action::OpenSettings
-        | Action::OpenShortcuts
-        | Action::OpenAbout
-        | Action::ClearSelection
-        | Action::Undo
-        | Action::Redo
-        | Action::SelectAll
-        | Action::SelectDuplicates
-        | Action::FlipHorizontal
-        | Action::FlipVertical
-        | Action::RotateLeft
-        | Action::RotateRight
-        | Action::ResetRotation
-        | Action::Crop
-        | Action::ResetCrop
-        | Action::ResetTransform
-        | Action::RawSize
-        | Action::MatchWidth
-        | Action::MatchHeight
-        | Action::MatchArea
-        | Action::ToggleRatio
-        | Action::OpenProperties
-        | Action::ToggleLayers
-        | Action::OpenComments
-        | Action::BoardComments => {}
-    };
-    for &a in &actions {
-        assert_exhaustive(a);
-    }
-    // Verify every `Tool` and `Layout` variant is present in `actions`.
-    for tool in ref_core::tool::ALL {
-        assert!(actions.contains(&Action::Tool(tool)), "missing tool {tool:?}");
-    }
-    for layout in [
-        Layout::Fit, Layout::Justify, Layout::Pack, Layout::Grid, Layout::Row, Layout::Column,
-        Layout::Color, Layout::Name, Layout::Path, Layout::Order, Layout::Addition, Layout::Random,
-        Layout::Reverse, Layout::Inside, Layout::Left, Layout::Right, Layout::Top, Layout::Bottom,
-        Layout::CenterH, Layout::CenterV, Layout::Stack, Layout::DistributeH, Layout::DistributeV,
-        Layout::Size, Layout::Width, Layout::Height, Layout::Area,
-    ] {
-        assert!(actions.contains(&Action::Arrange(layout)), "missing layout {layout:?}");
-    }
-    actions
+    action::specs().into_iter().map(|s| s.action).collect()
 }
 
 #[test]
@@ -963,7 +844,7 @@ fn default_capabilities_allow_every_action_as_before() {
     assert!(!viewer.image_export && !viewer.folder_picker);
     assert!(!viewer.core_text_nav);
 
-    for act in all_actions() {
+    for act in all_actions().into_iter().filter(|a| !matches!(a, Action::PinToolbars | Action::RenameBoard)) {
         assert!(
             caps.allows(act),
             "default capabilities must allow {act:?} just as before",
@@ -996,6 +877,7 @@ fn web_editor_capabilities_table_matches_spec() {
             help_dialogs: false,
             core_text_nav: true,
             system_menu: false,
+            canvas_first: false,
         }
     );
 
@@ -1006,8 +888,10 @@ fn web_editor_capabilities_table_matches_spec() {
         Action::VersionHistory,
         Action::CleanUnusedMedia,
         Action::SampleBoard,
-        // Board import (needs import && library)
+        // Board import / location (needs import && library)
         Action::ImportFile,
+        Action::OpenMostRecent,
+        Action::OpenSceneLocation,
         // Capture (needs capture)
         Action::CaptureRegion,
         // Export
@@ -1023,6 +907,16 @@ fn web_editor_capabilities_table_matches_spec() {
         Action::LanSync,
         Action::OverlayMode,
         Action::AlwaysOnTop,
+        Action::AlwaysOnBottom,
+        Action::AlwaysOnTopOf,
+        Action::TransparentToMouse,
+        Action::Maximize,
+        Action::Minimize,
+        Action::ResizeToSelection,
+        Action::LockWindow,
+        Action::NewWindow,
+        Action::DecreaseAppOpacity,
+        Action::IncreaseAppOpacity,
         Action::Share,
         // Desktop tabs
         Action::NewTab,
@@ -1040,6 +934,9 @@ fn web_editor_capabilities_table_matches_spec() {
         Action::BoardComments,
         Action::OpenShortcuts,
         Action::OpenAbout,
+        // canvas_first only
+        Action::PinToolbars,
+        Action::RenameBoard,
     ];
 
     for act in all_actions() {
@@ -1106,7 +1003,7 @@ fn tabs_capability_gates_tab_actions_menus_and_dispatch() {
     core.dispatch(Event::Ui(Panel::MainMenu, "menu:top:file".into(), Value::Click), &state);
     let file = core.panel(Panel::MainMenu).unwrap();
     for (id, shortcut) in [
-        ("menu:file:new-tab", Some("⌘T")),
+        ("menu:file:new-tab", Some("⇧⌘N")),
         ("menu:file:close-tab", Some("⌘W")),
         ("menu:file:move-tab-window", None),
     ] {
@@ -1159,7 +1056,7 @@ fn tabs_capability_gates_tab_actions_menus_and_dispatch() {
     assert!(view.find("menu:view:prev-tab").is_none());
     assert!(core.dispatch(Event::Run(Action::NewTab), &core.ui_state(false, false)).is_empty());
     // The tab chords keep their text-input meaning on a single-board profile: they open nothing.
-    for blocked in ["mod+t", "mod+w", "ctrl+tab", "ctrl+shift+tab", "ctrl+pagedown", "ctrl+pageup"] {
+    for blocked in ["shift+mod+n", "mod+w", "ctrl+tab", "ctrl+shift+tab", "ctrl+pagedown", "ctrl+pageup"] {
         let chord = keys::parse_for(blocked, Platform::Mac).unwrap();
         assert!(
             core.dispatch(Event::Key(chord), &core.ui_state(false, false)).is_empty(),
@@ -1248,7 +1145,7 @@ fn tab_shortcut_defaults_are_conflict_free_and_resolve() {
 
     // A focused text input keeps its own chords: Ctrl+W deletes a word, it does not close a tab.
     let editing = ref_core::action::State { editing_text: true, ..ref_core::action::State::default() };
-    for spec in ["mod+t", "mod+w", "ctrl+tab", "ctrl+shift+tab"] {
+    for spec in ["shift+mod+n", "mod+w", "ctrl+tab", "ctrl+shift+tab"] {
         let chord = keys::parse_for(spec, Platform::Mac).unwrap();
         assert_eq!(keys::resolve_for(&chord, &editing, Platform::Mac), None, "{spec} while editing");
     }
@@ -1299,7 +1196,7 @@ fn demotion_to_viewer_resets_hand_tool_cancels_gesture_crop_selection_and_closes
         cmd: false,
         ctrl: false,
         clicks,
-        space: false,
+        space: false, held: None,
         pressure: None,
     };
 
@@ -1392,4 +1289,13 @@ fn demotion_to_viewer_resets_hand_tool_cancels_gesture_crop_selection_and_closes
     assert!(core.panel(Panel::Properties).is_some());
     core.set_capabilities(Capabilities::viewer());
     assert!(core.panel(Panel::Properties).is_none(), "Properties dialog closes on demotion");
+}
+
+#[test]
+fn canvas_first_is_off_everywhere_but_the_desktop_shell_opt_in() {
+    for caps in [Capabilities::all(), Capabilities::macos(), Capabilities::viewer(), Capabilities::web_editor()] {
+        assert!(!caps.canvas_first && !caps.allows(Action::PinToolbars));
+    }
+    let desktop = Capabilities::macos().with_canvas_first();
+    assert!(desktop.canvas_first && desktop.allows(Action::PinToolbars) && desktop.system_menu);
 }

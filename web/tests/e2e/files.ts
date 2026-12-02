@@ -121,11 +121,23 @@ export function makePng(w = 320, h = 200, noise = false): Buffer {
     chunk('IEND', new Uint8Array())]);
 }
 
-/** Bytes with a HEIC `ftyp` header (brand `heic`): Chromium cannot decode it, so the core refuses it. */
-export function makeHeic(): Buffer {
-  const ftyp = Buffer.alloc(24);
-  ftyp.writeUInt32BE(24, 0);
-  ftyp.write('ftypheic', 4, 'ascii');
-  ftyp.write('mif1heic', 16, 'ascii');
-  return Buffer.concat([ftyp, Buffer.alloc(2000, 7)]);
+/**
+ * A minimal HEIF still (brand `heic`): `ftyp`, then `meta` with `pitm` → item 1 → `ispe` w×h + `irot` (quarter turns).
+ * No coded image, so Chromium cannot draw it: the core keeps it as the original at its upright size.
+ */
+export function makeHeic(w = 120, h = 80, irot = 1): Buffer {
+  const bx = (kind: string, body: Buffer): Buffer => {
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(body.length + 8, 0);
+    head.write(kind, 4, 'ascii');
+    return Buffer.concat([head, body]);
+  };
+  const u32 = (n: number) => { const b = Buffer.alloc(4); b.writeUInt32BE(n, 0); return b; };
+  const ftyp = bx('ftyp', Buffer.concat([Buffer.from('heic', 'ascii'), u32(0), Buffer.from('mif1', 'ascii')]));
+  const ispe = bx('ispe', Buffer.concat([u32(0), u32(w), u32(h)]));
+  const ipco = bx('ipco', Buffer.concat([ispe, bx('irot', Buffer.from([irot]))]));
+  const ipma = bx('ipma', Buffer.from([0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 2, 0x81, 0x82]));
+  const pitm = bx('pitm', Buffer.from([0, 0, 0, 0, 0, 1]));
+  const meta = bx('meta', Buffer.concat([u32(0), pitm, bx('iprp', Buffer.concat([ipco, ipma]))]));
+  return Buffer.concat([ftyp, meta]);
 }

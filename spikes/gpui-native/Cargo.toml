@@ -50,8 +50,8 @@ gpui-fast-macos = "=0.1.12"
 libc = "0.2"
 block2 = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSString", "NSURL"] }
-objc2-app-kit = { version = "0.3", features = ["NSResponder", "NSView", "NSWindow", "NSColor", "NSButton", "NSControl", "NSEvent"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSNotification", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", features = ["NSResponder", "NSView", "NSWindow", "NSColor", "NSButton", "NSControl", "NSEvent", "NSWorkspace", "NSRunningApplication"] }
 objc2-quartz-core = { version = "0.3", features = ["CALayer", "CAMetalLayer"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -76,6 +76,7 @@ windows = { version = "0.62", features = [
 windows-core = "0.62"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -84,6 +85,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Pipes",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

@@ -1,6 +1,8 @@
 // Shell effects from the core: open a URL, copy, full screen, screen wake lock, title, downloads.
 import type { App, PngRender, ShellEffect } from '../api';
-import { downloadBlob, downloadFile, downloadFiles, writeRichClipboard } from './clipboard';
+import {
+  copyOutput, downloadBlob, downloadFile, downloadFiles, downloadOutputs, type OutputSources, writeRichClipboard,
+} from './clipboard';
 
 type FsDoc = Document & { webkitFullscreenElement?: Element | null; webkitExitFullscreen?: () => void };
 type FsEl = HTMLElement & { webkitRequestFullscreen?: () => void };
@@ -19,6 +21,7 @@ export function createEffects(
   app: Pick<App, 'key'>,
   onChange: () => void,
   renderPng?: (req: PngRender) => Promise<Blob | null>,
+  outputs?: OutputSources,
 ): EffectRunner {
   const doc = document as FsDoc;
   let wantFullscreen = false;
@@ -107,6 +110,15 @@ export function createEffects(
           case 'renderPng':
             if (renderPng) {
               void renderPng(e.render).then((blob) => { if (blob) downloadBlob(e.name, blob); }).catch(() => {});
+            }
+            break;
+          case 'imageOutputs':
+            if (!outputs || e.items.length === 0) break;
+            if (e.target === 'clipboard') {
+              // Started now, inside the gesture: the item's image entries are promises.
+              void copyOutput(e.text, e.items[0], e.fallback, outputs).catch(() => {});
+            } else {
+              void downloadOutputs(e.items, outputs).catch(() => {});
             }
             break;
           case 'download':

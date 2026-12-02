@@ -46,7 +46,7 @@ test('synthetic DataTransfer drop of two PNGs gives two primeMedia calls before 
       .map((r, i) => ({ r, i }))
       .filter(({ r }) => r.method === 'primeMedia');
     const dropPayload = h.app.records[dropIdx].args[0] as {
-      files: { name: string; bytes: Uint8Array }[];
+      files: { name: string; bytes: Uint8Array; prepared?: { mime: string; width: number; height: number; size: number } }[];
       fromPaste: boolean;
       at: { x: number; y: number } | null;
     };
@@ -59,6 +59,7 @@ test('synthetic DataTransfer drop of two PNGs gives two primeMedia calls before 
       allPrimesBeforeDrop: primeRecords.every(({ i }) => i < dropIdx),
       fileNames: dropPayload.files.map((f) => f.name),
       fileSizes: dropPayload.files.map((f) => f.bytes.byteLength),
+      prepared: dropPayload.files.map((f) => f.prepared && [f.prepared.mime, f.prepared.width, f.prepared.height, f.prepared.size > 50]),
       fromPaste: dropPayload.fromPaste,
       at: dropPayload.at,
       storedInBlobStore,
@@ -70,11 +71,24 @@ test('synthetic DataTransfer drop of two PNGs gives two primeMedia calls before 
   expect(summary.primeCount).toBe(2);
   expect(summary.allPrimesBeforeDrop).toBe(true);
   expect(summary.fileNames).toEqual(['one.png', 'two.png']);
-  expect(summary.fileSizes[0]).toBeGreaterThan(50);
-  expect(summary.fileSizes[1]).toBeGreaterThan(50);
+  // Stored by the real worker: the core gets metadata only, never the bytes to copy into wasm.
+  expect(summary.fileSizes).toEqual([0, 0]);
+  expect(summary.prepared).toEqual([['image/png', 32, 24, true], ['image/png', 48, 36, true]]);
   expect(summary.fromPaste).toBe(false);
   expect(summary.at).toEqual({ x: 240, y: 180 });
   expect(summary.storedInBlobStore).toEqual([true, true]);
+});
+
+test('an SVG output is rasterized on the main thread and edited to PNG by the edit-only worker', async ({ page }) => {
+  const out = await page.evaluate(() =>
+    window.__mediaHarness!.svgOutputPng(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20"><rect width="20" height="20" fill="#f00"/><rect x="20" width="20" height="20" fill="#00f"/></svg>',
+    ),
+  );
+  expect(out.type).toBe('image/png');
+  expect([out.width, out.height]).toEqual([40, 20]);
+  expect(out.left[0]).toBeGreaterThan(200);
+  expect(out.right[2]).toBeGreaterThan(200);
 });
 
 test('paste of an image gives drop with fromPaste: true (and ignores paste inside text sink)', async ({ page }) => {
@@ -169,7 +183,7 @@ test('main thread is never blocked over 50 ms while a 12 MP JPEG is prepared in 
 
     const prime = h.app.records.find((r) => r.method === 'primeMedia');
     const drop = h.app.records.find((r) => r.method === 'drop')!.args[0] as {
-      files: { name: string; bytes: Uint8Array }[];
+      files: { name: string; bytes: Uint8Array; prepared?: { size: number } }[];
     };
     const hash = prime ? String(prime.args[0]) : '';
     const dhash = prime ? prime.args[1] : null;
@@ -177,6 +191,7 @@ test('main thread is never blocked over 50 ms while a 12 MP JPEG is prepared in 
     return {
       jpegBytes: bigJpeg.size,
       droppedBytes: drop.files[0]?.bytes.byteLength ?? 0,
+      preparedSize: drop.files[0]?.prepared?.size,
       hashLen: hash.length,
       hasDhash: typeof dhash === 'bigint',
       storedInBlobStore: h.blobs.has(h.boardId, hash),
@@ -187,7 +202,9 @@ test('main thread is never blocked over 50 ms while a 12 MP JPEG is prepared in 
   });
 
   expect(result.jpegBytes).toBeGreaterThan(100_000);
-  expect(result.droppedBytes).toBe(result.jpegBytes);
+  // Stored in the BlobStore: the core gets metadata only, never the bytes.
+  expect(result.droppedBytes).toBe(0);
+  expect(result.preparedSize).toBe(result.jpegBytes);
   expect(result.hashLen).toBe(64);
   expect(result.hasDhash).toBe(true);
   expect(result.storedInBlobStore).toBe(true);

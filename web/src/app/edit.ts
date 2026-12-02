@@ -4,15 +4,18 @@
 import type { App, ShellEffect, StartOptions } from '../api';
 import type { InputController } from '../input';
 import { attachMediaIn, failureCode, type MediaInController } from '../media';
-import type { Platform } from '../platform';
+import { maxBlobBytes, type Platform } from '../platform';
 import { TextSink, type CaretRect } from '../text';
 
-/** Media limits by device class (spec 6.5 "Caps"); the core checks them in `accepts` before a file is read. */
+/**
+ * Media limits by device class (spec 6.5 "Caps"); the core checks them in `accepts` before a file is read. A file is
+ * as big as the blob store keeps (256 MiB on desktop, Keeper's wire cap), so an accepted import is never an upload
+ * that cannot be stored or sent.
+ */
 export function mediaLimits(phone: boolean): StartOptions['limits'] {
-  const MB = 1024 * 1024;
   return phone
-    ? { maxFileBytes: 32 * MB, maxFiles: 50, maxPixels: 64_000_000 }
-    : { maxFileBytes: 64 * MB, maxFiles: 200, maxPixels: 256_000_000 };
+    ? { maxFileBytes: maxBlobBytes(true), maxFiles: 50, maxPixels: 64_000_000 }
+    : { maxFileBytes: maxBlobBytes(false), maxFiles: 200, maxPixels: 256_000_000 };
 }
 
 /** Panels only an editor gets (crates/miref-web `EDITOR_PANELS` minus the viewer's): their presence means "edit". */
@@ -47,7 +50,7 @@ export interface Editing {
   handleEffects(effects: ShellEffect[]): ShellEffect[];
   /** Once per frame after the overlay is applied: keeps the text area at the caret. */
   update(): void;
-  /** Pins the blobs no peer has yet (`pending().uploads`) so the store never evicts the only copy. */
+  /** Pins the open board's originals no peer or Keeper holds (`pending().pins`) so the store never evicts the only copy. */
   syncPins(): void;
   destroy(): void;
 }
@@ -141,11 +144,15 @@ export function createEditing(o: EditingOptions): Editing {
       sink?.update();
     },
     syncPins() {
-      const uploads = o.app.pending().uploads;
-      const key = uploads.slice().sort().join(',');
+      const board = o.board();
+      if (board === null) return; // no board open yet: nothing of ours to pin, and other boards keep their pins
+      // Every original only this device holds: unconfirmed uploads plus a local board's originals.
+      const pending = o.app.pending();
+      const pins = pending.pins ?? pending.uploads;
+      const key = `${board}\n${pins.slice().sort().join(',')}`;
       if (key === pinned) return;
       pinned = key;
-      void o.platform.blobs.setPinned(uploads).catch((e) => console.warn('miref: pinning blobs failed', e));
+      void o.platform.blobs.setPinned(board, pins).catch((e) => console.warn('miref: pinning blobs failed', e));
     },
     destroy() {
       o.surface.removeEventListener('pointerdown', onDown);

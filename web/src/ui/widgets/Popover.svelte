@@ -39,7 +39,6 @@
       role="presentation"
       onpointerdown={stopCanvasEvent}
       ontouchstart={stopCanvasEvent}
-      onwheel={stopCanvasEvent}
     >
       {#each node.children as child (child.id)}
         <NodeRenderer node={child} {panel} inRow={false} />

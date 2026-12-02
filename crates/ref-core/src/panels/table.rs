@@ -610,7 +610,7 @@ mod tests {
                 cmd: false,
                 ctrl: false,
                 clicks: 1,
-                space: false,
+                space: false, held: None,
                 pressure: None,
             }),
             &Default::default(),
@@ -709,7 +709,7 @@ mod tests {
             cmd: false,
             ctrl: false,
             clicks,
-            space: false,
+            space: false, held: None,
             pressure: None,
         }
     }

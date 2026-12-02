@@ -1,0 +1,64 @@
+{
+  "id": "import-choice",
+  "widget": {
+    "type": "dialog",
+    "title": "Import Study.pur"
+  },
+  "children": [
+    {
+      "id": "import-choice:body",
+      "widget": {
+        "type": "textStyled",
+        "text": "Add it as a new page in this board, or open it as its own board?",
+        "tone": "muted",
+        "style": "captionWrap"
+      },
+      "children": []
+    },
+    {
+      "id": "import-choice:foot",
+      "widget": {
+        "type": "row",
+        "gap": 8.0
+      },
+      "children": [
+        {
+          "id": "import-choice:cancel",
+          "widget": {
+            "type": "actionButton",
+            "label": "Cancel",
+            "icon": null,
+            "shortcut": null,
+            "kind": "surface",
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "import-choice:board",
+          "widget": {
+            "type": "actionButton",
+            "label": "New board",
+            "icon": null,
+            "shortcut": null,
+            "kind": "surface",
+            "disabled": false
+          },
+          "children": []
+        },
+        {
+          "id": "import-choice:current",
+          "widget": {
+            "type": "actionButton",
+            "label": "Into this board",
+            "icon": null,
+            "shortcut": null,
+            "kind": "gold",
+            "disabled": false
+          },
+          "children": []
+        }
+      ]
+    }
+  ]
+}

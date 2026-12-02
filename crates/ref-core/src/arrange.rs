@@ -118,6 +118,8 @@ pub enum Layout {
     Height,
     /// Equalize areas proportionally.
     Area,
+    /// Equalize displayed scale relative to source pixel dimensions.
+    Scale,
 }
 
 impl Layout {
@@ -138,9 +140,34 @@ pub fn specs() -> Vec<Spec> {
         (Left, tr_key("Align left")), (Right, tr_key("Align right")), (Top, tr_key("Align top")), (Bottom, tr_key("Align bottom")),
         (CenterH, tr_key("Centre horizontally")), (CenterV, tr_key("Centre vertically")), (Stack, tr_key("Stack")),
         (DistributeH, tr_key("Distribute horizontally")), (DistributeV, tr_key("Distribute vertically")),
-        (Size, tr_key("Equal size")), (Width, tr_key("Equal width")), (Height, tr_key("Equal height")), (Area, tr_key("Equal area")),
-    ].into_iter().map(|(layout, label)| Spec { action: Action::Arrange(layout), label, icon: None, keys: &[] })
+        (Size, tr_key("Equal size")), (Width, tr_key("Equal width")), (Height, tr_key("Equal height")), (Area, tr_key("Equal area")), (Scale, tr_key("Equal scale")),
+    ].into_iter().map(|(layout, label)| Spec { action: Action::Arrange(layout), label, icon: None, keys: keys(layout) })
         .collect()
+}
+
+/// PureRef 2.1 default chords for the layouts it shares with MiRef.
+fn keys(layout: Layout) -> &'static [&'static str] {
+    use Layout::*;
+    match layout {
+        Fit => &["mod+p"],
+        Name => &["alt+mod+n"],
+        Path => &["alt+mod+d"],
+        Order => &["alt+mod+o"],
+        Addition => &["alt+mod+a"],
+        Random => &["alt+mod+r"],
+        Stack => &["alt+mod+s"],
+        Left => &["mod+arrowleft", "mod+left"],
+        Right => &["mod+arrowright", "mod+right"],
+        Top => &["mod+arrowup", "mod+up"],
+        Bottom => &["mod+arrowdown", "mod+down"],
+        DistributeH => &["shift+alt+mod+arrowup", "shift+alt+mod+up"],
+        DistributeV => &["shift+alt+mod+arrowdown", "shift+alt+mod+down"],
+        Size => &["alt+mod+arrowup", "alt+mod+up"],
+        Width => &["alt+mod+arrowright", "alt+mod+right"],
+        Height => &["alt+mod+arrowleft", "alt+mod+left"],
+        Scale => &["alt+mod+arrowdown", "alt+mod+down"],
+        _ => &[],
+    }
 }
 
 /// Rotated item bounds as `[x, y, width, height]` without page labels.
@@ -459,11 +486,88 @@ pub(crate) fn on_dominant_colors(core: &mut Core, job_id: u64, colors: Vec<(Stri
     effects
 }
 
+/// Equal width / height / size / area / scale for the selection. With `normalizeFromFirst` the first
+/// selected item (locked or not) is the reference and stays untouched; otherwise unlocked items are
+/// brought to their average. Locked targets are skipped; items scale about their centre.
+fn normalize(core: &mut Core, layout: Layout) -> Vec<Effect> {
+    let from_first = crate::modes::setting(core, "normalizeFromFirst");
+    let Some(board) = &core.board else { return Vec::new() };
+    let scalable = |n: &Node| n.kind != Kind::Connector && !container(n);
+    let nodes: Vec<&Node> = core.selection.iter().filter_map(|id| board.get(id))
+        .filter(|n| core.modes.shows(n) && scalable(n)).collect();
+    // Source pixels per board unit for `Scale`; `None` when the item has no usable asset size.
+    let scale_of = |n: &Node| -> Option<f64> {
+        if !matches!(n.kind, Kind::Image | Kind::Gif | Kind::Video) { return None; }
+        let asset = n.asset.as_ref().and_then(|id| core.library.assets.get(id))?;
+        let cw = n.crop.map_or(1.0, |c| c[2]);
+        let src = cw * asset.width;
+        (src > 0.0 && asset.height > 0.0 && n.width > 0.0).then(|| n.width / src)
+    };
+    let metric = |n: &Node| -> Option<f64> {
+        let v = match layout {
+            Layout::Width => bounds(n)[2],
+            Layout::Height => bounds(n)[3],
+            Layout::Size => bounds(n)[2].max(bounds(n)[3]),
+            Layout::Area => (bounds(n)[2] * bounds(n)[3]).sqrt(),
+            _ => return scale_of(n),
+        };
+        (v.is_finite() && v > 0.0 && n.width > 0.0 && n.height > 0.0).then_some(v)
+    };
+    let is_scale = layout == Layout::Scale;
+    let unlocked = nodes.iter().filter(|n| !n.locked).count();
+    let enough = if from_first {
+        nodes.first().is_some_and(|f| core.selection.first() == Some(&f.id)) && nodes.iter().skip(1).any(|n| !n.locked)
+    } else {
+        unlocked >= 2
+    };
+    let unavailable = || vec![Effect::Notice(tr("Original image dimensions are unavailable.").into_owned()), Effect::View];
+    if !enough {
+        if core.selection.is_empty() { return Vec::new(); }
+        return vec![Effect::Notice(tr("Select at least 2 unlocked items to arrange.").into_owned()), Effect::View];
+    }
+    let (target, targets): (f64, Vec<&Node>) = if from_first {
+        let Some(t) = metric(nodes[0]) else {
+            return if is_scale { unavailable() } else { Vec::new() };
+        };
+        (t, nodes[1..].iter().copied().filter(|n| !n.locked).collect())
+    } else {
+        let pool: Vec<&Node> = nodes.iter().copied().filter(|n| !n.locked).collect();
+        let ms: Vec<f64> = pool.iter().filter_map(|n| metric(n)).collect();
+        if ms.is_empty() { return if is_scale { unavailable() } else { Vec::new() }; }
+        (ms.iter().sum::<f64>() / ms.len() as f64, pool)
+    };
+    let mut updated = Vec::new();
+    let mut had_metric = false;
+    for n in targets {
+        let Some(m) = metric(n) else { continue };
+        had_metric = true;
+        let factor = target / m;
+        if !factor.is_finite() || (factor - 1.0).abs() <= 1e-9 { continue; }
+        let mut next = scale(n, factor);
+        next.x = n.x + (n.width - next.width) / 2.;
+        next.y = n.y + (n.height - next.height) / 2.;
+        updated.push(next);
+    }
+    if updated.is_empty() {
+        return if is_scale && !had_metric && from_first_has_none(&nodes, &metric) { unavailable() } else { Vec::new() };
+    }
+    crate::follow_connectors_at(board, &mut updated, core.camera.zoom);
+    core.commit_board(Command::Put { items: updated })
+}
+
+fn from_first_has_none(nodes: &[&Node], metric: &dyn Fn(&Node) -> Option<f64>) -> bool {
+    nodes.iter().all(|n| metric(n).is_none())
+}
+
 /// Execute a complete layout as a single undoable board command.
 pub fn run(core: &mut Core, layout: Layout) -> Vec<Effect> {
     if core.board.is_none() { return Vec::new(); }
     if crate::sync::read_only(core) {
         return vec![Effect::Error("You can view this board but not edit it.".into())];
+    }
+    if matches!(layout, Layout::Width | Layout::Height | Layout::Size | Layout::Area | Layout::Scale) {
+        let _ = cancel_pending(core);
+        return normalize(core, layout);
     }
     let _ = cancel_pending(core);
     match layout {
@@ -2749,6 +2853,123 @@ mod tests {
             pos[i][0] + sizes[i][0] > pos[j][0] + 1e-6 && pos[j][0] + sizes[j][0] > pos[i][0] + 1e-6
                 && pos[i][1] + sizes[i][1] > pos[j][1] + 1e-6 && pos[j][1] + sizes[j][1] > pos[i][1] + 1e-6
         }))
+    }
+
+
+    fn norm_core(items: Vec<Node>, from_first: bool, selection: &[&str]) -> Core {
+        let mut core = Core::new(Box::new(MemStore::default()), 1);
+        for (i, w) in [1000.0, 500.0, 2000.0].into_iter().enumerate() {
+            let id = format!("a{i}");
+            core.library.assets.insert(id.clone(), crate::library::Asset {
+                id, name: String::new(), mime: "image/png".into(), size: 1, width: w, height: w,
+                duration: None, poster: None, storage: String::new(), dhash: None, animated: false,
+            });
+        }
+        core.dispatch(Event::Open(Board::from_items("Board", items, 1).unwrap()), &Default::default());
+        core.dispatch(Event::Set("normalizeFromFirst".into(), crate::settings::Value::Bool(from_first)), &Default::default());
+        core.selection = selection.iter().map(|s| (*s).to_owned()).collect();
+        core
+    }
+
+    /// Three images of different sizes; asset `aN` has `[1000, 500, 2000]` source pixels.
+    fn norm_items() -> Vec<Node> {
+        [("i0", 0., 200.), ("i1", 400., 300.), ("i2", 900., 100.)].iter().enumerate().map(|(i, (id, x, w))| {
+            let mut n = sized_img(id, *x, 0., *w, *w / 2., i as f64);
+            n.asset = Some(format!("a{i}"));
+            n
+        }).collect()
+    }
+
+    fn run_norm(core: &mut Core, layout: Layout) -> Vec<Effect> {
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Run(Action::Arrange(layout)), &state)
+    }
+
+    fn centre(n: &Node) -> [f64; 2] { [n.x + n.width / 2., n.y + n.height / 2.] }
+
+    #[test]
+    fn normalize_layouts_average_or_match_first_keep_centres_and_undo_in_one_step() {
+        let ids = ["i0", "i1", "i2"];
+        let cases: [(Layout, fn(&Node) -> f64); 5] = [
+            (Layout::Width, |n| n.width),
+            (Layout::Height, |n| n.height),
+            (Layout::Size, |n| n.width.max(n.height)),
+            (Layout::Area, |n| (n.width * n.height).sqrt()),
+            (Layout::Scale, |n| n.width),
+        ];
+        for (layout, metric) in cases {
+            for from_first in [false, true] {
+                let mut core = norm_core(norm_items(), from_first, &ids);
+                let before: Vec<Node> = ids.iter().map(|i| core.board().unwrap().get(i).unwrap().clone()).collect();
+                run_norm(&mut core, layout);
+                let after: Vec<Node> = ids.iter().map(|i| core.board().unwrap().get(i).unwrap().clone()).collect();
+                let key = |n: &Node, core: &Core| if layout == Layout::Scale {
+                    let a = core.library.assets.get(n.asset.as_ref().unwrap()).unwrap();
+                    n.width / a.width
+                } else { metric(n) };
+                let want = if from_first { key(&before[0], &core) } else {
+                    before.iter().map(|n| key(n, &core)).sum::<f64>() / 3. };
+                for (i, n) in after.iter().enumerate() {
+                    if from_first && i == 0 { assert_eq!(n, &before[0], "{layout:?}: first unchanged"); }
+                    assert!((key(n, &core) - want).abs() < 1e-6 * want.max(1.), "{layout:?} first={from_first} item {i}");
+                    let (c0, c1) = (centre(&before[i]), centre(n));
+                    assert!((c0[0] - c1[0]).abs() < 1e-6 && (c0[1] - c1[1]).abs() < 1e-6, "{layout:?}: centre kept");
+                }
+                let state = core.ui_state(false, false);
+                core.dispatch(Event::Run(Action::Undo), &state);
+                for b in &before { assert_eq!(core.board().unwrap().get(&b.id), Some(b), "{layout:?}: one undo step"); }
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_from_first_accepts_a_locked_reference_and_skips_locked_targets() {
+        let mut items = norm_items();
+        items[0].locked = true;
+        items[1].locked = true;
+        let mut core = norm_core(items, true, &["i0", "i1", "i2"]);
+        run_norm(&mut core, Layout::Width);
+        let b = core.board().unwrap();
+        assert_eq!(b.get("i0").unwrap().width, 200., "locked reference untouched");
+        assert_eq!(b.get("i1").unwrap().width, 300., "locked target skipped");
+        assert!((b.get("i2").unwrap().width - 200.).abs() < 1e-6);
+        // No unlocked target: nothing changes.
+        let mut items = norm_items();
+        for n in &mut items { n.locked = true; }
+        let mut core = norm_core(items, true, &["i0", "i1"]);
+        run_norm(&mut core, Layout::Width);
+        assert_eq!(core.board().unwrap().get("i1").unwrap().width, 300.);
+    }
+
+    #[test]
+    fn normalize_scale_uses_the_cropped_source_width_and_reports_missing_dimensions() {
+        // i0: 200 px shown from the full 1000 px (0.2); i1 shows half of 500 px at 100 wide (0.4).
+        let mut items = norm_items();
+        items[1].width = 100.;
+        items[1].height = 50.;
+        items[1].crop = Some([0., 0., 0.5, 1.]);
+        let mut core = norm_core(items, true, &["i0", "i1"]);
+        run_norm(&mut core, Layout::Scale);
+        let n = core.board().unwrap().get("i1").unwrap().clone();
+        assert!((n.width - 0.2 * 0.5 * 500.).abs() < 1e-6, "width {}", n.width);
+
+        // Unknown assets: nothing moves, notice shown.
+        let mut items = norm_items();
+        for n in &mut items { n.asset = Some("missing".into()); }
+        let before = items[1].clone();
+        let mut core = norm_core(items, false, &["i0", "i1", "i2"]);
+        let out = run_norm(&mut core, Layout::Scale);
+        assert!(out.contains(&Effect::Notice("Original image dimensions are unavailable.".into())));
+        assert_eq!(core.board().unwrap().get("i1"), Some(&before));
+        // One image with dimensions among others without: the others are skipped.
+        let mut items = norm_items();
+        items[2].asset = Some("missing".into());
+        let before = items[2].clone();
+        let mut core = norm_core(items, false, &["i0", "i1", "i2"]);
+        run_norm(&mut core, Layout::Scale);
+        assert_eq!(core.board().unwrap().get("i2"), Some(&before));
+        assert!((core.board().unwrap().get("i0").unwrap().width / 1000.
+            - core.board().unwrap().get("i1").unwrap().width / 500.).abs() < 1e-9);
     }
 
     #[test]

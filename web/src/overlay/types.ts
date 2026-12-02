@@ -84,6 +84,7 @@ export interface Overlay {
   cursor: string;
   selectionBox: [number, number, number, number] | null;
   topLabelLift: number;
+  selectionEditKey?: string;
   contextMenuAt: [number, number] | null;
   parts: OverlayPart[];
 }

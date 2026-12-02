@@ -3,6 +3,10 @@
 //! Colours are `0xRRGGBBAA` (`u32`), sizes and radii are `f32` pixels, and shadows are [`Shadow`]
 //! descriptors. Every `:root` CSS variable in `tokens.css` has a matching named constant here.
 
+use crate::action::ThemePreset;
+use crate::settings::{self, Value};
+use crate::{Core, Effect};
+
 /// One CSS box-shadow layer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shadow {
@@ -53,8 +57,12 @@ impl TextStyle {
 
 /// CSS `--graphite-void` (`#171513`): deep warm graphite canvas backdrop.
 pub const GRAPHITE_VOID: u32 = 0x1715_13ff;
-/// Canvas backdrop in dark mode, aliased to `--graphite-void`.
-pub const VOID_DARK: u32 = GRAPHITE_VOID;
+/// Canvas backdrop in dark mode: PureRef's neutral `#181818` (measured on PureRef's default canvas colour).
+pub const VOID_DARK: u32 = 0x1818_18ff;
+/// PureRef's "Canvas" (the area behind the scene content) on a dark theme: neutral `#1d1d1d`, measured on PureRef.
+pub const SHEET_DARK: u32 = 0x1d1d_1dff;
+/// The old dark canvas default (`#171513`); a stored `canvasBackground` equal to it is migrated to "theme default".
+pub const OLD_VOID_DARK_HEX: &str = "#171513";
 /// CSS `--graphite-grid` (`rgba(244, 232, 214, 0.036)`): subtle dot grid colour.
 pub const GRAPHITE_GRID: u32 = 0xf4e8_d609;
 /// CSS `--island-bg` (`rgba(35, 32, 29, 0.94)`): translucent floating island fill.
@@ -963,7 +971,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(VOID_DARK, GRAPHITE_VOID);
+        assert_eq!(VOID_DARK, 0x1818_18ff);
     }
 
     #[test]
@@ -1767,4 +1775,285 @@ pub fn is_dark_color(rgba: u32) -> bool {
     let g = ((rgba >> 16) & 255) as f64;
     let b = ((rgba >> 8) & 255) as f64;
     0.299 * r + 0.587 * g + 0.114 * b < 128.0
+}
+
+// ============================================================================
+// PureRef appearance presets (`Alt+1`–`Alt+7`) and application opacity
+// ============================================================================
+
+/// Lowest application opacity in percent: a fully clear window could not be found again.
+pub const MIN_APP_OPACITY: i64 = 10;
+/// Step applied by Decrease/Increase application opacity (`⇧⌘-` / `⇧⌘+`), in percent.
+pub const APP_OPACITY_STEP: i64 = 10;
+
+/// The concrete appearance one PureRef preset applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppearancePreset {
+    /// `theme` setting value (`"dark"` or `"light"`).
+    pub theme: &'static str,
+    /// Accent colour hex written to `accentColor`.
+    pub accent: &'static str,
+    /// Canvas background hex written to `canvasBackground`; empty keeps the theme default.
+    pub background: &'static str,
+    /// Application opacity percentage written to `appOpacity`.
+    pub opacity: i64,
+}
+
+/// Appearance values for a PureRef preset (`⌥1` Dark, `⌥2` Light, `⌥3` Glass, `⌥4`–`⌥7` Custom 1–4).
+///
+/// The custom presets ship with factory colour schemes: MiRef has no preset editor yet, so they
+/// select a complete look instead of saving one.
+pub const fn appearance_preset(preset: ThemePreset) -> AppearancePreset {
+    match preset {
+        ThemePreset::Dark => AppearancePreset { theme: "dark", accent: ACCENT_DEFAULT_HEX, background: "", opacity: 100 },
+        ThemePreset::Light => AppearancePreset { theme: "light", accent: ACCENT_DEFAULT_HEX, background: "", opacity: 100 },
+        // PureRef's Glass preset makes the application see-through; desktop window alpha does that.
+        ThemePreset::Glass => AppearancePreset { theme: "dark", accent: "#8fb8ff", background: "#0b0e12", opacity: 80 },
+        ThemePreset::Custom1 => AppearancePreset { theme: "dark", accent: "#dca74e", background: "#1a1510", opacity: 100 },
+        ThemePreset::Custom2 => AppearancePreset { theme: "light", accent: "#4dc4cc", background: "", opacity: 100 },
+        ThemePreset::Custom3 => AppearancePreset { theme: "dark", accent: "#5ec48e", background: "#0e1512", opacity: 100 },
+        ThemePreset::Custom4 => AppearancePreset { theme: "dark", accent: "#b094f5", background: "#14111a", opacity: 100 },
+    }
+}
+
+/// Apply a PureRef appearance preset, persist it, and reapply the window alpha.
+pub fn apply_preset(core: &mut Core, preset: ThemePreset) -> Vec<Effect> {
+    let values = appearance_preset(preset);
+    let writes: [(&str, Value); 4] = [
+        ("theme", Value::Text(values.theme.into())),
+        ("accentColor", Value::Text(values.accent.into())),
+        ("canvasBackground", Value::Text(values.background.into())),
+        ("appOpacity", Value::Int(values.opacity)),
+    ];
+    for (key, value) in writes {
+        if let Err(error) = settings::save_key(&*core.store, &mut core.settings, key, value) {
+            return vec![Effect::Error(error.to_string())];
+        }
+    }
+    vec![Effect::SettingsChanged, window_effect(core, values.opacity), Effect::View]
+}
+
+/// Application opacity percentage (`10..=100`) currently configured; `100` when unset.
+pub fn app_opacity(core: &Core) -> i64 {
+    match core.settings.get("appOpacity") {
+        Some(Value::Int(pct)) => (*pct).clamp(MIN_APP_OPACITY, 100),
+        _ => 100,
+    }
+}
+
+/// Persist an application opacity percentage (clamped) and reapply it to the window.
+pub fn set_app_opacity(core: &mut Core, pct: i64) -> Vec<Effect> {
+    let next = pct.clamp(MIN_APP_OPACITY, 100);
+    if next == app_opacity(core) {
+        return Vec::new();
+    }
+    if let Err(error) =
+        settings::save_key(&*core.store, &mut core.settings, "appOpacity", Value::Int(next))
+    {
+        return vec![Effect::Error(error.to_string())];
+    }
+    vec![Effect::SettingsChanged, window_effect(core, next), Effect::View]
+}
+
+/// Step application opacity up or down by [`APP_OPACITY_STEP`], clamped to `10..=100`.
+pub fn step_app_opacity(core: &mut Core, increase: bool) -> Vec<Effect> {
+    let current = app_opacity(core);
+    let next = if increase {
+        current.saturating_add(APP_OPACITY_STEP)
+    } else {
+        current.saturating_sub(APP_OPACITY_STEP)
+    };
+    if next == current {
+        return Vec::new();
+    }
+    set_app_opacity(core, next)
+}
+
+/// The current window policy with the application opacity applied (`percent` / 100).
+///
+/// Overlay mode keeps its own opacity control, so an app-opacity change never disturbs it.
+fn window_effect(core: &Core, percent: i64) -> Effect {
+    let opacity = percent.clamp(0, 100) as f64 / 100.;
+    let current = crate::modes::window(core);
+    if core.modes.overlay {
+        return current;
+    }
+    match current {
+        Effect::Window { level, transparent, click_through, .. } => {
+            Effect::Window { level, transparent, click_through, opacity }
+        }
+        other => other,
+    }
+}
+
+/// Open the pen colour control for draw mode (`⌘T`): Settings > Drawing & text.
+///
+/// The colour row writes `penColor`, which already updates the `draw:pen` tool defaults.
+pub fn open_pen_color(core: &mut Core) -> Vec<Effect> {
+    core.settings.ui_section = Some("drawing".into());
+    core.dialog = Some(crate::ui::Panel::Settings);
+    core.popover = None;
+    vec![Effect::View]
+}
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::*;
+    use crate::Event;
+    use crate::Store;
+    use crate::library::tests::Memory;
+
+    fn core() -> (Core, Memory) {
+        let store = Memory::default();
+        let core = Core::new(Box::new(store.clone()), 1);
+        (core, store)
+    }
+
+    fn saved(store: &Memory) -> settings::Settings {
+        let bytes = store.read("settings.json").unwrap_or_default();
+        settings::Settings::from_json(std::str::from_utf8(&bytes).unwrap_or_default())
+    }
+
+    #[test]
+    fn every_preset_writes_its_appearance_and_persists_it() {
+        for preset in ThemePreset::ALL {
+            let (mut core, store) = core();
+            let want = appearance_preset(preset);
+            let effects = apply_preset(&mut core, preset);
+            assert!(effects.contains(&Effect::SettingsChanged), "{preset:?}: {effects:?}");
+            assert!(effects.contains(&Effect::View), "{preset:?}: {effects:?}");
+            assert_eq!(core.settings.get("theme"), Some(&Value::Text(want.theme.into())), "{preset:?}");
+            assert_eq!(core.settings.get("accentColor"), Some(&Value::Text(want.accent.into())), "{preset:?}");
+            assert_eq!(core.settings.get("canvasBackground"), Some(&Value::Text(want.background.into())), "{preset:?}");
+            assert_eq!(core.settings.get("appOpacity"), Some(&Value::Int(want.opacity)), "{preset:?}");
+            let on_disk = saved(&store);
+            assert_eq!(on_disk.get("theme"), Some(&Value::Text(want.theme.into())), "{preset:?} not persisted");
+            assert_eq!(on_disk.get("accentColor"), Some(&Value::Text(want.accent.into())), "{preset:?} not persisted");
+            assert_eq!(on_disk.get("canvasBackground"), Some(&Value::Text(want.background.into())), "{preset:?} not persisted");
+            assert_eq!(on_disk.get("appOpacity"), Some(&Value::Int(want.opacity)), "{preset:?} not persisted");
+        }
+    }
+
+    #[test]
+    fn glass_preset_emits_a_see_through_window() {
+        let (mut core, _) = core();
+        let effects = apply_preset(&mut core, ThemePreset::Glass);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Window { opacity, .. } if (opacity - 0.8).abs() < 1e-9
+            )),
+            "{effects:?}",
+        );
+        let effects = apply_preset(&mut core, ThemePreset::Dark);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Window { opacity, .. } if (*opacity - 1.).abs() < 1e-9
+            )),
+            "Dark restores an opaque window: {effects:?}",
+        );
+        assert_eq!(app_opacity(&core), 100);
+    }
+
+    #[test]
+    fn application_opacity_steps_by_ten_and_clamps_at_both_ends() {
+        let (mut core, store) = core();
+        assert_eq!(app_opacity(&core), 100);
+        assert!(step_app_opacity(&mut core, true).is_empty(), "already fully opaque");
+        for expected in [90, 80, 70, 60, 50, 40, 30, 20, 10] {
+            let effects = step_app_opacity(&mut core, false);
+            assert_eq!(app_opacity(&core), expected);
+            assert!(
+                effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::Window { opacity, .. } if (*opacity - expected as f64 / 100.).abs() < 1e-9
+                )),
+                "{expected}%: {effects:?}",
+            );
+        }
+        assert!(step_app_opacity(&mut core, false).is_empty(), "clamped at {MIN_APP_OPACITY}%");
+        assert_eq!(app_opacity(&core), MIN_APP_OPACITY);
+        assert_eq!(saved(&store).get("appOpacity"), Some(&Value::Int(MIN_APP_OPACITY)));
+        step_app_opacity(&mut core, true);
+        assert_eq!(app_opacity(&core), 20);
+    }
+
+    #[test]
+    fn application_opacity_is_window_wide_across_tabs_and_setting_edits() {
+        // Two tabs share one settings store; each keeps its own in-memory settings.
+        let (mut tab_a, store) = core();
+        let mut tab_b = Core::new(Box::new(store.clone()), 1);
+        let effects = set_app_opacity(&mut tab_a, 70);
+        assert!(effects.contains(&Effect::SettingsChanged), "{effects:?}");
+        assert_eq!(app_opacity(&tab_b), 100, "tab B still holds the stale value");
+        assert!(tab_b.reload_app_opacity(), "mounting tab B picks up tab A's change");
+        assert_eq!(app_opacity(&tab_b), 70);
+        assert!(!tab_b.reload_app_opacity(), "unchanged value is a no-op");
+
+        // A settings edit (`Event::Set`) reapplies the window alpha at once.
+        let state = tab_b.ui_state(false, false);
+        let effects = tab_b.dispatch(Event::Set("appOpacity".into(), Value::Int(40)), &state);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Window { opacity, .. } if (*opacity - 0.4).abs() < 1e-9
+            )),
+            "{effects:?}",
+        );
+    }
+
+    #[test]
+    fn setting_application_opacity_clamps_out_of_range_values() {
+        let (mut core, _) = core();
+        let effects = set_app_opacity(&mut core, 250);
+        assert_eq!(app_opacity(&core), 100);
+        assert!(effects.is_empty(), "clamping to the current value writes nothing");
+        set_app_opacity(&mut core, 0);
+        assert_eq!(app_opacity(&core), MIN_APP_OPACITY);
+        assert_eq!(core.settings.get("appOpacity"), Some(&Value::Int(MIN_APP_OPACITY)));
+    }
+
+    #[test]
+    fn overlay_mode_keeps_its_own_opacity_when_app_opacity_changes() {
+        let (mut core, _) = core();
+        core.modes.overlay = true;
+        core.modes.opacity = 0.55;
+        let effects = set_app_opacity(&mut core, 60);
+        assert_eq!(app_opacity(&core), 60, "the setting is still recorded");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Window { opacity, transparent: true, .. } if (*opacity - 0.55).abs() < 1e-9
+            )),
+            "{effects:?}",
+        );
+    }
+
+    #[test]
+    fn pen_color_action_opens_the_drawing_settings() {
+        let (mut core, _) = core();
+        let state = core.ui_state(false, false);
+        let effects = core.dispatch(Event::Run(crate::action::Action::PenColor), &state);
+        assert!(effects.contains(&Effect::View), "{effects:?}");
+        assert_eq!(core.dialog, Some(crate::ui::Panel::Settings));
+        assert_eq!(core.settings.ui_section.as_deref(), Some("drawing"));
+        assert_eq!(core.popover, None);
+    }
+
+    #[test]
+    fn theme_preset_actions_apply_through_the_action_dispatch() {
+        let (mut core, _) = core();
+        let state = core.ui_state(false, false);
+        for preset in ThemePreset::ALL {
+            let effects = core.dispatch(
+                Event::Run(crate::action::Action::ThemePreset(preset)),
+                &state,
+            );
+            let want = appearance_preset(preset);
+            assert!(effects.contains(&Effect::SettingsChanged), "{preset:?}: {effects:?}");
+            assert_eq!(core.settings.get("theme"), Some(&Value::Text(want.theme.into())), "{preset:?}");
+            assert_eq!(core.settings.get("appOpacity"), Some(&Value::Int(want.opacity)), "{preset:?}");
+        }
+    }
 }

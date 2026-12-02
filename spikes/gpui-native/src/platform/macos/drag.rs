@@ -31,12 +31,20 @@ unsafe extern "C" {
     fn gpui_macos_clear_external_drag_hooks_for_window(window: *mut AnyObject, ctx: *mut c_void);
 }
 
+/// Read in the core's `raw_image_rank` order: encoded files under their own UTI first, the
+/// `public.tiff` macOS synthesizes from them last.
 const IMAGE_UTIS: &[&str] = &[
     "com.compuserve.gif",
     "org.webmproject.webp",
     "public.webp",
+    "public.avif",
+    "public.heic",
+    "public.heif",
     "public.png",
     "public.jpeg",
+    "public.svg-image",
+    "org.qoiformat.qoi",
+    "com.microsoft.bmp",
     "public.tiff",
 ];
 
@@ -48,6 +56,8 @@ const URL_UTIS: &[&str] = &[
 
 const HTML_UTIS: &[&str] = &["public.html", "Apple HTML pasteboard type"];
 const TEXT_UTIS: &[&str] = &["public.utf8-plain-text", "NSStringPboardType"];
+const PUREREF_UTIS: &[&str] = &["com.trolltech.anymime.pureref--binary", "pureref/binary"];
+const MAX_PUREREF_BINARY_BYTES: usize = 16 * 1024 * 1024;
 const PROMISE_TIMEOUT: Duration = Duration::from_secs(20);
 
 static DROP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -481,6 +491,7 @@ unsafe fn extract_pasteboard_sync(pasteboard: *mut AnyObject) -> SyncSnapshot {
                 || !item.urls.is_empty()
                 || !item.html.is_empty()
                 || item.text.is_some()
+                || item.pureref_binary.is_some()
             {
                 items.push(item);
             }
@@ -538,6 +549,7 @@ unsafe fn extract_pasteboard_sync(pasteboard: *mut AnyObject) -> SyncSnapshot {
             || !fallback.urls.is_empty()
             || !fallback.html.is_empty()
             || fallback.text.is_some()
+            || fallback.pureref_binary.is_some()
         {
             items.push(fallback);
         }
@@ -556,10 +568,21 @@ unsafe fn extract_pasteboard_item(obj: *mut AnyObject) -> SyncItem {
         out.local_paths.push(path);
     }
 
+    // PureRef clipboard binary (macOS Qt anymime UTI), read first: its companion image is bounded.
+    for &uti in PUREREF_UTIS {
+        if let Some(bytes) = unsafe { read_data_from_object_max(obj, uti, MAX_PUREREF_BINARY_BYTES) }
+            && !bytes.is_empty()
+        {
+            out.pureref_binary = Some(bytes);
+            break;
+        }
+    }
+
     // 2. Raw image data (collect the first non-empty image in UTI priority order to avoid copying huge TIFFs unnecessarily).
     // A file on disk wins: Finder also offers its icon as a TIFF, and copying it only slows the drop.
+    let image_cap = super::super::clipboard_image_cap(out.pureref_binary.is_some());
     for &uti in if out.local_paths.is_empty() { IMAGE_UTIS } else { &[] } {
-        if let Some(bytes) = unsafe { read_data_from_object(obj, uti) }
+        if let Some(bytes) = unsafe { read_data_from_object_max(obj, uti, image_cap) }
             && !bytes.is_empty()
         {
             out.images.push(RawImage { uti: uti.to_owned(), bytes });
@@ -708,6 +731,14 @@ unsafe fn read_data_from_object(obj: *mut AnyObject, uti: &str) -> Option<Vec<u8
     let ns_type = NSString::from_str(uti);
     let data: *mut NSData = unsafe { msg_send![obj, dataForType: &*ns_type] };
     unsafe { data.as_ref() }.map(NSData::to_vec)
+}
+
+/// Like [`read_data_from_object`], but checks `NSData.length` before copying any byte.
+unsafe fn read_data_from_object_max(obj: *mut AnyObject, uti: &str, max: usize) -> Option<Vec<u8>> {
+    let ns_type = NSString::from_str(uti);
+    let data: *mut NSData = unsafe { msg_send![obj, dataForType: &*ns_type] };
+    let data = unsafe { data.as_ref() }?;
+    (data.len() <= max).then(|| data.to_vec())
 }
 
 unsafe fn read_html_from_object(obj: *mut AnyObject, uti: &str) -> Option<String> {

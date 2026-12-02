@@ -26,6 +26,9 @@ pub struct Overlay {
     pub selection_box: Option<[f32; 4]>,
     /// Extra vertical clearance above `selection_box[1]` for frame or page headings.
     pub top_label_lift: f32,
+    /// Stable item and camera key used to pin the toolbar during a text edit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_edit_key: Option<String>,
     /// Screen position `[x, y]` of the open context menu (`Panel::ContextMenu`), if open.
     pub context_menu_at: Option<[f32; 2]>,
     /// Flat list of screen-space overlay primitives in back-to-front paint order.
@@ -188,6 +191,7 @@ pub fn overlay_with(
             cursor,
             selection_box: None,
             top_label_lift: 0.0,
+            selection_edit_key: None,
             context_menu_at: None,
             parts: Vec::new(),
         };
@@ -202,6 +206,7 @@ pub fn overlay_with(
             cursor,
             selection_box: None,
             top_label_lift: 0.0,
+            selection_edit_key: None,
             context_menu_at,
             parts: Vec::new(),
         };
@@ -211,7 +216,7 @@ pub fn overlay_with(
     let light = style.light_ui;
     let accent_pal = core.accent_palette();
     let resolve = |token: u32| css_color(theme::resolve_color_with(token, light, &accent_pal));
-    let cam = core.camera();
+    let cam = core.shown_camera();
 
     let mut parts: Vec<Part> = Vec::new();
 
@@ -464,7 +469,7 @@ pub fn overlay_with(
         parts.push(Part::Caret {
             key: "caret".into(),
             rect: caret.map(|v| v as f32),
-            color: css_color(theme::TEXT_CARET),
+            color: resolve(theme::INK),
             collapsed: core.text_selection().as_ref().is_none_or(|r| r.is_empty()),
             angle: text_angle,
         });
@@ -552,6 +557,7 @@ pub fn overlay_with(
         cursor,
         selection_box,
         top_label_lift,
+        selection_edit_key: ref_core::panels::selection::edit_bar_key(core),
         context_menu_at,
         parts,
     }
@@ -559,7 +565,7 @@ pub fn overlay_with(
 
 fn push_crop_overlay(parts: &mut Vec<Part>, core: &Core, item: &Item, resolve: &dyn Fn(u32) -> String) {
     let [[x, y, w, h], [l, t, cw, ch]] =
-        ref_core::transform::crop_screen_rects(item, core.camera());
+        ref_core::transform::crop_screen_rects(item, core.shown_camera());
 
     let dim = resolve(theme::CROP_DIM);
     let scrims = [

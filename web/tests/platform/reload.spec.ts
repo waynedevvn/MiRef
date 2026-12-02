@@ -49,3 +49,26 @@ test('a blobPut survives a reload and reads back by range', async ({ page }) => 
   });
   expect(r).toEqual({ has: true, len: 256 * 1024, first: 9 });
 });
+
+test('an unsent upload stays pinned through a reload while a replicated original makes room', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(async () => {
+    const m = await import(/* @vite-ignore */ '/src/platform/' + 'index.ts');
+    const p = await m.openPlatform({ phone: false, policy: { budgetBytes: 2500 } });
+    await p.blobs.put('A', 'unsent', new Uint8Array(1000).fill(1));
+    await p.blobs.setPinned('A', ['unsent']);
+    await p.blobs.setPinned('B', []); // board switch
+    const s = p.host.blobOpen('B', 'synced', 1000);
+    p.host.blobWrite(s, new Uint8Array(1000).fill(2));
+    await p.blobs.close(s, true);
+  });
+  await page.reload();
+  const r = await page.evaluate(async () => {
+    const m = await import(/* @vite-ignore */ '/src/platform/' + 'index.ts');
+    const p = await m.openPlatform({ phone: false, policy: { budgetBytes: 2500 } });
+    await p.blobs.put('B', 'new', new Uint8Array(1000).fill(3)); // over budget: one original must go
+    const blob = await p.blobs.readOriginal('A', 'unsent');
+    return { pinned: p.blobs.isPinned('A', 'unsent'), unsent: blob.size, synced: p.host.blobHas('B', 'synced'), fresh: p.host.blobHas('B', 'new') };
+  });
+  expect(r).toEqual({ pinned: true, unsent: 1000, synced: false, fresh: true });
+});

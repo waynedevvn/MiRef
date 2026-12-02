@@ -2,6 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Renderer } from 'pixi.js';
 import { MediaPool, mediaLimits, posterSize, type MediaCandidate } from '../../src/canvas/media';
+import { animType, parseAnimatedWebP } from '../../src/canvas/webp-anim';
+import { isSvgHead, svgSize, withSize } from '../../src/canvas/svg';
 
 class FakeVideo {
   muted = false; loop = false; playsInline = false; preload = ''; src = ''; paused = true;
@@ -63,5 +65,71 @@ describe('posterSize', () => {
     expect(posterSize(3840, 2160, 5000, 1024)).toEqual([1024, 576]);
     expect(posterSize(320, 240, 600, 1024)).toEqual([320, 240]); // never up-scaled
     expect(posterSize(1920, 1080, 0, 1024)).toEqual([1024, 576]);
+  });
+});
+
+// RIFF chunk helpers for a hand-built animated WebP (bitstreams are opaque bytes to the parser).
+const le = (n: number, k: number) => Array.from({ length: k }, (_, i) => (n >>> (8 * i)) & 0xff);
+const chunk = (id: string, body: number[]) => [...id].map((c) => c.charCodeAt(0)).concat(le(body.length, 4), body, body.length & 1 ? [0] : []);
+const anmf = (x: number, y: number, w: number, h: number, ms: number, flags: number, sub: number[]) =>
+  chunk('ANMF', [...le(x / 2, 3), ...le(y / 2, 3), ...le(w - 1, 3), ...le(h - 1, 3), ...le(ms, 3), flags, ...sub]);
+const riff = (body: number[]) => new Uint8Array([...'RIFF'].map((c) => c.charCodeAt(0)).concat(le(body.length + 4, 4), [...'WEBP'].map((c) => c.charCodeAt(0)), body));
+
+describe('animated WebP', () => {
+  it('splits ANMF frames into stills with offset, timing, blend and dispose', async () => {
+    const vp8x = chunk('VP8X', [0x12, 0, 0, 0, ...le(9, 3), ...le(5, 3)]); // anim + alpha, 10 × 6
+    const file = riff([
+      ...vp8x, ...chunk('ANIM', [0, 0, 0, 0, 0, 0]),
+      ...anmf(0, 0, 10, 6, 80, 0x00, chunk('VP8L', [0x2f, 1, 2])),
+      ...anmf(4, 2, 3, 2, 5, 0x03, [...chunk('ALPH', [7]), ...chunk('VP8 ', [9, 9])]),
+    ]);
+    const info = parseAnimatedWebP(file)!;
+    expect([info.width, info.height, info.frames.length]).toEqual([10, 6, 2]);
+    const [a, b] = info.frames;
+    expect([a.x, a.y, a.w, a.h, a.duration, a.blend, a.dispose]).toEqual([0, 0, 10, 6, 80_000, true, false]);
+    // 5 ms plays at 100 ms; flags 0x03 = no blend + dispose to background.
+    expect([b.x, b.y, b.w, b.h, b.duration, b.blend, b.dispose]).toEqual([4, 2, 3, 2, 100_000, false, true]);
+    const still = new Uint8Array(await b.still.arrayBuffer());
+    const ids = [12, 30, 30 + 10].map((p) => String.fromCharCode(...still.subarray(p, p + 4)));
+    expect(ids).toEqual(['VP8X', 'ALPH', 'VP8 ']); // lossy + separate alpha keeps its VP8X header
+    expect(String.fromCharCode(...new Uint8Array(await a.still.arrayBuffer()).subarray(12, 16))).toBe('VP8L');
+    // A still WebP (no ANIM flag) is not an animation.
+    expect(parseAnimatedWebP(riff([...chunk('VP8X', [0x10, 0, 0, 0, ...le(9, 3), ...le(5, 3)]), ...chunk('VP8L', [0x2f])]))).toBeNull();
+    // A canvas over Safari's 16 MP limit is refused (each side alone is allowed).
+    const huge = chunk('VP8X', [0x12, 0, 0, 0, ...le(16383, 3), ...le(16383, 3)]);
+    expect(parseAnimatedWebP(riff([...huge, ...anmf(0, 0, 10, 6, 80, 0, chunk('VP8L', [0x2f]))]))).toBeNull();
+  });
+
+  it('routes by the header, not the stored type', () => {
+    const webp = riff(chunk('VP8L', [0x2f]));
+    expect(animType(webp, 'application/octet-stream')).toBe('image/webp');
+    expect(animType(webp, 'image/gif')).toBe('image/webp');
+    expect(animType(new TextEncoder().encode('GIF89a'), '')).toBe('image/gif');
+    expect(animType(new Uint8Array(4), '')).toBe('image/gif');
+  });
+});
+
+describe('SVG previews', () => {
+  const enc = (s: string) => new TextEncoder().encode(s);
+  it('recognizes SVG text after a prolog, comments and doctype', () => {
+    expect(isSvgHead(enc('﻿<?xml version="1.0"?>\n<!-- a -->\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "x">\n<svg xmlns="http://www.w3.org/2000/svg"/>'))).toBe(true);
+    expect(isSvgHead(enc('<html><svg></svg></html>'))).toBe(false);
+    // A long licence comment before the root is still SVG (64 KiB head, as the core probes).
+    expect(isSvgHead(enc(`<!--${'x'.repeat(20_000)}--><svg/>`))).toBe(true);
+    expect(isSvgHead(new Uint8Array([0x89, 0x50, 0x4e, 0x47]))).toBe(false);
+  });
+
+  it('sizes from width/height, then the viewBox aspect, then 300 × 150, and pins it on the root', () => {
+    expect(svgSize('<svg width="12px" height="6" viewBox="0 0 2 1">')).toEqual({ size: [12, 6], intrinsic: true });
+    expect(svgSize("<svg width='40' viewBox='0 0 4 1'>")).toEqual({ size: [40, 10], intrinsic: false });
+    expect(svgSize('<svg viewBox="0,0,30,20">')).toEqual({ size: [30, 20], intrinsic: false });
+    expect(svgSize('<svg width="50%">')).toEqual({ size: [300, 150], intrinsic: false });
+    // Absolute CSS units resolve like the core's probe; a comment mentioning <svg> is not the root.
+    expect(svgSize('<svg width="2in" height="72pt">')).toEqual({ size: [192, 96], intrinsic: true });
+    expect(svgSize('<svg width="25.4mm" viewBox="0 0 2 1">')).toEqual({ size: [96, 48], intrinsic: false });
+    expect(svgSize('<svg width="2em" height="1em">')).toEqual({ size: [300, 150], intrinsic: false });
+    expect(svgSize('<!-- <svg width="1" height="1"> --><svg width="8" height="4">').size).toEqual([8, 4]);
+    expect(withSize('<?xml?><svg width="50%" viewBox="0 0 3 1"><g/></svg>', [30, 10]))
+      .toBe('<?xml?><svg width="30" height="10" viewBox="0 0 3 1"><g/></svg>');
   });
 });

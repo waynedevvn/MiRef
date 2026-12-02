@@ -57,6 +57,7 @@ pub fn build(core: &Core) -> Option<Node> {
             value: timer_label(slide.interval_ms),
             can_decrease: slide.custom_ms > 5_000,
             can_increase: slide.custom_ms < 3_600_000,
+            options: Vec::new(),
         }));
     }
     let current = (slide.index + 1).to_string();

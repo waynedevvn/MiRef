@@ -32,6 +32,16 @@
     if (event.key === 'Escape') {
       event.stopPropagation();
       close();
+    } else if (
+      event.key === 'Enter' &&
+      event.target === dialogEl &&
+      !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey
+    ) {
+      // Enter on the dialog itself (a focused button clicks natively) takes the core's default, if it has one.
+      if (ctx.uiKey?.(panel, node.id, event.key, event.code, 0, '')) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
     }
   }
 </script>
@@ -41,7 +51,6 @@
   role="presentation"
   onpointerdown={stopCanvasEvent}
   ontouchstart={stopCanvasEvent}
-  onwheel={stopCanvasEvent}
   onclick={handleBackdropClick}
   onkeydown={handleKeyDown}
 >

@@ -5,7 +5,7 @@
 // - ShellEffect.readClipboard -> navigator.clipboard.read() -> App.drop { fromPaste: true }, or App.fileFailed
 // - ShellEffect.fetch -> no-credentials, no-referrer fetch -> App.file or App.fileFailed
 // Every file is checked with App.accepts(name, size) BEFORE reading, then prepared in the media worker pool.
-import type { DropPayload, ShellEffect } from '../api';
+import type { DropPayload, PreparedDropMeta, ShellEffect } from '../api';
 import { isEditableTarget } from '../input/mods';
 import type {
   MediaInController,
@@ -16,7 +16,6 @@ import { createMediaWorkerPool } from './workerPool';
 import { isQuotaError } from '../platform/worker';
 
 export * from './types';
-export * from './heic';
 export * from './media.worker';
 export * from './workerPool';
 
@@ -55,9 +54,17 @@ export function filenameFromUrl(url: string): string {
   }
 }
 
+/** PureRef / MiRef board files are read by the core as archives, never prepared or stored as media. */
+export function isBoardFileName(name: string): boolean {
+  return /\.(pur|mir)$/i.test(name);
+}
+
 /** Build the `<input type="file" accept>` value for `Effect::PickFile`. */
 export function formatPickerAccept(extensions: string[], touch: boolean): string {
-  if (touch) return 'image/*,video/*';
+  // The photo picker only lists media; a board-file pick (.pur/.mir) must name its extensions.
+  if (touch && !extensions.some((ext) => isBoardFileName(`x.${ext.trim().replace(/^\./, '')}`))) {
+    return 'image/*,video/*';
+  }
   if (!extensions.length) return 'image/*,video/*';
   return extensions
     .map((ext) => ext.trim())
@@ -65,6 +72,10 @@ export function formatPickerAccept(extensions: string[], touch: boolean): string
     .map((ext) => (ext.startsWith('.') || ext.includes('/') ? ext : `.${ext}`))
     .join(',');
 }
+
+const EMPTY = new Uint8Array(0);
+/** How long a URL import waits for the response headers before it falls back. */
+export const FETCH_HEADERS_TIMEOUT_MS = 15_000;
 
 export interface ExtractedTransfer {
   files: File[];
@@ -112,6 +123,11 @@ export function extractDropData(dt: DataTransfer | null | undefined): ExtractedT
   };
 }
 
+/** MiRef's own rich clipboard text: the items payload wins over its preview image. */
+export function isMirefItemsText(text: string | null | undefined): boolean {
+  return !!text && text.trimStart().startsWith('miref-items:v2:');
+}
+
 function hasTransferContent(dt: DataTransfer | null | undefined): boolean {
   if (!dt) return false;
   if (dt.files && dt.files.length > 0) return true;
@@ -128,10 +144,6 @@ function defaultFileNameForMime(mime: string): string {
 function toSurfacePoint(surface: HTMLElement, clientX: number, clientY: number): { x: number; y: number } {
   const rect = surface.getBoundingClientRect();
   return { x: clientX - rect.left, y: clientY - rect.top };
-}
-
-function isHeicMeta(meta: PreparedFile['meta']): boolean {
-  return !!meta && (meta.mime === 'image/heic' || meta.mime === 'image/heif');
 }
 
 /**
@@ -196,11 +208,25 @@ export function attachMediaIn(options: MediaInOptions): MediaInController {
     }
   };
 
+  /** Metadata of a blob the worker stored in IndexedDB, so the core places it without its bytes. */
+  const storedMeta = (prepared: PreparedFile): PreparedDropMeta | undefined =>
+    prepared.stored && prepared.meta
+      ? {
+          hash: prepared.meta.hash,
+          mime: prepared.meta.mime,
+          width: prepared.meta.width,
+          height: prepared.meta.height,
+          size: prepared.bytes.byteLength,
+          dhash: prepared.meta.dhash,
+          animated: prepared.meta.animated ?? false,
+        }
+      : undefined;
+
   /** Prepare all files of one batch concurrently, then adopt + primeMedia in order before returning ready files. */
   const prepareBatch = async (
     files: File[],
     purpose: string,
-  ): Promise<{ ready: DropPayload['files']; board: string | null }> => {
+  ): Promise<{ ready: DropPayload['files']; board: string | null; switched: boolean }> => {
     const board = getBoard();
     // Ask App.accepts synchronously for every file before reading any bytes.
     const accepted: { index: number; file: File }[] = [];
@@ -215,12 +241,15 @@ export function attachMediaIn(options: MediaInOptions): MediaInController {
     }
     if (accepted.length === 0) {
       if (files.length > 0) wake();
-      return { ready: [], board };
+      return { ready: [], board, switched: false };
     }
 
     const settled = await Promise.allSettled(
       accepted.map(async ({ file }) => {
         const bytes = new Uint8Array(await file.arrayBuffer());
+        if (isBoardFileName(file.name)) {
+          return { name: file.name, bytes, meta: null, stored: false, convertedFromHeic: false };
+        }
         return pool.prepare({
           board,
           name: file.name,
@@ -230,35 +259,30 @@ export function attachMediaIn(options: MediaInOptions): MediaInController {
       }),
     );
 
-    if (destroyed) return { ready: [], board };
+    if (destroyed) return { ready: [], board, switched: false };
+    // The user left the board while the files were read and stored: nothing is placed anywhere.
+    const switched = getBoard() !== board;
 
     const ready: DropPayload['files'] = [];
     for (const outcome of settled) {
       if (outcome.status === 'rejected') {
-        const reason = outcome.reason;
-        app.fileFailed?.(purpose, failureCode(reason));
+        // A failure of a drop on a board the user already left is not news on the new board.
+        if (!switched) app.fileFailed?.(purpose, failureCode(outcome.reason));
         continue;
       }
       const prepared = outcome.value;
       if (prepared.stored && prepared.meta && board) {
-        options.blobs?.adopt(board, prepared.meta.hash, prepared.bytes.byteLength);
+        options.blobs?.adopt(board, prepared.meta.hash, prepared.bytes.byteLength, !switched);
       }
-      if (prepared.meta && !isHeicMeta(prepared.meta)) {
+      if (switched) continue;
+      if (prepared.meta) {
         app.primeMedia?.(prepared.meta.hash, prepared.meta.dhash);
       }
-      const meta = prepared.stored && prepared.meta && !isHeicMeta(prepared.meta)
-        ? {
-            hash: prepared.meta.hash,
-            mime: prepared.meta.mime,
-            width: prepared.meta.width,
-            height: prepared.meta.height,
-            size: prepared.bytes.byteLength,
-            dhash: prepared.meta.dhash,
-          }
-        : undefined;
-      ready.push(meta ? { name: prepared.name, bytes: prepared.bytes, prepared: meta } : { name: prepared.name, bytes: prepared.bytes });
+      const meta = storedMeta(prepared);
+      // A stored original reaches the core as metadata only: drop the bytes so they are never copied.
+      ready.push(meta ? { name: prepared.name, bytes: EMPTY, prepared: meta } : { name: prepared.name, bytes: prepared.bytes });
     }
-    return { ready, board };
+    return { ready, board, switched };
   };
 
   const deliverDropBatch = async (
@@ -267,8 +291,12 @@ export function attachMediaIn(options: MediaInOptions): MediaInController {
     fromPaste: boolean,
   ): Promise<void> => {
     const purpose = fromPaste ? 'paste' : 'drop';
-    const { ready } = await prepareBatch(transfer.files, purpose);
+    const { ready, switched } = await prepareBatch(transfer.files, purpose);
     if (destroyed) return;
+    if (switched) {
+      wake();
+      return;
+    }
     const hasMeta = transfer.urls.length > 0 || transfer.html !== null || transfer.text !== null;
     if (ready.length === 0 && !hasMeta) {
       wake();
@@ -349,6 +377,8 @@ export function attachMediaIn(options: MediaInOptions): MediaInController {
     const active = doc?.activeElement ?? null;
     if (isEditableTarget(ce.target) || isEditableTarget(active)) return;
     const transfer = extractDropData(ce.clipboardData);
+    // A MiRef copy is the items payload plus a preview PNG: never hash or store the preview.
+    if (isMirefItemsText(transfer.text)) transfer.files = [];
     if (
       transfer.files.length === 0 &&
       transfer.urls.length === 0 &&
@@ -376,7 +406,9 @@ export function attachMediaIn(options: MediaInOptions): MediaInController {
         wake();
         return;
       }
-      if (ready.length > 1 && purpose === 'add-media') {
+      // Stored originals reach the core as metadata (a drop for add-media, `filePrepared` for replace):
+      // a large file is never copied into wasm memory.
+      if (purpose === 'add-media') {
         app.drop?.({
           files: ready,
           urls: [],
@@ -387,6 +419,11 @@ export function attachMediaIn(options: MediaInOptions): MediaInController {
         });
       } else {
         for (const f of ready) {
+          if (f.prepared) {
+            // Stored originals are never copied into wasm; a refused handoff fails the pick.
+            if (!app.filePrepared?.(purpose, f.name, f.prepared)) app.fileFailed?.(purpose, '');
+            continue;
+          }
           app.file?.(purpose, f.name, f.bytes);
         }
       }
@@ -441,13 +478,14 @@ export function attachMediaIn(options: MediaInOptions): MediaInController {
             if (v.length > 0) itemText = v;
           }
           if (text === null && itemText !== null) text = itemText;
-          const mirefItems = itemText !== null && itemText.trimStart().startsWith('miref-items:v2:');
+          const mirefItems = isMirefItemsText(itemText);
           const imageType = mirefItems ? undefined : item.types.find((t) => t.startsWith('image/'));
           if (imageType) {
             const blob = await item.getType(imageType);
             files.push(new File([blob], defaultFileNameForMime(imageType), { type: imageType }));
-            continue;
           }
+          // No `continue`: "Copy image" re-encodes the picture, and its HTML/URL still names the original
+          // the core fetches first.
           if (item.types.includes('text/uri-list')) {
             const blob = await item.getType('text/uri-list');
             urls = urls.concat(parseUriList(await blob.text()));
@@ -489,11 +527,22 @@ export function attachMediaIn(options: MediaInOptions): MediaInController {
       return;
     }
     const name = filenameFromUrl(url);
+    const board = getBoard();
+    // A silent origin must not hold the fallback placement for minutes: give up when the
+    // response headers do not arrive in time (the body itself may be large and slow).
+    const abort = typeof AbortController === 'function' ? new AbortController() : null;
+    const headersTimer = abort ? setTimeout(() => abort.abort(), FETCH_HEADERS_TIMEOUT_MS) : null;
     try {
-      const res = await fetchFn(url, {
-        credentials: 'omit',
-        referrerPolicy: 'no-referrer',
-      });
+      let res: Response;
+      try {
+        res = await fetchFn(url, {
+          credentials: 'omit',
+          referrerPolicy: 'no-referrer',
+          ...(abort ? { signal: abort.signal } : {}),
+        });
+      } finally {
+        if (headersTimer !== null) clearTimeout(headersTimer);
+      }
       if (!res.ok) {
         app.fileFailed?.(purpose, 'network');
         wake();
@@ -516,6 +565,12 @@ export function attachMediaIn(options: MediaInOptions): MediaInController {
       }
       const bytes = new Uint8Array(await res.arrayBuffer());
       if (destroyed) return;
+      if (getBoard() !== board) {
+        // The user left the board during the download: the core drops the fetch, nothing is stored.
+        app.fileFailed?.(purpose, 'network');
+        wake();
+        return;
+      }
       if (isHtml) {
         // Webpage HTML goes directly to core so `drop`/`media` can extract `og:image` candidates.
         app.file?.(purpose, name, bytes);
@@ -528,7 +583,6 @@ export function attachMediaIn(options: MediaInOptions): MediaInController {
         wake();
         return;
       }
-      const board = getBoard();
       const prepared = await pool.prepare({
         board,
         name,
@@ -536,13 +590,26 @@ export function attachMediaIn(options: MediaInOptions): MediaInController {
         bytes,
       });
       if (destroyed) return;
+      const left = getBoard() !== board;
       if (prepared.stored && prepared.meta && board) {
-        options.blobs?.adopt(board, prepared.meta.hash, prepared.bytes.byteLength);
+        options.blobs?.adopt(board, prepared.meta.hash, prepared.bytes.byteLength, !left);
       }
-      if (prepared.meta && !isHeicMeta(prepared.meta)) {
+      if (left) {
+        // The core drops this stale `media-url:` reply silently; it only clears its pending fetch.
+        app.fileFailed?.(purpose, 'network');
+        wake();
+        return;
+      }
+      if (prepared.meta) {
         app.primeMedia?.(prepared.meta.hash, prepared.meta.dhash);
       }
-      app.file?.(purpose, prepared.name, prepared.bytes);
+      const meta = storedMeta(prepared);
+      if (meta) {
+        // Stored originals are never copied into wasm memory.
+        if (!app.filePrepared?.(purpose, prepared.name, meta)) app.fileFailed?.(purpose, '');
+      } else {
+        app.file?.(purpose, prepared.name, prepared.bytes);
+      }
       wake();
     } catch (err) {
       if (!destroyed) {

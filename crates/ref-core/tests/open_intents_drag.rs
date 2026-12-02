@@ -128,7 +128,7 @@ fn pointer(at: [f64; 2], clicks: u32) -> Pointer {
         cmd: false,
         ctrl: false,
         clicks,
-        space: false,
+        space: false, held: None,
         pressure: None,
     }
 }
@@ -277,6 +277,13 @@ fn intent_table_emits_open_intent_without_mutating_core_and_executes_on_chosen_s
         Event::File { purpose: "drop".into(), name: "dropped.pur".into(), bytes: vec![1, 2, 3] },
         &state,
     );
+    // A board file dropped on an open board asks first; "New board" then emits the same intent.
+    assert!(intents_of(&fx).is_empty());
+    assert!(core.panel(ref_core::ui::Panel::ImportChoice).is_some());
+    let fx = core.dispatch(
+        Event::Ui(ref_core::ui::Panel::ImportChoice, "import-choice:board".into(), ref_core::ui::Value::Click),
+        &state,
+    );
     assert_eq!(
         intents_of(&fx),
         vec![OpenIntent {
@@ -298,6 +305,11 @@ fn intent_table_emits_open_intent_without_mutating_core_and_executes_on_chosen_s
         &state,
     );
     assert!(fx.iter().any(|e| matches!(e, Effect::Error(m) if m == "bad file")));
+    assert!(intents_of(&fx).is_empty());
+    let fx = core.dispatch(
+        Event::Ui(ref_core::ui::Panel::ImportChoice, "import-choice:board".into(), ref_core::ui::Value::Click),
+        &state,
+    );
     assert_eq!(
         intents_of(&fx),
         vec![
@@ -326,14 +338,19 @@ fn intent_table_emits_open_intent_without_mutating_core_and_executes_on_chosen_s
     );
     assert_eq!(
         intents_of(&fx),
-        vec![
-            OpenIntent { source: OpenSource::Link(link.clone()), disposition: OpenDisposition::Default },
-            OpenIntent {
-                source: OpenSource::BoardFile { name: "second.pur".into(), bytes: vec![2] },
-                disposition: OpenDisposition::Default,
-            },
-        ],
+        vec![OpenIntent { source: OpenSource::Link(link.clone()), disposition: OpenDisposition::Default }],
         "a mixed batch must not lose the invitation",
+    );
+    let fx = core.dispatch(
+        Event::Ui(ref_core::ui::Panel::ImportChoice, "import-choice:board".into(), ref_core::ui::Value::Click),
+        &state,
+    );
+    assert_eq!(
+        intents_of(&fx),
+        vec![OpenIntent {
+            source: OpenSource::BoardFile { name: "second.pur".into(), bytes: vec![2] },
+            disposition: OpenDisposition::Default,
+        }]
     );
 
     // 4. Pasted board links (both Event::Paste and desktop clipboard Event::Drop).

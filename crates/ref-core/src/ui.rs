@@ -5,7 +5,7 @@
 //! Shells never decide labels, options, limits or enabled state: all of it is in the tree.
 
 /// One element of a panel. `id` is stable across rebuilds and is what the shell reports back.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, PartialEq, serde::Serialize)]
 pub struct Node {
     /// Stable identifier, unique within one panel tree.
     pub id: String,
@@ -13,6 +13,15 @@ pub struct Node {
     pub widget: Widget,
     /// Child nodes for containers (`Stack`, `Row`, `Grid`, `Group`, `Card`, `Popover` content, `Menu`).
     pub children: Vec<Node>,
+    /// Id of the row this node is anchored to (the `ctx:sub:<key>` trigger for a `ctx:submenu`), so a shell
+    /// can place it beside that row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
+    /// `Some(on)` marks a menu row as a checkbox row: the shell draws a square checkbox on the left
+    /// (filled with a tick when `on`, an empty outline when off) and no icon or right-hand tick.
+    /// The row's `Button::selected` mirrors `on`, so shells that ignore this field render as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
 }
 
 /// Text emphasis.
@@ -226,6 +235,17 @@ pub enum TabStyle {
     Sidebar,
 }
 
+/// Visual presentation of a [`Widget::SwatchButton`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SwatchStyle {
+    /// Filled rounded square with a subtle border (or checker when empty).
+    #[default]
+    Fill,
+    /// An "A" glyph with a colour underline bar (for text colour).
+    Text,
+}
+
 /// One member inside a [`Widget::AvatarStack`].
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -399,6 +419,8 @@ pub enum Widget {
         label: String,
         /// Current colour (`#rrggbb`), empty for the no-fill checker.
         swatch: String,
+        /// Visual presentation: filled rounded square (`Fill`) or "A" with colour underline (`Text`).
+        style: SwatchStyle,
         /// Drawn as an open/active trigger.
         selected: bool,
         /// Not clickable.
@@ -453,6 +475,9 @@ pub enum Widget {
         can_decrease: bool,
         /// Plus button enabled.
         can_increase: bool,
+        /// Preset values for a list under the number (empty: the number is plain text). Choosing one reports
+        /// `Value::Text` with the option value; the option equal to `value` is checked.
+        options: Vec<Choice>,
     },
     /// Two to five mutually exclusive options. Reports `Value::Text` with the option value.
     Segmented {
@@ -759,6 +784,8 @@ pub enum Panel {
     ImportMedia,
     /// Progress and warnings of a running board import.
     ImportProgress,
+    /// The choice shown when a board file is dropped on an open board: new page or new board.
+    ImportChoice,
     /// The properties inspector of the selection.
     Properties,
     /// The layers and pages panel.
@@ -777,6 +804,8 @@ pub enum Panel {
     Player,
     /// Empty board stage and the drop hint while files are dragged over the window.
     Empty,
+    /// The command palette and app/window picker dialog.
+    Palette,
 }
 
 impl Panel {
@@ -801,6 +830,7 @@ impl Panel {
         (Panel::Toasts, "toasts"),
         (Panel::ImportMedia, "importMedia"),
         (Panel::ImportProgress, "importProgress"),
+        (Panel::ImportChoice, "importChoice"),
         (Panel::Properties, "properties"),
         (Panel::Layers, "layers"),
         (Panel::Comments, "comments"),
@@ -810,6 +840,7 @@ impl Panel {
         (Panel::Slideshow, "slideshow"),
         (Panel::Player, "player"),
         (Panel::Empty, "empty"),
+        (Panel::Palette, "palette"),
     ];
 
     /// Stable string name, for example `TopBar` -> `"topBar"`.
@@ -836,18 +867,38 @@ pub fn field_is_live(id: &str) -> bool {
             | "share:invite-email"
             | "lan:join-link"
             | "sel:attach-link:url"
+            | "palette:query"
     )
+}
+
+/// Prints like the derived form, leaving `anchor` out while unset so the panel-tree baselines stay stable.
+impl std::fmt::Debug for Node {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("Node");
+        s.field("id", &self.id).field("widget", &self.widget).field("children", &self.children);
+        if let Some(anchor) = &self.anchor {
+            s.field("anchor", anchor);
+        }
+        s.finish()
+    }
 }
 
 impl Node {
     /// A node without children.
     pub fn leaf(id: impl Into<String>, widget: Widget) -> Self {
-        Self { id: id.into(), widget, children: Vec::new() }
+        Self { id: id.into(), widget, children: Vec::new(), anchor: None, checked: None }
     }
 
     /// A container node.
     pub fn with(id: impl Into<String>, widget: Widget, children: Vec<Node>) -> Self {
-        Self { id: id.into(), widget, children }
+        Self { id: id.into(), widget, children, anchor: None, checked: None }
+    }
+
+    /// Mark this node as a checkbox row in state `on` (see [`Node::checked`]).
+    #[must_use]
+    pub fn with_checked(mut self, on: bool) -> Self {
+        self.checked = Some(on);
+        self
     }
 
     /// Depth-first search by id.

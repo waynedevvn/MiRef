@@ -55,6 +55,8 @@ pub struct PrimedMedia {
     pub size: u64,
     /// Optional 64-bit perceptual difference hash.
     pub dhash: Option<u64>,
+    /// More than one frame (animated WebP): placed as an animated item like a GIF.
+    pub animated: bool,
 }
 
 /// Pre-populate `core.arrange.dhashes` with a perceptual difference hash computed off-thread.
@@ -80,14 +82,15 @@ pub fn prime_media(core: &mut Core, media: PrimedMedia) {
     core.library.primed.insert(media.hash.clone(), media);
 }
 
-/// Whether `mime` is a supported image format MiRef can display and store (excludes `image/heic`).
+/// Whether `mime` is an image MiRef stores as an original (HEIC included: a host without a
+/// decoder shows a placeholder and still saves the original).
 pub fn is_supported_image_mime(mime: &str) -> bool {
-    mime.starts_with("image/") && mime != "image/heic"
+    mime.starts_with("image/")
 }
 
-/// Whether `mime` is a supported image or video format MiRef can display and store (excludes `image/heic`).
+/// Whether `mime` is an image or video MiRef stores as an original.
 pub fn is_supported_media_mime(mime: &str) -> bool {
-    (mime.starts_with("image/") || mime.starts_with("video/")) && mime != "image/heic"
+    mime.starts_with("image/") || mime.starts_with("video/")
 }
 
 fn format_file_limit(bytes: u64) -> String {
@@ -96,16 +99,6 @@ fn format_file_limit(bytes: u64) -> String {
         format!("{} MB", bytes / MIB)
     } else {
         format_bytes(bytes)
-    }
-}
-
-fn format_pixel_limit(pixels: u64) -> String {
-    if pixels >= 1_000_000 && pixels.is_multiple_of(1_000_000) {
-        format!("{} MP", pixels / 1_000_000)
-    } else if pixels >= 1_000_000 {
-        format!("{:.1} MP", pixels as f64 / 1_000_000.0)
-    } else {
-        format!("{pixels} px")
     }
 }
 
@@ -125,12 +118,17 @@ pub(crate) fn validate_media_size_with_limit(size: u64, max_file_bytes: u64) -> 
     }
 }
 
-/// Enforce `core.media_limits.max_file_bytes` for one media file.
-pub(crate) fn validate_media_size_for(core: &Core, size: u64) -> std::result::Result<(), String> {
-    validate_media_size_with_limit(size, core.media_limits.max_file_bytes)
+fn format_pixel_limit(pixels: u64) -> String {
+    if pixels >= 1_000_000 && pixels.is_multiple_of(1_000_000) {
+        format!("{} MP", pixels / 1_000_000)
+    } else if pixels >= 1_000_000 {
+        format!("{:.1} MP", pixels as f64 / 1_000_000.0)
+    } else {
+        format!("{pixels} px")
+    }
 }
 
-/// Enforce `core.media_limits.max_pixels` for a decoded/sniffed still image dimension pair.
+/// Enforce `core.media_limits.max_pixels` for a still image the core derives (never for stored originals).
 pub(crate) fn validate_image_pixels_for(core: &Core, width: f64, height: f64) -> std::result::Result<(), String> {
     let max_pixels = core.media_limits.max_pixels;
     if max_pixels == u64::MAX {
@@ -148,15 +146,18 @@ pub(crate) fn validate_image_pixels_for(core: &Core, width: f64, height: f64) ->
     ))
 }
 
-/// Validate raw media bytes against size, supported MIME (refusing HEIC), and image pixel limits.
+/// Enforce `core.media_limits.max_file_bytes` for one media file.
+pub(crate) fn validate_media_size_for(core: &Core, size: u64) -> std::result::Result<(), String> {
+    validate_media_size_with_limit(size, core.media_limits.max_file_bytes)
+}
+
+/// Validate raw media bytes against the size limit and a readable header of a supported MIME.
 pub(crate) fn validate_media_bytes(core: &Core, bytes: &[u8]) -> std::result::Result<(String, f64, f64), String> {
     validate_media_size_for(core, bytes.len() as u64)?;
-    let (mime, width, height) = sniff_mime_and_dims(bytes);
+    // Pixel ceilings bound derived decodes (previews, dHash, edits), never the original.
+    let (mime, width, height) = probe_media(bytes).ok_or_else(|| tr("Unsupported media format").into_owned())?;
     if !is_supported_media_mime(&mime) {
         return Err(tr("Unsupported media format").into_owned());
-    }
-    if is_supported_image_mime(&mime) {
-        validate_image_pixels_for(core, width, height)?;
     }
     Ok((mime, width, height))
 }
@@ -174,11 +175,14 @@ pub fn accepts_file(core: &Core, name: &str, size: u64) -> std::result::Result<(
         .map(|(_, ext)| ext.to_ascii_lowercase())
         .unwrap_or_default();
     if matches!(ext.as_str(), "pur" | "mir") {
-        if !core.caps.library {
+        if !core.caps.library && !crate::pur_page::can_import_here(core) {
             return Err(tr("Board files can only be imported in the desktop app.").into_owned());
         }
         if size > MAX_FILE_BYTES {
             return Err(tr("This file is too large to import (max 2 GB).").into_owned());
+        }
+        if !core.caps.library {
+            validate_media_size_for(core, size)?;
         }
         return Ok(());
     }
@@ -188,7 +192,7 @@ pub fn accepts_file(core: &Core, name: &str, size: u64) -> std::result::Result<(
     validate_media_size_for(core, size)?;
     if !ext.is_empty() {
         let supported = crate::media::MEDIA_EXTENSIONS.contains(&ext.as_str())
-            || matches!(ext.as_str(), "mov" | "m4v" | "heic" | "heif");
+            || matches!(ext.as_str(), "mov" | "m4v");
         if !supported {
             return Err(tr("Unsupported media format").into_owned());
         }
@@ -298,6 +302,8 @@ pub struct State {
     pub dirty: bool,
     /// The most recent save attempt failed and can be retried.
     pub save_failed: bool,
+    /// Committed text fill awaiting a successful metadata write for the open board.
+    pub(crate) pending_text_fill: Option<String>,
     /// Time of the last successful save in milliseconds.
     pub saved_at: u64,
     /// Known metadata for the open board's blobs, keyed by content hash.
@@ -308,6 +314,9 @@ pub struct State {
     /// updated or removed since this snapshot, so it can never resurrect an entry a sibling cleaned
     /// or restore an older poster over a newer one.
     assets_base: BTreeMap<String, Asset>,
+    /// A committed change recorded catalog entries whose `assets.json` write failed: the next save
+    /// writes them again (the board change itself is never undone).
+    pub(crate) assets_unflushed: bool,
     /// Off-thread prepared media metadata keyed by content hash (spec 6.5).
     pub(crate) primed: BTreeMap<String, PrimedMedia>,
     /// Current board search filter on the Home screen.
@@ -548,12 +557,57 @@ pub struct Asset {
     /// 64-bit perceptual difference hash (9×8 greyscale thumbnail) for duplicate detection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dhash: Option<u64>,
+    /// More than one frame with a still-image MIME (animated WebP): played like a GIF.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub animated: bool,
+}
+
+impl Asset {
+    /// Item kind for this asset: GIFs and animated WebPs play, `video/*` is a video.
+    pub fn kind(&self) -> Kind {
+        media_kind(&self.mime, self.animated)
+    }
+}
+
+/// Item kind for a stored MIME: `image/gif` or an animated image is [`Kind::Gif`].
+pub fn media_kind(mime: &str, animated: bool) -> Kind {
+    if mime == "image/gif" || (animated && mime.starts_with("image/")) {
+        Kind::Gif
+    } else if mime.starts_with("video/") {
+        Kind::Video
+    } else {
+        Kind::Image
+    }
+}
+
+/// Whether `bytes` of `mime` hold several frames under a still-image MIME (animated WebP).
+pub fn is_animated(mime: &str, bytes: &[u8]) -> bool {
+    mime == "image/webp" && ref_pur::probe::webp_animated(bytes)
 }
 
 /// Whether an identifier can safely name a board folder.
 pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Folder-name prefix of a page import's scratch board. [`valid_id`] rejects `~`, so a scratch folder
+/// is never listed, opened or synced as a board in any tab, and startup sweeps the ones left behind.
+pub const PAGE_IMPORT_PREFIX: &str = "~page-import-";
+
+/// Whether `id` names a page import's scratch folder (`~page-import-<valid id>`).
+pub fn is_page_import_staging(id: &str) -> bool {
+    id.strip_prefix(PAGE_IMPORT_PREFIX).is_some_and(valid_id)
+}
+
+/// Remove page-import scratch folders left by a closed tab or a crash (only `~page-import-*`, never a
+/// board). Run once at app start, before any tab can start a page import.
+pub fn sweep_page_import_staging(store: &dyn crate::Store) {
+    for name in store.list("boards") {
+        if is_page_import_staging(&name) {
+            let _ = store.remove(&format!("boards/{name}"));
+        }
+    }
 }
 
 fn json(core: &Core, path: &str) -> serde_json::Value {
@@ -855,6 +909,34 @@ pub fn clear_recent(core: &mut Core) -> Vec<Effect> {
     view_or_errors(write_recents(core, &recents(core).into_iter().filter(|r| r.pinned).collect::<Vec<_>>()))
 }
 
+/// Open the newest recent board that is not the one already open (PureRef's File ▸ Open most recent).
+///
+/// MiRef keeps a board per tab, so the last scene is the newest existing recent that is not current. The
+/// open is routed through [`Core::open_or_intent`] so a tabbed desktop host picks the tab, exactly like a
+/// click in the board library.
+pub fn open_most_recent(core: &mut Core) -> Vec<Effect> {
+    let current = core.board_id.clone();
+    let existing: std::collections::BTreeSet<String> = list(core).into_iter().map(|board| board.id).collect();
+    let next = recents(core)
+        .into_iter()
+        .find(|recent| existing.contains(&recent.id) && current.as_deref() != Some(recent.id.as_str()));
+    match next {
+        Some(recent) => core.open_or_intent(crate::OpenSource::Board(recent.id), crate::OpenDisposition::Default),
+        None => vec![Effect::Notice(tr("No recent boards").into_owned()), Effect::View],
+    }
+}
+
+/// Reveal the open board's folder in the OS file manager (PureRef's File ▸ Open scene location).
+///
+/// Desktop only: the shell resolves `<library>/boards/<id>` for [`Effect::RevealBoard`], and the web shell
+/// never receives this action (`Capabilities::allows` gates it on `import && library`).
+pub fn open_scene_location(core: &Core) -> Vec<Effect> {
+    match core.board_id.clone().filter(|_| core.caps.folder_picker) {
+        Some(id) => vec![Effect::RevealBoard(id)],
+        None => vec![Effect::Notice(tr("Open a board first to show its location.").into_owned()), Effect::View],
+    }
+}
+
 fn view_or_errors(result: Result<()>) -> Vec<Effect> {
     match result {
         Ok(()) => vec![Effect::View],
@@ -878,6 +960,11 @@ fn persist(core: &Core, id: &str, title: &str, snapshot: &[u8]) -> Result<()> {
     }
     meta["updated"] = core.device.now_ms().into();
     if meta.get("blob_ext").is_none() { meta["blob_ext"] = serde_json::json!({}); }
+    if core.board_id.as_deref() == Some(id)
+        && let Some(fill) = &core.library.pending_text_fill
+    {
+        meta["textFill"] = serde_json::json!(fill);
+    }
     core.store.write(&format!("boards/{id}/doc.loro"), snapshot)?;
     crate::keep::doc_saved(core, id, snapshot);
     crate::sync::doc_saved(core, id);
@@ -928,7 +1015,9 @@ pub(crate) fn needs_save(core: &Core) -> bool {
     let Some(board) = core.board.as_ref() else {
         return false;
     };
-    core.library.dirty || board.snapshot().ok().is_some_and(|snap| snap != core.library.saved)
+    core.library.dirty
+        || core.library.pending_text_fill.is_some()
+        || board.snapshot().ok().is_some_and(|snap| snap != core.library.saved)
 }
 
 /// Persist the open board's collapsed Layers page IDs into `boards/{id}/board.json`.
@@ -956,6 +1045,30 @@ fn load_layers_collapsed(core: &Core, id: &str) -> std::collections::BTreeSet<St
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Persist the open board's remembered text background fill into `boards/{id}/board.json`.
+pub(crate) fn save_board_text_fill(core: &mut Core, fill: String) -> Result<()> {
+    let Some(id) = core.board_id.clone().filter(|id| valid_id(id)) else {
+        return Ok(());
+    };
+    core.library.pending_text_fill = Some(fill.clone());
+    if !can_save_board(core, &id) {
+        anyhow::bail!("{}", tr("Could not save board. Try again."));
+    }
+    let path = format!("boards/{id}/board.json");
+    let mut meta = json(core, &path);
+    meta["textFill"] = serde_json::json!(fill);
+    write_json(core, &path, &meta)?;
+    core.library.pending_text_fill = None;
+    Ok(())
+}
+
+fn load_board_text_fill(core: &Core, id: &str) -> Option<String> {
+    let meta = json(core, &format!("boards/{id}/board.json"));
+    meta.get("textFill")
+        .and_then(|v| v.as_str())
+        .and_then(|raw| crate::edit::parse_hex_color(raw, true, true))
 }
 
 fn iso_date(ms: u64) -> String {
@@ -1484,12 +1597,16 @@ pub fn save_result(core: &mut Core) -> Result<()> {
     let Some(board) = core.board.as_ref() else { return Ok(()) };
     let snapshot = board.snapshot()?;
     persist(core, &id, board.title(), &snapshot)?;
+    core.library.pending_text_fill = None;
     core.library.saved = snapshot.clone();
     core.library.observed = snapshot;
     core.library.saved_at = core.device.now_ms();
     core.library.changed_at = None;
     core.library.dirty = false;
     core.library.save_failed = false;
+    if core.library.assets_unflushed {
+        flush_assets(core)?;
+    }
     Ok(())
 }
 
@@ -1530,7 +1647,7 @@ pub fn tick(core: &mut Core) -> Vec<Effect> {
         // The shell's tick is the first observation of the committed change.
         core.library.changed_at = Some(now.saturating_sub(1000));
     }
-    if core.library.dirty
+    if (core.library.dirty || core.library.pending_text_fill.is_some())
         && now.saturating_sub(core.library.changed_at.unwrap_or(core.library.saved_at)) >= 1000
     { save(core) } else { Vec::new() }
 }
@@ -1566,6 +1683,7 @@ fn open_with_lock(core: &mut Core, id: &str, force: bool) -> Vec<Effect> {
         let mut effects = core.dispatch(Event::Open(board), &state);
         core.board_id = Some(id.into());
         core.layers_collapsed = load_layers_collapsed(core, id);
+        core.board_text_fill = load_board_text_fill(core, id);
         core.library.saved = bytes.clone();
         core.library.observed = bytes;
         core.library.dirty = false;
@@ -1618,7 +1736,7 @@ pub(crate) fn claim_open_board(core: &mut Core, id: &str) {
     start_writer(core, id, now, claim);
 }
 
-fn fresh_id(core: &mut Core) -> String {
+pub(crate) fn fresh_id(core: &mut Core) -> String {
     loop {
         core.library.next_id += 1;
         let id = format!("{:016x}-{:016x}-{}", core.device.now_ms(), core.seed, core.library.next_id);
@@ -1745,9 +1863,16 @@ pub fn duplicate_board(core: &mut Core, id: &str) -> Vec<Effect> {
         }
         persist(core, &new_id, &new_title, &editor.snapshot()?)?;
         let src_meta = json(core, &format!("boards/{id}/board.json"));
-        if let Some(dropped) = src_meta.get("importDropped").filter(|v| v.is_object()) {
+        let dropped = src_meta.get("importDropped").filter(|v| v.is_object());
+        let text_fill = src_meta.get("textFill").filter(|v| v.is_string());
+        if dropped.is_some() || text_fill.is_some() {
             let mut dst_meta = json(core, &format!("boards/{new_id}/board.json"));
-            dst_meta["importDropped"] = dropped.clone();
+            if let Some(dropped) = dropped {
+                dst_meta["importDropped"] = dropped.clone();
+            }
+            if let Some(text_fill) = text_fill {
+                dst_meta["textFill"] = text_fill.clone();
+            }
             write_json(core, &format!("boards/{new_id}/board.json"), &dst_meta)?;
             invalidate_cache(core);
         }
@@ -1796,6 +1921,7 @@ pub fn delete(core: &mut Core, id: &str) -> Vec<Effect> {
             let session_id = core.library.session_id;
             core.board = None;
             core.board_id = None;
+            core.focus.clear();
             core.selection.clear();
             core.library = State { search, show_all_boards, session_id, ..State::default() };
             core.versions = versions::State::default();
@@ -1831,108 +1957,47 @@ pub(crate) fn create_empty_and_open(core: &mut Core) -> Result<Vec<Effect>> {
     Ok(open(core, &id))
 }
 
-/// Check whether an ISO BMFF `ftyp` box lists `avif` or `avis` among its compatible brands.
-fn ftyp_has_avif_compat(bytes: &[u8]) -> bool {
-    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
-        return false;
+/// Probe a media file's real MIME and upright natural size from its header, or `None` when the
+/// bytes are not a recognised image/video or the image header is malformed or truncated.
+///
+/// Images use [`ref_pur::probe`]: EXIF/`irot` turns swap the axes once (a mirror alone does
+/// not), AVIF/HEIC read the primary item even when `meta` follows `mdat`, and SVG resolves its
+/// intrinsic viewport. Video keeps its container size (or a 1280 × 720 placeholder).
+pub fn probe_media(bytes: &[u8]) -> Option<(String, f64, f64)> {
+    if let Some(p) = ref_pur::probe::probe(bytes) {
+        let (w, h) = p.upright();
+        return Some((p.mime.to_owned(), w as f64, h as f64));
     }
-    let raw_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    let end = if raw_size == 0 {
-        bytes.len()
-    } else if raw_size >= 16 {
-        raw_size.min(bytes.len())
-    } else {
-        return false;
-    };
-    bytes[16..end]
-        .chunks_exact(4)
-        .any(|compat| matches!(compat, b"avif" | b"avis"))
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && ref_pur::probe::bmff_image_mime(bytes).is_none() {
+        let (w, h) = mp4_dims(bytes).unwrap_or((1280., 720.));
+        return Some(("video/mp4".into(), w, h));
+    }
+    if bytes.starts_with(b"\x1a\x45\xdf\xa3") {
+        return Some(("video/webm".into(), 1280., 720.));
+    }
+    None
+}
+
+/// [`probe_media`], or `application/octet-stream` with no size for an unreadable header, so
+/// prepared imports refuse a malformed file instead of placing it at an invented size.
+pub fn probe_or_unknown(bytes: &[u8]) -> (String, f64, f64) {
+    probe_media(bytes).unwrap_or_else(|| ("application/octet-stream".into(), 0., 0.))
 }
 
 /// Detect Studio's supported image and video formats without decoding an entire image.
 ///
-/// Applies EXIF orientation swaps for still images so display dimensions match rendered pixels,
-/// and distinguishes HEIC/HEIF (`image/heic`) from AVIF (`image/avif`) and MP4 (`video/mp4`).
+/// Compatibility facade over [`probe_media`] for callers that need a size even for an
+/// unreadable header (stored legacy blobs, exports): those keep their sniffed MIME with a
+/// 512 × 512 placeholder. New imports use [`probe_media`] and reject malformed headers.
 pub fn sniff_mime_and_dims(bytes: &[u8]) -> (String, f64, f64) {
-    if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
-        && let Some(format) = reader.format()
-    {
-        let mime = format.to_mime_type().to_string();
-        let (w, h) = match reader.into_decoder() {
-            Ok(mut decoder) => {
-                use image::ImageDecoder as _;
-                let (w, h) = decoder.dimensions();
-                let swap = matches!(
-                    decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms),
-                    image::metadata::Orientation::Rotate90
-                        | image::metadata::Orientation::Rotate270
-                        | image::metadata::Orientation::Rotate90FlipH
-                        | image::metadata::Orientation::Rotate270FlipH
-                );
-                if swap { (h, w) } else { (w, h) }
-            }
-            Err(_) => (512, 512),
-        };
-        return (mime, w as f64, h as f64);
+    if let Some(found) = probe_media(bytes) {
+        return found;
     }
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        let brand = &bytes[8..12];
-        if matches!(brand, b"avif" | b"avis")
-            || (matches!(brand, b"mif1" | b"msf1") && ftyp_has_avif_compat(bytes))
-        {
-            let (w, h) = avif_dims(bytes).unwrap_or((512., 512.));
-            return ("image/avif".into(), w, h);
-        }
-        if matches!(
-            brand,
-            b"heic"
-                | b"heix"
-                | b"hevc"
-                | b"hevx"
-                | b"heim"
-                | b"heis"
-                | b"hevm"
-                | b"hevs"
-                | b"mif1"
-                | b"msf1"
-        ) {
-            let (w, h) = avif_dims(bytes).unwrap_or((512., 512.));
-            return ("image/heic".into(), w, h);
-        }
-        let (w, h) = mp4_dims(bytes).unwrap_or((1280., 720.));
-        return ("video/mp4".into(), w, h)
-    }
-    if bytes.starts_with(b"\x1a\x45\xdf\xa3") { return ("video/webm".into(), 1280., 720.) }
-    ("application/octet-stream".into(), 512., 512.)
-}
-
-/// Read the primary spatial extents (`ispe`) width and height from an ISO BMFF AVIF container.
-fn avif_dims(bytes: &[u8]) -> Option<(f64, f64)> {
-    fn boxes(data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
-        let mut at = 0usize;
-        std::iter::from_fn(move || {
-            let head = data.get(at..at + 8)?;
-            let mut size = u32::from_be_bytes(head[..4].try_into().ok()?) as usize;
-            let mut body = at + 8;
-            if size == 1 {
-                size = usize::try_from(u64::from_be_bytes(data.get(at + 8..at + 16)?.try_into().ok()?)).ok()?;
-                body = at + 16;
-            } else if size == 0 {
-                size = data.len() - at;
-            }
-            let end = at.checked_add(size).filter(|&e| e <= data.len() && size >= body - at)?;
-            let item = (&head[4..8], &data[body..end]);
-            at = end;
-            Some(item)
-        })
-    }
-    let meta = boxes(bytes).find(|(kind, _)| *kind == b"meta")?.1.get(4..)?;
-    let iprp = boxes(meta).find(|(kind, _)| *kind == b"iprp")?.1;
-    let ipco = boxes(iprp).find(|(kind, _)| *kind == b"ipco")?.1;
-    let ispe = boxes(ipco).find(|(kind, _)| *kind == b"ispe")?.1;
-    let w = u32::from_be_bytes(ispe.get(4..8)?.try_into().ok()?) as f64;
-    let h = u32::from_be_bytes(ispe.get(8..12)?.try_into().ok()?) as f64;
-    (w >= 1. && h >= 1.).then_some((w, h))
+    let mime = ref_pur::probe::bmff_image_mime(bytes)
+        .map(str::to_owned)
+        .or_else(|| image::guess_format(bytes).ok().map(|f| f.to_mime_type().to_owned()))
+        .unwrap_or_else(|| "application/octet-stream".into());
+    (mime, 512., 512.)
 }
 
 /// The first video track's display size from an MP4's `moov/trak/tkhd` box (16.16 fixed width and height at its end).
@@ -1977,7 +2042,7 @@ pub fn blob_path(board_id: Option<&str>, hash: &str) -> Option<String> {
         return None;
     }
     match board_id {
-        Some(id) if valid_id(id) => Some(format!("boards/{id}/blobs/{hash}")),
+        Some(id) if valid_id(id) || is_page_import_staging(id) => Some(format!("boards/{id}/blobs/{hash}")),
         Some(_) => None,
         None => Some(format!("blobs/{hash}")),
     }
@@ -2015,6 +2080,115 @@ pub(crate) fn has_blob(core: &Core, board_id: Option<&str>, hash: &str) -> bool 
     core.store.exists(&primary)
         || (board_id.is_some()
             && legacy_blob_path(hash).is_some_and(|legacy| core.store.exists(&legacy)))
+}
+
+/// One media asset the open board still references while its blob is not stored on this device.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MissingMedia {
+    /// Content hash the items point at.
+    pub hash: String,
+    /// Original file name from the asset catalog, falling back to the item name.
+    pub name: String,
+    /// Board items using the missing asset.
+    pub items: Vec<String>,
+}
+
+/// List every asset the open board references whose blob is not in the store, in board order.
+///
+/// PureRef's Images ▸ Relink missing images repairs media that is referenced but absent on disk; MiRef
+/// embeds media, so this is only reachable after a partial sync, import or store repair.
+pub fn missing_media(core: &Core) -> Vec<MissingMedia> {
+    let Some(board) = &core.board else { return Vec::new() };
+    let mut out: BTreeMap<String, MissingMedia> = BTreeMap::new();
+    for node in board.items() {
+        let Some(hash) = node.asset.as_deref().filter(|hash| valid_blob_hash(hash)) else { continue };
+        if has_blob(core, core.board_id.as_deref(), hash) { continue; }
+        let entry = out.entry(hash.to_owned()).or_insert_with(|| MissingMedia {
+            hash: hash.to_owned(),
+            name: core
+                .library
+                .assets
+                .get(hash)
+                .map(|asset| asset.name.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| node.name.clone()),
+            items: Vec::new(),
+        });
+        entry.items.push(node.id.clone());
+    }
+    out.into_values().collect()
+}
+
+/// Start relinking the first missing media file of the open board (PureRef's Relink missing images).
+///
+/// The shell asks for one file and echoes the old hash in the pick purpose, so the chosen bytes repair
+/// that asset without any pending state on [`Core`]. Pressing the shortcut again repairs the next one.
+pub fn relink_missing(core: &mut Core) -> Vec<Effect> {
+    if core.board.is_none() { return Vec::new(); }
+    if crate::sync::read_only(core) {
+        return vec![Effect::Error(tr("You have view access to this board.").into_owned()), Effect::View];
+    }
+    let missing = missing_media(core);
+    let Some(first) = missing.first() else {
+        return vec![Effect::Notice(tr("No missing media files.").into_owned()), Effect::View];
+    };
+    let mut extensions: Vec<String> = crate::media::MEDIA_EXTENSIONS.iter().map(|ext| (*ext).to_owned()).collect();
+    extensions.extend(["mov".to_owned(), "m4v".to_owned()]);
+    vec![Effect::PickFile { purpose: format!("relink:{}", first.hash), extensions }]
+}
+
+/// Repair the asset named by a `relink:<hash>` pick purpose with the file the user chose.
+///
+/// The picked bytes become the new content-addressed blob (original bytes kept as they are), the catalog
+/// gains that asset under the old file's name, and every item using the old hash is repointed in one undo
+/// step. A hash nothing references any more leaves the catalog so the store can clean it later.
+pub fn relink_file(core: &mut Core, old_hash: &str, name: &str, bytes: Vec<u8>) -> Vec<Effect> {
+    let result = (|| -> Result<Vec<Effect>> {
+        ensure!(valid_blob_hash(old_hash), "{}", tr("Unsupported media format"));
+        ensure!(!crate::sync::read_only(core), "{}", tr("You have view access to this board."));
+        let users: Vec<Node> = match &core.board {
+            Some(board) => board
+                .items()
+                .into_iter()
+                .filter(|node| node.asset.as_deref() == Some(old_hash))
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        };
+        ensure!(!users.is_empty(), "{}", tr("No missing media files."));
+        validate_media_bytes(core, &bytes).map_err(anyhow::Error::msg)?;
+        // Keep the original file name: exports and the media catalog stay stable across a relink.
+        let file_name = core
+            .library
+            .assets
+            .get(old_hash)
+            .map(|asset| asset.name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| name.to_owned());
+        let asset = store_blob(core, &file_name, &bytes)?;
+        let mut updated: Vec<Node> = users
+            .into_iter()
+            .filter(|node| node.asset.as_deref() != Some(asset.id.as_str()))
+            .collect();
+        for node in &mut updated {
+            node.asset = Some(asset.id.clone());
+        }
+        let mut effects = if updated.is_empty() { Vec::new() } else { core.commit_board(Command::Put { items: updated }) };
+        let still_used = core
+            .board
+            .as_ref()
+            .is_some_and(|board| board.items().iter().any(|node| node.asset.as_deref() == Some(old_hash)));
+        if !still_used && core.library.assets.remove(old_hash).is_some() {
+            flush_assets(core)?;
+        }
+        effects.push(Effect::Notice(tr("Relinked 1 media file.").into_owned()));
+        if !effects.contains(&Effect::View) { effects.push(Effect::View); }
+        Ok(effects)
+    })();
+    match result {
+        Ok(effects) => effects,
+        Err(error) => vec![Effect::Error(error.to_string()), Effect::View],
+    }
 }
 
 /// Process-wide serialization of catalog transactions, one lock per `(root, board)`.
@@ -2102,6 +2276,7 @@ pub(crate) fn flush_assets(core: &mut Core) -> Result<()> {
     })?;
     core.library.assets = merged.clone();
     core.library.assets_base = merged;
+    core.library.assets_unflushed = false;
     Ok(())
 }
 
@@ -2136,9 +2311,10 @@ pub(crate) fn store_blob_precomputed(
     } else {
         None
     };
+    let animated = is_animated(&mime, bytes);
     let asset = Asset {
         id: id.clone(), name: name.into(), mime, size: bytes.len() as u64, width, height,
-        duration: None, poster: None, storage: "native".into(), dhash,
+        duration: None, poster: None, storage: "native".into(), dhash, animated,
     };
     // Content-addressed: the store reuses a blob it already holds complete (e.g. one a desktop worker
     // thread wrote) and rewrites a partial copy, so a retry can never trust truncated bytes.
@@ -2170,9 +2346,6 @@ pub(crate) fn store_primed_blob(
     if !is_supported_media_mime(&meta.mime) {
         return Err(tr("Unsupported media format").into_owned());
     }
-    if is_supported_image_mime(&meta.mime) {
-        validate_image_pixels_for(core, meta.width, meta.height)?;
-    }
     let dhash = core
         .arrange
         .dhashes
@@ -2192,11 +2365,12 @@ pub(crate) fn store_primed_blob(
         poster: None,
         storage: "native".into(),
         dhash,
+        animated: meta.animated,
     };
     record_stored_asset(core, asset, flush).map_err(|err| err.to_string())
 }
 
-fn record_stored_asset(core: &mut Core, asset: Asset, flush: bool) -> Result<Asset> {
+pub(crate) fn record_stored_asset(core: &mut Core, asset: Asset, flush: bool) -> Result<Asset> {
     if let Some(board) = core.board_id.clone() {
         let id = asset.id.clone();
         core.library.assets.insert(id.clone(), asset.clone());
@@ -2273,7 +2447,7 @@ pub(crate) fn import_pasted_assets(
                     Some(Asset {
                         id: hash.clone(),
                         name: hash.clone(),
-                        mime,
+                        mime: mime.clone(),
                         size: bytes.len() as u64,
                         width,
                         height,
@@ -2281,6 +2455,7 @@ pub(crate) fn import_pasted_assets(
                         poster: None,
                         storage: "native".into(),
                         dhash,
+                        animated: is_animated(&mime, &bytes),
                     })
                 });
             if let Some(asset) = meta {
@@ -2555,6 +2730,7 @@ pub(crate) fn on_folder_switched(core: &mut Core, path: String, result: Result<(
             core.media.startup_error = None;
             core.board = None;
             core.board_id = None;
+            core.focus.clear();
             core.selection.clear();
             core.library.dirty = false;
             core.library.save_failed = false;
@@ -2632,6 +2808,9 @@ pub fn file(core: &mut Core, purpose: &str, name: &str, bytes: Vec<u8>) -> Vec<E
     if purpose == "replace" {
         return crate::media::replace_with_file(core, name, bytes);
     }
+    if let Some(old_hash) = purpose.strip_prefix("relink:") {
+        return relink_file(core, old_hash, name, bytes);
+    }
     if purpose == "recovery-key" {
         return crate::access::recover_file(core, bytes);
     }
@@ -2697,8 +2876,7 @@ pub fn file(core: &mut Core, purpose: &str, name: &str, bytes: Vec<u8>) -> Vec<E
             Vec::new()
         };
         let asset = store_blob(core, name, &bytes)?;
-        let kind = if asset.mime == "image/gif" { Kind::Gif }
-            else if asset.mime.starts_with("video/") { Kind::Video } else { Kind::Image };
+        let kind = asset.kind();
         let existing_dup = crate::dedup::find_existing_match(
             core,
             &asset.id,
@@ -2921,15 +3099,17 @@ fn export_contents(core: &Core, board: &Board, board_id: Option<&str>) -> Vec<Ef
                     warnings.push(format!("{}: missing local blob", if node.name.is_empty() { asset_id } else { &node.name }));
                     continue;
                 };
-                let (mime, nat_w, nat_h) = sniff_mime_and_dims(&bytes);
-                let ext = match mime.as_str() {
-                    "image/jpeg" => "jpg",
-                    "image/webp" => "webp",
-                    "image/gif" => "gif",
-                    "image/bmp" => "bmp",
-                    _ => "png",
-                }
-                .to_string();
+                // PureRef 2.x gets the original file whenever Qt/PureRef loads its format; SVG,
+                // QOI and other formats become an upright PNG raster (a simplification).
+                let Some((bytes, ext, rasterized)) = pur_payload(bytes) else {
+                    *dropped_counts.entry("unsupported image").or_default() += 1;
+                    warnings.push(format!("{}: format could not be encoded for PureRef", if node.name.is_empty() { asset_id } else { &node.name }));
+                    continue;
+                };
+                simplified |= rasterized;
+                // Upright natural size: PureRef 2.x reads with auto-transform.
+                let (_, nat_w, nat_h) = sniff_mime_and_dims(&bytes);
+                let ext = ext.to_string();
                 let crop = node.crop.map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32]);
                 let cw = node.crop.map(|c| c[2]).unwrap_or(1.0).max(1e-6);
                 let ch = node.crop.map(|c| c[3]).unwrap_or(1.0).max(1e-6);
@@ -2962,8 +3142,11 @@ fn export_contents(core: &Core, board: &Board, board_id: Option<&str>) -> Vec<Ef
                     playback_speed: 1.0,
                     smooth: !node.nearest,
                 };
-                if pur_stream::can_encode(&candidate) {
-                    if node.kind == Kind::Gif {
+                // PureRef 2.x embeds the payload as is; the 1.x stream must re-encode it as a
+                // PNG still (animation lost).
+                let encodable = cfg!(not(target_arch = "wasm32")) || pur_stream::can_encode(&candidate);
+                if encodable {
+                    if cfg!(target_arch = "wasm32") && node.kind == Kind::Gif {
                         simplified = true;
                     }
                     images.push(candidate);
@@ -3171,7 +3354,8 @@ fn export_contents(core: &Core, board: &Board, board_id: Option<&str>) -> Vec<Ef
                 .and_then(|g| g.parent.as_deref())
                 .and_then(|p| index_of.get(p).copied());
             let members = direct_members.remove(gid).unwrap_or_default();
-            ref_pur::PurGroupSpec { name, parent, members }
+            let background = meta.and_then(|g| g.fill.as_deref()).and_then(parse_hex_rgba);
+            ref_pur::PurGroupSpec { name, parent, members, background }
         })
         .collect();
 
@@ -3206,6 +3390,40 @@ fn export_contents(core: &Core, board: &Board, board_id: Option<&str>) -> Vec<Ef
     Ok(effects)
     })();
     result.unwrap_or_else(|e| vec![Effect::Error(e.to_string())])
+}
+
+/// The payload a `.pur` export embeds for one original, its extension, and whether it was
+/// rasterized. PureRef 2.x (native) embeds every format Qt/PureRef loads unchanged; other
+/// images (SVG, QOI, …) become an upright PNG. The 1.x stream (wasm) re-encodes to PNG itself.
+#[cfg(feature = "cpu-export")]
+fn pur_payload(bytes: Vec<u8>) -> Option<(Vec<u8>, &'static str, bool)> {
+    let mime = ref_pur::probe::probe(&bytes)?.mime;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(format) = ref_pur::probe::pureref_format(mime) {
+            let ext = if format == "JPG" { "jpg" } else { mime.trim_start_matches("image/") };
+            return Some((bytes, ext, false));
+        }
+        let img: image::DynamicImage = if mime == "image/svg+xml" {
+            ref_pur::decode::svg_rgba(&bytes, 16384).ok()?.into()
+        } else {
+            ref_pur::probe::decode_upright(&bytes).ok()?
+        };
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+        Some((png, "png", true))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let ext = match mime {
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            "image/bmp" => "bmp",
+            _ => "png",
+        };
+        Some((bytes, ext, false))
+    }
 }
 
 /// Write a PureRef 2.1 file with groups where SQLite is available, else PureRef 1.x.
@@ -3246,7 +3464,7 @@ fn parse_hex_rgba(s: &str) -> Option<[u8; 4]> {
 
 // PureRef's 1.x QDataStream writer operates entirely in memory on every target.
 // Ported from ref-pur/src/v1.rs; its public writer currently requires a native file path.
-// Native builds only use `can_encode`; the writer is the web fallback.
+// The writer and `can_encode` are the web (PureRef 1.x) fallback.
 #[cfg(feature = "cpu-export")]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod pur_stream {
@@ -3278,9 +3496,6 @@ impl Placement {
             crop,
         }
     }
-}
-fn u32_at(bytes: &[u8], offset: usize) -> Result<u32> {
-    Ok(u32::from_be_bytes(bytes.get(offset..offset + 4).context("Truncated image")?.try_into()?))
 }
 fn put_qstring(out: &mut Vec<u8>, s: &str) {
     let units: Vec<u16> = s.encode_utf16().collect();
@@ -3316,14 +3531,18 @@ pub(super) fn can_encode(i: &PurImage) -> bool {
 }
 
 /// PNG bytes for an image (re-encoded when not PNG or when grayscale is baked).
-fn png_for(i: &PurImage) -> Result<(Vec<u8>, u32, u32)> {
-    let is_png = i.bytes.starts_with(b"\x89PNG\r\n\x1a\n");
-    if is_png && !i.grayscale {
-        let (w, h) = (u32_at(&i.bytes, 16)?, u32_at(&i.bytes, 20)?);
-        return Ok((i.bytes.clone(), w, h));
+pub(super) fn png_for(i: &PurImage) -> Result<(Vec<u8>, u32, u32)> {
+    // An upright PNG goes as is; one with an `eXIf` turn is re-encoded upright, since 1.x
+    // ignores EXIF and would show it sideways.
+    if !i.grayscale
+        && let Some(p) = ref_pur::probe::probe(&i.bytes)
+        && p.mime == "image/png"
+        && p.orientation == 1
+    {
+        return Ok((i.bytes.clone(), p.width, p.height));
     }
     let mut img =
-        image::load_from_memory(&i.bytes).with_context(|| format!("decode {}", i.name))?;
+        ref_pur::probe::decode_upright(&i.bytes).with_context(|| format!("decode {}", i.name))?;
     if i.grayscale {
         img = image::DynamicImage::ImageLumaA8(img.to_luma_alpha8());
     }
@@ -3591,6 +3810,8 @@ pub fn prepare_board_import<F>(
 where
     F: FnMut(BoardImportStep) -> bool,
 {
+    // A page import's scratch folder is not a board id; its document only needs a valid one.
+    let board_id = board_id.strip_prefix(PAGE_IMPORT_PREFIX).unwrap_or(board_id);
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     ensure!(matches!(ext.as_str(), "pur" | "mir"), "{}", tr("Choose a PureRef or MiRef board."));
     ensure!(bytes.len() as u64 <= MAX_FILE_BYTES, "{}", tr("This file is too large to import (max 2 GB)."));
@@ -3683,7 +3904,7 @@ where
             Asset {
                 id: hash.clone(),
                 name: media.name,
-                mime,
+                mime: mime.clone(),
                 size: data.len() as u64,
                 width: media.width,
                 height: media.height,
@@ -3691,6 +3912,7 @@ where
                 poster: None,
                 storage: "native".into(),
                 dhash,
+                animated: media.animated || is_animated(&mime, &data),
             },
         );
         blobs.insert(hash, data);
@@ -3917,6 +4139,7 @@ where
             Asset {
                 id: hash.clone(),
                 name: hash.clone(),
+                animated: is_animated(&mime, &data),
                 mime,
                 size: data.len() as u64,
                 width,
@@ -4463,6 +4686,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_new_text_is_autosaved_and_reopens_with_latest_typing_before_text_end() {
+        let (mut core, store, now) = setup();
+        successful(create(&mut core, "Autosave", ""));
+        let board_id = core.board_id().unwrap().to_owned();
+        let state = core.ui_state(false, false);
+        let effects = core.dispatch(Event::Run(Action::NewText), &state);
+        let id = effects.into_iter().find_map(|effect| match effect {
+            Effect::BeginEdit(id) => Some(id),
+            _ => None,
+        }).unwrap();
+        core.dispatch(Event::TextStart, &state);
+        let state = core.ui_state(false, true);
+        successful(core.dispatch(Event::Text(id.clone(), "H".into()), &state));
+        successful(core.dispatch(Event::Text(id.clone(), "Hi from a live editor".into()), &state));
+        now.set(now.get() + 1000);
+        successful(core.dispatch(Event::Tick, &state));
+        assert!(core.editing_text);
+
+        let snapshot = store.read(&format!("boards/{board_id}/doc.loro")).unwrap();
+        let reopened = Board::from_snapshot(&snapshot, core.seed).unwrap();
+        assert_eq!(reopened.committed(&id).unwrap().text, "Hi from a live editor");
+    }
+
+    #[test]
+    fn a_failed_text_fill_write_is_reported_and_retried_on_save() {
+        let (mut core, store, now) = setup();
+        successful(create(&mut core, "Text fill", ""));
+        let id = core.board_id().unwrap().to_owned();
+        let state = core.ui_state(false, false);
+        successful(core.dispatch(Event::Run(Action::Tool(crate::Tool::Text)), &state));
+        let fill = |color: &str| Event::Edit(vec![], crate::edit::Edit::BoxFill(color.into()));
+        successful(core.dispatch(fill("#112233"), &state));
+
+        store.fail.set(true);
+        let effects = core.dispatch(fill("#224466"), &state);
+        assert!(effects.iter().any(|effect| matches!(effect, Effect::Error(error) if error.contains("Disk full"))));
+        assert_eq!(core.board_text_fill.as_deref(), Some("#224466"));
+        assert_eq!(load_board_text_fill(&core, &id).as_deref(), Some("#112233"));
+        assert!(needs_save(&core));
+
+        // A picker preview can change the display while the committed fill is queued.
+        core.set_board_text_fill("#336699", false).unwrap();
+        store.fail.set(false);
+        now.set(now.get() + 1000);
+        successful(core.dispatch(Event::Tick, &state));
+        assert!(!needs_save(&core));
+        successful(open(&mut core, &id));
+        assert_eq!(core.board_text_fill.as_deref(), Some("#224466"));
+    }
+
+    #[test]
     fn deleting_the_open_board_releases_its_downloads_and_decoders() {
         let (mut core, _, _) = setup();
         successful(create(&mut core, "Doomed", ""));
@@ -4719,6 +4993,13 @@ pub(crate) mod tests {
             cursor.into_inner()
         };
         successful(file(&mut core, "add-media", "dot.png", png.clone()));
+        let mut member = core.board().unwrap().items()[0].clone();
+        member.group = Some("g".into());
+        let group = ref_editor::Group { fill: Some("#20304080".into()), ..Default::default() };
+        successful(core.commit_board(Command::PutBundle {
+            items: vec![member],
+            groups: BTreeMap::from([("g".into(), group.clone())]),
+        }));
         successful(save(&mut core));
         // Inject a corrupt board folder directly in store and invalidate cache.
         store.inner.write("boards/bad-board/board.json", br#"{"title":"Broken Board"}"#).unwrap();
@@ -4752,6 +5033,10 @@ pub(crate) mod tests {
         let copy_summary = list(&core).into_iter().find(|b| b.id != main_id).unwrap();
         assert_eq!(copy_summary.title, "Main copy");
         assert_eq!(copy_summary.item_count, 1);
+        let copy = core.store.read(&format!("boards/{}/doc.loro", copy_summary.id)).unwrap();
+        let copied_view = Editor::from_snapshot(&copy).unwrap().view().unwrap();
+        assert_eq!(copied_view.items[0].group.as_deref(), Some("g"));
+        assert_eq!(copied_view.groups["g"], group);
     }
 
     #[test]
@@ -4771,6 +5056,95 @@ pub(crate) mod tests {
         assert_eq!(recents(&core).len(), 1);
         assert_eq!(json(&core, "studio-sync.json")["boards"]["keep"]["lan"], true);
         assert_eq!(json(&core, "studio-sync.json")["displayName"], "Ada");
+    }
+
+    #[test]
+    fn open_most_recent_reopens_the_newest_other_board() {
+        let (mut core, _, now) = setup();
+        assert_eq!(
+            open_most_recent(&mut core),
+            vec![Effect::Notice("No recent boards".into()), Effect::View],
+            "an empty library reports that there is nothing to reopen"
+        );
+        successful(create(&mut core, "First", ""));
+        let first = core.board_id().unwrap().to_owned();
+        now.set(now.get() + 1000);
+        successful(create(&mut core, "Second", ""));
+        let second = core.board_id().unwrap().to_owned();
+        // A tabbed host gets an open intent for the older board instead of a silent mutation.
+        let effects = open_most_recent(&mut core);
+        assert!(
+            matches!(effects.as_slice(), [Effect::OpenIntent(intent)]
+                if intent.disposition == crate::OpenDisposition::Default
+                    && intent.source == crate::OpenSource::Board(first.clone())),
+            "{effects:?}"
+        );
+        assert_eq!(core.board_id().unwrap(), second, "the open board is untouched until the host routes the intent");
+        // A single-window core opens it directly.
+        core.set_capabilities(crate::Capabilities { tabs: false, ..crate::Capabilities::all() });
+        successful(open_most_recent(&mut core));
+        assert_eq!(core.board_id().unwrap(), first);
+    }
+
+    #[test]
+    fn open_scene_location_reveals_the_open_board_only() {
+        let (mut core, _, _) = setup();
+        assert_eq!(
+            open_scene_location(&core),
+            vec![Effect::Notice("Open a board first to show its location.".into()), Effect::View],
+            "Home has no scene folder to reveal"
+        );
+        successful(create(&mut core, "Location", ""));
+        let id = core.board_id().unwrap().to_owned();
+        assert_eq!(open_scene_location(&core), vec![Effect::RevealBoard(id)]);
+        // A shell without a folder picker (web) reports instead of revealing a path it cannot open.
+        core.set_capabilities(crate::Capabilities { folder_picker: false, ..crate::Capabilities::all() });
+        assert_eq!(
+            open_scene_location(&core),
+            vec![Effect::Notice("Open a board first to show its location.".into()), Effect::View]
+        );
+    }
+
+    #[test]
+    fn relink_repairs_a_missing_blob_and_repoints_the_items() {
+        let (mut core, store, _) = setup();
+        successful(create(&mut core, "Relink", ""));
+        let original = png_4x4(200, 10, 10);
+        successful(file(&mut core, "add-media", "shot.png", original.clone()));
+        let item_id = core.selection[0].clone();
+        let old = core.board().unwrap().get(&item_id).unwrap().asset.clone().unwrap();
+        assert!(missing_media(&core).is_empty(), "a stored blob is not missing");
+        assert_eq!(
+            relink_missing(&mut core),
+            vec![Effect::Notice("No missing media files.".into()), Effect::View]
+        );
+
+        // A partial sync leaves the item pointing at a blob this device no longer holds.
+        store.remove(&blob_path(core.board_id.as_deref(), &old).unwrap()).unwrap();
+        let missing = missing_media(&core);
+        assert_eq!(missing.len(), 1);
+        assert_eq!((missing[0].hash.as_str(), missing[0].name.as_str()), (old.as_str(), "shot.png"));
+        assert_eq!(missing[0].items, vec![item_id.clone()]);
+        let pick = relink_missing(&mut core);
+        assert!(
+            matches!(pick.as_slice(), [Effect::PickFile { purpose, .. }] if *purpose == format!("relink:{old}")),
+            "{pick:?}"
+        );
+
+        // The picked file is a different image: the item is repointed in one undo step and the old asset leaves the catalog.
+        let replacement = png_4x4(10, 200, 10);
+        let effects = file(&mut core, &format!("relink:{old}"), "shot.png", replacement.clone());
+        assert!(effects.iter().any(|e| matches!(e, Effect::Notice(m) if m == "Relinked 1 media file.")), "{effects:?}");
+        let new = core.board().unwrap().get(&item_id).unwrap().asset.clone().unwrap();
+        assert_ne!(new, old);
+        assert_eq!(blob(&core, &new).unwrap(), replacement);
+        assert!(missing_media(&core).is_empty());
+        assert!(!core.library.assets.contains_key(&old), "the orphaned asset leaves the catalog");
+        assert_eq!(core.library.assets.get(&new).map(|a| a.name.as_str()), Some("shot.png"), "the original file name stays");
+
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Run(Action::Undo), &state);
+        assert_eq!(core.board().unwrap().get(&item_id).unwrap().asset.as_deref(), Some(old.as_str()));
     }
 
     #[test]
@@ -4811,28 +5185,49 @@ pub(crate) mod tests {
         let mut a = item("note-a", Kind::Note, 0., 0.);
         let mut b = item("note-b", Kind::Note, 300., 0.);
         let mut c = item("note-c", Kind::Note, 600., 0.);
+        let mut d = item("note-d", Kind::Note, 900., 0.);
         a.group = Some("g-sub".into());
         b.group = Some("g-sub".into());
         c.group = Some("g-root".into());
+        d.group = Some("g-clear".into());
         a.text = "a".into();
         b.text = "b".into();
         c.text = "c".into();
-        let mut groups = BTreeMap::new();
-        groups.insert("g-root".into(), ref_editor::Group { name: "Overview".into(), parent: None });
-        groups.insert("g-sub".into(), ref_editor::Group { name: "Header".into(), parent: Some("g-root".into()) });
-        successful(core.commit_board(Command::Put { items: vec![a, b, c] }));
+        d.text = "d".into();
+        let cases = [
+            ("g-root", "Overview", None, "#203040", Some([32, 48, 64, 255]), Some("#203040")),
+            ("g-sub", "Header", Some("g-root"), "#ff801080", Some([255, 128, 16, 128]), Some("#ff801080")),
+            ("g-clear", "Cleared", None, "#ff000000", None, None),
+        ];
+        successful(core.commit_board(Command::Put { items: vec![a, b, c, d] }));
+        successful(core.commit_board(Command::PutGroups {
+            groups: BTreeMap::from([("g-clear".into(), ref_editor::Group {
+                fill: Some("#ff0000".into()), ..Default::default()
+            })]),
+        }));
+        let groups = cases.iter().map(|&(id, name, parent, fill, _, _)| (id.into(), ref_editor::Group {
+            name: name.into(), parent: parent.map(str::to_owned), fill: Some(fill.into()),
+        })).collect();
         successful(core.commit_board(Command::PutGroups { groups }));
+        assert_eq!(core.board().unwrap().groups()["g-clear"].fill, None);
 
         let bytes = export_pur(&mut core)
             .into_iter()
             .find_map(|e| match e { Effect::SaveFile { bytes, .. } => Some(bytes), _ => None })
             .expect("expected .pur SaveFile");
         let parsed = ref_pur::read_bytes(&bytes).unwrap();
-        assert_eq!(parsed.groups.len(), 2);
+        assert_eq!(parsed.groups.len(), cases.len());
         let root = parsed.groups.iter().find(|g| g.name == "Overview").unwrap();
         let sub = parsed.groups.iter().find(|g| g.name == "Header").unwrap();
         assert_eq!(parsed.scene[&root.source_id.unwrap()].parent_id, -1);
         assert_eq!(parsed.scene[&sub.source_id.unwrap()].parent_id, root.source_id.unwrap());
+        let imported = ref_import::pur(&bytes).unwrap();
+        for (_, name, _, _, rgba, fill) in cases {
+            let exported = parsed.groups.iter().find(|g| g.name == name).unwrap();
+            assert_eq!(exported.background, rgba, "{name}");
+            let group = imported.groups.values().find(|g| g.name == name).unwrap();
+            assert_eq!(group.fill.as_deref(), fill, "{name}");
+        }
     }
 
     #[test]
@@ -5926,5 +6321,149 @@ pub(crate) mod tests {
             &String::from_utf8(store.read("settings.json").unwrap()).unwrap(),
         );
         assert_eq!(settings.get("libraryFolder"), Some(&crate::settings::Value::Text("/new".into())));
+    }
+
+    fn encode(img: image::DynamicImage, format: image::ImageFormat) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, format).unwrap();
+        out.into_inner()
+    }
+
+    /// TIFF-style EXIF block (big-endian) with one Orientation tag.
+    fn exif_orientation(o: u8) -> Vec<u8> {
+        let mut tiff = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0".to_vec();
+        tiff.extend([o, 0, 0, 0, 0, 0, 0]);
+        tiff
+    }
+
+    /// 120 × 80 encoded JPEG with EXIF orientation 6: a portrait 80 × 120 photo.
+    pub(crate) fn portrait_jpeg() -> Vec<u8> {
+        let rgb = image::RgbImage::from_fn(120, 80, |x, _| image::Rgb([(x * 2) as u8, 40, 200]));
+        let jpeg = encode(rgb.into(), image::ImageFormat::Jpeg);
+        let exif = [&b"Exif\0\0"[..], &exif_orientation(6)].concat();
+        let mut app1 = vec![0xff, 0xe1];
+        app1.extend(((exif.len() + 2) as u16).to_be_bytes());
+        app1.extend_from_slice(&exif);
+        [&jpeg[..2], &app1, &jpeg[2..]].concat()
+    }
+
+    /// A PNG chunk with its CRC-32.
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut crc = !0u32;
+        for &b in kind.iter().chain(data) {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+        [&(data.len() as u32).to_be_bytes()[..], kind, data, &(!crc).to_be_bytes()].concat()
+    }
+
+    /// Two-frame 6 × 4 animated WebP: `VP8X` (animation) + `ANIM` + two `ANMF` lossless frames.
+    fn animated_webp() -> Vec<u8> {
+        let still = encode(
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(6, 4, image::Rgba([200, 30, 30, 255]))),
+            image::ImageFormat::WebP,
+        );
+        let vp8l = &still[12..]; // the `VP8L` chunk of `RIFF....WEBP`
+        let u24 = |v: u32| v.to_le_bytes()[..3].to_vec();
+        let chunk = |kind: &[u8; 4], data: &[u8]| {
+            let mut c = [&kind[..], &(data.len() as u32).to_le_bytes()].concat();
+            c.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                c.push(0);
+            }
+            c
+        };
+        let frame = [u24(0), u24(0), u24(5), u24(3), u24(100), vec![0], vp8l.to_vec()].concat();
+        let body = [
+            b"WEBP".to_vec(),
+            chunk(b"VP8X", &[vec![0x12, 0, 0, 0], u24(5), u24(3)].concat()),
+            chunk(b"ANIM", &[0, 0, 0, 0, 0, 0]),
+            chunk(b"ANMF", &frame),
+            chunk(b"ANMF", &frame),
+        ]
+        .concat();
+        [&b"RIFF"[..], &(body.len() as u32).to_le_bytes(), &body].concat()
+    }
+
+    #[test]
+    fn pur_v2_round_trip_keeps_originals_upright_size_placement_and_animation() {
+        let (mut core, _, _) = setup();
+        core.set_capabilities(crate::Capabilities::all());
+        core.dispatch(Event::Viewport([0., 0., 1280., 800.]), &Default::default());
+        successful(create(&mut core, "Fidelity", ""));
+        let rgba = |w, h| image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba([9, 99, 199, 128])));
+        let files: [(&str, Vec<u8>); 5] = [
+            ("photo.jpg", portrait_jpeg()),
+            ("scan.tiff", encode(rgba(30, 10), image::ImageFormat::Tiff)),
+            ("pixel.qoi", encode(rgba(6, 4), image::ImageFormat::Qoi)),
+            (
+                "logo-vector", // an `.svg` name here would trip `icons_referenced_exist`
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 30"><rect width="40" height="30" fill="#0a0"/></svg>"##.to_vec(),
+            ),
+            ("spin.webp", animated_webp()),
+        ];
+        for (name, bytes) in &files {
+            let fx = core.dispatch(
+                Event::File { purpose: "add-media".into(), name: (*name).into(), bytes: bytes.clone() },
+                &core.ui_state(false, false),
+            );
+            assert!(!fx.iter().any(|e| matches!(e, Effect::Error(_))), "{name}: {fx:?}");
+        }
+        let placed: Vec<_> = core.board().unwrap().items().into_iter().cloned().collect();
+        assert_eq!(placed.len(), 5);
+        let photo = placed.iter().find(|n| n.name == "photo.jpg").unwrap();
+        assert!(photo.height > photo.width, "portrait placed upright: {}x{}", photo.width, photo.height);
+        // An animated WebP keeps its MIME and plays like a GIF.
+        let spin = placed.iter().find(|n| n.name == "spin.webp").unwrap();
+        assert_eq!(spin.kind, Kind::Gif);
+        let spin_asset = &core.library.assets[spin.asset.as_ref().unwrap()];
+        assert_eq!((spin_asset.mime.as_str(), spin_asset.animated), ("image/webp", true));
+
+        let fx = export_pur(&mut core);
+        let bytes = fx.iter().find_map(|e| match e { Effect::SaveFile { bytes, .. } => Some(bytes.clone()), _ => None }).expect("pur");
+        assert!(fx.iter().any(|e| matches!(e, Effect::Notice(m) if m.contains("simplified"))), "{fx:?}");
+        let back = ref_import::pur(&bytes).unwrap();
+        for (name, original) in &files {
+            let item = back.items.iter().find(|n| n.name == *name).unwrap_or_else(|| panic!("{name} missing"));
+            let src = placed.iter().find(|n| n.name == *name).unwrap();
+            assert!((item.width - src.width).abs() < 0.01 && (item.height - src.height).abs() < 0.01, "{name} placement");
+            let blob = &back.blobs[item.asset.as_ref().unwrap()];
+            let media = back.media.iter().find(|m| Some(&m.key) == item.asset.as_ref()).unwrap();
+            match *name {
+                "photo.jpg" | "scan.tiff" | "spin.webp" => {
+                    assert_eq!(blake3::hash(blob), blake3::hash(original), "{name} original bytes");
+                    let size = match *name { "photo.jpg" => (80., 120.), "scan.tiff" => (30., 10.), _ => (6., 4.) };
+                    assert_eq!((media.width, media.height), size, "{name} upright natural size");
+                    assert_eq!(item.kind == Kind::Gif, *name == "spin.webp", "{name} kind");
+                }
+                _ => {
+                    assert_eq!(media.mime, "image/png", "{name} rasterized");
+                    let size = if *name == "pixel.qoi" { (6., 4.) } else { (40., 30.) };
+                    assert_eq!((media.width, media.height), size, "{name} raster size");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pur_v1_png_with_exif_turn_is_reencoded_upright() {
+        let png = encode(
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255]))),
+            image::ImageFormat::Png,
+        );
+        let idat = png.windows(4).position(|w| w == b"IDAT").unwrap() - 4;
+        let turned = [&png[..idat], &png_chunk(b"eXIf", &exif_orientation(6)), &png[idat..]].concat();
+        let image = |bytes: Vec<u8>| PurImage {
+            source_id: None, bytes, ext: "png".into(), name: "p.png".into(), x: 0., y: 0., scale_x: 1., scale_y: 1.,
+            rotation: 0., crop: None, z: 0., grayscale: false, placed: true, source: String::new(),
+            origin: String::new(), source_path: String::new(), opacity: 1., locked: false, comment: None,
+            playback_state: 0, playback_frame: 0, playback_speed: 1., smooth: true,
+        };
+        let (out, w, h) = pur_stream::png_for(&image(png.clone())).unwrap();
+        assert_eq!((out == png, w, h), (true, 3, 2), "an upright PNG goes as is");
+        let (out, w, h) = pur_stream::png_for(&image(turned.clone())).unwrap();
+        assert_eq!((out == turned, w, h), (false, 2, 3), "an eXIf turn is baked in for 1.x");
     }
 }

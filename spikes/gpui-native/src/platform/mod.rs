@@ -13,6 +13,8 @@ mod linux;
 /// Platform-neutral single-instance handoff (wire format, queue, retry); Windows and macOS add the
 /// IPC glue.
 pub(crate) mod activation;
+/// Platform-neutral Windows `CF_DIB`/`CF_DIBV5` -> lossless PNG decoder (unit-tested on all OSes).
+pub(crate) mod dib;
 
 #[cfg(target_os = "macos")]
 use macos as imp;
@@ -39,6 +41,27 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+
+/// Whether the OS asks for reduced motion (view animations then jump).
+#[cfg(target_os = "macos")]
+pub fn reduced_motion() -> bool {
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+    unsafe {
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        if workspace.is_null() {
+            return false;
+        }
+        let on: Bool = msg_send![workspace, accessibilityDisplayShouldReduceMotion];
+        on.as_bool()
+    }
+}
+
+/// Whether the OS asks for reduced motion (not read on this platform yet).
+#[cfg(not(target_os = "macos"))]
+pub fn reduced_motion() -> bool {
+    false
+}
 
 /// Return the OS preferred interface locales in priority order (e.g. `["vi-VN", "en-US"]`).
 pub fn system_locales() -> Vec<String> {
@@ -350,6 +373,7 @@ pub(crate) struct SyncItem {
     pub(crate) urls: Vec<String>,
     pub(crate) html: Vec<String>,
     pub(crate) text: Option<String>,
+    pub(crate) pureref_binary: Option<Vec<u8>>,
 }
 
 impl SyncSnapshot {
@@ -400,6 +424,7 @@ impl SyncSnapshot {
                 && item.urls.is_empty()
                 && item.html.is_empty()
                 && item.text.as_deref().is_none_or(|t| t.is_empty())
+                && item.pureref_binary.is_none()
         })
     }
 
@@ -415,6 +440,7 @@ impl SyncSnapshot {
                 urls: item.urls,
                 html: item.html,
                 text: item.text,
+                pureref_binary: item.pureref_binary,
             })
             .collect();
         DropPayload { items, errors: Vec::new(), at, from_paste }
@@ -463,6 +489,7 @@ impl SyncSnapshot {
                     urls: item.urls,
                     html: item.html,
                     text: item.text,
+                    pureref_binary: item.pureref_binary,
                 }
             })
             .collect();
@@ -521,6 +548,25 @@ fn read_disk_file(path: &Path, multi: bool) -> Result<Option<DropFile>, String> 
         return Err(trf("This file is too large to import (max {mb} MB).", &[("mb", &mb)]));
     }
     Ok(Some(DropFile { name, bytes }))
+}
+
+/// Largest raw image read from a clipboard that also holds a PureRef payload (the composite the
+/// fallback crops from); checked before any byte is copied.
+pub(crate) const MAX_PUREREF_COMPANION_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Byte cap for a clipboard item's raw image: bounded next to a PureRef payload, otherwise the
+/// ordinary media limit applies later in core.
+pub(crate) fn clipboard_image_cap(has_pureref: bool) -> usize {
+    if has_pureref { MAX_PUREREF_COMPANION_IMAGE_BYTES } else { usize::MAX }
+}
+
+/// Read at most `max` bytes from `reader`; `None` when it holds more (or the read fails).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn read_bounded(reader: impl std::io::Read, max: usize) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    reader.take(max as u64 + 1).read_to_end(&mut out).ok()?;
+    (out.len() <= max).then_some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -729,6 +775,14 @@ pub fn sync_canvas_bounds(window: &Window) {
     imp::sync_canvas_bounds(window);
 }
 
+/// Round the OS window corners (Windows 11 DWM; macOS windows already carry the system radius).
+pub fn set_window_corners(window: &Window) {
+    #[cfg(target_os = "windows")]
+    imp::set_window_corners(window);
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
+}
+
 /// Show or hide the native window chrome buttons (overlay, focus, and slideshow hide them).
 pub fn set_window_buttons(window: &Window, hidden: bool) {
     imp::set_window_buttons(window, hidden);
@@ -740,6 +794,60 @@ pub fn set_window_buttons(window: &Window, hidden: bool) {
 /// asks this to keep the canvas textures instead of releasing them behind a long minimize.
 pub fn window_minimized(window: &Window) -> bool {
     imp::window_minimized(window)
+}
+
+/// Whether the window is currently maximized (zoomed on macOS, maximized on Windows/Linux).
+pub fn window_is_maximized(window: &Window) -> bool {
+    imp::window_is_maximized(window)
+}
+
+/// Toggle the window between maximized and restored bounds (no-op while the window is locked).
+pub fn toggle_maximize_window(window: &Window, cx: &mut gpui_kit::App) {
+    if window_locked(window) {
+        return;
+    }
+    imp::toggle_maximize_window(window, cx);
+}
+
+thread_local! {
+    /// Windows whose geometry is locked (`Lock window`), for every platform's move/zoom paths.
+    static LOCKED_WINDOWS: std::cell::RefCell<std::collections::HashSet<gpui_kit::WindowId>> =
+        std::cell::RefCell::default();
+}
+
+/// Lock or unlock native window movement and border resizing for `window`.
+pub fn set_window_locked(window: &Window, locked: bool) {
+    let id = window.window_handle().window_id();
+    LOCKED_WINDOWS.with(|set| {
+        let mut set = set.borrow_mut();
+        if locked { set.insert(id) } else { set.remove(&id) }
+    });
+    imp::set_window_locked(window, locked);
+}
+
+/// Whether `window`'s geometry is locked: titlebar drags, double-click zoom, maximize and
+/// resize-to-selection must leave it alone (Linux has no native lock, so this is its only guard).
+pub fn window_locked(window: &Window) -> bool {
+    let id = window.window_handle().window_id();
+    LOCKED_WINDOWS.with(|set| set.borrow().contains(&id))
+}
+
+/// Visible work area (`[x, y, width, height]` in global top-left logical points) of the display
+/// currently hosting `window`.
+pub fn window_work_area(window: &Window, cx: &gpui_kit::App) -> Option<[f32; 4]> {
+    imp::window_work_area(window, cx)
+}
+
+/// macOS: the mouse position in global top-left logical coordinates (the space of [`query_window_bounds`]).
+#[cfg(target_os = "macos")]
+pub fn mouse_screen_location() -> Option<[f32; 2]> {
+    imp::mouse_screen_location()
+}
+
+/// Move and resize `window` to global top-left logical rectangle `[x, y, width, height]`.
+/// Deferred outside the active `Window` borrow so OS resize callbacks never re-enter GPUI.
+pub fn set_window_frame(window: &Window, rect: [f32; 4], cx: &mut gpui_kit::App) {
+    imp::set_window_frame(window, rect, cx);
 }
 
 /// Logical window-space rectangle (`[x, y, width, height]`, top-left origin in points/DIPs).
@@ -769,9 +877,20 @@ pub fn should_pass_through(click_through: bool, rects: &[InteractiveRect], px: f
     click_through && !rects.iter().any(|r| r.contains(px, py))
 }
 
-/// Apply core window flags: always-on-top, transparency, click-through, shadow, and opacity.
-pub fn set_window_flags(window: &Window, on_top: bool, transparent: bool, click_through: bool, opacity: f64) {
-    imp::set_window_flags(window, on_top, transparent, click_through, opacity);
+/// Apply core window flags: stacking level, transparency, click-through, shadow, and opacity.
+pub fn set_window_flags(
+    window: &Window,
+    level: ref_core::modes::WindowLevel,
+    transparent: bool,
+    click_through: bool,
+    opacity: f64,
+) {
+    imp::set_window_flags(window, level, transparent, click_through, opacity);
+}
+
+/// List running applications or top-level windows for "Always on top of…" (empty on Linux).
+pub fn list_app_windows() -> Vec<ref_core::modes::AppWindow> {
+    imp::list_app_windows()
 }
 
 /// Update the interactive overlay control rects (logical window coordinates) that stay clickable
@@ -843,18 +962,49 @@ pub fn read_clipboard() -> SyncSnapshot {
     imp::read_clipboard()
 }
 
+/// Bumped by every clipboard write MiRef makes: a slow rendition only lands when nothing newer was copied.
+static CLIPBOARD_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_clipboard_write() {
+    CLIPBOARD_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Identifies the clipboard's current contents: MiRef's own write count plus the system's change counter
+/// (another app copied) where the platform has one. Equal stamps mean the clipboard still holds that write.
+pub fn clipboard_stamp() -> (u64, u64) {
+    (CLIPBOARD_WRITES.load(std::sync::atomic::Ordering::Relaxed), imp::clipboard_change_count())
+}
+
+/// Upright PNG rendition of a non-PNG image for apps that only paste bitmaps, bounded by
+/// `ref_core::export::MAX_COMPAT_PIXELS` before any decode. The platform decoder (ImageIO on macOS) covers
+/// what Rust cannot decode (HEIC). Run it off the UI thread.
+pub fn compat_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    // The header's upright size: an unreadable header is never decoded (no cap could hold).
+    let (_, w, h) = ref_core::library::probe_media(bytes)?;
+    if !(w > 0.0 && h > 0.0) || w * h > ref_core::export::MAX_COMPAT_PIXELS as f64 {
+        return None;
+    }
+    ref_core::export::compat_png(bytes).or_else(|| imp::native_compat_png(bytes, w.max(h).ceil() as u32))
+}
+
 /// Copy plain text to the system clipboard.
 pub fn write_clipboard_text(text: String, cx: &mut Context<crate::Studio>) {
+    note_clipboard_write();
     imp::write_clipboard_text(text, cx);
 }
 
-/// Put a PNG image on the system clipboard.
-pub fn write_clipboard_png(png: Vec<u8>, cx: &mut Context<crate::Studio>) {
-    imp::write_clipboard_png(png, cx);
+/// Put one encoded image (`mime`) on the clipboard as ONE item: its exact flavor, a PNG/bitmap rendition next to
+/// non-PNG bytes (`compat`), and the MiRef payload when `text` is set (Linux keeps the text, as for rich copies).
+pub fn write_clipboard_image(
+    text: String, mime: String, bytes: Vec<u8>, compat: Option<Vec<u8>>, cx: &mut Context<crate::Studio>,
+) {
+    note_clipboard_write();
+    imp::write_clipboard_image(text, mime, bytes, compat, cx);
 }
 
 /// Put text and a PNG render on the clipboard as ONE item (macOS and Windows); Linux keeps the text.
 pub fn write_clipboard_rich(text: String, png: Option<Vec<u8>>, cx: &mut Context<crate::Studio>) {
+    note_clipboard_write();
     imp::write_clipboard_rich(text, png, cx);
 }
 
@@ -1301,6 +1451,40 @@ pub fn local_utc_offset_ms(now_secs: i64) -> i64 {
 mod tests {
     use super::{InteractiveRect, should_pass_through};
 
+    /// A `w` × `h` JPEG whose EXIF says to turn it (`orientation`).
+    fn jpeg_with_exif_orientation(w: u32, h: u32, orientation: u16) -> Vec<u8> {
+        let mut raw = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(w, h, image::Rgb([120, 160, 200])).write_to(&mut raw, image::ImageFormat::Jpeg).unwrap();
+        let jpeg = raw.into_inner();
+        let mut exif = b"Exif\0\0II".to_vec();
+        exif.extend_from_slice(&42u16.to_le_bytes());
+        exif.extend_from_slice(&8u32.to_le_bytes());
+        exif.extend_from_slice(&1u16.to_le_bytes());
+        exif.extend_from_slice(&0x0112u16.to_le_bytes());
+        exif.extend_from_slice(&3u16.to_le_bytes());
+        exif.extend_from_slice(&1u32.to_le_bytes());
+        exif.extend_from_slice(&orientation.to_le_bytes());
+        exif.extend_from_slice(&[0; 6]);
+        let mut out = jpeg[..2].to_vec();
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(&exif);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn compat_png_needs_a_readable_header_and_comes_out_upright() {
+        // No parsable size means no pixel cap could hold: never decoded.
+        let jpeg = jpeg_with_exif_orientation(4, 2, 6);
+        assert_eq!(super::compat_png(&jpeg[..jpeg.len().min(40)]), None);
+        let dims = |png: Vec<u8>| image::load_from_memory(&png).map(|i| (i.width(), i.height())).unwrap();
+        assert_eq!(super::compat_png(&jpeg).map(dims), Some((2, 4)));
+        // ImageIO (HEIC on macOS) bakes the orientation in too.
+        #[cfg(target_os = "macos")]
+        assert_eq!(super::imp::native_compat_png(&jpeg, 4).map(dims), Some((2, 4)));
+    }
+
     #[test]
     fn window_host_drop_hooks_remain_owned_until_the_last_guard_is_released() {
         let mut windows = super::HostDropWindows::default();
@@ -1422,5 +1606,21 @@ mod tests {
         assert_eq!(payload.items[0].local_files[0].bytes, b"png bytes");
         assert_eq!(payload.items[0].local_files[0].name, "Screenshot 1.png");
         std::fs::remove_dir_all(kept).unwrap();
+    }
+
+    #[test]
+    fn pureref_payload_never_triggers_a_local_file_read() {
+        // A path named inside the payload is not a file reference from the OS: it is never read.
+        let raw = include_bytes!("../../../../crates/ref-pur/tests/fixtures/pureref-clip.bin").to_vec();
+        let snapshot = super::SyncSnapshot {
+            items: vec![super::SyncItem { pureref_binary: Some(raw), ..Default::default() }],
+        };
+        assert!(!snapshot.is_empty());
+        assert!(!snapshot.has_local_paths());
+        assert_eq!(super::clipboard_image_cap(true), super::MAX_PUREREF_COMPANION_IMAGE_BYTES);
+
+        // Bounded reader keeps up to `max` and refuses more.
+        assert_eq!(super::read_bounded(&b"abcd"[..], 4).unwrap(), b"abcd");
+        assert!(super::read_bounded(&b"abcde"[..], 4).is_none());
     }
 }

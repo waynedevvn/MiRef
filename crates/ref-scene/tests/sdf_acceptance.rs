@@ -144,7 +144,16 @@ fn a1_note_styles_zoom_and_pan_do_not_rebuild() {
     // CPU-side check (runs even without a GPU): Scene::content_revision must not change on zoom/pan.
     let mut cpu_scene = ref_canvas::scene::Scene::default();
     cpu_scene.apply(ref_canvas::protocol::decode(&all).unwrap()).unwrap();
-    let initial_content_rev = cpu_scene.content_revision;
+    // A note's box follows the zoom (screen-constant corner radius), so its graphics are re-sent; text and
+    // images must never be.
+    let rich_revisions = |scene: &ref_canvas::scene::Scene| -> Vec<(u32, u64)> {
+        let mut v: Vec<_> = scene.nodes.iter()
+            .filter(|(_, e)| matches!(e.content, ref_canvas::protocol::Content::Text(_) | ref_canvas::protocol::Content::Image(_)))
+            .map(|(id, e)| (*id, e.revision)).collect();
+        v.sort();
+        v
+    };
+    let initial_rich = rich_revisions(&cpu_scene);
     let initial_struct_rev = cpu_scene.structure_revision;
 
     let mut gpu = Offscreen::new().ok();
@@ -162,6 +171,8 @@ fn a1_note_styles_zoom_and_pan_do_not_rebuild() {
     };
 
     let base_cam = core.camera();
+    let mut last_snapped = ref_core::group_fill::radius_zoom(base_cam.zoom);
+    let mut seen_rebuilds = initial_rebuilds;
     for step in 0..16 {
         let factor = if step < 8 {
             0.35 + (step as f64) * 0.45
@@ -179,8 +190,8 @@ fn a1_note_styles_zoom_and_pan_do_not_rebuild() {
         let view = builder.view(&core);
         cpu_scene.apply(ref_canvas::protocol::decode(&view).unwrap()).unwrap();
         assert_eq!(
-            cpu_scene.content_revision, initial_content_rev,
-            "note-styles zoom/pan step {step} bumped Scene::content_revision"
+            rich_revisions(&cpu_scene), initial_rich,
+            "note-styles zoom/pan step {step} re-sent text or image content"
         );
         assert_eq!(
             cpu_scene.structure_revision, initial_struct_rev,
@@ -190,11 +201,14 @@ fn a1_note_styles_zoom_and_pan_do_not_rebuild() {
             gpu.apply(&view).unwrap();
             gpu.step_media(&empty_board);
             let _ = gpu.render_frame().unwrap();
-            assert_eq!(
-                gpu.rebuilds(),
-                initial_rebuilds,
-                "note-styles zoom/pan step {step} triggered c.rebuild"
-            );
+            // A boxed note's corner radius follows the zoom in snapped steps, which rebuilds the geometry
+            // (never the glyph rasters, checked above); a pan or a zoom inside one step rebuilds nothing.
+            let snapped = ref_core::group_fill::radius_zoom(factor);
+            if snapped == last_snapped {
+                assert_eq!(gpu.rebuilds(), seen_rebuilds, "note-styles zoom/pan step {step} triggered c.rebuild");
+            }
+            last_snapped = snapped;
+            seen_rebuilds = gpu.rebuilds();
         }
     }
 
@@ -204,7 +218,7 @@ fn a1_note_styles_zoom_and_pan_do_not_rebuild() {
         let _ = gpu.render_frame().unwrap();
         assert_eq!(
             gpu.rebuilds(),
-            initial_rebuilds,
+            seen_rebuilds,
             "180 ms settle redraw in field mode must not trigger c.rebuild"
         );
     }

@@ -35,7 +35,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 /// Panels a viewer shell draws (spec 6.3); `overlay` carries the focus-mode exit button.
-const VIEWER_PANELS: [Panel; 10] = [
+const VIEWER_PANELS: [Panel; 11] = [
     Panel::TopBar,
     Panel::Camera,
     Panel::Pages,
@@ -46,11 +46,12 @@ const VIEWER_PANELS: [Panel; 10] = [
     Panel::Player,
     Panel::Empty,
     Panel::Overlay,
+    Panel::Palette,
 ];
 
 /// Panels an editor shell draws (spec 6.2). Not in step 2: library, versions, LAN, gallery,
 /// shortcuts, about, comments and tables.
-const EDITOR_PANELS: [Panel; 19] = [
+const EDITOR_PANELS: [Panel; 21] = [
     Panel::TopBar,
     Panel::Dock,
     Panel::Selection,
@@ -61,6 +62,7 @@ const EDITOR_PANELS: [Panel; 19] = [
     Panel::Settings,
     Panel::ImportMedia,
     Panel::ImportProgress,
+    Panel::ImportChoice,
     Panel::Camera,
     Panel::Pages,
     Panel::Minimap,
@@ -70,6 +72,7 @@ const EDITOR_PANELS: [Panel; 19] = [
     Panel::Player,
     Panel::Empty,
     Panel::Overlay,
+    Panel::Palette,
 ];
 
 /// Shell effects returned by `App.takeEffects()`, matching `ShellEffect` in `web/src/api.ts`.
@@ -124,6 +127,60 @@ pub enum ShellEffect {
     Download { name: String, bytes: Vec<u8> },
     /// `Effect::SaveFiles`: download each file (web has no folder picker and no zip dependency).
     DownloadFiles { files: Vec<(String, Vec<u8>)> },
+    /// `Effect::ImageOutputs`: per-image downloads or one clipboard image the shell reads from its blob store
+    /// (edits rendered in a worker), so originals never pass through WASM memory.
+    ImageOutputs {
+        clipboard: bool,
+        text: String,
+        items: Vec<WebImageOutput>,
+        /// Clipboard only: render used when the original is not stored locally.
+        fallback: Option<PngRender>,
+    },
+}
+
+/// One per-image output for the web shell, matching `ImageOutput` in `web/src/api.ts`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebImageOutput {
+    pub board: String,
+    pub hash: String,
+    pub mime: String,
+    pub name: String,
+    /// `None`: the blob's exact bytes. `Some`: a PNG rendered from it with these edits.
+    pub edit: Option<WebEdit>,
+}
+
+/// Pixel edits of one output (`ref_core::export::EditSnapshot`), matching `ImageEdit` in `web/src/api.ts`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebEdit {
+    pub crop: [f64; 4],
+    pub shape: ref_editor::CropShape,
+    pub mask: Option<Vec<[f64; 2]>>,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub grayscale: bool,
+    pub adjust: Option<ref_editor::ImageAdjust>,
+}
+
+impl From<ref_core::export::ImageOutput> for WebImageOutput {
+    fn from(out: ref_core::export::ImageOutput) -> Self {
+        Self {
+            board: out.board,
+            hash: out.hash,
+            mime: out.mime,
+            name: out.name,
+            edit: out.edit.map(|e| WebEdit {
+                crop: e.crop,
+                shape: e.shape,
+                mask: e.mask,
+                flip_x: e.flip_x,
+                flip_y: e.flip_y,
+                grayscale: e.grayscale,
+                adjust: e.adjust,
+            }),
+        }
+    }
 }
 
 /// World-space selection render request for the web shell's PixiJS renderer.
@@ -144,6 +201,8 @@ pub struct Pending {
     pub unsent: bool,
     /// Hashes of blobs added here that no peer has confirmed (the shell pins them in its store).
     pub uploads: Vec<String>,
+    /// Originals only this device holds (`uploads` plus a local board's originals): never evicted.
+    pub pins: Vec<String>,
 }
 
 /// What `App.drop()` carries (`DropPayload` of `web/src/api.ts`), decoded from JS.
@@ -167,19 +226,24 @@ pub struct PreparedMedia {
     pub width: f64,
     pub height: f64,
     pub dhash: Option<u64>,
+    /// Several frames under a still-image MIME (animated WebP).
+    pub animated: bool,
 }
 
 /// Hash, type, size and perceptual hash of a media file, off the main thread and with no `Core`
-/// (spec 6.5): the same functions the core runs in `library::store_blob`.
-pub fn prepare_media(bytes: &[u8]) -> PreparedMedia {
-    let (mime, width, height) = ref_core::library::sniff_mime_and_dims(bytes);
-    PreparedMedia {
+/// (spec 6.5): the same functions the core runs in `library::store_blob`. `None` for bytes
+/// that are not media or whose header is malformed: the worker then hands the file to the core
+/// unprepared, which refuses it, so nothing is stored at an invented size.
+pub fn prepare_media(bytes: &[u8]) -> Option<PreparedMedia> {
+    let (mime, width, height) = ref_core::library::probe_media(bytes)?;
+    Some(PreparedMedia {
         hash: blake3::hash(bytes).to_hex().to_string(),
+        animated: ref_core::library::is_animated(&mime, bytes),
         mime,
         width,
         height,
         dhash: ref_core::dedup::dhash_from_bytes(bytes),
-    }
+    })
 }
 
 /// Tab title when there is no board title to show (untitled board, waiting for access).
@@ -210,6 +274,8 @@ pub struct AppCore {
     guest_name: Rc<RefCell<String>>,
     sync: SyncBridge,
     frames: Vec<Vec<u8>>,
+    /// A camera animation (focus toggle) was running at the last frame pull.
+    view_anim: bool,
     effects: Vec<ShellEffect>,
     sent: bool,
     /// The board changed since the last `send_now`: local edits may be waiting to go out.
@@ -228,6 +294,8 @@ pub struct AppCore {
     core_title: String,
     denied: bool,
     space_down: bool,
+    /// PureRef "Left MB + key" letter (V/Z/S/C/D), copied into `Pointer::held`.
+    held_keys: ref_core::gesture::HeldKeys,
     active_pointer: Option<ActivePointer>,
     dropped_effects: u64,
     /// Which blobs this device serves as an editor (`Own` on touch devices, spec 6.6).
@@ -242,17 +310,43 @@ pub struct AppCore {
     pending_spawns: Vec<SpawnRequest>,
     #[cfg(any(target_arch = "wasm32", test))]
     pending_adjust_pick: Option<AdjustPixelRead>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    pixel_image_cache: Option<CachedPixelImage>,
+    /// One pixel blob read + decode at a time; newer requests wait in `pending_adjust_pick`.
+    #[cfg(any(target_arch = "wasm32", test))]
+    reading_pixel_pick: bool,
     #[cfg(target_arch = "wasm32")]
     reading_adjust_histogram: bool,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
+struct CachedPixelImage {
+    board: String,
+    asset: String,
+    image: image::RgbaImage,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
 struct AdjustPixelRead {
     board: String,
-    selection: Vec<String>,
-    generation: u64,
+    /// `Some((selection, generation))` for white-balance adjust picks; `None` for canvas eyedropper / held-S probe.
+    adjust: Option<(Vec<String>, u64)>,
     asset: String,
     uv: [f64; 2],
+    /// `Core::pixel_sample_generation` when the read was queued: a newer sample makes it stale.
+    generation: u64,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn sample_rgba_image(image: &image::RgbaImage, uv: [f64; 2]) -> Option<[u8; 4]> {
+    let w = image.width();
+    let h = image.height();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let x = ((uv[0].clamp(0.0, 1.0) * f64::from(w)) as u32).min(w - 1);
+    let y = ((uv[1].clamp(0.0, 1.0) * f64::from(h)) as u32).min(h - 1);
+    Some(image.get_pixel(x, y).0)
 }
 
 /// One `ref_sync::start_web` the wasm layer must spawn: `(boot_gen, relay_url, user, serve)`.
@@ -287,6 +381,7 @@ impl AppCore {
             guest_name,
             sync: SyncBridge::new(opts.node_key),
             frames: Vec::new(),
+            view_anim: false,
             effects: Vec::new(),
             sent: false,
             send_due: false,
@@ -299,6 +394,7 @@ impl AppCore {
             core_title: String::new(),
             denied: false,
             space_down: false,
+            held_keys: Default::default(),
             active_pointer: None,
             dropped_effects: 0,
             serve_scope: if opts.touch { ServeScope::Own } else { ServeScope::All },
@@ -308,9 +404,59 @@ impl AppCore {
             pending_spawns: Vec::new(),
             #[cfg(any(target_arch = "wasm32", test))]
             pending_adjust_pick: None,
+            #[cfg(any(target_arch = "wasm32", test))]
+            pixel_image_cache: None,
+            #[cfg(any(target_arch = "wasm32", test))]
+            reading_pixel_pick: false,
             #[cfg(target_arch = "wasm32")]
             reading_adjust_histogram: false,
         }
+    }
+
+    /// Skip view animations (OS reduced-motion preference). If an animation is running, clears it
+    /// immediately and schedules a redraw of the settled view.
+    pub fn set_reduced_motion(&mut self, on: bool) {
+        if self.core.set_reduced_motion(on) {
+            self.view_anim = false;
+            if self.sent {
+                self.send_view();
+            }
+            self.host.wake();
+        }
+    }
+
+    /// Dev/e2e-only local editable board fixture (two ungrouped images) so browser tests for local
+    /// canvas and toolbar behaviour do not need a live host or relay.
+    #[cfg(any(feature = "dev-links", test))]
+    pub fn open_local_fixture(&mut self, board_id: &str, hashes: &[String]) {
+        self.core.set_capabilities(Capabilities::web_editor());
+        for hash in hashes {
+            let _ = self.host.blob_has(board_id, hash);
+        }
+        let make_image = |id: &str, x: f64, y: f64, w: f64, h: f64, asset: Option<String>| {
+            let mut node = ref_core::tool::place(ref_core::tool::Tool::Rectangle, [x, y], 1., 0)
+                .expect("rectangle template");
+            node.id = id.to_owned();
+            node.kind = ref_editor::Kind::Image;
+            (node.x, node.y, node.width, node.height) = (x, y, w, h);
+            node.asset = asset;
+            node
+        };
+        let a = make_image("img-a", 120., 120., 320., 200., hashes.first().cloned());
+        let b = make_image(
+            "img-b",
+            620.,
+            180.,
+            260.,
+            200.,
+            hashes.get(1).cloned().or_else(|| hashes.first().cloned()),
+        );
+        let board = ref_core::doc::Board::from_items("Local Fixture", vec![a, b], 1)
+            .expect("local fixture board");
+        self.fitted_board = None;
+        self.sent = false;
+        self.dispatch_event(Event::Open(board));
+        self.host.wake();
     }
 
     pub fn open_link(&mut self, href: &str, guest_name: &str) {
@@ -465,7 +611,14 @@ impl AppCore {
         clicks: u32,
         pressure: f64,
     ) {
-        self.pointer_with_pressure(kind, id, x, y, button, mods, device, clicks, decode_pressure(pressure));
+        // A stylus may report 0 on first contact; keep the stroke on real pressure from there on.
+        // On move/up a 0 stays `None`, so the lift keeps the last reading.
+        let pressure = match (device, kind) {
+            ("pen", "down") => Some(decode_pressure(pressure).unwrap_or(0.05)),
+            ("pen", _) => decode_pressure(pressure),
+            _ => None,
+        };
+        self.pointer_with_pressure(kind, id, x, y, button, mods, device, clicks, pressure);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -492,6 +645,7 @@ impl AppCore {
         let (shift, alt, ctrl, cmd) = decode_mods(mods);
         let btn = decode_button(button);
         let space = self.space_down;
+        let held = self.held_keys.get();
         let pointer = |at: [f64; 2], button| Pointer {
             at,
             button,
@@ -501,6 +655,7 @@ impl AppCore {
             ctrl,
             clicks,
             space,
+            held,
             pressure,
         };
         match kind {
@@ -522,6 +677,7 @@ impl AppCore {
                 if self.active_pointer.is_some_and(|a| a.id == id) {
                     self.active_pointer = None;
                 }
+                // The held letter outlives the drag: only its key-up, blur or cancel clears it.
                 self.dispatch_event(Event::PointerUp(pointer([x, y], btn)));
             }
             // A still touch past the hold time (spec 6.8): the core decides what it means.
@@ -536,6 +692,9 @@ impl AppCore {
             // gesture's preview and commits nothing.
             "cancel" => {
                 self.active_pointer = None;
+                // Window blur, lost capture: a key-up may never arrive, so drop the held letter and Space.
+                self.held_keys.clear();
+                self.space_down = false;
                 self.dispatch_event(Event::PointerCancel);
             }
             _ => {}
@@ -580,17 +739,36 @@ impl AppCore {
         if normalized == "space" {
             self.space_down = down;
         }
-        if !down || normalized.is_empty() {
+        let (shift, alt, ctrl, cmd) = decode_mods(mods);
+        if down {
+            // Held letters are plain or Shift only; a chord such as Ctrl+C never starts one.
+            if !(ctrl || cmd || alt) {
+                self.held_keys.key_down(&normalized);
+            }
+        } else {
+            if let Some(ch) = self.held_keys.key_up(&normalized) {
+                let effects = self.dispatch_raw(Event::HeldKeyUp(ch));
+                let handled = !effects.is_empty();
+                if handled {
+                    self.apply_effects(effects, false);
+                }
+                return handled;
+            }
             return false;
         }
-        let (shift, alt, ctrl, cmd) = decode_mods(mods);
+        if normalized.is_empty() {
+            return false;
+        }
         let chord = Chord { key: normalized, cmd, ctrl, alt, shift };
+        // A drag swallows every chord: report it handled so the shell blocks the browser's own
+        // action (Space scroll, F3 find, Ctrl+S save, Ctrl+P print) mid-drag.
+        let swallowed = self.editing.is_none() && self.core.gesture_active();
         let effects = self.dispatch_raw(Event::Key(chord));
         let handled = !effects.is_empty();
         if handled {
             self.apply_effects(effects, false);
         }
-        handled
+        handled || swallowed
     }
 
     pub fn ui(&mut self, panel: &str, id: &str, value: UiValue) {
@@ -602,11 +780,40 @@ impl AppCore {
 
     #[cfg(any(target_arch = "wasm32", test))]
     fn finish_adjust_pick(&mut self, pick: AdjustPixelRead, bytes: &[u8]) {
-        if self.core.board_id() == Some(pick.board.as_str())
-            && self.core.selection() == pick.selection
-            && self.core.adjust_pick_generation() == Some(pick.generation)
-            && let Some(rgba) = ref_core::color::sample_adjust_pixel(bytes, pick.uv)
+        self.reading_pixel_pick = false;
+        if self.core.board_id().unwrap_or("") == pick.board
+            && let Some(image) = image::load_from_memory(bytes).ok().map(|img| img.to_rgba8())
         {
+            self.pixel_image_cache = Some(CachedPixelImage {
+                board: pick.board.clone(),
+                asset: pick.asset.clone(),
+                image,
+            });
+            self.apply_cached_pick(&pick);
+        }
+        // A newer probe queued while this read ran: answer it from the fresh cache, no second decode.
+        if let Some(next) = self.pending_adjust_pick.take_if(|next| {
+            self.pixel_image_cache.as_ref().is_some_and(|c| c.board == next.board && c.asset == next.asset)
+        }) {
+            self.apply_cached_pick(&next);
+        }
+    }
+
+    /// Samples `pick` from the decoded-image cache if it is still the latest request.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn apply_cached_pick(&mut self, pick: &AdjustPixelRead) {
+        if pick.generation != self.core.pixel_sample_generation() || self.core.board_id().unwrap_or("") != pick.board {
+            return;
+        }
+        if let Some((selection, generation)) = &pick.adjust
+            && (self.core.selection() != selection.as_slice() || self.core.adjust_pick_generation() != Some(*generation))
+        {
+            return;
+        }
+        let Some(cached) = self.pixel_image_cache.as_ref().filter(|c| c.board == pick.board && c.asset == pick.asset) else {
+            return;
+        };
+        if let Some(rgba) = sample_rgba_image(&cached.image, pick.uv) {
             self.dispatch_event(Event::Pixel(rgba));
         }
     }
@@ -719,6 +926,7 @@ impl AppCore {
             urls: payload.urls,
             html: payload.html.into_iter().collect(),
             text: payload.text,
+            ..Default::default()
         };
         self.dispatch_event(Event::Drop(DropPayload {
             items: vec![item],
@@ -731,6 +939,16 @@ impl AppCore {
     /// Bytes for a `pickFile` or `fetch` effect.
     pub fn file(&mut self, purpose: &str, name: &str, bytes: Vec<u8>) {
         self.dispatch_event(Event::File { purpose: purpose.to_owned(), name: name.to_owned(), bytes });
+    }
+
+    /// A `fetch` reply or `replace` pick the media worker already stored in IndexedDB: only its
+    /// metadata enters the core, so a large original is never copied into wasm memory.
+    pub fn file_prepared(&mut self, purpose: &str, name: &str, meta: ref_core::library::PrimedMedia) {
+        let board = self.core.board_id().unwrap_or("").to_owned();
+        let hash = meta.hash.clone();
+        self.store_state.borrow_mut().mark_own_blob(&board, &hash);
+        self.core.prime_media(meta);
+        self.dispatch_event(Event::FilePrepared { purpose: purpose.to_owned(), name: name.to_owned(), hash });
     }
 
     /// A `pickFile` or `fetch` effect failed (or the shell's store refused the bytes).
@@ -754,7 +972,33 @@ impl AppCore {
         if !self.core.board_visible() {
             return None;
         }
-        let overlay = self.scene.overlay_with(&self.core, self.hover, self.space_down);
+        let mut overlay = self.scene.overlay_with(&self.core, self.hover, self.space_down);
+        if let Some(hud) = self.core.hud_view() {
+            let style = self.core.canvas_style();
+            let accent = self.core.accent_palette();
+            let css = |token: u32| {
+                let c = ref_core::theme::resolve_color_with(token, style.light_ui, &accent);
+                let (r, g, b, a) = ((c >> 24) & 255, (c >> 16) & 255, (c >> 8) & 255, c & 255);
+                if a == 255 {
+                    format!("#{r:02x}{g:02x}{b:02x}")
+                } else {
+                    format!("rgba({r}, {g}, {b}, {:.3})", a as f64 / 255.0)
+                }
+            };
+            overlay.parts.push(ref_scene::overlay::Part::Label {
+                key: "pointer-hud".into(),
+                at: [hud.at[0] as f32, hud.at[1] as f32],
+                anchor: ref_scene::overlay::LabelAnchor::TopCenter,
+                style: ref_scene::overlay::LabelStyle::Hud,
+                text: hud.text,
+                secondary: None,
+                bg: Some(css(ref_core::theme::DRAG_HUD_BG)),
+                border: Some(css(ref_core::theme::ACCENT_BORDER)),
+                color: Some(css(ref_core::theme::INK_STRONG)),
+                dot: hud.swatch.map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")),
+                opacity: 1.0,
+            });
+        }
         serde_json::to_string(&overlay).ok()
     }
 
@@ -764,8 +1008,18 @@ impl AppCore {
         self.apply_effects(effects, false);
     }
 
+    /// The shell's blob store lost an original an output needs (`BlobStore.readOriginal`): fetch it now.
+    pub fn request_blob(&mut self, board: &str, hash: &str) {
+        let effects = self.core.request_blob(board, hash);
+        self.apply_effects(effects, false);
+    }
+
     pub fn pending(&self) -> Pending {
-        Pending { unsent: self.core.unsent_changes(), uploads: self.core.pending_uploads() }
+        Pending {
+            unsent: self.core.unsent_changes(),
+            uploads: self.core.pending_uploads(),
+            pins: self.core.unreplicated_blobs(),
+        }
     }
 
     /// Item being edited in the hidden text area, if any.
@@ -779,6 +1033,16 @@ impl AppCore {
     }
 
     pub fn take_frames(&mut self) -> Vec<Vec<u8>> {
+        // The focus animation moves the camera with the clock, not with input: redraw the view each
+        // frame while it runs, plus once more when it settles, and ask for the next frame.
+        let animating = self.core.camera_animating();
+        if (animating || self.view_anim) && self.sent {
+            self.send_view();
+        }
+        if animating {
+            self.host.wake();
+        }
+        self.view_anim = animating;
         std::mem::take(&mut self.frames)
     }
 
@@ -1169,6 +1433,16 @@ impl AppCore {
                     }
                     Effect::BoardChanged => {
                         board_changed = true;
+                        #[cfg(any(target_arch = "wasm32", test))]
+                        {
+                            self.pixel_image_cache = None;
+                        }
+                    }
+                    Effect::ReleaseImageCache => {
+                        #[cfg(any(target_arch = "wasm32", test))]
+                        {
+                            self.pixel_image_cache = None;
+                        }
                     }
                     Effect::OpenUrl(url) => {
                         self.effects.push(ShellEffect::OpenUrl { url });
@@ -1182,8 +1456,17 @@ impl AppCore {
                             self.effects.push(ShellEffect::CopyRich { text, render });
                         }
                     }
-                    Effect::CopyImage { png } => {
-                        self.effects.push(ShellEffect::CopyImage { png });
+                    Effect::CopyImage { bytes, .. } => {
+                        self.effects.push(ShellEffect::CopyImage { png: bytes });
+                    }
+                    Effect::ImageOutputs { target, text, items, fallback } => {
+                        let fallback = fallback.and_then(|request| self.map_png_request(request));
+                        self.effects.push(ShellEffect::ImageOutputs {
+                            clipboard: target == ref_core::export::OutputTarget::Clipboard,
+                            text,
+                            items: items.into_iter().map(WebImageOutput::from).collect(),
+                            fallback,
+                        });
                     }
                     Effect::RenderPng { name, rect, scale, items } => {
                         if let Some(render) = self.map_png_request(ref_core::PngRequest { rect, scale, items }) {
@@ -1212,10 +1495,26 @@ impl AppCore {
                     }
                     #[cfg(any(target_arch = "wasm32", test))]
                     Effect::PickPixel { asset, uv } => {
-                        if let (Some(board), Some(generation)) = (self.core.board_id(), self.core.adjust_pick_generation()) {
-                            self.pending_adjust_pick = Some(AdjustPixelRead {
-                                board: board.to_owned(), selection: self.core.selection().to_vec(), generation, asset, uv,
-                            });
+                        let generation = self.core.pixel_sample_generation();
+                        let adjust = self.core.adjust_pick_generation().map(|generation| (self.core.selection().to_vec(), generation));
+                        let board = if adjust.is_some() {
+                            let Some(board) = self.core.board_id() else { continue };
+                            board.to_owned()
+                        } else {
+                            self.core.board_id().unwrap_or("").to_owned()
+                        };
+                        if let Some(cached) = &self.pixel_image_cache
+                            && cached.board == board
+                            && cached.asset == asset
+                        {
+                            if let Some(rgba) = sample_rgba_image(&cached.image, uv) {
+                                for next in self.dispatch_raw(Event::Pixel(rgba)) {
+                                    queue.push_back((next, false));
+                                }
+                            }
+                        } else {
+                            // Replaces an older queued request: only the latest sample matters.
+                            self.pending_adjust_pick = Some(AdjustPixelRead { board, adjust, asset, uv, generation });
                         }
                     }
                     Effect::PickFile { purpose, extensions } => {
@@ -1426,6 +1725,7 @@ fn role_input(input: &net::In) -> bool {
 fn effect_variant_name(effect: &Effect) -> &'static str {
     match effect {
         Effect::Window { .. } => "Window",
+        Effect::ListAppWindows => "ListAppWindows",
         Effect::ReleaseImageCache => "ReleaseImageCache",
         Effect::Fullscreen(_) => "Fullscreen",
         Effect::KeepAwake(_) => "KeepAwake",
@@ -1451,6 +1751,7 @@ fn effect_variant_name(effect: &Effect) -> &'static str {
         Effect::Copy(_) => "Copy",
         Effect::CopyImage { .. } => "CopyImage",
         Effect::CopyRich { .. } => "CopyRich",
+        Effect::ImageOutputs { .. } => "ImageOutputs",
         Effect::ReadClipboard => "ReadClipboard",
         Effect::Net(_) => "Net",
         Effect::Auth(_) => "Auth",
@@ -1551,6 +1852,14 @@ mod wasm_api {
                 set_prop(&obj, "name", JsValue::from_str(&name));
                 set_prop(&obj, "bytes", Uint8Array::from(bytes.as_slice()).into());
             }
+            ShellEffect::ImageOutputs { clipboard, text, items, fallback } => {
+                set_prop(&obj, "kind", JsValue::from_str("imageOutputs"));
+                set_prop(&obj, "target", JsValue::from_str(if clipboard { "clipboard" } else { "download" }));
+                set_prop(&obj, "text", JsValue::from_str(&text));
+                let json = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
+                set_prop(&obj, "items", js_sys::JSON::parse(&json).unwrap_or_else(|_| Array::new().into()));
+                set_prop(&obj, "fallback", fallback.map_or(JsValue::NULL, png_render_to_js));
+            }
             ShellEffect::DownloadFiles { files } => {
                 set_prop(&obj, "kind", JsValue::from_str("downloadFiles"));
                 let list = Array::new();
@@ -1645,7 +1954,8 @@ mod wasm_api {
         let height = get(val, "height").as_f64().filter(|n| n.is_finite() && *n > 0.0)?;
         let size = get(val, "size").as_f64().filter(|n| n.is_finite() && *n >= 0.0)? as u64;
         let dhash = decode_dhash(&get(val, "dhash"));
-        Some(ref_core::library::PrimedMedia { hash, mime, width, height, size, dhash })
+        let animated = get(val, "animated").as_bool().unwrap_or(false);
+        Some(ref_core::library::PrimedMedia { hash, mime, width, height, size, dhash, animated })
     }
 
     fn decode_drop(payload: &JsValue, host: &dyn HostPort, board: Option<&str>) -> Option<WebDrop> {
@@ -1662,13 +1972,13 @@ mod wasm_api {
         if let Ok(list) = get(payload, "files").dyn_into::<Array>() {
             for file in list.iter() {
                 let name = get(&file, "name").as_string().unwrap_or_default();
-                if let Some(b) = board
-                    && let Some(meta) = decode_prepared(&get(&file, "prepared"))
-                    && host.blob_has(b, &meta.hash)
-                {
+                if let Some(meta) = decode_prepared(&get(&file, "prepared")) {
                     // Bytes are already verified and persisted in IndexedDB by the media worker:
-                    // avoid copying multi-megabyte buffers into wasm linear memory or re-hashing.
-                    prepared_files.push((name, meta));
+                    // never copy them into wasm linear memory. A file stored for another board
+                    // (the user switched while it was prepared) is dropped, not re-imported here.
+                    if board.is_some_and(|b| host.blob_has(b, &meta.hash)) {
+                        prepared_files.push((name, meta));
+                    }
                     continue;
                 }
                 if let Ok(bytes) = get(&file, "bytes").dyn_into::<Uint8Array>() {
@@ -1700,16 +2010,18 @@ mod wasm_api {
         value.as_f64().filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0).map(|n| n as u64)
     }
 
-    /// For the media worker (spec 6.5): `{ hash, mime, width, height, dhash }`, no `App` needed.
+    /// For the media worker (spec 6.5): `{ hash, mime, width, height, dhash, animated }`, or `null`
+    /// for an unreadable header; no `App` needed.
     #[wasm_bindgen(js_name = prepareMedia)]
     pub fn prepare_media_js(bytes: &[u8]) -> JsValue {
-        let media = prepare_media(bytes);
+        let Some(media) = prepare_media(bytes) else { return JsValue::NULL };
         let obj = Object::new();
         set_prop(&obj, "hash", JsValue::from_str(&media.hash));
         set_prop(&obj, "mime", JsValue::from_str(&media.mime));
         set_prop(&obj, "width", JsValue::from_f64(media.width));
         set_prop(&obj, "height", JsValue::from_f64(media.height));
         set_prop(&obj, "dhash", media.dhash.map_or(JsValue::NULL, |d| js_sys::BigInt::from(d).into()));
+        set_prop(&obj, "animated", JsValue::from_bool(media.animated));
         obj.into()
     }
 
@@ -1737,7 +2049,10 @@ mod wasm_api {
                 None
             };
             inner.reading_adjust_histogram |= histogram.is_some();
-            (host, histogram, inner.pending_adjust_pick.take())
+            // One read at a time: requests made meanwhile coalesce into the latest pending one.
+            let pixel = if inner.reading_pixel_pick { None } else { inner.pending_adjust_pick.take() };
+            inner.reading_pixel_pick |= pixel.is_some();
+            (host, histogram, pixel)
         };
         if let Some((board, source)) = histogram {
             let weak = Rc::downgrade(rc);
@@ -1765,8 +2080,19 @@ mod wasm_api {
             let weak = Rc::downgrade(rc);
             wasm_bindgen_futures::spawn_local(async move {
                 let bytes = read_adjust_blob(&*host, &pick.board, &pick.asset).await;
-                if let (Some(rc), Some(bytes)) = (weak.upgrade(), bytes) {
-                    rc.borrow_mut().finish_adjust_pick(pick, &bytes);
+                let Some(rc) = weak.upgrade() else { return };
+                let more = {
+                    let mut inner = rc.borrow_mut();
+                    match bytes {
+                        Some(bytes) => inner.finish_adjust_pick(pick, &bytes),
+                        None => inner.reading_pixel_pick = false,
+                    }
+                    inner.pending_adjust_pick.is_some()
+                };
+                host.wake();
+                if more {
+                    // A request for another image (or after a failed read) still waits.
+                    spawn_adjust_reads(&rc);
                 }
             });
         }
@@ -1928,6 +2254,28 @@ mod wasm_api {
             drain_and_spawn(&self.inner);
         }
 
+        /// Skip view animations (OS reduced-motion preference).
+        #[wasm_bindgen(js_name = setReducedMotion)]
+        pub fn set_reduced_motion(&self, on: bool) {
+            if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                inner.set_reduced_motion(on);
+            }
+        }
+
+        /// Dev/e2e-only local editable board fixture (compiled out of release builds).
+        #[cfg(feature = "dev-links")]
+        #[wasm_bindgen(js_name = openLocalFixture)]
+        pub fn open_local_fixture(&self, board_id: &str, hashes: JsValue) {
+            let list: Vec<String> = hashes
+                .dyn_into::<Array>()
+                .map(|a| a.iter().filter_map(|s| s.as_string()).collect())
+                .unwrap_or_default();
+            if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                inner.open_local_fixture(board_id, &list);
+            }
+            drain_and_spawn(&self.inner);
+        }
+
         pub fn tick(&self, now_ms: f64) {
             if let Ok(mut inner) = self.inner.try_borrow_mut() {
                 inner.tick(now_ms);
@@ -1948,6 +2296,12 @@ mod wasm_api {
 
         pub fn reconnect(&self) {
             self.with(AppCore::reconnect);
+        }
+
+        /// Ask the core for one missing original of `board` (`BlobStore.requestBlob`).
+        #[wasm_bindgen(js_name = requestBlob)]
+        pub fn request_blob(&self, board: &str, hash: &str) {
+            self.with(|app| app.request_blob(board, hash));
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -2292,6 +2646,19 @@ mod wasm_api {
             self.with(|inner| inner.file(purpose, name, bytes.to_vec()));
         }
 
+        /// `true` when the prepared blob is in this board's IndexedDB store and was handed to the core;
+        /// `false` leaves the shell to send the bytes with `file`.
+        #[wasm_bindgen(js_name = filePrepared)]
+        pub fn file_prepared(&self, purpose: &str, name: &str, prepared: JsValue) -> bool {
+            let meta = self.inner.try_borrow().ok().and_then(|inner| {
+                let board = inner.core.board_id()?;
+                decode_prepared(&prepared).filter(|meta| inner.host.blob_has(board, &meta.hash))
+            });
+            let Some(meta) = meta else { return false };
+            self.with(|inner| inner.file_prepared(purpose, name, meta));
+            true
+        }
+
         #[wasm_bindgen(js_name = fileFailed)]
         pub fn file_failed(&self, purpose: &str, message: &str) {
             self.with(|inner| inner.file_failed(purpose, message));
@@ -2326,6 +2693,11 @@ mod wasm_api {
                 uploads.push(&JsValue::from_str(&hash));
             }
             set_prop(&obj, "uploads", uploads.into());
+            let pins = Array::new();
+            for hash in pending.pins {
+                pins.push(&JsValue::from_str(&hash));
+            }
+            set_prop(&obj, "pins", pins.into());
             obj.into()
         }
 
@@ -2496,6 +2868,43 @@ mod tests {
     }
 
     #[test]
+    fn held_letter_follows_key_chords_and_clears_on_up_and_cancel() {
+        let host = Rc::new(TestHost::new());
+        let mut app = AppCore::new(
+            host,
+            ParsedStartOptions {
+                node_key: [7; 32],
+                files: BTreeMap::new(),
+                locales: vec!["en-US".into()],
+                platform: Platform::Mac,
+                touch: false,
+                limits: None,
+            },
+        );
+        // Plain and Shift letters start a hold; Ctrl/Cmd/Alt chords and other keys do not.
+        app.key("v", "KeyV", 0, true);
+        assert_eq!(app.held_keys.get(), Some('v'));
+        app.key("v", "KeyV", 0, false);
+        assert_eq!(app.held_keys.get(), None);
+        app.key("c", "KeyC", ref_core::nav::CMD as u32, true);
+        assert_eq!(app.held_keys.get(), None);
+        // The letter stays held across several drags until its key-up.
+        app.key("v", "KeyV", 0, true);
+        for id in [1, 2] {
+            app.pointer("down", id, 5.0, 5.0, 0, 0, "mouse", 1);
+            app.pointer("up", id, 5.0, 5.0, 0, 0, "mouse", 1);
+            assert_eq!(app.held_keys.get(), Some('v'));
+        }
+        app.key("v", "KeyV", 0, false);
+        assert_eq!(app.held_keys.get(), None);
+        // A missed key-up is healed by pointer cancel (window blur), which also drops Space.
+        app.key("z", "KeyZ", 0, true);
+        app.key(" ", "Space", 0, true);
+        app.pointer("cancel", 1, 0.0, 0.0, 0, 0, "mouse", 1);
+        assert_eq!((app.held_keys.get(), app.space_down), (None, false));
+    }
+
+    #[test]
     fn bad_link_produces_error_toast_in_toasts_panel() {
         let host = Rc::new(TestHost::new());
         let mut app = AppCore::new(
@@ -2607,19 +3016,21 @@ mod tests {
 
         app.dispatch_event(Event::Run(ref_core::action::Action::Copy));
         let fx = app.take_effects();
-        let (text, render) = fx.iter().find_map(|e| match e {
-            ShellEffect::CopyRich { text, render } => Some((text.clone(), render.clone())),
+        // One image: its original from the browser store plus the payload, with a Pixi render as fallback.
+        let (text, render, items) = fx.iter().find_map(|e| match e {
+            ShellEffect::ImageOutputs { clipboard: true, text, items, fallback } => Some((text.clone(), fallback.clone(), items.clone())),
             _ => None,
-        }).expect("copyRich shell effect");
+        }).expect("imageOutputs clipboard shell effect");
         assert!(text.starts_with("miref-items:v2:"), "{text}");
-        let render = render.expect("web delegates PNG rasterization to the Pixi renderer");
+        assert!(items.len() == 1 && items[0].edit.is_none(), "{items:?}");
+        let render = render.expect("web keeps a Pixi render for an original that is not stored locally");
         assert!(render.rect[2] >= 200.0 && render.rect[3] >= 200.0);
         assert!(render.scale > 0.0);
         assert_eq!(render.node_ids.len(), 1);
     }
 
     #[test]
-    fn image_copy_and_save_actions_delegate_png_rendering_to_pixi() {
+    fn image_copy_and_save_actions_hand_blob_references_to_the_shell() {
         let bytes = png_bytes(40, 24);
         let (mut app, _host) = app_with_role("img_export", vec![], Role::Editor, false);
         app.set_viewport(800.0, 600.0, 1.0);
@@ -2629,20 +3040,26 @@ mod tests {
             ..Default::default()
         });
         app.take_effects();
+        let hash = blake3::hash(&bytes).to_hex().to_string();
 
         app.dispatch_event(Event::Run(ref_core::action::Action::CopyImage));
         let copy_fx = app.take_effects();
         assert!(copy_fx.iter().any(|e| matches!(
             e,
-            ShellEffect::CopyRich { text, render: Some(r) } if text.is_empty() && r.node_ids.len() == 1
-        )), "CopyImage on web must delegate to Pixi via CopyRich render request: {copy_fx:?}");
+            ShellEffect::ImageOutputs { clipboard: true, text, items, fallback: Some(r) }
+                if text.is_empty() && items.len() == 1 && items[0].hash == hash && items[0].mime == "image/png"
+                    && r.node_ids.len() == 1
+        )), "Copy image on web reads the original from the browser store: {copy_fx:?}");
 
-        app.dispatch_event(Event::Run(ref_core::action::Action::SaveImageAs));
-        let save_fx = app.take_effects();
-        assert!(save_fx.iter().any(|e| matches!(
-            e,
-            ShellEffect::RenderPng { name, render } if name == "hero.png" && render.node_ids.len() == 1
-        )), "SaveImageAs on web must delegate to Pixi via RenderPng: {save_fx:?}");
+        for action in [ref_core::action::Action::SaveImageAs, ref_core::action::Action::SaveOriginal] {
+            app.dispatch_event(Event::Run(action));
+            let save_fx = app.take_effects();
+            assert!(save_fx.iter().any(|e| matches!(
+                e,
+                ShellEffect::ImageOutputs { clipboard: false, items, .. }
+                    if items.len() == 1 && items[0].name == "hero.png" && items[0].hash == hash && items[0].edit.is_none()
+            )), "{action:?} on web downloads the original by reference: {save_fx:?}");
+        }
     }
 
     fn make_image_node(id: &str, x: f64, y: f64, w: f64, h: f64, asset: &str) -> ref_editor::Node {
@@ -3120,7 +3537,7 @@ mod tests {
     fn e9_c_a_dropped_png_after_prime_adds_one_item_through_blob_put_only() {
         let (mut app, host) = app_with_role("e9_board_c", vec![], Role::Editor, false);
         let png = png_bytes(64, 48);
-        let media = prepare_media(&png);
+        let media = prepare_media(&png).unwrap();
         app.prime_media(&media.hash, media.dhash);
         let memory_before = app.store_state.borrow().bytes_in_memory();
         let decodes = ref_core::dedup::dhash_decode_count();
@@ -3144,7 +3561,7 @@ mod tests {
     fn pf1_prepared_drop_skips_bytes_copy_rehash_and_blob_put_when_already_stored() {
         let (mut app, host) = app_with_role("pf1_board", vec![], Role::Editor, true);
         let png = png_bytes(80, 60);
-        let media = prepare_media(&png);
+        let media = prepare_media(&png).unwrap();
         // Simulate media worker having already persisted the blob in IndexedDB.
         host.blobs.borrow_mut().insert(("pf1_board".to_owned(), media.hash.clone()));
         let decodes = ref_core::dedup::dhash_decode_count();
@@ -3157,7 +3574,7 @@ mod tests {
                     width: media.width,
                     height: media.height,
                     size: png.len() as u64,
-                    dhash: media.dhash,
+                    dhash: media.dhash, animated: false
                 },
             )],
             at: Some([300.0, 200.0]),
@@ -3170,6 +3587,28 @@ mod tests {
         assert!(host.puts.borrow().is_empty(), "already-stored blob must not be re-written via blobPut");
         assert_eq!(ref_core::dedup::dhash_decode_count(), decodes, "no decode on the main thread");
         assert!(app.store_state.borrow().is_own_blob("pf1_board", &media.hash), "phone ServeScope::Own tracks own blob");
+    }
+
+    #[test]
+    fn a_prepared_fetch_reply_places_the_stored_original_without_its_bytes() {
+        let (mut app, host) = app_with_role("pf2_board", vec![], Role::Editor, true);
+        let png = png_bytes(64, 48);
+        let media = prepare_media(&png).unwrap();
+        host.blobs.borrow_mut().insert(("pf2_board".to_owned(), media.hash.clone()));
+        app.drop(WebDrop { urls: vec!["https://example.com/original.png".into()], ..WebDrop::default() });
+        let purpose = app.take_effects().into_iter().find_map(|e| match e {
+            ShellEffect::Fetch { purpose, .. } => Some(purpose),
+            _ => None,
+        }).expect("the URL is fetched");
+        app.file_prepared(&purpose, "original.png", ref_core::library::PrimedMedia {
+            hash: media.hash.clone(), mime: media.mime.clone(), width: media.width, height: media.height,
+            size: png.len() as u64, dhash: media.dhash, animated: false
+        });
+        let items = app.core.board().unwrap().items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].asset.as_deref(), Some(media.hash.as_str()));
+        assert!(host.puts.borrow().is_empty(), "the stored original is not written again");
+        assert!(app.store_state.borrow().is_own_blob("pf2_board", &media.hash));
     }
 
     #[test]
@@ -3244,7 +3683,7 @@ mod tests {
     #[test]
     fn e9_f_prepare_media_matches_the_core() {
         let png = png_bytes(64, 48);
-        let media = prepare_media(&png);
+        let media = prepare_media(&png).unwrap();
         let host: Rc<dyn HostPort> = Rc::new(TestHost::new());
         let mut core = Core::new(Box::new(MemStore::new(Rc::new(RefCell::new(StoreState::default())), host)), 1);
         let asset = ref_core::library::store_blob(&mut core, "photo.png", &png).expect("store_blob");
@@ -3255,6 +3694,8 @@ mod tests {
         let decoded = image::load_from_memory(&png).expect("decode");
         assert_eq!(media.dhash, ref_core::dedup::dhash_image(&decoded));
         assert!(media.dhash.is_some());
+        // A truncated header is not prepared (the core refuses it), never a 512 × 512 guess.
+        assert_eq!(prepare_media(&png[..12]), None);
     }
 
     #[test]
@@ -3685,28 +4126,49 @@ mod tests {
     }
 
     #[test]
-    fn pen_pressure_reaches_the_stroke_created_by_the_core() {
-        use ref_core::tool::{DrawMode, Tool};
-        let (mut app, _host) = app_with_role("pen_pressure", Vec::new(), Role::Owner, false);
-        let state = app.core.ui_state(false, false);
-        app.core.dispatch(Event::Run(Action::Tool(Tool::Draw)), &state);
+    fn pointer_pressure_only_reaches_ink_from_the_pen_and_survives_lift() {
+        use ref_core::tool::DrawMode;
+
+        for device in ["mouse", "touch", "pen"] {
+            let (mut app, _host) = app_with_role("pen_pressure", Vec::new(), Role::Owner, false);
+            let state = app.core.ui_state(false, false);
+            app.core.dispatch(Event::Run(Action::DrawMode(DrawMode::Pen)), &state);
+
+            app.pointer_pressure("down", 1, 400.0, 300.0, 0, 0, device, 1, 0.2);
+            let first = if device == "pen" { 51 } else { 128 };
+            assert_eq!(app.core.live_ink().unwrap().pressures, &[first; 2], "{device}");
+            let frames = app.take_frames();
+            assert!(frames.iter().any(|bytes| {
+                use ref_canvas::protocol::{Op, decode};
+                decode(bytes).is_ok_and(|frame| frame.ops.iter().any(|op| {
+                    matches!(op, Op::Node(n) if n.id >= 0x4000_0000 && n.parent == ref_scene::board::WORLD)
+                }))
+            }), "the wasm host sends the high-ID overlay: {device}");
+
+            app.pointer_pressure("move", 1, 440.0, 320.0, 0, 0, device, 0, 0.35);
+            app.pointer_pressure("move", 1, 480.0, 340.0, 0, 0, device, 0, 0.9);
+            let expected = app.core.live_ink().unwrap().pressures.to_vec();
+            if device == "pen" {
+                assert_eq!(expected, [51, 89, 230]);
+            } else {
+                assert!(expected.last().unwrap() < &128);
+            }
+
+            app.pointer_pressure("up", 1, 480.0, 340.0, 0, 0, device, 1, 0.0);
+            let board = app.core.board().expect("board open");
+            let stroke = board.items().into_iter()
+                .find(|n| n.kind == ref_editor::Kind::Path)
+                .expect("pen stroke created");
+            assert_eq!(stroke.pressures.as_deref(), Some(expected.as_slice()), "{device}");
+        }
+
+        // A stylus that reports 0 on contact still draws with its later readings.
+        let (mut app, _host) = app_with_role("pen_zero_down", Vec::new(), Role::Owner, false);
         let state = app.core.ui_state(false, false);
         app.core.dispatch(Event::Run(Action::DrawMode(DrawMode::Pen)), &state);
-
-        app.pointer_pressure("down", 1, 400.0, 300.0, 0, 0, "pen", 1, 0.2);
-        app.pointer_pressure("move", 1, 440.0, 320.0, 0, 0, "pen", 0, 0.35);
-        app.pointer_pressure("move", 1, 480.0, 340.0, 0, 0, "pen", 0, 0.9);
-        app.pointer_pressure("up", 1, 480.0, 340.0, 0, 0, "pen", 1, 0.0);
-
-        let board = app.core.board().expect("board open");
-        let stroke = board
-            .items()
-            .into_iter()
-            .find(|n| n.kind == ref_editor::Kind::Path)
-            .expect("pen stroke created");
-        let pressures = stroke.pressures.as_deref().expect("varying pressure stored");
-        assert_eq!(pressures.len(), stroke.points.len());
-        assert!(pressures.iter().any(|p| *p > 40), "pressure samples retained: {pressures:?}");
+        app.pointer_pressure("down", 1, 400.0, 300.0, 0, 0, "pen", 1, 0.0);
+        app.pointer_pressure("move", 1, 440.0, 320.0, 0, 0, "pen", 0, 0.8);
+        assert_eq!(app.core.live_ink().unwrap().pressures.last(), Some(&204));
     }
 
     #[test]
@@ -3779,5 +4241,150 @@ mod tests {
             assert!(!spawns.is_empty(), "expected SpawnRequest for {input:?}");
             assert_eq!(spawns[0].2.name, *expected, "SpawnRequest user.name for {input:?}");
         }
+    }
+
+    #[test]
+    fn reduced_motion_settles_in_flight_focus_and_local_fixture_renders_editor() {
+        let host = Rc::new(TestHost::new());
+        let mut app = AppCore::new(
+            host.clone(),
+            ParsedStartOptions {
+                node_key: [47; 32],
+                files: BTreeMap::new(),
+                locales: vec!["en-US".into()],
+                platform: Platform::Mac,
+                touch: false,
+                limits: None,
+            },
+        );
+        app.set_viewport(800.0, 600.0, 1.0);
+        let hash_a = "a".repeat(64);
+        let hash_b = "b".repeat(64);
+        app.open_local_fixture("local-test", &[hash_a, hash_b]);
+        assert!(app.core.capabilities().edit, "local fixture opens with editor capabilities");
+        assert!(app.panels().contains(&"dock"), "editor panels active");
+        assert!(!app.take_frames().is_empty(), "initial frame emitted");
+
+        // Double-click the first image to start a focus animation, then enable reduced motion mid-flight.
+        let img = app.core.board().unwrap().get("img-a").unwrap();
+        let at = app.core.shown_camera().to_screen([img.x + img.width / 2.0, img.y + img.height / 2.0]);
+        app.pointer("down", 1, at[0], at[1], 0, 0, "mouse", 2);
+        app.pointer("up", 1, at[0], at[1], 0, 0, "mouse", 2);
+        assert!(app.core.camera_animating(), "focus animation started");
+        let _ = app.take_frames();
+        let wakes_before = host.wakes.get();
+        app.set_reduced_motion(true);
+        assert!(!app.core.camera_animating(), "enabling reduced motion clears in-flight animation");
+        assert!(host.wakes.get() > wakes_before, "wakes shell to present the settled view");
+        let settled_frames = app.take_frames();
+        assert!(!settled_frames.is_empty(), "settled view frame emitted immediately");
+        assert_eq!(app.core.shown_camera(), app.core.camera());
+    }
+
+    #[test]
+    fn held_s_probe_caches_decoded_image_updates_overlay_hud_and_copies_once_on_key_up() {
+        let asset = "e".repeat(64);
+        let image = make_image_node("img", 0., 0., 200., 100., &asset);
+        let (mut app, _host) = app_with_role("probe_board", vec![image], Role::Editor, false);
+        let cam = app.core.shown_camera();
+        let left = cam.to_screen([40., 50.]);
+        let right = cam.to_screen([160., 50.]);
+
+        let mut png = image::RgbaImage::new(2, 1);
+        png.put_pixel(0, 0, image::Rgba([0xaa, 0x22, 0x11, 0xff]));
+        png.put_pixel(1, 0, image::Rgba([0x11, 0x55, 0xcc, 0xff]));
+        let mut bytes = Vec::new();
+        png.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+
+        // Hold S and press on left half of image: queues 1 async pixel read outside adjust_pick.
+        app.key("s", "KeyS", 0, true);
+        app.pointer("down", 1, left[0], left[1], 0, 0, "mouse", 1);
+        let first_read = app.pending_adjust_pick.take().expect("first PickPixel queues async blob read");
+        assert!(first_read.adjust.is_none());
+        app.finish_adjust_pick(first_read, &bytes);
+        let _ = app.take_effects();
+
+        // HUD shows #AA2211 + swatch dot in overlay_json; no copy yet.
+        assert_eq!(app.core.hud_view().map(|h| (h.text, h.swatch)), Some(("#AA2211".into(), Some([0xaa, 0x22, 0x11]))));
+        let ov: serde_json::Value = serde_json::from_str(&app.overlay_json().unwrap()).unwrap();
+        let hud_part = ov["parts"].as_array().unwrap().iter().find(|p| p["key"] == "pointer-hud").expect("pointer-hud label");
+        assert_eq!(hud_part["style"], "hud");
+        assert_eq!(hud_part["text"], "#AA2211");
+        assert_eq!(hud_part["dot"], "#aa2211");
+
+        // Moving to right half hits the 1-entry cache synchronously without queueing another decode.
+        app.pointer("move", 1, right[0], right[1], 0, 0, "mouse", 0);
+        assert!(app.pending_adjust_pick.is_none(), "cached image must not re-decode on pointer move");
+        assert_eq!(app.core.hud_view().map(|h| h.text), Some("#1155CC".into()));
+
+        // Releasing S with stationary pointer dispatches HeldKeyUp('s'), copies hex once, clears HUD.
+        assert!(app.key("s", "KeyS", 0, false), "HeldKeyUp('s') reports handled so shell drains effects");
+        assert!(app.core.hud_view().is_none());
+        let fx = app.take_effects();
+        let copies: Vec<_> = fx.iter().filter(|e| matches!(e, ShellEffect::Copy { text } if text == "#1155cc")).collect();
+        assert_eq!(copies.len(), 1, "expected exactly one clipboard copy on S release: {fx:?}");
+
+        // Later pointer up does not copy again.
+        app.pointer("up", 1, right[0], right[1], 0, 0, "mouse", 1);
+        let up_fx = app.take_effects();
+        assert!(!up_fx.iter().any(|e| matches!(e, ShellEffect::Copy { .. })));
+    }
+
+    #[test]
+    fn held_s_probe_coalesces_reads_drops_stale_ones_and_releases_the_cache() {
+        let image = make_image_node("img", 0., 0., 200., 100., &"f".repeat(64));
+        let (mut app, _host) = app_with_role("probe_race", vec![image], Role::Editor, false);
+        let cam = app.core.shown_camera();
+        let left = cam.to_screen([40., 50.]);
+        let right = cam.to_screen([160., 50.]);
+        let void = cam.to_screen([100., 400.]);
+        let mut png = image::RgbaImage::new(2, 1);
+        png.put_pixel(0, 0, image::Rgba([0xaa, 0x22, 0x11, 0xff]));
+        png.put_pixel(1, 0, image::Rgba([0x11, 0x55, 0xcc, 0xff]));
+        let mut bytes = Vec::new();
+        png.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+
+        // Two cache misses while the first read runs: the newer one replaces the queued request.
+        app.key("s", "KeyS", 0, true);
+        app.pointer("down", 1, left[0], left[1], 0, 0, "mouse", 1);
+        let first = app.pending_adjust_pick.take().expect("first read");
+        app.reading_pixel_pick = true; // what `spawn_adjust_reads` sets while `first` is in flight
+        app.pointer("move", 1, right[0], right[1], 0, 0, "mouse", 0);
+        assert!(app.pending_adjust_pick.is_some(), "a miss during a read only queues the latest request");
+        // The stale first read fills the cache but answers the newer request, not its own point.
+        app.finish_adjust_pick(first, &bytes);
+        assert!(!app.reading_pixel_pick);
+        assert!(app.pending_adjust_pick.is_none(), "queued request answered from the fresh cache");
+        assert_eq!(app.core.hud_view().map(|h| h.text), Some("#1155CC".into()));
+
+        // A late read for an older sample never overwrites a newer synchronous void sample.
+        app.pixel_image_cache = None;
+        app.pointer("move", 1, left[0], left[1], 0, 0, "mouse", 0);
+        let late = app.pending_adjust_pick.take().expect("cache miss read");
+        app.pointer("move", 1, void[0], void[1], 0, 0, "mouse", 0);
+        let void_hud = app.core.hud_view().map(|h| h.text);
+        assert_ne!(void_hud, Some("#AA2211".into()));
+        app.finish_adjust_pick(late, &bytes);
+        assert_eq!(app.core.hud_view().map(|h| h.text), void_hud, "stale read dropped");
+        assert!(app.pixel_image_cache.is_some());
+
+        // Releasing the image cache (and a board change) drops the decoded copy.
+        app.dispatch_event(Event::Run(Action::ReleaseImageCache));
+        assert!(app.pixel_image_cache.is_none());
+    }
+
+    #[test]
+    fn keys_swallowed_by_an_active_drag_report_handled() {
+        let image = make_image_node("img", 0., 0., 200., 100., &"a".repeat(64));
+        let (mut app, _host) = app_with_role("swallow", vec![image], Role::Editor, false);
+        let [x, y] = screen_center(&app, "img");
+        app.pointer("down", 1, x, y, 0, 0, "mouse", 1);
+        app.pointer("move", 1, x + 40., y + 20., 0, 0, "mouse", 0);
+        assert!(app.core.gesture_active());
+        // Ctrl+S / F3 / Space must be blocked in the browser (preventDefault) while the drag owns keys.
+        assert!(app.key("s", "KeyS", 4, true));
+        assert!(app.key("F3", "F3", 0, true));
+        assert!(app.key(" ", "Space", 0, true));
+        assert!(app.core.gesture_active(), "swallowed keys keep the drag");
     }
 }

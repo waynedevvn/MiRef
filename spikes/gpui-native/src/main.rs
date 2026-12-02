@@ -169,7 +169,7 @@ enum Source {
 /// Settings for comparing renders: no interface over the canvas, a set window size, and a camera read from a file.
 struct Check { size: [f32; 2], camera: Option<std::path::PathBuf>, dump: Option<std::path::PathBuf> }
 
-struct Editing { id: String, state: Entity<TextareaState>, _events: Subscription, _selection: Subscription }
+struct Editing { id: String, state: Entity<TextareaState>, last_activity: Instant, started: Instant, _events: Subscription, _selection: Subscription }
 
 /// Shortest gap between two sends of local edits.
 const SEND_GAP: Duration = Duration::from_millis(50);
@@ -224,7 +224,17 @@ struct Studio {
     buttons_hidden: bool,
     /// Last tab-strip visibility applied to `BoardSession::viewport_area`.
     strip_viewport_active: bool,
+    /// Pointer is at (or held inside) the top / bottom window edge: reveals that edge's chrome.
+    edge_top: bool,
+    edge_bottom: bool,
+    /// Opacity of the top / bottom edge chrome (150 ms fade; unmounted when fully hidden).
+    fade_top: Cell<EdgeFade>,
+    fade_bottom: Cell<EdgeFade>,
+    /// Pending hide of an edge after the pointer left it (~180 ms), by generation.
+    edge_hide_gen: u64,
     space: bool,
+    /// Letter held for PureRef "Left MB + key" controls (V/Z/S/C/D), copied into `Pointer::held`.
+    held_keys: ref_core::gesture::HeldKeys,
     canvas_hovered: bool,
     pointer_at: Option<[f64; 2]>,
     canvas_cursor: ref_core::select::CanvasCursor,
@@ -241,6 +251,8 @@ struct Studio {
     /// Unsaved board title retained when a library rename fails (e.g. disconnected drive) so
     /// switching tabs or blurring never discards the typed title. Keyed by board id.
     pending_title: Option<(String, String)>,
+    /// The desktop tab strip shows the inline board-title editor for this tab.
+    title_rename: bool,
     /// Focus handles for the Adjust Color histogram level handles, keyed by handle node id.
     histogram_focus: HashMap<String, FocusHandle>,
     /// The screen harness holds a file drag that no OS drag backs (26-empty-board).
@@ -363,8 +375,8 @@ fn chord(key: &gpui_kit::Keystroke) -> ref_core::keys::Chord {
     let (name, shift) = match key.key.as_str() {
         "{" => ("[".into(), true),
         "}" => ("]".into(), true),
-        // Shift+= arrives as "+" with Shift held; the plus key itself is the shortcut.
-        "+" => ("+".into(), false),
+        // Shift+= arrives as "+" with Shift held: keep Shift when a primary/alt modifier is also held (`⇧⌘+`).
+        "+" if !(key.modifiers.platform || key.modifiers.control || key.modifiers.alt) => ("+".into(), false),
         name => (name.to_ascii_lowercase(), key.modifiers.shift),
     };
     ref_core::keys::Chord {
@@ -458,7 +470,14 @@ impl Studio {
         ref_core::library::set_session_id(&mut core, session_id.get());
         core.set_platform(ref_core::Platform::current());
         #[cfg(target_os = "macos")]
-        core.set_capabilities(ref_core::Capabilities::macos());
+        core.set_capabilities(ref_core::Capabilities::macos().with_canvas_first());
+        #[cfg(not(target_os = "macos"))]
+        core.set_capabilities(ref_core::Capabilities::all().with_canvas_first());
+        // Canvas-first window (PureRef style): chrome hidden until hovered or pinned. The gallery and
+        // screenshot harnesses keep the full chrome.
+        if !gallery && !is_screen {
+            core.set_capabilities(core.capabilities().with_canvas_first());
+        }
         core.set_system_locales(platform::system_locales());
         core.set_async_import(true);
         core.set_async_color_sort(true);
@@ -613,7 +632,13 @@ impl Studio {
             dpr: 2.,
             buttons_hidden: false,
             strip_viewport_active,
+            edge_top: false,
+            edge_bottom: false,
+            fade_top: Cell::new(EdgeFade::new()),
+            fade_bottom: Cell::new(EdgeFade::new()),
+            edge_hide_gen: 0,
             space: false,
+            held_keys: Default::default(),
             canvas_hovered: false,
             pointer_at: None,
             canvas_cursor: ref_core::select::CanvasCursor::Default,
@@ -628,6 +653,7 @@ impl Studio {
             selection_ui: Default::default(),
             ui_inputs: HashMap::new(),
             pending_title: None,
+            title_rename: false,
             histogram_focus: HashMap::new(),
             held_file_drag: false,
             native_drag_active: false,
@@ -658,6 +684,10 @@ impl Studio {
         if self.gallery {
             window.set_window_title(&ref_core::i18n::tr("MiRef — Widget Gallery"));
             return;
+        }
+        if self.bare {
+            // `--bare` windows never `mount` through a window host; apply the saved app opacity here.
+            self.apply_window_policy(window);
         }
         let event = match source {
             Source::CheckBoard(id) => id
@@ -712,6 +742,9 @@ impl Studio {
         let hide_buttons = self.hides_window_buttons();
         self.buttons_hidden = hide_buttons;
         platform::set_window_buttons(window, hide_buttons);
+        platform::set_window_corners(window);
+        // Another tab may have changed the window-wide app opacity since this tab last mounted.
+        self.core.reload_app_opacity();
         self.apply_window_policy(window);
         self.sync_stage(self.core.modes().slideshow.is_some(), window);
         platform::sync_canvas_bounds(window);
@@ -726,7 +759,86 @@ impl Studio {
 
     fn hides_window_buttons(&self) -> bool {
         let m = self.core.modes();
-        m.overlay || m.focus || m.slideshow.is_some()
+        m.overlay || m.focus || m.slideshow.is_some() || !self.titlebar_revealed()
+    }
+
+    /// Whether the top chrome (titlebar, tab strip, window buttons, top bar) is shown. Single place
+    /// for the rule so a later overlay-titlebar mode only changes this method.
+    pub(crate) fn titlebar_revealed(&self) -> bool {
+        let shown = edge_chrome_shown(
+            &EdgeChrome {
+                hides_chrome: self.core.modes().hides_chrome(),
+                canvas_first: self.core.capabilities().canvas_first,
+                pinned: self.core.chrome_pinned(),
+                edge: self.edge_top,
+            },
+            self.native_drag_active || self.core.menu_open() || self.core.context_menu_open(),
+        );
+        EdgeFade::step(&self.fade_top, shown)
+    }
+
+    /// Whether the bottom chrome (dock, pages, camera, minimap) is shown.
+    pub(crate) fn bottom_revealed(&self) -> bool {
+        let shown = edge_chrome_shown(
+            &EdgeChrome {
+                hides_chrome: self.core.modes().hides_chrome(),
+                canvas_first: self.core.capabilities().canvas_first,
+                pinned: self.core.chrome_pinned(),
+                edge: self.edge_bottom,
+            },
+            self.core.menu_open() || self.core.context_menu_open(),
+        );
+        EdgeFade::step(&self.fade_bottom, shown)
+    }
+
+    /// Current opacity of the top / bottom edge chrome.
+    pub(crate) fn top_alpha(&self) -> f32 { self.fade_top.get().alpha(Instant::now()) }
+    pub(crate) fn bottom_alpha(&self) -> f32 { self.fade_bottom.get().alpha(Instant::now()) }
+
+    /// Whether an edge fade is still running (the view must keep redrawing).
+    pub(crate) fn edge_fading(&self) -> bool {
+        let now = Instant::now();
+        self.fade_top.get().animating(now) || self.fade_bottom.get().animating(now)
+    }
+
+    /// Track the pointer against the top/bottom edge triggers (with a leave delay).
+    fn track_edges(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let h = self.size[1];
+        if h <= 0. || !self.core.capabilities().canvas_first {
+            return;
+        }
+        let top_zone = if self.edge_top { theme::TITLEBAR_H * 2. + 24. } else { EDGE_TRIGGER };
+        let bottom_zone = if self.edge_bottom { theme::DOCK_ISLAND_H + 48. } else { EDGE_TRIGGER };
+        let (top, bottom) = (y <= top_zone, y >= h - bottom_zone);
+        if top || bottom {
+            self.edge_hide_gen += 1;
+            if (top && !self.edge_top) || (bottom && !self.edge_bottom) {
+                self.edge_top |= top;
+                self.edge_bottom |= bottom;
+                // The tab strip (painted by the window host before this view) reads the traffic-light
+                // clearance, so update it and the native buttons now rather than at the next render.
+                let hide_buttons = self.hides_window_buttons();
+                self.buttons_hidden = hide_buttons;
+                platform::set_window_buttons(window, hide_buttons);
+                self.core.set_traffic_lights_shown(!window.is_fullscreen() && !hide_buttons);
+                cx.notify();
+            }
+        }
+        if (self.edge_top && !top) || (self.edge_bottom && !bottom) {
+            self.edge_hide_gen += 1;
+            let generation = self.edge_hide_gen;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(EDGE_LEAVE_MS)).await;
+                let _ = this.update(cx, |studio, cx| {
+                    if studio.edge_hide_gen == generation {
+                        studio.edge_top = false;
+                        studio.edge_bottom = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     fn renderer(&self) -> Option<&Renderer> {
@@ -735,14 +847,71 @@ impl Studio {
 
     fn apply_window_policy(&self, window: &Window) {
         let modes = self.core.modes();
+        let click_through = modes.effective_click_through();
+        let opacity = if modes.overlay {
+            modes.opacity
+        } else {
+            let app = ref_core::theme::app_opacity(&self.core) as f64 / 100.;
+            window_host::remember_app_opacity(app);
+            app
+        };
         platform::set_window_flags(
             window,
-            if modes.overlay { modes.overlay_on_top } else { modes.always_on_top },
+            modes.effective_level(),
             modes.overlay,
-            modes.overlay && modes.click_through,
-            if modes.overlay { modes.opacity } else { 1. },
+            click_through,
+            opacity,
         );
-        platform::set_click_through_hotkey_for_window(window, modes.overlay && modes.click_through);
+        platform::set_click_through_hotkey_for_window(window, click_through);
+        platform::set_window_locked(window, modes.window_locked);
+    }
+
+    fn resize_window_to_selection(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        // Fullscreen/slideshow stages and a locked window keep their geometry; bail before the
+        // camera moves so it never desyncs from a window that did not resize.
+        if window.is_fullscreen()
+            || platform::window_locked(window)
+            || self.core.modes().window_locked
+            || self.core.modes().slideshow.is_some()
+        {
+            return false;
+        }
+        let top_inset = shell::tab_strip::offset(self);
+        let Some(board) = self.core.board() else { return false };
+        let modes = self.core.modes();
+        let sel = self.core.selection();
+        let items: Vec<_> = if sel.is_empty() {
+            board.items().into_iter().filter(|n| modes.shows(n)).collect()
+        } else {
+            sel.iter()
+                .filter_map(|id| board.get(id))
+                .filter(|n| modes.shows(n))
+                .collect()
+        };
+        let Some(extent) = ref_core::camera::extent(&items) else { return false };
+        let Some(work_area) = platform::window_work_area(window, cx) else { return false };
+        // A maximized window fills the work area; the saved bounds are its pre-zoom frame.
+        let win_rect = if platform::window_is_maximized(window) {
+            work_area
+        } else {
+            platform::query_window_bounds(window)
+                .map(|r| [r.x, r.y, r.width, r.height])
+                .unwrap_or([work_area[0], work_area[1], self.size[0], self.size[1]])
+        };
+        let Some(plan) = window_host::plan_resize_to_selection(
+            win_rect,
+            extent,
+            self.core.camera(),
+            work_area,
+            [theme::WINDOW_MIN_W, theme::WINDOW_MIN_H],
+            16.0,
+            top_inset,
+        ) else {
+            return false;
+        };
+        self.core.set_camera(plan.camera);
+        platform::set_window_frame(window, plan.frame, cx);
+        true
     }
 
     fn sync_stage(&self, stage: bool, window: &Window) {
@@ -961,7 +1130,9 @@ impl Studio {
         let effects = self.session.unmount(&state);
         self.run_presentation_effects(effects);
         self.space = false;
+        self.held_keys.clear();
         self.ui_inputs.clear();
+        self.title_rename = false;
         self.ui_input_meta.clear();
         self.histogram_focus.clear();
         self.ui_sliders.clear();
@@ -990,8 +1161,13 @@ impl Studio {
         self.buttons_hidden = false;
         self.mounted = None;
         self.stage_claim = None;
+        self.shell_ui.right_down = None;
+        self.shell_ui.right_move_grab = None;
+        self.shell_ui.right_drag_pan = false;
+        self.shell_ui.locked_left_pan = false;
         platform::set_overlay_interactive_rects(window, Vec::new());
         platform::set_click_through_hotkey_for_window(window, false);
+        platform::set_window_locked(window, false);
         #[cfg(target_os = "macos")]
         {
             self.last_native_menu = None;
@@ -1501,6 +1677,7 @@ impl Studio {
         let events = cx.subscribe_in(&state, window, move |this, state, e: &InputEvent, window, cx| match e {
             InputEvent::Change => {
                 let value = state.read(cx).value().to_string();
+                if let Some(edit) = &mut this.editing { edit.last_activity = Instant::now(); }
                 this.dispatch_event(Event::Text(edit_id.clone(), value), window, cx);
             }
             InputEvent::Blur => {},
@@ -1515,11 +1692,27 @@ impl Studio {
             let start = text.get(..bytes.start).unwrap_or("").chars().count();
             let end = text.get(..bytes.end).unwrap_or("").chars().count();
             if this.core.text_selection() != Some(start..end) {
+                if let Some(edit) = &mut this.editing { edit.last_activity = Instant::now(); }
                 let _ = this.core.dispatch(Event::TextSelection(start..end), &Default::default());
                 cx.notify();
             }
         });
-        self.editing = Some(Editing { id: id.clone(), state, _events: events, _selection: selection });
+        let started = Instant::now();
+        self.editing = Some(Editing { id: id.clone(), state, last_activity: started, started, _events: events, _selection: selection });
+        let blink_id = id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+          let mut visible = true;
+          loop {
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+            let alive = this.update_in(cx, |studio, window, cx| {
+                if studio.editing.as_ref().is_none_or(|edit| edit.id != blink_id || edit.started != started) { return false; }
+                let next = !window.is_window_active() || (studio.editing.as_ref().unwrap().last_activity.elapsed().as_millis() / 530) % 2 == 0;
+                if next != visible { visible = next; cx.notify(); }
+                true
+            });
+            if !matches!(alive, Ok(true)) { break; }
+          }
+        }).detach();
         if self.sent {
             self.send_items(&[id]);
         }
@@ -1580,10 +1773,24 @@ impl Studio {
 
     fn finish_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(edit) = self.editing.take() else { return };
-        let _ = self.core.dispatch(Event::TextEnd, &Default::default());
+        let effects = self.core.dispatch(Event::TextEnd, &Default::default());
+        let mut removed = false;
+        for effect in effects {
+            match effect {
+                Effect::Error(message) => self.last_dispatch_error = Some(message),
+                Effect::Items { deleted, .. } => removed |= !deleted.is_empty(),
+                Effect::Net(out) => self.services.run_net(out),
+                _ => {}
+            }
+        }
         self.send_edits(cx);
         if self.sent {
-            self.send_items(&[edit.id]);
+            if removed {
+                self.scene.forget_extent();
+                self.send_all();
+            } else {
+                self.send_items(&[edit.id]);
+            }
         }
         self.focus.focus(window, cx);
         cx.notify();
@@ -1600,7 +1807,7 @@ impl Studio {
             cmd: e.modifiers.platform,
             ctrl: e.modifiers.control,
             clicks: e.click_count as u32,
-            space: self.space,
+            space: self.space, held: self.held_keys.get(),
             pressure: None,
         }
     }
@@ -1613,7 +1820,7 @@ impl Studio {
             cmd: e.modifiers.platform,
             ctrl: e.modifiers.control,
             clicks: 0,
-            space: self.space,
+            space: self.space, held: self.held_keys.get(),
             pressure: None,
         }
     }
@@ -1626,14 +1833,43 @@ impl Studio {
             cmd: e.modifiers.platform,
             ctrl: e.modifiers.control,
             clicks: e.click_count as u32,
-            space: self.space,
+            space: self.space, held: self.held_keys.get(),
+            pressure: None,
+        }
+    }
+
+    fn pan_pointer(at: [f64; 2]) -> Pointer {
+        Pointer {
+            at,
+            button: Button::Aux,
+            shift: false,
+            alt: false,
+            cmd: false,
+            ctrl: false,
+            clicks: 1,
+            space: false,
+            held: None,
             pressure: None,
         }
     }
 
     fn sync_cursor(&mut self, window: &Window) -> bool {
         let at = if self.canvas_hovered || self.core.rotating() { self.pointer_at } else { None };
-        let next = self.core.canvas_cursor(at, self.space);
+        let mut next = self.core.canvas_cursor(at, self.space);
+        let canvas_locked = self.core.settings().get("canvasLocked")
+            == Some(&ref_core::settings::Value::Bool(true));
+        if self.core.modes().window_locked
+            && !canvas_locked
+            && !self.core.gesture_active()
+            && self.canvas_hovered
+            && self.core.tool() == ref_core::tool::Tool::Select
+            && !ref_core::modes::is_crop_mode(&self.core)
+            && self.editing.is_none()
+            && next == ref_core::select::CanvasCursor::Default
+            && at.is_some_and(|p| self.core.empty_canvas_at(p))
+        {
+            next = ref_core::select::CanvasCursor::Grab;
+        }
         match next {
             ref_core::select::CanvasCursor::Rotate(angle) => {
                 platform::set_rotate_cursor_for_window(window, Some(angle))
@@ -1731,6 +1967,9 @@ impl Studio {
         ui_view::flush_dirty_table_inputs(self, window, cx);
         self.finish_edit(window, cx);
         self.focus.focus(window, cx);
+        self.shell_ui.right_move_grab = None;
+        self.shell_ui.right_drag_pan = false;
+        self.shell_ui.locked_left_pan = false;
         if e.button == MouseButton::Right {
             self.shell_ui.right_down = Some([f32::from(e.position.x), f32::from(e.position.y)]);
         } else {
@@ -1738,17 +1977,67 @@ impl Studio {
         }
         let pointer = self.pointer_from_down(e);
         self.pointer_at = Some(pointer.at);
-        self.dispatch_event(Event::PointerDown(pointer), window, cx);
-        if e.button == MouseButton::Left {
-            item_drag::begin_canvas_press(self, window, cx);
+        let locked = self.core.modes().window_locked;
+        if e.button == MouseButton::Left
+            && locked
+            && window_host::should_pan_left_while_locked(window_host::LeftPress {
+                window_locked: locked,
+                canvas_locked: self.core.settings().get("canvasLocked")
+                    == Some(&ref_core::settings::Value::Bool(true)),
+                tool: self.core.tool(),
+                crop_mode: ref_core::modes::is_crop_mode(&self.core),
+                editing_text: self.editing.is_some() || self.core.editing_table().is_some(),
+                modifiers: e.modifiers.shift || e.modifiers.alt || e.modifiers.control || e.modifiers.platform,
+                held: self.held_keys.get(),
+                clicks: e.click_count,
+                empty_canvas: self.core.empty_canvas_at(pointer.at),
+            })
+        {
+            self.shell_ui.locked_left_pan = true;
+            self.dispatch_event(Event::PointerDown(Self::pan_pointer(pointer.at)), window, cx);
+        } else {
+            self.dispatch_event(Event::PointerDown(pointer), window, cx);
+            if e.button == MouseButton::Left {
+                item_drag::begin_canvas_press(self, window, cx);
+            }
         }
         if self.sync_cursor(window) {
             cx.notify();
         }
     }
+    /// macOS right-drag window move: follow the cursor while Right is held, end the grab otherwise.
+    /// Returns true while the grab consumed the event.
+    #[cfg(target_os = "macos")]
+    fn right_grab_step(&mut self, right_held: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((mouse0, [x, y, w, h])) = self.shell_ui.right_move_grab else { return false };
+        if !right_held {
+            self.shell_ui.right_move_grab = None;
+            return false;
+        }
+        if let Some(m) = platform::mouse_screen_location() {
+            platform::set_window_frame(window, window_host::right_grab_frame(mouse0, [x, y, w, h], m), cx);
+        }
+        true
+    }
     fn mouse_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if self.right_grab_step(e.pressed_button == Some(MouseButton::Right), window, cx) {
+            return;
+        }
         let pointer = self.pointer_from_move(e);
         self.pointer_at = Some(pointer.at);
+        if e.pressed_button.is_none()
+            && (self.shell_ui.right_drag_pan || self.shell_ui.locked_left_pan)
+        {
+            self.shell_ui.right_drag_pan = false;
+            self.shell_ui.locked_left_pan = false;
+            self.shell_ui.right_down = None;
+            self.dispatch_event(Event::PointerUp(Self::pan_pointer(pointer.at)), window, cx);
+            if self.sync_cursor(window) {
+                cx.notify();
+            }
+            return;
+        }
         if e.pressed_button.is_none() && self.core.gesture_active() {
             let mut up = pointer;
             if let Some(btn) = self.core.active_gesture_button() {
@@ -1760,6 +2049,67 @@ impl Studio {
             }
             return;
         }
+        if self.shell_ui.locked_left_pan || self.shell_ui.right_drag_pan {
+            if self.dispatch_event(Event::PointerMove(Self::pan_pointer(pointer.at)), window, cx) {
+                cx.stop_propagation();
+            }
+            if self.sync_cursor(window) {
+                cx.notify();
+            }
+            return;
+        }
+        // PureRef right-drag moves the window when windowed/unlocked, pans when maximized, and
+        // stays still when locked; a click under 4 px still opens the context menu on release.
+        if e.pressed_button == Some(MouseButton::Right)
+            && let Some(start) = self.shell_ui.right_down
+            && (f32::from(e.position.x) - start[0]).hypot(f32::from(e.position.y) - start[1]) >= 4.
+        {
+            let drag_moves = self.core.drag_moves_window(
+                Button::Right, e.modifiers.shift, e.modifiers.alt, e.modifiers.control, e.modifiers.platform,
+            );
+            match window_host::route_right_drag(
+                drag_moves,
+                platform::window_is_maximized(window),
+                self.core.modes().window_locked,
+            ) {
+                window_host::RightDragAction::MoveWindow => {
+                    self.shell_ui.right_down = None;
+                    // macOS performWindowDragWithEvent: ignores a right-button drag: move the frame by hand.
+                    #[cfg(target_os = "macos")]
+                    if let Some(b) = platform::query_window_bounds(window) {
+                        // Grab point = the press point on screen (window origin + window-local press), so the cursor
+                        // source for the drag is only NSEvent::mouseLocation and the slop is not lost.
+                        let mouse0 = window_host::right_grab_origin([b.x, b.y], start);
+                        self.shell_ui.right_move_grab = Some((mouse0, [b.x, b.y, b.width, b.height]));
+                        self.right_grab_step(true, window, cx);
+                        return;
+                    }
+                    window.start_window_move();
+                    return;
+                }
+                window_host::RightDragAction::PanCanvas => {
+                    self.shell_ui.right_down = None;
+                    self.shell_ui.right_drag_pan = true;
+                    self.dispatch_event(
+                        Event::PointerDown(Self::pan_pointer([f64::from(start[0]), f64::from(start[1])])),
+                        window,
+                        cx,
+                    );
+                    if self.dispatch_event(Event::PointerMove(Self::pan_pointer(pointer.at)), window, cx) {
+                        cx.stop_propagation();
+                    }
+                    if self.sync_cursor(window) {
+                        cx.notify();
+                    }
+                    return;
+                }
+                window_host::RightDragAction::Ignore if drag_moves => {
+                    self.shell_ui.right_down = None;
+                    return;
+                }
+                window_host::RightDragAction::Ignore => {}
+            }
+        }
         if self.dispatch_event(Event::PointerMove(pointer), window, cx) {
             cx.stop_propagation();
         }
@@ -1768,6 +2118,26 @@ impl Studio {
         }
     }
     fn mouse_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if e.button == MouseButton::Right {
+            self.shell_ui.right_move_grab = None;
+        }
+        if (e.button == MouseButton::Left && self.shell_ui.locked_left_pan)
+            || (e.button == MouseButton::Right && self.shell_ui.right_drag_pan)
+        {
+            if e.button == MouseButton::Left {
+                self.shell_ui.locked_left_pan = false;
+            } else {
+                self.shell_ui.right_drag_pan = false;
+                self.shell_ui.right_down = None;
+            }
+            let pointer = self.pointer_from_up(e);
+            self.pointer_at = Some(pointer.at);
+            self.dispatch_event(Event::PointerUp(Self::pan_pointer(pointer.at)), window, cx);
+            if self.sync_cursor(window) {
+                cx.notify();
+            }
+            return;
+        }
         let right_click = if e.button == MouseButton::Right {
             self.shell_ui.right_down.take().and_then(|start| {
                 let pos = [f32::from(e.position.x), f32::from(e.position.y)];
@@ -1778,6 +2148,7 @@ impl Studio {
         };
         let pointer = self.pointer_from_up(e);
         self.pointer_at = Some(pointer.at);
+        // The held letter outlives the drag: only its key-up, blur or focus loss clears it.
         self.dispatch_event(Event::PointerUp(pointer), window, cx);
         if self.sync_cursor(window) {
             cx.notify();
@@ -1806,19 +2177,34 @@ impl Studio {
             && !mods.platform
             && self.editing.is_none()
             && !self.core.is_capturing_shortcut()
+            && !self.core.import_choice_open()
             // The slideshow uses Space to pause or step.
             && self.core.modes().slideshow.is_none()
         {
             self.space = true;
             cx.notify();
-            cx.stop_propagation();
-            return;
+            // Space still reaches the core (PureRef Focus image) on the first press; key repeat and a
+            // press during a drag only keep the pan modifier.
+            if event.is_held || self.core.gesture_active() {
+                cx.stop_propagation();
+                return;
+            }
+        }
+        // PureRef "Left MB + key": track V/Z/S/C/D while no text box or shortcut capture owns the keyboard.
+        if !mods.control && !mods.alt && !mods.platform && self.editing.is_none() && !self.core.is_capturing_shortcut() {
+            self.held_keys.key_down(&event.keystroke.key);
         }
         if self.dispatch_event(Event::Key(chord(&event.keystroke)), window, cx) {
             cx.stop_propagation();
         }
     }
-    fn key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
+    fn key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ch) = self.held_keys.key_up(&event.keystroke.key) {
+            self.dispatch_event(Event::HeldKeyUp(ch), window, cx);
+            if self.sync_cursor(window) {
+                cx.notify();
+            }
+        }
         if event.keystroke.key == "space" && self.space {
             self.space = false;
             cx.notify();
@@ -1937,6 +2323,26 @@ impl Studio {
             return vec![div().absolute().left(px(rot.hud[0] as f32)).top(px(rot.hud[1] as f32))
                 .w_0().flex().justify_center().child(hud).into_any_element()];
         }
+        if let Some(hud) = self.core.hud_view() {
+            let pill = div().flex().items_center().flex_shrink_0().whitespace_nowrap()
+                .h(px(theme::CTL_SM)).px(px(theme::SPACE_10)).gap(px(theme::SPACE_8))
+                .rounded(px(theme::R_SM)).bg(col(theme::DRAG_HUD_BG))
+                .border_1().border_color(col(theme::ACCENT_BORDER)).shadow(ui_view::shadows(&theme::SHADOW_POPOVER))
+                .font_family(theme::FONT_MONO).font_features(ui_view::tabular_nums())
+                .text_size(px(theme::TEXT_XS)).font_weight(FontWeight::MEDIUM)
+                .text_color(col(theme::INK_STRONG))
+                .when_some(hud.swatch, |d, [r, g, b]| {
+                    let swatch_rgba = (u32::from(r) << 24) | (u32::from(g) << 16) | (u32::from(b) << 8) | 0xff;
+                    d.child(
+                        div().size(px(12.)).rounded(px(3.)).flex_shrink_0()
+                            .bg(raw_col(swatch_rgba))
+                            .border_1().border_color(col(theme::LINE)),
+                    )
+                })
+                .child(hud.text);
+            return vec![div().absolute().left(px(hud.at[0] as f32)).top(px(hud.at[1] as f32))
+                .w_0().flex().justify_center().child(pill).into_any_element()];
+        }
         let Some(view) = self.core.drag_view() else { return Vec::new() };
         let mut out = Vec::new();
         // `.drag-active`: the moving artwork carries a gold ring in place of its handles.
@@ -1957,7 +2363,7 @@ impl Studio {
                 .right(px(theme::DRAG_GUIDE_INSET_X)).h(px(theme::DRAG_GUIDE_WIDTH))
                 .bg(col(theme::DRAG_GUIDE)).into_any_element());
         }
-        let camera = self.core.camera();
+        let camera = self.core.shown_camera();
         for seg in view.align_guides {
             let a = camera.to_screen(seg.from);
             let b = camera.to_screen(seg.to);
@@ -2090,7 +2496,7 @@ impl Studio {
         }).collect()
     }
 
-    fn canvas_selection_overlays(&self) -> Vec<AnyElement> {
+    fn canvas_selection_overlays(&self, window_active: bool) -> Vec<AnyElement> {
         // A slide shows the art alone (`14-slideshow.html`).
         if self.bare || self.gallery || self.core.modes().slideshow.is_some() {
             return Vec::new();
@@ -2098,7 +2504,7 @@ impl Studio {
         let Some(board) = self.core.board() else {
             return Vec::new();
         };
-        let cam = self.core.camera();
+        let cam = self.core.shown_camera();
         let mut out = Vec::new();
         for (at, label) in self.core.selection_gaps() {
             out.push(div().absolute().left(px(at[0] - theme::SPACE_22)).top(px(at[1] - theme::GAP_BADGE_H / 2.))
@@ -2111,9 +2517,12 @@ impl Studio {
         if let Some(edit) = &self.editing {
             if let Some(item) = board.get(&edit.id) {
                 let shown = ref_core::text::on_screen(item, cam.zoom);
-                let rects = self.core.text_selection_rects(&shown);
+                let mut rects = self.core.text_selection_rects(&shown);
+                if window_active && (edit.last_activity.elapsed().as_millis() / 530) % 2 == 1 {
+                    rects.retain(|(_, caret)| !caret);
+                }
                 let angle = ref_core::text::screen_angle(&shown, &cam) as f32;
-                let fill = |caret: bool| col(if caret { theme::TEXT_CARET } else { theme::ACCENT_SOFT });
+                let fill = |caret: bool| col(if caret { theme::INK } else { theme::ACCENT_SOFT });
                 if angle == 0. {
                     for (rect, caret) in rects {
                         out.push(div().absolute().left(px(rect[0])).top(px(rect[1])).w(px(rect[2])).h(px(rect[3]))
@@ -2454,6 +2863,7 @@ impl Studio {
         let mut pending_pixel: Option<[u8; 4]> = None;
         let mut pending_paste = false;
         let mut pending_retry_startup = false;
+        let mut pending_list_app_windows = false;
         let mut pending_media = Vec::new();
         let mut pending_open_intents: Vec<ref_core::OpenIntent> = Vec::new();
         let mut cancelled_import = false;
@@ -2465,20 +2875,62 @@ impl Studio {
                         pending_edit = Some(id);
                     }
                 }
+                Effect::Perform(Action::Maximize) => {
+                    if presented {
+                        platform::toggle_maximize_window(window, cx);
+                    }
+                }
+                Effect::Perform(Action::Minimize) => {
+                    if presented {
+                        window.minimize_window();
+                    }
+                }
+                Effect::Perform(Action::LockWindow) => {
+                    if presented {
+                        platform::set_window_locked(window, self.core.modes().window_locked);
+                    }
+                    need_view = true;
+                }
+                Effect::Perform(Action::RenameBoard) => {
+                    if presented {
+                        ui_view::begin_title_rename(self, window, cx);
+                    }
+                    need_view = true;
+                }
+                Effect::Perform(Action::NewWindow) => {
+                    let origin = presented.then(|| window.window_handle());
+                    cx.defer(move |cx| window_host::open_new_window(origin, cx));
+                }
+                Effect::Perform(Action::ResizeToSelection) => {
+                    if presented && self.resize_window_to_selection(window, cx) {
+                        need_view = true;
+                    }
+                }
                 Effect::Perform(_) => {}
                 Effect::PickPixel { asset, uv } => pending_pixel = self.sample_asset_pixel(&asset, uv),
-                Effect::Window { always_on_top, transparent, click_through, opacity } => {
+                Effect::Window { level, transparent, click_through, opacity } => {
                     if presented {
-                        platform::set_window_flags(window, always_on_top, transparent, click_through, opacity);
+                        if !transparent {
+                            window_host::remember_app_opacity(opacity);
+                        }
+                        platform::set_window_flags(window, level, transparent, click_through, opacity);
                         platform::set_click_through_hotkey_for_window(window, click_through);
                     }
                     need_all = true;
                 }
+                Effect::ListAppWindows => pending_list_app_windows = true,
                 Effect::ReleaseImageCache => {
                     self.avatar_cache.clear();
                     if let Some(renderer) = self.renderer() { renderer.release_images(); }
                 }
-                Effect::DragWindow => if presented { window.start_window_move(); },
+                Effect::DragWindow => {
+                    if presented
+                        && !self.core.modes().window_locked
+                        && !platform::window_is_maximized(window)
+                    {
+                        window.start_window_move();
+                    }
+                }
                 Effect::Media { id, playing, time, seek, looping, muted, volume, speed } => {
                     pending_media.push((id, ref_canvas::Media {
                         id: String::new(), playing, time, seek, looping, muted, volume, speed,
@@ -2523,7 +2975,10 @@ impl Studio {
                     pending_retry_startup = true;
                 }
                 Effect::RunBoardImport { job_id, board_id, name, bytes } => {
-                    self.importing_board = Some(board_id.clone());
+                    // A page import's scratch board is not a board the tab opens.
+                    if !self.core.is_page_import_scratch(&board_id) {
+                        self.importing_board = Some(board_id.clone());
+                    }
                     self.services.run_board_import(job_id, board_id, name, bytes);
                 }
                 Effect::CancelBoardImport(job_id) => {
@@ -2546,6 +3001,10 @@ impl Studio {
                         window_host::texture_budget_changed(budget, cx);
                     }
                     self.sync_renderer_settings(cx);
+                    // `appOpacity` (settings page, presets, `settings.json` reload) is window-wide.
+                    if presented {
+                        self.apply_window_policy(window);
+                    }
                     need_view = true;
                 }
                 Effect::Marquee(rect) => {
@@ -2593,7 +3052,9 @@ impl Studio {
                     }
                 }
                 Effect::Copy(text) => self.services.copy_text(text, cx),
-                Effect::CopyImage { png } => self.services.copy_image(png, cx),
+                Effect::CopyImage { bytes, mime, text } => self.services.copy_image(bytes, mime, text, cx),
+                // Desktop cores read media bytes themselves; per-image references are a web-shell effect.
+                Effect::ImageOutputs { .. } => {}
                 Effect::ReadClipboard => pending_paste = true,
                 Effect::Net(out) => self.services.run_net(out),
                 Effect::Auth(out) => {
@@ -2697,6 +3158,10 @@ impl Studio {
             }
             self.dispatch_event(Event::StartupRetried(outcome), window, cx);
         }
+        if pending_list_app_windows {
+            let windows = platform::list_app_windows();
+            self.dispatch_event(Event::AppWindows(windows), window, cx);
+        }
         self.refresh_favicon(window, cx);
         if presented && !board_changed && (title_changed || need_view && !view_only) {
             self.sync_window_title(window);
@@ -2768,6 +3233,10 @@ impl Studio {
     }
 
     pub(crate) fn dispatch_menu_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // A drag owns the keyboard: menu shortcuts must not change the board under its preview.
+        if self.core.gesture_active() {
+            return;
+        }
         self.dispatch_event(
             Event::Ui(ref_core::ui::Panel::MainMenu, id.to_owned(), ref_core::ui::Value::Click),
             window,
@@ -2843,7 +3312,7 @@ impl Drop for Studio {
 static NAV_GAP: Mutex<Option<Instant>> = Mutex::new(None);
 static RENDER_GAP: Mutex<Option<Instant>> = Mutex::new(None);
 
-const MODAL_PANELS: [ref_core::ui::Panel; 9] = [
+const MODAL_PANELS: [ref_core::ui::Panel; 11] = [
     ref_core::ui::Panel::Settings,
     ref_core::ui::Panel::Shortcuts,
     ref_core::ui::Panel::About,
@@ -2852,6 +3321,8 @@ const MODAL_PANELS: [ref_core::ui::Panel; 9] = [
     ref_core::ui::Panel::Lan,
     ref_core::ui::Panel::ImportMedia,
     ref_core::ui::Panel::ImportProgress,
+    ref_core::ui::Panel::ImportChoice,
+    ref_core::ui::Panel::Palette,
     ref_core::ui::Panel::Library,
 ];
 
@@ -2865,6 +3336,84 @@ fn canvas_bounds(window: &Window) -> CanvasBounds {
 }
 
 /// Set once the first healthy frame was reported to the update helper (once per process).
+/// Pointer distance from the window's top/bottom edge that reveals that edge's chrome.
+const EDGE_TRIGGER: f32 = 14.;
+/// Delay before revealed chrome hides after the pointer leaves it.
+const EDGE_LEAVE_MS: u64 = 180;
+
+/// Inputs of the edge-reveal rule for one window edge.
+struct EdgeChrome {
+    hides_chrome: bool,
+    canvas_first: bool,
+    pinned: bool,
+    /// The pointer is at (or held inside) this edge.
+    edge: bool,
+}
+
+/// Chrome of one edge is shown unless a hiding mode is on; without canvas-first it is always shown,
+/// otherwise when pinned, hovered, or held open by a drag or menu.
+fn edge_chrome_shown(c: &EdgeChrome, held: bool) -> bool {
+    !c.hides_chrome && (!c.canvas_first || c.pinned || c.edge || held)
+}
+
+/// Duration of the edge chrome fade.
+const EDGE_FADE_MS: f32 = 150.;
+
+/// Opacity animation of one edge's chrome: linear 150 ms toward shown (1) or hidden (0), instant under
+/// reduced motion. The first state seen is taken as is (no fade at launch).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EdgeFade {
+    from: f32,
+    to: f32,
+    since: Option<Instant>,
+    seen: bool,
+}
+
+impl EdgeFade {
+    const fn new() -> Self { Self { from: 0., to: 0., since: None, seen: false } }
+
+    fn alpha(&self, now: Instant) -> f32 {
+        match self.since {
+            Some(t) => {
+                let k = (now.saturating_duration_since(t).as_secs_f32() * 1000. / EDGE_FADE_MS).min(1.);
+                self.from + (self.to - self.from) * k
+            }
+            None => self.to,
+        }
+    }
+
+    fn animating(&self, now: Instant) -> bool {
+        self.since.is_some_and(|t| now.saturating_duration_since(t).as_secs_f32() * 1000. < EDGE_FADE_MS)
+    }
+
+    /// Mounted while shown or still fading out; unmounted (not drawn, not hit-tested) once at 0.
+    fn mounted(&self, now: Instant) -> bool { self.to > 0. || self.alpha(now) > 0. }
+
+    /// Aim at `shown` from `now`; `instant` skips the animation.
+    fn set(&mut self, shown: bool, now: Instant, instant: bool) {
+        let to = if shown { 1. } else { 0. };
+        if !self.seen {
+            *self = Self { from: to, to, since: None, seen: true };
+            return;
+        }
+        if to == self.to { return; }
+        self.from = self.alpha(now);
+        self.to = to;
+        self.since = if instant { None } else { Some(now) };
+    }
+
+    /// Update `cell` toward `shown` and return whether the chrome is mounted.
+    fn step(cell: &Cell<EdgeFade>, shown: bool) -> bool {
+        let now = Instant::now();
+        let mut fade = cell.get();
+        let changes = !fade.seen || (shown != (fade.to > 0.));
+        let instant = changes && platform::reduced_motion();
+        fade.set(shown, now, instant);
+        cell.set(fade);
+        fade.mounted(now)
+    }
+}
+
 static UPDATE_HEALTH_REPORTED: AtomicBool = AtomicBool::new(false);
 
 /// Health means "a window with a working canvas rendered a frame"; never under harness runs.
@@ -2879,10 +3428,9 @@ impl Render for Studio {
         let _span = ref_canvas::timing::frame::span("h.render");
         self.shell_ui.overlay_rects.borrow_mut().clear();
         let hide_buttons = self.hides_window_buttons();
-        if hide_buttons != self.buttons_hidden {
-            self.buttons_hidden = hide_buttons;
-            platform::set_window_buttons(window, hide_buttons);
-        }
+        // Every render, not only on change: it also puts the lights back if AppKit re-laid them.
+        self.buttons_hidden = hide_buttons;
+        platform::set_window_buttons(window, hide_buttons);
         // Native traffic lights are absent in macOS fullscreen: reserve their space only while shown.
         self.core.set_traffic_lights_shown(!window.is_fullscreen() && !hide_buttons);
         self.sync_native_menus(window, cx);
@@ -2917,7 +3465,26 @@ impl Render for Studio {
         let has_board = self.core.board().is_some();
         let board_visible = self.core.board_visible();
         let waiting = self.core.waiting_for_access();
-        let cam = self.core.camera();
+        // The focus toggle animates the camera with the clock: redraw the view every frame while it
+        // runs and once more when it settles.
+        // The OS reduced-motion setting is read at session start and whenever the window comes back to
+        // the front (the user may have changed it meanwhile), not every frame.
+        let active = window.is_window_active();
+        let motion_settled = if active && !self.motion_active {
+            self.core.set_reduced_motion(platform::reduced_motion())
+        } else {
+            false
+        };
+        self.motion_active = active;
+        let animating = self.core.camera_animating();
+        if (animating || self.view_anim || motion_settled) && self.sent && board_visible {
+            self.send_view();
+        }
+        if animating {
+            window.request_animation_frame();
+        }
+        self.view_anim = animating;
+        let cam = self.core.shown_camera();
         let editor = if board_visible {
             self.editing.as_ref().and_then(|edit| {
                 let item = self.core.board()?.get(&edit.id)?;
@@ -2938,7 +3505,7 @@ impl Render for Studio {
             None
         };
         let canvas_overlays = if !self.gallery && board_visible {
-            let mut overlays = self.canvas_selection_overlays();
+            let mut overlays = self.canvas_selection_overlays(window.is_window_active());
             overlays.extend(self.media_badges());
             // `.miref-overlay-win`: the overlay window's own dashed edge over a faint wash.
             if self.core.modes().overlay {
@@ -3090,6 +3657,12 @@ impl Render for Studio {
                             return;
                         }
                         let _ = move_studio.update(cx, |this, cx| {
+                            this.track_edges(f32::from(e.position.y), window, cx);
+                            #[cfg(target_os = "macos")]
+                            if this.right_grab_step(e.pressed_button == Some(MouseButton::Right), window, cx) {
+                                cx.stop_propagation();
+                                return;
+                            }
                             if let Some(drag) = this.shell_ui.dragging_table_resize {
                                 if e.pressed_button != Some(MouseButton::Left) {
                                     this.shell_ui.dragging_table_resize = None;
@@ -3202,6 +3775,16 @@ impl Render for Studio {
                             });
                             return;
                         }
+                        if phase == DispatchPhase::Capture && e.button == MouseButton::Right {
+                            // Release anywhere (over chrome that occludes the canvas, outside the window) ends the grab.
+                            let _ = up_studio.update(cx, |this, cx| {
+                                if this.shell_ui.right_move_grab.take().is_some() {
+                                    this.shell_ui.right_down = None;
+                                    cx.stop_propagation();
+                                }
+                            });
+                            return;
+                        }
                         if phase != DispatchPhase::Capture || e.button != MouseButton::Left {
                             return;
                         }
@@ -3256,6 +3839,16 @@ impl Render for Studio {
             platform::render_window_controls(window, hide_buttons)
         };
         let item_drag_overlay = item_drag::render_overlay(self, cx);
+        // 1 px low-contrast window border inside the OS corners; absent when maximized, fullscreen,
+        // overlay or click-through (no frame to draw), flat inside.
+        let window_border = (self.core.capabilities().canvas_first
+            && !window.is_fullscreen()
+            && !platform::window_is_maximized(window)
+            && !self.core.modes().overlay
+            && !self.core.modes().effective_click_through())
+        .then(|| {
+            div().absolute().inset_0().border_1().border_color(col(theme::LINE_STRONG)).into_any_element()
+        });
         let _ = self.sync_cursor(window);
         let cursor = shell::canvas_cursor(self.canvas_cursor);
         let root = div()
@@ -3268,7 +3861,7 @@ impl Render for Studio {
             .text_size(px(theme::TEXT_BASE))
             .child(color_drag_capture)
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| this.key(e, window, cx)))
-            .on_key_up(cx.listener(|this, e: &KeyUpEvent, _, cx| this.key_up(e, cx)));
+            .on_key_up(cx.listener(|this, e: &KeyUpEvent, window, cx| this.key_up(e, window, cx)));
         #[cfg(target_os = "macos")]
         let root = root
             .on_action(cx.listener(|this, cmd: &MenuCommand, window, cx| {
@@ -3300,6 +3893,23 @@ impl Render for Studio {
                     return;
                 }
                 if ref_core::keys::is_cancel_chord(&ch) && item_drag::handle_escape(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                // A drag swallows every chord but Escape before GPUI key bindings (menu shortcuts,
+                // ⌘Z, F-keys) can act; Space stays the pan/snap modifier.
+                if this.editing.is_none() && this.core.gesture_active() {
+                    let m = e.keystroke.modifiers;
+                    if e.keystroke.key == "space" && !m.control && !m.alt && !m.platform && !this.space {
+                        this.space = true;
+                        cx.notify();
+                    }
+                    if ref_core::keys::is_cancel_chord(&ch) {
+                        this.dispatch_event(Event::Key(ch), window, cx);
+                        if this.sync_cursor(window) {
+                            cx.notify();
+                        }
+                    }
                     cx.stop_propagation();
                     return;
                 }
@@ -3342,10 +3952,40 @@ impl Render for Studio {
                     let at = [f64::from(f32::from(e.position.x)), f64::from(f32::from(e.position.y))];
                     this.dispatch_event(Event::Wheel(wheel_input(e, at)), window, cx);
                 }))
-                .on_pinch(cx.listener(|this, e: &PinchEvent, window, cx| {
-                    let at = [f64::from(f32::from(e.position.x)), f64::from(f32::from(e.position.y))];
-                    this.dispatch_event(Event::Pinch { at, delta: f64::from(e.delta), alt: e.modifiers.alt }, window, cx);
-                })))
+                // `div().on_pinch` gates on `hitbox.is_hovered`, which `block_mouse_except_scroll`
+                // clears behind floating toolbars; gate on `should_handle_scroll` so pinch-zoom
+                // passes through non-scrollable toolbars just like two-finger scroll/pan.
+                .child({
+                    let view = cx.entity().downgrade();
+                    canvas(
+                        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                        move |_, hitbox, window, _| {
+                            let view = view.clone();
+                            window.on_mouse_event(move |e: &PinchEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                                    let at = [
+                                        f64::from(f32::from(e.position.x)),
+                                        f64::from(f32::from(e.position.y)),
+                                    ];
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.dispatch_event(
+                                            Event::Pinch {
+                                                at,
+                                                delta: f64::from(e.delta),
+                                                alt: e.modifiers.alt,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                }))
             .children(canvas_overlays)
             .children(editor)
             .children(shell)
@@ -3357,9 +3997,10 @@ impl Render for Studio {
             .children(modal)
             .children(window_controls)
             .children(item_drag_overlay)
+            .children(window_border)
             .children(toast_stack)
             .children(file_drop_target)
-            .when(self.core.modes().overlay && self.core.modes().click_through, |root| {
+            .when(self.core.modes().effective_click_through(), |root| {
                 let rects = self.shell_ui.overlay_rects.clone();
                 root.child(
                     canvas(
@@ -3442,8 +4083,9 @@ fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let first = raw_args.first().cloned();
     let second = raw_args.get(1).cloned();
-    // PureRef shows file colours as they are, so this trial does too.
-    ref_canvas::use_display_values(true);
+    // Colour-managed like PureRef: the canvas converts sRGB file colours to the Display P3 layer. Raw values made
+    // every fill and image look over-saturated next to PureRef (#ca1584 showed as #d6007f, 02/12).
+    ref_canvas::use_display_values(false);
     // Text comes from the font files through the Rust core, the same on every platform.
     ref_canvas::use_rust_text(true);
     let live_stats = std::env::var_os("MIREF_QUIET").is_none();
@@ -3544,6 +4186,7 @@ fn main() {
         }
         #[cfg(not(target_os = "macos"))]
         {
+            cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
             cx.on_action(|_: &Quit, cx| cx.defer(window_host::request_quit));
         }
         let is_screen = std::env::var_os("MIREF_SCREEN").is_some();
@@ -3625,6 +4268,41 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[std::prelude::v1::test]
+    fn edge_chrome_is_hidden_until_hovered_pinned_or_held_and_never_in_focus_modes() {
+        let c = |hides_chrome, canvas_first, pinned, edge| EdgeChrome { hides_chrome, canvas_first, pinned, edge };
+        // Not canvas-first (gallery, screenshots): always shown.
+        assert!(edge_chrome_shown(&c(false, false, false, false), false));
+        // Canvas-first default: canvas only.
+        assert!(!edge_chrome_shown(&c(false, true, false, false), false));
+        // Edge hover, pin, or an open menu / tab drag reveal it.
+        assert!(edge_chrome_shown(&c(false, true, false, true), false));
+        assert!(edge_chrome_shown(&c(false, true, true, false), false));
+        assert!(edge_chrome_shown(&c(false, true, false, false), true));
+        // Focus / overlay / slideshow suppress it even when pinned or hovered.
+        assert!(!edge_chrome_shown(&c(true, true, true, true), true));
+        assert!(!edge_chrome_shown(&c(true, false, false, false), false));
+    }
+
+    #[std::prelude::v1::test]
+    fn edge_fade_runs_150_ms_then_unmounts_and_is_instant_when_asked() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut f = EdgeFade::new();
+        f.set(false, t0, false);
+        assert!(!f.mounted(t0), "first state is taken as is");
+        f.set(true, t0, false);
+        assert!(f.mounted(t0) && f.alpha(t0) == 0. && f.animating(t0));
+        assert!((f.alpha(ms(75)) - 0.5).abs() < 0.01);
+        assert!(f.alpha(ms(150)) == 1. && !f.animating(ms(150)));
+        f.set(false, ms(200), false);
+        assert!(f.mounted(ms(300)), "still fading out");
+        assert!(f.alpha(ms(300)) > 0. && f.alpha(ms(300)) < 1.);
+        assert!(!f.mounted(ms(350)), "fully hidden: not mounted");
+        f.set(true, ms(400), true);
+        assert!(f.alpha(ms(400)) == 1. && !f.animating(ms(400)), "reduced motion jumps");
+    }
 
     #[std::prelude::v1::test]
     fn update_health_reports_once_and_only_with_a_canvas_outside_harness_runs() {

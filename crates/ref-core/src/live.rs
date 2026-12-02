@@ -46,6 +46,23 @@ const MAX_ROTATION: f64 = 1e6;
 pub struct LivePresence {
     pub preview: Option<LivePreview>,
     pub draft: Option<LiveDraft>,
+    /// Ink shape of a `LiveDraft::Stroke`. Not part of the postcard body: it travels in the
+    /// append-only [`LiveTail`] after it, which builds before ink v1 ignore.
+    #[serde(skip)]
+    pub ink: Option<LiveInkTail>,
+}
+
+/// Bytes after the postcard body of a presence message. Append-only: add optional fields at the end.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveTail {
+    pub ink: Option<LiveInkTail>,
+}
+
+/// Pressures (sampled at the draft's point indices) and outline parameters of a live ink stroke.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LiveInkTail {
+    pub pressures: Vec<u8>,
+    pub ink: ref_editor::Ink,
 }
 
 /// Preview overlay for existing committed items (`Board::preview`).
@@ -192,18 +209,37 @@ pub(crate) enum ResolvedItemPreview {
 }
 
 /// Encode a `LivePresence` with the version byte prefix, enforcing [`MAX_LIVE_PRESENCE_BYTES`].
+/// An ink tail goes after the body only when the draft is a stroke and the whole message fits.
 pub fn encode(live: &LivePresence) -> Vec<u8> {
     if live.preview.is_none() && live.draft.is_none() {
         return Vec::new();
     }
+    let mut out = encode_body(live);
+    if out.is_empty() {
+        return out;
+    }
+    if let Some(ink) = &live.ink
+        && matches!(&live.draft, Some(LiveDraft::Stroke { points, highlighter: false, .. }) if points.len() == ink.pressures.len())
+        && let Ok(tail) = postcard::to_stdvec(&LiveTail { ink: Some(ink.clone()) })
+        && out.len() + tail.len() <= MAX_LIVE_PRESENCE_BYTES
+    {
+        out.extend_from_slice(&tail);
+    }
+    out
+}
+
+fn encode_body(live: &LivePresence) -> Vec<u8> {
+    let with_version = |body: Vec<u8>| {
+        let mut out = Vec::with_capacity(1 + body.len());
+        out.push(LIVE_PRESENCE_VERSION);
+        out.extend_from_slice(&body);
+        out
+    };
     let Ok(body) = postcard::to_stdvec(live) else {
         return Vec::new();
     };
     if 1 + body.len() <= MAX_LIVE_PRESENCE_BYTES {
-        let mut out = Vec::with_capacity(1 + body.len());
-        out.push(LIVE_PRESENCE_VERSION);
-        out.extend_from_slice(&body);
-        return out;
+        return with_version(body);
     }
     // Oversized item patch list: fall back to a compact ghost box if possible.
     if let Some(LivePreview::Items(patches)) = &live.preview
@@ -212,20 +248,19 @@ pub fn encode(live: &LivePresence) -> Vec<u8> {
         let fallback = LivePresence {
             preview: Some(LivePreview::GhostBox(rect)),
             draft: live.draft.clone(),
+            ink: None,
         };
         if let Ok(fb_body) = postcard::to_stdvec(&fallback)
             && 1 + fb_body.len() <= MAX_LIVE_PRESENCE_BYTES
         {
-            let mut out = Vec::with_capacity(1 + fb_body.len());
-            out.push(LIVE_PRESENCE_VERSION);
-            out.extend_from_slice(&fb_body);
-            return out;
+            return with_version(fb_body);
         }
     }
     Vec::new()
 }
 
-/// Decode and strictly validate untrusted `Presence::live` bytes.
+/// Decode and strictly validate untrusted `Presence::live` bytes. A tail that does not parse or
+/// validate is dropped; it never invalidates the body.
 pub fn decode(bytes: &[u8]) -> Option<LivePresence> {
     if bytes.is_empty() || bytes.len() > MAX_LIVE_PRESENCE_BYTES {
         return None;
@@ -233,8 +268,24 @@ pub fn decode(bytes: &[u8]) -> Option<LivePresence> {
     if bytes[0] != LIVE_PRESENCE_VERSION {
         return None;
     }
-    let raw: LivePresence = postcard::from_bytes(&bytes[1..]).ok()?;
-    validate(raw)
+    let (raw, rest): (LivePresence, &[u8]) = postcard::take_from_bytes(&bytes[1..]).ok()?;
+    let mut live = validate(raw)?;
+    if !rest.is_empty()
+        && let Ok(tail) = postcard::from_bytes::<LiveTail>(rest)
+    {
+        live.ink = tail.ink.filter(|ink| valid_ink_tail(ink, live.draft.as_ref()));
+    }
+    Some(live)
+}
+
+fn valid_ink_tail(tail: &LiveInkTail, draft: Option<&LiveDraft>) -> bool {
+    let Some(LiveDraft::Stroke { points, highlighter: false, .. }) = draft else { return false };
+    let ink = &tail.ink;
+    tail.pressures.len() == points.len()
+        && (0.0..=1.0).contains(&ink.thinning)
+        && (0.0..=1.0).contains(&ink.smoothing)
+        && (0.0..=64.0).contains(&ink.taper_start)
+        && (0.0..=64.0).contains(&ink.taper_end)
 }
 
 pub(crate) fn build_local(core: &Core) -> Option<LivePresence> {
@@ -243,6 +294,7 @@ pub(crate) fn build_local(core: &Core) -> Option<LivePresence> {
     }
     let mut draft: Option<LiveDraft> = None;
     let mut preview: Option<LivePreview> = None;
+    let mut ink_tail: Option<LiveInkTail> = None;
 
     if let Some(board) = core.board.as_ref()
         && board.has_preview()
@@ -269,7 +321,13 @@ pub(crate) fn build_local(core: &Core) -> Option<LivePresence> {
     }
 
     if draft.is_none() {
-        if let Some(outline) = core.crop_outline() {
+        if let Some(ink) = core.live_ink() {
+            draft = stroke_draft(ink.points, [0.0, 0.0], ink.width, false);
+            let pressures: Vec<u8> = draft_indices(ink.points.len()).map(|i| ink.pressures[i]).collect();
+            if matches!(&draft, Some(LiveDraft::Stroke { points, .. }) if points.len() == pressures.len()) {
+                ink_tail = Some(LiveInkTail { pressures, ink: ink.ink });
+            }
+        } else if let Some(outline) = core.crop_outline() {
             draft = marquee_to_live(outline).map(LiveDraft::Crop);
         } else if let Some(marquee) = core.shaped_marquee()
             && !matches!(marquee, Marquee::Rect(_))
@@ -281,7 +339,7 @@ pub(crate) fn build_local(core: &Core) -> Option<LivePresence> {
     if preview.is_none() && draft.is_none() {
         None
     } else {
-        Some(LivePresence { preview, draft })
+        Some(LivePresence { preview, draft, ink: ink_tail })
     }
 }
 
@@ -299,24 +357,33 @@ fn draft_from_create_node(node: &Node) -> Option<LiveDraft> {
         }
         return Some(LiveDraft::Connector { from, to });
     }
-    let world_pts: Vec<[f64; 2]> = node
-        .points
-        .iter()
-        .map(|p| [node.x + p[0], node.y + p[1]])
+    stroke_draft(&node.points, [node.x, node.y], node.stroke_width, node.highlighter)
+}
+
+/// Indices of the at most [`MAX_DRAFT_POINTS`] points a stroke draft samples.
+fn draft_indices(len: usize) -> impl Iterator<Item = usize> {
+    let count = len.min(MAX_DRAFT_POINTS);
+    (0..count).map(move |i| if len <= MAX_DRAFT_POINTS { i } else { (i * (len - 1)) / (MAX_DRAFT_POINTS - 1) })
+}
+
+fn stroke_draft(points: &[[f64; 2]], origin: [f64; 2], width: f64, highlighter: bool) -> Option<LiveDraft> {
+    // Pick the downsampled indices directly, without copying the whole stroke.
+    let world_pts: Vec<[f64; 2]> = draft_indices(points.len())
+        .map(|i| [origin[0] + points[i][0], origin[1] + points[i][1]])
         .filter(|&p| finite_pt(p))
         .collect();
     if world_pts.len() < 2 {
         return None;
     }
-    let width = if node.stroke_width.is_finite() && node.stroke_width > 0.0 {
-        node.stroke_width.clamp(0.5, 4096.0) as f32
+    let width = if width.is_finite() && width > 0.0 {
+        width.clamp(0.5, 4096.0) as f32
     } else {
         2.0
     };
     Some(LiveDraft::Stroke {
-        points: downsample_points(&world_pts, MAX_DRAFT_POINTS),
+        points: world_pts,
         width,
-        highlighter: node.highlighter,
+        highlighter,
     })
 }
 
@@ -704,8 +771,11 @@ pub(crate) fn merge_live_presence(
             },
         },
     };
-    let draft = top.draft.clone().or_else(|| base.draft.clone());
-    LivePresence { preview, draft }
+    let (draft, ink) = match &top.draft {
+        Some(draft) => (Some(draft.clone()), top.ink.clone()),
+        None => (base.draft.clone(), base.ink.clone()),
+    };
+    LivePresence { preview, draft, ink }
 }
 
 /// Drop held commit previews whose committed board nodes were undone, deleted, or modified by an
@@ -1201,7 +1271,8 @@ fn validate_patch(mut p: LiveItemPatch) -> Option<LiveItemPatch> {
         return None;
     }
     if let Some(Some(tb)) = p.text_box
-        && (!finite_pos_size(tb[0]) || !finite_pos_size(tb[1]))
+        // A zero height is an auto-height box (pasted text, PureRef notes, side-handle re-wraps).
+        && (!finite_pos_size(tb[0]) || !finite_size(tb[1]))
     {
         return None;
     }
@@ -1243,7 +1314,7 @@ fn validate_preview(preview: LivePreview) -> Option<LivePreview> {
 fn validate(raw: LivePresence) -> Option<LivePresence> {
     let preview = raw.preview.and_then(validate_preview);
     let draft = raw.draft.and_then(validate_draft);
-    (preview.is_some() || draft.is_some()).then_some(LivePresence { preview, draft })
+    (preview.is_some() || draft.is_some()).then_some(LivePresence { preview, draft, ink: None })
 }
 
 #[cfg(test)]
@@ -1260,6 +1331,7 @@ mod tests {
                     base_first: [100.0, 200.0],
                 }),
                 draft: None,
+                ink: None,
             },
             LivePresence {
                 preview: Some(LivePreview::GhostBox([10.0, 20.0, 300.0, 400.0])),
@@ -1268,10 +1340,12 @@ mod tests {
                     width: 4.0,
                     highlighter: true,
                 }),
+                ink: None,
             },
             LivePresence {
                 preview: None,
                 draft: Some(LiveDraft::Connector { from: [1.0, 2.0], to: [50.0, 60.0] }),
+                ink: None,
             },
             LivePresence {
                 preview: None,
@@ -1280,10 +1354,12 @@ mod tests {
                     radii: [20.0, 30.0],
                     rotation: 15.0,
                 })),
+                ink: None,
             },
             LivePresence {
                 preview: None,
                 draft: Some(LiveDraft::Marquee(LiveMarquee::Lasso(vec![[0.0, 0.0], [10.0, 0.0], [5.0, 10.0]]))),
+                ink: None,
             },
         ];
         for case in cases {
@@ -1291,6 +1367,93 @@ mod tests {
             assert_eq!(bytes[0], LIVE_PRESENCE_VERSION);
             assert_eq!(decode(&bytes), Some(case));
         }
+    }
+
+    fn ink_stroke(n: usize) -> LivePresence {
+        let points: Vec<[f64; 2]> = (0..n).map(|i| [i as f64 * 3.0, (i as f64 * 0.4).sin() * 20.0]).collect();
+        LivePresence {
+            preview: None,
+            draft: Some(LiveDraft::Stroke { points, width: 6.0, highlighter: false }),
+            ink: Some(LiveInkTail {
+                pressures: (0..n).map(|i| (40 + i * 2).min(255) as u8).collect(),
+                ink: crate::ink::PenPreset::Brush.params().0,
+            }),
+        }
+    }
+
+    #[test]
+    fn ink_tail_is_invisible_to_old_readers_and_optional_for_new_ones() {
+        /// Today's (pre-ink) message type and decoder, frozen.
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct OldPresence {
+            preview: Option<LivePreview>,
+            draft: Option<LiveDraft>,
+        }
+        let live = ink_stroke(40);
+        let bytes = encode(&live);
+        assert!(bytes.len() > encode_body(&live).len(), "tail appended");
+        let old: OldPresence = postcard::from_bytes(&bytes[1..]).unwrap();
+        assert_eq!(old, OldPresence { preview: live.preview.clone(), draft: live.draft.clone() });
+        assert_eq!(decode(&bytes), Some(live.clone()));
+
+        // An old sender (no tail) decodes in v1 with no ink.
+        let plain = LivePresence { ink: None, ..live.clone() };
+        assert_eq!(encode_body(&live), encode(&plain));
+        assert_eq!(decode(&encode(&plain)), Some(plain));
+    }
+
+    #[test]
+    fn bad_ink_tail_keeps_the_body_and_drops_the_tail() {
+        let live = ink_stroke(40);
+        let body = encode_body(&live);
+        let tail = |ink: LiveInkTail| postcard::to_stdvec(&LiveTail { ink: Some(ink) }).unwrap();
+        let good = live.ink.clone().unwrap();
+        let mut bad = vec![
+            tail(LiveInkTail { pressures: vec![128; 39], ..good.clone() }),
+            vec![0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            vec![1],
+        ];
+        for edit in [
+            |i: &mut ref_editor::Ink| i.thinning = 1.5,
+            |i: &mut ref_editor::Ink| i.smoothing = -0.1,
+            |i: &mut ref_editor::Ink| i.taper_start = f32::NAN,
+            |i: &mut ref_editor::Ink| i.taper_end = 65.0,
+        ] {
+            let mut ink = good.clone();
+            edit(&mut ink.ink);
+            bad.push(tail(ink));
+        }
+        for extra in bad {
+            let bytes = [body.as_slice(), &extra].concat();
+            let decoded = decode(&bytes).expect("a bad tail never invalidates the body");
+            assert_eq!(decoded, LivePresence { ink: None, ..live.clone() }, "tail {extra:?}");
+        }
+        // A tail on a highlighter draft is ignored too.
+        let mut marker = live.clone();
+        if let Some(LiveDraft::Stroke { highlighter, .. }) = marker.draft.as_mut() { *highlighter = true; }
+        let bytes = [encode_body(&marker).as_slice(), &tail(good)].concat();
+        assert_eq!(decode(&bytes).unwrap().ink, None);
+    }
+
+    #[test]
+    fn ink_tail_counts_toward_the_size_limit() {
+        let mut live = ink_stroke(MAX_DRAFT_POINTS);
+        let tail_len = postcard::to_stdvec(&LiveTail { ink: live.ink.clone() }).unwrap().len();
+        // Pad a move preview so the body alone leaves less room than the tail needs.
+        let target = MAX_LIVE_PRESENCE_BYTES - tail_len + 1;
+        let body_len = |live: &mut LivePresence, n: usize| {
+            live.preview = Some(LivePreview::Move { ids: vec!["x".repeat(n)], delta: [1.0, 1.0], base_first: [0.0, 0.0] });
+            encode_body(live).len()
+        };
+        let mut n = MAX_LIVE_PRESENCE_BYTES / 2;
+        n = n + target - body_len(&mut live, n);
+        while body_len(&mut live, n) > target { n -= 1; }
+        while body_len(&mut live, n) < target { n += 1; }
+        let bytes = encode(&live);
+        assert_eq!(bytes, encode_body(&live), "tail left out");
+        assert!(bytes.len() <= MAX_LIVE_PRESENCE_BYTES);
+        body_len(&mut live, n - 1);
+        assert_eq!(encode(&live).len(), MAX_LIVE_PRESENCE_BYTES, "the tail still fits one byte earlier");
     }
 
     #[test]
@@ -1306,6 +1469,7 @@ mod tests {
                 base_first: [0.0, 0.0],
             }),
             draft: None,
+            ink: None,
         };
         assert_eq!(decode(&encode(&nan_move)), None);
 
@@ -1316,6 +1480,7 @@ mod tests {
                 base_first: [0.0, 0.0],
             }),
             draft: None,
+            ink: None,
         };
         assert_eq!(decode(&encode(&too_many)), None);
 
@@ -1326,6 +1491,7 @@ mod tests {
                 width: 2.0,
                 highlighter: false,
             }),
+            ink: None,
         };
         assert_eq!(decode(&encode(&bad_stroke)), None);
     }
@@ -1370,7 +1536,7 @@ mod tests {
             footer_row: false,
         });
         let patch = diff_patch(&cur, &base);
-        let live = LivePresence { preview: Some(LivePreview::Items(vec![patch])), draft: None };
+        let live = LivePresence { preview: Some(LivePreview::Items(vec![patch])), draft: None, ink: None };
         let bytes = encode(&live);
         let decoded = decode(&bytes).expect("default footer-disabled table_style must round-trip");
         assert_eq!(decoded, live);
@@ -1390,7 +1556,7 @@ mod tests {
         scaled.width = 300.0;
         scaled.height = 150.0;
         scaled.stroke_width = 6.0;
-        let live = LivePresence { preview: Some(build_preview(&[(&scaled, &base)])), draft: None };
+        let live = LivePresence { preview: Some(build_preview(&[(&scaled, &base)])), draft: None, ink: None };
         let decoded = decode(&encode(&live)).unwrap();
         let Some(LivePreview::Items(mut patches)) = decoded.preview else { panic!("expected Items") };
         let applied = apply_resolved(&base, &ResolvedItemPreview::Patch(patches.remove(0)), |_| None);
@@ -1406,7 +1572,7 @@ mod tests {
         let img_cur = crate::transform::set_crop_box(&img_base, [0.2, 0.1, 0.7, 0.8]);
         assert_eq!(img_cur.crop_shape, CropShape::Rect);
         assert!(img_cur.crop_mask.is_none());
-        let live = LivePresence { preview: Some(build_preview(&[(&img_cur, &img_base)])), draft: None };
+        let live = LivePresence { preview: Some(build_preview(&[(&img_cur, &img_base)])), draft: None, ink: None };
         let decoded = decode(&encode(&live)).unwrap();
         let Some(LivePreview::Items(mut patches)) = decoded.preview else { panic!("expected Items") };
         let applied = apply_resolved(&img_base, &ResolvedItemPreview::Patch(patches.remove(0)), |_| None);
@@ -1458,7 +1624,7 @@ mod tests {
             2..9,
             &crate::edit::Edit::Color(crate::edit::ColorTarget::TextColor, "#ff0000".into()),
         );
-        let live = LivePresence { preview: Some(build_preview(&[(&previewed, &note)])), draft: None };
+        let live = LivePresence { preview: Some(build_preview(&[(&previewed, &note)])), draft: None, ink: None };
         let decoded = decode(&encode(&live)).unwrap();
         let Some(LivePreview::Items(mut patches)) = decoded.preview else { panic!("expected Items") };
         let applied = apply_resolved(&note, &ResolvedItemPreview::Patch(patches.remove(0)), |_| None);
@@ -1514,6 +1680,7 @@ mod tests {
                 base_first: [100.0, 100.0],
             }),
             draft: None,
+            ink: None,
         };
         board.commit(ref_editor::Command::Delete { ids: vec!["r1".into()] }).unwrap();
         let deleted = HashSet::from(["r1"]);
@@ -1534,6 +1701,7 @@ mod tests {
                 base_first: [100.0, 100.0],
             }),
             draft: None,
+            ink: None,
         };
         r1.x = 150.0;
         board2.commit(ref_editor::Command::Put { items: vec![r1.clone()] }).unwrap();
@@ -1558,6 +1726,7 @@ mod tests {
                 base_first: [100.0, 100.0],
             }),
             draft: None,
+            ink: None,
         };
         assert!(prune_live_for_import(&mut live3, &board3, &HashSet::from(["r1"]), &HashSet::new()));
         let merged3 = merge_peer_previews(live3.preview.iter());
@@ -1570,6 +1739,7 @@ mod tests {
         let mut items_live = LivePresence {
             preview: Some(LivePreview::Items(vec![move_patch_from_node(board3.committed("r1").unwrap())])),
             draft: None,
+            ink: None,
         };
         assert!(prune_live_for_import(&mut items_live, &board3, &HashSet::from(["r1"]), &HashSet::new()));
         assert!(items_live.preview.is_none(), "locked item patch must be dropped");

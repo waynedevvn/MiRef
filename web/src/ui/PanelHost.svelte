@@ -15,6 +15,12 @@
   import { focusUiNode } from './widgets/focus';
   import { computePopoverPlacement } from './popoverPosition';
   import { topPhoneOverlay, type PhoneOverlay } from './phoneOverlay';
+  import {
+    PANEL_MARGIN,
+    TOPBAR_CLEARANCE,
+    placeSelectionBar,
+    type SelectionBarPin,
+  } from './selectionBarPosition';
 
   const PHONE_MAX_WIDTH = 600;
   /** A phone on its side: lower than this and narrower than `PHONE_LANDSCAPE_MAX_WIDTH` (miref-web `compact_layout`). */
@@ -28,12 +34,9 @@
   /** Popovers centred on their trigger instead of left-aligned (the dock palettes). */
   const CENTERED_POPOVERS = DOCK_PALETTE_POPOVERS;
   const DOCK_SHARED_ROW_MIN_W = 1024;
-  const SELECTION_TOOL_GAP = 40;
-  const PANEL_MARGIN = 14;
   const MENU_MARGIN = 12;
   const POPOVER_MARGIN = 8;
   const POPOVER_GAP = 6;
-  const TOPBAR_CLEARANCE = 64;
   /** Height of the one-row phone top bar plus its gap: phone sheets stop below it. */
   const PHONE_TOPBAR_CLEARANCE = 56;
   /** Widest phone sheet (a phone on its side); upright phones are narrower, so their sheets are full width. */
@@ -243,6 +246,11 @@
     iconBase: () => iconBase,
     warnUnknown: warnUnknownOnce,
     label: (key) => labels()[key],
+    resumeTextEdit: () => {
+      if (isTextEditing) {
+        rootEl?.ownerDocument.querySelector<HTMLElement>('[data-miref-text-sink]')?.focus({ preventScroll: true });
+      }
+    },
   });
 
   let labelCache: Partial<Record<string, string>> | null = null;
@@ -286,7 +294,7 @@
 
     const phoneBottom = isPhone ? rootEl.querySelector<HTMLElement>('.miref-bottom-phone') : null;
     for (const surface of surfaces) {
-      const anchor = surface.closest<HTMLElement>('.miref-popover, .miref-select');
+      const anchor = surface.closest<HTMLElement>('.miref-popover, .miref-select, .miref-stepper');
       if (!anchor) continue;
       const anchorRect = anchor.getBoundingClientRect();
       if (phoneBottom && anchor.matches(PHONE_SHEET_POPOVERS)) {
@@ -294,6 +302,7 @@
         continue;
       }
       surface.classList.remove('is-phone-sheet');
+      const scrollTop = surface.scrollTop;
 
       surface.style.position = 'fixed';
       surface.style.left = '0px';
@@ -331,9 +340,9 @@
         minTop,
         maxBottom,
         gap: POPOVER_GAP,
-        preferRight: surface.classList.contains('miref-select-list'),
+        preferRight: surface.classList.contains('miref-select-list') && !surface.classList.contains('miref-stepper-list'),
         preferAbove: inDock,
-        centerOnAnchor: anchor.matches(CENTERED_POPOVERS),
+        centerOnAnchor: anchor.matches(CENTERED_POPOVERS) || surface.classList.contains('miref-stepper-list'),
         bar: barRect
           ? { left: barRect.left, top: barRect.top, width: barRect.width, height: barRect.height }
           : null,
@@ -344,6 +353,7 @@
       surface.style.left = `${Math.round(placement.left - cbLeft)}px`;
       surface.style.top = `${Math.round(placement.top - cbTop)}px`;
       surface.style.maxHeight = `${Math.floor(placement.maxHeight)}px`;
+      surface.scrollTop = scrollTop;
     }
   }
 
@@ -466,7 +476,11 @@
     mq?.addEventListener?.('change', updateCoarse);
 
     let mo: MutationObserver | null = null;
-    const onScrollCapture = () => repositionPopovers();
+    const onScrollCapture = (event: Event) => {
+      // A list scrolls its options in place. Re-measuring it can reset that scroll position.
+      if (event.target instanceof Element && event.target.matches('.miref-select-list')) return;
+      repositionPopovers();
+    };
     if (rootEl) {
       rootEl.addEventListener('scroll', onScrollCapture, true);
       if (typeof MutationObserver !== 'undefined') {
@@ -541,7 +555,17 @@
   const mainMenu = $derived(panelMap.get('mainMenu') ?? null);
   const settings = $derived(panelMap.get('settings') ?? null);
   const importMedia = $derived(panelMap.get('importMedia') ?? null);
+  const importChoice = $derived(panelMap.get('importChoice') ?? null);
   const importProgress = $derived(panelMap.get('importProgress') ?? null);
+  const palette = $derived(panelMap.get('palette') ?? null);
+  // Keep the highlighted palette row visible while ↑/↓ move through a list longer than 10 rows.
+  $effect(() => {
+    if (!palette) return;
+    void palette.children;
+    queueMicrotask(() => {
+      document.querySelector('[data-panel="palette"] .miref-btn.is-selected')?.scrollIntoView({ block: 'nearest' });
+    });
+  });
 
   const dockStacked = $derived(!isPhone && dock !== null && (viewportWidth < DOCK_SHARED_ROW_MIN_W || isTouch));
 
@@ -714,32 +738,24 @@
     };
   });
 
+  let selectionPinCache: SelectionBarPin | null = null;
   const selectionHome = $derived.by(() => {
-    const [barW, barH] = selectionSize;
-    const minLeft = safeInsets.left + PANEL_MARGIN;
-    const maxLeft = Math.max(minLeft, viewportWidth - safeInsets.right - PANEL_MARGIN - barW);
-    const minTop = safeInsets.top + TOPBAR_CLEARANCE;
-    const bottomClear = dockStacked ? 128 : 72;
-    const maxBottom = Math.max(minTop + barH, viewportHeight - safeInsets.bottom - bottomClear);
-    const maxTop = Math.max(minTop, maxBottom - barH);
-
-    const box = resolvedAnchors?.selectionBox;
-    if (!box) {
-      return {
-        left: Math.round(clamp((viewportWidth - barW) / 2, minLeft, maxLeft)),
-        top: Math.round(minTop),
-      };
-    }
-    const [sx, sy, sw, sh] = box;
-    const lift = Math.max(0, resolvedAnchors?.topLabelLift ?? 0);
-    const above = sy - lift - barH - SELECTION_TOOL_GAP;
-    const below = sy + sh + SELECTION_TOOL_GAP;
-    const rawTop = above >= minTop || below + barH > maxBottom ? above : below;
-    const rawLeft = sx + (sw - barW) / 2;
-    return {
-      left: Math.round(clamp(rawLeft, minLeft, maxLeft)),
-      top: Math.round(clamp(rawTop, minTop, maxTop)),
-    };
+    const result = placeSelectionBar(
+      {
+        box: resolvedAnchors?.selectionBox ?? null,
+        topLabelLift: resolvedAnchors?.topLabelLift ?? 0,
+        barSize: selectionSize,
+        viewportWidth,
+        viewportHeight,
+        safeInsets,
+        dockStacked,
+        editing: isTextEditing,
+        editKey: resolvedAnchors?.selectionEditKey,
+      },
+      selectionPinCache,
+    );
+    selectionPinCache = result.pin;
+    return result.pos;
   });
 
   // Desktop/tablet context menu position from E5 overlay anchor (`contextMenuAt`).
@@ -975,7 +991,6 @@
               onpointerdown={handleSelectionPointerDown}
               onmousedown={keepSelectionBarFocus}
               ontouchstart={stopCanvasEvent}
-              onwheel={stopCanvasEvent}
             >
               <NodeRenderer node={selection} panel="selection" inRow={true} />
             </div>
@@ -987,7 +1002,6 @@
             data-panel="dock"
             onpointerdown={stopCanvasEvent}
             ontouchstart={stopCanvasEvent}
-            onwheel={stopCanvasEvent}
           >
             <NodeRenderer node={dock} panel="dock" />
           </div>
@@ -1007,7 +1021,6 @@
         data-panel="dock"
         onpointerdown={stopCanvasEvent}
         ontouchstart={stopCanvasEvent}
-        onwheel={stopCanvasEvent}
       >
         <NodeRenderer node={dock} panel="dock" />
       </div>
@@ -1038,7 +1051,6 @@
         onpointerdown={handleSelectionPointerDown}
         onmousedown={keepSelectionBarFocus}
         ontouchstart={stopCanvasEvent}
-        onwheel={stopCanvasEvent}
       >
         <NodeRenderer node={selection} panel="selection" inRow={true} />
       </div>
@@ -1058,7 +1070,6 @@
       data-panel="layers"
       onpointerdown={stopCanvasEvent}
       ontouchstart={stopCanvasEvent}
-      onwheel={stopCanvasEvent}
       onkeydown={(e) => handleDismissKeyDown(e, 'layers', 'layers:close')}
     >
       <div class="miref-side-panel-head">
@@ -1113,7 +1124,6 @@
         data-panel="properties"
         onpointerdown={stopCanvasEvent}
         ontouchstart={stopCanvasEvent}
-        onwheel={stopCanvasEvent}
         onclick={(e) => {
           if (e.target === e.currentTarget) emitUi('properties', 'properties:close', null);
         }}
@@ -1129,7 +1139,6 @@
           use:modalSheet
           onpointerdown={stopCanvasEvent}
           ontouchstart={stopCanvasEvent}
-          onwheel={stopCanvasEvent}
         >
           <div class="miref-sheet-handle" aria-hidden="true"></div>
           <div class="miref-side-panel-head">
@@ -1157,7 +1166,6 @@
         data-panel="properties"
         onpointerdown={stopCanvasEvent}
         ontouchstart={stopCanvasEvent}
-        onwheel={stopCanvasEvent}
         onkeydown={(e) => handleDismissKeyDown(e, 'properties', 'properties:close')}
       >
         <div class="miref-side-panel-head">
@@ -1262,7 +1270,6 @@
       data-panel="mainMenu"
       onpointerdown={stopCanvasEvent}
       ontouchstart={stopCanvasEvent}
-      onwheel={stopCanvasEvent}
       onclick={(e) => {
         if (e.target === e.currentTarget) emitUi('mainMenu', 'menu:close', null);
       }}
@@ -1278,7 +1285,6 @@
         use:modalSheet
         onpointerdown={stopCanvasEvent}
         ontouchstart={stopCanvasEvent}
-        onwheel={stopCanvasEvent}
       >
         <div class="miref-sheet-handle" aria-hidden="true"></div>
         <div class="miref-side-panel-head">
@@ -1318,7 +1324,6 @@
       data-panel="mainMenu"
       onpointerdown={stopCanvasEvent}
       ontouchstart={stopCanvasEvent}
-      onwheel={stopCanvasEvent}
       onclick={(e) => {
         if (e.target === e.currentTarget) emitUi('mainMenu', 'menu:close', null);
       }}
@@ -1331,7 +1336,6 @@
           bind:this={mainMenuBarEl}
           onpointerdown={stopCanvasEvent}
           ontouchstart={stopCanvasEvent}
-          onwheel={stopCanvasEvent}
         >
           <NodeRenderer node={barNode} panel="mainMenu" />
         </div>
@@ -1346,7 +1350,6 @@
           style:max-height={`${mainDropdownPos.maxHeight}px`}
           onpointerdown={stopCanvasEvent}
           ontouchstart={stopCanvasEvent}
-          onwheel={stopCanvasEvent}
         >
           <NodeRenderer node={dropdownNode} panel="mainMenu" />
         </div>
@@ -1361,7 +1364,6 @@
           style:max-height={`${mainSubmenuPos.maxHeight}px`}
           onpointerdown={stopCanvasEvent}
           ontouchstart={stopCanvasEvent}
-          onwheel={stopCanvasEvent}
         >
           <NodeRenderer node={submenuNode} panel="mainMenu" />
         </div>
@@ -1382,7 +1384,6 @@
         data-panel="contextMenu"
         onpointerdown={stopCanvasEvent}
         ontouchstart={stopCanvasEvent}
-        onwheel={stopCanvasEvent}
         onclick={(e) => {
           if (e.target === e.currentTarget) emitUi('contextMenu', 'ctx:close', null);
         }}
@@ -1398,7 +1399,6 @@
           use:modalSheet
           onpointerdown={stopCanvasEvent}
           ontouchstart={stopCanvasEvent}
-          onwheel={stopCanvasEvent}
         >
           <div class="miref-sheet-handle" aria-hidden="true"></div>
           <div class="miref-side-panel-head">
@@ -1426,7 +1426,6 @@
         data-panel="contextMenu"
         onpointerdown={stopCanvasEvent}
         ontouchstart={stopCanvasEvent}
-        onwheel={stopCanvasEvent}
         onclick={(e) => {
           if (e.target === e.currentTarget) emitUi('contextMenu', 'ctx:close', null);
         }}
@@ -1441,7 +1440,6 @@
           style:top={`${contextMenuPos.top}px`}
           onpointerdown={stopCanvasEvent}
           ontouchstart={stopCanvasEvent}
-          onwheel={stopCanvasEvent}
         >
           <NodeRenderer node={contextMenu} panel="contextMenu" />
         </div>
@@ -1467,6 +1465,16 @@
     </div>
   {/if}
 
+  {#if importChoice}
+    <div class="miref-panel-import-choice" data-panel="importChoice">
+      <NodeRenderer node={importChoice} panel="importChoice" />
+    </div>
+  {/if}
+  {#if palette}
+    <div class="miref-panel-palette" data-panel="palette">
+      <NodeRenderer node={palette} panel="palette" />
+    </div>
+  {/if}
   {#if importProgress}
     <div class="miref-panel-import-progress" data-panel="importProgress">
       <NodeRenderer node={importProgress} panel="importProgress" />
@@ -1486,3 +1494,18 @@
     </div>
   {/if}
 </div>
+
+<style>
+  /* Command palette: 560 px wide, top-centred, at most 10 rows (32 px each) before the list scrolls. */
+  :global([data-panel='palette'] .miref-dialog-backdrop) {
+    align-items: flex-start;
+    padding-top: calc(12vh + var(--safe-top));
+  }
+  :global([data-panel='palette'] .miref-dialog) {
+    width: min(560px, 100%);
+  }
+  :global([data-panel='palette'] .miref-menu) {
+    max-height: 320px;
+    overflow-y: auto;
+  }
+</style>

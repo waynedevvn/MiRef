@@ -73,7 +73,7 @@ fn adjusted_ellipse_cropped_image_exports_and_survives_mir_round_trip() {
     let it = core.board().unwrap().get(&id).unwrap().clone();
     let at = |fx: f64, fy: f64| core.camera().to_screen([it.x + it.width * fx, it.y + it.height * fy]);
     let (a, b) = (at(0.15, 0.15), at(0.85, 0.85));
-    let pointer = |at| Pointer { at, button: Button::Left, shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, pressure: None };
+    let pointer = |at| Pointer { at, button: Button::Left, shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, held: None, pressure: None };
     let st = Default::default();
     core.dispatch(Event::PointerDown(pointer(a)), &st);
     core.dispatch(Event::PointerMove(pointer(b)), &st);

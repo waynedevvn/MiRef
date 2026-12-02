@@ -1,5 +1,7 @@
 // Media worker pool: 1 worker on phones, 2 on desktop (spec 6.5).
 // Transfers ArrayBuffers zero-copy between main thread and worker; falls back locally in non-Worker environments.
+import type { ImageEdit } from '../api';
+import { editedPng } from '../canvas/edit-output';
 import { StorageQuotaError } from '../platform/worker';
 import { prepareInWorker, toOwnedBytes } from './media.worker';
 import type {
@@ -24,10 +26,17 @@ export interface MediaWorkerPoolOptions {
   localDeps?: MediaWorkerDeps;
   /** Tests and mock builds only: SHA-256 stand-in hash when wasm has no `prepareMedia` (see `MediaWorkerDeps`). */
   fallbackHash?: boolean;
+  /** Edit-only pool (per-image outputs): workers never start wasm. */
+  noWasm?: boolean;
 }
 
 interface PendingJob {
   resolve: (res: PreparedFile) => void;
+  reject: (err: Error) => void;
+}
+
+interface PendingEdit {
+  resolve: (png: Blob) => void;
   reject: (err: Error) => void;
 }
 
@@ -40,6 +49,7 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Med
   const size = Math.max(1, options.count ?? (options.phone ? 1 : 2));
   const slots: WorkerSlot[] = [];
   const jobs = new Map<number, PendingJob>();
+  const edits = new Map<number, PendingEdit>();
   let wasmModule: WebAssembly.Module | undefined = options.wasmModule;
   let seq = 0;
   let broken = false;
@@ -51,6 +61,14 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Med
       const slot: WorkerSlot = { worker: w, inFlight: new Set() };
       w.onmessage = (e: MessageEvent<WorkerResponse>) => {
         const msg = e.data;
+        if (msg.kind === 'edited') {
+          slot.inFlight.delete(msg.id);
+          const job = edits.get(msg.id);
+          edits.delete(msg.id);
+          if (msg.out) job?.resolve(msg.out);
+          else job?.reject(new Error(msg.error || 'Edit failed'));
+          return;
+        }
         if (msg.kind !== 'result') return;
         slot.inFlight.delete(msg.id);
         const job = jobs.get(msg.id);
@@ -72,9 +90,10 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Med
         broken = true;
         const err = new Error(ev.message || 'Media worker error');
         for (const id of slot.inFlight) {
-          const job = jobs.get(id);
+          const job = jobs.get(id) ?? edits.get(id);
           if (job) {
             jobs.delete(id);
+            edits.delete(id);
             job.reject(err);
           }
         }
@@ -82,7 +101,7 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Med
       };
       // Every worker gets `init` before any job (it queues jobs until then). Call `pool.init(module)` before the
       // first `prepare`: workers ignore a later `init`, so they would compile wasm themselves.
-      w.postMessage({ kind: 'init', wasmModule, fallbackHash: options.fallbackHash === true });
+      w.postMessage({ kind: 'init', wasmModule, fallbackHash: options.fallbackHash === true, noWasm: options.noWasm });
       slots.push(slot);
     }
   };
@@ -140,13 +159,34 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Med
         );
       });
     },
+    edit(source: Blob | ImageBitmap, edit: ImageEdit): Promise<Blob> {
+      if (destroyed) return Promise.reject(new Error('Media worker pool closed'));
+      if (options.localDeps || broken || typeof Worker === 'undefined') return editedPng(source, edit);
+      if (slots.length === 0) {
+        try {
+          spawn();
+        } catch {
+          broken = true;
+          return editedPng(source, edit);
+        }
+      }
+      const id = ++seq;
+      const slot = pickSlot();
+      return new Promise<Blob>((resolve, reject) => {
+        edits.set(id, { resolve, reject });
+        slot.inFlight.add(id);
+        const transfer: Transferable[] = source instanceof Blob ? [] : [source];
+        slot.worker.postMessage({ kind: 'edit', id, source, edit }, transfer);
+      });
+    },
     destroy() {
       if (destroyed) return;
       destroyed = true;
       for (const s of slots) s.worker.terminate();
       slots.length = 0;
-      for (const j of jobs.values()) j.reject(new Error('Media worker pool closed'));
+      for (const j of [...jobs.values(), ...edits.values()]) j.reject(new Error('Media worker pool closed'));
       jobs.clear();
+      edits.clear();
     },
   };
 }

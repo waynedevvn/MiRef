@@ -44,7 +44,7 @@ impl Device for FixedDevice {
 }
 
 /// Spec 6.2 `EDITOR_PANELS`: panels supported by the web editor shell.
-const EDITOR_PANELS: [Panel; 19] = [
+const EDITOR_PANELS: [Panel; 21] = [
     Panel::TopBar,
     Panel::Dock,
     Panel::Selection,
@@ -55,6 +55,7 @@ const EDITOR_PANELS: [Panel; 19] = [
     Panel::Settings,
     Panel::ImportMedia,
     Panel::ImportProgress,
+    Panel::ImportChoice,
     Panel::Camera,
     Panel::Pages,
     Panel::Minimap,
@@ -64,6 +65,7 @@ const EDITOR_PANELS: [Panel; 19] = [
     Panel::Player,
     Panel::Empty,
     Panel::Overlay,
+    Panel::Palette,
 ];
 
 /// Spec 6.2 panels excluded from step 2.
@@ -174,6 +176,7 @@ fn action_for_node(id: &str) -> Option<Action> {
         "dock:draw:pen" => Action::DrawMode(ref_core::tool::DrawMode::Pen),
         "dock:draw:sketch" => Action::DrawMode(ref_core::tool::DrawMode::Sketch),
         "dock:draw:highlighter" => Action::DrawMode(ref_core::tool::DrawMode::Highlighter),
+        "dock:draw:eraser" => Action::DrawMode(ref_core::tool::DrawMode::Eraser),
         "dock:connector" => Action::Tool(Tool::Connector),
         "dock:frame" => Action::Tool(Tool::Frame),
         "dock:page" => Action::Tool(Tool::Page),
@@ -238,6 +241,7 @@ fn action_for_node(id: &str) -> Option<Action> {
         "menu:obj:edit" => Action::EditText,
         "menu:obj:group" => Action::Group,
         "menu:obj:ungroup" => Action::Ungroup,
+        "menu:obj:detach-ink" => Action::DetachInk,
         "menu:obj:lock" => Action::ToggleLock,
         "menu:obj:front" => Action::BringToFront,
         "menu:obj:forward" => Action::BringForward,
@@ -344,6 +348,11 @@ fn action_for_node(id: &str) -> Option<Action> {
         "sel:match-area" => Action::MatchArea,
         "sel:group" => Action::Group,
         "sel:ungroup" => Action::Ungroup,
+        "sel:detach-ink" => Action::DetachInk,
+        "sel:attach-ink" => Action::ToggleAttachInk,
+        "sel:pen-style:fine-liner" => Action::PenPreset(ref_core::ink::PenPreset::FineLiner),
+        "sel:pen-style:brush" => Action::PenPreset(ref_core::ink::PenPreset::Brush),
+        "sel:pen-style:marker" => Action::PenPreset(ref_core::ink::PenPreset::Marker),
         "sel:more:duplicate" => Action::Duplicate,
         "sel:more:front" => Action::BringToFront,
         "sel:more:back" => Action::SendToBack,
@@ -435,6 +444,12 @@ fn verify_panel_tree(label: &str, panel: Panel, node: &Node) {
 fn all_editor_states() -> Vec<(String, Panel, Box<dyn Fn() -> Core>)> {
     let mut states: Vec<(String, Panel, Box<dyn Fn() -> Core>)> = vec![
         ("editor-dock".into(), Panel::Dock, Box::new(editor_core)),
+        ("editor-dock-draw".into(), Panel::Dock, Box::new(|| {
+            let mut c = editor_core();
+            let ui = c.ui_state(false, false);
+            c.dispatch(Event::Ui(Panel::Dock, "dock:draw:trigger".into(), Value::Click), &ui);
+            c
+        })),
         ("editor-topBar".into(), Panel::TopBar, Box::new(editor_core)),
         ("editor-camera".into(), Panel::Camera, Box::new(editor_core)),
         ("editor-empty".into(), Panel::Empty, Box::new(|| {
@@ -450,6 +465,24 @@ fn all_editor_states() -> Vec<(String, Panel, Box<dyn Fn() -> Core>)> {
         ("editor-selection-multi".into(), Panel::Selection, Box::new(|| {
             let mut c = editor_core();
             fixtures::select_named(&mut c, &[fixtures::ART[0].0, fixtures::ART[1].0]);
+            c
+        })),
+        ("editor-selection-pen".into(), Panel::Selection, Box::new(|| {
+            let mut c = editor_core();
+            let ui = c.ui_state(false, false);
+            c.dispatch(Event::Run(Action::DrawMode(tool::DrawMode::Pen)), &ui);
+            c
+        })),
+        ("editor-selection-attached-ink".into(), Panel::Selection, Box::new(|| {
+            let mut c = editor_core();
+            let mut image = fixtures::item("image", ref_editor::Kind::Image, 0., 0.);
+            let mut stroke = fixtures::item("stroke", ref_editor::Kind::Path, 0., 0.);
+            image.group = Some("ink-image".into());
+            stroke.group = image.group.clone();
+            stroke.points = vec![[0., 0.], [20., 10.]];
+            c.dispatch(Event::Open(Board::from_items("Ink", vec![image, stroke], 1).unwrap()), &Default::default());
+            let ui = c.ui_state(false, false);
+            c.dispatch(Event::Run(Action::SelectAll), &ui);
             c
         })),
         ("editor-selection-note".into(), Panel::Selection, Box::new(|| {
@@ -658,8 +691,8 @@ fn web_editor_omits_specific_unsupported_entries_and_blocks_shortcuts() {
     core.dispatch(Event::Ui(Panel::MainMenu, "menu:top:help".into(), Value::Click), &ui);
     assert!(core.panel(Panel::MainMenu).unwrap().find("menu:dropdown").is_none());
 
-    // Keyboard shortcuts for disallowed panels/tools are blocked.
-    for spec in ["?", "f1", "alt+c", "b", "i", "mod+n", "mod+o", "alt+o"] {
+    // Keyboard shortcuts for disallowed panels/tools are blocked (New Tab / New Board / ImportFile / Overlay are disallowed).
+    for spec in ["?", "f1", "alt+c", "b", "i", "shift+mod+n", "mod+k", "shift+alt+mod+n", "mod+l", "mod+y"] {
         let chord = keys::parse_for(spec, Platform::Mac).unwrap();
         let ui = core.ui_state(false, false);
         assert!(
@@ -669,6 +702,26 @@ fn web_editor_omits_specific_unsupported_entries_and_blocks_shortcuts() {
         assert_no_disallowed_panel_open(&core, &format!("shortcut {spec}"));
         assert_eq!(core.tool(), Tool::Select);
     }
+
+    // `mod+n` creates a new text and begins editing when editing is enabled.
+    let mod_n = keys::parse_for("mod+n", Platform::Mac).unwrap();
+    let ui = core.ui_state(false, false);
+    let fx = core.dispatch(Event::Key(mod_n.clone()), &ui);
+    assert!(
+        fx.iter().any(|e| matches!(e, ref_core::Effect::BeginEdit(_))),
+        "shortcut `mod+n` should begin text editing under web_editor(), got {fx:?}",
+    );
+    assert_no_disallowed_panel_open(&core, "shortcut mod+n");
+
+    // Under a read-only viewer capability profile, `mod+n` remains blocked.
+    let mut viewer = Core::new(Box::new(MemStore::default()), 1);
+    viewer.set_capabilities(Capabilities::viewer());
+    viewer.dispatch(Event::Open(Board::from_items("View", vec![], 1).unwrap()), &Default::default());
+    let viewer_ui = viewer.ui_state(false, false);
+    assert!(
+        viewer.dispatch(Event::Key(mod_n), &viewer_ui).is_empty(),
+        "shortcut `mod+n` should be blocked under viewer()",
+    );
 }
 
 #[test]

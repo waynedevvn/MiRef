@@ -41,6 +41,8 @@ pub(crate) struct Session {
     pub(crate) want: BTreeSet<String>,
     /// Wanted on-screen blobs last sent with `PrioritizeBlobs`.
     prioritized: Vec<String>,
+    /// Originals an output asked for with [`request_blob`]: wanted first, wherever their items are.
+    pub(crate) on_demand: Vec<String>,
 }
 
 /// A planned D8 probe: since, the link's `k=`, the link's ticket node.
@@ -641,6 +643,7 @@ fn restart_for_settings(core: &mut Core) -> Vec<Effect> {
             session.peer_versions.clear();
             session.have.clear();
             session.want.clear();
+            session.on_demand.clear();
         }
         if core.board_id.as_deref() == Some(board.as_str()) {
             if !stale_previews.is_empty() {
@@ -695,6 +698,7 @@ fn restart_board_transport(core: &mut Core, board: &str) -> Vec<Effect> {
         session.peer_versions.clear();
         session.have.clear();
         session.want.clear();
+        session.on_demand.clear();
     }
     let version = if core.board_id.as_deref() == Some(board) {
         core.board.as_ref().map(Board::version).unwrap_or_default()
@@ -789,6 +793,9 @@ pub fn host(core: &mut Core, board: &str) -> Vec<Effect> {
         core.access.resume_link = None;
         return access::require_token(core);
     }
+    // A board shared for the first time: every original it holds so far exists only on this device
+    // until a peer or Keeper confirms it, so it stays pinned (and counted as sending) after the flip.
+    let newly_shared = !is_shared_board(core, board);
     let result = (|| -> Result<Vec<Effect>> {
         let access_effects = access::prepare_host(core, board)?;
         let version = core.board.as_ref().context("No board open")?.version();
@@ -836,6 +843,15 @@ pub fn host(core: &mut Core, board: &str) -> Vec<Effect> {
         }
         if let Some(initial) = write_remote {
             write_remote_version(core, board, &initial);
+        }
+        if newly_shared {
+            let held: Vec<String> = referenced_blobs(core)
+                .into_iter()
+                .filter(|hash| crate::library::has_blob(core, Some(board), hash))
+                .collect();
+            for hash in &held {
+                note_pending_upload(core, board, hash);
+            }
         }
         load_pending_uploads(core, board);
         let mut effects = start_for(core, Some(board));
@@ -1821,6 +1837,7 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
             if let Some(session) = core.sync.sessions.get_mut(&board) {
                 session.progress.remove(&hash);
                 session.want.remove(&hash);
+                session.on_demand.retain(|h| h != &hash);
             }
             confirm_pending_upload(core, &board, &hash);
             let is_open = core.board_id.as_deref() == Some(&board);
@@ -1832,8 +1849,14 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
             if is_open { effects.push(Effect::BoardChanged); }
             Ok(effects)
         }
-        net::In::BlobServed { board, hash, node: _ } => {
-            if confirm_pending_upload(core, &board, &hash) {
+        net::In::BlobServed { board, hash, node } => {
+            // Only a peer that keeps and serves blobs replicates the original: a view-only guest
+            // reads it and leaves, so its download must not release this device's only copy.
+            let serves = match access::record(core, &board) {
+                Some(record) => access::role_of(&record, &node).is_some_and(|r| r != access::Role::Viewer),
+                None => true,
+            };
+            if serves && confirm_pending_upload(core, &board, &hash) {
                 Ok(vec![Effect::View])
             } else {
                 Ok(vec![])
@@ -1999,9 +2022,13 @@ fn write_pending_uploads(core: &Core, board: &str, set: &BTreeSet<String>) {
     }
 }
 
-/// Whether `board` is shared (active session or stored access record).
+/// Whether `board` is shared (active session, stored access record, or a guest's invite link / Keeper copy
+/// not admitted yet: other devices hold its originals).
 pub(crate) fn is_shared_board(core: &Core, board: &str) -> bool {
-    core.sync.sessions.contains_key(board) || access::record(core, board).is_some()
+    core.sync.sessions.contains_key(board)
+        || access::record(core, board).is_some()
+        || access::join_link(core, board).is_some()
+        || crate::keep::holds(core, board)
 }
 
 fn load_pending_uploads_only(core: &mut Core, board: &str) {
@@ -2058,22 +2085,12 @@ fn confirm_pending_upload(core: &mut Core, board: &str, hash: &str) -> bool {
     true
 }
 
-/// Remove pending upload hashes that no item (or its asset poster) on `board` currently references.
-/// Returns `true` when at least one unreferenced hash was pruned.
-pub(crate) fn prune_pending_uploads(core: &mut Core, board: &str) -> bool {
-    if !valid_board_id(board) || core.board_id.as_deref() != Some(board) || core.board.is_none() {
-        return false;
-    }
-    if !core.sync.pending_blobs.contains_key(board) {
-        load_pending_uploads(core, board);
-    }
-    if core.sync.pending_blobs.get(board).is_none_or(BTreeSet::is_empty) {
-        return false;
-    }
-    let Some(doc) = core.board.as_ref() else {
-        return false;
-    };
+/// Blob hashes the open board's items (and their asset posters) reference.
+fn referenced_blobs(core: &Core) -> BTreeSet<String> {
     let mut referenced = BTreeSet::new();
+    let Some(doc) = core.board.as_ref() else {
+        return referenced;
+    };
     for item in doc.items() {
         if let Some(asset_id) = item.asset.as_deref()
             && crate::library::valid_blob_hash(asset_id)
@@ -2086,6 +2103,39 @@ pub(crate) fn prune_pending_uploads(core: &mut Core, board: &str) -> bool {
             }
         }
     }
+    referenced
+}
+
+/// Originals of the open board that exist only on this device, so a size-capped store must never
+/// evict them: blobs no serving peer or Keeper confirmed yet ([`pending_uploads`]) and, on a board
+/// that is not shared, every original it references (nothing else ever holds a copy).
+pub fn unreplicated_blobs(core: &Core) -> Vec<String> {
+    let Some(board) = core.board_id.as_deref() else {
+        return Vec::new();
+    };
+    let mut pins: BTreeSet<String> = pending_uploads_for(core, board).into_iter().collect();
+    if !is_shared_board(core, board) {
+        pins.extend(referenced_blobs(core));
+    }
+    pins.into_iter().collect()
+}
+
+/// Remove pending upload hashes that no item (or its asset poster) on `board` currently references.
+/// Returns `true` when at least one unreferenced hash was pruned.
+pub(crate) fn prune_pending_uploads(core: &mut Core, board: &str) -> bool {
+    if !valid_board_id(board) || core.board_id.as_deref() != Some(board) || core.board.is_none() {
+        return false;
+    }
+    if !core.sync.pending_blobs.contains_key(board) {
+        load_pending_uploads(core, board);
+    }
+    if core.sync.pending_blobs.get(board).is_none_or(BTreeSet::is_empty) {
+        return false;
+    }
+    if core.board.is_none() {
+        return false;
+    }
+    let referenced = referenced_blobs(core);
     let Some(set) = core.sync.pending_blobs.get_mut(board) else {
         return false;
     };
@@ -2350,6 +2400,7 @@ fn discard_unsent_for_viewer_inner(
         session.peer_versions.clear();
         session.have.clear();
         session.want.clear();
+        session.on_demand.clear();
         session.progress.clear();
         session.prioritized.clear();
     }
@@ -2651,6 +2702,9 @@ fn import_updates(
         }
         effects.push(Effect::Items { changed, deleted: change.deleted });
         effects.push(Effect::Selection);
+        if core.board.as_mut().is_some_and(|b| b.take_groups_changed()) && !effects.contains(&Effect::View) {
+            effects.push(Effect::View);
+        }
     } else {
         let mut had_local = false;
         let mut pre_version = Vec::new();
@@ -2759,11 +2813,41 @@ fn peer_blobs(core: &mut Core, id: &str) -> Vec<Effect> {
     effects
 }
 
-/// Wanted blobs of items on screen, in draw order without repeats.
+/// Ask for one original of the open board regardless of the viewport (an export or copy needs its bytes and the
+/// shell no longer has them). It leaves `have`, joins `want` and goes first in `WantBlobs` / `PrioritizeBlobs`,
+/// and the keeper list is recomputed. Ignored for another board, an unknown hash or a board without a session.
+pub fn request_blob(core: &mut Core, board: &str, hash: &str) -> Vec<Effect> {
+    if core.board_id.as_deref() != Some(board) || !crate::library::valid_blob_hash(hash) {
+        return vec![];
+    }
+    let on_board = core.board.as_ref().is_some_and(|doc| {
+        doc.items().iter().any(|item| {
+            item.asset.as_deref() == Some(hash)
+                || item.asset.as_deref()
+                    .and_then(|a| core.library.assets.get(a))
+                    .is_some_and(|a| a.poster.as_deref() == Some(hash))
+        })
+    });
+    if !on_board || crate::library::has_blob(core, Some(board), hash) {
+        return vec![];
+    }
+    let Some(session) = core.sync.sessions.get_mut(board) else { return vec![] };
+    session.have.remove(hash);
+    session.want.insert(hash.to_owned());
+    if !session.on_demand.iter().any(|h| h == hash) {
+        session.on_demand.insert(0, hash.to_owned());
+    }
+    let mut effects = keep::blobs(core, board);
+    effects.push(Effect::Net(net::Out::WantBlobs { board: board.into(), hashes: vec![hash.to_owned()] }));
+    effects.extend(prioritize(core, board, true));
+    effects
+}
+
+/// Wanted blobs: on-demand originals first, then items on screen in draw order, without repeats.
 fn visible_wanted(core: &Core, id: &str) -> Vec<String> {
     let (Some(board), Some(session)) = (core.board.as_ref(), core.sync.sessions.get(id)) else { return vec![] };
     let [vx, vy, vw, vh] = core.viewport;
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<String> = session.on_demand.iter().filter(|h| session.want.contains(*h)).cloned().collect();
     for item in board.items() {
         if !core.modes.shows(item) { continue; }
         let Some(hash) = item.asset.as_ref().filter(|h| session.want.contains(*h)) else { continue };
@@ -2794,7 +2878,7 @@ pub(crate) fn prioritize_visible(core: &mut Core) -> Vec<Effect> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::access::{tests::{core, shared}, Role};
     use ref_editor::Command;
@@ -3300,6 +3384,48 @@ mod tests {
     }
 
     #[test]
+    fn request_blob_wants_an_off_screen_original_first_and_only_on_its_board() {
+        let mut core = core(7);
+        let (far, near) = ("cd".repeat(32), "ef".repeat(32));
+        let mk = |id: &str, hash: &str, x: f64| -> ref_editor::Node {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "kind": "image", "x": x, "y": 0, "width": 100, "height": 100,
+                "rotation": 0, "opacity": 1, "z": 1, "locked": false, "name": "", "fill": "transparent",
+                "stroke": "transparent", "strokeWidth": 0, "text": "", "fontSize": 16, "points": [],
+                "asset": hash, "url": null, "comment": ""
+            })).unwrap()
+        };
+        core.board_id = Some("board-1".into());
+        core.board = Some(Board::from_items("Shared", vec![mk("far", &far, 90_000.), mk("near", &near, 0.)], 1).unwrap());
+        let mut session = Session::default();
+        // The shell evicted `far` after it had arrived: the session still lists it as had.
+        session.have.insert(far.clone());
+        session.want.insert(near.clone());
+        core.sync.sessions.insert("board-1".into(), session);
+        core.dispatch(crate::Event::Viewport([0., 0., 800., 600.]), &Default::default());
+
+        // Another board, a hash not on this board, or a malformed hash: nothing is asked.
+        assert!(core.request_blob("board-2", &far).is_empty());
+        assert!(core.request_blob("board-1", &"99".repeat(32)).is_empty());
+        assert!(core.request_blob("board-1", "../x").is_empty());
+
+        let fx = core.request_blob("board-1", &far);
+        assert!(fx.contains(&Effect::Net(net::Out::WantBlobs { board: "board-1".into(), hashes: vec![far.clone()] })), "{fx:?}");
+        let prioritized = fx.iter().find_map(|e| match e {
+            Effect::Net(net::Out::PrioritizeBlobs { hashes, .. }) => Some(hashes.clone()),
+            _ => None,
+        });
+        assert_eq!(prioritized, Some(vec![far.clone(), near.clone()]), "off-screen on-demand original goes first");
+        let session = &core.sync.sessions["board-1"];
+        assert!(!session.have.contains(&far) && session.want.contains(&far));
+
+        // Once it is stored the on-demand entry is gone and the viewport order is back.
+        let _ = on_net(&mut core, net::In::BlobReady { board: "board-1".into(), hash: far.clone() });
+        assert!(core.sync.sessions["board-1"].on_demand.is_empty());
+        assert_eq!(visible_wanted(&core, "board-1"), vec![near]);
+    }
+
+    #[test]
     fn camera_moves_reprioritize_on_screen_blobs_and_clear_when_none_are_visible() {
         let mut core = core(7);
         let hash = "ab".repeat(32);
@@ -3503,7 +3629,7 @@ mod tests {
         // Pointer move and marquee drag populate local presence immediately and on tick.
         let ptr = crate::gesture::Pointer {
             at: [100., 80.], button: crate::gesture::Button::Left,
-            shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false,
+            shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, held: None,
                                                                           pressure: None,
         };
         let moved = owner.dispatch(crate::Event::PointerMove(ptr), &Default::default());
@@ -4862,7 +4988,7 @@ mod tests {
         );
     }
 
-    fn two_peers(items: Vec<ref_editor::Node>) -> (Core, Core, std::rc::Rc<std::cell::Cell<u64>>) {
+    pub(crate) fn two_peers(items: Vec<ref_editor::Node>) -> (Core, Core, std::rc::Rc<std::cell::Cell<u64>>) {
         let (mut a, _clock_a) = crate::access::tests::core_with_clock(7);
         let (mut b, clock_b) = crate::access::tests::core_with_clock(8);
         let node_a = a.device.node_id();
@@ -4928,7 +5054,7 @@ mod tests {
             cmd: false,
             ctrl: false,
             clicks: 1,
-            space: false,
+            space: false, held: None,
             pressure: None,
         }
     }
@@ -5119,6 +5245,50 @@ mod tests {
     }
 
     #[test]
+    fn peer_ink_ghost_matches_the_live_stroke_and_the_commit() {
+        let (mut a, mut b, _) = two_peers(Vec::new());
+        a.dispatch(crate::Event::Run(crate::action::Action::DrawMode(crate::tool::DrawMode::Pen)), &Default::default());
+        a.dispatch(crate::Event::Run(crate::action::Action::PenPreset(crate::ink::PenPreset::Brush)), &Default::default());
+        let n = 200;
+        let pen = |i: usize| crate::gesture::Pointer {
+            pressure: Some(0.15 + 0.8 * i as f32 / n as f32),
+            ..ptr([40. + i as f64 * 3., 300. + (i as f64 * 0.05).sin() * 60.])
+        };
+        a.dispatch(crate::Event::PointerDown(pen(0)), &Default::default());
+        let mut compared = 0;
+        for i in 1..n {
+            let fx = a.dispatch(crate::Event::PointerMove(pen(i)), &Default::default());
+            if relay_presence(&a, &fx, &mut b).is_empty() && last_presence(&fx).is_none() {
+                continue;
+            }
+            let live = a.live_ink().expect("A draws ink");
+            let mine: Vec<Vec<[f32; 2]>> = live.parts.iter().flatten().chain(live.tail).cloned().collect();
+            let drafts = b.peer_drafts();
+            let [draft] = drafts.as_slice() else { panic!("one ghost, got {drafts:?}") };
+            let (origin, ghost) = draft.kind.ink_contours().expect("ghost drawn as ink");
+            assert_eq!(origin, live.origin);
+            assert_eq!(ghost, mine, "ghost after move {i}");
+            compared += 1;
+            if i == n - 1 {
+                // Half-width near the tapered start is narrower than in the middle.
+                let PeerDraftKind::Stroke { points, .. } = &draft.kind else { unreachable!() };
+                let half = |k: usize| {
+                    let c = [points[k][0] - origin[0], points[k][1] - origin[1]];
+                    ghost.iter().flatten().map(|v| (f64::from(v[0]) - c[0]).hypot(f64::from(v[1]) - c[1])).fold(f64::MAX, f64::min)
+                };
+                assert!(half(2) < 0.85 * half(n / 2), "start {} middle {}", half(2), half(n / 2));
+            }
+        }
+        assert!(compared > 0, "no presence was relayed");
+        a.dispatch(crate::Event::PointerUp(pen(n - 1)), &Default::default());
+        sync_doc(&mut a, &mut b);
+        let stroke = |core: &Core| {
+            core.board.as_ref().unwrap().items().into_iter().find(|item| item.ink.is_some()).cloned().expect("ink stroke")
+        };
+        assert_eq!(stroke(&a), stroke(&b));
+    }
+
+    #[test]
     fn peer_live_drafts_stroke_connector_reconnect_crop_marquee_and_overflow_cap() {
         let mut r1 = crate::library::item("r1", ref_editor::Kind::Rectangle, 100., 100.);
         r1.width = 100.;
@@ -5238,6 +5408,7 @@ mod tests {
                     base_first: [10., 20.],
                 }),
                 draft: None,
+                ink: None,
             })
         };
 
@@ -5613,6 +5784,7 @@ mod tests {
                 base_first: [100., 100.],
             }),
             draft: None,
+                ink: None,
         });
         on_net(&mut m.me, net::In::Presence {
             board: "board-1".into(),
@@ -5678,6 +5850,7 @@ mod tests {
                     base_first: [10., 20.],
                 }),
                 draft: None,
+                ink: None,
             })
         };
 
@@ -5735,6 +5908,7 @@ mod tests {
                     base_first: base,
                 }),
                 draft: None,
+                ink: None,
             })
         };
 
@@ -5908,6 +6082,41 @@ mod tests {
     }
 
     #[test]
+    fn pen_stroke_live_draft_clears_on_cancel_and_is_held_across_commit() {
+        use crate::tool::{DrawMode, Tool};
+        enum End { Escape, ToolSwitch, Release }
+        for style in [ref_editor::StrokeStyle::Solid, ref_editor::StrokeStyle::Sketchy] {
+            for end in [End::Escape, End::ToolSwitch, End::Release] {
+                let (mut a, _b, _) = two_peers(vec![]);
+                let st = a.ui_state(false, false);
+                a.dispatch(crate::Event::Run(crate::Action::DrawMode(DrawMode::Pen)), &st);
+                let slot = DrawMode::Pen.slot();
+                a.tool_defaults.insert(slot.into(), crate::tool::ToolStyleDefaults {
+                    stroke_style: style,
+                    ..crate::tool::ToolStyleDefaults::for_slot(slot)
+                });
+                a.dispatch(crate::Event::PointerDown(ptr([100., 100.])), &Default::default());
+                let moved = a.dispatch(crate::Event::PointerMove(ptr([160., 130.])), &Default::default());
+                assert!(!last_presence(&moved).expect("move sends presence").live.is_empty(), "{style:?}");
+                let st = a.ui_state(false, false);
+                let fx = match end {
+                    End::Escape => a.dispatch(crate::Event::Key(crate::keys::parse("escape").unwrap()), &st),
+                    End::ToolSwitch => a.dispatch(crate::Event::Run(crate::Action::Tool(Tool::Select)), &st),
+                    End::Release => a.dispatch(crate::Event::PointerUp(ptr([200., 150.])), &Default::default()),
+                };
+                let live = last_presence(&fx).expect("the end of the stroke sends presence").live;
+                let held = a.sync.sessions["board-1"].held_live.is_some();
+                if matches!(end, End::Release) {
+                    assert_eq!(a.board.as_ref().unwrap().items().len(), 1, "{style:?}");
+                    assert!(held && !live.is_empty(), "{style:?}: draft held until the doc is sent");
+                } else {
+                    assert!(!held && live.is_empty(), "{style:?}: cancelled draft cleared on peers");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn held_live_clears_cancel_with_pending_edit_and_keeps_earlier_commit_across_overlap() {
         const SEND_GAP_MS: u64 = 50;
         let mut r1 = crate::library::item("r1", ref_editor::Kind::Rectangle, 100., 100.);
@@ -6056,6 +6265,7 @@ mod tests {
                 base_first: [100., 100.],
             }),
             draft: None,
+                ink: None,
         });
         on_net(&mut m.me, net::In::Presence {
             board: "board-1".into(),
@@ -6115,6 +6325,7 @@ mod tests {
                 base_first: [100., 100.],
             }),
             draft: None,
+                ink: None,
         });
         on_net(&mut m.me, net::In::Presence {
             board: "board-1".into(),
@@ -6140,6 +6351,38 @@ mod tests {
             fx.iter().any(|e| matches!(e, Effect::Items { changed, .. } if changed.contains(&"r1".into()) && changed.contains(&"c1".into()))),
             "import locking r1 must invalidate both r1 and bound connector c1: {fx:?}"
         );
+    }
+
+    fn image(id: &str, hash: &str) -> ref_editor::Node {
+        let mut img = crate::tool::place(crate::tool::Tool::Rectangle, [0., 0.], 1.0, 0).unwrap();
+        img.id = id.into();
+        img.kind = ref_editor::Kind::Image;
+        img.asset = Some(hash.into());
+        img
+    }
+
+    #[test]
+    fn sharing_keeps_pre_share_originals_pinned_and_guest_boards_pin_only_their_own() {
+        let (held, remote) = ("aa".repeat(32), "bb".repeat(32));
+        let mut owner = core(7);
+        owner.access.token = Some("token".into());
+        let _ = crate::library::create_fixture(&mut owner, "Local", vec![image("i1", &held), image("i2", &remote)]);
+        let board = owner.board_id.clone().unwrap();
+        owner.store.write(&crate::library::blob_path(Some(&board), &held).unwrap(), b"x").unwrap();
+        assert_eq!(unreplicated_blobs(&owner), vec![held.clone(), remote.clone()]);
+        let fx = host(&mut owner, &board);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Error(_))), "{fx:?}");
+        // Only this device holds `held` until a peer or Keeper confirms it.
+        assert_eq!(pending_uploads_for(&owner, &board), vec![held.clone()]);
+        assert_eq!(unreplicated_blobs(&owner), vec![held.clone()]);
+
+        // A link guest not admitted yet (owner offline): the board's originals live elsewhere.
+        let mut guest = core(8);
+        let _ = crate::library::create_fixture(&mut guest, "Guest", vec![image("i2", &remote)]);
+        let guest_board = guest.board_id.clone().unwrap();
+        assert_eq!(unreplicated_blobs(&guest), vec![remote.clone()]);
+        access::save_join_link(&guest, &guest_board, "https://miref.e18.us/b/x");
+        assert!(unreplicated_blobs(&guest).is_empty());
     }
 }
 
@@ -6181,8 +6424,9 @@ pub struct PeerDraft {
 /// Geometry of a collaborator's live ephemeral draft in world coordinates.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PeerDraftKind {
-    /// Freehand pen, highlighter, sketch or straight-line stroke in progress.
-    Stroke { points: Vec<[f64; 2]>, width: f32, highlighter: bool },
+    /// Freehand pen, highlighter, sketch or straight-line stroke in progress. `ink` carries the
+    /// pressures (one per point) and outline of a Pen ink stroke; draw it with `ink::contours`.
+    Stroke { points: Vec<[f64; 2]>, width: f32, highlighter: bool, ink: Option<(Vec<u8>, ref_editor::Ink)> },
     /// New connector being dragged from a source item.
     Connector { from: [f64; 2], to: [f64; 2] },
     /// Crop region draft in crop mode.
@@ -6191,6 +6435,21 @@ pub enum PeerDraftKind {
     Marquee(crate::select::Marquee),
     /// Moved union box when a peer transforms more than `MAX_PREVIEW_ITEMS` items at once.
     GhostBox([f64; 4]),
+}
+
+impl PeerDraftKind {
+    /// Ink ghost of a peer's Pen stroke: the origin (first point, world) and the contours relative to
+    /// it, computed exactly as the drawing peer's `InkBuilder` does. `None` for other drafts or when
+    /// the geometry is degenerate (draw the plain polyline then).
+    pub fn ink_contours(&self) -> Option<([f64; 2], Vec<Vec<[f32; 2]>>)> {
+        let Self::Stroke { points, width, highlighter: false, ink: Some((pressures, ink)) } = self else {
+            return None;
+        };
+        let origin = *points.first()?;
+        let local: Vec<[f64; 2]> = points.iter().map(|p| [p[0] - origin[0], p[1] - origin[1]]).collect();
+        let contours = crate::ink::contours(&local, Some(pressures), f64::from(*width), ink);
+        (!contours.is_empty()).then_some((origin, contours))
+    }
 }
 
 impl crate::Core {
@@ -6205,21 +6464,20 @@ impl crate::Core {
         let Some(board) = self.board.as_ref() else {
             return std::borrow::Cow::Borrowed(item);
         };
-        if board.has_local_preview(&item.id) {
-            return std::borrow::Cow::Borrowed(item);
+        let patch = self.board_id.as_deref()
+            .and_then(|id| self.sync.sessions.get(id))
+            .and_then(|session| session.remote_previews.get(&item.id))
+            .filter(|_| !board.has_local_preview(&item.id));
+        let mut rendered = match patch {
+            Some(patch) => std::borrow::Cow::Owned(crate::live::apply_resolved(item, patch, |id| {
+                board.committed(id).map(|n| [n.x, n.y])
+            })),
+            None => std::borrow::Cow::Borrowed(item),
+        };
+        if self.erase_hover() == Some(item.id.as_str()) && self.caps.edit && !read_only(self) {
+            rendered.to_mut().opacity *= 0.25;
         }
-        let Some(board_id) = self.board_id.as_deref() else {
-            return std::borrow::Cow::Borrowed(item);
-        };
-        let Some(session) = self.sync.sessions.get(board_id) else {
-            return std::borrow::Cow::Borrowed(item);
-        };
-        let Some(patch) = session.remote_previews.get(&item.id) else {
-            return std::borrow::Cow::Borrowed(item);
-        };
-        std::borrow::Cow::Owned(crate::live::apply_resolved(item, patch, |id| {
-            board.committed(id).map(|n| [n.x, n.y])
-        }))
+        rendered
     }
 
     /// Look up an item by ID for canvas rendering, applying any active remote peer live preview.
@@ -6252,6 +6510,7 @@ impl crate::Core {
                             points: points.clone(),
                             width: *width,
                             highlighter: *highlighter,
+                            ink: live.ink.as_ref().map(|tail| (tail.pressures.clone(), tail.ink)),
                         }
                     }
                     crate::live::LiveDraft::Connector { from, to } => {
@@ -6278,7 +6537,7 @@ impl crate::Core {
             let name = if peer.name.trim().is_empty() { peer.email.trim() } else { peer.name.trim() };
             let color = crate::theme::parse_hex_rgba(&peer.color)
                 .unwrap_or_else(|| colors[(index + 1) % colors.len()]);
-            Some(PeerCursor { name: name.into(), color, at: self.camera.to_screen(cursor), receded })
+            Some(PeerCursor { name: name.into(), color, at: self.shown_camera().to_screen(cursor), receded })
         }).collect()
     }
 
@@ -6319,7 +6578,7 @@ impl crate::Core {
                     ]));
                 }
                 if let Some([x0, y0, x1, y1]) = bounds.filter(|e| e[2] > e[0] && e[3] > e[1]) {
-                    let r = self.camera.rect_to_screen([x0, y0, x1 - x0, y1 - y0]);
+                    let r = self.shown_camera().rect_to_screen([x0, y0, x1 - x0, y1 - y0]);
                     out.push(PeerSelection {
                         name: name.into(),
                         color,
@@ -6331,7 +6590,7 @@ impl crate::Core {
             if let Some([x, y, w, h]) = presence.drag_rect
                 && x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && (w > 0.0 || h > 0.0)
             {
-                let r = self.camera.rect_to_screen([x, y, w, h]);
+                let r = self.shown_camera().rect_to_screen([x, y, w, h]);
                 out.push(PeerSelection {
                     name: name.into(),
                     color,

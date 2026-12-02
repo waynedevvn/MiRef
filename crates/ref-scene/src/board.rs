@@ -10,7 +10,15 @@ pub const WORLD: u32 = 1;
 pub const GRID: u32 = 2;
 pub const SELECTION: u32 = 3;
 pub const SHEET: u32 = 4;
+/// Second grid layer, drawn over the sheet with the stronger ink PureRef uses on its Canvas.
+pub const GRID_SHEET: u32 = 5;
+/// First node ID of the group background fills (one per slot); far above item IDs, below live ink.
+pub const GROUP_FILL: u32 = 0x3000_0000;
 const FIRST: u32 = 16;
+// Item IDs end well below this range (four nodes per item, 100,000 items).
+pub(crate) const LIVE_INK: u32 = 0x4000_0000;
+const LIVE_INK_TAIL: u32 = LIVE_INK + 1;
+const LIVE_INK_PARTS: u32 = LIVE_INK + 2;
 const IDENTITY: [f64; 6] = [1., 0., 0., 1., 0., 0.];
 const SHADOW_COLOR: u32 = 0x0000_0026;
 const SHADOW_OFFSET: [f64; 2] = [6., 8.];
@@ -39,6 +47,52 @@ pub fn place(f: &mut Frame, index: usize, i: &Item, visible: bool, cropping: boo
 }
 fn child(f: &mut Frame, id: u32, parent: u32, kind: u8, visible: bool, z: f64, m: [f64; 6]) {
     f.node(&Node { id, parent, kind, visible, z, order: 0, m, alpha: 1. });
+}
+
+/// Draws the local ink stroke in progress. A retained stroke sends each frozen part once as its own
+/// node (`parts_sent` of them are already on screen) and re-sends only the tail; a translucent or
+/// shadowed stroke sends every contour in one tail draw so overlaps never blend twice. Graphics of
+/// parts at `parts_sent..stale` belong to an earlier stroke and are emptied. Returns the parts on screen.
+pub(crate) fn live_ink(f: &mut Frame, ink: Option<ref_core::ink::LiveInk<'_>>, parts_sent: usize, stale: usize) -> usize {
+    let origin = ink.as_ref().map_or([0.0, 0.0], |ink| ink.origin);
+    child(f, LIVE_INK, WORLD, 1, ink.is_some(), 9_007_199_254_740_992., [1., 0., 0., 1., origin[0], origin[1]]);
+    child(f, LIVE_INK_TAIL, LIVE_INK, 1, ink.is_some(), 0., IDENTITY);
+    let clear = |f: &mut Frame, parts: std::ops::Range<usize>| {
+        for index in parts {
+            f.graphics(LIVE_INK_PARTS + index as u32, &[]);
+        }
+    };
+    let Some(ink) = ink.filter(|ink| color(ink.stroke) & 255 != 0) else {
+        f.graphics(LIVE_INK_TAIL, &[]);
+        clear(f, 0..parts_sent.max(stale));
+        return 0;
+    };
+    let color = color(ink.stroke);
+    if !ink.retained {
+        clear(f, 0..parts_sent.max(stale));
+        let contours = ink.parts.iter().flatten().chain(ink.tail);
+        let outline = to_subpaths(contours.clone(), true, [0., 0.]);
+        let mut draws = Vec::with_capacity(2);
+        let shadow;
+        if ink.shadow {
+            shadow = to_subpaths(contours, true, SHADOW_OFFSET);
+            draws.push(Draw { shape: Shape::WindingPaths(&shadow), fill: SHADOW_COLOR, stroke: 0, width: 0. });
+        }
+        draws.push(Draw { shape: Shape::WindingPaths(&outline), fill: color, stroke: 0, width: 0. });
+        f.graphics(LIVE_INK_TAIL, &draws);
+        return 0;
+    }
+    let sent = parts_sent.min(ink.parts.len());
+    for (index, part) in ink.parts.iter().enumerate().skip(sent) {
+        let id = LIVE_INK_PARTS + index as u32;
+        let outline = to_subpaths(part.iter(), true, [0., 0.]);
+        child(f, id, LIVE_INK, 1, true, index as f64 + 1., IDENTITY);
+        f.graphics(id, &[Draw { shape: Shape::WindingPaths(&outline), fill: color, stroke: 0, width: 0. }]);
+    }
+    clear(f, ink.parts.len()..stale);
+    let outline = to_subpaths(ink.tail.iter(), true, [0., 0.]);
+    f.graphics(LIVE_INK_TAIL, &[Draw { shape: Shape::WindingPaths(&outline), fill: color, stroke: 0, width: 0. }]);
+    ink.parts.len()
 }
 
 pub fn content(f: &mut Frame, index: usize, i: &Item, hide_text: bool, cropping: bool, style: ref_core::CanvasStyle) {
@@ -76,9 +130,13 @@ pub fn content(f: &mut Frame, index: usize, i: &Item, hide_text: bool, cropping:
     else if matches!(i.kind, Kind::Frame | Kind::Page | Kind::Chip | Kind::Swatch | Kind::Embed) { label(f, id, i, style); }
 }
 
-fn to_subpaths(paths: &[Vec<[f32; 2]>], closed: bool, offset: [f64; 2]) -> Vec<(bool, Vec<[f64; 2]>)> {
+fn to_subpaths<'a>(
+    paths: impl IntoIterator<Item = &'a Vec<[f32; 2]>>,
+    closed: bool,
+    offset: [f64; 2],
+) -> Vec<(bool, Vec<[f64; 2]>)> {
     paths
-        .iter()
+        .into_iter()
         .filter(|pts| pts.len() >= 2)
         .map(|pts| {
             let converted = pts
@@ -90,13 +148,29 @@ fn to_subpaths(paths: &[Vec<[f32; 2]>], closed: bool, offset: [f64; 2]) -> Vec<(
         .collect()
 }
 
+/// Whether a note's box is painted (its corner radius then follows the zoom).
+pub fn has_box(i: &Item) -> bool {
+    let boxed = matches!(i.kind, Kind::Note) || (matches!(i.kind, Kind::Text) && i.text_color.is_some());
+    boxed && (color(&i.fill) & 255 != 0 || i.stroke_width > 0.)
+}
+
+/// Re-draw only a note's box (the zoom changed its screen-constant corner radius); the text nodes stay as they are.
+pub fn note_box(f: &mut Frame, index: usize, i: &Item, style: ref_core::CanvasStyle) {
+    shapes(f, body(index), i, i.width as f32, i.height as f32, style);
+}
+
+/// Text-note corner radius in screen points (PureRef side by side, 02/12: ~4 pt at any zoom; compact notes ~8 pt).
+const NOTE_RADIUS: f32 = 4.;
+const NOTE_RADIUS_COMPACT: f32 = 8.;
+/// Zoomed out, PureRef's note corners shrink with the note (nearly square), not pills: cap at 8% of its height.
+const NOTE_RADIUS_MAX_FRACTION: f32 = 0.08;
+
 fn shapes(f: &mut Frame, id: u32, i: &Item, w: f32, h: f32, style: ref_core::CanvasStyle) {
     // A text item uses `fill` as its ink until it has `textColor`; only then is `fill` a box behind the text.
     let boxed = matches!(i.kind, Kind::Note) || (matches!(i.kind, Kind::Text) && i.text_color.is_some());
     let fill = if matches!(i.kind, Kind::Text) && !boxed { 0 } else { color(&i.fill) };
     let (stroke, line) = if i.stroke_width > 0. { (color(&i.stroke), i.stroke_width as f32) } else { (0, 0.) };
-    let scale = i.text_scale as f32;
-    let radius = if is_text(i) { (h / 2.).min(if i.compact { 8. } else { 4. } * scale) } else if matches!(i.kind, Kind::Chip) { h / 2. } else if i.rounded { 12. } else { 0. };
+    let radius = if is_text(i) { (h * NOTE_RADIUS_MAX_FRACTION).min(if i.compact { NOTE_RADIUS_COMPACT } else { NOTE_RADIUS } / ref_core::group_fill::radius_zoom(style.zoom) as f32) } else if matches!(i.kind, Kind::Chip) { h / 2. } else if i.rounded { 12. } else { 0. };
     let rect = [0., 0., w, h];
 
     let is_shape = matches!(i.kind, Kind::Rectangle | Kind::Ellipse);
@@ -110,7 +184,7 @@ fn shapes(f: &mut Frame, id: u32, i: &Item, w: f32, h: f32, style: ref_core::Can
     let outline_f32 = if is_shape { markup::shape_outline(i) } else { Vec::new() };
     let outline_closed = if is_shape { to_subpaths(&outline_f32, true, [0., 0.]) } else { Vec::new() };
     let shape_stroke_expanded = if is_shape && stroke != 0 && line > 0. && i.stroke_style != StrokeStyle::Solid {
-        markup::expand_stroke_style(&outline_f32, i.stroke_style, line, &i.id, true)
+        markup::expand_stroke_style(&outline_f32, i.stroke_style, line, markup::stroke_seed(i), true)
     } else {
         Vec::new()
     };
@@ -138,7 +212,7 @@ fn shapes(f: &mut Frame, id: u32, i: &Item, w: f32, h: f32, style: ref_core::Can
 
     let path_expanded = if path_ink != 0 && i.stroke_style != StrokeStyle::Solid {
         let raw = vec![i.points.iter().map(|p| [p[0] as f32, p[1] as f32]).collect::<Vec<_>>()];
-        markup::expand_stroke_style(&raw, i.stroke_style, line, &i.id, i.is_closed_path())
+        markup::expand_stroke_style(&raw, i.stroke_style, line, markup::stroke_seed(i), i.is_closed_path())
     } else {
         Vec::new()
     };
@@ -236,7 +310,7 @@ fn shapes(f: &mut Frame, id: u32, i: &Item, w: f32, h: f32, style: ref_core::Can
             };
             let contours = markup::path_fill_contours(i, centerlines);
             if i.shadow {
-                if i.highlighter && !contours.is_empty() {
+                if (i.highlighter || i.ink.is_some()) && !contours.is_empty() {
                     shadow_ink_outline = to_subpaths(&contours, true, SHADOW_OFFSET);
                     draws.push(Draw { shape: Shape::WindingPaths(&shadow_ink_outline), fill: SHADOW_COLOR, stroke: 0, width: 0. });
                 } else if !shadow_path_points.is_empty() {
@@ -507,7 +581,7 @@ mod tests {
     fn style() -> ref_core::CanvasStyle {
         ref_core::CanvasStyle {
             void_color: 0, sheet_fill: 0, sheet_edge: 0, grid_style: None,
-            dark_canvas: false, light_ui: true,
+            dark_canvas: false, light_ui: true, zoom: 1.,
         }
     }
 

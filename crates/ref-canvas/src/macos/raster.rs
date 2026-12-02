@@ -38,6 +38,11 @@ unsafe extern "C" {
     fn CGImageSourceCreateThumbnailAtIndex(source: Ref, index: usize, options: Ref) -> Ref;
     fn CGImageSourceCopyPropertiesAtIndex(source: Ref, index: usize, options: Ref) -> Ref;
     fn CGImageSourceGetCount(source: Ref) -> usize;
+    fn CGImageSourceCreateWithData(data: Ref, options: Ref) -> Ref;
+    fn CGImageSourceGetPrimaryImageIndex(source: Ref) -> usize;
+    static kCGImagePropertyWebPDictionary: Ref;
+    static kCGImagePropertyWebPUnclampedDelayTime: Ref;
+    static kCGImagePropertyWebPDelayTime: Ref;
     static kCGImageSourceCreateThumbnailFromImageAlways: Ref;
     static kCGImageSourceCreateThumbnailWithTransform: Ref;
     static kCGImageSourceThumbnailMaxPixelSize: Ref;
@@ -106,32 +111,77 @@ pub unsafe fn take_image(image: Ref) -> Result<Pixels,String> {
     }
 }
 
+/// Formats ImageIO cannot read are rasterized in Rust first (SVG via `resvg`, QOI via `image`)
+/// and handed to ImageIO as an untagged (sRGB) PNG, so colour management stays in one place.
+fn rust_decoded_png(path: &Path, side: u32) -> Option<Result<Vec<u8>,String>> {
+    use std::io::Read;
+    let mut head = Vec::with_capacity(64 * 1024);
+    std::fs::File::open(path).ok()?.take(64 * 1024).read_to_end(&mut head).ok()?;
+    let mime = ref_pur::probe::probe(&head).map(|p| p.mime)?;
+    if !matches!(mime, "image/svg+xml" | "image/qoi") { return None; }
+    Some((|| {
+        let bytes = std::fs::read(path).map_err(|e| format!("Open image failed: {e}"))?;
+        let rgba = if mime == "image/svg+xml" {
+            ref_pur::decode::svg_rgba(&bytes, side.clamp(1, 16384)).map_err(|e| format!("SVG decode failed: {e:#}"))?
+        } else {
+            ref_pur::probe::decode_upright(&bytes).map_err(|e| format!("Image decode failed: {e:#}"))?.into_rgba8()
+        };
+        let mut png = Vec::new();
+        rgba.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        Ok(png)
+    })())
+}
+
 pub fn decode_image(path: &Path, side: u32, frame: usize) -> Result<(Pixels,usize,f64),String> {
     use std::os::unix::ffi::OsStrExt;
     unsafe {
-        let path = path.as_os_str().as_bytes();
-        let url = Owned::new(CFURLCreateFromFileSystemRepresentation(ptr::null(),path.as_ptr(),path.len() as isize,false))?;
         let source_options = dictionary(&[kCGImageSourceShouldCache], &[kCFBooleanFalse])?;
-        let source = Owned::new(CGImageSourceCreateWithURL(url.0,source_options.0))?;
-        let count = CGImageSourceGetCount(source.0);
+        let source = if let Some(png) = rust_decoded_png(path, side) {
+            let png = png?;
+            let data = Owned::new(CFDataCreate(ptr::null(),png.as_ptr(),png.len() as isize))?;
+            Owned::new(CGImageSourceCreateWithData(data.0,source_options.0))?
+        } else {
+            let path = path.as_os_str().as_bytes();
+            let url = Owned::new(CFURLCreateFromFileSystemRepresentation(ptr::null(),path.as_ptr(),path.len() as isize,false))?;
+            Owned::new(CGImageSourceCreateWithURL(url.0,source_options.0))?
+        };
+        let mut count = CGImageSourceGetCount(source.0);
         if count == 0 { return Err("Image has no frames".into()); }
+        // GIF and WebP frames animate; any other multi-image file (HEIC/AVIF with thumbnails or
+        // gain maps, multi-page TIFF, ICO) previews its primary image, never auxiliary tile 0.
+        let mut index = frame % count;
+        if count > 1 {
+            let animated = Owned::new(CGImageSourceCopyPropertiesAtIndex(source.0,0,ptr::null())).is_ok_and(|p| {
+                !CFDictionaryGetValue(p.0,kCGImagePropertyGIFDictionary).is_null()
+                    || !CFDictionaryGetValue(p.0,kCGImagePropertyWebPDictionary).is_null()
+            });
+            if !animated {
+                index = CGImageSourceGetPrimaryImageIndex(source.0).min(count - 1);
+                count = 1;
+            }
+        }
         let side = side.clamp(1,16384) as i64;
         let number = Owned::new(CFNumberCreate(ptr::null(),4,(&side as *const i64).cast()))?;
         let options = dictionary(&[kCGImageSourceCreateThumbnailFromImageAlways,kCGImageSourceCreateThumbnailWithTransform,
             kCGImageSourceThumbnailMaxPixelSize,kCGImageSourceShouldCacheImmediately], &[kCFBooleanTrue,kCFBooleanTrue,number.0,kCFBooleanTrue])?;
-        let image = Owned::new(CGImageSourceCreateThumbnailAtIndex(source.0,frame%count,options.0))?;
+        let image = Owned::new(CGImageSourceCreateThumbnailAtIndex(source.0,index,options.0))?;
         let (mut pixels,context) = bitmap(CGImageGetWidth(image.0),CGImageGetHeight(image.0))?;
         CGContextDrawImage(context.0,Rect::new(0.,0.,pixels.width as f64,pixels.height as f64),image.0);
         drop(context); drop(image);
         pixels.build_mips();
         let mut delay: f64 = 0.1;
-        if let Ok(properties) = Owned::new(CGImageSourceCopyPropertiesAtIndex(source.0,frame%count,ptr::null())) {
-            let gif = CFDictionaryGetValue(properties.0,kCGImagePropertyGIFDictionary);
-            if !gif.is_null() {
-                let mut value = CFDictionaryGetValue(gif,kCGImagePropertyGIFUnclampedDelayTime);
-                if value.is_null() { value = CFDictionaryGetValue(gif,kCGImagePropertyGIFDelayTime); }
+        if count > 1 && let Ok(properties) = Owned::new(CGImageSourceCopyPropertiesAtIndex(source.0,index,ptr::null())) {
+            for (dict, unclamped, clamped) in [
+                (kCGImagePropertyGIFDictionary, kCGImagePropertyGIFUnclampedDelayTime, kCGImagePropertyGIFDelayTime),
+                (kCGImagePropertyWebPDictionary, kCGImagePropertyWebPUnclampedDelayTime, kCGImagePropertyWebPDelayTime),
+            ] {
+                let props = CFDictionaryGetValue(properties.0,dict);
+                if props.is_null() { continue; }
+                let mut value = CFDictionaryGetValue(props,unclamped);
+                if value.is_null() { value = CFDictionaryGetValue(props,clamped); }
                 // Metadata comes from the file, so its type is checked before it is read as a number.
                 if !value.is_null() && CFGetTypeID(value) == CFNumberGetTypeID() { CFNumberGetValue(value,6,(&mut delay as *mut f64).cast()); }
+                break;
             }
         }
         Ok((pixels,count,if delay.is_finite() && delay >= 0.011 { delay } else { 0.1 }))
@@ -184,5 +234,24 @@ pub fn raster_text(run: &TextRun, scale: f64, clip: [f64; 4]) -> Result<TextPixe
         CGContextSetTextPosition(context.0,-x,h as f64+top);
         CTLineDraw(line.0,context.0);
         Ok(TextPixels { pixels, rect: [(x/scale) as f32,(top/scale) as f32,w as f32/scale as f32,h as f32/scale as f32], complete })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn svg_and_qoi_decode_before_imageio() {
+        let dir = std::env::temp_dir();
+        let svg = dir.join(format!("ref-canvas-{}.svg", std::process::id()));
+        std::fs::write(&svg, br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 30"><rect width="40" height="30" fill="#f00"/></svg>"##).unwrap();
+        let qoi = dir.join(format!("ref-canvas-{}.qoi", std::process::id()));
+        image::RgbaImage::from_pixel(6, 4, image::Rgba([0, 0, 255, 255])).save_with_format(&qoi, image::ImageFormat::Qoi).unwrap();
+        let svg_px = super::decode_image(&svg, 4096, 0);
+        let qoi_px = super::decode_image(&qoi, 4096, 3);
+        let _ = (std::fs::remove_file(&svg), std::fs::remove_file(&qoi));
+        let (svg_px, frames, _) = svg_px.unwrap();
+        assert_eq!((svg_px.width, svg_px.height, frames), (40, 30, 1));
+        let (qoi_px, frames, _) = qoi_px.unwrap();
+        assert_eq!((qoi_px.width, qoi_px.height, frames), (6, 4, 1));
     }
 }

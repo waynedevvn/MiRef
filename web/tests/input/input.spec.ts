@@ -259,7 +259,9 @@ test('keyboard calls preventDefault only when app.key returns true and ignores p
   expect(result.inputValue).toBe('f');
 });
 
-test('events starting on a DOM panel never reach the canvas', async ({ page }) => {
+test('pointer events on a DOM panel never reach the canvas, while wheel over a non-scrollable toolbar passes through', async ({
+  page,
+}) => {
   await loadHarness(page);
 
   const btnBox = (await page.locator('#panel-btn').boundingBox())!;
@@ -267,7 +269,7 @@ test('events starting on a DOM panel never reach the canvas', async ({ page }) =
   await page.evaluate(() => {
     const panel = document.getElementById('panel')!;
     panel.dispatchEvent(
-      new WheelEvent('wheel', { clientX: 40, clientY: 40, deltaY: 50, bubbles: true, cancelable: true }),
+      new WheelEvent('wheel', { clientX: 40, clientY: 40, deltaX: 12, deltaY: 50, bubbles: true, cancelable: true }),
     );
   });
 
@@ -277,7 +279,8 @@ test('events starting on a DOM panel never reach the canvas', async ({ page }) =
   }));
 
   expect(result.pointers).toHaveLength(0);
-  expect(result.wheels).toHaveLength(0);
+  expect(result.wheels).toHaveLength(1);
+  expect(result.wheels[0]).toMatchObject({ dx: 12, dy: 50 });
 });
 
 test('B7 idle contract: with no input and no wake, zero frame pulls and at most 1-2 tick calls in 1s', { tag: '@perf' }, async ({

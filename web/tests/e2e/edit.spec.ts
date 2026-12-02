@@ -139,8 +139,8 @@ async function panelTextsSeen(page: Page): Promise<string> {
 }
 
 /** The page's own record of edits and uploads not yet confirmed by a peer. */
-function pending(page: Page): Promise<{ unsent: boolean; uploads: unknown[] }> {
-  return page.evaluate(() => window.__miref!.viewer!.app.pending() as { unsent: boolean; uploads: unknown[] });
+function pending(page: Page): Promise<{ unsent: boolean; uploads: unknown[]; pins?: unknown[] }> {
+  return page.evaluate(() => window.__miref!.viewer!.app.pending() as { unsent: boolean; uploads: unknown[]; pins?: unknown[] });
 }
 
 /**
@@ -149,7 +149,7 @@ function pending(page: Page): Promise<{ unsent: boolean; uploads: unknown[] }> {
  */
 async function expectNoEdit(page: Page): Promise<void> {
   await waitTicks(page, 1);
-  expect(await pending(page), 'no edit or upload on the page').toEqual({ unsent: false, uploads: [] });
+  expect(await pending(page), 'no edit or upload on the page').toEqual({ unsent: false, uploads: [], pins: [] });
 }
 
 // ---------------------------------------------------------------- input
@@ -221,12 +221,14 @@ function note(info: TestInfo, type: string, ms: number): void {
 
 // ---------------------------------------------------------------- files into the page
 
-type FileSpec = { name: string; type: string; bytes: Buffer | number };
+/** `bytes` as a number is that many zero bytes after `head` (a real header, so the size limit is what refuses it). */
+type FileSpec = { name: string; type: string; bytes: Buffer | number; head?: Buffer };
 
 /** Builds `File`s in the page (a number is a zero-filled file of that size) and hands them over by drop or paste. */
 async function giveFiles(page: Page, how: 'drop' | 'paste', files: FileSpec[], at?: Pt): Promise<void> {
   const list = files.map((f) => ({ name: f.name, type: f.type,
-    b64: typeof f.bytes === 'number' ? null : f.bytes.toString('base64'), size: typeof f.bytes === 'number' ? f.bytes : 0 }));
+    b64: typeof f.bytes === 'number' ? null : f.bytes.toString('base64'), size: typeof f.bytes === 'number' ? f.bytes : 0,
+    head: f.head ? f.head.toString('base64') : null }));
   await page.evaluate(({ list, how, at }) => {
     const fromB64 = (Uint8Array as unknown as { fromBase64?: (s: string) => Uint8Array }).fromBase64;
     const decode = (b64: string): Uint8Array => {
@@ -239,6 +241,7 @@ async function giveFiles(page: Page, how: 'drop' | 'paste', files: FileSpec[], a
     const dt = new DataTransfer();
     for (const f of list) {
       const bytes = f.b64 ? decode(f.b64) : new Uint8Array(f.size);
+      if (f.head) bytes.set(decode(f.head));
       dt.items.add(new File([bytes as BlobPart], f.name, { type: f.type }));
     }
     const canvas = window.__miref!.viewer!.root.querySelector('.miref-canvas')!;
@@ -322,6 +325,62 @@ test('resize and rotate by handle', { tag: '@iphone' }, async ({ page, editHost,
   await pointer(page, info, steps);
   await expect.poll(async () => Math.abs((await hostItem(editHost, NAME)).rotation), { timeout: 2000, message: 'host rotation' })
     .toBeGreaterThan(20);
+});
+
+/** Fits the selection, then drags the middle of its right side handle `dx` screen px to the right. */
+async function dragRightSide(page: Page, info: TestInfo, dx: number): Promise<void> {
+  await page.keyboard.press('0');
+  await expect.poll(async () => (await selectionBox(page))?.w ?? 0, { message: 'zoomed to the selection' }).toBeGreaterThan(100);
+  const box = (await settled(page, () => selectionBox(page), 'the fit-selection zoom at rest'))!;
+  await pointer(page, info, dragSteps({ x: box.x + box.w, y: box.y + box.h / 2 }, dx, 0));
+}
+
+// A side handle changes one dimension unless a media item's ratio is locked; a note re-wraps at the same size.
+test('side handles: a note and an unlocked image change only their width, a locked image scales uniformly', async ({ page, editHost, baseURL }, info) => {
+  await openLive(page, editHost.link, baseURL!);
+  await expect(dockShown(page)).toBeVisible();
+
+  // Note: width grows, height (and so the font size, which the core keeps) stays.
+  const before = new Set((await hostItems(editHost)).map((i) => i.id));
+  await page.locator('[data-panel="dock"] [data-node-id="dock:note"]').first().click();
+  const o = await canvasOrigin(page);
+  const vp = page.viewportSize()!;
+  await tap(page, info, { x: o.x + vp.width * 0.5, y: o.y + vp.height * 0.6 });
+  let noteItem: Item | undefined;
+  await expect.poll(async () => {
+    noteItem = (await hostItems(editHost)).find((i) => !before.has(i.id));
+    return Boolean(noteItem);
+  }, { timeout: 5000, message: 'a new note on the host' }).toBe(true);
+  await page.keyboard.press('Escape'); // leave text editing; the note stays selected
+  await expect.poll(() => selectionBox(page), { message: 'the note is selected' }).not.toBeNull();
+  const n0 = noteItem!;
+  await dragRightSide(page, info, 120);
+  await expect.poll(async () => (await hostItems(editHost)).find((i) => i.id === n0.id)!.width,
+    { timeout: 3000, message: 'note width grew' }).toBeGreaterThan(n0.width + 10);
+  const n1 = (await hostItems(editHost)).find((i) => i.id === n0.id)!;
+  expect(n1.height, 'note height unchanged').toBeCloseTo(n0.height, 3);
+  expect(n1.text, 'note text unchanged').toBe(n0.text);
+
+  // Image, ratio locked (the default): both dimensions scale with the ratio kept.
+  const i0 = await hostItem(editHost, NAME);
+  await page.keyboard.press('Escape'); // deselect, so '0' fits the whole board and the image is back in view
+  await expect.poll(() => selectionBox(page), { message: 'nothing selected' }).toBeNull();
+  await page.keyboard.press('0');
+  await settled(page, () => centreOf(page, i0.asset!), 'the board fit at rest');
+  await select(page, info, i0.asset!);
+  await expect(page.locator('[data-node-id="sel:ratio"]').first()).toBeVisible();
+  await dragRightSide(page, info, 120);
+  await expect.poll(async () => (await hostItem(editHost, NAME)).width, { timeout: 3000 }).toBeGreaterThan(i0.width + 10);
+  const i1 = await hostItem(editHost, NAME);
+  expect(i1.width / i1.height, 'locked ratio kept').toBeCloseTo(i0.width / i0.height, 2);
+  expect(i1.height, 'locked: height scaled too').toBeGreaterThan(i0.height + 1);
+
+  // Ratio unlocked: only the width moves.
+  await page.locator('[data-node-id="sel:ratio"]').first().click();
+  await dragRightSide(page, info, 120);
+  await expect.poll(async () => (await hostItem(editHost, NAME)).width, { timeout: 3000 }).toBeGreaterThan(i1.width + 10);
+  const i2 = await hostItem(editHost, NAME);
+  expect(i2.height, 'unlocked: height unchanged').toBeCloseTo(i1.height, 3);
 });
 
 // Desktop Safari has a Mac user agent: undo is Meta+Z there, Control+Z on chromium.
@@ -585,27 +644,32 @@ test('a view link is still read-only', async ({ page, host, baseURL }, info) => 
   await expectState(page, 'live');
 });
 
-// Chromium only (no tag): WebKit decodes HEIC and converts it to JPEG.
-test('a HEIC file is refused with the core message (Chromium)', async ({ page, editHost, baseURL }) => {
+// Chromium only (no tag): Chromium cannot decode HEIC. The core keeps it as the original (exact bytes, upright size)
+// and the canvas draws its placeholder; once the host holds it, nothing is left pinned on this device.
+test('a HEIC file is kept as the original (Chromium)', async ({ page, editHost, baseURL }) => {
   await openLive(page, editHost.link, baseURL!);
   await expect(dockShown(page)).toBeVisible();
-  const count = (await hostItems(editHost)).length;
-  await giveFiles(page, 'drop', [{ name: 'IMG_0001.heic', type: 'image/heic', bytes: makeHeic() }]);
-  await expect.poll(() => panelText(page), { message: 'the core refusal on screen' }).toMatch(/HEIC|Unsupported media format/);
-  await expectNoEdit(page);
-  expect((await hostItems(editHost)).length).toBe(count);
+  const heic = makeHeic(120, 80, 1);
+  const hash = blake3Hex(heic);
+  await giveFiles(page, 'drop', [{ name: 'IMG_0001.heic', type: 'image/heic', bytes: heic }]);
+  await expectHostBlob(editHost, hash, page);
+  const item = (await hostItems(editHost)).find((i) => i.asset === hash)!;
+  expect(item.height / item.width, 'placed at the upright size (120 × 80 turned 90°)').toBeCloseTo(1.5, 6);
+  await expect.poll(async () => (await images(page)).some((b) => b.source === hash), { message: 'the canvas draws it' }).toBe(true);
+  await expect.poll(() => pending(page), { message: 'nothing unsent or pinned once the host holds it' })
+    .toEqual({ unsent: false, uploads: [], pins: [] });
 });
 
-// The limit is 32 MB on a phone (iPhone 15, Pixel 7), 64 MB elsewhere.
+// The limit is the blob store's cap: 64 MB on a phone (iPhone 15, Pixel 7), 256 MB elsewhere (Keeper's wire cap).
 test('a file over the browser limit is refused with the core message', { tag: ['@iphone', '@pixel'] }, async ({ page, editHost, baseURL }) => {
   await openLive(page, editHost.link, baseURL!);
   await expect(dockShown(page)).toBeVisible();
   const phone = await page.evaluate(() => window.__miref!.viewer!.platform.phone);
   const MB = 1024 * 1024;
   const count = (await hostItems(editHost)).length;
-  await giveFiles(page, 'drop', [{ name: 'huge.png', type: 'image/png', bytes: (phone ? 32 : 64) * MB + 1 }]);
+  await giveFiles(page, 'drop', [{ name: 'huge.png', type: 'image/png', bytes: (phone ? 64 : 256) * MB + 1, head: makePng(64, 64) }]);
   await expect.poll(() => panelText(page), { message: 'the core refusal on screen' })
-    .toContain(`This file is too large for the browser (max ${phone ? 32 : 64} MB). Add it in the desktop app.`);
+    .toContain(`This file is too large for the browser (max ${phone ? 64 : 256} MB). Add it in the desktop app.`);
   await expectNoEdit(page);
   expect((await hostItems(editHost)).length).toBe(count);
 });

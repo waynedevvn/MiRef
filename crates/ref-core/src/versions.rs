@@ -645,6 +645,12 @@ mod tests {
         let (mut core, _, now) = setup();
         successful(library::create(&mut core, "Safety", ""));
         populate(&mut core, 4);
+        let put_group = |fill: &str| Command::PutGroups {
+            groups: BTreeMap::from([("g".into(), Group {
+                fill: Some(fill.into()), ..Default::default()
+            })]),
+        };
+        core.board.as_mut().unwrap().commit(put_group("#303030")).unwrap();
         successful(save_manual(&mut core, "  Art review  "));
         let saved = list(&core).into_iter().find(|m| m.kind == VersionKind::Manual).unwrap();
         assert_eq!(saved.label, "Art review");
@@ -652,6 +658,7 @@ mod tests {
             ids: vec!["n0".into(), "n1".into(), "n2".into()],
         }).unwrap();
         core.board.as_mut().unwrap().commit(Command::Rename { title: "After review".into() }).unwrap();
+        core.board.as_mut().unwrap().commit(put_group("#d0d0d080")).unwrap();
         now.set(now.get() + 1000);
         let preview = preview(&core, &saved.id).unwrap();
         assert_eq!(preview.added, 3);
@@ -660,11 +667,14 @@ mod tests {
         assert_eq!(safety.items, 1);
         assert_eq!(safety.restored_from.as_deref(), Some(saved.id.as_str()));
         assert_eq!(read_version(&core, &safety.id).unwrap().title, "After review");
+        assert_eq!(read_version(&core, &safety.id).unwrap().groups["g"].fill.as_deref(), Some("#d0d0d080"));
         assert_eq!(core.board().unwrap().items().len(), 4);
         assert_eq!(core.board().unwrap().title(), "Safety");
+        assert_eq!(core.board().unwrap().groups()["g"].fill.as_deref(), Some("#303030"));
         let state = core.ui_state(false, false);
         successful(core.dispatch(Event::Run(Action::Undo), &state));
         assert_eq!(core.board().unwrap().items().len(), 1);
         assert_eq!(core.board().unwrap().title(), "After review");
+        assert_eq!(core.board().unwrap().groups()["g"].fill.as_deref(), Some("#d0d0d080"));
     }
 }

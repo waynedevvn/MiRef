@@ -42,7 +42,7 @@ impl Store for MemStore {
 const SIZE: [f32; 2] = [1280., 800.];
 
 fn ptr(at: [f64; 2]) -> Pointer {
-    Pointer { at, button: Button::Left, shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, pressure: None }
+    Pointer { at, button: Button::Left, shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, held: None, pressure: None }
 }
 
 fn setup_board(theme: &str) -> Core {
@@ -132,7 +132,18 @@ fn fixture_overlays() -> BTreeMap<String, Overlay> {
         let state = core.ui_state(false, true);
         let _ = core.dispatch(Event::TextStart, &state);
         let _ = core.dispatch(Event::TextSelection(start..end), &state);
-        out.insert("text-edit-rotated".into(), SceneBuilder::new(SIZE, 2.).overlay(&core));
+        let scene = SceneBuilder::new(SIZE, 2.);
+        out.insert("text-edit-rotated".into(), scene.overlay(&core));
+
+        // Give the caret room so typing changes the projected bounds with the camera still.
+        let _ = core.dispatch(Event::Viewport([0., 0., SIZE[0] as f64, 1600.]), &state);
+        let initial = scene.overlay(&core);
+        let next = format!("{}\nAnother line\nAnd another", note.text);
+        let _ = core.dispatch(Event::Text(note.id, next), &state);
+        let grown = scene.overlay(&core);
+        assert_ne!(initial.selection_box, grown.selection_box);
+        assert!(initial.selection_edit_key.is_some());
+        assert_eq!(initial.selection_edit_key, grown.selection_edit_key);
     }
 
     // 6. Two collaborators with cursors, selections and a live marquee.
@@ -540,9 +551,10 @@ fn light_moves_keep_screen_size_zoom_then_resize_reemits_content() {
     let item = core.board().unwrap().get("note-kss").unwrap().clone();
     let on_scr = ref_core::text::on_screen(&item, cam.zoom);
     let br = cam.to_screen([on_scr.x + on_scr.width, on_scr.y + on_scr.height]);
-    let _ = core.dispatch(Event::PointerDown(ptr(br)), &state);
-    let _ = core.dispatch(Event::PointerMove(ptr([br[0] + w0, br[1] + h0])), &state);
-    let _ = core.dispatch(Event::PointerUp(ptr([br[0] + w0, br[1] + h0])), &state);
+    let shift_ptr = |at| Pointer { shift: true, ..ptr(at) };
+    let _ = core.dispatch(Event::PointerDown(shift_ptr(br)), &state);
+    let _ = core.dispatch(Event::PointerMove(shift_ptr([br[0] + w0, br[1] + h0])), &state);
+    let _ = core.dispatch(Event::PointerUp(shift_ptr([br[0] + w0, br[1] + h0])), &state);
 
     let resized = core.board().unwrap().get("note-kss").unwrap().clone();
     let resized_on_scr = ref_core::text::on_screen(&resized, cam.zoom);

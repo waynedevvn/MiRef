@@ -1,7 +1,8 @@
 import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { BlobStore, FileStore, KeyStore, StorageQuotaError, openDb } from '../../src/platform';
+import { mediaLimits } from '../../src/app/edit';
+import { BlobStore, FileStore, KeyStore, KEEPER_MAX_BLOB_BYTES, OriginalReadError, StorageQuotaError, openDb } from '../../src/platform';
 import { putBlobFromWorker } from '../../src/platform/worker';
 
 let factory: IDBFactory;
@@ -152,23 +153,48 @@ describe('BlobStore', () => {
     expect(bs.has('b', 'full')).toBe(true);
   });
 
-  it('evicts the least recently used original and keeps its mips', async () => {
+  it('under pressure drops mips first, then the least recently used replicated original', async () => {
     let t = 0;
     const db = await openDb(factory);
-    const bs = await BlobStore.load(db, { phone: false, budgetBytes: 2500 }, () => ++t);
+    const bs = await BlobStore.load(db, { phone: false, budgetBytes: 3200 }, () => ++t);
     for (const h of ['a', 'b', 'c']) {
       const s = bs.open('b', h, 1000);
       bs.write(s, bytes(1000));
       await bs.close(s, true);
-      await bs.putMip(h, 256, new Uint8Array([7]));
     }
-    await bs.read('b', 'b'); // b is now newer than a; a is the oldest
+    await bs.putMip('a', 256, bytes(100));
+    await bs.putMip('b', 256, bytes(100));
+    await bs.getMip('a', 256); // b's mip is now the oldest
     await bs.settled();
-    expect(bs.has('b', 'a')).toBe(false);
-    expect(bs.has('b', 'b')).toBe(true);
-    expect(bs.has('b', 'c')).toBe(true);
-    expect(await bs.read('b', 'a')).toBeUndefined();
-    expect(await bs.getMip('a', 256)).toEqual(new Uint8Array([7]));
+    // 3000 + 200 fits; one more mip passes the budget: only the oldest mip goes, every original stays
+    await bs.putMip('c', 256, bytes(100));
+    await bs.settled();
+    expect(await bs.getMip('b', 256)).toBeUndefined();
+    expect(await bs.getMip('a', 256)).toBeDefined();
+    expect(['a', 'b', 'c'].every((h) => bs.has('b', h))).toBe(true);
+    // a fourth original: all mips go before the oldest original does
+    await bs.read('b', 'a'); // a is newer than b now
+    const s = bs.open('b', 'd', 1000);
+    bs.write(s, bytes(1000));
+    await bs.close(s, true);
+    expect(await bs.getMip('a', 256)).toBeUndefined();
+    expect(await bs.getMip('c', 256)).toBeUndefined();
+    expect(['a', 'b', 'c', 'd'].map((h) => bs.has('b', h))).toEqual([true, false, true, true]);
+    // mip sizes are counted after a reload too
+    await bs.putMip('d', 256, bytes(100));
+    const again = await BlobStore.load(await openDb(factory), { phone: false, budgetBytes: 3200 });
+    expect(again.totalBytes()).toBe(3100);
+  });
+
+  it('caps blobs and desktop imports at Keeper\'s 256 MiB', async () => {
+    expect(KEEPER_MAX_BLOB_BYTES).toBe(256 * 1024 * 1024);
+    expect(mediaLimits(false)!.maxFileBytes).toBe(KEEPER_MAX_BLOB_BYTES);
+    const bs = await BlobStore.load(await openDb(factory), { phone: false });
+    expect(bs.open('b', 'edge', KEEPER_MAX_BLOB_BYTES)).toBeGreaterThan(0);
+    expect(bs.open('b', 'over', KEEPER_MAX_BLOB_BYTES + 1)).toBe(-1);
+    expect(bs.tooLarge.has('over')).toBe(true);
+    // phones import no more than their store keeps
+    expect(mediaLimits(true)!.maxFileBytes).toBe(64 * 1024 * 1024);
   });
 });
 
@@ -194,44 +220,66 @@ describe('BlobStore editing', () => {
     expect((await bs.read('b', 'w'))!.size).toBe(data.length);
   });
 
-  it('never evicts a pinned blob, and does once it is unpinned', async () => {
+  it('pins unsent uploads per board: a board switch or a reload never unpins another board', async () => {
     let t = 0;
+    const now = () => ++t;
     const db = await openDb(factory);
-    const bs = await BlobStore.load(db, { phone: false, budgetBytes: 2500 }, () => ++t);
-    await bs.setPinned(['a']);
-    for (const h of ['a', 'b', 'c']) await bs.put('b', h, bytes(1000));
-    // new uploads are pinned provisionally until the next setPinned (S6)
-    expect(bs.has('b', 'b')).toBe(true);
-    await bs.setPinned(['a']);
-    expect(bs.has('b', 'a')).toBe(true); // oldest, but pinned
-    expect(bs.has('b', 'b')).toBe(false);
-    expect(bs.has('b', 'c')).toBe(true);
-    // the pin survives a reload
-    const bs2 = await BlobStore.load(await openDb(factory), { phone: false, budgetBytes: 1500 }, () => ++t);
-    expect(bs2.isPinned('a')).toBe(true);
-    await bs2.setPinned([]);
-    expect(bs2.has('b', 'a')).toBe(false);
-    expect(bs2.has('b', 'c')).toBe(true);
+    const bs = await BlobStore.load(db, { phone: false, budgetBytes: 2500 }, now);
+    await bs.setPinned('A', ['a']);
+    for (const h of ['a', 'b', 'c']) await bs.put('A', h, bytes(1000));
+    expect(bs.has('A', 'b')).toBe(true); // fresh imports stay pinned, even over budget
+    t += 61_000;
+    await bs.setPinned('A', ['a']);
+    expect(['a', 'b', 'c'].map((h) => bs.has('A', h))).toEqual([true, false, true]); // a is oldest, but unsent
+    await bs.setPinned('B', []); // the user opens board B
+    await bs.put('B', 'x', bytes(1000));
+    t += 61_000;
+    await bs.setPinned('B', []);
+    expect(bs.has('A', 'a')).toBe(true);
+    expect(bs.has('A', 'c')).toBe(false); // replicated: the oldest that may go
+    const bs2 = await BlobStore.load(await openDb(factory), { phone: false, budgetBytes: 1500 }, now);
+    expect(bs2.isPinned('A', 'a')).toBe(true);
+    expect(bs2.isPinned('B', 'a')).toBe(false);
+    await bs2.setPinned('B', []);
+    expect(bs2.has('B', 'x')).toBe(false);
+    expect(bs2.has('A', 'a')).toBe(true);
+    await bs2.setPinned('A', []);
+    expect(bs2.isPinned('A', 'a')).toBe(false);
   });
 
-  it('keeps an adopted upload until setPinned, and adopt evicts others', async () => {
+  it('a fresh adopted import stays pinned before the core lists it, then may go', async () => {
     let t = 0;
     const db = await openDb(factory);
     const bs = await BlobStore.load(db, { phone: false, budgetBytes: 2500 }, () => ++t);
     for (const h of ['x', 'y']) await bs.put('b', h, bytes(1000));
-    await bs.setPinned([]);
+    t += 61_000;
+    await bs.setPinned('b', []);
     const size = await putBlobFromWorker('b', 'u', new Blob([bytes(1000) as BlobPart]), factory);
     bs.adopt('b', 'u', size);
     await bs.settled();
     expect(bs.has('b', 'x')).toBe(false); // adopt evicted the oldest
+    await bs.setPinned('b', []); // pending().uploads does not list u yet
+    expect(bs.isPinned('b', 'u')).toBe(true);
     await bs.read('b', 'y'); // viewing makes y more recent than the upload
     const sink = bs.open('b', 'z', 1000);
     bs.write(sink, bytes(1000));
     await bs.close(sink, true);
     expect(bs.has('b', 'u')).toBe(true); // a peer download does not evict the unsent upload
     expect(bs.has('b', 'z')).toBe(true);
-    await bs.setPinned([]);
-    expect(bs.isPinned('u')).toBe(false);
+    t += 61_000;
+    await bs.setPinned('b', []);
+    expect(bs.isPinned('b', 'u')).toBe(false);
+  });
+
+  it('reads a pin list from before pins were per board as pins on every board holding the hash', async () => {
+    const db = await openDb(factory);
+    const bs = await BlobStore.load(db, { phone: false });
+    for (const [b, h] of [['A', 'h'], ['B', 'h'], ['A', 'k']]) await bs.put(b, h, bytes(10));
+    const tx = db.transaction('meta', 'readwrite');
+    tx.objectStore('meta').put(['h'], 'pinned');
+    await new Promise((r) => { tx.oncomplete = r; });
+    const again = await BlobStore.load(await openDb(factory), { phone: false });
+    expect([again.isPinned('A', 'h'), again.isPinned('B', 'h'), again.isPinned('A', 'k')]).toEqual([true, true, false]);
   });
 
   it('a quota error rejects and leaves no half entry', async () => {
@@ -253,11 +301,83 @@ describe('BlobStore editing', () => {
     }) as typeof db.transaction;
     await expect(bs.put('b', 'q', bytes(100))).rejects.toBeInstanceOf(StorageQuotaError);
     expect(bs.has('b', 'q')).toBe(false);
+    expect(bs.isPinned('b', 'q')).toBe(false); // nothing pending is left for a write that never committed
     fail = false;
     expect(await bs.read('b', 'q')).toBeUndefined();
     expect((await BlobStore.load(await openDb(factory), { phone: false })).has('b', 'q')).toBe(false);
     await bs.put('b', 'q', bytes(100)); // the store still works afterwards
     expect(bs.has('b', 'q')).toBe(true);
+  });
+});
+
+describe('BlobStore.readOriginal', () => {
+  const download = async (bs: BlobStore, board: string, hash: string, data: Uint8Array, ok = true) => {
+    const s = bs.open(board, hash, data.length);
+    bs.write(s, data);
+    await bs.close(s, ok);
+  };
+
+  it('reads a stored original with its MIME, or asks the core once for concurrent readers of a missing one', async () => {
+    const bs = await BlobStore.load(await openDb(factory), { phone: false });
+    await bs.put('A', 'here', bytes(50));
+    const local = await bs.readOriginal('A', 'here', { type: 'image/webp' });
+    expect([local.size, local.type]).toEqual([50, 'image/webp']);
+    const asked: string[] = [];
+    bs.requestBlob = (b, h) => asked.push(`${b}/${h}`);
+    const one = bs.readOriginal('A', 'gone');
+    const two = bs.readOriginal('A', 'gone', { type: 'image/heic' });
+    await Promise.resolve();
+    await download(bs, 'B', 'gone', bytes(40)); // another board's copy never answers board A
+    await download(bs, 'A', 'gone', bytes(40, 5));
+    const [x, y] = await Promise.all([one, two]);
+    expect(asked).toEqual(['A/gone']);
+    expect(Buffer.from(await x.arrayBuffer()).equals(Buffer.from(bytes(40, 5)))).toBe(true);
+    expect([y.size, y.type]).toEqual([40, 'image/heic']); // each waiter keeps its own type
+    // A legacy boardless entry (`/<hash>`) is this board's original: no request, no wait.
+    await bs.put('', 'legacy', bytes(30));
+    expect((await bs.readOriginal('A', 'legacy')).size).toBe(30);
+    expect(asked).toEqual(['A/gone']);
+  });
+
+  it('refetches a wrong-size entry and rejects failed, corrupt, too large, timed out, closed and unwired reads', async () => {
+    const bs = await BlobStore.load(await openDb(factory), { phone: false, maxBlobBytes: 100 });
+    const code = (p: Promise<unknown>) => p.then(() => 'ok', (e: OriginalReadError) => e.code);
+    await expect(code(bs.readOriginal('A', 'h'))).resolves.toBe('unavailable');
+    const asked: string[] = [];
+    bs.requestBlob = (_b, h) => asked.push(h);
+    // an entry whose bytes do not match its size is dropped and asked for again
+    const size = await putBlobFromWorker('A', 'bad', new Blob([bytes(30) as BlobPart]), factory);
+    bs.adopt('A', 'bad', size + 1);
+    const refetch = bs.readOriginal('A', 'bad');
+    await bs.settled();
+    await expect.poll(() => asked.includes('bad')).toBe(true);
+    expect(bs.has('A', 'bad')).toBe(false);
+    await download(bs, 'A', 'bad', bytes(30));
+    expect((await refetch).size).toBe(30);
+    // the core closes the download as bad (hash mismatch)
+    const failed = code(bs.readOriginal('A', 'f'));
+    await Promise.resolve();
+    await download(bs, 'A', 'f', bytes(20), false);
+    await expect(failed).resolves.toBe('failed');
+    // stored with the wrong size while waiting
+    const corrupt = code(bs.readOriginal('A', 'c'));
+    await Promise.resolve();
+    const csize = await putBlobFromWorker('A', 'c', new Blob([bytes(10) as BlobPart]), factory);
+    bs.adopt('A', 'c', csize + 3);
+    await expect(corrupt).resolves.toBe('corrupt');
+    // over the cap
+    const big = code(bs.readOriginal('A', 'big'));
+    await Promise.resolve();
+    expect(bs.open('A', 'big', 101)).toBe(-1);
+    await expect(big).resolves.toBe('too-large');
+    await expect(code(bs.readOriginal('A', 'big'))).resolves.toBe('too-large');
+    // offline: bounded, never a success
+    await expect(code(bs.readOriginal('A', 'slow', { timeoutMs: 5 }))).resolves.toBe('timeout');
+    expect(bs.has('A', 'slow')).toBe(false);
+    const closed = code(bs.readOriginal('A', 'later'));
+    await Promise.resolve();
+    bs.dispose();
+    await expect(closed).resolves.toBe('closed');
   });
 });
 

@@ -1,5 +1,5 @@
 //! Builds canvas frames from the core, the same way for the desktop and the web viewer.
-use crate::board::{self, GRID, SELECTION, SHEET};
+use crate::board::{self, GRID, GRID_SHEET, SELECTION, SHEET};
 use crate::frame::{Draw, Frame, Node, ROOT, Shape};
 use crate::overlay::Overlay;
 use ref_core::camera::Camera;
@@ -15,7 +15,10 @@ use std::hash::{Hash, Hasher};
 pub type ModeKey = (bool, Option<usize>, bool, bool, ref_core::CanvasStyle);
 pub fn mode_key(core: &Core) -> ModeKey {
     let m = core.modes();
-    (m.overlay, m.slideshow.as_ref().map(|s| s.index), core.cropping(), core.waiting_for_access(), core.canvas_style())
+    // The zoom is left out: a zoom change must not re-send every item (a reset rebuilds every view and reloads the
+    // textures). Notes pick up their screen-constant corner radius through `content_fingerprint`, per item.
+    let style = ref_core::CanvasStyle { zoom: 0., ..core.canvas_style() };
+    (m.overlay, m.slideshow.as_ref().map(|s| s.index), core.cropping(), core.waiting_for_access(), style)
 }
 
 fn comment_card_open(core: &Core) -> bool { core.panel(ref_core::ui::Panel::ItemComments).is_some() }
@@ -64,7 +67,7 @@ fn marquee_shape<'a>(
 
 /// Hide the canvas table item while the native in-place DOM editor covers it at editable size.
 fn hidden_editing_table(core: &Core, item: &Item) -> bool {
-    let zoom = core.camera().zoom;
+    let zoom = core.shown_camera().zoom;
     core.editing_table() == Some(item.id.as_str())
         && core.panel(ref_core::ui::Panel::Table).is_some()
         && item.width * zoom >= 24.
@@ -155,11 +158,26 @@ pub struct SceneBuilder {
     /// Defaults to `false` so desktop frames stay byte-identical.
     pub light_moves: bool,
     extent: Cell<Option<Option<[f64; 4]>>>,
+    live_ink_visible: Cell<bool>,
+    live_ink_serial: Cell<u64>,
+    live_ink_parts_sent: Cell<usize>,
+    /// Group fill slots the last frame drew; surplus slots are hidden when a frame has fewer.
+    fill_slots: Cell<usize>,
+    drop_highlight_on: Cell<bool>,
     content_hashes: RefCell<HashMap<String, (usize, [u64; 2])>>,
 }
 
 impl Default for SceneBuilder {
     fn default() -> Self { Self::new([0., 0.], 2.) }
+}
+
+/// On-screen grid spacing in logical px, measured on PureRef (2x display, device px): dots double their world
+/// step to stay in `[20, 40)`, lines x4 to stay in `[32, 128)`.
+pub fn grid_spacing(zoom: f64, dpr: f64, style: u8) -> f64 {
+    let (low, factor) = if style == 1 { (20., 2f64) } else { (32., 4f64) };
+    let per_world = zoom.max(0.02) * dpr.max(0.5);
+    let step = factor.powf((low / per_world).log(factor).ceil());
+    step * zoom.max(0.02)
 }
 
 impl SceneBuilder {
@@ -173,6 +191,11 @@ impl SceneBuilder {
             marquee: None,
             light_moves: false,
             extent: Cell::new(None),
+            live_ink_visible: Cell::new(false),
+            live_ink_serial: Cell::new(u64::MAX),
+            live_ink_parts_sent: Cell::new(0),
+            fill_slots: Cell::new(0),
+            drop_highlight_on: Cell::new(false),
             content_hashes: RefCell::new(HashMap::new()),
         }
     }
@@ -207,12 +230,23 @@ impl SceneBuilder {
             ref_core::camera::extent(&refs)
         });
         self.extent.set(Some(value));
-        value
+        // The sheet covers group fill padding; fills change without item edits, so they are never cached.
+        let fills = core.group_fills();
+        fills.iter().fold(value, |acc, fill| {
+            let [x, y, w, h] = fill.rect;
+            Some(match acc {
+                Some(e) => [e[0].min(x), e[1].min(y), e[2].max(x + w), e[3].max(y + h)],
+                None => [x, y, x + w, y + h],
+            })
+        })
     }
     /// An empty canvas (desktop `clear_canvas`).
     pub fn clear(&mut self, core: &Core) -> Vec<u8> {
         let mut f = self.frame(core);
         f.reset();
+        self.live_ink_visible.set(false);
+        self.live_ink_serial.set(u64::MAX);
+        self.live_ink_parts_sent.set(0);
         self.rendered_ids.clear();
         self.content_hashes.borrow_mut().clear();
         f.finish()
@@ -240,18 +274,63 @@ impl SceneBuilder {
         Frame::new(self.seq, self.size[0], self.size[1], self.dpr, clear, style.dark_canvas)
             .view_filter(mode, param)
     }
+    /// One rounded rectangle node per group fill, just below its lowest member; surplus slots stay hidden.
+    fn group_fills(&self, f: &mut Frame, fills: &[ref_core::group_fill::FillRect]) {
+        for (slot, fill) in fills.iter().enumerate() {
+            let id = board::GROUP_FILL + slot as u32;
+            let [x, y, w, h] = fill.rect;
+            f.node(&Node { id, parent: board::WORLD, kind: 1, visible: true, z: fill.z, order: fill.depth, m: [1., 0., 0., 1., x, y], alpha: 1. });
+            f.graphics(id, &[Draw {
+                shape: Shape::Round([0., 0., w as f32, h as f32], fill.radius.min(w / 2.).min(h / 2.) as f32),
+                fill: fill.color,
+                stroke: 0,
+                width: 0.,
+            }]);
+        }
+        for slot in fills.len()..self.fill_slots.get() {
+            let id = board::GROUP_FILL + slot as u32;
+            f.node(&Node { id, parent: board::WORLD, kind: 1, visible: false, z: 0., order: 0, m: [1., 0., 0., 1., 0., 0.], alpha: 1. });
+        }
+        self.fill_slots.set(fills.len());
+    }
+    /// Outline of the group that would receive the dragged items (`dragIntoGroups`), or dimmed for the group a dragged
+    /// member is leaving (`dragOutOfGroups`); hidden otherwise.
+    fn drop_highlight(&self, f: &mut Frame, rect: Option<([f64; 4], bool)>) {
+        let id = board::GROUP_FILL + 0x00ff_ffff;
+        let Some(([x0, y0, x1, y1], dim)) = rect else {
+            if self.drop_highlight_on.replace(false) {
+                f.node(&Node { id, parent: board::WORLD, kind: 1, visible: false, z: 0., order: 0, m: [1., 0., 0., 1., 0., 0.], alpha: 1. });
+            }
+            return;
+        };
+        self.drop_highlight_on.set(true);
+        let (w, h) = ((x1 - x0) as f32, (y1 - y0) as f32);
+        f.node(&Node { id, parent: board::WORLD, kind: 1, visible: true, z: 1.0e9, order: 0, m: [1., 0., 0., 1., x0, y0], alpha: if dim { 0.35 } else { 1. } });
+        f.graphics(id, &[Draw { shape: Shape::Round([0., 0., w, h], 12f32.min(w / 2.).min(h / 2.)), fill: 0, stroke: theme::ACCENT, width: 2. }]);
+    }
     /// The camera, grid, sheet and selection overlay; every frame ends with these.
     pub fn view_parts(&self, core: &Core, f: &mut Frame) {
-        let cam = core.camera();
+        let cam = core.shown_camera();
         let style = core.canvas_style();
         board::world(f, cam.x, cam.y, cam.zoom, cam.flip_x);
-        // Studio's grid: the step doubles so dots/lines stay 24 to 48 pixels apart.
+        // PureRef's grid: the world step multiplies (dots x2, lines x4) so marks stay in its device-pixel range.
         if let Some(grid_style) = style.grid_style {
-            let spacing = 2f64.powf((24. / cam.zoom.max(0.02)).log2().ceil()) * cam.zoom;
+            let spacing = grid_spacing(cam.zoom, f64::from(self.dpr), grid_style);
             f.grid(GRID, grid_style, self.size, spacing as f32, [cam.x.rem_euclid(spacing) as f32, cam.y.rem_euclid(spacing) as f32]);
         }
+        let ink = if core.board_visible() { core.live_ink() } else { None };
+        if self.live_ink_visible.replace(ink.is_some()) || ink.is_some() {
+            // Retained overlay: `(serial, parts sent)` says which frozen parts are already on screen.
+            let serial = ink.as_ref().map_or(u64::MAX, |ink| ink.serial);
+            let on_screen = self.live_ink_parts_sent.get();
+            let sent = if serial == self.live_ink_serial.replace(serial) { on_screen } else { 0 };
+            self.live_ink_parts_sent.set(board::live_ink(f, ink, sent, on_screen));
+        }
         if !core.board_visible() {
+            self.group_fills(f, &[]);
+            self.drop_highlight(f, None);
             f.node(&Node { id: SHEET, parent: ROOT, kind: 1, visible: false, z: -2., order: 0, m: [1., 0., 0., 1., 0., 0.], alpha: 1. });
+            f.node(&Node { id: GRID_SHEET, parent: ROOT, kind: 4, visible: false, z: -1.9, order: 0, m: [1., 0., 0., 1., 0., 0.], alpha: 1. });
             f.node(&Node { id: SELECTION, parent: ROOT, kind: 1, visible: false, z: 2., order: 0, m: [1., 0., 0., 1., 0., 0.], alpha: 1. });
             return;
         }
@@ -264,18 +343,26 @@ impl SceneBuilder {
             for (index, item) in board.items().iter().enumerate().filter(|(_, i)| {
                 i.keep_screen_size
                     || (i.kind == Kind::Connector && (i.start_binding.is_some() || i.end_binding.is_some()))
+                    || board::has_box(i)
             }) {
                 let item = &*resolve_item(core, item, cam.zoom);
                 let hide = hidden_text(&item.id);
                 let cropping = core.cropping() && core.selection().contains(&item.id);
-                board::place(f, index, item, core.modes().shows(item), cropping);
-                board::content(f, index, item, hide, cropping, style);
+                if board::has_box(item) && !item.keep_screen_size {
+                    // Only the box's corner radius follows the zoom: no re-layout of the text.
+                    board::note_box(f, index, item, style);
+                } else {
+                    board::place(f, index, item, core.modes().shows(item), cropping);
+                    board::content(f, index, item, hide, cropping, style);
+                }
                 if let Some(hashes) = hashes.as_deref_mut() {
                     let fp = content_fingerprint(item, hide, cropping, style);
                     hashes.insert(item.id.clone(), (index, fp));
                 }
             }
         }
+        self.group_fills(f, &core.group_fills());
+        self.drop_highlight(f, core.drop_highlight());
         // The overlay window has no backdrop at all (13-overlay-mode).
         let sheet = self.work(core).filter(|_| !core.modes().overlay && core.modes().slideshow.is_none()).and_then(|e| {
             let r = cam.rect_to_screen([e[0], e[1], e[2] - e[0], e[3] - e[1]]);
@@ -286,9 +373,21 @@ impl SceneBuilder {
         f.node(&Node { id: SHEET, parent: ROOT, kind: 1, visible: sheet.is_some(), z: -2., order: 0, m: [1., 0., 0., 1., 0., 0.], alpha: 1. });
         if let Some([x0, y0, x1, y1]) = sheet {
             let (w, h) = (x1 - x0, y1 - y0);
-            let edge = |r: [f32; 4]| Draw { shape: Shape::Rect(r), fill: style.sheet_edge, stroke: 0, width: 0. };
-            f.graphics(SHEET, &[Draw { shape: Shape::Rect([x0, y0, w, h]), fill: style.sheet_fill, stroke: 0, width: 0. },
-                edge([x0 - 0.5, y0 - 0.5, w + 1., 1.]), edge([x0 - 0.5, y1 - 0.5, w + 1., 1.]), edge([x0 - 0.5, y0 - 0.5, 1., h + 1.]), edge([x1 - 0.5, y0 - 0.5, 1., h + 1.])]);
+            // PureRef draws no border line around its Canvas: just the fill.
+            f.graphics(SHEET, &[Draw { shape: Shape::Rect([x0, y0, w, h]), fill: style.sheet_fill, stroke: 0, width: 0. }]);
+        }
+        // The grid on the Canvas uses a stronger ink than outside (#525252 on #1d1d1d vs #333 on #181818), so it is a
+        // second grid layer clipped to the sheet rect (its own node, origin snapped to a device pixel).
+        let sheet_grid = sheet.filter(|_| style.grid_style.is_some() && style.sheet_fill != style.void_color);
+        let (gx, gy) = sheet_grid.map_or((0., 0.), |s| {
+            let dpr = f64::from(self.dpr).max(0.5);
+            (((f64::from(s[0]) * dpr).round() / dpr), ((f64::from(s[1]) * dpr).round() / dpr))
+        });
+        f.node(&Node { id: GRID_SHEET, parent: ROOT, kind: 4, visible: sheet_grid.is_some(), z: -1.9, order: 0, m: [1., 0., 0., 1., gx, gy], alpha: 1. });
+        if let (Some([_, _, x1, y1]), Some(grid_style)) = (sheet_grid, style.grid_style) {
+            let spacing = grid_spacing(cam.zoom, f64::from(self.dpr), grid_style);
+            f.grid(GRID_SHEET, grid_style, [(f64::from(x1) - gx).max(1.) as f32, (f64::from(y1) - gy).max(1.) as f32], spacing as f32,
+                [(cam.x - gx).rem_euclid(spacing) as f32, (cam.y - gy).rem_euclid(spacing) as f32]);
         }
         let accent_pal = core.accent_palette();
         let accent = theme::resolve_color_with(theme::ACCENT, style.light_ui, &accent_pal);
@@ -392,13 +491,16 @@ impl SceneBuilder {
         let outline_paths = outline.map(|m| marquee_subpaths(&cam, m)).unwrap_or_default();
         if let Some(path) = &group_path {
             draws.push(Draw { shape: Shape::Path(path), fill: 0, stroke: accent, width: 1.5 });
-        } else if let Some(r) = core.multi_selection_box() {
+        } else if let Some((r, handles)) = core.multi_selection_overlay() {
             let h = metrics.drawn_size;
             draws.push(Draw { shape: Shape::Round(r, theme::R_CHIP), fill: multi_fill, stroke: accent, width: theme::MULTI_STROKE });
-            for (hx, hy) in [(0.,0.), (0.5,0.), (1.,0.), (1.,0.5), (1.,1.), (0.5,1.), (0.,1.), (0.,0.5)] {
-                draws.push(Draw { shape: Shape::Round([r[0]+r[2]*hx-h/2., r[1]+r[3]*hy-h/2., h, h], theme::R_XS),
+            // Only handles that work: none when locked, read-only or too small (`select::resize_handles`).
+            for [hx, hy] in handles {
+                draws.push(Draw { shape: Shape::Round([hx-h/2., hy-h/2., h, h], theme::R_XS),
                     fill: handle_fill, stroke: accent, width: theme::MULTI_STROKE });
             }
+        } else if let Some(r) = core.multi_selection_box() {
+            draws.push(Draw { shape: Shape::Round(r, theme::R_CHIP), fill: multi_fill, stroke: accent, width: theme::MULTI_STROKE });
         }
         if !hover_target_paths.is_empty() {
             draws.push(Draw {
@@ -453,6 +555,7 @@ impl SceneBuilder {
         let peer_drafts = core.peer_drafts();
         enum PeerDraftBuf {
             Stroke { pts: Vec<[f64; 2]>, color: u32, width: f32 },
+            Ink { paths: Vec<(bool, Vec<[f64; 2]>)>, color: u32 },
             Connector { pts: [[f64; 2]; 2], color: u32 },
             Marquee { marquee: Marquee, paths: Vec<(bool, Vec<[f64; 2]>)>, fill: u32, stroke: u32 },
             GhostBox { rect: [f32; 4], fill: u32, stroke: u32 },
@@ -461,8 +564,21 @@ impl SceneBuilder {
             .into_iter()
             .map(|draft| {
                 let color = draft.color;
+                if let Some((origin, contours)) = draft.kind.ink_contours() {
+                    let paths = contours
+                        .iter()
+                        .map(|contour| {
+                            let pts = contour
+                                .iter()
+                                .map(|v| cam.to_screen([origin[0] + f64::from(v[0]), origin[1] + f64::from(v[1])]))
+                                .collect();
+                            (true, pts)
+                        })
+                        .collect();
+                    return PeerDraftBuf::Ink { paths, color };
+                }
                 match draft.kind {
-                    ref_core::sync::PeerDraftKind::Stroke { points, width, highlighter } => {
+                    ref_core::sync::PeerDraftKind::Stroke { points, width, highlighter, .. } => {
                         let pts = points.into_iter().map(|p| cam.to_screen(p)).collect();
                         let stroke = if highlighter { (color & 0xffff_ff00) | 0x66 } else { color };
                         let w = (width * cam.zoom as f32).clamp(1.5, 64.0);
@@ -510,6 +626,9 @@ impl SceneBuilder {
                 PeerDraftBuf::GhostBox { rect, fill, stroke } => {
                     draws.push(Draw { shape: Shape::Rect(*rect), fill: *fill, stroke: *stroke, width: 1.5 });
                 }
+                PeerDraftBuf::Ink { paths, color } => {
+                    draws.push(Draw { shape: Shape::WindingPaths(paths), fill: *color, stroke: 0, width: 0. });
+                }
                 PeerDraftBuf::Stroke { .. } => {}
             }
         }
@@ -525,6 +644,9 @@ impl SceneBuilder {
         let mut f = self.frame(core);
         if !core.board_visible() {
             f.reset();
+            self.live_ink_visible.set(false);
+            self.live_ink_serial.set(u64::MAX);
+            self.live_ink_parts_sent.set(0);
             f.node(&Node { id: GRID, parent: ROOT, kind: 4, visible: false, z: -3., order: 0, m: [1., 0., 0., 1., 0., 0.], alpha: 1. });
             self.view_parts(core, &mut f);
             self.rendered_ids.clear();
@@ -536,14 +658,17 @@ impl SceneBuilder {
         let items = board.items();
         let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
         f.reset();
+        self.live_ink_visible.set(false);
+        self.live_ink_serial.set(u64::MAX);
+        self.live_ink_parts_sent.set(0);
         // In Studio the grid lies under the sheet, so its dots only show outside the board.
         // The overlay window and a slideshow show no grid.
         let overlay = core.modes().overlay || core.modes().slideshow.is_some();
-        f.node(&Node { id: GRID, parent: ROOT, kind: 4, visible: !overlay && style.grid_style.is_some(), z: -3., order: 0, m: [1., 0., 0., 1., 0., 0.], alpha: 1. });
+        f.node(&Node { id: GRID, parent: ROOT, kind: 4, visible: !overlay && style.grid_style.is_some(), z: -3., order: 0, m: [1., 0., 0., 1., 0., 0.], alpha: if style.dark_canvas { 0.5 } else { 1. } });
         self.view_parts(core, &mut f);
         let mut hashes = self.content_hashes.borrow_mut();
         hashes.clear();
-        let zoom = core.camera().zoom;
+        let zoom = core.shown_camera().zoom;
         for (index, item) in items.iter().enumerate() {
             let item = &*resolve_item(core, item, zoom);
             let hide = hidden_text(&item.id);
@@ -566,7 +691,7 @@ impl SceneBuilder {
         let mut f = self.frame(core);
         if let Some(board) = core.board() {
             let mut hashes = self.light_moves.then(|| self.content_hashes.borrow_mut());
-            let zoom = core.camera().zoom;
+            let zoom = core.shown_camera().zoom;
             for id in ids {
                 if let (Some(index), Some(item)) = (board.index_of(id), board.get(id)) {
                     let item = &*resolve_item(core, item, zoom);
@@ -800,6 +925,7 @@ fn hash_content<H: Hasher>(
     i.rounded.hash(h);
     i.highlighter.hash(h);
     i.pressures.hash(h);
+    i.ink.map(|ink| [ink.thinning, ink.smoothing, ink.taper_start, ink.taper_end].map(f32::to_bits)).hash(h);
     i.crop_shape.hash(h);
     let adjust = i.adjust.filter(|adjust| !adjust.is_identity());
     adjust.is_some().hash(h);
@@ -883,6 +1009,10 @@ fn hash_content<H: Hasher>(
     hide_text.hash(h);
     cropping.hash(h);
     style.light_ui.hash(h);
+    if matches!(i.kind, Kind::Text | Kind::Note) {
+        // The box corner radius is a constant number of screen pixels.
+        hash_f64(ref_core::group_fill::radius_zoom(style.zoom), h);
+    }
     style.dark_canvas.hash(h);
 }
 
@@ -902,6 +1032,24 @@ impl Hasher for Fnv1a {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn grid_spacing_stays_in_measured_range() {
+        for (style, low, factor) in [(1u8, 20., 2.), (2, 32., 4.)] {
+            for dpr in [1., 2.] {
+                for k in -30..30 {
+                    let zoom = 1.13f64.powi(k) * 0.4;
+                    let device = super::grid_spacing(zoom, dpr, style) * dpr;
+                    assert!(device >= low - 1e-6 && device < low * factor + 1e-6, "style {style} dpr {dpr} zoom {zoom}: {device}");
+                }
+            }
+        }
+        // 2x display, zoom 1: world step 16 for both (dots 32 dev px, lines 32 dev px).
+        assert_eq!(super::grid_spacing(1., 2., 1), 16.);
+        assert_eq!(super::grid_spacing(1., 2., 2), 16.);
+        // Zoom 1.5 and 3 differ by exactly one doubling of the world step, so they land on the same spacing.
+        assert_eq!(super::grid_spacing(1.5, 2., 1), 12.);
+        assert_eq!(super::grid_spacing(3., 2., 1), 12.);
+    }
     use super::*;
 
     #[test]
@@ -910,7 +1058,7 @@ mod tests {
         item.kind = Kind::Image;
         let style = ref_core::CanvasStyle {
             void_color: 0, sheet_fill: 0, sheet_edge: 0, grid_style: None,
-            dark_canvas: false, light_ui: true,
+            dark_canvas: false, light_ui: true, zoom: 1.,
         };
         let plain = content_fingerprint(&item, false, false, style);
         item.adjust = Some(ref_editor::ImageAdjust { tint: 0.25, ..Default::default() });
@@ -920,6 +1068,163 @@ mod tests {
         assert_ne!(content_fingerprint(&item, false, false, style), adjusted);
         item.adjust = Some(Default::default());
         assert_eq!(content_fingerprint(&item, false, false, style), plain);
+    }
+
+    #[test]
+    fn zooming_does_not_change_the_mode_key_so_no_full_resend() {
+        let mut core = Core::new(Box::new(MemStore::default()), 1);
+        let before = mode_key(&core);
+        let mut camera = core.camera();
+        camera.zoom *= 3.;
+        core.set_camera(camera);
+        assert_ne!(core.canvas_style().zoom, before.4.zoom, "the zoom did change");
+        assert_eq!(mode_key(&core), before);
+    }
+
+    #[test]
+    fn note_content_follows_zoom_because_its_corner_radius_is_screen_constant() {
+        let style = |zoom| ref_core::CanvasStyle {
+            void_color: 0, sheet_fill: 0, sheet_edge: 0, grid_style: None, dark_canvas: false, light_ui: true, zoom,
+        };
+        let mut note = ref_core::tool::place(ref_core::tool::Tool::Rectangle, [0., 0.], 1., 0).unwrap();
+        note.kind = Kind::Note;
+        assert_ne!(content_fingerprint(&note, false, false, style(1.)), content_fingerprint(&note, false, false, style(2.)));
+        assert_eq!(content_fingerprint(&note, false, false, style(1.)), content_fingerprint(&note, false, false, style(1.01)));
+        note.kind = Kind::Rectangle;
+        assert_eq!(content_fingerprint(&note, false, false, style(1.)), content_fingerprint(&note, false, false, style(2.)));
+    }
+
+    #[test]
+    fn group_fill_node_sits_below_the_lowest_member_and_hides_when_cleared() {
+        use ref_canvas::protocol::{Content, Geometry, decode};
+        use ref_core::{Event, doc::Board};
+        use ref_editor::{Command, Group};
+
+        let member = |id: &str, x: f64, z: f64| {
+            let mut n = ref_core::tool::place(ref_core::tool::Tool::Rectangle, [0., 0.], 1., 0).unwrap();
+            (n.id, n.x, n.y, n.stroke_width) = (id.into(), x, 100., 0.);
+            (n.width, n.height, n.z, n.group) = (100., 80., z, Some("g".into()));
+            n
+        };
+        let open = |core: &mut Core, fill: Option<&str>| {
+            let mut board = Board::from_items("Fill", vec![member("a", 100., 3.), member("b", 300., 5.)], 1).unwrap();
+            let group = Group { name: String::new(), parent: None, fill: fill.map(str::to_owned) };
+            board.commit(Command::PutGroups { groups: [("g".to_owned(), group)].into() }).unwrap();
+            core.dispatch(Event::Open(board), &Default::default());
+        };
+        let mut core = Core::new(Box::new(MemStore::default()), 1);
+        open(&mut core, Some("#336699"));
+        let mut builder = SceneBuilder::new([800., 600.], 1.);
+        let mut canvas = ref_canvas::scene::Scene::default();
+        canvas.apply(decode(&builder.all(&core).unwrap()).unwrap()).unwrap();
+        let entry = &canvas.nodes[&board::GROUP_FILL];
+        assert!(entry.node.visible);
+        assert_eq!(entry.node.z, 3f64.next_down());
+        assert_eq!((entry.node.transform.0[4], entry.node.transform.0[5]), (36., 36.));
+        let Content::Graphics(draws) = &entry.content else { panic!("expected graphics") };
+        assert!(matches!(draws.as_slice(),
+            [d] if d.fill == 0x3366_99ff && d.geometry == Geometry::RoundRect([0., 0., 428., 208.], 42.)));
+        // The sheet covers the padding.
+        let [x0, y0, ..] = builder.work(&core).unwrap();
+        assert_eq!((x0, y0), (36., 36.));
+        // Without a fill the slot is hidden by the next view frame.
+        open(&mut core, None);
+        canvas.apply(decode(&builder.view(&core)).unwrap()).unwrap();
+        assert!(!canvas.nodes[&board::GROUP_FILL].node.visible);
+    }
+
+    #[test]
+    fn ink_overlay_nodes_decode_render_and_clear() {
+        use ref_canvas::protocol::{Content, Geometry, decode};
+        use ref_core::{Event, action::Action, doc::Board, gesture::{Button, Pointer}, tool::DrawMode};
+
+        let mut core = Core::new(Box::new(MemStore::default()), 1);
+        let state = Default::default();
+        core.dispatch(Event::Open(Board::from_items("Ink", vec![], 1).unwrap()), &state);
+        core.dispatch(Event::Run(Action::DrawMode(DrawMode::Pen)), &state);
+        let pointer = |at| Pointer {
+            at, button: Button::Left, shift: false, alt: false, ctrl: false, cmd: false,
+            clicks: 1, space: false, held: None, pressure: None,
+        };
+        core.dispatch(Event::PointerDown(pointer([20., 20.])), &state);
+        core.dispatch(Event::PointerMove(pointer([80., 35.])), &state);
+
+        let mut builder = SceneBuilder::new([400., 300.], 1.);
+        let mut canvas = ref_canvas::scene::Scene::default();
+        canvas.apply(decode(&builder.all(&core).unwrap()).unwrap()).unwrap();
+        let (&group, _) = canvas.nodes.iter().find(|&(id, entry)| *id >= 0x4000_0000 && entry.node.parent == board::WORLD).unwrap();
+        let (&tail, entry) = canvas.nodes.iter().find(|(_, entry)| entry.node.parent == group).unwrap();
+        let Content::Graphics(draws) = &entry.content else { panic!("expected overlay graphics") };
+        assert!(matches!(draws.as_slice(), [draw] if matches!(draw.geometry, Geometry::WindingPath(_))));
+
+        core.dispatch(Event::PointerCancel, &state);
+        canvas.apply(decode(&builder.view(&core)).unwrap()).unwrap();
+        assert!(!canvas.nodes[&group].node.visible);
+        assert!(matches!(&canvas.nodes[&tail].content, Content::Graphics(draws) if draws.is_empty()));
+    }
+
+    #[test]
+    fn retained_ink_overlay_sends_only_the_tail_and_new_parts() {
+        use crate::board::LIVE_INK;
+        use ref_canvas::protocol::{Content, Op, decode};
+        use ref_core::{Event, action::Action, doc::Board, gesture::{Button, Pointer}, tool::DrawMode};
+
+        let mut core = Core::new(Box::new(MemStore::default()), 1);
+        let state = Default::default();
+        core.dispatch(Event::Open(Board::from_items("Ink", vec![], 1).unwrap()), &state);
+        core.dispatch(Event::Run(Action::DrawMode(DrawMode::Pen)), &state);
+        let pointer = |at| Pointer {
+            at, button: Button::Left, shift: false, alt: false, ctrl: false, cmd: false,
+            clicks: 1, space: false, held: None, pressure: None,
+        };
+        // Self-crossing zigzag: a triangle wave in x over a slow sine in y, 3 px per sample.
+        let at = |i: usize| {
+            let t = (i % 200) as f64 * 3.;
+            [20. + if t < 300. { t } else { 600. - t }, 150. + 100. * (i as f64 * 0.013).sin()]
+        };
+        let mut builder = SceneBuilder::new([800., 600.], 1.);
+        let mut canvas = ref_canvas::scene::Scene::default();
+        canvas.apply(decode(&builder.all(&core).unwrap()).unwrap()).unwrap();
+        core.dispatch(Event::PointerDown(pointer(at(0))), &state);
+        for i in 1..5_000 {
+            core.dispatch(Event::PointerMove(pointer(at(i))), &state);
+            if i % 50 == 0 {
+                canvas.apply(decode(&builder.view(&core)).unwrap()).unwrap();
+            }
+        }
+        let parts = core.live_ink().unwrap().parts.len();
+        assert!(parts > 30, "a 5,000-point stroke freezes many parts, got {parts}");
+        canvas.apply(decode(&builder.view(&core)).unwrap()).unwrap();
+
+        core.dispatch(Event::PointerMove(pointer(at(5_000))), &state);
+        let bytes = builder.view(&core);
+        assert!(bytes.len() < 16 * 1024, "late move frame is {} bytes", bytes.len());
+        let frame = decode(&bytes).unwrap();
+        let ink_ids: std::collections::BTreeSet<u32> = frame.ops.iter().filter_map(|op| match op {
+            Op::Node(n) if n.id >= LIVE_INK => Some(n.id),
+            Op::Content(id, _) if *id >= LIVE_INK => Some(*id),
+            _ => None,
+        }).collect();
+        let new_parts = ink_ids.iter().filter(|&&id| id >= LIVE_INK + 2).count();
+        assert!(ink_ids.contains(&LIVE_INK) && ink_ids.contains(&(LIVE_INK + 1)), "{ink_ids:?}");
+        assert!(new_parts <= 1, "late move re-sent {new_parts} parts");
+        canvas.apply(frame).unwrap();
+
+        // A full frame re-sends every frozen part.
+        let parts = core.live_ink().unwrap().parts.len();
+        let full = decode(&builder.all(&core).unwrap()).unwrap();
+        let sent = full.ops.iter().filter(|op| matches!(op, Op::Content(id, Content::Graphics(d)) if *id >= LIVE_INK + 2 && !d.is_empty())).count();
+        assert_eq!(sent, parts);
+        canvas = ref_canvas::scene::Scene::default();
+        canvas.apply(full).unwrap();
+
+        // Cancel hides the overlay and empties every part and the tail.
+        core.dispatch(Event::PointerCancel, &state);
+        canvas.apply(decode(&builder.view(&core)).unwrap()).unwrap();
+        assert!(!canvas.nodes[&LIVE_INK].node.visible);
+        for id in (LIVE_INK + 1)..(LIVE_INK + 2 + parts as u32) {
+            assert!(matches!(&canvas.nodes[&id].content, Content::Graphics(d) if d.is_empty()), "node {id:#x}");
+        }
     }
 
     #[test]
@@ -1038,7 +1343,7 @@ mod tests {
             cmd: false,
             ctrl: false,
             clicks: 1,
-            space: false,
+            space: false, held: None,
             pressure: None,
         };
         core.dispatch(Event::PointerDown(p([250., 100.])), &Default::default());
@@ -1117,7 +1422,7 @@ mod tests {
             core.dispatch(Event::Open(Board::from_items("B", vec![stroke], 1).unwrap()), &state);
             let pointer = |at| Pointer {
                 at, button: Button::Left, shift: false, alt: false, cmd: false,
-                ctrl: false, clicks: 1, space: false, pressure: None,
+                ctrl: false, clicks: 1, space: false, held: None, pressure: None,
             };
             let start = [250., 100.];
             let end = [282., 160.];
@@ -1239,7 +1544,7 @@ mod tests {
         // While dragging Connector tool over `b`, SELECTION layer draws the hover highlight ring.
         let state = core.ui_state(false, false);
         core.dispatch(Event::Run(ref_core::action::Action::Tool(Tool::Connector)), &state);
-        let p = |at| Pointer { at, button: Button::Left, shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, pressure: None };
+        let p = |at| Pointer { at, button: Button::Left, shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, held: None, pressure: None };
         core.dispatch(Event::PointerDown(p([100., 50.])), &Default::default());
         core.dispatch(Event::PointerMove(p([500., 50.])), &Default::default());
         assert_eq!(core.connector_hover_target(), Some("b"));
@@ -1275,7 +1580,7 @@ mod tests {
         let p = ref_core::gesture::Pointer {
             at: click_at,
             button: ref_core::gesture::Button::Left,
-            shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, pressure: None,
+            shift: false, alt: false, cmd: false, ctrl: false, clicks: 1, space: false, held: None, pressure: None,
         };
         core.dispatch(Event::PointerDown(p), &Default::default());
         core.dispatch(Event::PointerUp(p), &Default::default());
@@ -1300,6 +1605,7 @@ mod tests {
                 width: 4.0,
                 highlighter: false,
             }),
+            ink: None,
         });
         let fx = core.dispatch(
             Event::Net(net::In::Presence {
@@ -1344,6 +1650,7 @@ mod tests {
                 radii: [50., 30.],
                 rotation: 0.0,
             })),
+            ink: None,
         });
         let fx2 = core.dispatch(
             Event::Net(net::In::Presence {

@@ -782,6 +782,16 @@ pub fn expand_stroke_style(
     }
 }
 
+/// Seed for hand-drawn stroke styles. A stroke being drawn carries the ID it will be committed
+/// under in `name`, so its Sketchy wobble does not change on release; stored items use their ID.
+pub fn stroke_seed(node: &ref_editor::Node) -> &str {
+    if node.id == crate::gesture::PREVIEW_CREATE_ID && !node.name.is_empty() {
+        &node.name
+    } else {
+        &node.id
+    }
+}
+
 /// Build a closed outline for a variable-pressure freehand stroke, filled with non-zero winding.
 pub fn pressure_ribbon(points: &[[f32; 2]], pressures: &[u8], stroke_width: f32) -> Vec<[f32; 2]> {
     if points.len() < 2
@@ -862,7 +872,7 @@ pub fn stroke_radius(item: &Node) -> f64 {
         && item.stroke_width > 0.0
         && crate::theme::parse_hex_rgba(&item.stroke).is_some_and(|rgba| rgba & 255 != 0)
     {
-        item.stroke_width * 0.5
+        item.stroke_width * item.ink.map_or(0.5, |ink| 0.5 + 0.5 * f64::from(ink.thinning))
     } else {
         0.0
     }
@@ -1169,6 +1179,9 @@ pub fn path_ribbon(item: &Node) -> Vec<[f32; 2]> {
 
 /// Closed contours to fill together for pressure strokes and highlighters.
 pub fn path_fill_contours(item: &Node, centerlines: &[Vec<[f32; 2]>]) -> Vec<Vec<[f32; 2]>> {
+    if let Some(ink) = &item.ink {
+        return crate::ink::contours(&item.points, item.pressures.as_deref(), item.stroke_width, ink);
+    }
     let ribbon = path_ribbon(item);
     if !ribbon.is_empty() {
         vec![ribbon]

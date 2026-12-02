@@ -50,6 +50,10 @@ pub struct Capabilities {
     pub core_text_nav: bool,
     /// Native OS menu bar (macOS) replaces the in-app hamburger menu button in the top bar.
     pub system_menu: bool,
+    /// Canvas-first desktop chrome: no floating object bar for images/groups/shapes, no board chip
+    /// in the top bar, submenu context menu, plain docked panels. Only the GPUI desktop shell turns
+    /// this on (`with_canvas_first`); every other profile and the web render as before.
+    pub canvas_first: bool,
 }
 
 impl Default for Capabilities {
@@ -80,6 +84,7 @@ impl Capabilities {
             help_dialogs: true,
             core_text_nav: false,
             system_menu: false,
+            canvas_first: false,
         }
     }
 
@@ -87,8 +92,14 @@ impl Capabilities {
     pub const fn macos() -> Self {
         Self {
             system_menu: true,
+            canvas_first: false,
             ..Self::all()
         }
+    }
+
+    /// These capabilities with canvas-first chrome turned on (desktop shell only).
+    pub const fn with_canvas_first(self) -> Self {
+        Self { canvas_first: true, ..self }
     }
 
     /// Read-only viewer profile: all adapter capabilities disabled.
@@ -112,6 +123,7 @@ impl Capabilities {
             help_dialogs: false,
             core_text_nav: false,
             system_menu: false,
+            canvas_first: false,
         }
     }
 
@@ -136,12 +148,17 @@ impl Capabilities {
             help_dialogs: false,
             core_text_nav: true,
             system_menu: false,
+            canvas_first: false,
         }
     }
 
     /// Whether `action` is supported under these capabilities.
     pub const fn allows(self, action: Action) -> bool {
         match action {
+            // Canvas-first desktop chrome
+            Action::PinToolbars => self.canvas_first,
+            Action::RenameBoard => self.canvas_first && self.edit,
+
             // Library
             Action::NewBoard
             | Action::OpenLibrary
@@ -149,7 +166,9 @@ impl Capabilities {
             | Action::CleanUnusedMedia => self.library,
 
             // Import
-            Action::ImportFile => self.import && self.library,
+            Action::ImportFile
+            | Action::OpenMostRecent
+            | Action::OpenSceneLocation => self.import && self.library,
             Action::CaptureRegion => self.capture && self.import && self.edit,
             Action::ImportMedia
             | Action::AddMediaUrl
@@ -177,7 +196,18 @@ impl Capabilities {
             Action::LanSync => self.lan,
 
             // Desktop window modes
-            Action::OverlayMode | Action::AlwaysOnTop => self.windows,
+            Action::OverlayMode
+            | Action::AlwaysOnTop
+            | Action::AlwaysOnBottom
+            | Action::AlwaysOnTopOf
+            | Action::TransparentToMouse
+            | Action::Maximize
+            | Action::Minimize
+            | Action::ResizeToSelection
+            | Action::LockWindow
+            | Action::NewWindow
+            | Action::DecreaseAppOpacity
+            | Action::IncreaseAppOpacity => self.windows,
 
             // Board tabs and tear-off windows
             Action::NewTab
@@ -193,7 +223,9 @@ impl Capabilities {
             Action::Tool(Tool::Select | Tool::Hand) => true,
             Action::Tool(Tool::Eyedropper) => self.edit && self.media_bytes,
             Action::Tool(Tool::Table) => self.edit && self.tables,
-            Action::Tool(_) | Action::ShapeTool(_) | Action::DrawMode(_) => self.edit,
+            Action::NewText | Action::Tool(_) | Action::ShapeTool(_) | Action::DrawMode(_)
+            | Action::PenPreset(_) | Action::PenStyle(_) | Action::PenWidth(_) | Action::PenColor
+            | Action::ToggleAttachInk | Action::DetachInk => self.edit,
             // Auto Levels and the white-point eyedropper decode blob bytes in the core.
             Action::AutoLevels | Action::AdjustEyedropper | Action::ResetAdjust => self.edit,
             // Choosing a marquee is a non-mutating view action; Smart Lasso stays disabled by `action::enabled`.
@@ -222,6 +254,7 @@ impl Capabilities {
             | Action::Group
             | Action::Ungroup
             | Action::Arrange(_)
+            | Action::NormalizeFromFirst
             | Action::Nudge(_, _)
             | Action::Duplicate
             | Action::BringToFront
@@ -250,7 +283,12 @@ impl Capabilities {
             | Action::MatchArea
             | Action::ToggleRatio
             | Action::OpenProperties
-            | Action::ToggleLayers => self.edit,
+            | Action::ToggleLayers
+            | Action::ParentItems
+            | Action::OptimizeCanvas
+            | Action::PackAllAndOptimize
+            | Action::ManageImages
+            | Action::RelinkMissingImages => self.edit,
 
             // View, navigation, playback and settings actions are always available.
             Action::FocusMode
@@ -264,6 +302,11 @@ impl Capabilities {
             | Action::ToggleMinimap
             | Action::ReleaseImageCache
             | Action::FitSelection
+            | Action::FocusImage
+            | Action::FocusNextImage
+            | Action::FocusPreviousImage
+            | Action::ToggleGrid
+            | Action::ThemePreset(_)
             | Action::ActualSize
             | Action::FitAll
             | Action::ResetCamera
@@ -274,7 +317,8 @@ impl Capabilities {
             | Action::OpenPlayer
             | Action::ClosePopover
             | Action::ClearSelection
-            | Action::OpenSettings => true,
+            | Action::OpenSettings
+            | Action::CommandPalette => true,
         }
     }
 }

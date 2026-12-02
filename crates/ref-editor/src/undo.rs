@@ -1,9 +1,9 @@
 //! Personal undo for shared boards. Each step remembers the before and after of
 //! every field this person changed. A field goes back only while it still holds
 //! this person's value, so undo never erases what someone else did later.
-use super::Editor;
+use super::{Editor, GROUP_FILLS, GROUPS, GroupRecord, visible_group_fill};
 use anyhow::Result;
-use loro::{LoroMap, ToJson};
+use loro::{LoroMap, LoroValue, ToJson, ValueOrContainer};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -18,6 +18,7 @@ pub(crate) enum Target {
     Item { id: String, key: String },
     Exists { id: String },
     Group { id: String },
+    GroupFill { id: String },
     Meta { key: &'static str },
 }
 
@@ -29,16 +30,23 @@ pub(crate) struct Change {
     /// For a new item: a fingerprint of its fields, so a bulk add needs one
     /// change per item and later edits by others can still be spotted.
     stamp: Option<u64>,
+    /// Fill present before the group record was added or removed. Used when
+    /// the step did not change the fill, for example when it reused an orphan.
+    group_fill: Option<Box<str>>,
 }
 impl Change {
     fn bytes(&self) -> usize {
         let target = match &self.target {
             Target::Item { id, key } => id.len() + key.len(),
-            Target::Exists { id } | Target::Group { id } => id.len(),
+            Target::Exists { id } | Target::Group { id } | Target::GroupFill { id } => id.len(),
             Target::Meta { .. } => 0,
         };
         let value = |v: &Option<String>| v.as_ref().map_or(0, String::len);
-        CHANGE_BYTES + target + value(&self.before) + value(&self.after)
+        CHANGE_BYTES
+            + target
+            + value(&self.before)
+            + value(&self.after)
+            + self.group_fill.as_ref().map_or(0, |fill| fill.len())
     }
     /// (value expected now, value to restore) for this direction.
     fn ends(&self, redo: bool) -> (&Option<String>, &Option<String>) {
@@ -57,6 +65,14 @@ fn field_hash(key: &str, value: &str) -> u64 {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+fn group_fill_matches(value: Option<&ValueOrContainer>, expected: Option<&str>) -> bool {
+    match value {
+        None => expected.is_none(),
+        Some(ValueOrContainer::Value(LoroValue::String(raw))) => expected == Some(raw.as_str()),
+        _ => false,
+    }
 }
 
 struct Step {
@@ -164,7 +180,8 @@ impl Editor {
         match target {
             Target::Item { id, .. } => self.doc.get_map(format!("studio:item:{id}")),
             Target::Exists { .. } => self.doc.get_map("studio:items"),
-            Target::Group { .. } => self.doc.get_map("studio:groups"),
+            Target::Group { .. } => self.doc.get_map(GROUPS),
+            Target::GroupFill { .. } => self.doc.get_map(GROUP_FILLS),
             Target::Meta { .. } => self.doc.get_map("studio"),
         }
     }
@@ -172,10 +189,17 @@ impl Editor {
         let map = self.target_map(target);
         let key = match target {
             Target::Item { key, .. } => key.as_str(),
-            Target::Exists { id } | Target::Group { id } => id.as_str(),
+            Target::Exists { id } | Target::Group { id } | Target::GroupFill { id } => id.as_str(),
             Target::Meta { key } => key,
         };
-        let value = map.get(key)?.get_deep_value().to_json_value();
+        let value = map.get(key)?;
+        if matches!(target, Target::GroupFill { .. }) {
+            return match value {
+                ValueOrContainer::Value(LoroValue::String(raw)) => Some(raw.to_string()),
+                _ => None,
+            };
+        }
+        let value = value.get_deep_value().to_json_value();
         match target {
             Target::Exists { .. } => (value == Value::Bool(true)).then(|| EXISTS.to_string()),
             _ => value.as_str().map(str::to_string),
@@ -186,10 +210,12 @@ impl Editor {
         match (target, value) {
             (Target::Exists { id }, value) => map.insert(id, value.is_some())?,
             (Target::Item { key, .. }, Some(value)) => map.insert(key, value)?,
-            (Target::Group { id }, Some(value)) => map.insert(id, value)?,
+            (Target::Group { id } | Target::GroupFill { id }, Some(value)) => {
+                map.insert(id, value)?
+            }
             (Target::Meta { key }, Some(value)) => map.insert(key, value)?,
             (Target::Item { key, .. }, None) => map.delete(key)?,
-            (Target::Group { id }, None) => map.delete(id)?,
+            (Target::Group { id } | Target::GroupFill { id }, None) => map.delete(id)?,
             (Target::Meta { key }, None) => map.delete(key)?,
         }
         Ok(())
@@ -206,12 +232,25 @@ impl Editor {
                     return Ok(());
                 }
             }
+            let group_fill = match &target {
+                Target::Group { id } if before.is_none() || after.is_none() => self
+                    .read_target(&Target::GroupFill { id: id.clone() })
+                    .map(String::into_boxed_str),
+                _ => None,
+            };
             self.history.add(Change {
                 target,
                 before,
                 after,
                 stamp: None,
+                group_fill,
             });
+        } else if let Target::GroupFill { id } = &target
+            && after.is_none()
+            && self.target_map(&target).get(id).is_some()
+        {
+            // An unreadable non-string entry has no restorable target value.
+            self.write_target(&target, None)?;
         }
         Ok(())
     }
@@ -251,6 +290,7 @@ impl Editor {
             before: None,
             after,
             stamp: Some(stamp),
+            group_fill: None,
         });
         self.history.added_open = true;
         Ok(true)
@@ -269,9 +309,20 @@ impl Editor {
         let target = Target::Exists { id: id.to_string() };
         self.set(target, exists.then(|| EXISTS.to_string()))
     }
+    /// Write a group's record and its fill. A stored fill the model cannot read (invalid or a future style) reads
+    /// as `fill: None`, so a rename or recolour through here replaces it; future styles use their own map.
     pub(crate) fn set_group(&mut self, id: &str, group: Option<&super::Group>) -> Result<()> {
-        let after = group.map(serde_json::to_string).transpose()?;
-        self.set(Target::Group { id: id.to_string() }, after)
+        let record = group.map(|group| GroupRecord {
+            name: group.name.clone(),
+            parent: group.parent.clone(),
+        });
+        let fill = group
+            .and_then(|group| group.fill.as_deref())
+            .filter(|fill| visible_group_fill(fill));
+        let record = record.as_ref().map(serde_json::to_string).transpose()?;
+        let fill = fill.map(serde_json::to_string).transpose()?;
+        self.set(Target::Group { id: id.to_string() }, record)?;
+        self.set(Target::GroupFill { id: id.to_string() }, fill)
     }
     pub(crate) fn set_meta<T: serde::Serialize>(
         &mut self,
@@ -403,13 +454,51 @@ impl Editor {
             }
         }
 
+        let fills = self.doc.get_map(GROUP_FILLS);
+        let fill_changes: HashMap<_, _> = step
+            .iter()
+            .filter_map(|change| match &change.target {
+                Target::GroupFill { id } => Some((id.as_str(), change.ends(redo).0.as_deref())),
+                _ => None,
+            })
+            .collect();
+        // Check fill conflicts before either key changes. A group record being
+        // removed must stay if it is needed to display a peer's newer fill.
+        let mut held_groups = HashSet::new();
         for change in step {
+            if let Target::Group { id } = &change.target
+                && change.ends(redo).1.is_none()
+            {
+                let expected = fill_changes
+                    .get(id.as_str())
+                    .copied()
+                    .unwrap_or(change.group_fill.as_deref());
+                // A peer-cleared fill leaves nothing to display, so only a live fill holds the record.
+                let current = fills.get(id);
+                if current.is_some() && !group_fill_matches(current.as_ref(), expected) {
+                    held_groups.insert(id.as_str());
+                }
+            }
+        }
+        for change in step {
+            let (from, to) = change.ends(redo);
+            if let Target::GroupFill { id } = &change.target {
+                let current = fills.get(id);
+                if group_fill_matches(current.as_ref(), from.as_deref()) {
+                    self.write_target(&change.target, to.as_deref())?;
+                    done.push(change.clone());
+                } else if !group_fill_matches(current.as_ref(), to.as_deref()) {
+                    kept += 1;
+                }
+                continue;
+            }
             if !matches!(change.target, Target::Meta { .. } | Target::Group { .. }) {
                 continue;
             }
-            let (from, to) = change.ends(redo);
             let current = self.read_target(&change.target);
-            if current == *from {
+            let held =
+                matches!(&change.target, Target::Group { id } if held_groups.contains(id.as_str()));
+            if current == *from && !held {
                 self.write_target(&change.target, to.as_deref())?;
                 done.push(change.clone());
             } else if current != *to {

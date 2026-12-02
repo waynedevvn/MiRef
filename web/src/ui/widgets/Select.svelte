@@ -109,7 +109,6 @@
       aria-label={widget.label || undefined}
       bind:this={listEl}
       onpointerdown={stopCanvasEvent}
-      onwheel={stopCanvasEvent}
     >
       {#each widget.options as opt, i (opt.value)}
         <div

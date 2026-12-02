@@ -56,6 +56,8 @@ pub mod table;
 pub mod player;
 /// Empty board stage and drag-over drop hint (`26-empty-board.html`).
 pub mod empty;
+/// Command palette and app/window picker dialog.
+pub mod palette;
 
 
 /// Build the tree for one panel.
@@ -96,11 +98,13 @@ pub fn build(core: &Core, panel: Panel) -> Option<Node> {
         Panel::Empty => empty::build(core),
         Panel::ImportMedia => import_media::build(core),
         Panel::ImportProgress => import_progress::build(core),
+        Panel::ImportChoice => crate::pur_page::build(core),
         Panel::Properties => properties::build(core),
         Panel::Layers => layers::build(core),
         Panel::Comments => comments::build(core),
         Panel::ItemComments => comments::build_item(core),
         Panel::Table => table::build(core),
+        Panel::Palette => palette::build(core),
         Panel::Overlay | Panel::Slideshow | Panel::Player => None,
     }
 }
@@ -144,12 +148,14 @@ pub fn handle(core: &mut Core, panel: Panel, id: &str, value: Value) -> Vec<Effe
         Panel::Toasts => toasts::handle(core, id, value),
         Panel::ImportMedia => import_media::handle(core, id, value),
         Panel::ImportProgress => import_progress::handle(core, id, value),
+        Panel::ImportChoice => crate::pur_page::handle(core, id, value),
         Panel::Properties => properties::handle(core, id, value),
         Panel::Layers => layers::handle(core, id, value),
         Panel::Comments | Panel::ItemComments => comments::handle(core, id, value),
         Panel::Table => table::handle(core, id, value),
         Panel::Overlay => overlay::handle(core, id, value),
         Panel::Slideshow => slideshow::handle(core, id, value),
+        Panel::Palette => palette::handle(core, id, value),
     }
 }
 
@@ -169,6 +175,11 @@ pub fn handle_key(
         Panel::Layers => layers::handle_key(core, id, chord, text),
         Panel::Selection => selection::handle_key(core, id, chord, text),
         Panel::Comments | Panel::ItemComments => comments::handle_key(core, id, chord, text),
+        Panel::Palette => palette::handle_key(core, id, chord, text),
+        // Enter on the import choice dialog itself takes its default (into this board).
+        Panel::ImportChoice if id == "import-choice" && Some(chord) == crate::keys::parse("enter").as_ref() => {
+            crate::pur_page::handle(core, "import-choice:current", crate::ui::Value::Click)
+        }
         _ => Vec::new(),
     };
     // Escape on a menu or popover control the panel left alone closes the open popover (phone menus and sheets,

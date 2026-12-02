@@ -34,6 +34,9 @@ fn description_for(key: &str) -> Option<Cow<'static, str>> {
         "canvasGray" => Some(tr("Compare values without the distraction of color.")),
         "viewFilter" => Some(tr("Apply a view-only colour or value check to the whole canvas.")),
         "canvasLocked" => Some(tr("Keep this view while reviewing your board.")),
+        "pinToolbars" => Some(tr("Keep the toolbars visible instead of revealing them at the window edge.")),
+        "dragIntoGroups" => Some(tr("Dropping a loose item onto a group's frame adds it to that group.")),
+        "dragOutOfGroups" => Some(tr("Dragging a member so its centre leaves the group's frame removes it from the group.")),
         "minimap" => Some(tr("Show a bird's-eye navigator in the corner of large boards.")),
         "autoplayMedia" => Some(tr("Automatically play GIFs and videos when visible.")),
         "selectAllOnEdit" => Some(tr("Start with the whole note selected.")),
@@ -314,6 +317,7 @@ fn setting_node(core: &Core, spec: &settings::Spec) -> Node {
 fn setting_visible(core: &Core, key: &str) -> bool {
     match key {
         "showComments" => core.caps.comments,
+        "pinToolbars" => core.canvas_first(),
         "libraryFolder" => core.caps.library,
         "syncConnection" | "syncRelayUrl" => core.caps.lan,
         "keepDefault" => core.caps.share_manage

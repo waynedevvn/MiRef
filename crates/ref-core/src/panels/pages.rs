@@ -6,7 +6,7 @@ use crate::ui::{ButtonKind, Choice, Node, TabStyle, Tone, Value, Widget};
 use crate::{Core, Effect, sync, theme};
 use ref_editor::{Command, Kind, Node as BoardNode};
 
-const PAGE_GAP: f64 = 80.;
+pub(crate) const PAGE_GAP: f64 = 80.;
 /// Popover id of the compact page chip's sheet.
 const PAGE_SHEET: &str = "pages:sheet";
 
@@ -169,7 +169,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     }
 }
 
-fn ordered_pages<'a>(items: Vec<&'a BoardNode>) -> Vec<&'a BoardNode> {
+pub(crate) fn ordered_pages<'a>(items: Vec<&'a BoardNode>) -> Vec<&'a BoardNode> {
     let mut pages: Vec<_> = items.into_iter().filter(|item| item.kind == Kind::Page).collect();
     pages.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)).then(a.id.cmp(&b.id)));
     pages
@@ -195,7 +195,7 @@ fn active_page(core: &Core, pages: &[&BoardNode]) -> String {
         .unwrap_or_default()
 }
 
-fn focus_page(core: &mut Core, page_id: &str) -> Vec<Effect> {
+pub(crate) fn focus_page(core: &mut Core, page_id: &str) -> Vec<Effect> {
     if crate::modes::camera_locked(core) {
         return Vec::new();
     }

@@ -5,6 +5,8 @@ import { attachInput, type InputController } from '../../src/input';
 import { attachMediaIn, createMediaWorkerPool, type MediaInController } from '../../src/media';
 import { createMockApp, type MockApp } from '../../src/mock';
 import { BlobStore, openDb } from '../../src/platform';
+import { IDENTITY_EDIT } from '../../src/canvas/edit-output';
+import { workerEditSource } from '../../src/canvas/svg';
 
 export interface MediaHarness {
   ready: Promise<void>;
@@ -34,6 +36,8 @@ export interface MediaHarness {
   /** Dispatches a paste of `file`; true when a listener took it (media-in calls preventDefault synchronously). */
   dispatchPasteFile(file: File, target?: EventTarget): boolean;
   reconfigureTouch(touch: boolean): void;
+  /** The viewer's per-image output path for an SVG: main-thread raster, edit-only worker PNG. */
+  svgOutputPng(svg: string): Promise<{ type: string; width: number; height: number; left: number[]; right: number[] }>;
 }
 
 declare global {
@@ -213,6 +217,23 @@ const harness: MediaHarness = {
   },
   reconfigureTouch(touch: boolean) {
     mountControllers(touch);
+  },
+  async svgOutputPng(svg: string) {
+    const editPool = createMediaWorkerPool({ count: 1, noWasm: true });
+    try {
+      const source = new Blob([svg], { type: 'image/svg+xml' });
+      const png = await editPool.edit(await workerEditSource(source, 'image/svg+xml'), IDENTITY_EDIT);
+      const bm = await createImageBitmap(png);
+      const c = new OffscreenCanvas(bm.width, bm.height);
+      const ctx = c.getContext('2d')!;
+      ctx.drawImage(bm, 0, 0);
+      const px = (x: number) => Array.from(ctx.getImageData(x, Math.floor(bm.height / 2), 1, 1).data);
+      const out = { type: png.type, width: bm.width, height: bm.height, left: px(5), right: px(bm.width - 5) };
+      bm.close();
+      return out;
+    } finally {
+      editPool.destroy();
+    }
   },
 };
 

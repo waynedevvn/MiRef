@@ -24,6 +24,18 @@ export interface KeyboardHandle {
   destroy(): void;
 }
 
+// Only chords the user expects the browser to own. MiRef's own chords stay the app's: Cmd/Ctrl+N (text at
+// pointer), D, G, F, P, 0, +/-/= (zoom) — the browser never sees those on the canvas.
+const BROWSER_RESERVED = new Set(['r', 'w', 't', 'q', 'l']);
+
+/** `Cmd/Ctrl` + a browser-owned letter (reload, close/new tab, quit, address bar). Shift+Cmd+C/V stay the app's. */
+export function isBrowserReserved(e: KeyboardEvent): boolean {
+  if (!(e.metaKey || e.ctrlKey) || e.altKey) return false;
+  const k = (e.key ?? '').toLowerCase();
+  if (k === 'tab' || k === 'pagedown' || k === 'pageup') return e.ctrlKey;
+  return BROWSER_RESERVED.has(k);
+}
+
 /**
  * Forward keyboard events to `app.key(key, code, mods, down)`.
  * Calls `preventDefault()` ONLY when `app.key(...)` returns `true`.
@@ -61,6 +73,8 @@ export function attachKeyboard(
 
   const handle = (e: KeyboardEvent, down: boolean) => {
     if (destroyed || ignore(e)) return;
+    // Browser chords (reload, close/new tab, quit, address bar...) belong to the browser: never forwarded.
+    if (isBrowserReserved(e)) return;
     const handled = app.key(e.key, e.code, eventMods(e), down);
     if (handled) {
       e.preventDefault();
@@ -71,7 +85,18 @@ export function attachKeyboard(
   };
 
   const onKeyDown = (e: Event) => handle(e as KeyboardEvent, true);
-  const onKeyUp = (e: Event) => handle(e as KeyboardEvent, false);
+  // A release is always forwarded: ignoring it (focus moved into a field or panel mid-hold) would leave
+  // Space or a held V/Z/S/C/D letter stuck in the core.
+  const onKeyUp = (e: Event) => {
+    if (destroyed) return;
+    const ev = e as KeyboardEvent;
+    const handled = app.key(ev.key, ev.code, eventMods(ev), false);
+    if (handled) {
+      options.onInput?.();
+    } else {
+      options.onAfterKey?.();
+    }
+  };
 
   target.addEventListener('keydown', onKeyDown);
   target.addEventListener('keyup', onKeyUp);

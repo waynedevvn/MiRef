@@ -220,7 +220,13 @@ mod tests {
     fn normalizes_dom_keys_and_mods() {
         assert_eq!(normalize_key(" ", "Space"), "space");
         assert_eq!(normalize_key("Escape", "Escape"), "escape");
+        assert_eq!(normalize_key("Return", "Enter"), "enter");
+        assert_eq!(normalize_key("Del", "Delete"), "delete");
+        assert_eq!(normalize_key("ArrowLeft", "ArrowLeft"), "arrowleft");
         assert_eq!(normalize_key("ArrowRight", "ArrowRight"), "arrowright");
+        assert_eq!(normalize_key("+", "Equal"), "+");
+        assert_eq!(normalize_key("=", "Equal"), "=");
+        assert_eq!(normalize_key("-", "Minus"), "-");
         assert_eq!(normalize_key("F", "KeyF"), "f");
         assert_eq!(normalize_key("ƒ", "KeyF"), "f");
         assert_eq!(normalize_key("0", "Digit0"), "0");

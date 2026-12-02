@@ -76,6 +76,7 @@ to one byte. The bytes are a Qt `QVariant` stream (big-endian):
   "Value & Contrast" has 3, the COLOR copy 1). Bit `0x1` is set on photos and
   clear on the 8×8 colour swatches — probably smooth filtering (unconfirmed,
   ignored).
+* Groups: `items_groups.background_color` stores `#AARRGGBB` or empty. Alpha `00` means no fill.
 * Notes: `items_notes.fixed_size` = QSizeF box size; `(-1, -1)` = auto size
   (no wrap, natural box). The item origin is the **centre** of that box
   (confirmed: titles left-align with panel edges). The text sits inside a

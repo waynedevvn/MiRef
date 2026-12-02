@@ -14,6 +14,8 @@ pub struct Media {
     pub mime: String,
     pub width: f64,
     pub height: f64,
+    /// Several frames under a still-image MIME (animated WebP): placed as an animated item.
+    pub animated: bool,
 }
 #[derive(Serialize)]
 pub struct Import {
@@ -36,42 +38,121 @@ pub fn normalize_image(bytes: &[u8]) -> Result<Vec<u8>> {
     if !matches!(format, image::ImageFormat::Tiff | image::ImageFormat::Qoi) {
         return Ok(bytes.to_vec());
     }
+    let (mut rgba, premultiplied) = decode_rgba(bytes)?;
+    if premultiplied {
+        unpremultiply(&mut rgba);
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(rgba).write_to(&mut out, image::ImageFormat::Png)?;
+    Ok(out.into_inner())
+}
+
+/// Decode untrusted image bytes to RGBA8 within the legacy limits (32768 px a side, 32 megapixels,
+/// 256 MiB). The flag is `true` when the pixels are premultiplied: a TIFF whose `ExtraSamples` says
+/// associated alpha (macOS PureRef's `public.tiff`), which the decoder returns as stored.
+pub fn decode_rgba(bytes: &[u8]) -> Result<(image::RgbaImage, bool)> {
+    let format = image::guess_format(bytes)?;
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(32768);
     limits.max_image_height = Some(32768);
-    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
     let image = reader.decode()?;
     anyhow::ensure!(
         u64::from(image.width()) * u64::from(image.height()) <= 32 * 1024 * 1024,
         "Legacy image exceeds 32 megapixels"
     );
-    let mut out = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut out, image::ImageFormat::Png)?;
-    Ok(out.into_inner())
+    let premultiplied = format == image::ImageFormat::Tiff && tiff_has_associated_alpha(bytes);
+    Ok((image.into_rgba8(), premultiplied))
+}
+
+/// Premultiplied RGBA8 to straight alpha in place (a transparent pixel becomes transparent black).
+pub fn unpremultiply(rgba: &mut image::RgbaImage) {
+    for px in rgba.as_mut().chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            let a32 = u32::from(a);
+            for c in &mut px[..3] {
+                *c = ((u32::from(*c) * 255 + a32 / 2) / a32).min(255) as u8;
+            }
+        }
+    }
+}
+
+fn tiff_has_associated_alpha(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 {
+        return false;
+    }
+    let le = match &bytes[..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return false,
+    };
+    let u16_at = |o: usize| -> Option<u16> {
+        let s: [u8; 2] = bytes.get(o..o + 2)?.try_into().ok()?;
+        Some(if le { u16::from_le_bytes(s) } else { u16::from_be_bytes(s) })
+    };
+    let u32_at = |o: usize| -> Option<u32> {
+        let s: [u8; 4] = bytes.get(o..o + 4)?.try_into().ok()?;
+        Some(if le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) })
+    };
+    let u64_at = |o: usize| -> Option<u64> {
+        let s: [u8; 8] = bytes.get(o..o + 8)?.try_into().ok()?;
+        Some(if le { u64::from_le_bytes(s) } else { u64::from_be_bytes(s) })
+    };
+    let Some(magic) = u16_at(2) else { return false };
+    if magic == 42 {
+        let Some(ifd) = u32_at(4).map(|v| v as usize) else { return false };
+        let Some(count) = u16_at(ifd).map(|v| (v as usize).min(4096)) else { return false };
+        for i in 0..count {
+            let entry = ifd + 2 + i * 12;
+            if u16_at(entry) == Some(338) && u16_at(entry + 2) == Some(3) {
+                let n = u32_at(entry + 4).unwrap_or(0);
+                if n == 1 {
+                    return u16_at(entry + 8) == Some(1);
+                } else if n > 1 {
+                    let off = u32_at(entry + 8).unwrap_or(0) as usize;
+                    return u16_at(off) == Some(1);
+                }
+            }
+        }
+    } else if magic == 43 && bytes.len() >= 16 {
+        let Some(ifd) = u64_at(8).and_then(|v| usize::try_from(v).ok()) else { return false };
+        let Some(count) = u64_at(ifd).and_then(|v| usize::try_from(v).ok()).map(|v| v.min(4096)) else { return false };
+        for i in 0..count {
+            let entry = ifd + 8 + i * 20;
+            if u16_at(entry) == Some(338) && u16_at(entry + 2) == Some(3) {
+                let n = u64_at(entry + 4).unwrap_or(0);
+                if n >= 1 && n <= 4 {
+                    return u16_at(entry + 12) == Some(1);
+                } else if n > 4 {
+                    let off = u64_at(entry + 12).and_then(|v| usize::try_from(v).ok()).unwrap_or(0);
+                    return u16_at(off) == Some(1);
+                }
+            }
+        }
+    }
+    false
 }
 fn node(id: String) -> Node {
     serde_json::from_value(serde_json::json!({"id":id,"kind":"rectangle","x":0,"y":0,"width":240,"height":160,"rotation":0,"opacity":1,"z":0,"locked":false,"name":"Imported item","fill":"transparent","stroke":"transparent","strokeWidth":0,"text":"","fontSize":24,"points":[],"asset":null,"url":null,"comment":""})).unwrap()
 }
-fn mime(data: &[u8]) -> &'static str {
-    match image::guess_format(data).ok() {
-        Some(image::ImageFormat::Png) => "image/png",
-        Some(image::ImageFormat::Jpeg) => "image/jpeg",
-        Some(image::ImageFormat::Gif) => "image/gif",
-        Some(image::ImageFormat::WebP) => "image/webp",
-        Some(image::ImageFormat::Bmp) => "image/bmp",
-        Some(image::ImageFormat::Tiff) => "image/tiff",
-        _ => "application/octet-stream",
+/// Real MIME, upright natural size (EXIF/`irot` turns applied once) and whether it animates. An
+/// unreadable header keeps the bytes with a 512 × 512 layout guess, since the file is still the
+/// user's original.
+fn probe(data: &[u8]) -> (f64, f64, &'static str, bool) {
+    match ref_pur::probe::probe(data) {
+        Some(p) => {
+            let (w, h) = p.upright();
+            (w as f64, h as f64, p.mime, p.animated)
+        }
+        None => (512., 512., "application/octet-stream", false),
     }
-}
-fn dims(data: &[u8]) -> (f64, f64) {
-    image::ImageReader::new(std::io::Cursor::new(data))
-        .with_guessed_format()
-        .ok()
-        .and_then(|r| r.into_dimensions().ok())
-        .map(|(w, h)| (w as f64, h as f64))
-        .unwrap_or((512., 512.))
 }
 #[derive(Clone, Debug, Default)]
 pub struct ImportStep {
@@ -125,6 +206,11 @@ where
             Group {
                 name: g.name.clone(),
                 parent: group_for(Some(id)),
+                fill: g.background.and_then(|[r, g, b, a]| match a {
+                    0 => None,
+                    255 => Some(format!("#{r:02x}{g:02x}{b:02x}")),
+                    _ => Some(rgba_color([r, g, b, a])),
+                }),
             },
         );
     }
@@ -153,40 +239,19 @@ where
     let mut unplaced = vec![];
     let mut placed_right = 0f64;
     let mut placed_top = f64::INFINITY;
-    for (index, mut image) in board.images.into_iter().enumerate() {
-        if !image.bytes.is_empty()
-            && matches!(
-                image::guess_format(&image.bytes).ok(),
-                Some(image::ImageFormat::Tiff | image::ImageFormat::Qoi)
-            )
-        {
-            match normalize_image(&image.bytes) {
-                Ok(png) => {
-                    image.bytes = png;
-                    result.warnings.push(format!(
-                        "Image \"{}\" was converted to PNG for GPU rendering.",
-                        image.name
-                    ));
-                }
-                Err(err) => {
-                    image.bytes.clear();
-                    result.warnings.push(format!(
-                        "Could not convert \"{}\": {err}",
-                        image.name
-                    ));
-                }
-            }
-        }
+    for (index, image) in board.images.into_iter().enumerate() {
+        // The embedded file is the original: keep its bytes and format (TIFF, QOI, AVIF, …);
+        // hosts convert only for display.
         let key = format!("{:x}", md5::compute(&image.bytes));
-        let (w, h, mime) = metadata
+        let (w, h, mime, animated) = metadata
             .entry(key.clone())
             .or_insert_with(|| {
-                let (w, h) = dims(&image.bytes);
-                (w, h, mime(&image.bytes).to_owned())
+                let (w, h, mime, animated) = probe(&image.bytes);
+                (w, h, mime.to_owned(), animated)
             })
             .clone();
         let mut n = node(format!("pur-image-{index}"));
-        n.kind = if mime == "image/gif" {
+        n.kind = if mime == "image/gif" || animated {
             Kind::Gif
         } else {
             Kind::Image
@@ -217,6 +282,7 @@ where
                     mime,
                     width: w,
                     height: h,
+                    animated,
                 });
                 result.blobs.insert(key, image.bytes);
             }

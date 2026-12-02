@@ -7,8 +7,9 @@ use crate::i18n::{tr, tr_key, tr_str, trf};
 use crate::keys;
 use crate::markup;
 use crate::panels::context::raw_dims;
-use crate::tool::{DrawMode, LINE_WIDTH_PRESETS, ShapeTool, Tool, ToolStyleDefaults, spawn_scale};
-use crate::ui::{AdjustHistogram, ButtonKind, Choice, Node, Panel, Tone, Value, Widget};
+use crate::ink::PenPreset;
+use crate::tool::{DrawMode, LINE_WIDTH_PRESETS, PenStyle, PenWidth, ShapeTool, Tool, ToolStyleDefaults, spawn_scale};
+use crate::ui::{AdjustHistogram, ButtonKind, Choice, Node, Panel, SwatchStyle, Tone, Value, Widget};
 use crate::{Core, Effect, Event, theme};
 use ref_editor::{Command, CropShape, ImageAdjust, Kind, LineEnd, Node as BoardNode, ShapeKind, StrokeStyle};
 use std::borrow::Cow;
@@ -28,7 +29,7 @@ pub const HIGHLIGHTS: [(&str, &str); 5] = [
     ("#ff9c66", tr_key("Orange")),
 ];
 
-const CHIP_HIGHLIGHT: &str = "#ffd64f";
+pub(crate) const CHIP_HIGHLIGHT: &str = "#ffd64f";
 const CHIP_DEFAULT: &str = "#e2eaff";
 const TEXT_FONT_MIN: f64 = 1.;
 const TEXT_FONT_MAX: f64 = 4096.;
@@ -290,7 +291,7 @@ pub fn selection_anchor(core: &Core) -> Option<([f32; 4], f32)> {
     if items.is_empty() {
         return None;
     }
-    let cam = core.camera;
+    let cam = core.shown_camera();
     let boxes: Vec<[f32; 4]> = items.iter().map(|n| screen_box(n, cam)).collect();
     let left = boxes.iter().map(|b| b[0]).fold(f32::INFINITY, f32::min);
     let top = boxes.iter().map(|b| b[1]).fold(f32::INFINITY, f32::min);
@@ -340,7 +341,8 @@ pub fn toolbar_position_with_top_offset(
     ];
     let bounds = crate::bars::bounds(window_size, extra_top);
     if let Some((sel_box, lift)) = selection_anchor(core) {
-        let at = crate::bars::place(core, crate::bars::BarKind::Selection, place(sel_box, lift, bar_size, area), bar_size, bounds);
+        let raw = pinned_place(core, sel_box, lift, bar_size, area, window_size, extra_top);
+        let at = crate::bars::place(core, crate::bars::BarKind::Selection, raw, bar_size, bounds);
         return Some((at, area));
     }
     if core.selection.is_empty() && build(core).is_some() {
@@ -350,6 +352,94 @@ pub fn toolbar_position_with_top_offset(
         return Some((at, area));
     }
     None
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum PinAnchor {
+    /// Stable single-item origin/rotation plus explicit wrap/scale parameters that stay fixed
+    /// while typing (even on a rotated text) and change on any move, rotate or explicit resize.
+    Item {
+        origin: [f64; 3],
+        box_size: Option<[f64; 2]>,
+        text_scale: f64,
+    },
+    /// Fallback bounds anchor when not editing a single resolved item.
+    Bounds([f32; 4], f32),
+}
+
+fn pin_item_anchor(core: &Core) -> Option<(&str, PinAnchor)> {
+    let [id] = core.selection.as_slice() else { return None };
+    if !core.editing_text {
+        return None;
+    }
+    let item = core.render_item_by_id(id)?;
+    let (box_size, text_scale) = if matches!(item.kind, Kind::Text | Kind::Note) {
+        (item.text_box, item.text_scale)
+    } else {
+        (Some([item.width, item.height]), 1.0)
+    };
+    Some((id, PinAnchor::Item { origin: [item.x, item.y, item.rotation], box_size, text_scale }))
+}
+
+/// Opaque placement key for the web toolbar, using the same item geometry and camera as desktop.
+pub fn edit_bar_key(core: &Core) -> Option<String> {
+    pin_item_anchor(core).map(|(id, anchor)| format!("{id:?}:{:?}:{anchor:?}", core.camera))
+}
+
+/// What the below-the-item bar position was computed for. While text is being edited only the item's
+/// stable origin, rotation and explicit box/scale count, so growing text (even rotated) never changes
+/// the key, while a newly measured `bar_size`, camera move, window resize or explicit resize does.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BarPin {
+    selection: Vec<String>,
+    camera: Camera,
+    window: [f32; 2],
+    bar_size: [f32; 2],
+    top_offset: f32,
+    editing: bool,
+    anchor: PinAnchor,
+    at: [f32; 2],
+}
+
+/// [`place`] for the selection bar, but a bar that had to go below the item stays where it was put
+/// while the item's text is edited (the item grows downward and would push the bar away on every
+/// keystroke). It is recomputed on a new selection, an item move/rotate/resize, a measured bar-size
+/// change, zoom/pan or a window resize.
+fn pinned_place(
+    core: &Core,
+    sel_box: [f32; 4],
+    lift: f32,
+    bar_size: [f32; 2],
+    area: [f32; 4],
+    window: [f32; 2],
+    top_offset: f32,
+) -> [f32; 2] {
+    let editing = core.editing_text;
+    let anchor = pin_item_anchor(core).map_or(PinAnchor::Bounds(sel_box, lift), |(_, anchor)| anchor);
+    let mut slot = core.bar_pin.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pin) = slot.as_ref()
+        && pin.selection == core.selection
+        && pin.camera == core.camera
+        && pin.window == window
+        && pin.bar_size == bar_size
+        && pin.top_offset == top_offset
+        && pin.editing == editing
+        && pin.anchor == anchor
+    {
+        return pin.at;
+    }
+    let at = place(sel_box, lift, bar_size, area);
+    *slot = (editing && at[1] >= sel_box[1]).then(|| BarPin {
+        selection: core.selection.clone(),
+        camera: core.camera,
+        window,
+        bar_size,
+        top_offset,
+        editing,
+        anchor,
+        at,
+    });
+    at
 }
 
 /// Project an item's rotated selection-ink box into screen coordinates `[x, y, w, h]`.
@@ -396,6 +486,54 @@ fn lead_with_done(mut tree: Node) -> Node {
     tree
 }
 
+/// Canvas-first chrome keeps a floating bar only for one text/note item or an active crop; every
+/// other selection is reached through the context menu, Properties panel, shortcuts and palette.
+fn canvas_first_bar_item(core: &Core) -> bool {
+    let [id] = core.selection.as_slice() else { return false };
+    let Some(item) = core.board.as_ref().and_then(|board| board.get(id)) else { return false };
+    matches!(item.kind, Kind::Text | Kind::Note) || (core.crop_mode && crate::transform::crop_capable(item))
+}
+
+/// The group's own bar under canvas-first (the one exception to the text/note-only rule): background
+/// colour, lock, zoom to group, ungroup and a More menu with the two drag-into/out-of-group checkboxes. Shown only when a whole
+/// group (not one member) is selected; an image's attached ink group is not a user group.
+fn group_bar(core: &Core) -> Option<Node> {
+    let board = core.board.as_ref()?;
+    let members = core.selected_group_members()?;
+    let root = board.item_outermost_group(members[0])?;
+    if root.starts_with(crate::attach::PREFIX) {
+        return None;
+    }
+    let read_only = !core.caps.edit || crate::sync::read_only(core);
+    let all_locked = members.iter().all(|n| n.locked);
+    let lock_tip = core.shortcut_tooltip(if all_locked { "Unlock" } else { "Lock" }, Action::ToggleLock);
+    let children = vec![
+        group_fill_control(core, root),
+        Node::leaf("sel:divider", Widget::Divider),
+        icon_button("sel:lock", if all_locked { "unlock.svg" } else { "lock.svg" }, &lock_tip, all_locked, read_only),
+        icon_button("sel:group-zoom", "fit-all.svg", &core.shortcut_tooltip("Zoom to group", Action::EditText), false, false),
+        icon_button("sel:ungroup", "ungroup.svg", &tr("Ungroup"), false, read_only),
+        group_more_menu(core),
+    ];
+    Some(Node::with("selection", Widget::Row { gap: theme::SPACE_8 }, children))
+}
+
+/// The group bar's More (…) menu: the two drag options as checkbox rows (check shown when on).
+fn group_more_menu(core: &Core) -> Node {
+    let pop_id = "sel:group-more:popover";
+    let open = core.popover.as_deref() == Some(pop_id);
+    let row = |id: &str, label: &str, key: &str| {
+        let on = crate::modes::setting(core, key);
+        more_button(core, id, label, "check.svg", None, on, false).with_checked(on)
+    };
+    let rows = vec![
+        row("sel:drop-into-groups", &tr("Add items dropped into a group"), "dragIntoGroups"),
+        row("sel:drag-out-of-groups", &tr("Remove items dragged out of a group"), "dragOutOfGroups"),
+    ];
+    let trigger = icon_button("sel:group-more:trigger", "more.svg", &tr("More actions"), open, false);
+    Node::with(pop_id, Widget::Popover { trigger: Box::new(trigger), open }, vec![Node::with("sel:group-more:menu", Widget::Menu, rows)])
+}
+
 fn build_bar(core: &Core) -> Option<Node> {
     // The app menu and the context menu cover the selection toolbar (19-main-menu, 18-context-menu).
     if core.menu_open() || core.context_menu_open() {
@@ -415,6 +553,8 @@ fn build_bar(core: &Core) -> Option<Node> {
         let slot = core.active_tool_slot()?;
         return tool_options_bar(core, slot);
     }
+    if core.canvas_first() && let Some(bar) = group_bar(core) { return Some(bar); }
+    if core.canvas_first() && !canvas_first_bar_item(core) { return None; }
     if core.selection.len() > 1 { return Some(multi_controls(core)); }
     let [selected_id] = core.selection.as_slice() else { return None };
     let item = core.board.as_ref()?.get(selected_id)?;
@@ -445,13 +585,6 @@ fn build_bar(core: &Core) -> Option<Node> {
     let read_only = crate::sync::read_only(core);
     if is_media(item.kind) {
         children.push(attach_link_control(core, item, read_only));
-        children.push(icon_button(
-            "sel:wrap-frame",
-            "tool-frame.svg",
-            &tr("Wrap in frame"),
-            false,
-            item.locked || read_only,
-        ));
         if core.caps.allows(Action::OpenComments) {
             children.push(icon_button("sel:comments", "comment.svg", &tr("Comments"), comments_open, false));
         }
@@ -460,11 +593,17 @@ fn build_bar(core: &Core) -> Option<Node> {
             children.push(icon_button("sel:comments", "comment.svg", &tr("Comments"), comments_open, false));
         }
     }
+    if core.popover.as_deref() == Some(crate::group_fill::POPOVER)
+        && let Some(group) = core.fill_picker_group()
+    {
+        children.push(group_fill_control(core, &group));
+    }
     children.push(lock_button(core, item));
     if is_media(item.kind) || is_text(item.kind) || matches!(item.kind, Kind::Table | Kind::Path | Kind::Connector) {
         children.push(icon_button("sel:properties", "sliders.svg", &tr("Properties"), props_open, false));
     }
-    children.push(more_menu(core, item.locked, Vec::new()));
+    let more_extra = if is_media(item.kind) { media_more_items(core, item) } else { Vec::new() };
+    children.push(more_menu(core, item.locked, more_extra));
     Some(Node::with("selection", Widget::Row { gap: theme::SPACE_8 }, children))
 }
 
@@ -517,6 +656,9 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         push_view(&mut effects);
         return effects;
     }
+    if id.starts_with("sel:color:group") {
+        return handle_group_fill(core, id, value);
+    }
     if core.selection.len() > 1 {
         let action = match id {
             "sel:more:duplicate" => Some(Action::Duplicate),
@@ -554,6 +696,9 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     if id == "sel:group" && matches!(value, Value::Click) {
         return core.dispatch(Event::Run(Action::Group), &core.ui_state(false, false));
     }
+    if id == "sel:detach-ink" && matches!(value, Value::Click) {
+        return core.dispatch(Event::Run(Action::DetachInk), &core.ui_state(false, core.editing_text));
+    }
     if id == "sel:ungroup" && matches!(value, Value::Click) {
         return core.dispatch(Event::Run(Action::Ungroup), &core.ui_state(false, false));
     }
@@ -571,6 +716,24 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             core.popover = None;
             return crate::panels::properties::handle(core, &format!("properties:{key}"), value);
         }
+    }
+    if id == "sel:group-zoom" && matches!(value, Value::Click) {
+        return core.dispatch(Event::Run(Action::EditText), &core.ui_state(false, false));
+    }
+    if matches!(id, "sel:group-more:popover" | "sel:group-more:trigger") && matches!(value, Value::Click) {
+        return toggle_popover(core, "sel:group-more:popover");
+    }
+    // Checkbox rows: toggle the setting, the menu stays open.
+    let option = match id {
+        "sel:drop-into-groups" => Some("dragIntoGroups"),
+        "sel:drag-out-of-groups" => Some("dragOutOfGroups"),
+        _ => None,
+    };
+    if let Some(key) = option && matches!(value, Value::Click) {
+        let next = !crate::modes::setting(core, key);
+        let mut effects = core.dispatch(Event::Set(key.into(), crate::settings::Value::Bool(next)), &core.ui_state(false, false));
+        push_view(&mut effects);
+        return effects;
     }
     if core.selection.len() > 1 && id == "sel:properties" {
         return core.dispatch(Event::Run(Action::OpenProperties), &core.ui_state(false, false));
@@ -821,24 +984,29 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             apply_edit(core, item_id, Edit::ShapePoints(parsed.round().clamp(3., 24.) as u8))
         }
         ("sel:replace", Value::Click) if is_media(item.kind) => {
-            core.dispatch(Event::Run(Action::ReplaceMedia), &core.ui_state(false, false))
+            run_more(core, &item, Action::ReplaceMedia)
         }
         ("sel:alt", Value::Click) if is_media(item.kind) => {
+            let closed = close_popover(core);
             let mut next = item.clone();
             next.show_label = !next.show_label;
-            core.commit_board(Command::Put { items: vec![next] })
+            let mut effects = core.commit_board(Command::Put { items: vec![next] });
+            if closed {
+                push_view(&mut effects);
+            }
+            effects
         }
         ("sel:raw-size", Value::Click) if is_media(item.kind) => {
-            core.dispatch(Event::Run(Action::RawSize), &core.ui_state(false, false))
+            run_more(core, &item, Action::RawSize)
         }
         ("sel:ratio", Value::Click) if is_media(item.kind) => {
             core.dispatch(Event::Run(Action::ToggleRatio), &core.ui_state(false, false))
         }
         ("sel:flip-h", Value::Click) if is_media(item.kind) => {
-            core.dispatch(Event::Run(Action::FlipHorizontal), &core.ui_state(false, false))
+            run_more(core, &item, Action::FlipHorizontal)
         }
         ("sel:flip-v", Value::Click) if is_media(item.kind) => {
-            core.dispatch(Event::Run(Action::FlipVertical), &core.ui_state(false, false))
+            run_more(core, &item, Action::FlipVertical)
         }
         ("sel:attach-link:url", Value::Text(raw)) if is_media(item.kind) && !crate::sync::read_only(core) => {
             core.setting_drafts.insert(LINK_DRAFT_KEY.into(), raw);
@@ -860,7 +1028,12 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             save_attach_link(core, &item, "")
         }
         ("sel:wrap-frame", Value::Click) if is_media(item.kind) && !crate::sync::read_only(core) => {
-            crate::ops::wrap_selection(core)
+            let closed = close_popover(core);
+            let mut effects = crate::ops::wrap_selection(core);
+            if closed {
+                push_view(&mut effects);
+            }
+            effects
         }
         ("sel:annotate", Value::Click) if is_media(item.kind) && !crate::sync::read_only(core) => {
             let next_tool = if core.tool == crate::tool::Tool::Draw {
@@ -871,20 +1044,20 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             core.dispatch(Event::Run(Action::Tool(next_tool)), &core.ui_state(false, false))
         }
         ("sel:crop", Value::Click) if is_media(item.kind) => {
-            core.dispatch(Event::Run(Action::Crop), &core.ui_state(false, false))
+            run_more(core, &item, Action::Crop)
         }
         ("sel:grayscale", Value::Click)
             if matches!(item.kind, Kind::Image | Kind::Gif | Kind::Video) =>
         {
-            let state = core.ui_state(false, false);
-            core.dispatch(Event::Run(Action::ToggleGrayscale), &state)
+            run_more(core, &item, Action::ToggleGrayscale)
         }
         ("sel:pixel-sharp", Value::Click)
             if matches!(item.kind, Kind::Image | Kind::Gif | Kind::Video) =>
         {
-            let state = core.ui_state(false, false);
-            core.dispatch(Event::Run(Action::PixelArtSharp), &state)
+            run_more(core, &item, Action::PixelArtSharp)
         }
+        ("sel:rotate-left", Value::Click) if is_media(item.kind) => run_more(core, &item, Action::RotateLeft),
+        ("sel:rotate-right", Value::Click) if is_media(item.kind) => run_more(core, &item, Action::RotateRight),
         ("sel:table:header-row", Value::Click) if item.kind == Kind::Table && core.caps.tables => {
             let on = item.table.as_ref().is_some_and(|table| table.header_row);
             apply_edit(core, item_id, Edit::HeaderRow(!on))
@@ -1062,6 +1235,7 @@ fn text_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
                 value: format_size(summary.size),
                 can_decrease: !locked && summary.size > TEXT_FONT_MIN,
                 can_increase: !locked && summary.size < TEXT_FONT_MAX,
+                options: font_size_options(),
             },
         ),
         Node::leaf("sel:text-sep-1", Widget::Divider),
@@ -1078,42 +1252,7 @@ fn text_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
 
 fn media_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
     let locked = item.locked;
-    let is_embed = matches!(item.kind, Kind::Embed);
-    // The toolbar names the file; the item's own name is its caption on the canvas.
-    let name = if let Some(file) = core.source_name(item) {
-        file.to_owned()
-    } else if item.name.trim().is_empty() {
-        match item.kind {
-            Kind::Gif => "GIF".to_owned(),
-            Kind::Video => tr("Video").into_owned(),
-            Kind::Embed => tr("Embed").into_owned(),
-            _ => tr("Image").into_owned(),
-        }
-    } else {
-        item.name.clone()
-    };
-    let gray_tip = core.shortcut_tooltip("Grayscale", Action::ToggleGrayscale);
-    let sharp_tip = core.shortcut_tooltip("Pixel-art sharp", Action::PixelArtSharp);
-    let can_raw = !locked && raw_dims(core, item).is_some();
-    let crop_tip = if item.kind == Kind::Video { tr("Crop video") } else { tr("Crop image") };
-    let mut controls = vec![
-        Node::leaf("sel:media-name", Widget::Text { text: name, tone: Tone::Normal }),
-    ];
-    if core.caps.allows(Action::ReplaceMedia) {
-        controls.push(icon_button("sel:replace", "replace-media.svg", &tr("Replace media"), false, locked));
-    }
-    controls.push(Node::leaf(
-        "sel:alt",
-        Widget::Button {
-            label: tr("Alt").into_owned(),
-            icon: None,
-            shortcut: None,
-            selected: item.show_label,
-            disabled: locked,
-            danger: false,
-            swatch: None,
-        },
-    ));
+    let mut controls = Vec::new();
     if matches!(item.kind, Kind::Gif | Kind::Video) {
         let playing = core.media.playback.get(&item.id).is_some_and(|p| p.playing);
         let active = core.active_media() == Some(item.id.as_str());
@@ -1141,24 +1280,10 @@ fn media_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
                 swatch: None,
             },
         ));
-    } else {
-        controls.push(Node::leaf(
-            "sel:raw-size",
-            Widget::Button {
-                label: "1:1".into(),
-                icon: None,
-                shortcut: None,
-                selected: false,
-                disabled: !can_raw,
-                danger: false,
-                swatch: None,
-            },
-        ));
+        controls.push(Node::leaf("sel:media-sep-1", Widget::Divider));
     }
     controls.extend([
-        Node::leaf("sel:media-sep-1", Widget::Divider),
         icon_button("sel:ratio", "aspect-ratio.svg", &tr("Keep aspect ratio"), !item.free_ratio, locked),
-        icon_button("sel:crop", "crop.svg", &crop_tip, false, locked),
         icon_button(
             "sel:annotate",
             "tool-draw.svg",
@@ -1166,15 +1291,180 @@ fn media_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
             core.tool == crate::tool::Tool::Draw,
             locked || crate::sync::read_only(core),
         ),
-        icon_button("sel:grayscale", "grayscale.svg", &gray_tip, item.grayscale, locked || is_embed),
-        icon_button("sel:pixel-sharp", "pixel-sharp.svg", &sharp_tip, item.nearest, locked || is_embed),
-        icon_button("sel:flip-h", "flip-horizontal.svg", &tr("Flip horizontally"), item.flip_x, locked),
-        icon_button("sel:flip-v", "flip-vertical.svg", &tr("Flip vertically"), item.flip_y, locked),
     ]);
     if item.kind == Kind::Image && core.caps.edit {
         controls.push(adjust_control(core, item, "sel:adjust"));
     }
     controls
+}
+
+fn media_more_items(core: &Core, item: &BoardNode) -> Vec<Node> {
+    let locked = item.locked;
+    let can_raw = !locked && raw_dims(core, item).is_some();
+    let is_embed = matches!(item.kind, Kind::Embed);
+    let crop_label = if item.kind == Kind::Video { tr("Crop video") } else { tr("Crop image") };
+    // The toolbar names the file; the item's own name is its caption on the canvas.
+    let name = if let Some(file) = core.source_name(item) {
+        file.to_owned()
+    } else if item.name.trim().is_empty() {
+        match item.kind {
+            Kind::Gif => "GIF".to_owned(),
+            Kind::Video => tr("Video").into_owned(),
+            Kind::Embed => tr("Embed").into_owned(),
+            _ => tr("Image").into_owned(),
+        }
+    } else {
+        item.name.clone()
+    };
+    let mut rows = vec![
+        Node::leaf(
+            "sel:more:name",
+            Widget::Button {
+                label: name,
+                icon: None,
+                shortcut: None,
+                selected: false,
+                disabled: true,
+                danger: false,
+                swatch: None,
+            },
+        ),
+        Node::leaf(
+            "sel:crop",
+            Widget::Button {
+                label: crop_label.into_owned(),
+                icon: Some("crop.svg".into()),
+                shortcut: core.shortcut_display(Action::Crop),
+                selected: false,
+                disabled: locked,
+                danger: false,
+                swatch: None,
+            },
+        ),
+        Node::leaf(
+            "sel:raw-size",
+            Widget::Button {
+                label: tr("Reset to raw size").into_owned(),
+                icon: Some("fit-all.svg".into()),
+                shortcut: core.shortcut_display(Action::RawSize).or_else(|| Some("1:1".into())),
+                selected: false,
+                disabled: !can_raw,
+                danger: false,
+                swatch: None,
+            },
+        ),
+        Node::leaf(
+            "sel:flip-h",
+            Widget::Button {
+                label: tr("Flip horizontally").into_owned(),
+                icon: Some("flip-horizontal.svg".into()),
+                shortcut: core.shortcut_display(Action::FlipHorizontal),
+                selected: item.flip_x,
+                disabled: locked,
+                danger: false,
+                swatch: None,
+            },
+        ),
+        Node::leaf(
+            "sel:flip-v",
+            Widget::Button {
+                label: tr("Flip vertically").into_owned(),
+                icon: Some("flip-vertical.svg".into()),
+                shortcut: core.shortcut_display(Action::FlipVertical),
+                selected: item.flip_y,
+                disabled: locked,
+                danger: false,
+                swatch: None,
+            },
+        ),
+        Node::leaf(
+            "sel:rotate-left",
+            Widget::Button {
+                label: tr("Rotate 90° left").into_owned(),
+                icon: Some("rotate-left.svg".into()),
+                shortcut: core.shortcut_display(Action::RotateLeft),
+                selected: false,
+                disabled: locked,
+                danger: false,
+                swatch: None,
+            },
+        ),
+        Node::leaf(
+            "sel:rotate-right",
+            Widget::Button {
+                label: tr("Rotate 90° right").into_owned(),
+                icon: Some("rotate-right.svg".into()),
+                shortcut: core.shortcut_display(Action::RotateRight),
+                selected: false,
+                disabled: locked,
+                danger: false,
+                swatch: None,
+            },
+        ),
+        Node::leaf(
+            "sel:grayscale",
+            Widget::Button {
+                label: tr("Grayscale").into_owned(),
+                icon: Some("grayscale.svg".into()),
+                shortcut: core.shortcut_display(Action::ToggleGrayscale),
+                selected: item.grayscale,
+                disabled: locked || is_embed,
+                danger: false,
+                swatch: None,
+            },
+        ),
+        Node::leaf(
+            "sel:pixel-sharp",
+            Widget::Button {
+                label: tr("Pixel-art sharp").into_owned(),
+                icon: Some("pixel-sharp.svg".into()),
+                shortcut: core.shortcut_display(Action::PixelArtSharp),
+                selected: item.nearest,
+                disabled: locked || is_embed,
+                danger: false,
+                swatch: None,
+            },
+        ),
+        Node::leaf(
+            "sel:wrap-frame",
+            Widget::Button {
+                label: tr("Wrap in frame").into_owned(),
+                icon: Some("tool-frame.svg".into()),
+                shortcut: None,
+                selected: false,
+                disabled: locked || crate::sync::read_only(core),
+                danger: false,
+                swatch: None,
+            },
+        ),
+        Node::leaf(
+            "sel:alt",
+            Widget::Button {
+                label: tr(ALT_TOOLTIP).into_owned(),
+                icon: Some("tool-text.svg".into()),
+                shortcut: None,
+                selected: item.show_label,
+                disabled: locked,
+                danger: false,
+                swatch: None,
+            },
+        ),
+    ];
+    if core.caps.allows(Action::ReplaceMedia) {
+        rows.push(Node::leaf(
+            "sel:replace",
+            Widget::Button {
+                label: tr("Replace media").into_owned(),
+                icon: Some("replace-media.svg".into()),
+                shortcut: core.shortcut_display(Action::ReplaceMedia),
+                selected: false,
+                disabled: locked,
+                danger: false,
+                swatch: None,
+            },
+        ));
+    }
+    rows
 }
 
 // The first nine parameters in ImageAdjust::parameters, grouped as in Preview.
@@ -1341,6 +1631,7 @@ fn table_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
                 value: format_size(item.font_size.round()),
                 can_decrease: !locked && item.font_size > TABLE_FONT_MIN,
                 can_increase: !locked && item.font_size < TABLE_FONT_MAX,
+                options: Vec::new(),
             },
         ),
     ]
@@ -1701,6 +1992,7 @@ fn draw_mode_key(mode: DrawMode) -> &'static str {
         DrawMode::Pen => "pen",
         DrawMode::Sketch => "sketch",
         DrawMode::Highlighter => "highlighter",
+        DrawMode::Eraser => "eraser",
     }
 }
 
@@ -1709,6 +2001,7 @@ fn draw_mode_from_key(raw: &str) -> Option<DrawMode> {
         "pen" => Some(DrawMode::Pen),
         "sketch" => Some(DrawMode::Sketch),
         "highlighter" => Some(DrawMode::Highlighter),
+        "eraser" => Some(DrawMode::Eraser),
         _ => None,
     }
 }
@@ -1718,6 +2011,7 @@ fn draw_mode_label(mode: DrawMode) -> Cow<'static, str> {
         DrawMode::Pen => tr("Pen"),
         DrawMode::Sketch => tr("Sketch"),
         DrawMode::Highlighter => tr("Highlighter"),
+        DrawMode::Eraser => tr("Eraser"),
     }
 }
 
@@ -1726,12 +2020,85 @@ fn draw_mode_icon(mode: DrawMode) -> &'static str {
         DrawMode::Pen => "draw-pen.svg",
         DrawMode::Sketch => "draw-sketch.svg",
         DrawMode::Highlighter => "draw-highlighter.svg",
+        DrawMode::Eraser => "draw-eraser.svg",
     }
 }
 
-/// Three Preview-style pills shown while Draw is active: Pen, Sketch and Highlighter.
+fn pen_preset_label(preset: PenPreset) -> Cow<'static, str> {
+    match preset {
+        PenPreset::FineLiner => tr("Fine liner"),
+        PenPreset::Brush => tr("Brush"),
+        PenPreset::Marker => tr("Marker"),
+    }
+}
+
+fn pen_preset_icon(preset: PenPreset) -> &'static str {
+    match preset {
+        PenPreset::FineLiner => "pen-fine.svg",
+        PenPreset::Brush => "pen-brush.svg",
+        PenPreset::Marker => "pen-marker.svg",
+    }
+}
+
+/// Pen style: three icon buttons (Fine liner, Brush, Marker), always present; disabled outside Pen mode.
+fn pen_style_control(active: PenPreset, enabled: bool) -> Node {
+    let buttons = [PenPreset::FineLiner, PenPreset::Brush, PenPreset::Marker]
+        .into_iter()
+        .map(|preset| {
+            icon_button(
+                &format!("sel:pen-style:{}", preset.key()),
+                pen_preset_icon(preset),
+                &format!("{}: {}", tr("Pen style"), pen_preset_label(preset)),
+                preset == active,
+                !enabled,
+            )
+        })
+        .collect();
+    Node::with("sel:pen-style", Widget::Row { gap: theme::SPACE_4 }, buttons)
+}
+
+/// Pen line style (Solid / Dotted / Arrow, keys 1–2–3) and width (Small / Medium / Large) buttons.
+fn pen_line_controls(style: PenStyle, width: Option<PenWidth>, enabled: bool) -> Node {
+    let button = |id: String, label: &'static str, selected: bool| {
+        Node::leaf(
+            id,
+            Widget::Button {
+                label: tr(label).into_owned(),
+                icon: None,
+                shortcut: None,
+                selected,
+                disabled: !enabled,
+                danger: false,
+                swatch: None,
+            },
+        )
+    };
+    let mut buttons: Vec<Node> = PenStyle::ALL
+        .into_iter()
+        .map(|s| button(format!("sel:pen-line:{}", s.key()), s.label(), s == style))
+        .collect();
+    buttons.extend(
+        PenWidth::ALL
+            .into_iter()
+            .map(|w| button(format!("sel:pen-width:{}", w.key()), w.label(), Some(w) == width)),
+    );
+    Node::with("sel:pen-line", Widget::Row { gap: theme::SPACE_4 }, buttons)
+}
+
+/// "Attach to image" switch; shows the saved setting, disabled in Eraser mode.
+fn attach_ink_control(on: bool, enabled: bool) -> Node {
+    icon_button(
+        "sel:attach-ink",
+        "attach-image.svg",
+        &format!("{}: {}", tr("Attach to image"), tr("Strokes drawn on an image move with it")),
+        on,
+        !enabled,
+    )
+}
+
+/// Four Preview-style pills shown while Draw is active: Pen, Sketch, Highlighter and Eraser.
 fn draw_mode_pills(mode: DrawMode) -> Node {
-    let options = [DrawMode::Pen, DrawMode::Sketch, DrawMode::Highlighter]
+    let options = [DrawMode::Pen, DrawMode::Sketch, DrawMode::Highlighter, DrawMode::Eraser]
         .into_iter()
         .map(|choice| Choice {
             value: draw_mode_key(choice).into(),
@@ -1839,9 +2206,21 @@ fn tool_options_bar(core: &Core, slot: &str) -> Option<Node> {
             }
             row
         }
-        (Tool::Draw, _) => vec![
-            draw_mode_pills(core.draw_mode()),
+        (Tool::Draw, _) => {
+            let mode = core.draw_mode();
+            let erasing = mode == DrawMode::Eraser;
+            let pen_defaults = core.defaults_for_slot(DrawMode::Pen.slot());
+            let pen_preset = pen_defaults.pen_preset;
+            vec![
+            draw_mode_pills(mode),
             Node::leaf("sel:tool-divider-mode", Widget::Divider),
+            pen_style_control(pen_preset, mode == DrawMode::Pen),
+            pen_line_controls(
+                PenStyle::from_defaults(&pen_defaults),
+                PenWidth::from_stroke_width(pen_defaults.stroke_width),
+                !erasing,
+            ),
+            Node::leaf("sel:tool-divider-pen", Widget::Divider),
             line_popover_control(
                 core,
                 defaults.stroke_width,
@@ -1849,12 +2228,15 @@ fn tool_options_bar(core: &Core, slot: &str) -> Option<Node> {
                 Some((defaults.start_head, defaults.end_head)),
                 stroke_color,
                 defaults.shadow,
-                false,
+                erasing,
                 1.0,
             ),
             Node::leaf("sel:tool-divider-line", Widget::Divider),
-            color_control_raw(core, ColorTarget::StrokeColor, stroke_color, false, false),
-        ],
+            color_control_raw(core, ColorTarget::StrokeColor, stroke_color, false, erasing),
+            Node::leaf("sel:tool-divider-attach", Widget::Divider),
+            attach_ink_control(core.attach_to_image(), !erasing),
+        ]
+        }
         (Tool::Rectangle | Tool::Ellipse, _) | (Tool::Connector, _) => vec![
             line_popover_control(
                 core,
@@ -1940,7 +2322,7 @@ fn path_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
         let [s, e] = item.heads();
         (s, e)
     });
-    vec![
+    let mut row = vec![
         line_popover_control(
             core,
             item.stroke_width,
@@ -1952,7 +2334,21 @@ fn path_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
             spawn_scale(core.camera.zoom),
         ),
         color_control(core, item, ColorTarget::StrokeColor),
-    ]
+    ];
+    if detach_offered(core) {
+        let read_only = !core.caps.edit || crate::sync::read_only(core);
+        row.push(detach_ink_button(read_only || item.locked || core.editing_text));
+    }
+    row
+}
+
+/// Whether "Detach from image" would change something for the current selection.
+fn detach_offered(core: &Core) -> bool {
+    core.board.as_ref().is_some_and(|board| crate::attach::can_detach(board, &core.selection))
+}
+
+fn detach_ink_button(disabled: bool) -> Node {
+    icon_button("sel:detach-ink", "attach-image.svg", &tr("Detach from image"), false, disabled)
 }
 
 pub(crate) fn stroke_style_key(style: StrokeStyle) -> &'static str {
@@ -2373,6 +2769,7 @@ fn text_style_popover_raw(
                 value: format_size(size),
                 can_decrease: !locked && size > TEXT_FONT_MIN,
                 can_increase: !locked && size < TEXT_FONT_MAX,
+                options: font_size_options(),
             },
         ),
         Node::with(
@@ -2443,6 +2840,17 @@ fn text_style_popover_raw(
     Node::with(TEXT_STYLE_POPOVER_ID, Widget::Popover { trigger: Box::new(trigger), open }, vec![panel])
 }
 
+/// Sizes the font-size list offers, in points.
+pub const FONT_SIZE_PRESETS: [u32; 16] = [8, 10, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 64, 72, 96, 128];
+
+/// The font-size list under the stepper's number (the checked row is the one equal to the stepper value).
+fn font_size_options() -> Vec<Choice> {
+    FONT_SIZE_PRESETS
+        .into_iter()
+        .map(|n| Choice { value: n.to_string(), label: n.to_string(), icon: None })
+        .collect()
+}
+
 fn corner_radius_stepper(radius: f64, locked: bool) -> Node {
     Node::leaf(
         "sel:corner-radius",
@@ -2451,6 +2859,7 @@ fn corner_radius_stepper(radius: f64, locked: bool) -> Node {
             value: format_size(radius),
             can_decrease: !locked && radius > 0.,
             can_increase: !locked && radius < 2048.,
+            options: Vec::new(),
         },
     )
 }
@@ -2464,6 +2873,7 @@ fn shape_points_stepper(points: u8, locked: bool) -> Node {
             value: pts.to_string(),
             can_decrease: !locked && pts > 3,
             can_increase: !locked && pts < 24,
+            options: Vec::new(),
         },
     )
 }
@@ -2480,25 +2890,43 @@ fn color_control_raw(
     is_note: bool,
     locked: bool,
 ) -> Node {
-    let key = color_key(target);
+    let is_note_box = target == ColorTarget::BoxFill && is_note;
+    let title = if is_note_box { tr("Note background") } else { tr_str(target.label()) };
+    let (set_label, empty_label) = match target {
+        ColorTarget::TextColor => (tr("Text color"), false),
+        ColorTarget::BoxFill => (tr("Background"), false),
+        _ => (tr_str(target.label()), true),
+    };
+    let style = if target == ColorTarget::TextColor { SwatchStyle::Text } else { SwatchStyle::Fill };
+    color_picker_node(core, color_key(target), set_label, title, current, target.clearable(), locked, style, empty_label)
+}
+
+/// A swatch trigger plus its colour popover, keyed `sel:color:<key>`.
+fn color_picker_node(
+    core: &Core,
+    key: &str,
+    set_label: Cow<'static, str>,
+    header_title: Cow<'static, str>,
+    current: &str,
+    clearable: bool,
+    locked: bool,
+    style: SwatchStyle,
+    empty_label: bool,
+) -> Node {
     let pop_id = format!("sel:color:{key}:popover");
     let open = !locked && core.popover.as_deref() == Some(pop_id.as_str());
     let value = if current == "transparent" { String::new() } else { current.to_ascii_lowercase() };
-    let trigger_label = if value.is_empty() { tr("No fill").into_owned() } else { tr_str(target.label()).into_owned() };
+    let trigger_label = if value.is_empty() && empty_label { tr("No fill").into_owned() } else { set_label.into_owned() };
     let trigger = Node::leaf(
         format!("sel:color:{key}:trigger"),
         Widget::SwatchButton {
             label: trigger_label,
             swatch: value.clone(),
+            style,
             selected: open,
             disabled: locked,
         },
     );
-    let header_title = if target == ColorTarget::BoxFill && is_note {
-        tr("Note background")
-    } else {
-        tr_str(target.label())
-    };
     let header = Node::with(
         format!("sel:color:{key}:head"),
         Widget::Row { gap: theme::SPACE_6 },
@@ -2519,7 +2947,7 @@ fn color_control_raw(
             label: String::new(),
             swatches: palette_choices(),
             value,
-            clearable: target.clearable(),
+            clearable,
             hex_input: true,
             spectrum: Some(spectrum),
             error: String::new(),
@@ -2531,6 +2959,86 @@ fn color_control_raw(
         vec![header, picker],
     );
     Node::with(pop_id, Widget::Popover { trigger: Box::new(trigger), open }, vec![panel])
+}
+
+/// The group background bucket and its picker for the outermost group `group`.
+pub(crate) fn group_fill_control(core: &Core, group: &str) -> Node {
+    let locked = core.fill_picker_locked(group);
+    let shown = core.fill_shown(group);
+    color_picker_node(core, "group", tr("Group background"), tr("Group background"), &shown, true, locked, SwatchStyle::Fill, true)
+}
+
+/// Write a group's fill once, keeping its name and parent; `None` clears it.
+pub(crate) fn commit_group_fill(core: &mut Core, group: &str, fill: Option<String>) -> Vec<Effect> {
+    core.group_fill.preview = None;
+    let fill = fill.map(|f| f.to_ascii_lowercase());
+    let Some(board) = core.board.as_ref() else { return Vec::new() };
+    let mut record = board.groups().get(group).cloned().unwrap_or_default();
+    if record.fill == fill {
+        return vec![Effect::View];
+    }
+    core.remember_group_fill(fill.as_deref());
+    record.fill = fill;
+    let mut effects = core.commit_board(Command::PutGroups { groups: [(group.to_owned(), record)].into() });
+    push_view(&mut effects);
+    effects
+}
+
+/// Handle the group background picker (`sel:color:group*`).
+pub(crate) fn handle_group_fill(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    let Some(group) = core.fill_picker_group() else { return Vec::new() };
+    if core.fill_picker_locked(&group) {
+        return Vec::new();
+    }
+    let suffix = id.strip_prefix("sel:color:group").and_then(|r| r.strip_prefix(':'));
+    let base_id = "sel:color:group";
+    let shown = core.fill_shown(&group);
+    let current = crate::color::display_hex(&shown);
+    let current = if shown.is_empty() { "" } else { current.as_str() };
+    if let Some(action) = core.color_pickers.handle_event(base_id, id, &value, current, true) {
+        return match action {
+            PickerAction::Preview(hex) => {
+                core.group_fill.preview = Some((group, Some(hex)));
+                vec![Effect::View]
+            }
+            PickerAction::Commit(hex) => commit_group_fill(core, &group, (!hex.is_empty()).then_some(hex)),
+            PickerAction::EndDrag => match core.group_fill.preview.take() {
+                Some((target, colour)) if target == group => commit_group_fill(core, &group, colour),
+                _ => Vec::new(),
+            },
+            PickerAction::InvalidHex(_) => Vec::new(),
+        };
+    }
+    if let (Some(channel), Value::Number(amount)) = (suffix.and_then(|s| s.strip_prefix("channel:")), &value)
+        && let Ok(index) = channel.parse::<usize>()
+        && let Some(hex) = core.color_pickers.set_channel(base_id, current, index, *amount)
+    {
+        return commit_group_fill(core, &group, Some(hex));
+    }
+    match (suffix, value) {
+        (Some("popover" | "trigger"), Value::Click) => toggle_popover(core, crate::group_fill::POPOVER),
+        (Some("close"), Value::Click) => {
+            if close_popover(core) { vec![Effect::View] } else { Vec::new() }
+        }
+        (None | Some("palette"), Value::Text(raw)) => {
+            let trimmed = raw.trim();
+            let parsed = if trimmed.is_empty() {
+                "transparent".to_owned()
+            } else if let Some(parsed) = edit::parse_hex_color(trimmed, true, true) {
+                parsed
+            } else {
+                return Vec::new();
+            };
+            let next = (parsed != "transparent").then(|| parsed.clone());
+            core.color_pickers.sync_external(base_id, if next.is_some() { &parsed } else { "" });
+            let mut effects = commit_group_fill(core, &group, next);
+            if close_popover(core) {
+                push_view(&mut effects);
+            }
+            effects
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn attach_link_control(core: &Core, item: &BoardNode, read_only: bool) -> Node {
@@ -2613,7 +3121,7 @@ fn attach_link_control(core: &Core, item: &BoardNode, read_only: bool) -> Node {
     Node::with(LINK_POPOVER_ID, Widget::Popover { trigger: Box::new(trigger), open }, vec![panel])
 }
 
-fn save_attach_link(core: &mut Core, item: &BoardNode, raw: &str) -> Vec<Effect> {
+pub(crate) fn save_attach_link(core: &mut Core, item: &BoardNode, raw: &str) -> Vec<Effect> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         core.setting_drafts.remove(LINK_DRAFT_KEY);
@@ -2650,6 +3158,14 @@ fn lock_button(core: &Core, item: &BoardNode) -> Node {
     let tip = core.shortcut_tooltip(if item.locked { "Unlock" } else { "Lock" }, Action::ToggleLock);
     let icon = if item.locked { "unlock.svg" } else { "lock.svg" };
     icon_button("sel:lock", icon, &tip, item.locked, false)
+}
+
+fn more_button(core: &Core, id: &str, label: &str, icon: &str, action: Option<Action>, selected: bool, disabled: bool) -> Node {
+    Node::leaf(id, Widget::Button {
+        label: tr_str(label).into_owned(), icon: Some(icon.into()),
+        shortcut: action.and_then(|a| core.shortcut_display(a)),
+        selected, disabled, danger: false, swatch: None,
+    })
 }
 
 fn more_menu(core: &Core, locked: bool, extra: Vec<Node>) -> Node {
@@ -2723,6 +3239,28 @@ fn handle_tool_options(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         let Some(mode) = draw_mode_from_key(&raw) else { return Vec::new() };
         let state = core.ui_state(false, false);
         return core.dispatch(Event::Run(Action::DrawMode(mode)), &state);
+    }
+    if let Some(key) = id.strip_prefix("sel:pen-style:") {
+        let (Value::Click, Some(preset)) = (value, PenPreset::from_key(key)) else { return Vec::new() };
+        let state = core.ui_state(false, false);
+        return core.dispatch(Event::Run(Action::PenPreset(preset)), &state);
+    }
+    if let Some(key) = id.strip_prefix("sel:pen-line:") {
+        let (Value::Click, Some(style)) = (value, PenStyle::ALL.into_iter().find(|s| s.key() == key)) else { return Vec::new() };
+        let state = core.ui_state(false, false);
+        return core.dispatch(Event::Run(Action::PenStyle(style)), &state);
+    }
+    if let Some(key) = id.strip_prefix("sel:pen-width:") {
+        let (Value::Click, Some(width)) = (value, PenWidth::ALL.into_iter().find(|w| w.key() == key)) else { return Vec::new() };
+        let state = core.ui_state(false, false);
+        return core.dispatch(Event::Run(Action::PenWidth(width)), &state);
+    }
+    if id == "sel:attach-ink" {
+        if !matches!(value, Value::Click) {
+            return Vec::new();
+        }
+        let state = core.ui_state(false, false);
+        return core.dispatch(Event::Run(Action::ToggleAttachInk), &state);
     }
     if id.starts_with("sel:line:") {
         return handle_line_popover(core, None, id, value);
@@ -2851,6 +3389,10 @@ fn handle_tool_default_color(
     if let Some(action) = core.color_pickers.handle_event(&base_id, id, &value, current_hex, target.clearable()) {
         return match action {
             PickerAction::Preview(hex) => {
+                if slot == "text" && matches!(target, ColorTarget::BoxFill | ColorTarget::ShapeFill) {
+                    let _ = core.set_board_text_fill(&hex, false);
+                    return vec![Effect::View];
+                }
                 let entry = core
                     .tool_defaults
                     .entry(slot.into())
@@ -2862,10 +3404,18 @@ fn handle_tool_default_color(
                 let next = if hex.is_empty() { "transparent".into() } else { hex };
                 apply_tool_edit(core, Edit::Color(target, next))
             }
-            PickerAction::EndDrag => match core.persist_tool_defaults() {
-                Ok(()) => vec![Effect::SettingsChanged, Effect::View],
-                Err(error) => vec![Effect::Error(error)],
-            },
+            PickerAction::EndDrag => {
+                if slot == "text" && matches!(target, ColorTarget::BoxFill | ColorTarget::ShapeFill) {
+                    return match core.board_text_fill.clone() {
+                        Some(fill) => apply_tool_edit(core, Edit::Color(target, fill)),
+                        None => vec![Effect::View],
+                    };
+                }
+                match core.persist_tool_defaults() {
+                    Ok(()) => vec![Effect::SettingsChanged, Effect::View],
+                    Err(error) => vec![Effect::Error(error)],
+                }
+            }
             PickerAction::InvalidHex(_) => Vec::new(),
         };
     }
@@ -3030,8 +3580,13 @@ fn handle_multi_color(
                     return Vec::new();
                 }
                 let changed = next_items.iter().map(|n| n.id.clone()).collect();
+                let is_draft = next_items.len() == 1 && core.is_draft(&next_items[0].id);
                 if let Some(board) = core.board.as_mut() {
-                    board.preview(next_items);
+                    if is_draft {
+                        board.set_draft(next_items.into_iter().next().unwrap());
+                    } else {
+                        board.preview(next_items);
+                    }
                 }
                 vec![Effect::Items { changed, deleted: Vec::new() }, Effect::View]
             }
@@ -3056,7 +3611,7 @@ fn handle_multi_color(
                             .collect();
                         if let Some(sample) = compatible.first() {
                             let color = edit::color_for_target(sample, target);
-                            core.record_item_defaults(&compatible, &Edit::Color(target, color));
+                            effects.extend(core.record_item_defaults(&compatible, &Edit::Color(target, color)));
                         }
                     }
                     push_view(&mut effects);
@@ -3287,9 +3842,14 @@ fn preview_edit(core: &mut Core, item: &BoardNode, change: Edit) -> Vec<Effect> 
     } else {
         edit::apply(&mut next, &change);
     }
-    let Some(board) = core.board.as_mut() else { return Vec::new() };
     let id = next.id.clone();
-    board.preview(vec![next]);
+    let is_draft = core.is_draft(&id);
+    let Some(board) = core.board.as_mut() else { return Vec::new() };
+    if is_draft {
+        board.set_draft(next);
+    } else {
+        board.preview(vec![next]);
+    }
     vec![Effect::Items { changed: vec![id], deleted: Vec::new() }, Effect::View]
 }
 
@@ -3307,7 +3867,7 @@ fn commit_item_preview_with(
         let committed = previewed.clone();
         let mut effects = core.commit_board(Command::Put { items: vec![previewed] });
         if !effects.iter().any(|e| matches!(e, Effect::Error(_))) {
-            core.record_item_defaults(&[committed], &change);
+            effects.extend(core.record_item_defaults(&[committed], &change));
         }
         push_view(&mut effects);
         effects
@@ -4105,6 +4665,101 @@ mod tests {
     }
 
     #[test]
+    fn font_size_list_checks_the_current_size_and_dispatches_the_choice() {
+        let mut note = make_item(Tool::Text, "n1");
+        note.font_size = 14.;
+        let mut core = core_with(note);
+        let stepper = |core: &Core| {
+            let tree = core.panel(Panel::Selection).unwrap();
+            let Widget::Stepper { value, options, .. } = &tree.find("sel:font-size").unwrap().widget else {
+                panic!("font size is a stepper")
+            };
+            (value.clone(), options.clone())
+        };
+        let (value, options) = stepper(&core);
+        let sizes: Vec<&str> = options.iter().map(|o| o.value.as_str()).collect();
+        assert_eq!(sizes, ["8", "10", "12", "14", "16", "18", "20", "24", "28", "32", "36", "48", "64", "72", "96", "128"]);
+        assert_eq!(value, "14", "the checked row is the one equal to the number");
+        // The widest preset fits the number cell, so the bar keeps its width.
+        assert!(options.iter().all(|o| o.label.len() <= 3));
+        send(&mut core, "sel:font-size", Value::Text("128".into()));
+        assert_eq!(core.board().unwrap().get("n1").unwrap().font_size, 128.);
+        let (value, after) = stepper(&core);
+        assert_eq!(value, "128");
+        assert_eq!(after, options, "the list never changes with the size");
+        send(&mut core, "sel:font-size", Value::Number(-1.));
+        assert_ne!(stepper(&core).0, "128", "the minus button still steps");
+    }
+
+    #[test]
+    fn bar_below_the_item_stays_put_while_text_is_typed() {
+        let (bar, window) = ([300., 40.], [1440., 900.]);
+        let mut item = make_item(Tool::Text, "t");
+        item.x = 400.;
+        item.y = 40.;
+        let mut core = core_with(item.clone());
+        core.editing_text = true;
+        let (first, area) = toolbar_position(&core, bar, window).unwrap();
+        assert!(first[1] >= (item.y + item.height) as f32, "no room above: the bar is below the item");
+        assert!(first[1] + bar[1] <= area[1] + area[3]);
+        // Typing five more lines grows the item downward.
+        let mut grown = item.clone();
+        grown.height += 5. * 24.;
+        core.board = Some(Board::from_items("Board", vec![grown], 1).unwrap());
+        assert_eq!(toolbar_position(&core, bar, window).unwrap().0, first, "typing never moves the bar");
+        // Zoom/pan or a window resize recompute it.
+        core.camera.x += 60.;
+        assert_ne!(toolbar_position(&core, bar, window).unwrap().0, first);
+        // After the edit the bar follows the item again.
+        core.editing_text = false;
+        assert!(toolbar_position(&core, bar, window).unwrap().0[1] > first[1]);
+
+        // Rotated text near the top: typing shifts the projected AABB top-left, but the pin uses
+        // the stable item origin/rotation and stays steady; a new measured bar_size or explicit
+        // resize releases the pin so controls never end up offscreen or detached.
+        let mut rot = make_item(Tool::Text, "r");
+        rot.x = 1200.;
+        rot.y = 40.;
+        rot.rotation = 30.;
+        let mut core = core_with(rot.clone());
+        core.editing_text = true;
+        let (rot_first, rot_area) = toolbar_position(&core, [200., 40.], window).unwrap();
+        assert!(rot_first[1] >= screen_box(&rot, core.camera)[1]);
+        let mut rot_grown = rot.clone();
+        rot_grown.height += 5. * 24.;
+        assert_ne!(
+            screen_box(&rot_grown, core.camera)[0],
+            screen_box(&rot, core.camera)[0],
+            "sanity: rotated AABB shifts when height grows"
+        );
+        core.board = Some(Board::from_items("Board", vec![rot_grown.clone()], 1).unwrap());
+        assert_eq!(
+            toolbar_position(&core, [200., 40.], window).unwrap().0,
+            rot_first,
+            "typing in rotated text keeps the pin"
+        );
+        // Newly measured wider toolbar invalidates the pin and clamps inside the safe area.
+        let (wider, _) = toolbar_position(&core, [520., 40.], window).unwrap();
+        assert_ne!(wider[0], rot_first[0]);
+        assert!(wider[0] + 520. <= rot_area[0] + rot_area[2] + 0.5);
+        // Explicit resize (wrap box changes) releases the pin even with the same bar_size.
+        let mut rot_resized = rot_grown;
+        rot_resized.text_box = Some([360., 80.]);
+        rot_resized.width = 360.;
+        rot_resized.height = 180.;
+        core.board = Some(Board::from_items("Board", vec![rot_resized], 1).unwrap());
+        assert_ne!(toolbar_position(&core, [520., 40.], window).unwrap().0, wider);
+    }
+
+    #[test]
+    fn place_above_does_not_move_when_text_grows_downward() {
+        let area = [14., 64., 1412., 770.];
+        let bar = [300., 40.];
+        let initial = place([400., 300., 200., 40.], 0., bar, area);
+        assert_eq!(initial, place([400., 300., 200., 200.], 0., bar, area));
+    }
+
+    #[test]
     fn toolbar_position_lifts_above_frame_heading_and_clears_top_bar() {
         let mut core = Core::new(Box::new(NullStore), 1);
         let board = Board::from_items("9682 Art direction", crate::fixtures::board_items(), 1).unwrap();
@@ -4184,6 +4839,175 @@ mod tests {
         let state = text_core.ui_state(false, false);
         text_core.dispatch(Event::Run(Action::ClearSelection), &state);
         assert!(text_core.selection().is_empty());
+    }
+
+    #[test]
+    fn media_bar_keeps_frequent_actions_and_moves_secondary_actions_to_more() {
+        let mut img = make_item(Tool::Rectangle, "i1");
+        img.kind = Kind::Image;
+        img.name = "hero.png".into();
+        img.show_label = false;
+        let mut core = core_with(img);
+
+        let tree = core.panel(Panel::Selection).unwrap();
+        let direct_ids: Vec<&str> = tree.children.iter().map(|n| n.id.as_str()).collect();
+        for moved in [
+            "sel:media-name", "sel:replace", "sel:alt", "sel:raw-size", "sel:crop", "sel:flip-h", "sel:flip-v",
+            "sel:rotate-left", "sel:rotate-right", "sel:grayscale", "sel:pixel-sharp", "sel:wrap-frame",
+        ] {
+            assert!(!direct_ids.contains(&moved), "{moved} must not sit directly on the image bar: {direct_ids:?}");
+        }
+        assert_eq!(
+            direct_ids,
+            vec![
+                crate::bars::GRIP_ID,
+                "sel:ratio",
+                "sel:annotate",
+                "sel:adjust:popover",
+                "sel:divider",
+                "sel:attach-link:popover",
+                "sel:comments",
+                "sel:lock",
+                "sel:properties",
+                "sel:more:popover",
+            ],
+        );
+
+        let more = tree.find("sel:more:menu").expect("more menu");
+        let Widget::Button { label: name_label, disabled, .. } = &more.find("sel:more:name").expect("name in More").widget else {
+            panic!("name in More must be a Button");
+        };
+        assert_eq!((name_label.as_str(), *disabled), ("hero.png", true));
+        for (id, icon) in [
+            ("sel:crop", "crop.svg"),
+            ("sel:raw-size", "fit-all.svg"),
+            ("sel:flip-h", "flip-horizontal.svg"),
+            ("sel:flip-v", "flip-vertical.svg"),
+            ("sel:rotate-left", "rotate-left.svg"),
+            ("sel:rotate-right", "rotate-right.svg"),
+            ("sel:grayscale", "grayscale.svg"),
+            ("sel:pixel-sharp", "pixel-sharp.svg"),
+            ("sel:wrap-frame", "tool-frame.svg"),
+            ("sel:alt", "tool-text.svg"),
+            ("sel:replace", "replace-media.svg"),
+        ] {
+            let Widget::Button { icon: got_icon, .. } = &more.find(id).expect(id).widget else {
+                panic!("{id} in More menu must be a Button");
+            };
+            assert_eq!(got_icon.as_deref(), Some(icon), "icon for {id}");
+        }
+        let Widget::Button { label: alt_label, .. } = &more.find("sel:alt").unwrap().widget else { unreachable!() };
+        assert_eq!(alt_label, "Alt text and caption");
+        let Widget::Button { shortcut: raw_sc, .. } = &more.find("sel:raw-size").unwrap().widget else { unreachable!() };
+        // The row shows the keymap's Original size chord (PureRef Ctrl/Cmd+Alt+Down since the hotkeys merge).
+        assert!(raw_sc.as_deref().is_some_and(|sc| !sc.is_empty()), "1:1 row shows its shortcut");
+
+        // Clicking moved items from the open More menu runs the action and closes the popover.
+        send(&mut core, "sel:more:trigger", Value::Click);
+        assert_eq!(core.popover.as_deref(), Some("sel:more:popover"));
+        send(&mut core, "sel:flip-v", Value::Click);
+        assert!(core.popover.is_none());
+        assert!(core.board().unwrap().get("i1").unwrap().flip_y);
+
+        send(&mut core, "sel:more:trigger", Value::Click);
+        send(&mut core, "sel:alt", Value::Click);
+        assert!(core.popover.is_none());
+        assert!(core.board().unwrap().get("i1").unwrap().show_label);
+
+        send(&mut core, "sel:more:trigger", Value::Click);
+        send(&mut core, "sel:crop", Value::Click);
+        assert!(core.popover.is_none());
+        assert!(core.crop_mode);
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Run(Action::Crop), &state);
+        assert!(!core.crop_mode);
+
+        // Keyboard actions continue to work directly.
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Run(Action::FlipHorizontal), &state);
+        assert!(core.board().unwrap().get("i1").unwrap().flip_x);
+
+        // Video keeps Play / Open player + divider, and puts "Crop video" in More.
+        let mut vid = make_item(Tool::Rectangle, "v1");
+        vid.kind = Kind::Video;
+        let vcore = core_with(vid);
+        let vtree = vcore.panel(Panel::Selection).unwrap();
+        let vdirect: Vec<&str> = vtree.children.iter().map(|n| n.id.as_str()).collect();
+        assert!(vdirect.contains(&"sel:play") && vdirect.contains(&"sel:open-player"));
+        assert!(!vdirect.contains(&"sel:media-name") && !vdirect.contains(&"sel:crop"));
+        let Widget::Button { label: crop_label, .. } = &vtree.find("sel:more:menu").unwrap().find("sel:crop").unwrap().widget else {
+            unreachable!()
+        };
+        assert_eq!(crop_label, "Crop video");
+
+        // Multi-selection bar is unchanged.
+        let mut i2 = make_item(Tool::Rectangle, "i2");
+        i2.kind = Kind::Image;
+        let mut i3 = make_item(Tool::Rectangle, "i3");
+        i3.kind = Kind::Image;
+        let mut mcore = Core::new(Box::new(NullStore), 1);
+        mcore.dispatch(Event::Open(Board::from_items("B", vec![i2, i3], 1).unwrap()), &Default::default());
+        mcore.selection = vec!["i2".into(), "i3".into()];
+        let mtree = mcore.panel(Panel::Selection).unwrap();
+        let mdirect: Vec<&str> = mtree.children.iter().map(|n| n.id.as_str()).collect();
+        assert!(mdirect.contains(&"sel:count"));
+        let mmore = mtree.find("sel:more:menu").expect("more menu");
+        for (id, icon) in [
+            ("sel:flip-h", "flip-horizontal.svg"),
+            ("sel:flip-v", "flip-vertical.svg"),
+            ("sel:rotate-left", "rotate-left.svg"),
+            ("sel:rotate-right", "rotate-right.svg"),
+            ("sel:grayscale", "grayscale.svg"),
+            ("sel:pixel-sharp", "pixel-sharp.svg"),
+            ("sel:wrap-frame", "tool-frame.svg"),
+        ] {
+            assert!(!mdirect.contains(&id), "{id} must not sit directly on the multi/group bar: {mdirect:?}");
+            let Widget::Button { icon: got, .. } = &mmore.find(id).expect(id).widget else { panic!("{id} must be a Button") };
+            assert_eq!(got.as_deref(), Some(icon), "icon for {id}");
+        }
+        // Same buttons stay out of the bar for a group of mixed shapes.
+        let mut s1 = make_item(Tool::Rectangle, "s1");
+        s1.group = Some("g".into());
+        let mut s2 = make_item(Tool::Note, "s2");
+        s2.group = Some("g".into());
+        let mut gcore = Core::new(Box::new(NullStore), 1);
+        gcore.dispatch(Event::Open(Board::from_items("G", vec![s1, s2], 1).unwrap()), &Default::default());
+        gcore.selection = vec!["s1".into(), "s2".into()];
+        let gtree = gcore.panel(Panel::Selection).unwrap();
+        let gdirect: Vec<&str> = gtree.children.iter().map(|n| n.id.as_str()).collect();
+        for id in ["sel:flip-h", "sel:flip-v", "sel:rotate-left", "sel:rotate-right", "sel:grayscale", "sel:pixel-sharp", "sel:wrap-frame"] {
+            assert!(!gdirect.contains(&id), "{id} direct on group bar: {gdirect:?}");
+        }
+        let gmore = gtree.find("sel:more:menu").expect("group more menu");
+        for id in ["sel:flip-h", "sel:flip-v", "sel:rotate-left", "sel:rotate-right", "sel:wrap-frame"] {
+            assert!(gmore.find(id).is_some(), "{id} in group More");
+        }
+    }
+
+    #[test]
+    fn text_and_note_colour_swatches_are_distinct_with_explicit_tooltips() {
+        for (tool, expect_empty_bg) in [(Tool::Text, true), (Tool::Note, false)] {
+            let item = make_item(tool, "t1");
+            let core = core_with(item);
+            let tree = core.panel(Panel::Selection).unwrap();
+
+            let Widget::SwatchButton { label: text_label, style: text_style, .. } =
+                &tree.find("sel:color:text:trigger").unwrap().widget
+            else {
+                panic!("text colour trigger must be a SwatchButton");
+            };
+            assert_eq!(text_label, "Text color");
+            assert_eq!(*text_style, SwatchStyle::Text);
+
+            let Widget::SwatchButton { label: bg_label, swatch: bg_swatch, style: bg_style, .. } =
+                &tree.find("sel:color:box:trigger").unwrap().widget
+            else {
+                panic!("background trigger must be a SwatchButton");
+            };
+            assert_eq!(bg_label, "Background");
+            assert_eq!(*bg_style, SwatchStyle::Fill);
+            assert_eq!(bg_swatch.is_empty(), expect_empty_bg);
+        }
     }
 
     #[test]
@@ -4394,7 +5218,7 @@ mod tests {
     }
 
     #[test]
-    fn draw_tool_options_offer_pen_sketch_and_highlighter_pills() {
+    fn draw_tool_options_offer_pen_sketch_highlighter_and_eraser_pills() {
         let mut core = Core::new(Box::new(NullStore), 1);
         core.dispatch(Event::Open(Board::from_items("Board", vec![], 1).unwrap()), &Default::default());
         let state = core.ui_state(false, false);
@@ -4411,13 +5235,19 @@ mod tests {
         assert_eq!(value, "pen");
         assert_eq!(
             options.iter().map(|o| (o.value.as_str(), o.icon.as_deref())).collect::<Vec<_>>(),
-            vec![("pen", Some("draw-pen.svg")), ("sketch", Some("draw-sketch.svg")), ("highlighter", Some("draw-highlighter.svg"))],
+            vec![
+                ("pen", Some("draw-pen.svg")),
+                ("sketch", Some("draw-sketch.svg")),
+                ("highlighter", Some("draw-highlighter.svg")),
+                ("eraser", Some("draw-eraser.svg")),
+            ],
         );
         assert_eq!(options[1].label, "Sketch");
 
         for (raw, mode) in [
             ("sketch", DrawMode::Sketch),
             ("highlighter", DrawMode::Highlighter),
+            ("eraser", DrawMode::Eraser),
             ("pen", DrawMode::Pen),
         ] {
             let effects = send(&mut core, "sel:draw-mode", Value::Text(raw.into()));
@@ -4430,6 +5260,138 @@ mod tests {
             );
             assert!(tree.find("sel:line:popover").is_some(), "draw keeps its stroke controls");
         }
+    }
+
+    /// The widget kind of every node, ignoring values: what decides the bar's size in a shell.
+    fn bar_shape(node: &Node) -> Vec<(String, std::mem::Discriminant<Widget>)> {
+        let mut out = vec![(node.id.clone(), std::mem::discriminant(&node.widget))];
+        for child in &node.children {
+            out.extend(bar_shape(child));
+        }
+        out
+    }
+
+    fn is_disabled(tree: &Node, id: &str) -> bool {
+        match &tree.find(id).unwrap().widget {
+            Widget::IconButton { disabled, .. }
+            | Widget::StrokeButton { disabled, .. }
+            | Widget::SwatchButton { disabled, .. } => *disabled,
+            other => panic!("{id} has no disabled state: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn draw_bar_keeps_one_shape_in_all_four_modes_and_disables_what_does_not_apply() {
+        let mut core = Core::new(Box::new(NullStore), 1);
+        core.dispatch(Event::Open(Board::from_items("Board", vec![], 1).unwrap()), &Default::default());
+        core.dispatch(Event::Run(Action::Tool(Tool::Draw)), &Default::default());
+        let pen_shape = bar_shape(core.panel(Panel::Selection).unwrap().find("selection").unwrap());
+        for (raw, mode) in [
+            ("pen", DrawMode::Pen),
+            ("sketch", DrawMode::Sketch),
+            ("highlighter", DrawMode::Highlighter),
+            ("eraser", DrawMode::Eraser),
+        ] {
+            send(&mut core, "sel:draw-mode", Value::Text(raw.into()));
+            let tree = core.panel(Panel::Selection).unwrap();
+            assert_eq!(bar_shape(tree.find("selection").unwrap()), pen_shape, "{raw}: the bar keeps its size");
+            let pen = mode == DrawMode::Pen;
+            let erasing = mode == DrawMode::Eraser;
+            for key in ["fine-liner", "brush", "marker"] {
+                assert_eq!(is_disabled(&tree, &format!("sel:pen-style:{key}")), !pen, "{raw}: pen style only in Pen");
+            }
+            assert_eq!(is_disabled(&tree, "sel:line:trigger"), erasing, "{raw}: line");
+            assert_eq!(is_disabled(&tree, "sel:color:stroke:trigger"), erasing, "{raw}: colour");
+            assert_eq!(is_disabled(&tree, "sel:attach-ink"), erasing, "{raw}: attach");
+        }
+    }
+
+    #[test]
+    fn options_bar_shows_and_sets_the_active_pen_line_style_and_width() {
+        let mut core = Core::new(Box::new(NullStore), 1);
+        core.dispatch(Event::Open(Board::from_items("Board", vec![], 1).unwrap()), &Default::default());
+        core.dispatch(Event::Run(Action::Tool(Tool::Draw)), &Default::default());
+        let selected = |core: &Core, id: &str| match &core.panel(Panel::Selection).unwrap().find(id).unwrap().widget {
+            Widget::Button { selected, .. } => *selected,
+            other => panic!("{other:?}"),
+        };
+        assert!(selected(&core, "sel:pen-line:solid") && !selected(&core, "sel:pen-line:arrow"));
+        send(&mut core, "sel:pen-line:arrow", Value::Click);
+        assert!(selected(&core, "sel:pen-line:arrow") && !selected(&core, "sel:pen-line:solid"));
+        send(&mut core, "sel:pen-width:large", Value::Click);
+        assert!(selected(&core, "sel:pen-width:large") && !selected(&core, "sel:pen-width:medium"));
+        assert_eq!(core.pen_width(), 14.0);
+    }
+
+    #[test]
+    fn pen_style_and_attach_controls_dispatch_and_show_the_saved_state() {
+        let mut core = Core::new(Box::new(NullStore), 1);
+        core.dispatch(Event::Open(Board::from_items("Board", vec![], 1).unwrap()), &Default::default());
+        core.dispatch(Event::Run(Action::Tool(Tool::Draw)), &Default::default());
+        let selected = |core: &Core, id: &str| match &core.panel(Panel::Selection).unwrap().find(id).unwrap().widget {
+            Widget::IconButton { selected, .. } => *selected,
+            other => panic!("{other:?}"),
+        };
+        assert!(selected(&core, "sel:attach-ink"), "attach is on by default");
+        assert!(selected(&core, "sel:pen-style:fine-liner"));
+        send(&mut core, "sel:pen-style:brush", Value::Click);
+        assert_eq!(core.defaults_for_slot(DrawMode::Pen.slot()).pen_preset, PenPreset::Brush);
+        assert!(selected(&core, "sel:pen-style:brush") && !selected(&core, "sel:pen-style:fine-liner"));
+        send(&mut core, "sel:attach-ink", Value::Click);
+        assert!(!core.attach_to_image());
+        assert!(!selected(&core, "sel:attach-ink"));
+        send(&mut core, "sel:attach-ink", Value::Click);
+        assert!(core.attach_to_image() && selected(&core, "sel:attach-ink"));
+    }
+
+    #[test]
+    fn a_stroke_tied_to_an_image_offers_detach_in_the_bar_and_the_object_menu() {
+        let mut image = make_item(Tool::Rectangle, "image");
+        image.kind = Kind::Image;
+        image.group = Some("ink-image".into());
+        let mut stroke = make_item(Tool::Draw, "stroke");
+        stroke.kind = Kind::Path;
+        stroke.points = vec![[0., 0.], [20., 10.]];
+        stroke.group = Some("ink-image".into());
+        let mut core = core_with(image);
+        core.commit_board(Command::Put { items: vec![stroke] });
+        for (label, caps, read_only, editing) in [
+            ("viewer", crate::Capabilities::viewer(), false, false),
+            ("locked board", crate::Capabilities::all(), true, false),
+            ("editing text", crate::Capabilities::all(), false, true),
+            ("editable", crate::Capabilities::all(), false, false),
+        ] {
+            core.set_capabilities(caps);
+            core.library.locked_by = read_only.then(|| "other-device".into());
+            core.editing_text = editing;
+            let disabled = !caps.edit || read_only || editing;
+            for ids in [vec!["stroke"], vec!["stroke", "image"]] {
+                core.selection = ids.into_iter().map(str::to_owned).collect();
+                let bar = core.panel(Panel::Selection).unwrap();
+                assert_eq!(is_disabled(&bar, "sel:detach-ink"), disabled, "{label}");
+            }
+
+            let state = core.ui_state(false, editing);
+            assert_eq!(action::enabled_for(Action::DetachInk, &state, caps), caps.edit && !editing);
+            if caps.edit {
+                let toggle_menu = Event::Ui(Panel::MainMenu, "menu:top:object".into(), Value::Click);
+                core.dispatch(toggle_menu, &state);
+                let menu = core.panel(Panel::MainMenu).unwrap();
+                assert!(matches!(
+                    menu.find("menu:obj:detach-ink").unwrap().widget,
+                    Widget::Button { disabled: actual, .. } if actual == disabled
+                ), "{label}");
+                let id = if disabled { "menu:obj:detach-ink" } else { "menu:top:object" };
+                let effects = core.dispatch(Event::Ui(Panel::MainMenu, id.into(), Value::Click), &state);
+                assert!(!effects.iter().any(|effect| matches!(effect, Effect::Error(_))));
+                assert_eq!(core.board.as_ref().unwrap().get("stroke").unwrap().group.as_deref(), Some("ink-image"));
+            }
+        }
+
+        core.selection = vec!["stroke".into()];
+        send(&mut core, "sel:detach-ink", Value::Click);
+        assert_eq!(core.board.as_ref().unwrap().get("stroke").unwrap().group, None);
+        assert!(core.panel(Panel::Selection).is_none_or(|t| t.find("sel:detach-ink").is_none()), "nothing left to detach");
     }
 
     #[test]
@@ -4759,7 +5721,19 @@ mod tests {
         let ids: Vec<_> = bar.children.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["sel:bar-grip", "sel:draw-mode", "sel:tool-divider-mode", "sel:line:popover", "sel:tool-divider-line", "sel:color:stroke:popover"]
+            [
+                "sel:bar-grip",
+                "sel:draw-mode",
+                "sel:tool-divider-mode",
+                "sel:pen-style",
+                "sel:pen-line",
+                "sel:tool-divider-pen",
+                "sel:line:popover",
+                "sel:tool-divider-line",
+                "sel:color:stroke:popover",
+                "sel:tool-divider-attach",
+                "sel:attach-ink",
+            ]
         );
         assert!(matches!(
             tree.find("sel:line:trigger").unwrap().widget,
@@ -4933,8 +5907,10 @@ mod tests {
 
         // Single media wrap-in-frame is enabled and creates a frame.
         let tree = core.panel(Panel::Selection).unwrap();
-        assert!(matches!(tree.find("sel:wrap-frame").unwrap().widget, Widget::IconButton { disabled: false, .. }));
+        assert!(matches!(tree.find("sel:wrap-frame").unwrap().widget, Widget::Button { disabled: false, .. }));
+        send(&mut core, "sel:more:trigger", Value::Click);
         send(&mut core, "sel:wrap-frame", Value::Click);
+        assert!(core.popover.is_none());
         assert!(core.board().unwrap().items().iter().any(|n| n.kind == Kind::Frame));
 
         // Annotate toggles Draw tool on/off.
@@ -5214,11 +6190,15 @@ fn multi_controls(core: &Core) -> Node {
             children.push(icon_button("sel:ungroup", "ungroup.svg", &tr("Ungroup selection"), false, read_only));
         }
     }
+    if detach_offered(core) {
+        children.push(detach_ink_button(read_only || core.editing_text));
+    }
     children.push(Node::with("sel:arrange:popover", Widget::Popover {
         trigger: Box::new(Node::leaf("sel:arrange:trigger", Widget::Button { label: tr("Arrange").into_owned(), icon: Some("arrange-grid.svg".into()),
             shortcut: None, selected: open, disabled: false, danger: false, swatch: None })), open,
     }, vec![Node::with("sel:arrange:menu", Widget::Menu, menu)]));
     let mut extra_more = Vec::new();
+    let mut more_gray_pixel: Vec<Node> = Vec::new();
     if group_locked.is_some() || !media_items.is_empty() {
         children.push(Node::leaf("sel:multi-img-sep", Widget::Divider));
         if !media_items.is_empty() {
@@ -5228,12 +6208,10 @@ fn multi_controls(core: &Core) -> Node {
             let all_nearest = !unlocked_media.is_empty() && unlocked_media.iter().all(|n| n.nearest);
             let any_cropped = unlocked_media.iter().any(|n| crate::transform::has_crop(n));
             let any_raw = unlocked_media.iter().any(|n| raw_dims(core, n).is_some());
-            let gray_tip = core.shortcut_tooltip("Grayscale", Action::ToggleGrayscale);
-            let sharp_tip = core.shortcut_tooltip("Pixel-art sharp", Action::PixelArtSharp);
-            children.extend([
-                icon_button("sel:grayscale", "grayscale.svg", &gray_tip, all_gray, media_locked),
-                icon_button("sel:pixel-sharp", "pixel-sharp.svg", &sharp_tip, all_nearest, media_locked),
-            ]);
+            more_gray_pixel = vec![
+                more_button(core, "sel:grayscale", "Grayscale", "grayscale.svg", Some(Action::ToggleGrayscale), all_gray, media_locked),
+                more_button(core, "sel:pixel-sharp", "Pixel-art sharp", "pixel-sharp.svg", Some(Action::PixelArtSharp), all_nearest, media_locked),
+            ];
             extra_more.extend([
                 Node::leaf("sel:raw-size", Widget::Button {
                     label: tr("Reset to raw size").into(), icon: Some("fit-all.svg".into()),
@@ -5248,9 +6226,9 @@ fn multi_controls(core: &Core) -> Node {
             ]);
         }
         let transform_locked = read_only || group_locked.unwrap_or(all_locked);
-        children.extend([
-            icon_button("sel:flip-h", "flip-horizontal.svg", &tr("Flip horizontally"), false, transform_locked),
-            icon_button("sel:flip-v", "flip-vertical.svg", &tr("Flip vertically"), false, transform_locked),
+        extra_more.extend([
+            more_button(core, "sel:flip-h", "Flip horizontally", "flip-horizontal.svg", Some(Action::FlipHorizontal), false, transform_locked),
+            more_button(core, "sel:flip-v", "Flip vertically", "flip-vertical.svg", Some(Action::FlipVertical), false, transform_locked),
         ]);
         if group_locked.is_some() || !images.is_empty() {
             let unlocked_images: Vec<&BoardNode> = images.iter().copied().filter(|n| !n.locked).collect();
@@ -5260,11 +6238,9 @@ fn multi_controls(core: &Core) -> Node {
             } else {
                 unlocked_images.iter().any(|n| n.rotation != 0.0)
             };
-            let rot_l = core.shortcut_tooltip("Rotate 90° left", Action::RotateLeft);
-            let rot_r = core.shortcut_tooltip("Rotate 90° right", Action::RotateRight);
-            children.extend([
-                icon_button("sel:rotate-left", "rotate-left.svg", &rot_l, false, rotate_locked),
-                icon_button("sel:rotate-right", "rotate-right.svg", &rot_r, false, rotate_locked),
+            extra_more.extend([
+                more_button(core, "sel:rotate-left", "Rotate 90° left", "rotate-left.svg", Some(Action::RotateLeft), false, rotate_locked),
+                more_button(core, "sel:rotate-right", "Rotate 90° right", "rotate-right.svg", Some(Action::RotateRight), false, rotate_locked),
             ]);
             extra_more.push(Node::leaf("sel:reset-rotation", Widget::Button {
                 label: tr("Reset rotation").into_owned(), icon: Some("reset.svg".into()), shortcut: None,
@@ -5331,9 +6307,15 @@ fn multi_controls(core: &Core) -> Node {
             children.push(text_style_popover_item(core, &text_sample));
         }
     }
+    extra_more.extend(more_gray_pixel);
+    extra_more.push(Node::leaf("sel:wrap-frame", Widget::Button {
+        label: tr("Wrap in frame").into_owned(), icon: Some("tool-frame.svg".into()), shortcut: None,
+        selected: false, disabled: read_only || all_locked, danger: false, swatch: None,
+    }));
+    if let Some(group) = core.fill_picker_group() {
+        children.push(group_fill_control(core, &group));
+    }
     children.extend([
-        Node::leaf("sel:multi-actions-sep", Widget::Divider),
-        icon_button("sel:wrap-frame", "tool-frame.svg", &tr("Wrap in frame"), false, read_only || all_locked),
         icon_button("sel:lock", lock_icon, &lock_tip, all_locked, read_only),
         icon_button("sel:properties", "sliders.svg", &tr("Properties"), core.dialog == Some(crate::ui::Panel::Properties), false),
         more_menu(core, all_locked, extra_more),
@@ -5365,16 +6347,22 @@ impl Core {
 }
 
 impl Core {
-    /// Multi-selection bounding box in screen coordinates: the union of visible selected items' screen boxes.
+    /// Multi-selection bounding box in screen coordinates: matches the transform frame of an
+    /// ungrouped multi-selection (or selected group) at the shown camera, falling back to the union
+    /// of visible selected items when nothing in the selection can scale.
     pub fn multi_selection_box(&self) -> Option<[f32; 4]> {
         if !self.caps.edit || self.waiting_for_access() || self.selection.len() < 2 { return None; }
         if self.board.is_none() { return None; }
+        let cam = self.shown_camera();
+        if let Some(frame) = self.multi_scale_frame(cam.zoom) {
+            return Some(cam.rect_to_screen([frame.x, frame.y, frame.width, frame.height]).map(|v| v as f32));
+        }
         let boxes: Vec<_> = self
             .selection
             .iter()
             .filter_map(|id| self.render_item_by_id(id))
             .filter(|n| self.modes().shows(n))
-            .map(|n| screen_box(&n, self.camera))
+            .map(|n| screen_box(&n, cam))
             .collect();
         if boxes.len() < 2 { return None; }
         let l = boxes.iter().map(|b| b[0]).fold(f32::INFINITY, f32::min);
@@ -5391,7 +6379,7 @@ impl Core {
             .iter()
             .filter_map(|id| self.render_item_by_id(id))
             .filter(|n| self.modes().shows(n))
-            .map(|n| screen_box(&n, self.camera))
+            .map(|n| screen_box(&n, self.shown_camera()))
             .collect();
         if boxes.len() < 3 { return Vec::new(); }
         boxes.sort_by(|a,b| a[0].total_cmp(&b[0]));

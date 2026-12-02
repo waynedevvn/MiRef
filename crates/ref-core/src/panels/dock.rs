@@ -152,6 +152,7 @@ pub fn is_palette_tile(id: &str) -> bool {
                 | "dock:draw:pen"
                 | "dock:draw:sketch"
                 | "dock:draw:highlighter"
+                | "dock:draw:eraser"
         )
 }
 
@@ -214,6 +215,7 @@ fn draw_mode_id(mode: DrawMode) -> &'static str {
         DrawMode::Pen => "dock:draw:pen",
         DrawMode::Sketch => "dock:draw:sketch",
         DrawMode::Highlighter => "dock:draw:highlighter",
+        DrawMode::Eraser => "dock:draw:eraser",
     }
 }
 
@@ -222,6 +224,7 @@ fn draw_mode_from_id(id: &str) -> Option<DrawMode> {
         "dock:draw:pen" => Some(DrawMode::Pen),
         "dock:draw:sketch" => Some(DrawMode::Sketch),
         "dock:draw:highlighter" => Some(DrawMode::Highlighter),
+        "dock:draw:eraser" => Some(DrawMode::Eraser),
         _ => None,
     }
 }
@@ -231,6 +234,7 @@ fn draw_mode_label(mode: DrawMode) -> Cow<'static, str> {
         DrawMode::Pen => tr("Pen"),
         DrawMode::Sketch => tr("Sketch"),
         DrawMode::Highlighter => tr("Highlighter"),
+        DrawMode::Eraser => tr("Eraser"),
     }
 }
 
@@ -239,10 +243,11 @@ fn draw_mode_icon(mode: DrawMode) -> &'static str {
         DrawMode::Pen => "draw-pen.svg",
         DrawMode::Sketch => "draw-sketch.svg",
         DrawMode::Highlighter => "draw-highlighter.svg",
+        DrawMode::Eraser => "draw-eraser.svg",
     }
 }
 
-/// The Draw dock slot: the trigger shows the active mode; the popover is Pen / Sketch / Highlighter as an icon grid.
+/// The Draw dock slot: the trigger shows the active mode; the popover is Pen / Sketch / Highlighter / Eraser as an icon grid.
 fn build_draw_popover(core: &Core, disabled: bool) -> Node {
     let current = core.draw_mode();
     let open = !disabled && core.popover.as_deref() == Some(DRAW_POPOVER);
@@ -256,7 +261,7 @@ fn build_draw_popover(core: &Core, disabled: bool) -> Node {
         },
     );
     let active = core.tool() == Tool::Draw;
-    let tiles = [DrawMode::Pen, DrawMode::Sketch, DrawMode::Highlighter]
+    let tiles = [DrawMode::Pen, DrawMode::Sketch, DrawMode::Highlighter, DrawMode::Eraser]
         .into_iter()
         .map(|mode| {
             palette_tile(
@@ -918,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn draw_popover_is_an_icon_grid_and_switches_pen_sketch_highlighter() {
+    fn draw_popover_is_an_icon_grid_and_switches_pen_sketch_highlighter_eraser() {
         let mut core = Core::new(Box::new(NullStore), 1);
         let board = Board::from_items("Board", vec![], 1).unwrap();
         core.dispatch(Event::Open(board), &Default::default());
@@ -928,8 +933,8 @@ mod tests {
         let tree = core.panel(Panel::Dock).unwrap();
         assert!(matches!(tree.find("dock:draw").unwrap().widget, Widget::Popover { open: true, .. }));
         let grid = tree.find("dock:draw:grid").unwrap();
-        assert_eq!(grid.children.len(), 3);
-        for (child, mode) in grid.children.iter().zip([DrawMode::Pen, DrawMode::Sketch, DrawMode::Highlighter]) {
+        assert_eq!(grid.children.len(), 4);
+        for (child, mode) in grid.children.iter().zip([DrawMode::Pen, DrawMode::Sketch, DrawMode::Highlighter, DrawMode::Eraser]) {
             let Widget::IconButton { icon, tooltip, selected, disabled } = &child.widget else {
                 panic!("{} must be an icon-only tile, got {:?}", child.id, child.widget);
             };
@@ -940,7 +945,7 @@ mod tests {
             assert!(!disabled);
         }
 
-        for mode in [DrawMode::Sketch, DrawMode::Highlighter, DrawMode::Pen] {
+        for mode in [DrawMode::Sketch, DrawMode::Highlighter, DrawMode::Eraser, DrawMode::Pen] {
             let effects = core.dispatch(Event::Ui(Panel::Dock, draw_mode_id(mode).into(), Value::Click), &state);
             assert!(effects.contains(&Effect::View), "{mode:?} must redraw");
             assert_eq!(core.tool(), Tool::Draw);

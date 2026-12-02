@@ -153,6 +153,9 @@ fn decode_webp(path: &Path, side: u32, frame: usize) -> Result<(Pixels, usize, f
 }
 
 pub fn decode_image(path: &Path, side: u32, frame: usize) -> Result<(Pixels, usize, f64), String> {
+    if let Some(rgba) = crate::decode_rust_file(path, side) {
+        return Ok((rgba_to_premul_bgra(&rgba?, true)?, 1, 0.1));
+    }
     let mut reader = ImageReader::open(path)
         .map_err(|e| format!("Open image failed: {e}"))?
         .with_guessed_format()
@@ -162,17 +165,90 @@ pub fn decode_image(path: &Path, side: u32, frame: usize) -> Result<(Pixels, usi
         Some(ImageFormat::WebP) => return decode_webp(path, side, frame),
         _ => {}
     }
+    let is_tiff = matches!(reader.format(), Some(ImageFormat::Tiff));
     reader.limits(decode_limits());
     let mut decoder = reader.into_decoder().map_err(|e| format!("Image decoder init failed: {e}"))?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut img = DynamicImage::from_decoder(decoder).map_err(|e| format!("Image decode failed: {e}"))?;
     img.apply_orientation(orientation);
+    if is_tiff && tiff_file_has_associated_alpha(path) {
+        let mut rgba = img.into_rgba8();
+        unpremultiply_rgba8(rgba.as_mut());
+        img = DynamicImage::ImageRgba8(rgba);
+    }
     let side = side.clamp(1, MAX_DIM);
     if img.width() > side || img.height() > side {
         img = img.resize(side, side, FilterType::Triangle);
     }
     let pixels = rgba_to_premul_bgra(&img.into_rgba8(), true)?;
     Ok((pixels, 1, 0.1))
+}
+
+fn unpremultiply_rgba8(raw: &mut [u8]) {
+    for px in raw.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            let a32 = u32::from(a);
+            px[0] = ((u32::from(px[0]) * 255 + a32 / 2) / a32).min(255) as u8;
+            px[1] = ((u32::from(px[1]) * 255 + a32 / 2) / a32).min(255) as u8;
+            px[2] = ((u32::from(px[2]) * 255 + a32 / 2) / a32).min(255) as u8;
+        }
+    }
+}
+
+fn tiff_file_has_associated_alpha(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = File::open(path) else { return false };
+    let mut hdr = [0u8; 16];
+    let Ok(n) = f.read(&mut hdr) else { return false };
+    if n < 8 {
+        return false;
+    }
+    let le = match &hdr[..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return false,
+    };
+    let u16_b = |b: [u8; 2]| if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) };
+    let u32_b = |b: [u8; 4]| if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) };
+    let magic = u16_b([hdr[2], hdr[3]]);
+    if magic != 42 {
+        return false;
+    }
+    let ifd = u32_b([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+    if f.seek(SeekFrom::Start(ifd)).is_err() {
+        return false;
+    }
+    let mut cnt = [0u8; 2];
+    if f.read_exact(&mut cnt).is_err() {
+        return false;
+    }
+    let entries = (u16_b(cnt) as usize).min(4096);
+    let mut buf = vec![0u8; entries * 12];
+    if f.read_exact(&mut buf).is_err() {
+        return false;
+    }
+    for e in buf.chunks_exact(12) {
+        let tag = u16_b([e[0], e[1]]);
+        let typ = u16_b([e[2], e[3]]);
+        let count = u32_b([e[4], e[5], e[6], e[7]]);
+        if tag == 338 && typ == 3 {
+            if count == 1 {
+                return u16_b([e[8], e[9]]) == 1;
+            } else if count > 1 {
+                let off = u32_b([e[8], e[9], e[10], e[11]]) as u64;
+                let mut val = [0u8; 2];
+                if f.seek(SeekFrom::Start(off)).is_ok() && f.read_exact(&mut val).is_ok() {
+                    return u16_b(val) == 1;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn raster_text(run: &TextRun, scale: f64, clip: [f64; 4]) -> Result<TextPixels, String> {

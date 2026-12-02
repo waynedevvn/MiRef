@@ -41,6 +41,10 @@ impl Studio {
         if self.bare || self.size[0] <= 0. || self.size[1] <= 0. {
             return Vec::new();
         }
+        // Never paint a bar (or reuse a measured position) while an item is being moved, resized or rotated.
+        if self.core.working() && !self.core.selection().is_empty() {
+            return Vec::new();
+        }
         let Some(node) = self.core.panel(Panel::Selection) else {
             return Vec::new();
         };
@@ -173,7 +177,7 @@ impl Studio {
                 .border_1()
                 .border_color(col(theme::LINE_STRONG))
                 .shadow(ui_view::shadows_with_spec(&theme::SHADOW_POPOVER))
-                .occlude()
+                .block_mouse_except_scroll()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .child(content)

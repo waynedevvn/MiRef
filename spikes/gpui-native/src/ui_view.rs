@@ -4,8 +4,8 @@ use gpui_kit::base::Selectable;
 use gpui_kit::component::popover::Popover;
 use ref_core::theme::{self, Shadow, TextStyle};
 use ref_core::ui::{
-    AvatarItem, BadgeTone, BrandKind, ButtonKind, Choice, Node, Panel, TabStyle, TextStyle as UiTextStyle, ToastTone,
-    Tone, Value, Widget,
+    AvatarItem, BadgeTone, BrandKind, ButtonKind, Choice, Node, Panel, SwatchStyle, TabStyle,
+    TextStyle as UiTextStyle, ToastTone, Tone, Value, Widget,
 };
 use std::rc::Rc;
 
@@ -148,7 +148,7 @@ pub(crate) fn style_tnum(el: Div, ts: TextStyle) -> Div {
     style_text(el, ts).font_features(tabular_nums())
 }
 
-fn style_input(input: Input, ts: TextStyle, color: u32) -> Input {
+pub(crate) fn style_input(input: Input, ts: TextStyle, color: u32) -> Input {
     input
         .appearance(false)
         .small()
@@ -280,6 +280,8 @@ fn dialog_spec(panel: Panel, node: &Node, top_offset: f32, window: &Window) -> D
         }
         Panel::ImportProgress => (604.0, None, None, 720.0),
         Panel::Library => (808.0, Some(theme::LIBRARY_DIALOG_FIXED_H), None, 720.0),
+        // Command palette: 560 wide; head + field + 10 rows of 32 px, longer lists scroll.
+        Panel::Palette => (560.0, None, None, 520.0),
         _ => (theme::DIALOG_W, None, None, theme::DIALOG_MAX_H),
     };
     DialogSpec {
@@ -358,7 +360,7 @@ fn render_empty_home_page(
         } else {
             bar.on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                if e.click_count == 1 {
+                if e.click_count == 1 && !crate::platform::window_locked(window) {
                     window.start_window_move();
                 }
             })
@@ -479,7 +481,7 @@ pub fn render_page(
             } else {
                 bar.on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    if e.click_count == 1 {
+                    if e.click_count == 1 && !crate::platform::window_locked(window) {
                         window.start_window_move();
                     }
                 })
@@ -588,7 +590,7 @@ pub fn render_page(
                 .flex_shrink_0()
                 .on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    if e.click_count == 1 {
+                    if e.click_count == 1 && !crate::platform::window_locked(window) {
                         window.start_window_move();
                     }
                 }),
@@ -716,6 +718,7 @@ fn render_node(
                     *selected,
                     *disabled,
                     *danger,
+                    node.checked,
                     ctx,
                     cx,
                 )
@@ -748,8 +751,8 @@ fn render_node(
                 ctx, cx,
             )
         }
-        Widget::SwatchButton { label, swatch, selected, disabled } => {
-            render_swatch_button(&node.id, label, swatch, *selected, *disabled, ctx, cx)
+        Widget::SwatchButton { label, swatch, style, selected, disabled } => {
+            render_swatch_button(&node.id, label, swatch, *style, *selected, *disabled, ctx, cx)
         }
         Widget::Toggle { label, value, disabled } => {
             render_toggle(&node.id, label, *value, *disabled, ctx.panel, cx)
@@ -770,8 +773,8 @@ fn render_node(
         Widget::TableCell { value, max_len, disabled, role, status, .. } => {
             render_table_cell(studio, &node.id, value, *max_len, *disabled, *role, *status, ctx, window, cx)
         }
-        Widget::Stepper { label, value, can_decrease, can_increase } => {
-            render_stepper(&node.id, label, value, *can_decrease, *can_increase, ctx.panel, ctx.in_toolbar, cx)
+        Widget::Stepper { label, value, can_decrease, can_increase, options } => {
+            render_stepper(&node.id, label, value, *can_decrease, *can_increase, options, ctx.panel, ctx.in_toolbar, cx)
         }
         Widget::Segmented { label, options, value, show_label } => {
             render_segmented(&node.id, label, options, value, *show_label, ctx, cx)
@@ -959,7 +962,7 @@ fn render_node(
             )
         }
         Widget::Tabs { options, value, style } => {
-            render_tabs(&node.id, options, value, *style, ctx.panel, cx)
+            render_tabs(&node.id, options, value, *style, ctx.panel, window, cx)
         }
         Widget::Tooltip { text, shortcut } => {
             render_tooltip_box(text, shortcut.as_deref()).into_any_element()
@@ -3344,7 +3347,7 @@ fn render_island(
                     .flex()
                     .items_center()
                     .gap(px(gap))
-                    .occlude()
+                    .block_mouse_except_scroll()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .children(body_els),
             )
@@ -3367,7 +3370,7 @@ fn render_island(
             .flex()
             .items_center()
             .gap(px(gap))
-            .occlude()
+            .block_mouse_except_scroll()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(children);
         return anchored()
@@ -3404,7 +3407,7 @@ fn render_island(
             .flex()
             .items_center()
             .gap(px(gap))
-            .occlude()
+            .block_mouse_except_scroll()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(body_els);
         return anchored()
@@ -3431,7 +3434,7 @@ fn render_island(
             .flex()
             .items_center()
             .gap(px(gap))
-            .occlude()
+            .block_mouse_except_scroll()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(children);
         return anchored()
@@ -3473,7 +3476,7 @@ fn render_island(
                     .flex()
                     .items_center()
                     .gap(px(gap))
-                    .occlude()
+                    .block_mouse_except_scroll()
                     .children(main_els),
             )
             .children(preview_el)
@@ -3489,6 +3492,8 @@ fn render_island(
         && matches!(ctx.panel, Panel::TopBar | Panel::Pages | Panel::Camera) {
         (theme::RECEDED_BG, theme::RECEDED_LINE, shadows(&theme::SHADOW_RECEDED))
     } else { (bg, border, sh) };
+    // The top actions live flat in the tab strip row (no card) while the strip is shown.
+    let flat_strip = node.id == "topbar:right" && crate::shell::tab_strip::visible(studio);
     let is_slide_hud = node.id == "slideshow:hud";
     let is_player = node.id == "player";
     let player_min_w = if is_player && node.find("player:volume").is_some() {
@@ -3501,17 +3506,13 @@ fn render_island(
         .when(ctx.panel == Panel::Pages, |d| d.max_w(px(theme::PAGES_BAR_MAX_W)).overflow_hidden())
         .when(is_slide_hud, |d| d.px(px(theme::SPACE_10)).py(px(theme::SPACE_5)))
         .when(is_player, |d| d.px(px(theme::SPACE_8)).py(px(theme::SPACE_5)))
-        .when(!is_slide_hud && !is_player, |d| d.p(px(theme::SPACE_4)))
+        .when(!is_slide_hud && !is_player && !flat_strip, |d| d.p(px(theme::SPACE_4)))
         .when_some(player_min_w, |d, mw| d.min_w(px(mw)))
-        .rounded(px(theme::R_MD))
-        .bg(col(bg))
-        .border_1()
-        .border_color(col(border))
-        .shadow(sh)
+        .when(!flat_strip, |d| d.rounded(px(theme::R_MD)).bg(col(bg)).border_1().border_color(col(border)).shadow(sh))
         .flex()
         .items_center()
         .gap(px(gap))
-        .occlude()
+        .block_mouse_except_scroll()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .when(
@@ -3556,7 +3557,7 @@ fn render_dock(
         .when(vertical, |d| d.flex_col())
         .items_center()
         .gap(px(theme::SPACE_3))
-        .occlude()
+        .block_mouse_except_scroll()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .children(children)
@@ -5505,7 +5506,7 @@ fn render_action_button(
             .gap(px(7.0))
             .whitespace_nowrap()
             .cursor_pointer()
-            .occlude()
+            .block_mouse_except_scroll()
             .hover(|d| {
                 d.bg(col(theme::ISLAND_SOLID))
                     .border_color(col(theme::LINE_STRONG))
@@ -5863,9 +5864,13 @@ fn render_button(
     selected: bool,
     disabled: bool,
     danger: bool,
+    checked: Option<bool>,
     ctx: RenderCtx,
     cx: &mut Context<Studio>,
 ) -> AnyElement {
+    // A checkbox row (`Node::checked`) in a menu: left checkbox only, no icon, tint or right-hand tick.
+    let checkbox = if ctx.in_menu { checked } else { None };
+    let (icon, swatch) = if checkbox.is_some() { (None, None) } else { (icon, swatch) };
     if id.starts_with("comments:prio:")
         && let Some(hex) = swatch
     {
@@ -6025,9 +6030,16 @@ fn render_button(
             || id.starts_with("dock:shape:")
             || matches!(id, "dock:rectangle" | "dock:ellipse"));
     let is_submenu = ctx.in_menu && shortcut == Some(">");
-    let row_active = selected && (!ctx.in_menu || is_submenu);
+    let row_active = selected && (!ctx.in_menu || is_submenu) && checkbox.is_none();
     // The table's row and column menus have no check marks, so their rows start at the edge (20-table.html).
-    let has_left_gutter = ctx.in_menu && ctx.panel != Panel::Table && icon.is_none() && swatch.is_none();
+    // Text-only rows in the right-click and main menus sit flush left (owner 02/12); ticks and checkboxes go right.
+    let flush_menu = matches!(ctx.panel, Panel::ContextMenu | Panel::MainMenu);
+    let has_left_gutter = ctx.in_menu
+        && !flush_menu
+        && ctx.panel != Panel::Table
+        && icon.is_none()
+        && swatch.is_none()
+        && checkbox.is_none();
     let icon_color = if danger {
         theme::DANGER
     } else if row_active {
@@ -6048,7 +6060,7 @@ fn render_button(
     let panel = ctx.panel;
     let tip_text = label.to_owned();
     let tip_sc = shortcut.filter(|s| !s.is_empty()).map(SharedString::from);
-    let ts = if id == "sel:raw-size" {
+    let ts = if !ctx.in_menu && id == "sel:raw-size" {
         theme::TYPE_MONO_MEDIUM
     } else if is_ctl_pill {
         theme::TYPE_CAPTION_MEDIUM
@@ -6061,7 +6073,7 @@ fn render_button(
         .id(SharedString::from(format!("ui-btn-{id}")))
         .flex()
         .items_center()
-        .whitespace_nowrap()
+        .when(checkbox.is_none(), |d| d.whitespace_nowrap())
         .text_color(col(text_color))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
     if !tip_text.is_empty() && !ctx.in_menu && !is_menubar_top {
@@ -6075,7 +6087,8 @@ fn render_button(
     if ctx.in_menu {
         el = el
             .w_full()
-            .h(px(theme::CTL_SM))
+            .when(checkbox.is_none(), |d| d.h(px(theme::CTL_SM)))
+            .when(checkbox.is_some(), |d| d.min_h(px(theme::CTL_SM)).py(px(theme::SPACE_4)))
             .px(px(theme::SPACE_9))
             .rounded(px(theme::R_XS))
             .gap(px(theme::SPACE_8));
@@ -6091,10 +6104,25 @@ fn render_button(
                     d.hover(|d| d.bg(col(theme::ISLAND_HOVER)).text_color(col(theme::INK_STRONG)))
                 })
                 .when(danger, |d| d.hover(|d| d.bg(col(theme::DANGER_BG))))
-                .active(|d| d.opacity(theme::OPACITY_PRESSED))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.dispatch_event(Event::Ui(panel, event_id.clone(), Value::Click), window, cx);
+                .active(|d| d.opacity(theme::OPACITY_PRESSED));
+            // Menus cascade like PureRef: hovering a `>` row opens its submenu at once (a click does the
+            // same and never closes it); hovering a plain row closes every deeper column.
+            let hover_id = match (panel, is_submenu) {
+                (Panel::ContextMenu | Panel::MainMenu, true) => Some(event_id.clone()),
+                (Panel::ContextMenu, false) => Some(format!("ctx:hover:{event_id}")),
+                (Panel::MainMenu, false) => Some(format!("menu:hover:{event_id}")),
+                _ => None,
+            };
+            if let Some(hover_id) = hover_id {
+                el = el.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                    if *hovered {
+                        this.dispatch_event(Event::Ui(panel, hover_id.clone(), Value::Click), window, cx);
+                    }
                 }));
+            }
+            el = el.on_click(cx.listener(move |this, _, window, cx| {
+                this.dispatch_event(Event::Ui(panel, event_id.clone(), Value::Click), window, cx);
+            }));
         }
     } else if is_menubar_top {
         el = el
@@ -6155,6 +6183,11 @@ fn render_button(
                 }));
         }
     }
+    if let Some(on) = checkbox
+        && !flush_menu
+    {
+        el = el.child(render_menu_checkbox(on));
+    }
     if let Some(colour) = swatch {
         el = el.child(
             div()
@@ -6195,9 +6228,7 @@ fn render_button(
             div()
                 .flex_1()
                 .min_w_0()
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
+                .when(checkbox.is_none(), |d| d.overflow_hidden().text_ellipsis().whitespace_nowrap())
                 .child(label.to_owned()),
         );
         if is_submenu {
@@ -6209,7 +6240,7 @@ fn render_button(
                     .text_color(col(if selected { theme::ACCENT } else { theme::SUBTLE })),
             );
         } else {
-            if selected && !danger && !has_left_gutter {
+            if selected && !danger && !has_left_gutter && checkbox.is_none() {
                 el = el.child(
                     svg()
                         .path("check.svg")
@@ -6222,6 +6253,11 @@ fn render_button(
                 && !sc.is_empty()
             {
                 el = el.child(render_kbd_chip(sc, false));
+            }
+            if let Some(on) = checkbox
+                && flush_menu
+            {
+                el = el.child(render_menu_checkbox(on));
             }
         }
     } else {
@@ -6384,6 +6420,36 @@ fn render_stroke_row(
         .into_any_element()
 }
 
+/// The square checkbox of a menu checkbox row: filled accent with a tick when `on`, an empty outline when off.
+fn render_menu_checkbox(on: bool) -> Div {
+    div()
+        .size(px(theme::ICO_SM + 2.0))
+        .flex_shrink_0()
+        .rounded(px(theme::R_XS / 2.0))
+        .border_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(on, |d| {
+            d.bg(col(theme::ACCENT))
+                .border_color(col(theme::ACCENT))
+                .child(svg().path("check.svg").size(px(theme::ICO_XS)).text_color(col(theme::ACCENT_INK)))
+        })
+        .when(!on, |d| d.border_color(col(theme::LINE_STRONG)))
+}
+
+/// Width of a menu that holds checkbox rows: the longest label (estimated at 0.56 em per glyph) plus the
+/// checkbox, paddings and shortcut gutter, between the normal menu width and `CHECK_MENU_MAX_W`.
+fn checkbox_menu_width(labels: impl Iterator<Item = usize>, base: f32) -> f32 {
+    let em = theme::TYPE_CONTROL.size;
+    let longest = labels.max().unwrap_or(0) as f32;
+    let chrome = 2.0 * theme::SPACE_5 + 2.0 * theme::SPACE_9 + theme::ICO_SM + 2.0 + theme::SPACE_8 + 4.0;
+    (longest * em * 0.56 + chrome).clamp(base, CHECK_MENU_MAX_W.max(base))
+}
+
+/// Widest a checkbox menu grows before its labels wrap.
+const CHECK_MENU_MAX_W: f32 = 420.0;
+
 /// Paint one [[Widget::StrokeButton]]: the toolbar line trigger with the current value.
 #[allow(clippy::too_many_arguments)]
 fn render_stroke_button(
@@ -6461,11 +6527,74 @@ fn render_stroke_button(
         .into_any_element()
 }
 
+/// Paint the inner face of a [`Widget::SwatchButton`]: either a filled rounded square (`Fill`) or
+/// an `"A"` glyph with a colour underline bar (`Text`).
+fn render_swatch_face(swatch: &str, style: SwatchStyle) -> AnyElement {
+    match style {
+        SwatchStyle::Fill => {
+            if swatch.is_empty() {
+                checker_box(theme::SPACE_18, theme::R_CHIP).into_any_element()
+            } else {
+                div()
+                    .size(px(theme::SPACE_18))
+                    .rounded(px(theme::R_CHIP))
+                    .bg(raw_col(frame::color(swatch)))
+                    .border_1()
+                    .border_color(col(theme::SWATCH_BORDER))
+                    .into_any_element()
+            }
+        }
+        SwatchStyle::Text => {
+            let bar = if swatch.is_empty() {
+                div()
+                    .w(px(theme::SPACE_16))
+                    .h(px(theme::SPACE_3))
+                    .rounded(px(theme::SPACE_2))
+                    .overflow_hidden()
+                    .flex()
+                    .border_1()
+                    .border_color(col(theme::LINE))
+                    .flex_shrink_0()
+                    .child(div().flex_1().h_full().bg(col(theme::SUBTLE)))
+                    .child(div().flex_1().h_full().bg(col(theme::INK)))
+                    .child(div().flex_1().h_full().bg(col(theme::SUBTLE)))
+                    .child(div().flex_1().h_full().bg(col(theme::INK)))
+                    .into_any_element()
+            } else {
+                div()
+                    .w(px(theme::SPACE_16))
+                    .h(px(theme::SPACE_3))
+                    .rounded(px(theme::SPACE_2))
+                    .bg(raw_col(frame::color(swatch)))
+                    .border_1()
+                    .border_color(col(theme::SWATCH_BORDER))
+                    .flex_shrink_0()
+                    .into_any_element()
+            };
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(theme::SPACE_1))
+                .child(
+                    style_text(div(), theme::TYPE_CONTROL_STRONG)
+                        .line_height(px(theme::SPACE_14))
+                        .text_color(col(theme::INK))
+                        .child("A"),
+                )
+                .child(bar)
+                .into_any_element()
+        }
+    }
+}
+
 /// Paint one [[Widget::SwatchButton]]: the colour chip only, never the hex text.
 fn render_swatch_button(
     id: &str,
     label: &str,
     swatch: &str,
+    style: SwatchStyle,
     selected: bool,
     disabled: bool,
     ctx: RenderCtx,
@@ -6474,17 +6603,7 @@ fn render_swatch_button(
     let panel = ctx.panel;
     let event_id = id.to_owned();
     let tip = label.to_owned();
-    let chip = if swatch.is_empty() {
-        checker_box(theme::SPACE_18, theme::R_CHIP).into_any_element()
-    } else {
-        div()
-            .size(px(theme::SPACE_18))
-            .rounded(px(theme::R_CHIP))
-            .bg(raw_col(frame::color(swatch)))
-            .border_1()
-            .border_color(col(theme::SWATCH_BORDER))
-            .into_any_element()
-    };
+    let chip = render_swatch_face(swatch, style);
     let mut el = div()
         .id(SharedString::from(format!("ui-swatch-{id}")))
         .size(px(theme::TOOLBAR_CTL_H))
@@ -6625,7 +6744,7 @@ fn render_icon_button(
             .justify_center()
             .flex_shrink_0()
             .cursor_pointer()
-            .occlude()
+            .block_mouse_except_scroll()
             .hover(|d| d.bg(col(theme::ISLAND_SOLID)).border_color(col(theme::LINE_STRONG)))
             .active(|d| d.opacity(theme::OPACITY_PRESSED))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -7293,6 +7412,29 @@ fn render_field(
     } else {
         theme::LINE
     };
+    // GPUI resolves the Input's own up/down/enter actions before a bubbling listener, so the
+    // palette takes its keys in the capture phase.
+    let palette_listener = (id == "palette:query").then(|| {
+        let palette_state = state.clone();
+        cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+            let ch = chord(&e.keystroke);
+            let plain = !ch.cmd && !ch.ctrl && !ch.alt && !ch.shift;
+            let toggle = (ch.key == "f3" && plain) || (ch.key == "p" && ch.shift && !ch.alt && (ch.cmd || ch.ctrl));
+            let nav = matches!(ch.key.as_str(), "up" | "down" | "arrowup" | "arrowdown") && plain;
+            let enter = ch.key == "enter" && plain;
+            if !(toggle || nav || enter || ref_core::keys::is_cancel_chord(&ch)) {
+                return;
+            }
+            let raw = palette_state.read(cx).value().to_string();
+            this.dispatch_event(
+                Event::UiKey { panel: Panel::Palette, id: "palette:query".into(), chord: ch, text: raw },
+                window,
+                cx,
+            );
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+    });
     let forward_ui_key = is_layers_rename || id == "sel:attach-link:url";
     let key_panel = ctx.panel;
     let key_id = id.to_owned();
@@ -7323,6 +7465,7 @@ fn render_field(
         .overflow_hidden()
         .text_color(col(theme::INK_STRONG))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when_some(palette_listener, |d, l| d.capture_key_down(l))
         .when(forward_ui_key, |d| {
             d.on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
                 let raw = state_for_key.read(cx).value().to_string();
@@ -7432,6 +7575,7 @@ fn render_stepper(
     value: &str,
     can_decrease: bool,
     can_increase: bool,
+    options: &[Choice],
     panel: Panel,
     in_toolbar: bool,
     cx: &mut Context<Studio>,
@@ -7458,19 +7602,11 @@ fn render_stepper(
         panel,
         cx,
     );
-    let readout = style_tnum(div(), theme::TYPE_STEPPER)
-        .min_w(px(theme::STEPPER_VALUE_W))
-        .h_full()
-        .px(px(theme::SPACE_6))
-        .border_l_1()
-        .border_r_1()
-        .border_color(col(theme::LINE_SOFT))
-        .flex()
-        .items_center()
-        .justify_center()
-        .whitespace_nowrap()
-        .text_color(col(theme::INK_STRONG))
-        .child(value.to_owned());
+    let readout = if options.is_empty() {
+        stepper_readout(value.to_owned()).into_any_element()
+    } else {
+        render_stepper_list(id, value, options, panel, cx)
+    };
     div()
         .h(px(if in_toolbar { theme::TOOLBAR_CTL_H } else { theme::CTL_H }))
         .rounded(px(theme::R_SM))
@@ -7484,6 +7620,155 @@ fn render_stepper(
         .child(dec)
         .child(readout)
         .child(inc)
+        .into_any_element()
+}
+
+/// The number between the stepper's buttons.
+fn stepper_readout(value: String) -> Div {
+    style_tnum(div(), theme::TYPE_STEPPER)
+        .min_w(px(theme::STEPPER_VALUE_W))
+        .h_full()
+        .px(px(theme::SPACE_6))
+        .border_l_1()
+        .border_r_1()
+        .border_color(col(theme::LINE_SOFT))
+        .flex()
+        .items_center()
+        .justify_center()
+        .whitespace_nowrap()
+        .text_color(col(theme::INK_STRONG))
+        .child(value)
+}
+
+#[derive(IntoElement)]
+struct StepperValueTrigger {
+    id: ElementId,
+    value: SharedString,
+    selected: bool,
+    open: bool,
+}
+
+impl Selectable for StepperValueTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+
+    fn open(mut self, open: bool) -> Self {
+        self.open = open;
+        self
+    }
+
+    fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
+impl RenderOnce for StepperValueTrigger {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let open = self.open;
+        stepper_readout(self.value.to_string())
+            .id(self.id)
+            .cursor_pointer()
+            .when(open, |d| d.bg(col(theme::ISLAND_HOVER)))
+            .hover(|d| d.bg(col(theme::ISLAND_RAISED)))
+            .active(|d| d.opacity(theme::OPACITY_PRESSED))
+    }
+}
+
+/// The stepper's number as a trigger for a list of preset values (same rows as a `Select`);
+/// choosing one reports `Value::Text`. The number cell keeps its width, so the bar does not change size.
+fn render_stepper_list(
+    id: &str,
+    value: &str,
+    options: &[Choice],
+    panel: Panel,
+    cx: &mut Context<Studio>,
+) -> AnyElement {
+    let studio_weak = cx.entity().downgrade();
+    let event_id = id.to_owned();
+    let choices = options.to_vec();
+    let current = value.to_owned();
+    Popover::new(SharedString::from(format!("ui-stepper-pop-{id}")))
+        .anchor(Anchor::TopCenter)
+        .appearance(false)
+        .offset(px(theme::SPACE_5))
+        .bg(col(theme::LISTBOX_BG))
+        .border_1()
+        .border_color(col(theme::LINE_STRONG))
+        .rounded(px(theme::R_MD))
+        .shadow(shadows(&theme::SHADOW_POPOVER))
+        .trigger(StepperValueTrigger {
+            id: SharedString::from(format!("ui-stepper-val-{id}")).into(),
+            value: value.to_owned().into(),
+            selected: false,
+            open: false,
+        })
+        .content(move |_, _, cx| {
+            let pop = cx.entity();
+            let rows = choices.iter().enumerate().map(|(index, choice)| {
+                let chosen = choice.value == current;
+                let studio = studio_weak.clone();
+                let pop = pop.clone();
+                let event_id = event_id.clone();
+                let choice_value = choice.value.clone();
+                style_text(div(), theme::TYPE_CONTROL)
+                    .id(SharedString::from(format!("ui-stepper-opt-{event_id}-{index}")))
+                    .w_full()
+                    .h(px(theme::CTL_SM))
+                    .px(px(theme::SPACE_9))
+                    .rounded(px(theme::R_XS))
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::SPACE_8))
+                    .cursor_pointer()
+                    .when(chosen, |d| d.bg(col(theme::ACCENT_SOFT)).text_color(col(theme::ACCENT)))
+                    .when(!chosen, |d| {
+                        d.text_color(col(theme::INK))
+                            .hover(|d| d.bg(col(theme::ISLAND_HOVER)).text_color(col(theme::INK_STRONG)))
+                    })
+                    .active(|d| d.opacity(theme::OPACITY_PRESSED))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        pop.update(cx, |state, cx| state.dismiss(window, cx));
+                        let _ = studio.update(cx, |this, cx| {
+                            this.dispatch_event(
+                                Event::Ui(panel, event_id.clone(), Value::Text(choice_value.clone())),
+                                window,
+                                cx,
+                            );
+                        });
+                    })
+                    .child(div().flex_1().whitespace_nowrap().child(choice.label.clone()))
+                    .when(chosen, |d| {
+                        d.child(
+                            svg()
+                                .path("check.svg")
+                                .size(px(theme::ICO_XS))
+                                .flex_shrink_0()
+                                .text_color(col(theme::ACCENT)),
+                        )
+                    })
+            });
+            style_text(div(), theme::TYPE_CONTROL)
+                .id(SharedString::from(format!("ui-stepper-list-{event_id}")))
+                .text_color(col(theme::INK))
+                .min_w(px(theme::STEPPER_VALUE_W * 2.))
+                .max_h(px(theme::SELECT_LIST_MAX_H))
+                .overflow_y_scroll()
+                .p(px(theme::SPACE_4))
+                .flex()
+                .flex_col()
+                .gap(px(theme::SPACE_2))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .children(rows)
+                .into_any_element()
+        })
         .into_any_element()
 }
 
@@ -7732,7 +8017,7 @@ fn render_table_cell(
     cx: &mut Context<Studio>,
 ) -> AnyElement {
     let (owner, r, c) = ref_core::panels::table::parse_cell_id(id).unwrap_or((None, 0, 0));
-    let cam = studio.core.camera();
+    let cam = studio.core.shown_camera();
     let item = owner
         .or_else(|| studio.core.editing_table())
         .or_else(|| studio.core.selection().first().map(String::as_str))
@@ -7870,8 +8155,19 @@ fn render_tabs(
     value: &str,
     style: TabStyle,
     panel: Panel,
+    window: &mut Window,
     cx: &mut Context<Studio>,
 ) -> AnyElement {
+    let page_scroll_handle = matches!(style, TabStyle::Page).then(|| {
+        window
+            .use_keyed_state(
+                SharedString::from(format!("ui-tabs-page-scroll-{id}")),
+                cx,
+                |_, _| ScrollHandle::new(),
+            )
+            .read(cx)
+            .clone()
+    });
     let items = options.iter().enumerate().map(|(index, choice)| {
         let active = choice.value == value;
         let event_id = id.to_owned();
@@ -8055,15 +8351,26 @@ fn render_tabs(
             .gap(px(theme::SPACE_4))
             .children(items)
             .into_any_element(),
-        TabStyle::Page => div()
-            .id(SharedString::from(format!("ui-tabs-page-{id}")))
-            .min_w_0()
-            .overflow_x_scroll()
-            .flex()
-            .items_center()
-            .gap(px(theme::SPACE_3))
-            .children(items)
-            .into_any_element(),
+        TabStyle::Page => {
+            let scroll_handle = page_scroll_handle.expect("page scroll handle");
+            div()
+                .id(SharedString::from(format!("ui-tabs-page-{id}")))
+                .min_w_0()
+                .overflow_x_scroll()
+                .track_scroll(&scroll_handle)
+                .on_scroll(move |e: &ScrollEvent, _, cx| {
+                    let zoom_mod = e.modifiers.control
+                        || (cfg!(target_os = "macos") && e.modifiers.platform);
+                    if should_consume_horizontal_scroll(f32::from(scroll_handle.max_offset().x), zoom_mod) {
+                        cx.stop_propagation();
+                    }
+                })
+                .flex()
+                .items_center()
+                .gap(px(theme::SPACE_3))
+                .children(items)
+                .into_any_element()
+        }
         TabStyle::Panel => div()
             .w_full()
             .p(px(theme::SPACE_3))
@@ -8077,6 +8384,12 @@ fn render_tabs(
             .children(items)
             .into_any_element(),
     }
+}
+
+/// Whether a horizontally scrollable strip inside a floating island should consume a wheel event
+/// instead of letting it pass through to pan/zoom the canvas underneath.
+fn should_consume_horizontal_scroll(max_offset_x: f32, zoom_modifier: bool) -> bool {
+    !zoom_modifier && max_offset_x > 0.5
 }
 
 fn select_listbox_height(option_count: usize) -> f32 {
@@ -9338,7 +9651,7 @@ fn render_toast(
         .shadow(shadows_with_spec(&theme::SHADOW_POPOVER))
         .flex()
         .items_center()
-        .occlude()
+        .block_mouse_except_scroll()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(badge)
         .child(copy)
@@ -10166,7 +10479,7 @@ fn build_popover_trigger(
                 avatar: false,
                 height: trigger_height,
                 hover_bg,
-                tooltip: Some(tooltip.clone().into()),
+                tooltip: (!open).then(|| tooltip.clone().into()),
                 child: content,
                 measure: None,
             };
@@ -10186,7 +10499,7 @@ fn build_popover_trigger(
                 avatar: true,
                 height: if *medium { theme::AVATAR_MD } else { theme::AVATAR_SM },
                 hover_bg,
-                tooltip: Some(ref_core::i18n::tr(ref_core::panels::library::ACCOUNT_TOOLTIP).into()),
+                tooltip: (!open).then(|| ref_core::i18n::tr(ref_core::panels::library::ACCOUNT_TOOLTIP).into()),
                 child: content,
                 measure: None,
             };
@@ -10232,7 +10545,7 @@ fn build_popover_trigger(
                     avatar: false,
                     height: trigger_height,
                     hover_bg,
-                    tooltip: Some(label.clone().into()),
+                    tooltip: (!open).then(|| label.clone().into()),
                     child: content,
                     measure: None,
                 };
@@ -10273,7 +10586,7 @@ fn build_popover_trigger(
                 avatar: false,
                 height: trigger_height,
                 hover_bg,
-                tooltip: Some(label.clone().into()),
+                tooltip: (!open).then(|| label.clone().into()),
                 child: content,
                 measure: None,
             };
@@ -10315,24 +10628,14 @@ fn build_popover_trigger(
                 avatar: false,
                 height: *height,
                 hover_bg,
-                tooltip: Some(label.clone().into()),
+                tooltip: (!open).then(|| label.clone().into()),
                 child: content,
                 measure: None,
             };
             (widget, *disabled)
         }
-        Widget::SwatchButton { label, swatch, selected, disabled } => {
-            let chip = if swatch.is_empty() {
-                checker_box(theme::SPACE_18, theme::R_CHIP).into_any_element()
-            } else {
-                div()
-                    .size(px(theme::SPACE_18))
-                    .rounded(px(theme::R_CHIP))
-                    .bg(raw_col(frame::color(swatch)))
-                    .border_1()
-                    .border_color(col(theme::SWATCH_BORDER))
-                    .into_any_element()
-            };
+        Widget::SwatchButton { label, swatch, style, selected, disabled } => {
+            let chip = render_swatch_face(swatch, *style);
             let widget = PopTrigger {
                 id: SharedString::from(format!("ui-pop-trig-{}", trigger.id)).into(),
                 selected: *selected,
@@ -10344,7 +10647,7 @@ fn build_popover_trigger(
                 avatar: false,
                 height: trigger_height,
                 hover_bg,
-                tooltip: Some(label.clone().into()),
+                tooltip: (!open).then(|| label.clone().into()),
                 child: chip,
                 measure: None,
             };
@@ -10583,6 +10886,22 @@ fn render_popover(
                     .unwrap_or_else(|| fallback_children.clone());
                 let is_menu = live_children.len() == 1
                     && matches!(live_children[0].widget, Widget::Menu);
+                let menu_width = if is_menu {
+                    let rows = &live_children[0].children;
+                    if rows.iter().any(|r| r.checked.is_some()) {
+                        checkbox_menu_width(
+                            rows.iter().filter_map(|r| match &r.widget {
+                                Widget::Button { label, .. } if r.checked.is_some() => Some(label.chars().count()),
+                                _ => None,
+                            }),
+                            menu_width,
+                        )
+                    } else {
+                        menu_width
+                    }
+                } else {
+                    menu_width
+                };
                 let items = render_children(this, &live_children, content_ctx, window, cx);
                 // The table style popover is tall (presets, custom styles, colour fields): scroll it inside
                 // a bounded height instead of running off the window.
@@ -10699,6 +11018,41 @@ fn commit_field_value(
             studio.pending_title = None;
         }
     }
+}
+
+/// Start renaming the open board inline in its desktop tab: the same `topbar:title` input state,
+/// commit path and retained-title handling the top-bar field used, rendered by the tab strip.
+pub(crate) fn begin_title_rename(studio: &mut Studio, window: &mut Window, cx: &mut Context<Studio>) {
+    let Some(title) = studio.core.board().map(|board| board.title().to_owned()) else { return };
+    let value = studio.pending_title_for_open_board().map(str::to_owned).unwrap_or(title);
+    let placeholder = ref_core::i18n::tr("Untitled board").into_owned();
+    let state = ensure_input(
+        studio, "topbar:title", "topbar:title", Panel::TopBar, &value, &placeholder, 120, true, false, window, cx,
+    );
+    if let Some(meta) = studio.ui_input_meta.get("topbar:title") {
+        meta.syncing.set(true);
+        let next = value.clone();
+        state.update(cx, |s, cx| s.set_value(next, window, cx));
+        meta.syncing.set(false);
+    }
+    studio.title_rename = true;
+    state.update(cx, |s, cx| s.focus(window, cx));
+    cx.notify();
+}
+
+/// Abandon an inline tab rename (Esc): the typed text is dropped and the board keeps its title.
+pub(crate) fn cancel_title_rename(studio: &mut Studio, window: &mut Window, cx: &mut Context<Studio>) {
+    studio.title_rename = false;
+    studio.pending_title = None;
+    let title = studio.core.board().map(|board| board.title().to_owned()).unwrap_or_default();
+    if let (Some(state), Some(meta)) = (studio.ui_inputs.get("topbar:title").cloned(), studio.ui_input_meta.get("topbar:title")) {
+        meta.dirty.set(false);
+        meta.syncing.set(true);
+        state.update(cx, |s, cx| s.set_value(title, window, cx));
+        meta.syncing.set(false);
+    }
+    studio.focus.focus(window, cx);
+    cx.notify();
 }
 
 /// Commit any dirty `commit_on_blur` UI inputs into the core before closing or hiding a tab.
@@ -10916,6 +11270,14 @@ fn ensure_input_live(
                     dirty_sub.set(false);
                     let raw = state.read(cx).value().to_string();
                     commit_field_value(this, &input_key, panel, event_id.clone(), raw, window, cx);
+                    if input_key == "topbar:title" {
+                        this.title_rename = false;
+                    }
+                    cx.notify();
+                }
+                InputEvent::Blur if input_key == "topbar:title" => {
+                    this.title_rename = false;
+                    cx.notify();
                 }
                 InputEvent::Focus | InputEvent::Blur => cx.notify(),
             }
@@ -11037,12 +11399,22 @@ fn field_renders_editor(id: &str, focused: bool) -> bool {
 mod tests {
     // No `use super::*;` here: this file's glob-import chain is deep enough that a wildcard import
     // in a `#[cfg(test)]` module trips the crate's macro recursion limit while expanding `#[test]`.
-    use super::{COMPOSER_CONTEXT, collect_pending_blur_inputs, composer_tab_bindings, field_renders_editor};
+    use super::{COMPOSER_CONTEXT, checkbox_menu_width, collect_pending_blur_inputs, composer_tab_bindings, field_renders_editor};
     /// A real action standing in for the window root's Tab -> focus traversal binding.
     use crate::native_menu::Quit as FocusNextTabStop;
     use gpui_kit::{KeyBinding, KeyContext, Keymap, Keystroke};
     use ref_core::{Core, Event, library, ui::{Panel, Value}};
     use std::cell::Cell;
+
+    #[test]
+    fn checkbox_menu_width_fits_the_longest_label_up_to_the_cap() {
+        let base = ref_core::theme::POPOVER_MENU_W;
+        let long = "Remove items dragged out of a group".chars().count();
+        let w = checkbox_menu_width([long, 5].into_iter(), base);
+        assert!(w > base && w < 420., "grows past the base width, under the cap: {w}");
+        assert_eq!(checkbox_menu_width([500].into_iter(), base), 420.);
+        assert_eq!(checkbox_menu_width([3].into_iter(), base), base);
+    }
 
     #[test]
     fn the_board_title_is_an_editor_only_once_it_is_focused() {
@@ -11126,5 +11498,13 @@ mod tests {
         let mut reader = Core::new(Box::new(crate::store::FileStore::with_root(dir.path().to_owned())), 2);
         let _ = library::open(&mut reader, &id);
         assert_eq!(reader.board().unwrap().items()[0].name, "Hero");
+    }
+
+    #[test]
+    fn horizontal_scroll_strip_only_consumes_wheel_when_overflowing_and_not_zooming() {
+        assert!(!super::should_consume_horizontal_scroll(0.0, false));
+        assert!(!super::should_consume_horizontal_scroll(0.5, false));
+        assert!(super::should_consume_horizontal_scroll(12.0, false));
+        assert!(!super::should_consume_horizontal_scroll(12.0, true));
     }
 }

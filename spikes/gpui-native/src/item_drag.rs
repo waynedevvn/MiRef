@@ -2169,13 +2169,11 @@ fn submit_snapshot_into_studio(
         ));
     };
 
-    let target_zoom = target_studio.core.camera().zoom;
+    let target_cam = target_studio.core.shown_camera();
+    let target_zoom = target_cam.zoom;
     let viewport = viewport_override
         .unwrap_or_else(|| effective_target_viewport(&target_studio.session, None));
-    let anchor = target_studio
-        .core
-        .camera()
-        .to_world([f64::from(client[0]), f64::from(client[1])]);
+    let anchor = target_cam.to_world([f64::from(client[0]), f64::from(client[1])]);
 
     let (library_arc, transfers_arc, library_root, root_generation) = {
         let router = cx.global::<ItemDragRouter>();
@@ -3412,7 +3410,7 @@ mod tests {
             cmd: false,
             ctrl: false,
             clicks: 1,
-            space: false,
+            space: false, held: None,
             pressure: None,
         };
         let moved = Pointer { at: [down_at[0] + 60., down_at[1] - 40.], ..down };
@@ -3971,9 +3969,11 @@ mod tests {
                     swatch: None,
                 },
                 children: Vec::new(),
+                anchor: None,
+                checked: None,
             });
         }
-        let tree = Node { id: "ctx:item".into(), widget: Widget::Menu, children };
+        let tree = Node { id: "ctx:item".into(), widget: Widget::Menu, children, anchor: None, checked: None };
         let window_size = [1280.0, 720.0];
         let min_top = theme::SPACE_12 + theme::TITLEBAR_H;
         let width = 220.0;

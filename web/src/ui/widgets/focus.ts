@@ -14,6 +14,12 @@ export const UI_KEYS: ReadonlySet<string> = new Set([
   'ArrowRight',
 ]);
 
+/** F3 and Shift+Mod+P toggle the command palette: forwarded from any panel input so the browser keeps Find/Print out. */
+export function isPaletteToggle(event: KeyboardEvent): boolean {
+  if (event.key === 'F3') return !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+  return event.shiftKey && !event.altKey && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'p';
+}
+
 /** Panel whose buttons must not take focus from the text-edit `<textarea>` (plan review, finding 12). */
 const KEEP_FOCUS_PANEL = '[data-panel="selection"]';
 
@@ -69,7 +75,7 @@ export function forwardUiKey(
   text: string,
   allowedKeys: ReadonlySet<string> | null = UI_KEYS,
 ): boolean {
-  if (!uiKey || event.isComposing || (allowedKeys && !allowedKeys.has(event.key))) return false;
+  if (!uiKey || event.isComposing || (allowedKeys && !allowedKeys.has(event.key) && !isPaletteToggle(event))) return false;
   const handled = uiKey(panel, id, event.key, event.code, eventMods(event), text);
   if (handled) event.preventDefault();
   return handled;

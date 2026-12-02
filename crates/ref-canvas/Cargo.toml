@@ -11,6 +11,8 @@ ref-editor = { path = "../ref-editor" }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 ref-text = { path = "../ref-text" }
+# Header probe plus bounded SVG rasterization (resvg) shared with export.
+ref-pur = { path = "../ref-pur" }
 lyon_tessellation = "1"
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
@@ -27,6 +29,7 @@ objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
 objc2-core-text = "0.3"
 objc2-image-io = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "qoi"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
@@ -34,6 +37,7 @@ raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "qoi", "ico", "hdr", "tga", "pnm"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",

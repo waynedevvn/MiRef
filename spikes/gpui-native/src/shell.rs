@@ -33,10 +33,10 @@ const LAYERS_W: f32 = 282.;
 const COMMENTS_W: f32 = 318.;
 /// `.item-comments-panel` width.
 const ITEM_COMMENTS_W: f32 = 318.;
-/// Top inset for docked side panels (`top: 56px` in `17-properties`, `21-comments`, `22-layers`).
-const SIDE_TOP: f32 = 56.;
-/// Bottom inset for docked side panels (`bottom: 62px` in `17-properties`, `21-comments`, `22-layers`).
-const SIDE_BOTTOM: f32 = 62.;
+/// Top inset for docked side panels: flush to the window edge (canvas-first), below the tab strip while shown.
+const SIDE_TOP: f32 = 0.;
+/// Bottom inset for docked side panels: flush to the window edge.
+const SIDE_BOTTOM: f32 = 0.;
 /// Width of the inline table row/column action menu (`.row-menu` in `20-table.html`).
 const TABLE_MENU_W: f32 = 198.;
 
@@ -116,6 +116,13 @@ pub(crate) struct MinimapDrag {
 pub struct ShellUi {
     /// Screen position where the right mouse button was pressed, if currently down.
     pub(super) right_down: Option<[f32; 2]>,
+    /// macOS: `(screen mouse, window origin)` at the start of a Right-MB window move. AppKit's window drag only
+    /// follows the left button, so the shell moves the frame itself by the screen mouse delta.
+    pub(super) right_move_grab: Option<([f32; 2], [f32; 4])>,
+    /// True while a maximized Right-MB drag is panning the canvas instead of moving the window.
+    pub(super) right_drag_pan: bool,
+    /// True while a locked-window Left-MB drag is panning the canvas.
+    pub(super) locked_left_pan: bool,
     /// Slider currently being dragged window-wide so cursor drift keeps tracking until mouse-up.
     pub(crate) dragging_slider: Option<SliderDrag>,
     /// Floating bar being moved by its grip.
@@ -173,12 +180,15 @@ fn menu_surface(id: &'static str, width: f32) -> Stateful<Div> {
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
 }
 
-fn submenu_offset(dropdown: &ref_core::ui::Node) -> f32 {
+/// Height of the rows above the trigger: the `anchor` row when given, else the selected `>` row.
+fn submenu_offset(dropdown: &ref_core::ui::Node, anchor: Option<&str>) -> f32 {
     let mut y = 0.;
     for child in &dropdown.children {
-        if let ref_core::ui::Widget::Button { selected: true, shortcut: Some(sc), .. } = &child.widget
-            && sc == ">"
-        {
+        let is_trigger = match anchor {
+            Some(id) => child.id == id,
+            None => matches!(&child.widget, ref_core::ui::Widget::Button { selected: true, shortcut: Some(sc), .. } if sc == ">"),
+        };
+        if is_trigger {
             break;
         }
         y += match child.widget {
@@ -189,15 +199,43 @@ fn submenu_offset(dropdown: &ref_core::ui::Node) -> f32 {
     y
 }
 
+/// Estimated width of the flat top-actions group (icon buttons, dividers, Share, avatars).
+fn strip_actions_width(right: &UiNode) -> f32 {
+    let gap = theme::SPACE_3;
+    let mut w = 0.0;
+    for (i, c) in right.children.iter().enumerate() {
+        w += match &c.widget {
+            Widget::Divider => theme::SPACE_6,
+            Widget::ActionButton { .. } => 76.0,
+            Widget::AvatarStack { members } => 22.0 * members.len().min(4) as f32 + 8.0,
+            _ => theme::CTL_H,
+        };
+        if i > 0 {
+            w += gap;
+        }
+    }
+    w + theme::SPACE_8
+}
+
+/// Left edge and top of a context submenu: right of the primary menu, flipped to its left when the
+/// window has no room; top aligned with the trigger row (vertical clamping happens in the layout).
+fn submenu_origin(primary_left: f32, row_top: f32, width: f32, window_w: f32, min_top: f32) -> (f32, f32) {
+    let right = primary_left + width + theme::SPACE_6;
+    let left = if right + width + theme::SPACE_8 > window_w {
+        (primary_left - width - theme::SPACE_6).max(theme::SPACE_8)
+    } else {
+        right
+    };
+    (left, row_top.max(min_top))
+}
+
 fn panel_surface(id: &'static str, width: f32) -> Stateful<Div> {
     div()
         .id(id)
         .w(px(width))
-        .rounded(px(theme::R_MD))
         .bg(col(theme::ISLAND_SOLID_FLOAT))
         .border_1()
         .border_color(col(theme::LINE_STRONG))
-        .shadow(ui_view::shadows_with_spec(&theme::SHADOW_POPOVER))
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -276,6 +314,15 @@ impl Studio {
         }
     }
 
+    /// The top-bar actions as a flat group for the tab strip row, with an estimated width.
+    pub(crate) fn strip_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<(AnyElement, f32)> {
+        let topbar = self.core.panel(Panel::TopBar)?;
+        let right = topbar.children.iter().find(|n| n.id == "topbar:right")?;
+        let width = strip_actions_width(right);
+        let el = ui_view::render(self, right, Panel::TopBar, window, cx);
+        Some((el, width))
+    }
+
     /// Render the floating board islands, side/inline panels, mode HUDs and open menus.
     pub(super) fn shell(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.bare {
@@ -283,12 +330,19 @@ impl Studio {
         }
         let working = self.core.working();
         let receded = self.core.chrome_receded();
+        let (top_shown, bottom_shown) = (self.titlebar_revealed(), self.bottom_revealed());
+        // Edge chrome fades 150 ms in and out; fully hidden it is not mounted at all.
+        let (top_alpha, bottom_alpha) = (self.top_alpha(), self.bottom_alpha());
+        if self.edge_fading() {
+            window.request_animation_frame();
+        }
         let mut out = Vec::new();
 
-        // Top window-drag hit strip between the top-left and top-right islands (hidden in overlay mode).
+        // Top window-drag hit strip between the top-left and top-right islands (hidden in overlay mode
+        // or while the window is locked in place).
         // On Windows, `WindowControlArea::Drag` returns `HTCAPTION` from `WM_NCHITTEST` so native
         // Aero Snap, dragging, and double-click maximize work without consuming `WM_NCLBUTTONDBLCLK`.
-        if !self.core.modes().overlay {
+        if top_shown && !self.core.modes().overlay && !self.core.modes().window_locked {
             let drag_strip = div()
                 .id("win-drag-strip")
                 .absolute()
@@ -297,7 +351,7 @@ impl Studio {
                 .right_0()
                 .h(px(theme::TITLEBAR_H));
             let drag_strip = if self.core.platform().is_windows() {
-                drag_strip.occlude().window_control_area(WindowControlArea::Drag)
+                drag_strip.block_mouse_except_scroll().window_control_area(WindowControlArea::Drag)
             } else {
                 drag_strip.on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
@@ -325,40 +379,44 @@ impl Studio {
         // Top-Left & Top-Right floating islands (.ui3-tl, .ui3-tr). They sit below the desktop tab
         // strip when it is shown, so tabs and islands never compete for the titlebar row.
         let strip_top = tab_strip::offset(self);
-        let topbar = self.core.panel(Panel::TopBar);
+        let topbar = self.core.panel(Panel::TopBar).filter(|_| top_shown);
         if let Some(topbar) = &topbar {
-            if let Some(left) = topbar.children.first() {
+            if let Some(left) = topbar.children.iter().find(|n| n.id == "topbar:left") {
                 let el = ui_view::render(self, left, Panel::TopBar, window, cx);
                 out.push(
                     div()
                         .absolute()
                         .top(px(strip_top + theme::SPACE_12))
                         .left(px(theme::SPACE_14))
+                        .when(top_alpha < 1., |d| d.opacity(top_alpha))
                         .when(receded, |d| d.opacity(theme::RECEDED_OPACITY))
                         .child(el)
                         .into_any_element(),
                 );
             }
             let right_inset = theme::SPACE_14 + self.core.win_caption_clear_w();
-            if let Some(right) = topbar.children.get(1) {
+            // With the tab strip the right-hand actions are drawn inside the strip row (`WindowHost`).
+            if let Some(right) = topbar.children.iter().find(|n| n.id == "topbar:right").filter(|_| !tab_strip::visible(self)) {
                 let el = ui_view::render(self, right, Panel::TopBar, window, cx);
                 out.push(
                     div()
                         .absolute()
                         .top(px(strip_top + theme::SPACE_12))
                         .right(px(right_inset))
+                        .when(top_alpha < 1., |d| d.opacity(top_alpha))
                         .when(receded, |d| d.opacity(theme::RECEDED_OPACITY))
                         .child(el)
                         .into_any_element(),
                 );
             }
-            if let Some(following) = topbar.children.get(2) {
+            if let Some(following) = topbar.children.iter().find(|n| n.id == "topbar:following") {
                 let el = ui_view::render(self, following, Panel::TopBar, window, cx);
                 out.push(
                     div()
                         .absolute()
                         .top(px(strip_top + theme::FOLLOW_PILL_TOP))
                         .right(px(right_inset))
+                        .when(top_alpha < 1., |d| d.opacity(top_alpha))
                         .when(receded, |d| d.opacity(theme::RECEDED_OPACITY))
                         .child(el)
                         .into_any_element(),
@@ -367,13 +425,14 @@ impl Studio {
         }
 
         // Bottom-Left floating page bar island (.ui3-bl).
-        if let Some(pages) = self.core.panel(Panel::Pages) {
+        if let Some(pages) = self.core.panel(Panel::Pages).filter(|_| bottom_shown) {
             let el = ui_view::render(self, &pages, Panel::Pages, window, cx);
             out.push(
                 div()
                     .absolute()
                     .bottom(px(theme::SPACE_14))
                     .left(px(theme::SPACE_14))
+                    .when(bottom_alpha < 1., |d| d.opacity(bottom_alpha))
                     .when(receded, |d| d.opacity(theme::RECEDED_OPACITY))
                     .child(el)
                     .into_any_element(),
@@ -381,12 +440,13 @@ impl Studio {
         }
 
         // Bottom-Center 16-tool floating dock (.ui3-bc).
-        if let Some(dock) = self.core.panel(Panel::Dock) {
+        if let Some(dock) = self.core.panel(Panel::Dock).filter(|_| bottom_shown) {
             let el = ui_view::render_anchored(self, &dock, Panel::Dock, Anchor::BottomLeft, window, cx);
             out.push(
                 div()
                     .absolute()
                     .bottom(px(theme::SPACE_14))
+                    .when(bottom_alpha < 1., |d| d.opacity(bottom_alpha))
                     .left_0()
                     .right_0()
                     .flex()
@@ -402,7 +462,7 @@ impl Studio {
         // Bottom-Right camera controls floating island (.ui3-br), quiet Snap to grid pill, and minimap.
         // On narrow windows it sits above the dock instead of beside it.
         let camera_bottom = if f32::from(window.viewport_size().width) < theme::DOCK_SHARED_ROW_MIN_W
-            && self.core.panel(Panel::Dock).is_some()
+            && self.core.panel(Panel::Dock).is_some() && bottom_shown
         {
             theme::SPACE_14 + theme::DOCK_ISLAND_H + theme::SPACE_8
         } else {
@@ -425,6 +485,7 @@ impl Studio {
         let minimap_el = self
             .core
             .panel(Panel::Minimap)
+            .filter(|_| bottom_shown)
             .map(|m| ui_view::render(self, &m, Panel::Minimap, window, cx));
         let (stacked_minimap, offset_minimap) = match (minimap_el, right_panel_w) {
             (Some(el), Some(w)) => (None, Some((el, w))),
@@ -442,7 +503,7 @@ impl Studio {
                     .into_any_element(),
             );
         }
-        if let Some(camera) = self.core.panel(Panel::Camera) {
+        if let Some(camera) = self.core.panel(Panel::Camera).filter(|_| bottom_shown) {
             let mut stack = div()
                 .absolute()
                 .bottom(px(camera_bottom))
@@ -450,6 +511,7 @@ impl Studio {
                 .flex()
                 .flex_col()
                 .items_end()
+                .when(bottom_alpha < 1., |d| d.opacity(bottom_alpha))
                 .gap(px(theme::SPACE_6));
             if let Some(el) = stacked_minimap {
                 stack = stack.child(div().when(receded, |d| d.opacity(theme::RECEDED_OPACITY)).child(el));
@@ -501,6 +563,48 @@ impl Studio {
         // Overlay HUD and Focus mode exit hint (12-focus-mode.html, 13-overlay-mode.html).
         if let Some(overlay) = self.core.panel(Panel::Overlay) {
             out.push(self.render_overlay_panel(&overlay, window, cx));
+        }
+
+        // Standalone click-through ("Transparent to mouse", ⌘T) interactive escape pill.
+        if self.core.modes().transparent_to_mouse && !self.core.modes().overlay {
+            let pill = div()
+                .id("transparent-to-mouse-pill")
+                .h(px(theme::CTL_SM))
+                .px(px(theme::SPACE_10))
+                .rounded(px(theme::R_PILL))
+                .bg(col(theme::ISLAND_SOLID_FLOAT))
+                .border_1()
+                .border_color(col(theme::LINE_STRONG))
+                .shadow(ui_view::shadows_with_spec(&theme::SHADOW_POPOVER))
+                .flex()
+                .items_center()
+                .gap(px(theme::SPACE_6))
+                .cursor_pointer()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.dispatch_event(crate::window_host::click_through_off(), window, cx);
+                }))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_SM))
+                        .text_color(col(theme::INK))
+                        .child(ref_core::i18n::tr("Click-through").into_owned()),
+                )
+                .child(svg().path("close.svg").size(px(theme::ICO_SM)).text_color(col(theme::MUTED)))
+                .into_any_element();
+            let tracked = self.track_interactive_rect(pill);
+            out.push(
+                div()
+                    .absolute()
+                    .top(px(strip_top + theme::SPACE_12))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(tracked)
+                    .into_any_element(),
+            );
         }
 
         // Slideshow navigation, exit and status HUD (14-slideshow.html).
@@ -566,7 +670,7 @@ impl Studio {
     }
 
     fn track_interactive_rect(&self, el: AnyElement) -> AnyElement {
-        if !self.core.modes().click_through {
+        if !self.core.modes().effective_click_through() {
             return el;
         }
         let rects = self.shell_ui.overlay_rects.clone();
@@ -659,7 +763,7 @@ impl Studio {
                     .border_1()
                     .border_color(col(theme::ISLAND_QUIET_LINE))
                     .shadow(ui_view::shadows_with_spec(&theme::SHADOW_ISLAND))
-                    .occlude()
+                    .block_mouse_except_scroll()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(el)
                     .into_any_element(),
@@ -848,7 +952,7 @@ impl Studio {
             .child(panel_close_button("layers-close", Panel::Layers, "layers:close", cx));
         panel_surface("layers-panel", LAYERS_W)
             .absolute()
-            .left(px(theme::SPACE_14))
+            .left_0()
             .top(px(side_top))
             .bottom(px(SIDE_BOTTOM))
             .child(head)
@@ -921,7 +1025,7 @@ impl Studio {
         panel_surface("properties-panel", width)
             .absolute()
             .top(px(side_top))
-            .right(px(theme::SPACE_14))
+            .right_0()
             .when(!multi && !text, |d| d.bottom(px(SIDE_BOTTOM)))
             .when(multi || text, |d| d.max_h(px(max_h)))
             .child(head)
@@ -1031,7 +1135,7 @@ impl Studio {
         panel_surface("comments-panel", COMMENTS_W)
             .absolute()
             .top(px(side_top))
-            .right(px(theme::SPACE_14))
+            .right_0()
             .bottom(px(SIDE_BOTTOM))
             .px(px(theme::SPACE_14))
             .py(px(theme::SPACE_12))
@@ -1065,7 +1169,7 @@ impl Studio {
         let Some(table) = item.table.as_ref() else {
             return Vec::new();
         };
-        let cam = self.core.camera();
+        let cam = self.core.shown_camera();
         // Align to the table's unrotated screen box (exact match when unrotated; centered on rotated tables
         // since GPUI inputs do not support arbitrary DOM rotation, while the canvas table hides underneath).
         let rect = cam
@@ -1326,7 +1430,7 @@ impl Studio {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .occlude()
+            .block_mouse_except_scroll()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .children(titlebar_el)
@@ -1437,7 +1541,7 @@ impl Studio {
                 raw_x
             };
             let est_h = (submenu.children.len() as f32) * theme::CTL_SM + theme::SPACE_14;
-            let raw_y = drop_y + submenu_offset(dropdown);
+            let raw_y = drop_y + submenu_offset(dropdown, None);
             let sub_y = raw_y.min((self.size[1] - est_h - theme::SPACE_14).max(drop_y));
             let content = ui_view::render(self, submenu, Panel::MainMenu, window, cx);
             elements.push(
@@ -1454,10 +1558,18 @@ impl Studio {
 
     fn render_context_menu(
         &mut self,
-        tree: &ref_core::ui::Node,
+        full: &ref_core::ui::Node,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        // A trailing `ctx:submenu` child is the open submenu: painted beside the primary menu.
+        let mut primary = full.clone();
+        let take_col = |primary: &mut ref_core::ui::Node, id: &str| {
+            primary.children.iter().position(|c| c.id == id).map(|i| primary.children.remove(i))
+        };
+        let submenu = take_col(&mut primary, "ctx:submenu");
+        let submenu2 = take_col(&mut primary, context::SUBMENU2);
+        let tree = &primary;
         let Some(([x, y], is_item)) = context::position(&self.core) else {
             return Vec::new();
         };
@@ -1477,15 +1589,61 @@ impl Studio {
             extra_targets,
         );
         let content = ui_view::render(self, tree, Panel::ContextMenu, window, cx);
-        vec![
+        // `anchored` measures the real menu and snaps it inside the window (estimates can be short).
+        let snap = |left: f32, top: f32, surface: Stateful<Div>| {
+            anchored()
+                .position(point(px(left), px(top)))
+                .anchor(Anchor::TopLeft)
+                .snap_to_window_with_margin(Edges {
+                    top: px(min_top),
+                    right: px(theme::SPACE_8),
+                    bottom: px(theme::SPACE_8),
+                    left: px(theme::SPACE_8),
+                })
+                .child(surface)
+                .into_any_element()
+        };
+        let mut out = vec![
             menu_dismiss_backdrop("context-menu-backdrop", cx),
-            menu_surface("context-menu", width)
-                .absolute()
-                .left(px(layout.left))
-                .top(px(layout.top))
-                .max_h(px(layout.max_h))
-                .child(content)
-                .into_any_element(),
-        ]
+            snap(
+                layout.left,
+                layout.top,
+                menu_surface("context-menu", width).max_h(px(layout.max_h)).child(content),
+            ),
+        ];
+        // Each open level is its own column beside the previous one, top aligned with its trigger row.
+        let mut parent: (&ref_core::ui::Node, f32, f32) = (tree, layout.left, layout.top);
+        let submenu_levels = [("context-submenu", submenu.as_ref()), ("context-submenu-2", submenu2.as_ref())];
+        for (surface_id, col) in submenu_levels {
+            let Some(sub) = col else { break };
+            let (parent_node, parent_left, parent_top) = parent;
+            let row_top = parent_top + theme::SPACE_5 + theme::BORDER_W + submenu_offset(parent_node, sub.anchor.as_deref());
+            let (sub_left, sub_top) = submenu_origin(parent_left, row_top, width, self.size[0], min_top);
+            let sub_layout =
+                crate::item_drag::context_menu_layout([sub_left, sub_top], self.size, min_top, width, sub, 0);
+            let content = ui_view::render(self, sub, Panel::ContextMenu, window, cx);
+            out.push(snap(
+                sub_left,
+                sub_layout.top,
+                menu_surface(surface_id, width).max_h(px(sub_layout.max_h)).child(content),
+            ));
+            parent = (sub, sub_left, sub_layout.top);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod strip_actions_tests {
+    use super::{strip_actions_width, UiNode, Widget};
+
+    #[test]
+    fn strip_actions_are_found_by_id_when_the_left_island_is_absent() {
+        // Canvas-first boards without a title have no `topbar:left`: right is the first child.
+        let right = UiNode::with("topbar:right", Widget::Divider, vec![UiNode::leaf("topbar:sep", Widget::Divider)]);
+        let topbar = UiNode::with("topbar", Widget::Divider, vec![right]);
+        assert!(topbar.children.iter().find(|n| n.id == "topbar:left").is_none());
+        let found = topbar.children.iter().find(|n| n.id == "topbar:right").unwrap();
+        assert!(strip_actions_width(found) > 0.0);
     }
 }

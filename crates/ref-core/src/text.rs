@@ -405,18 +405,8 @@ fn caret_layout_box(laid: &Laid, runs: &[TextRun], offset: usize, affinity: Affi
     let line = &laid.lines[line_idx];
     let local = offset.clamp(line.start, line.end) - line.start;
     let x = line.char_x.get(local).copied().unwrap_or(line.x);
-    let (y, h) = if line.spans.is_empty() {
-        (line.caret_y, line.caret_height)
-    } else {
-        let span_idx = if local < line.spans.len() {
-            line.spans[local]
-        } else {
-            line.spans[line.spans.len() - 1]
-        };
-        let style = style_of(&runs[span_idx]);
-        let ascent = ref_text::line_metrics(&style).ascent;
-        (line.baseline - ascent, style.size)
-    };
+    // The visual line box, exactly like the selection highlight, so the caret spans the line.
+    let (y, h) = (line.y, line.height);
     (line_idx, x, y, h)
 }
 
@@ -599,14 +589,15 @@ impl crate::Core {
                     self.text_state.drag = None;
                     return None;
                 }
-                let world = self.camera.to_world(pointer.at);
+                let cam = self.shown_camera();
+                let world = cam.to_world(pointer.at);
                 if !crate::select::point_in_item(&item, world) {
                     self.text_state.drag = None;
                     return None;
                 }
                 let total = item.text.chars().count();
                 self.sync_text_state(total);
-                let (idx, affinity) = index_and_affinity_at(&item, pointer.at, &self.camera);
+                let (idx, affinity) = index_and_affinity_at(&item, pointer.at, &cam);
                 self.text_state.preferred_x = None;
                 match pointer.clicks {
                     c if c >= 3 => {
@@ -659,7 +650,8 @@ impl crate::Core {
             }
             crate::PointerPhase::Move => {
                 let mode = self.text_state.drag?;
-                let (idx, affinity) = index_and_affinity_at(&item, pointer.at, &self.camera);
+                let cam = self.shown_camera();
+                let (idx, affinity) = index_and_affinity_at(&item, pointer.at, &cam);
                 self.text_state.preferred_x = None;
                 match mode {
                     DragMode::Char { anchor } => {
@@ -947,17 +939,53 @@ impl crate::Core {
         self.camera.y += dy;
         vec![crate::Effect::View]
     }
-    /// `Cmd`/`Ctrl`+`B`, `I`, `U` while editing toggle bold, italic and underline on the selected characters
-    /// (the whole item when nothing is selected), like the toolbar buttons.
+    /// Editing chords that style the selected characters (the whole item when nothing is selected), like the
+    /// toolbar buttons:
+    ///
+    /// - `Cmd`/`Ctrl`+`B`, `I`, `U` toggle bold, italic and underline;
+    /// - `Alt`+`Shift`+`S` toggles strikethrough;
+    /// - `Shift`+`Cmd`/`Ctrl`+`L`/`E`/`R`/`J` set left, centre, right and justified paragraph alignment;
+    /// - `Cmd`/`Ctrl`+`K` inserts a link. MiRef text runs carry no link yet, so the link selected inside the
+    ///   note becomes the item's source link (opened by Selection ▸ Open source, `Shift+Cmd+O`).
     pub(crate) fn style_key(&mut self, chord: &crate::keys::Chord) -> Vec<crate::Effect> {
         use crate::edit::{summarize_range, Edit};
         let primary = match self.platform { crate::Platform::Mac => chord.cmd && !chord.ctrl, _ => chord.ctrl && !chord.cmd };
-        if !primary || chord.alt || chord.shift || self.selection.len() != 1 { return Vec::new() }
-        let Some(item) = self.board.as_ref().and_then(|b| b.get(&self.selection[0])).filter(|i| !i.locked && matches!(i.kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse)) else { return Vec::new() };
-        let s = summarize_range(item, self.text_range.clone());
-        let change = match chord.key.as_str() { "b" => Edit::Bold(!s.bold), "i" => Edit::Italic(!s.italic), "u" => Edit::Underline(!s.underline), _ => return Vec::new() };
+        if self.selection.len() != 1 { return Vec::new() }
+        let Some(item) = self.board.as_ref().and_then(|b| b.get(&self.selection[0])).filter(|i| !i.locked && matches!(i.kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse)).cloned() else { return Vec::new() };
+        if primary && !chord.alt && !chord.shift && chord.key == "k" {
+            return self.link_key(&item);
+        }
+        let s = summarize_range(&item, self.text_range.clone());
+        let change = if primary && !chord.alt && !chord.shift {
+            match chord.key.as_str() {
+                "b" => Edit::Bold(!s.bold),
+                "i" => Edit::Italic(!s.italic),
+                "u" => Edit::Underline(!s.underline),
+                _ => return Vec::new(),
+            }
+        } else if chord.alt && chord.shift && !primary && chord.key == "s" {
+            Edit::Strike(!s.strike)
+        } else if chord.shift && primary && !chord.alt && matches!(chord.key.as_str(), "l" | "e" | "r" | "j") {
+            Edit::Align(match chord.key.as_str() { "l" => 0, "e" => 1, "r" => 2, _ => 3 })
+        } else {
+            return Vec::new()
+        };
         let ids = vec![item.id.clone()];
         self.dispatch(crate::Event::Edit(ids, change), &Default::default())
+    }
+
+    /// `Cmd`/`Ctrl`+`K` inside a note: the selected text must be an `http(s)` link, which becomes the note's
+    /// source link (inserted as one undo step through [`crate::edit::Edit::Link`]).
+    fn link_key(&mut self, item: &Item) -> Vec<crate::Effect> {
+        let Some(range) = self.text_range.clone().filter(|range| !range.is_empty()) else {
+            return vec![crate::Effect::Notice(crate::i18n::tr("Select a link in the note to insert it.").into_owned())];
+        };
+        let text: String = item.text.chars().skip(range.start).take(range.len()).collect();
+        let url = match crate::media::validate_http_url(text.trim()) {
+            Ok(url) => url,
+            Err(error) => return vec![crate::Effect::Error(error)],
+        };
+        self.dispatch(crate::Event::Edit(vec![item.id.clone()], crate::edit::Edit::Link(Some(url))), &Default::default())
     }
     /// Current text selection in Unicode character offsets.
     pub fn text_selection(&self) -> Option<std::ops::Range<usize>> { self.text_range.clone() }
@@ -1009,15 +1037,162 @@ impl crate::Core {
                     if next == line.end - line.start && selects_newline {
                         x1 += runs[span_idx].size * 0.35;
                     }
-                    let style = style_of(&runs[span_idx]);
-                    let y = line.baseline - ref_text::line_metrics(&style).ascent;
-                    out.push((place(x0, y, x1 - x0, style.size), false));
+                    out.push((place(x0, line.y, x1 - x0, line.height), false));
                     cur = next;
                 }
             } else if selects_newline {
-                out.push((place(line.x, line.caret_y, line.caret_height * 0.35, line.caret_height), false));
+                let end_x = line.char_x.last().copied().unwrap_or(line.x);
+                let end_w = line.spans.last().map_or(line.height, |&s| runs[s].size) * 0.35;
+                out.push((place(end_x, line.y, end_w, line.height), false));
             }
         }
         out
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Store;
+    impl crate::Store for Store {
+        fn read(&self, _: &str) -> Option<Vec<u8>> { None }
+        fn write(&self, _: &str, _: &[u8]) -> std::io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn selection_uses_visual_lines_and_caret_follows_shaped_advance() {
+        for (size, width, zoom, scale) in [(36., 600., 1., 1.), (18., 100., 2., 1.5)] {
+            let mut item = crate::tool::place(crate::tool::Tool::Note, [100., 80.], 1., 0).unwrap();
+            item.text = "Add your thoughts\nmore thoughts".into();
+            item.font_size = size;
+            item.text_box = Some([width, 300.]);
+            item.text_scale = scale;
+            let (runs, laid) = laid_out(&item);
+            let camera = crate::camera::Camera { x: 0., y: 0., zoom, flip_x: false };
+            let mut core = crate::Core::new(Box::new(Store), 1);
+            core.set_camera(camera);
+            core.text_range = Some(4..item.text.chars().count());
+            let rects = core.text_selection_rects(&item);
+            assert_eq!(rects.len(), laid.lines.iter().filter(|line| line.end > 4).count());
+            for ((rect, _), line) in rects.iter().zip(laid.lines.iter().filter(|line| line.end > 4)) {
+                assert!((f64::from(rect[1]) - camera.to_screen([item.x, item.y + line.y * scale])[1]).abs() < 0.001);
+                assert!((f64::from(rect[3]) - line.height * scale * zoom).abs() < 0.001);
+            }
+            let end = "Add your thoughts".chars().count();
+            let (_, x, _, _) = caret_layout_box(&laid, &runs, end, Affinity::Upstream);
+            let piece = laid.pieces.iter().find(|p| p.line == line_for_offset(&laid, end, Affinity::Upstream) && p.end == end).unwrap();
+            assert!((x - (piece.x + ref_text::measure(&piece.text, &style_of(&runs[piece.span])))).abs() < 1e-6);
+            let caret = caret_screen_rect(&item, &camera, &laid, &runs, end, Affinity::Upstream);
+            let expected_x = camera.to_screen([item.x + x * scale, item.y])[0];
+            assert!((caret[0] + caret[2] / 2. - expected_x).abs() < 1e-6);
+            let line = &laid.lines[line_for_offset(&laid, end, Affinity::Upstream)];
+            let top = camera.to_screen([item.x, item.y + line.y * scale])[1];
+            assert!((caret[1] - top).abs() < 0.001, "caret top matches the line box");
+            assert!((caret[3] - line.height * scale * zoom).abs() < 0.001, "caret height matches the line box");
+        }
+    }
+
+    #[test]
+    fn newline_only_selection_sits_at_shaped_end_with_visual_line_height_on_mixed_size_line() {
+        let zoom = 1.75;
+        let scale = 1.5;
+        let mut item = crate::tool::place(crate::tool::Tool::Note, [100., 80.], 1., 0).unwrap();
+        item.text = "abc\ndef".into();
+        item.font_size = 16.;
+        item.text_box = Some([400., 200.]);
+        item.text_scale = scale;
+        let mut small = base_run(&item);
+        small.len = 2;
+        small.size = 14.;
+        let mut big = base_run(&item);
+        big.len = 2; // 'c' and '\n'
+        big.size = 40.;
+        let mut tail = base_run(&item);
+        tail.len = 3;
+        tail.size = 14.;
+        item.text_format = Some(TextFormat { runs: vec![small, big, tail], paras: Vec::new(), padding: [12., 12.] });
+        let (_runs, laid) = laid_out(&item);
+        let line0 = &laid.lines[0];
+        let end_x = *line0.char_x.last().unwrap();
+        assert!(end_x > line0.x + 10., "nonempty line end advance must sit past its start");
+
+        let camera = crate::camera::Camera { x: 25., y: -15., zoom, flip_x: false };
+        let mut core = crate::Core::new(Box::new(Store), 1);
+        core.set_camera(camera);
+        // Select only the newline character at offset 3..4.
+        core.text_range = Some(3..4);
+        let rects = core.text_selection_rects(&item);
+        assert_eq!(rects.len(), 1);
+        let (rect, is_caret) = rects[0];
+        assert!(!is_caret);
+        let expected_left = camera.to_screen([item.x + end_x * scale, item.y + line0.y * scale])[0];
+        let expected_top = camera.to_screen([item.x + end_x * scale, item.y + line0.y * scale])[1];
+        let expected_h = line0.height * scale * zoom;
+        assert!((f64::from(rect[0]) - expected_left).abs() < 0.01, "rect.x {} != end {}", rect[0], expected_left);
+        assert!((f64::from(rect[1]) - expected_top).abs() < 0.01, "rect.y {} != top {}", rect[1], expected_top);
+        assert!((f64::from(rect[3]) - expected_h).abs() < 0.01, "rect.h {} != line.h {}", rect[3], expected_h);
+    }
+    /// A core with one note in an edit session, on a Mac (Cmd is the primary modifier).
+    fn note_session(text: &str) -> (crate::Core, crate::action::State) {
+        let mut core = crate::Core::new(Box::new(Store), 1);
+        core.set_platform(crate::Platform::Mac);
+        let mut note = crate::tool::place(crate::tool::Tool::Note, [0., 0.], 1., 0).unwrap();
+        note.id = "n1".into();
+        note.text = text.into();
+        let board = crate::doc::Board::from_items("Board", vec![note], 1).unwrap();
+        core.dispatch(crate::Event::Open(board), &Default::default());
+        core.selection = vec!["n1".into()];
+        let editing = core.ui_state(false, true);
+        core.dispatch(crate::Event::TextStart, &editing);
+        (core, editing)
+    }
+
+    fn chord(key: &str, cmd: bool, alt: bool, shift: bool) -> crate::keys::Chord {
+        crate::keys::Chord { key: key.into(), cmd, ctrl: false, alt, shift }
+    }
+
+    #[test]
+    fn strikethrough_and_alignment_chords_style_the_note() {
+        let (mut core, editing) = note_session("Hello\nworld");
+        core.dispatch(crate::Event::TextKey(chord("s", false, true, true)), &editing);
+        let runs = core.board().unwrap().get("n1").unwrap().text_format.clone().unwrap().runs;
+        assert!(runs.iter().all(|run| run.strike), "{runs:?}");
+        for (key, align) in [("l", 0), ("e", 1), ("r", 2), ("j", 3)] {
+            core.dispatch(crate::Event::TextKey(chord(key, true, false, true)), &editing);
+            let paras = core.board().unwrap().get("n1").unwrap().text_format.clone().unwrap().paras;
+            assert!(paras.iter().all(|para| para.align == align), "{key} -> {paras:?}");
+        }
+        // A plain letter or a lone primary chord is not a style chord.
+        assert!(core.dispatch(crate::Event::TextKey(chord("s", false, false, false)), &editing).is_empty());
+        assert!(core.dispatch(crate::Event::TextKey(chord("l", true, false, false)), &editing).is_empty());
+    }
+
+    #[test]
+    fn link_chord_attaches_the_selected_link_to_the_note() {
+        let (mut core, editing) = note_session("See https://example.com/ref for the source");
+        // Nothing selected: no link is attached and the user is told what to select.
+        core.text_range = Some(1..1);
+        let effects = core.dispatch(crate::Event::TextKey(chord("k", true, false, false)), &editing);
+        assert!(
+            matches!(effects.as_slice(), [crate::Effect::Notice(m)] if m == "Select a link in the note to insert it."),
+            "{effects:?}"
+        );
+        assert!(core.board().unwrap().get("n1").unwrap().url.is_none());
+        // Selected plain words are rejected by the URL check.
+        core.text_range = Some(4..7);
+        let effects = core.dispatch(crate::Event::TextKey(chord("k", true, false, false)), &editing);
+        assert!(
+            matches!(effects.as_slice(), [crate::Effect::Error(m)] if m == "Enter a valid http:// or https:// URL."),
+            "{effects:?}"
+        );
+        // A selected link becomes the note's source link.
+        let start = "See ".chars().count();
+        core.text_range = Some(start..start + "https://example.com/ref".chars().count());
+        let effects = core.dispatch(crate::Event::TextKey(chord("k", true, false, false)), &editing);
+        assert!(matches!(effects.as_slice(), [crate::Effect::Items { .. }]), "{effects:?}");
+        assert_eq!(core.board().unwrap().get("n1").unwrap().url.as_deref(), Some("https://example.com/ref"));
+    }
+
 }

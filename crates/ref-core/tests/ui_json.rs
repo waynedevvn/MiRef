@@ -39,7 +39,7 @@ fn every_widget() -> Vec<(&'static str, Widget)> {
         }),
         ("dragHandle", Widget::DragHandle { tooltip: "t".into() }),
         ("swatchButton", Widget::SwatchButton {
-            label: "l".into(), swatch: "#2458d3".into(), selected: true, disabled: false,
+            label: "l".into(), swatch: "#2458d3".into(), style: SwatchStyle::Fill, selected: true, disabled: false,
         }),
         ("toggle", Widget::Toggle { label: "t".into(), value: true, disabled: false }),
         ("field", Widget::Field {
@@ -49,7 +49,7 @@ fn every_widget() -> Vec<(&'static str, Widget)> {
             label: "l".into(), value: "v".into(), max_len: 9, disabled: false,
             role: TableCellRole::HeaderRow, status: Some(TableStatusTone::Approved),
         }),
-        ("stepper", Widget::Stepper { label: "l".into(), value: "1".into(), can_decrease: true, can_increase: false }),
+        ("stepper", Widget::Stepper { label: "l".into(), value: "1".into(), can_decrease: true, can_increase: false, options: Vec::new() }),
         ("segmented", Widget::Segmented { label: "l".into(), options: vec![choice()], value: "a".into(), show_label: false }),
         ("select", Widget::Select { label: "l".into(), options: vec![choice()], value: "a".into() }),
         ("colors", Widget::Colors {
@@ -147,10 +147,10 @@ fn every_widget_variant_serialises_with_a_fixed_tag() {
 #[test]
 fn fields_are_camel_case_and_enums_are_camel_case_strings() {
     let json = serde_json::to_value(Node::leaf("s", Widget::Stepper {
-        label: "l".into(), value: "1".into(), can_decrease: true, can_increase: false,
+        label: "l".into(), value: "1".into(), can_decrease: true, can_increase: false, options: Vec::new(),
     }))
     .unwrap();
-    assert_eq!(json["widget"], json!({"type": "stepper", "label": "l", "value": "1", "canDecrease": true, "canIncrease": false}));
+    assert_eq!(json["widget"], json!({"type": "stepper", "label": "l", "value": "1", "canDecrease": true, "canIncrease": false, "options": []}));
 
     let json = serde_json::to_value(Node::leaf("c", Widget::Colors {
         label: String::new(), swatches: Vec::new(), value: String::new(), clearable: false, hex_input: true,
@@ -176,6 +176,12 @@ fn fields_are_camel_case_and_enums_are_camel_case_strings() {
     let json = serde_json::to_value(Node::leaf("t", Widget::Popover { trigger: Box::new(Node::leaf("x", Widget::Menu)), open: false }))
         .unwrap();
     assert_eq!(json["widget"]["trigger"]["widget"]["type"], "menu");
+
+    let json = serde_json::to_value(Node::leaf("sw", Widget::SwatchButton {
+        label: "Text color".into(), swatch: "#2458d3".into(), style: SwatchStyle::Text, selected: false, disabled: false,
+    }))
+    .unwrap();
+    assert_eq!(json["widget"]["style"], "text");
 }
 
 #[test]
@@ -199,10 +205,10 @@ fn panel_names_are_fixed_and_round_trip() {
             Panel::MainMenu | Panel::Settings | Panel::Selection | Panel::Library | Panel::Versions | Panel::Share
             | Panel::Lan | Panel::Gallery | Panel::TopBar | Panel::Dock | Panel::Camera | Panel::Minimap
             | Panel::Pages | Panel::ContextMenu | Panel::Shortcuts | Panel::About | Panel::Toasts
-            | Panel::ImportMedia | Panel::ImportProgress | Panel::Properties | Panel::Layers | Panel::Comments
+            | Panel::ImportMedia | Panel::ImportProgress | Panel::ImportChoice | Panel::Properties | Panel::Layers | Panel::Comments
             | Panel::ItemComments | Panel::Table | Panel::Overlay | Panel::Slideshow | Panel::Player
-            | Panel::Empty => {}
+            | Panel::Empty | Panel::Palette => {}
         }
     }
-    assert_eq!(Panel::NAMES.len(), 28);
+    assert_eq!(Panel::NAMES.len(), 30);
 }

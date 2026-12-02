@@ -11,6 +11,8 @@ use crate::ui::{Node, Value, Widget};
 use crate::{Core, Effect, Event, library, media, sync, theme};
 use ref_editor::{Kind, Node as BoardNode};
 
+pub(crate) mod pureref;
+
 /// Top-level application menu categories in exact display order.
 pub const CATEGORIES: [(&str, &str); 6] = [
     ("file", tr_key("File")),
@@ -20,6 +22,11 @@ pub const CATEGORIES: [(&str, &str); 6] = [
     ("view", tr_key("View")),
     ("help", tr_key("Help")),
 ];
+
+/// The top-level menus for this profile: PureRef's menu-bar layout on the canvas-first desktop, else [`CATEGORIES`].
+fn categories(core: &Core) -> &'static [(&'static str, &'static str)] {
+    if core.canvas_first() { &pureref::CATEGORIES } else { &CATEGORIES }
+}
 
 /// A top-level menu in the native platform menu bar (e.g. macOS).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,8 +61,9 @@ pub enum PlatformMenuItem {
 /// from `File` and `Help` so the macOS shell can place them in the standard application menu.
 pub fn platform_menus(core: &Core, macos_layout: bool, editing_text: bool) -> Vec<PlatformMenu> {
     let state = core.ui_state(true, editing_text);
-    CATEGORIES
-        .into_iter()
+    categories(core)
+        .iter()
+        .copied()
         .filter(|(key, _)| category_visible(core, key))
         .filter_map(|(key, label)| {
             let rows = dropdown_rows(core, &state, key, None);
@@ -140,6 +148,20 @@ pub fn action_for_id(id: &str) -> Option<Action> {
         "menu:file:lan" => Action::LanSync,
         "menu:file:clean-media" => Action::CleanUnusedMedia,
         "menu:file:settings" => Action::OpenSettings,
+        "menu:file:most-recent" => Action::OpenMostRecent,
+        "menu:file:location" => Action::OpenSceneLocation,
+        "menu:file:rename" => Action::RenameBoard,
+        "menu:images:manage" => Action::ManageImages,
+        "menu:images:relink" => Action::RelinkMissingImages,
+        "menu:edit:copy-image" => Action::CopyAsImage,
+        "menu:edit:note" => Action::NewText,
+        "menu:mode:transparent" => Action::TransparentToMouse,
+        "menu:canvas:pack-optimize" => Action::PackAllAndOptimize,
+        "menu:window:maximize" => Action::Maximize,
+        "menu:window:minimize" => Action::Minimize,
+        "menu:window:resize" => Action::ResizeToSelection,
+        "menu:window:lock" => Action::LockWindow,
+        "menu:window:new" => Action::NewWindow,
         "menu:export:png" => Action::ExportPng,
         "menu:export:svg" => Action::ExportSvg,
         "menu:export:pur" => Action::ExportPur,
@@ -179,6 +201,7 @@ pub fn action_for_id(id: &str) -> Option<Action> {
         "menu:obj:edit" => Action::EditText,
         "menu:obj:group" => Action::Group,
         "menu:obj:ungroup" => Action::Ungroup,
+        "menu:obj:detach-ink" => Action::DetachInk,
         "menu:obj:lock" => Action::ToggleLock,
         "menu:obj:front" => Action::BringToFront,
         "menu:obj:forward" => Action::BringForward,
@@ -215,6 +238,8 @@ pub fn action_for_id(id: &str) -> Option<Action> {
         "menu:align:eq-width" | "menu:eq:width" => Action::Arrange(Layout::Width),
         "menu:align:eq-height" | "menu:eq:height" => Action::Arrange(Layout::Height),
         "menu:align:eq-area" | "menu:eq:area" => Action::Arrange(Layout::Area),
+        "menu:align:eq-scale" | "menu:eq:scale" => Action::Arrange(Layout::Scale),
+        "menu:align:eq-from-first" | "menu:eq:from-first" => Action::NormalizeFromFirst,
 
         "menu:img:raw" => Action::RawSize,
         "menu:img:ratio" => Action::ToggleRatio,
@@ -243,6 +268,7 @@ pub fn action_for_id(id: &str) -> Option<Action> {
         "menu:view:layers" => Action::ToggleLayers,
         "menu:view:comments" => Action::BoardComments,
         "menu:view:minimap" => Action::ToggleMinimap,
+        "menu:view:pin-toolbars" => Action::PinToolbars,
         "menu:view:focus" => Action::FocusMode,
         "menu:view:overlay" => Action::OverlayMode,
         "menu:view:slideshow" => Action::Slideshow,
@@ -251,6 +277,9 @@ pub fn action_for_id(id: &str) -> Option<Action> {
         "menu:view:gray" => Action::CanvasGrayscale,
         "menu:view:lock-canvas" => Action::LockCamera,
         "menu:view:top" => Action::AlwaysOnTop,
+        "menu:view:bottom" => Action::AlwaysOnBottom,
+        "menu:view:top-of" => Action::AlwaysOnTopOf,
+        "menu:view:palette" => Action::CommandPalette,
         "menu:view:optimize" => Action::ReleaseImageCache,
 
         "menu:help:shortcuts" => Action::OpenShortcuts,
@@ -262,10 +291,13 @@ pub fn action_for_id(id: &str) -> Option<Action> {
 
 /// Return the first visible top-level menu category for the current capabilities.
 pub(crate) fn first_category(core: &Core) -> Option<&'static str> {
-    CATEGORIES.iter().find(|(k, _)| category_visible(core, k)).map(|(k, _)| *k)
+    categories(core).iter().find(|(k, _)| category_visible(core, k)).map(|(k, _)| *k)
 }
 
 fn category_visible(core: &Core, cat: &str) -> bool {
+    if core.canvas_first() {
+        return pureref::category_visible(core, cat);
+    }
     match cat {
         "file" => true,
         "edit" => core.caps.edit,
@@ -282,6 +314,9 @@ fn category_visible(core: &Core, cat: &str) -> bool {
 }
 
 fn submenu_visible(core: &Core, cat: &str, sub: &str) -> bool {
+    if core.canvas_first() {
+        return pureref::sub_key(core, cat, sub).is_some();
+    }
     match (cat, sub) {
         ("file", "recent") | ("file", "templates") => core.caps.library,
         ("file", "export") => core.caps.export,
@@ -295,7 +330,7 @@ fn submenu_visible(core: &Core, cat: &str, sub: &str) -> bool {
 pub fn active_category(core: &Core) -> Option<&'static str> {
     let rest = core.popover.as_deref()?.strip_prefix("menu:")?;
     let cat = rest.split(':').next()?;
-    CATEGORIES.iter().find(|(k, _)| *k == cat && category_visible(core, k)).map(|(k, _)| *k)
+    categories(core).iter().find(|(k, _)| *k == cat && category_visible(core, k)).map(|(k, _)| *k)
 }
 
 /// Return the currently open submenu key and its trigger row index within the active dropdown.
@@ -306,6 +341,7 @@ pub fn active_submenu(core: &Core) -> Option<(&'static str, usize)> {
         return None;
     }
     let key = match (cat, sub) {
+        _ if core.canvas_first() => pureref::sub_key(core, cat, sub)?,
         ("file", "recent") => "recent",
         ("file", "templates") => "templates",
         ("file", "export") => "export",
@@ -328,6 +364,9 @@ pub fn active_submenu(core: &Core) -> Option<(&'static str, usize)> {
 }
 
 fn dropdown_rows(core: &Core, state: &action::State, cat: &str, active_sub: Option<&str>) -> Vec<Node> {
+    if core.canvas_first() {
+        return pureref::dropdown_rows(core, state, cat, active_sub);
+    }
     match cat {
         "file" => file_items(core, state, active_sub),
         "edit" => edit_items(core, state),
@@ -345,8 +384,9 @@ pub fn build(core: &Core) -> Option<Node> {
     let active_cat = active_category(core);
     let active_sub = active_submenu(core).map(|(sub, _)| sub);
 
-    let bar_buttons = CATEGORIES
-        .into_iter()
+    let bar_buttons = categories(core)
+        .iter()
+        .copied()
         .filter(|(key, _)| category_visible(core, key))
         .map(|(key, label)| {
             Node::leaf(
@@ -378,7 +418,7 @@ pub fn build(core: &Core) -> Option<Node> {
                 sub_rows.insert(0, item("menu:back", &tr("Back"), Some("chevron-left.svg"), None, false, false, false));
             }
             if !sub_rows.is_empty() {
-                children.push(Node::with("menu:submenu", Widget::Menu, sub_rows));
+                children.push(Node::with("menu:submenu", Widget::Menu, super::context::without_icons(sub_rows)));
             }
         }
     }
@@ -410,7 +450,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         return Vec::new();
     }
     if let Some(cat) = id.strip_prefix("menu:top:") {
-        if CATEGORIES.iter().any(|(k, _)| *k == cat) && category_visible(core, cat) {
+        if categories(core).iter().any(|(k, _)| *k == cat) && category_visible(core, cat) {
             if active_category(core) == Some(cat) {
                 core.popover = None;
             } else {
@@ -425,12 +465,24 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         if !submenu_visible(core, cat, sub_key) {
             return Vec::new();
         }
+        // Hover and click both open the submenu; clicking an open one never closes it.
         let target = format!("menu:{sub}");
         if core.popover.as_deref() == Some(target.as_str()) {
-            core.popover = Some(format!("menu:{cat}"));
-        } else {
-            core.popover = Some(target);
+            return Vec::new();
         }
+        core.popover = Some(target);
+        return vec![Effect::View];
+    }
+    // Hovering a plain dropdown row closes the open submenu (rows inside the submenu keep it).
+    if id.starts_with("menu:hover:") {
+        let (Some(cat), Some(_)) = (active_category(core), active_submenu(core)) else { return Vec::new() };
+        let in_submenu = build(core)
+            .and_then(|t| t.find("menu:submenu").and_then(|s| s.find(&id["menu:hover:".len()..]).map(|_| ())))
+            .is_some();
+        if in_submenu {
+            return Vec::new();
+        }
+        core.popover = Some(format!("menu:{cat}"));
         return vec![Effect::View];
     }
     if id == "menu:back" {
@@ -508,6 +560,19 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         "menu:filter:red" => core.dispatch(Event::Set("viewFilter".into(), settings::Value::Text("red".into())), &state),
         "menu:filter:green" => core.dispatch(Event::Set("viewFilter".into(), settings::Value::Text("green".into())), &state),
         "menu:filter:blue" => core.dispatch(Event::Set("viewFilter".into(), settings::Value::Text("blue".into())), &state),
+        "menu:grid:none" | "menu:grid:lines" | "menu:grid:dots" => {
+            let mode = id.trim_start_matches("menu:grid:");
+            core.dispatch(Event::Set("grid".into(), settings::Value::Text(mode.into())), &state)
+        }
+        // PureRef's Normalize reference is a radio pair: picking the current choice changes nothing.
+        "menu:eq:from-first" | "menu:eq:average" if core.canvas_first() => {
+            let from_first = crate::modes::setting(core, "normalizeFromFirst");
+            if from_first == (id == "menu:eq:from-first") {
+                Vec::new()
+            } else {
+                run_if(core, Action::NormalizeFromFirst, &state)
+            }
+        }
         "menu:view:snap" => {
             if !core.caps.allows(Action::SnapToGrid) {
                 Vec::new()
@@ -690,6 +755,10 @@ fn object_items(core: &Core, state: &action::State, active_sub: Option<&str>) ->
     let has_group = core.board.as_ref().is_some_and(|board| core.selection.iter()
         .filter_map(|id| board.get(id)).any(|item| item.group.is_some()));
     let no_ungroup = !action::enabled(Action::Ungroup, state) || !has_group;
+    let no_detach = !action::enabled(Action::DetachInk, state)
+        || core.editing_text
+        || crate::sync::read_only(core)
+        || !core.board.as_ref().is_some_and(|board| crate::attach::can_detach(board, &core.selection));
     let locked = state.locked;
     let lock_label = if locked { tr("Unlock") } else { tr("Lock") };
     let mut rows = vec![
@@ -703,6 +772,7 @@ fn object_items(core: &Core, state: &action::State, active_sub: Option<&str>) ->
         Node::leaf("menu:obj:sep-1", Widget::Divider),
         item("menu:obj:group", &tr("Group"), None, sc(core, Action::Group).as_deref(), false, no_group, false),
         item("menu:obj:ungroup", &tr("Ungroup"), None, sc(core, Action::Ungroup).as_deref(), false, no_ungroup, false),
+        item("menu:obj:detach-ink", &tr("Detach from image"), None, sc(core, Action::DetachInk).as_deref(), false, no_detach, false),
         item("menu:obj:lock", &lock_label, None, sc(core, Action::ToggleLock).as_deref(), false, empty, false),
         Node::leaf("menu:obj:sep-2", Widget::Divider),
         sub_item("menu:sub:object:arrange", &tr("Arrange & pack"), active_sub == Some("arrange"), false),
@@ -753,10 +823,13 @@ fn view_items(core: &Core, state: &action::State, active_sub: Option<&str>) -> V
     if caps.allows(Action::BoardComments) {
         rows.push(item("menu:view:comments", &tr("Board comments"), Some("comment.svg"), sc(core, Action::BoardComments).as_deref(), core.dialog == Some(crate::ui::Panel::Comments), false, false));
     }
-    rows.push(item("menu:view:minimap", &tr("Show minimap"), None, sc(core, Action::ToggleMinimap).as_deref(), crate::modes::setting(core, "minimap"), false, false));
-    rows.push(item("menu:view:focus", &tr("Focus mode"), None, sc(core, Action::FocusMode).as_deref(), core.modes.focus, false, false));
+    rows.push(check_item("menu:view:minimap", &tr("Show minimap"), sc(core, Action::ToggleMinimap).as_deref(), crate::modes::setting(core, "minimap"), false));
+    if caps.allows(Action::PinToolbars) {
+        rows.push(check_item("menu:view:pin-toolbars", &tr("Pin toolbars"), sc(core, Action::PinToolbars).as_deref(), crate::modes::setting(core, "pinToolbars"), false));
+    }
+    rows.push(check_item("menu:view:focus", &tr("Focus mode"), sc(core, Action::FocusMode).as_deref(), core.modes.focus, false));
     if caps.allows(Action::OverlayMode) {
-        rows.push(item("menu:view:overlay", &tr("Overlay mode (assets only)"), None, sc(core, Action::OverlayMode).as_deref(), core.modes.overlay, false, false));
+        rows.push(check_item("menu:view:overlay", &tr("Overlay mode (assets only)"), sc(core, Action::OverlayMode).as_deref(), core.modes.overlay, false));
     }
     rows.push(item("menu:view:slideshow", &tr("Slideshow"), None, sc(core, Action::Slideshow).as_deref(),
         core.modes.slideshow.is_some(), !state.has_items, false));
@@ -772,9 +845,50 @@ fn view_items(core: &Core, state: &action::State, active_sub: Option<&str>) -> V
     rows.push(item("menu:view:lock-canvas", &tr("Lock canvas camera"), None, sc(core, Action::LockCamera).as_deref(),
         crate::modes::camera_locked(core), false, false));
     if caps.allows(Action::AlwaysOnTop) {
-        rows.push(item("menu:view:top", &tr("Always on top"), None, sc(core, Action::AlwaysOnTop).as_deref(), core.modes.always_on_top, false, false));
+        rows.push(item(
+            "menu:view:top",
+            &tr("Always on top"),
+            None,
+            sc(core, Action::AlwaysOnTop).as_deref(),
+            core.modes.level == crate::modes::WindowLevel::Top,
+            false,
+            false,
+        ));
+    }
+    if caps.allows(Action::AlwaysOnBottom) {
+        rows.push(item(
+            "menu:view:bottom",
+            &tr("Always on bottom"),
+            None,
+            sc(core, Action::AlwaysOnBottom).as_deref(),
+            core.modes.level == crate::modes::WindowLevel::Bottom,
+            false,
+            false,
+        ));
+    }
+    if caps.allows(Action::AlwaysOnTopOf) {
+        rows.push(item(
+            "menu:view:top-of",
+            &tr("Always on top of…"),
+            None,
+            sc(core, Action::AlwaysOnTopOf).as_deref(),
+            matches!(core.modes.level, crate::modes::WindowLevel::AboveApp(_)),
+            false,
+            false,
+        ));
     }
     rows.push(Node::leaf("menu:view:sep-3", Widget::Divider));
+    if caps.allows(Action::CommandPalette) {
+        rows.push(item(
+            "menu:view:palette",
+            &tr("Command palette"),
+            None,
+            sc(core, Action::CommandPalette).as_deref(),
+            core.dialog == Some(crate::ui::Panel::Palette),
+            false,
+            false,
+        ));
+    }
     rows.push(item("menu:view:optimize", &tr("Release image cache"), None, sc(core, Action::ReleaseImageCache).as_deref(), false, false, false));
     trim_dividers(rows)
 }
@@ -794,6 +908,9 @@ fn help_items(core: &Core) -> Vec<Node> {
 }
 
 fn submenu_items(core: &Core, state: &action::State, cat: &str, sub: &str) -> Vec<Node> {
+    if core.canvas_first() && !matches!(cat, "object" | "view" | "file") {
+        return pureref::submenu_rows(core, state, cat, sub);
+    }
     let no_layout = !state.has_items;
     let no_sel = !state.has_selection || state.locked;
     match (cat, sub) {
@@ -879,12 +996,17 @@ fn submenu_items(core: &Core, state: &action::State, cat: &str, sub: &str) -> Ve
             item("menu:align:eq-width", &tr("Equal width"), Some("arrange-row.svg"), None, false, no_sel, false),
             item("menu:align:eq-height", &tr("Equal height"), Some("arrange-column.svg"), None, false, no_sel, false),
             item("menu:align:eq-area", &tr("Equal area"), Some("arrange-pack.svg"), None, false, no_sel, false),
+            item("menu:align:eq-scale", &tr("Equal scale"), Some("fit-all.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Scale)).as_deref(), false, no_sel, false),
+            check_item("menu:align:eq-from-first", &tr("From first"), None, crate::modes::setting(core, "normalizeFromFirst"), false),
         ],
         ("object", "equal") => vec![
-            item("menu:eq:width", &tr("Equal width"), Some("arrange-row.svg"), None, false, no_sel, false),
-            item("menu:eq:height", &tr("Equal height"), Some("arrange-column.svg"), None, false, no_sel, false),
-            item("menu:eq:size", &tr("Equal size"), Some("fit-all.svg"), None, false, no_sel, false),
-            item("menu:eq:area", &tr("Equal area"), Some("arrange-pack.svg"), None, false, no_sel, false),
+            item("menu:eq:width", &tr("Equal width"), Some("arrange-row.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Width)).as_deref(), false, no_sel, false),
+            item("menu:eq:height", &tr("Equal height"), Some("arrange-column.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Height)).as_deref(), false, no_sel, false),
+            item("menu:eq:size", &tr("Equal size"), Some("fit-all.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Size)).as_deref(), false, no_sel, false),
+            item("menu:eq:area", &tr("Equal area"), Some("arrange-pack.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Area)).as_deref(), false, no_sel, false),
+            item("menu:eq:scale", &tr("Equal scale"), Some("fit-all.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Scale)).as_deref(), false, no_sel, false),
+            Node::leaf("menu:eq:sep-1", Widget::Divider),
+            check_item("menu:eq:from-first", &tr("From first"), None, crate::modes::setting(core, "normalizeFromFirst"), false),
         ],
         ("object", "image") => {
             let selected: Vec<&BoardNode> = core
@@ -1087,6 +1209,11 @@ fn item(
     )
 }
 
+/// A checkbox row: `item` with no icon whose state is drawn as a left checkbox (`Node::checked`).
+fn check_item(id: &str, label: &str, shortcut: Option<&str>, on: bool, disabled: bool) -> Node {
+    item(id, label, None, shortcut, on, disabled, false).with_checked(on)
+}
+
 fn sub_item(id: &str, label: &str, open: bool, disabled: bool) -> Node {
     Node::leaf(
         id,
@@ -1116,6 +1243,84 @@ mod tests {
         fn write(&self, _name: &str, _bytes: &[u8]) -> std::io::Result<()> { Ok(()) }
     }
 
+    fn labels(items: &[PlatformMenuItem]) -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|i| match i {
+                PlatformMenuItem::Command { label, .. } | PlatformMenuItem::Submenu { label, .. } => Some(label.clone()),
+                PlatformMenuItem::Separator => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn canvas_first_menu_bar_follows_pureref_and_keeps_every_command() {
+        let mut core = Core::new(Box::new(NullStore), 1);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        core.dispatch(Event::Open(Board::from_items("Board", vec![], 1).unwrap()), &Default::default());
+        let menus = platform_menus(&core, false, false);
+        let keys: Vec<&str> = menus.iter().map(|m| m.key.as_str()).collect();
+        assert_eq!(keys, ["file", "edit", "images", "mode", "canvas", "window", "help"]);
+        let menu = |key: &str| menus.iter().find(|m| m.key == key).unwrap();
+        assert_eq!(&labels(&menu("mode").items)[..5], ["Transparent to mouse", "Overlay selection", "Always on top", "Always on top of…", "Always on bottom"]);
+        let sub = |key: &str, sub: &str| match menu(key).items.iter().find(|i| matches!(i, PlatformMenuItem::Submenu { key, .. } if key == sub)) {
+            Some(PlatformMenuItem::Submenu { items, .. }) => items.clone(),
+            _ => panic!("{key} has no {sub} submenu"),
+        };
+        assert_eq!(&labels(&sub("images", "normalize"))[..3], ["From first", "Average", "Height"]);
+        assert_eq!(labels(&sub("canvas", "grid"))[..3], ["None", "Lines", "Dots"]);
+        assert_eq!(labels(&sub("images", "arrange"))[..2], ["Optimal", "By name"]);
+        // No id appears twice, so no command sits in two menus; menus stay short.
+        let mut ids = Vec::new();
+        fn collect(items: &[PlatformMenuItem], ids: &mut Vec<String>) {
+            for i in items {
+                match i {
+                    PlatformMenuItem::Command { id, .. } => ids.push(id.clone()),
+                    PlatformMenuItem::Submenu { items, .. } => collect(items, ids),
+                    PlatformMenuItem::Separator => {}
+                }
+            }
+        }
+        for m in &menus {
+            collect(&m.items, &mut ids);
+            assert!(labels(&m.items).len() <= 16, "{} is too long", m.key);
+        }
+        let mut sorted = ids.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ids.len(), "an item appears in two menus");
+        // Reachable commands the old menu offered (moved: Insert/Object/View rows now sit under PureRef's menus).
+        for id in ["menu:file:library", "menu:file:share", "menu:view:palette", "menu:obj:properties", "menu:insert:table",
+            "menu:view:minimap", "menu:file:clean-media", "menu:edit:select-duplicates", "menu:img:rotate-left"] {
+            assert!(ids.iter().any(|i| i == id), "{id} unreachable");
+        }
+    }
+
+    #[test]
+    fn canvas_first_normalize_reference_is_a_radio_pair() {
+        let mut core = Core::new(Box::new(NullStore), 1);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        assert!(!crate::modes::setting(&core, "normalizeFromFirst"));
+        handle(&mut core, "menu:eq:average", Value::Click);
+        assert!(!crate::modes::setting(&core, "normalizeFromFirst"), "the current choice is a no-op");
+        handle(&mut core, "menu:eq:from-first", Value::Click);
+        assert!(crate::modes::setting(&core, "normalizeFromFirst"));
+        handle(&mut core, "menu:eq:average", Value::Click);
+        assert!(!crate::modes::setting(&core, "normalizeFromFirst"));
+        handle(&mut core, "menu:grid:lines", Value::Click);
+        assert_eq!(core.settings().get("grid"), Some(&settings::Value::Text("lines".into())));
+    }
+
+    #[test]
+    fn check_item_carries_state_and_plain_rows_do_not() {
+        for on in [true, false] {
+            let node = check_item("menu:view:minimap", "Show minimap", None, on, false);
+            assert_eq!(node.checked, Some(on));
+            assert!(matches!(node.widget, Widget::Button { selected, icon: None, .. } if selected == on), "web keeps selected");
+        }
+        assert_eq!(item("menu:file:settings", "Settings", None, None, false, false, false).checked, None);
+    }
+
     #[test]
     fn main_menu_navigates_categories_and_submenus() {
         let mut core = Core::new(Box::new(NullStore), 1);
@@ -1138,7 +1343,7 @@ mod tests {
         ));
 
         core.dispatch(Event::Ui(Panel::MainMenu, "menu:sub:object:align".into(), Value::Click), &state);
-        assert_eq!(active_submenu(&core), Some(("align", 7)));
+        assert_eq!(active_submenu(&core), Some(("align", 8)));
         let tree = core.panel(Panel::MainMenu).unwrap();
         assert!(matches!(
             &tree.find("menu:align:center-h").unwrap().widget,

@@ -1,6 +1,7 @@
-// Grid (op 6) as a repeating tile. On desktop (canvas.wgsl) every mark scales with the spacing: dot radius
-// 0.95 (minor) or 1.4 (major) spacing/32, line half width spacing/64, a major mark every 4 cells, opacities by
-// theme. So one fixed tile of 4 x 4 cells, scaled by spacing / CELL, draws the same picture at any zoom.
+// Grid (op 6) as a repeating tile, following PureRef's grid (measured): one ink for every mark, no major/minor
+// fade (white at 0.117 over #181818 is PureRef's #333333). Desktop draws exact 1 device pixel marks; this tile is
+// scaled by spacing / CELL, so its dot radius and line width are tuned for the 10-20 px dot spacing the scene
+// sends. A tile of 4 x 4 cells keeps one picture at any zoom.
 import { CanvasSource, Texture, TilingSprite } from 'pixi.js';
 import type { GridOp } from './protocol';
 
@@ -24,18 +25,16 @@ function tile(style: number, dark: boolean): Texture {
   ctx.fillStyle = '#fff';
   if (style === 1) {
     for (let j = 0; j <= 4; j++) for (let i = 0; i <= 4; i++) {
-      const major = i % 4 === 0 && j % 4 === 0;
-      ctx.globalAlpha = major ? (dark ? 0.14 : 0.16) : (dark ? 0.075 : 0.09);
+      ctx.globalAlpha = dark ? 0.2345 : 0.12;
       ctx.beginPath();
-      ctx.arc(i * CELL, j * CELL, major ? 1.4 : 0.95, 0, Math.PI * 2);
+      ctx.arc(i * CELL, j * CELL, 1.1, 0, Math.PI * 2);
       ctx.fill();
     }
   } else {
     // Each axis is its own layer: where lines cross, coverage is cx + cy - cx*cy (source-over gives exactly that).
     for (let k = 0; k <= 4; k++) {
-      const major = k % 4 === 0;
-      ctx.globalAlpha = major ? (dark ? 0.09 : 0.1) : (dark ? 0.04 : 0.045);
-      ctx.fillRect(k * CELL - 0.5, 0, 1, CELL * 4);
+      ctx.globalAlpha = dark ? 0.2345 : 0.12;
+      ctx.fillRect(k * CELL - 0.4, 0, 0.8, CELL * 4);
     }
     const across = document.createElement('canvas');
     across.width = size;
@@ -44,9 +43,8 @@ function tile(style: number, dark: boolean): Texture {
     a.scale(RES, RES);
     a.fillStyle = '#fff';
     for (let k = 0; k <= 4; k++) {
-      const major = k % 4 === 0;
-      a.globalAlpha = major ? (dark ? 0.09 : 0.1) : (dark ? 0.04 : 0.045);
-      a.fillRect(0, k * CELL - 0.5, CELL * 4, 1);
+      a.globalAlpha = dark ? 0.2345 : 0.12;
+      a.fillRect(0, k * CELL - 0.4, CELL * 4, 0.8);
     }
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;

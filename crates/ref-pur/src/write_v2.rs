@@ -1,10 +1,9 @@
 //! PureRef 2.1 writer, ported from the local PureRef MCP's purlib.
 
-use crate::geom::{Aff, Placement, put_qstring};
+use crate::geom::{Aff, put_qstring};
 use crate::{PurBoard, PurRun, PurText};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -33,134 +32,25 @@ pub fn write(board: &PurBoard) -> Result<Vec<u8>> {
         scene: Default::default(),
         warnings: vec![],
     };
-    let source = write_flat(&empty)?;
-    crate::patch::write(&source, &empty, board)
+    // Every item is written by `patch::write` (formats, upright geometry, shared resources), so
+    // one code path decides what PureRef reads.
+    crate::patch::write(&empty_document()?, &empty, board)
 }
 
-fn write_flat(board: &PurBoard) -> Result<Vec<u8>> {
+/// An empty PureRef 2.1.3 document: schema, metadata and an empty scene rect.
+fn empty_document() -> Result<Vec<u8>> {
     let temp = TempDb::new()?;
-    let mut db = Connection::open(&temp.0).context("create PureRef SQLite database")?;
+    let db = Connection::open(&temp.0).context("create PureRef SQLite database")?;
     db.execute_batch(
         "PRAGMA page_size=4096; PRAGMA auto_vacuum=FULL; PRAGMA encoding='UTF-8';
         PRAGMA application_id=940753918; PRAGMA user_version=200101;",
     )?;
     db.execute_batch(SCHEMA)?;
-    let tx = db.transaction()?;
-    tx.execute(
+    db.execute(
         "INSERT INTO metadata (id, application_version, view_transform, horizontal_scroll,
-        vertical_scroll, thumbnail, saved) VALUES (0, '2.1.3', ?, 0, 0, ?, 1)",
-        params![transform(Aff::ID), &[] as &[u8]],
+        vertical_scroll, thumbnail, saved, scene_rect) VALUES (0, '2.1.3', ?, 0, 0, ?, 1, ?)",
+        params![transform(Aff::ID), &[] as &[u8], doubles(20, &[0.0; 4])],
     )?;
-
-    // Flatten the already-world-space model but retain the shared stacking order.
-    let mut ordered: Vec<(f64, bool, usize)> = board
-        .images
-        .iter()
-        .enumerate()
-        .map(|(i, v)| (v.z, true, i))
-        .chain(board.texts.iter().enumerate().map(|(i, v)| (v.z, false, i)))
-        .collect();
-    ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut resources: HashMap<&[u8], i64> = HashMap::new();
-    let mut scene = [0.0f64; 4];
-    let mut include = |x: f64, y: f64| {
-        scene[0] = scene[0].min(x);
-        scene[1] = scene[1].min(y);
-        scene[2] = scene[2].max(x);
-        scene[3] = scene[3].max(y);
-    };
-    for (id, &(z, is_image, index)) in ordered.iter().enumerate() {
-        let id = id as i64;
-        ensure!(z.is_finite(), "non-finite item stacking order");
-        let (world, name) = if is_image {
-            let im = &board.images[index];
-            let decoded =
-                image::ImageReader::new(std::io::Cursor::new(&im.bytes)).with_guessed_format()?;
-            let fmt = decoded.format().context("unknown embedded image format")?;
-            let (w, h) = decoded
-                .into_dimensions()
-                .with_context(|| format!("image dimensions: {}", im.name))?;
-            let p = Placement::from_image(im, w as f64, h as f64);
-            let [x0, y0, x1, y1] = p.crop;
-            ensure!(x1 > x0 && y1 > y0, "empty image crop: {}", im.name);
-            let resource = if let Some(&rid) = resources.get(im.bytes.as_slice()) {
-                rid
-            } else {
-                let rid = resources.len() as i64;
-                let format = match fmt {
-                    image::ImageFormat::Jpeg => "JPG".into(),
-                    _ => format!("{fmt:?}").to_uppercase(),
-                };
-                tx.execute("INSERT INTO images (id, source_type, origin, source, format, checksum, data, width, height)
-                    VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)", params![rid, im.source, im.source, format,
-                        format!("{:x}", md5::compute(&im.bytes)), im.bytes, w, h])?;
-                resources.insert(im.bytes.as_slice(), rid);
-                rid
-            };
-            // Match MCP: source pixels are centred in item-local coordinates;
-            // the item matrix plus image matrix equals Placement.pix exactly.
-            let image_matrix = Aff::translate(-(w as f64) / 2.0, -(h as f64) / 2.0);
-            let world = Aff::translate(w as f64 / 2.0, h as f64 / 2.0).then(&p.pix);
-            let bounds = [
-                x0 - w as f64 / 2.0,
-                y0 - h as f64 / 2.0,
-                x1 - w as f64 / 2.0,
-                y1 - h as f64 / 2.0,
-            ];
-            tx.execute("INSERT INTO items_images (image, playback_speed, id, playback_state,
-                image_transform, image_bounds, playback_frame, flags) VALUES (?, 1.0, ?, 0, ?, ?, 0, ?)",
-                params![resource, id, transform(image_matrix), rect_path(bounds), 1 | if im.grayscale { 2 } else { 0 }])?;
-            for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
-                let (x, y) = p.pix.apply(x, y);
-                include(x, y);
-            }
-            (world, Some(im.name.as_str()))
-        } else {
-            let note = &board.texts[index];
-            let k = note.source_scale.unwrap_or(1.0);
-            ensure!(k.is_finite() && k > 0.0, "invalid note source scale {k}");
-            ensure!(
-                [note.x, note.y, note.w, note.h]
-                    .iter()
-                    .all(|v| v.is_finite()),
-                "non-finite note geometry"
-            );
-            let size = if note.fixed_size {
-                [note.w / k, note.h / k]
-            } else {
-                [-1.0, -1.0]
-            };
-            let background = note
-                .background
-                .map(argb)
-                .unwrap_or_else(|| "#00000000".into());
-            tx.execute("INSERT INTO items_notes (text_color, id, fixed_size, background_color, text, style)
-                VALUES (?, ?, ?, ?, ?, ?)", params![argb(note.color), id, doubles(22, &size),
-                    background, note_html(note, k), i64::from(note.compact)])?;
-            include(note.x, note.y);
-            include(note.x + note.w, note.y + note.h);
-            (
-                Aff::from_parts(k, k, 0.0, note.x + note.w / 2.0, note.y + note.h / 2.0),
-                None,
-            )
-        };
-        ensure!(
-            [world.a, world.b, world.c, world.d, world.tx, world.ty]
-                .iter()
-                .all(|v| v.is_finite()),
-            "non-finite image transform"
-        );
-        tx.execute("INSERT INTO items (parent, id, name, transform, sort_order, z, opacity, locked, comment)
-            VALUES (-1, ?, ?, ?, ?, ?, 1.0, 0, NULL)", params![id, name, transform(world), rational(id+1), z])?;
-    }
-    tx.execute(
-        "UPDATE metadata SET scene_rect=? WHERE id=0",
-        params![doubles(
-            20,
-            &[scene[0], scene[1], scene[2] - scene[0], scene[3] - scene[1]]
-        )],
-    )?;
-    tx.commit()?;
     db.execute_batch("VACUUM")?;
     drop(db);
     wrap(&std::fs::read(&temp.0).context("read PureRef SQLite database")?)
@@ -237,6 +127,7 @@ pub(crate) fn doubles(ty: u32, values: &[f64]) -> String {
 pub(crate) fn transform(m: Aff) -> String {
     doubles(80, &[m.a, m.b, 0.0, m.c, m.d, 0.0, m.tx, m.ty, 1.0])
 }
+#[cfg(test)]
 pub(crate) fn rational(n: i64) -> String {
     let mut raw = vec![];
     for v in [n as u64, 1] {

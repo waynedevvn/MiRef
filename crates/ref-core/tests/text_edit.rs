@@ -32,7 +32,7 @@ fn pointer(at: [f64; 2], clicks: u32) -> Pointer {
         cmd: false,
         ctrl: false,
         clicks,
-        space: false,
+        space: false, held: None,
         pressure: None,
     }
 }

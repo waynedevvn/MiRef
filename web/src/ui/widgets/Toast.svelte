@@ -26,7 +26,6 @@
   data-node-id={node.id}
   onpointerdown={stopCanvasEvent}
   ontouchstart={stopCanvasEvent}
-  onwheel={stopCanvasEvent}
 >
   <span class="miref-toast-ico">
     <Icon name={iconName} />

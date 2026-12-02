@@ -369,13 +369,17 @@ fn put_color(o: &mut Vec<u8>, c: [u8; 4]) {
 /// PNG bytes for an image (re-encoded when not PNG or when grayscale is baked).
 #[cfg(test)]
 fn png_for(i: &PurImage) -> Result<(Vec<u8>, u32, u32)> {
-    let is_png = i.bytes.starts_with(b"\x89PNG\r\n\x1a\n");
-    if is_png && !i.grayscale {
-        let (w, h) = (u32_at(&i.bytes, 16)?, u32_at(&i.bytes, 20)?);
-        return Ok((i.bytes.clone(), w, h));
+    // An upright PNG goes as is; one with an `eXIf` turn is re-encoded upright, since 1.x
+    // ignores EXIF and would show it sideways.
+    if !i.grayscale
+        && let Some(p) = crate::probe::probe(&i.bytes)
+        && p.mime == "image/png"
+        && p.orientation == 1
+    {
+        return Ok((i.bytes.clone(), p.width, p.height));
     }
     let mut img =
-        image::load_from_memory(&i.bytes).with_context(|| format!("decode {}", i.name))?;
+        crate::probe::decode_upright(&i.bytes).with_context(|| format!("decode {}", i.name))?;
     if i.grayscale {
         img = image::DynamicImage::ImageLumaA8(img.to_luma_alpha8());
     }

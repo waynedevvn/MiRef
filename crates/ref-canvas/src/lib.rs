@@ -44,6 +44,36 @@ pub use windows::Renderer;
 #[cfg(target_os = "linux")]
 pub use linux::Renderer;
 
+/// Formats `image` cannot read, decoded in pure Rust before format guessing on Windows and
+/// Linux: SVG (inert `resvg`) and AVIF (`avif-parse` + `rav1d`, upright). `Some(mime)` is the
+/// header's real MIME for those, plus HEIC so Windows can hand it to WIC.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(crate) fn sniff_special_file(path: &std::path::Path) -> Option<&'static str> {
+    use std::io::Read;
+    let mut head = Vec::with_capacity(64 * 1024);
+    std::fs::File::open(path).ok()?.take(64 * 1024).read_to_end(&mut head).ok()?;
+    // The BMFF brand is enough: a full probe may need a `meta` box that sits after `mdat`.
+    if let Some(mime) = ref_pur::probe::bmff_image_mime(&head) {
+        return Some(mime);
+    }
+    ref_pur::probe::probe(&head).map(|p| p.mime).filter(|m| *m == "image/svg+xml")
+}
+
+/// Decode an SVG or AVIF file (bounded to `side`), or `None` for any other format.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(crate) fn decode_rust_file(path: &std::path::Path, side: u32) -> Option<Result<image::RgbaImage, String>> {
+    let mime = sniff_special_file(path).filter(|m| matches!(*m, "image/svg+xml" | "image/avif"))?;
+    let side = side.clamp(1, 16384);
+    Some(std::fs::read(path).map_err(|e| format!("Open image failed: {e}")).and_then(|bytes| {
+        let decoded = if mime == "image/avif" {
+            ref_pur::decode::avif_rgba(&bytes, side)
+        } else {
+            ref_pur::decode::svg_rgba(&bytes, side)
+        };
+        decoded.map_err(|e| format!("{} decode failed: {e:#}", if mime == "image/avif" { "AVIF" } else { "SVG" }))
+    }))
+}
+
 pub const TEXTURE_BUDGET: u64 = 256 * 1024 * 1024;
 pub const MIN_TEXTURE_BUDGET: u64 = 16 * 1024 * 1024;
 pub const MAX_TEXTURE_BUDGET: u64 = 2048 * 1024 * 1024;

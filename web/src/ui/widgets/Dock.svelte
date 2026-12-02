@@ -36,7 +36,6 @@
   data-node-id={node.id}
   onpointerdown={stopCanvasEvent}
   ontouchstart={stopCanvasEvent}
-  onwheel={stopCanvasEvent}
   onkeydown={dockKey}
 >
   {#each node.children as child (child.id)}

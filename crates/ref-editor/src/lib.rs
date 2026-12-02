@@ -1,7 +1,7 @@
 //! Portable editor document. No UI, IO, media bytes or playback clocks in the CRDT.
 //! A new namespace/version prevents legacy apps from silently dropping media nodes.
 use anyhow::{Result, ensure};
-use loro::{ExportMode, LoroDoc, LoroMap, ToJson};
+use loro::{ExportMode, LoroDoc, LoroMap, LoroValue, ToJson, ValueOrContainer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -11,6 +11,8 @@ mod undo;
 pub const VERSION: u32 = 2;
 /// A write this large is packed right away instead of staying in working memory.
 const BULK_ITEMS: usize = 1000;
+const GROUPS: &str = "studio:groups";
+const GROUP_FILLS: &str = "studio:groupFills";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -224,6 +226,16 @@ impl ImageAdjust {
 fn is_none_or_identity_adjust(adj: &Option<ImageAdjust>) -> bool {
     adj.as_ref().is_none_or(ImageAdjust::is_identity)
 }
+/// Resolved outline parameters for a variable-width ink stroke.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Ink {
+    pub thinning: f32,
+    pub smoothing: f32,
+    pub taper_start: f32,
+    pub taper_end: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Node {
@@ -322,6 +334,8 @@ pub struct Node {
     /// Per-point pressure samples (`0..=255`) of a pen stroke; `None` = uniform width.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressures: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ink: Option<Ink>,
     /// Outline of the image crop; `Rect` is omitted.
     #[serde(default, skip_serializing_if = "is_default_crop_shape")]
     pub crop_shape: CropShape,
@@ -335,10 +349,10 @@ pub struct Node {
 fn is_false(b: &bool) -> bool { !*b }
 /// Fields newer than Beta 7 that are left out of the doc while unset, so items that don't use them
 /// stay readable by Beta 7 (its `Node` rejects unknown keys). Unsetting one deletes its key.
-const OPTIONAL_KEYS: [&str; 15] = [
+const OPTIONAL_KEYS: [&str; 16] = [
     "startHead", "endHead", "keepScreenSize", "tableStyle",
     "strokeStyle", "shape", "cornerRadius", "shapePoints", "shapeRatio", "tail",
-    "highlighter", "pressures", "cropShape", "cropMask", "adjust",
+    "highlighter", "pressures", "ink", "cropShape", "cropMask", "adjust",
 ];
 /// Every key this build's `Node` reads.
 fn node_keys() -> &'static HashSet<String> {
@@ -353,6 +367,7 @@ fn node_keys() -> &'static HashSet<String> {
         (node.shape_points, node.shape_ratio, node.tail) = (Some(5), Some(0.45), Some([0., 0.]));
         (node.highlighter, node.pressures, node.crop_shape) = (true, Some(vec![128]), CropShape::Ellipse);
         node.crop_mask = Some(vec![[0., 0.], [1., 0.], [1., 1.]]);
+        node.ink = Some(Ink::default());
         node.adjust = Some(ImageAdjust { exposure: 0.5, ..Default::default() });
         node.table_style = Some(TableStyle {
             header: "#ffffff".into(),
@@ -392,7 +407,7 @@ impl Node {
     }
     /// Whether this path is closed: three or more points whose last lies within 1 unit of the first.
     pub fn is_closed_path(&self) -> bool {
-        if self.kind != Kind::Path || self.points.len() < 3 {
+        if self.kind != Kind::Path || self.ink.is_some() || self.points.len() < 3 {
             return false;
         }
         let (first, last) = (self.points[0], self.points[self.points.len() - 1]);
@@ -406,7 +421,8 @@ impl Node {
                 && self.points.len() >= 2
                 && !self.is_closed_path()
                 && !self.highlighter
-                && self.pressures.is_none())
+                && self.pressures.is_none()
+                && self.ink.is_none())
     }
     /// Stable cache key of the active colour adjustments (`""` when none or identity), used to key
     /// exported image data URLs without hashing floats.
@@ -446,6 +462,28 @@ pub struct Group {
     pub name: String,
     #[serde(default)]
     pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<String>,
+}
+
+/// The record read by released builds. Keep its serialized keys frozen.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupRecord {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    parent: Option<String>,
+}
+
+impl GroupRecord {
+    fn with_fill(self, fill: Option<String>) -> Group {
+        Group {
+            name: self.name,
+            parent: self.parent,
+            fill,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -716,6 +754,22 @@ fn validate(n: &Node) -> Result<()> {
             "Invalid pressure samples"
         );
     }
+    if let Some(ink) = n.ink {
+        ensure!(
+            n.kind == Kind::Path
+                && !n.highlighter
+                && n.stroke_style == StrokeStyle::Solid
+                && n.heads() == [LineEnd::None; 2],
+            "Ink needs a solid path without line heads"
+        );
+        ensure!(
+            (0.0..=1.0).contains(&ink.thinning)
+                && (0.0..=1.0).contains(&ink.smoothing)
+                && (0.0..=64.0).contains(&ink.taper_start)
+                && (0.0..=64.0).contains(&ink.taper_end),
+            "Invalid ink parameters"
+        );
+    }
     if let Some(mask) = &n.crop_mask {
         ensure!(
             (3..=4096).contains(&mask.len())
@@ -765,7 +819,31 @@ fn validate_group(id: &str, group: &Group) -> Result<()> {
     if let Some(parent) = &group.parent {
         ensure!(valid_id(parent) && parent != id, "Invalid parent group");
     }
+    if let Some(fill) = &group.fill {
+        ensure!(valid_group_fill(fill), "Invalid group fill");
+    }
     Ok(())
+}
+
+fn valid_group_fill(fill: &str) -> bool {
+    [7, 9].contains(&fill.len())
+        && fill.starts_with('#')
+        && fill[1..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn visible_group_fill(fill: &str) -> bool {
+    fill.len() != 9 || !fill.ends_with("00")
+}
+
+fn read_group_fill(map: &LoroMap, id: &str) -> Option<String> {
+    let ValueOrContainer::Value(LoroValue::String(raw)) = map.get(id)? else {
+        return None;
+    };
+    serde_json::from_str::<String>(&raw)
+        .ok()
+        .filter(|fill| valid_group_fill(fill) && visible_group_fill(fill))
 }
 
 fn validate_source(source: &Source) -> Result<()> {
@@ -847,20 +925,23 @@ impl Editor {
         Ok(item)
     }
     fn group(&self, id: &str) -> Result<Group> {
-        let group: Group = read(&self.doc.get_map("studio:groups"), id)?;
+        let record: GroupRecord = read(&self.doc.get_map(GROUPS), id)?;
+        let group = record.with_fill(read_group_fill(&self.doc.get_map(GROUP_FILLS), id));
         validate_group(id, &group)?;
         Ok(group)
     }
     fn groups(&self) -> Result<BTreeMap<String, Group>> {
         let mut entries = Vec::new();
-        self.doc.get_map("studio:groups").for_each(|id, v| {
+        self.doc.get_map(GROUPS).for_each(|id, v| {
             entries.push((id.to_string(), v.get_deep_value().to_json_value()));
         });
         ensure!(entries.len() <= 100_000, "Board contains too many groups");
+        let fills = self.doc.get_map(GROUP_FILLS);
         let mut groups = BTreeMap::new();
         for (id, v) in entries {
             let text = v.as_str().ok_or_else(|| anyhow::anyhow!("Invalid group"))?;
-            let group: Group = serde_json::from_str(text)?;
+            let record: GroupRecord = serde_json::from_str(text)?;
+            let group = record.with_fill(read_group_fill(&fills, &id));
             validate_group(&id, &group)?;
             groups.insert(id, group);
         }
@@ -1470,6 +1551,61 @@ mod tests {
         assert!(!ok(&|n| { n.kind = Kind::Path; n.shape = Some(ShapeKind::Star); }));
     }
     #[test]
+    fn ink_round_trips_and_ignores_nested_unknown_keys() {
+        let mut stroke = path("stroke", &[[0., 0.], [10., 5.]]);
+        let mut editor = Editor::new("ink", "Board").unwrap();
+        editor.execute(Command::Put { items: vec![stroke.clone()] }).unwrap();
+        assert!(!doc_fields(&editor, "stroke").contains_key("ink"));
+        assert!(OPTIONAL_KEYS.contains(&"ink") && node_keys().contains("ink"));
+
+        let ink = Ink { thinning: 0.6, smoothing: 0.5, taper_start: 4.0, taper_end: 8.0 };
+        stroke.ink = Some(ink);
+        editor.execute(Command::Put { items: vec![stroke.clone()] }).unwrap();
+        let saved = Editor::from_snapshot(&editor.snapshot().unwrap()).unwrap();
+        assert_eq!(saved.item("stroke").unwrap(), stroke);
+
+        let mut value = serde_json::to_value(ink).unwrap();
+        assert_eq!(value["taperStart"], 4.0);
+        assert_eq!(value["taperEnd"], 8.0);
+        value["futureParameter"] = Value::from(12);
+        editor.doc.get_map("studio:item:stroke").insert("ink", value.to_string()).unwrap();
+        let mut restored = Editor::from_snapshot(&editor.snapshot().unwrap()).unwrap();
+        assert_eq!(restored.item("stroke").unwrap(), stroke);
+        stroke.ink = None;
+        restored.execute(Command::Put { items: vec![stroke] }).unwrap();
+        assert!(!doc_fields(&restored, "stroke").contains_key("ink"));
+    }
+
+    #[test]
+    fn ink_validation_rejects_invalid_shapes_and_parameters() {
+        let stroke = path("stroke", &[[0., 0.], [10., 5.]]);
+        let ink = Ink { thinning: 1.0, smoothing: 0.0, taper_start: 64.0, taper_end: 0.0 };
+        let good = Node { ink: Some(ink), ..stroke };
+        assert!(validate(&good).is_ok());
+        for params in [
+            Ink { thinning: -0.1, ..ink },
+            Ink { thinning: 1.1, ..ink },
+            Ink { smoothing: -0.1, ..ink },
+            Ink { smoothing: 1.1, ..ink },
+            Ink { taper_start: 64.1, ..ink },
+            Ink { taper_end: -0.1, ..ink },
+            Ink { taper_end: f32::INFINITY, ..ink },
+            Ink { taper_start: f32::NAN, ..ink },
+        ] {
+            assert!(validate(&Node { ink: Some(params), ..good.clone() }).is_err());
+        }
+        for item in [
+            Node { kind: Kind::Rectangle, ..good.clone() },
+            Node { highlighter: true, ..good.clone() },
+            Node { stroke_style: StrokeStyle::Dashed, ..good.clone() },
+            Node { start_head: Some(LineEnd::Arrow), ..good.clone() },
+            Node { end_head: Some(LineEnd::Dot), ..good.clone() },
+        ] {
+            assert!(validate(&item).is_err());
+        }
+    }
+
+    #[test]
     fn markup_wave_b_fields_round_trip_through_a_snapshot() {
         let mut n = path("stroke", &[[0., 0.], [10., 5.]]);
         n.highlighter = true;
@@ -1848,15 +1984,26 @@ mod tests {
     fn groups_persist_sync_undo_and_reject_cycles() {
         let mut a = Editor::new("groups", "Board").unwrap();
         let mut groups = BTreeMap::new();
-        groups.insert("g-root".into(), Group { name: "Overview".into(), parent: None });
-        groups.insert("g-child".into(), Group { name: "Header".into(), parent: Some("g-root".into()) });
+        groups.insert("g-root".into(), Group { name: "Overview".into(), ..Group::default() });
+        groups.insert("g-child".into(), Group {
+            name: "Header".into(),
+            parent: Some("g-root".into()),
+            fill: Some("#abc12380".into()),
+        });
         let delta = a.execute_delta(Command::PutGroups { groups: groups.clone() }).unwrap();
         assert_eq!(delta.groups, groups);
         assert!(delta.board.is_none());
 
         // Reject cycles atomically.
         let mut cyc = BTreeMap::new();
-        cyc.insert("g-root".into(), Group { name: "Overview".into(), parent: Some("g-child".into()) });
+        cyc.insert(
+            "g-root".into(),
+            Group {
+                name: "Overview".into(),
+                parent: Some("g-child".into()),
+                ..Group::default()
+            },
+        );
         assert!(a.execute(Command::PutGroups { groups: cyc }).is_err());
         assert_eq!(a.view().unwrap().groups, groups);
 
@@ -1864,9 +2011,16 @@ mod tests {
         let mut b = Editor::from_snapshot(&a.snapshot().unwrap()).unwrap();
         assert_eq!(b.view().unwrap().groups, groups);
         let mut peer_g = BTreeMap::new();
-        peer_g.insert("g-peer".into(), Group { name: "Peer".into(), parent: None });
+        peer_g.insert(
+            "g-peer".into(),
+            Group {
+                name: "Peer".into(),
+                ..Group::default()
+            },
+        );
         b.execute(Command::PutGroups { groups: peer_g }).unwrap();
         a.execute(Command::DeleteGroups { ids: vec!["g-child".into()] }).unwrap();
+        assert!(a.doc.get_map(GROUP_FILLS).get("g-child").is_none());
         a.merge(&b.snapshot().unwrap()).unwrap();
         let merged = a.view().unwrap().groups;
         assert_eq!(merged.len(), 2);
@@ -1875,10 +2029,177 @@ mod tests {
         // Local undo restores g-child while keeping peer's g-peer.
         let undone = a.execute(Command::Undo).unwrap().groups;
         assert_eq!(undone.len(), 3);
-        assert_eq!(undone["g-child"].parent.as_deref(), Some("g-root"));
+        assert_eq!(undone["g-child"], groups["g-child"]);
         assert_eq!(undone["g-peer"].name, "Peer");
         let redone = a.execute(Command::Redo).unwrap().groups;
         assert!(!redone.contains_key("g-child"));
+        assert!(a.doc.get_map(GROUP_FILLS).get("g-child").is_none());
+    }
+
+    #[test]
+    fn group_fill_creation_undo_protects_the_peer_fill_and_its_record() {
+        let mut old = Editor::new("groups", "Board").unwrap();
+        let mut member = node("member");
+        member.group = Some("implicit".into());
+        old.execute(Command::Put {
+            items: vec![member],
+        })
+        .unwrap();
+        let old = old.snapshot().unwrap();
+        for peer_fill in [None, Some("#0000ff")] {
+            let mut alice = Editor::from_snapshot(&old).unwrap();
+            let put = |fill: &str| Command::PutGroups {
+                groups: BTreeMap::from([(
+                    "implicit".into(),
+                    Group {
+                        fill: Some(fill.into()),
+                        ..Group::default()
+                    },
+                )]),
+            };
+            alice.execute(put("#ff0000")).unwrap();
+            if let Some(fill) = peer_fill {
+                let mut bob = Editor::from_snapshot(&alice.snapshot().unwrap()).unwrap();
+                bob.execute(put(fill)).unwrap();
+                alice.merge(&bob.snapshot().unwrap()).unwrap();
+            }
+
+            let undo = alice.execute_delta(Command::Undo).unwrap();
+            let view = undo.board.unwrap();
+            assert_eq!(view.items[0].group.as_deref(), Some("implicit"));
+            let fills = alice.doc.get_map(GROUP_FILLS);
+            let records = alice.doc.get_map(GROUPS);
+            if let Some(fill) = peer_fill {
+                assert_eq!(undo.kept, 2);
+                assert!(records.get("implicit").is_some());
+                assert_eq!(view.groups["implicit"].fill.as_deref(), Some(fill));
+                assert!(!view.redo);
+            } else {
+                assert_eq!(undo.kept, 0);
+                assert!(records.get("implicit").is_none());
+                assert!(fills.get("implicit").is_none());
+                assert!(view.groups.is_empty());
+                let redo = alice.execute_delta(Command::Redo).unwrap();
+                assert_eq!(redo.kept, 0);
+                assert_eq!(
+                    redo.board.unwrap().groups["implicit"].fill.as_deref(),
+                    Some("#ff0000")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn group_fill_edits_undo_and_redo_with_the_name() {
+        let mut editor = Editor::new("groups", "Board").unwrap();
+        let mut group = Group::default();
+        editor
+            .execute(Command::PutGroups {
+                groups: BTreeMap::from([("g".into(), group.clone())]),
+            })
+            .unwrap();
+        for (name, fill, expected_fill) in [
+            ("Red", Some("#ff0000"), Some("#ff0000")),
+            ("Blue", Some("#0000ff80"), Some("#0000ff80")),
+            ("Clear", None, None),
+            ("Red again", Some("#ff0000"), Some("#ff0000")),
+            ("Transparent", Some("#ff000000"), None),
+        ] {
+            let next = Group {
+                name: name.into(),
+                fill: fill.map(str::to_owned),
+                ..Group::default()
+            };
+            let current = editor
+                .execute_delta(Command::PutGroups {
+                    groups: BTreeMap::from([("g".into(), next.clone())]),
+                })
+                .unwrap();
+            let expected = Group {
+                fill: expected_fill.map(str::to_owned),
+                ..next
+            };
+            assert_eq!(current.groups["g"], expected);
+            assert_eq!(
+                editor.doc.get_map(GROUP_FILLS).get("g").is_some(),
+                expected_fill.is_some()
+            );
+            let undo = editor.execute_delta(Command::Undo).unwrap();
+            assert_eq!(undo.kept, 0);
+            assert_eq!(undo.board.unwrap().groups["g"], group);
+            let redo = editor.execute_delta(Command::Redo).unwrap();
+            assert_eq!(redo.kept, 0);
+            assert_eq!(redo.board.unwrap().groups["g"], expected);
+            group = expected;
+        }
+    }
+
+    #[test]
+    fn malformed_group_fill_commands_are_atomic_and_stored_values_are_ignored() {
+        let mut editor = Editor::new("groups", "Board").unwrap();
+        editor
+            .execute(Command::PutGroups {
+                groups: BTreeMap::from([("g".into(), Group::default())]),
+            })
+            .unwrap();
+        let version = editor.version();
+        for invalid in ["#FFFFFF", "transparent", "#abc", "#zz2233", "#123456é"] {
+            let groups = BTreeMap::from([
+                (
+                    "a".into(),
+                    Group {
+                        fill: Some("#ff0000".into()),
+                        ..Group::default()
+                    },
+                ),
+                (
+                    "g".into(),
+                    Group {
+                        fill: Some(invalid.into()),
+                        ..Group::default()
+                    },
+                ),
+            ]);
+            assert!(
+                editor.execute(Command::PutGroups { groups }).is_err(),
+                "{invalid}"
+            );
+            assert_eq!(editor.version(), version);
+        }
+        let groups = BTreeMap::from([(
+            "g".into(),
+            Group {
+                fill: Some("#invalid".into()),
+                ..Group::default()
+            },
+        )]);
+        assert!(
+            editor
+                .execute(Command::PutBundle {
+                    groups,
+                    items: vec![node("new")]
+                })
+                .is_err()
+        );
+        assert_eq!(editor.version(), version);
+
+        let fills = editor.doc.get_map(GROUP_FILLS);
+        fills.insert("orphan", r##""#ff0000""##).unwrap();
+        for invalid in ["bad JSON", "null", r#""future-style""#, r##""#ff000000""##] {
+            fills.insert("g", invalid).unwrap();
+            assert_eq!(
+                editor.view().unwrap().groups,
+                BTreeMap::from([("g".into(), Group::default())])
+            );
+        }
+        fills.insert("g", true).unwrap();
+        assert_eq!(editor.group("g").unwrap(), Group::default());
+        editor
+            .execute(Command::DeleteGroups {
+                ids: vec!["g".into()],
+            })
+            .unwrap();
+        assert!(fills.get("g").is_none());
     }
 
     #[test]
@@ -1948,6 +2269,7 @@ mod tests {
                 Group {
                     name: "Nested".to_string(),
                     parent: Some("g1".to_string()),
+                    fill: Some("#123456".into()),
                 },
             ),
         ])
@@ -1979,6 +2301,7 @@ mod tests {
         assert_eq!(undo_step(&mut e), 0);
         assert!(e.view().unwrap().items.is_empty());
         assert!(e.view().unwrap().groups.is_empty());
+        assert!(e.doc.get_map(GROUP_FILLS).get("g2").is_none());
         assert_eq!(redo_step(&mut e), 0);
         let view = e.view().unwrap();
         assert_eq!(view.items.len(), 2);
@@ -1996,6 +2319,7 @@ mod tests {
                 Group {
                     name: String::new(),
                     parent: Some("b".to_string()),
+                    ..Group::default()
                 },
             ),
             (
@@ -2003,6 +2327,7 @@ mod tests {
                 Group {
                     name: String::new(),
                     parent: Some("a".to_string()),
+                    ..Group::default()
                 },
             ),
         ]);
@@ -2030,6 +2355,7 @@ mod tests {
                 Group {
                     name: String::new(),
                     parent: Some("child".to_string()),
+                    ..Group::default()
                 },
             ),
             (
@@ -2037,6 +2363,7 @@ mod tests {
                 Group {
                     name: String::new(),
                     parent: Some("root".to_string()),
+                    ..Group::default()
                 },
             ),
         ]);

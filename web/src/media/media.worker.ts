@@ -1,10 +1,10 @@
-// Media worker: runs off the main thread to convert HEIC->JPEG where supported, call wasm `prepareMedia`
+// Media worker: runs off the main thread to call wasm `prepareMedia`
 // (blake3, sniff_mime_and_dims, dhash), and write the blob straight to IndexedDB via E14's worker entry.
 // Plain module worker: no wasm threads, no COOP/COEP. Bytes are transferred, not copied, between threads.
 import type { PrepareMedia } from '../api';
+import { editedPng } from '../canvas/edit-output';
 import { sizeFromHeader } from '../canvas/image-size';
 import { isQuotaError, putBlobFromWorker } from '../platform/worker';
-import { convertHeicToJpeg, HEIC_MIME, isHeicHeader, isHeicMime, renameHeicToJpeg } from './heic';
 import type {
   MediaWorkerDeps,
   PreparedFile,
@@ -89,9 +89,6 @@ async function fallbackDhash(bytes: Uint8Array): Promise<bigint | null> {
  */
 export async function fallbackPrepareMedia(bytes: Uint8Array): Promise<PreparedMeta> {
   const hash = await digestHex(bytes);
-  if (isHeicHeader(bytes)) {
-    return { hash, mime: HEIC_MIME, width: 512, height: 512, dhash: null };
-  }
   const dims = sizeFromHeader(bytes);
   const dhash = dims ? await fallbackDhash(bytes) : null;
   const [width, height] = dims ?? [512, 512];
@@ -99,47 +96,37 @@ export async function fallbackPrepareMedia(bytes: Uint8Array): Promise<PreparedM
 }
 
 /**
- * Core media-worker pipeline (pure async function so Vitest tests can inject `prepareMedia`, `convertHeic`,
+ * Core media-worker pipeline (pure async function so Vitest tests can inject `prepareMedia`
  * and `writeBlob` without needing browser Workers or E9's wasm export).
  */
 export async function prepareInWorker(
   req: PrepareJobRequest,
   deps: MediaWorkerDeps = {},
 ): Promise<PreparedFile> {
+  if (/\.(pur|mir)$/i.test(req.name)) {
+    // A board archive: the core extracts it; its raw bytes are never an orphan blob.
+    return { name: req.name, bytes: req.bytes, meta: null, stored: false, convertedFromHeic: false };
+  }
   const prepareMedia: PrepareMediaLike | undefined =
     deps.prepareMedia ?? (deps.fallbackHash ? fallbackPrepareMedia : undefined);
   if (!prepareMedia) {
     // No wasm here (failed to start, or low memory): the core hashes and stores the bytes itself.
-    return { name: req.name, bytes: req.bytes, meta: null, stored: false, convertedFromHeic: false };
+    return { name: req.name, bytes: req.bytes, meta: null, stored: false };
   }
-  const convertHeic = deps.convertHeic ?? convertHeicToJpeg;
   const writeBlob = deps.writeBlob ?? ((board, hash, data) => putBlobFromWorker(board, hash, data));
-
-  let name = req.name;
-  let bytes = req.bytes;
-  let convertedFromHeic = false;
-  let meta = await prepareMedia(bytes);
-
-  const isHeic = isHeicMime(meta.mime) || isHeicHeader(bytes) || isHeicMime(req.mimeHint);
-  if (isHeic) {
-    const jpeg = await convertHeic(bytes, req.mimeHint || HEIC_MIME);
-    if (!jpeg) {
-      // Spec 6.5: the web never stores HEIC; return bytes unstored so the core refuses with its own message.
-      return { name, bytes, meta, stored: false, convertedFromHeic: false };
-    }
-    bytes = jpeg;
-    name = renameHeicToJpeg(name);
-    convertedFromHeic = true;
-    meta = await prepareMedia(bytes);
+  // Every format is stored as the original bytes (HEIC included): browsers that cannot decode it
+  // show a placeholder and the original still saves, syncs and exports unchanged.
+  const meta = await prepareMedia(req.bytes);
+  if (!meta) {
+    // Unreadable header: nothing is stored; the core refuses the file with its own message.
+    return { name: req.name, bytes: req.bytes, meta: null, stored: false };
   }
-
   let stored = false;
-  if (req.board && meta.hash && !isHeicMime(meta.mime)) {
-    await writeBlob(req.board, meta.hash, bytes);
+  if (req.board && meta.hash) {
+    await writeBlob(req.board, meta.hash, req.bytes);
     stored = true;
   }
-
-  return { name, bytes, meta, stored, convertedFromHeic };
+  return { name: req.name, bytes: req.bytes, meta, stored };
 }
 
 // ---- Worker global entry point ----
@@ -182,11 +169,20 @@ if (typeof (globalThis as { WorkerGlobalScope?: unknown }).WorkerGlobalScope !==
       // Only the first `init` starts wasm: a second one would make another instance (out of memory on phones).
       if (!wasmPreparePromise) {
         fallbackHash = msg.fallbackHash === true;
-        wasmPreparePromise = initWasmPrepare(msg.wasmModule);
+        // An edit-only pool never prepares files: it must not start a second wasm instance.
+        wasmPreparePromise = msg.noWasm ? Promise.resolve(undefined) : initWasmPrepare(msg.wasmModule);
         releaseInit();
       }
       await wasmPreparePromise;
       scope.postMessage({ kind: 'ready' });
+      return;
+    }
+    if (msg.kind === 'edit') {
+      try {
+        scope.postMessage({ kind: 'edited', id: msg.id, out: await editedPng(msg.source, msg.edit) });
+      } catch (err) {
+        scope.postMessage({ kind: 'edited', id: msg.id, error: err instanceof Error ? err.message : String(err) });
+      }
       return;
     }
     try {
@@ -205,7 +201,6 @@ if (typeof (globalThis as { WorkerGlobalScope?: unknown }).WorkerGlobalScope !==
           bytes: owned,
           meta: out.meta,
           stored: out.stored,
-          convertedFromHeic: out.convertedFromHeic,
         },
         [owned.buffer as ArrayBuffer],
       );

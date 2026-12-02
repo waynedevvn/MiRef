@@ -52,7 +52,8 @@ pub fn prepare_drop(store: &dyn Store, board: &str, media: Vec<(usize, ResolvedM
         // Primed before placement, so the core's duplicate check sees the perceptual hash and the
         // stored asset keeps it (the UI thread never decodes the image).
         let dhash = dhash_for(&mime, &bytes);
-        out.primed.push(PrimedMedia { hash, mime, width, height, size: bytes.len() as u64, dhash });
+        let animated = library::is_animated(&mime, &bytes);
+        out.primed.push(PrimedMedia { hash, mime, width, height, size: bytes.len() as u64, dhash, animated });
     }
     out
 }
@@ -61,17 +62,29 @@ pub fn prepare_drop(store: &dyn Store, board: &str, media: Vec<(usize, ResolvedM
 /// them as `Event::FilePrepared`. `None` means the bytes are not media it can take this way (an HTML
 /// page, an unsupported container): the shell then sends the plain `Event::File`.
 pub fn prepare_fetched(store: &dyn Store, board: &str, bytes: &[u8]) -> Option<PreparedFetch> {
-    let (mime, width, height) = library::sniff_mime_and_dims(bytes);
+    // A malformed header is never published: the core refuses the plain file instead.
+    let (mime, width, height) = library::probe_media(bytes)?;
     if !library::is_supported_media_mime(&mime) {
         return None;
     }
     let hash = blake3::hash(bytes).to_hex().to_string();
     publish_blob(store, board, &hash, bytes).ok()?;
     let dhash = dhash_for(&mime, bytes);
+    let animated = library::is_animated(&mime, bytes);
     Some(PreparedFetch {
-        media: PrimedMedia { hash: hash.clone(), mime, width, height, size: bytes.len() as u64, dhash },
+        media: PrimedMedia { hash: hash.clone(), mime, width, height, size: bytes.len() as u64, dhash, animated },
         hash,
     })
+}
+
+/// Whether downloaded bytes may be published for the fetch named `purpose`. A PureRef clipboard
+/// download must be an image (never video) of the size PureRef recorded; anything else is sent to
+/// the core unpublished, which rejects it before it reaches the board's asset index.
+pub fn may_prepare_fetch(purpose: &str, bytes: &[u8]) -> bool {
+    let Some(expected) = ref_core::media::pureref_fetch_expectation(purpose) else { return true };
+    let Some((mime, width, height)) = library::probe_media(bytes) else { return false };
+    library::is_supported_image_mime(&mime)
+        && expected.is_none_or(|(w, h)| f64::from(w) == width && f64::from(h) == height)
 }
 
 #[cfg(test)]
@@ -291,5 +304,14 @@ mod tests {
         assert_eq!(prepared.media.dhash, ref_core::dedup::dhash_from_bytes(&bytes));
         assert!(store.exists(&library::blob_path(Some("bd"), &prepared.hash).unwrap()));
         assert!(prepare_fetched(&store, "bd", b"<html>not media</html>").is_none());
+    }
+
+    #[test]
+    fn pureref_fetches_are_prepared_only_as_images_of_the_recorded_size() {
+        let purpose = format!("{}7:8x6", ref_core::media::PUREREF_FETCH_PREFIX);
+        assert!(may_prepare_fetch(&purpose, &png(1)));
+        assert!(!may_prepare_fetch(&format!("{}7:9x6", ref_core::media::PUREREF_FETCH_PREFIX), &png(1)));
+        assert!(!may_prepare_fetch(&purpose, b"\x00\x00\x00\x18ftypmp42 not an image"));
+        assert!(may_prepare_fetch("media-url:3", b"anything"), "other fetches are unchanged");
     }
 }

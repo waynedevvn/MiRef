@@ -14,6 +14,7 @@ import {
   ctrlWheelToScale,
   eventMods,
   pointerDevice,
+  shouldBlockCanvasWheel,
 } from '../../src/input';
 import { createMockApp } from '../../src/mock';
 
@@ -509,6 +510,229 @@ describe('attachWheel', () => {
 
     handle.destroy();
   });
+
+  it('passes wheel and pinch over non-scrollable floating toolbars through to canvas, while keeping scrollable panels and modals isolated', () => {
+    class MockDomNode {
+      tagName: string;
+      parentElement: MockDomNode | null = null;
+      scrollHeight = 40;
+      clientHeight = 40;
+      scrollWidth = 300;
+      clientWidth = 300;
+      style: { overflowX?: string; overflowY?: string; overflow?: string } = {};
+      private attrs: Record<string, string>;
+      private classes: Set<string>;
+      constructor(tag: string, opts: { attrs?: Record<string, string>; classes?: string[] } = {}) {
+        this.tagName = tag;
+        this.attrs = opts.attrs ?? {};
+        this.classes = new Set(opts.classes ?? []);
+      }
+      closest(selector: string): MockDomNode | null {
+        const parts = selector.split(',').map((s) => s.trim());
+        let cur: MockDomNode | null = this;
+        while (cur) {
+          for (const part of parts) {
+            if (part === '[data-panel]' && 'data-panel' in cur.attrs) return cur;
+            if (part === '[role="toolbar"]' && cur.attrs.role === 'toolbar') return cur;
+            if (part === '[role="dialog"]' && cur.attrs.role === 'dialog') return cur;
+            if (part === '[role="menu"]' && cur.attrs.role === 'menu') return cur;
+            if (part === '.miref-menu-surface' && cur.classes.has('miref-menu-surface')) return cur;
+          }
+          cur = cur.parentElement;
+        }
+        return null;
+      }
+      contains(other: unknown): boolean {
+        let cur = other as MockDomNode | null;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      }
+    }
+
+    const viewer = new MockDomNode('DIV');
+    const surface = new FakeElement();
+    surface.tagName = 'DIV';
+    (surface as unknown as { parentElement: MockDomNode; contains: (n: unknown) => boolean }).parentElement = viewer;
+    (surface as unknown as { contains: (n: unknown) => boolean }).contains = () => false;
+
+    const selectionBar = new MockDomNode('DIV', { attrs: { 'data-panel': 'selection', role: 'toolbar' } });
+    selectionBar.parentElement = viewer;
+    const barBtn = new MockDomNode('BUTTON');
+    barBtn.parentElement = selectionBar;
+
+    const scrollList = new MockDomNode('DIV', { attrs: { 'data-panel': 'layers' } });
+    scrollList.parentElement = viewer;
+    scrollList.style.overflowY = 'auto';
+    scrollList.scrollHeight = 500;
+    scrollList.clientHeight = 200;
+    const listRow = new MockDomNode('DIV');
+    listRow.parentElement = scrollList;
+
+    const modal = new MockDomNode('DIV', { attrs: { role: 'dialog' } });
+    modal.parentElement = viewer;
+    const modalBody = new MockDomNode('DIV');
+    modalBody.parentElement = modal;
+
+    const outside = new MockDomNode('DIV');
+
+    const win = new FakeWindow();
+    const doc = new FakeDocument();
+    const wheel = vi.fn();
+    const pinch = vi.fn();
+    const handle = attachWheel(
+      surface as unknown as HTMLElement,
+      { wheel, pinch },
+      { win: win as unknown as Window, doc: doc as unknown as Document },
+    );
+
+    // 1. Wheel over non-scrollable selection bar (bubbled to doc as sibling of surface) pans the canvas.
+    const wBar = doc.dispatch('wheel', {
+      target: barBtn,
+      clientX: 210,
+      clientY: 220,
+      deltaX: 30,
+      deltaY: -15,
+      deltaMode: 0,
+      shiftKey: false,
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+    });
+    expect(wBar.defaultPrevented).toBe(true);
+    expect(wheel).toHaveBeenCalledWith(200, 200, 30, -15, 0);
+
+    // 2. Ctrl+wheel (trackpad pinch) over selection bar zooms the canvas.
+    const wPinch = doc.dispatch('wheel', {
+      target: barBtn,
+      clientX: 210,
+      clientY: 220,
+      deltaX: 0,
+      deltaY: -40,
+      deltaMode: 0,
+      shiftKey: false,
+      altKey: false,
+      ctrlKey: true,
+      metaKey: false,
+    });
+    expect(wPinch.defaultPrevented).toBe(true);
+    expect(pinch).toHaveBeenCalledWith(200, 200, ctrlWheelToScale(-40), 0, 0);
+
+    // 3. Safari gesture pinch over selection bar zooms the canvas.
+    pinch.mockClear();
+    const gs = doc.dispatch('gesturestart', { target: barBtn, scale: 1, clientX: 210, clientY: 220 });
+    const gc = doc.dispatch('gesturechange', { target: barBtn, scale: 1.5, clientX: 210, clientY: 220 });
+    doc.dispatch('gestureend', { target: barBtn, scale: 1.5, clientX: 210, clientY: 220 });
+    expect(gs.defaultPrevented).toBe(true);
+    expect(gc.defaultPrevented).toBe(true);
+    expect(pinch).toHaveBeenCalledWith(200, 200, 1.5, 0, 0);
+
+    // 4. Normal wheel over an overflowing scrollable panel keeps scrolling itself (no preventDefault, no canvas wheel).
+    wheel.mockClear();
+    const wScroll = doc.dispatch('wheel', {
+      target: listRow,
+      clientX: 210,
+      clientY: 220,
+      deltaX: 0,
+      deltaY: 40,
+      deltaMode: 0,
+      shiftKey: false,
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+    });
+    expect(wScroll.defaultPrevented).toBe(false);
+    expect(wheel).not.toHaveBeenCalled();
+
+    // 5. Ctrl+wheel over a scrollable panel still zooms canvas (pinch never scrolls a list).
+    pinch.mockClear();
+    const wScrollPinch = doc.dispatch('wheel', {
+      target: listRow,
+      clientX: 210,
+      clientY: 220,
+      deltaX: 0,
+      deltaY: -30,
+      deltaMode: 0,
+      shiftKey: false,
+      altKey: false,
+      ctrlKey: true,
+      metaKey: false,
+    });
+    expect(wScrollPinch.defaultPrevented).toBe(true);
+    expect(pinch).toHaveBeenCalledTimes(1);
+
+    // 6. Modal dialog blocks both wheel and pinch from reaching canvas, while lockPageZoom still blocks page zoom on ctrl+wheel.
+    wheel.mockClear();
+    pinch.mockClear();
+    const wModal = doc.dispatch('wheel', {
+      target: modalBody,
+      clientX: 210,
+      clientY: 220,
+      deltaX: 10,
+      deltaY: 20,
+      deltaMode: 0,
+      shiftKey: false,
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+    });
+    expect(wModal.defaultPrevented).toBe(false);
+    expect(wheel).not.toHaveBeenCalled();
+    const wModalPinch = doc.dispatch('wheel', {
+      target: modalBody,
+      clientX: 210,
+      clientY: 220,
+      deltaX: 0,
+      deltaY: -30,
+      deltaMode: 0,
+      shiftKey: false,
+      altKey: false,
+      ctrlKey: true,
+      metaKey: false,
+    });
+    expect(wModalPinch.defaultPrevented).toBe(true);
+    expect(pinch).not.toHaveBeenCalled();
+
+    // 7. Wheel over an unrelated element outside the viewer or outside surface bounds is ignored.
+    const wOutside = doc.dispatch('wheel', {
+      target: outside,
+      clientX: 210,
+      clientY: 220,
+      deltaX: 20,
+      deltaY: 20,
+      deltaMode: 0,
+      shiftKey: false,
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+    });
+    expect(wOutside.defaultPrevented).toBe(false);
+    expect(wheel).not.toHaveBeenCalled();
+
+    const wOutOfBounds = doc.dispatch('wheel', {
+      target: barBtn,
+      clientX: 950,
+      clientY: 220,
+      deltaX: 20,
+      deltaY: 20,
+      deltaMode: 0,
+      shiftKey: false,
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+    });
+    expect(wOutOfBounds.defaultPrevented).toBe(false);
+    expect(wheel).not.toHaveBeenCalled();
+
+    // Direct helper sanity check.
+    expect(shouldBlockCanvasWheel(barBtn as unknown as EventTarget, surface as unknown as HTMLElement)).toBe(false);
+    expect(shouldBlockCanvasWheel(listRow as unknown as EventTarget, surface as unknown as HTMLElement)).toBe(true);
+    expect(shouldBlockCanvasWheel(modalBody as unknown as EventTarget, surface as unknown as HTMLElement)).toBe(true);
+
+    handle.destroy();
+  });
 });
 
 describe('attachKeyboard', () => {
@@ -532,8 +756,8 @@ describe('attachKeyboard', () => {
     expect(onInput).toHaveBeenCalledTimes(1);
 
     const unhandledEv = target.dispatch('keydown', {
-      key: 'r',
-      code: 'KeyR',
+      key: 'x',
+      code: 'KeyX',
       shiftKey: false,
       altKey: false,
       ctrlKey: false,
@@ -542,8 +766,48 @@ describe('attachKeyboard', () => {
     });
     expect(unhandledEv.defaultPrevented).toBe(false);
     expect(onInput).toHaveBeenCalledTimes(1);
-    expect(key).toHaveBeenCalledWith('r', 'KeyR', MOD_CMD, true);
+    expect(key).toHaveBeenCalledWith('x', 'KeyX', MOD_CMD, true);
 
+    handle.destroy();
+  });
+
+  it('never forwards browser chords (reload, close/new tab, quit, address bar) so they reach the browser', () => {
+    const target = new FakeTarget();
+    const key = vi.fn(() => true);
+    const handle = attachKeyboard({ key }, { target: target as unknown as EventTarget });
+    const base = { shiftKey: false, altKey: false, isComposing: false };
+    for (const [k, meta, ctrl] of [['r', true, false], ['R', false, true], ['w', true, false], ['t', false, true], ['l', true, false], ['q', true, false]] as const) {
+      const ev = target.dispatch('keydown', { key: k, code: `Key${k.toUpperCase()}`, metaKey: meta, ctrlKey: ctrl, ...base });
+      expect(ev.defaultPrevented).toBe(false);
+    }
+    expect(key).not.toHaveBeenCalled();
+    // Plain letters and PureRef chords (Space, Cmd+Space, Cmd+Y, Cmd+K, Cmd+O, Arrows, g/p, Alt+1, Shift+Cmd++) reach the core.
+    target.dispatch('keydown', { key: 'r', code: 'KeyR', metaKey: false, ctrlKey: false, ...base });
+    target.dispatch('keydown', { key: 'c', code: 'KeyC', metaKey: true, ctrlKey: false, ...base });
+    target.dispatch('keydown', { key: 'n', code: 'KeyN', metaKey: true, ctrlKey: false, ...base }); // text at pointer
+    target.dispatch('keydown', { key: '0', code: 'Digit0', metaKey: true, ctrlKey: false, ...base }); // reset zoom
+    target.dispatch('keydown', { key: ' ', code: 'Space', metaKey: false, ctrlKey: false, ...base }); // focus image
+    target.dispatch('keydown', { key: ' ', code: 'Space', metaKey: true, ctrlKey: false, ...base }); // focus canvas
+    target.dispatch('keydown', { key: 'y', code: 'KeyY', metaKey: true, ctrlKey: false, ...base }); // overlay selection
+    target.dispatch('keydown', { key: 'k', code: 'KeyK', metaKey: true, ctrlKey: false, ...base }); // new board
+    target.dispatch('keydown', { key: 'o', code: 'KeyO', metaKey: true, ctrlKey: false, ...base }); // optimize canvas
+    target.dispatch('keydown', { key: 'g', code: 'KeyG', metaKey: false, ctrlKey: false, ...base }); // toggle grid
+    target.dispatch('keydown', { key: 'p', code: 'KeyP', metaKey: false, ctrlKey: false, ...base }); // parent items
+    target.dispatch('keydown', { key: '1', code: 'Digit1', metaKey: false, ctrlKey: false, shiftKey: false, altKey: true, isComposing: false }); // theme preset
+    target.dispatch('keydown', { key: '+', code: 'Equal', metaKey: true, ctrlKey: false, shiftKey: true, altKey: false, isComposing: false }); // app opacity +
+    expect(key).toHaveBeenCalledTimes(13);
+    handle.destroy();
+  });
+
+  it('forwards a key release even from an editable target so a held Space or V/Z letter never sticks', () => {
+    const target = new FakeTarget();
+    const key = vi.fn(() => false);
+    const handle = attachKeyboard({ key }, { target: target as unknown as EventTarget, shouldIgnoreTarget: () => true });
+    const init = { key: 'v', code: 'KeyV', shiftKey: false, altKey: false, ctrlKey: false, metaKey: false, isComposing: false };
+    target.dispatch('keydown', init);
+    expect(key).not.toHaveBeenCalled();
+    target.dispatch('keyup', init);
+    expect(key).toHaveBeenCalledWith('v', 'KeyV', 0, false);
     handle.destroy();
   });
 
@@ -959,6 +1223,11 @@ describe('E12 editing input additions', () => {
     win.dispatch('blur');
     expect(pointer.mock.calls.map((c) => c[0])).toEqual(['down', 'cancel']);
 
+    // Window blur with nothing pressed still cancels so a held Space or letter cannot stick.
+    pointer.mockClear();
+    win.dispatch('blur');
+    expect(pointer.mock.calls.map((c) => c[0])).toEqual(['cancel']);
+
     // Second finger landing during a one-finger drag -> cancel, then pinch calls, and no up.
     pointer.mockClear();
     pinch.mockClear();
@@ -1011,6 +1280,31 @@ describe('E12 editing input additions', () => {
     expect(pointer.mock.calls).toEqual([['down', 1, 305, 305, 0, 0, 'mouse', 1, 0.5]]);
 
     handle.destroy();
+  });
+
+  it('follows the reduced-motion preference and stops listening on destroy', () => {
+    const mq = new FakeTarget() as FakeTarget & { matches: boolean };
+    mq.matches = true;
+    vi.stubGlobal('matchMedia', vi.fn(() => mq));
+    try {
+      const win = new FakeWindow();
+      const setReducedMotion = vi.fn();
+      const mock = { ...createMockApp(), setReducedMotion };
+      const controller = attachInput(new FakeElement() as unknown as HTMLElement, mock, {
+        win: win as unknown as Window,
+        doc: new FakeDocument() as unknown as Document,
+      });
+      expect(setReducedMotion).toHaveBeenLastCalledWith(true);
+      win.flushRaf();
+      mq.dispatch('change', { matches: false });
+      expect(setReducedMotion).toHaveBeenLastCalledWith(false);
+      expect(win.pendingRafCount()).toBeGreaterThan(0);
+      controller.destroy();
+      mq.dispatch('change', { matches: true });
+      expect(setReducedMotion).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('calls afterInput synchronously before handler returns for pointer, key, ui, and uiKey', () => {
@@ -1112,6 +1406,24 @@ describe('E12 editing input additions', () => {
     // Normal canvas focus delivers keys.
     target.dispatch('keydown', { key: 'v', code: 'KeyV', shiftKey: false, altKey: false, ctrlKey: false, metaKey: false, isComposing: false });
     expect(key).toHaveBeenCalledTimes(1);
+
+    handle.destroy();
+  });
+
+  it('wakes input handler when keyup commits a held-letter gesture', () => {
+    const target = new FakeTarget();
+    const doc = new FakeDocument();
+    const onInput = vi.fn();
+    const key = vi.fn((_k: string, _c: string, _m: number, down: boolean) => !down);
+
+    const handle = attachKeyboard(
+      { key },
+      { target: target as unknown as EventTarget, doc: doc as unknown as Document, onInput },
+    );
+
+    target.dispatch('keyup', { key: 's', code: 'KeyS', shiftKey: false, altKey: false, ctrlKey: false, metaKey: false });
+    expect(key).toHaveBeenCalledWith('s', 'KeyS', 0, false);
+    expect(onInput).toHaveBeenCalledTimes(1);
 
     handle.destroy();
   });

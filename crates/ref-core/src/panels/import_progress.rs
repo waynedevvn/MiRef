@@ -37,6 +37,8 @@ pub struct Progress {
     pub finished: bool,
     /// True if the user requested cancellation.
     pub cancelled: bool,
+    /// True when the import adds its items to the open board instead of a new board.
+    pub page: bool,
 }
 
 impl Progress {
@@ -149,13 +151,18 @@ pub fn on_finish(
     result: Result<crate::library::PreparedBoardImport, String>,
 ) -> Vec<Effect> {
     let Some(progress) = core.sync.import_progress.clone() else {
+        crate::pur_page::sweep(core, job_id);
         return Vec::new();
     };
     if progress.job_id != job_id || progress.cancelled {
+        crate::pur_page::sweep(core, job_id);
         return Vec::new();
     }
     if progress.backgrounded {
         core.media.busy = None;
+    }
+    if progress.page {
+        return crate::pur_page::on_finish(core, progress, result);
     }
     match result {
         Ok(prepared) => {
@@ -170,19 +177,7 @@ pub fn on_finish(
                     let has_warnings = !warnings.is_empty() || dropped > 0;
                     if progress.backgrounded || !has_warnings {
                         clear(core);
-                        let imgs = media_total.to_string();
-                        let nts = notes.to_string();
-                        let body = match warnings.len() {
-                            0 => trf("{images} images, {notes} notes", &[("images", &imgs), ("notes", &nts)]),
-                            1 => trf("{images} images, {notes} notes (1 warning)", &[("images", &imgs), ("notes", &nts)]),
-                            w => {
-                                let ws = w.to_string();
-                                trf(
-                                    "{images} images, {notes} notes ({count} warnings)",
-                                    &[("images", &imgs), ("notes", &nts), ("count", &ws)],
-                                )
-                            }
-                        };
+                        let body = summary_body(media_total, notes, warnings.len());
                         crate::panels::toasts::push_notice(core, trf("Imported {title}", &[("title", &title)]), body);
                     } else {
                         update(core, media_total, media_total, notes, dropped, warnings);
@@ -206,6 +201,23 @@ pub fn on_finish(
             clear(core);
             crate::panels::toasts::push_error(core, tr("Could not import board"), message.clone());
             vec![Effect::Error(message), Effect::View]
+        }
+    }
+}
+
+/// Toast body of a finished import: image and note counts plus the warning count.
+pub(crate) fn summary_body(media_total: usize, notes: usize, warnings: usize) -> String {
+    let imgs = media_total.to_string();
+    let nts = notes.to_string();
+    match warnings {
+        0 => trf("{images} images, {notes} notes", &[("images", &imgs), ("notes", &nts)]),
+        1 => trf("{images} images, {notes} notes (1 warning)", &[("images", &imgs), ("notes", &nts)]),
+        w => {
+            let ws = w.to_string();
+            trf(
+                "{images} images, {notes} notes ({count} warnings)",
+                &[("images", &imgs), ("notes", &nts), ("count", &ws)],
+            )
         }
     }
 }
@@ -582,6 +594,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
                 progress.cancelled = true;
             }
             core.sync.import_progress = None;
+            crate::pur_page::cancel(core);
             core.media.busy = None;
             core.dialog = None;
             let mut effects = vec![Effect::View];

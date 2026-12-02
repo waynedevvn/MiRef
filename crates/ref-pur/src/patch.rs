@@ -188,13 +188,17 @@ pub(crate) fn write(source: &[u8], before: &PurBoard, after: &PurBoard) -> Resul
                     != (i.x, i.y, i.scale_x, i.scale_y, i.rotation, i.crop)
             });
         let mut dims = None;
+        let mut format = None;
         if bytes_changed || geometry_changed {
-            let reader =
-                image::ImageReader::new(std::io::Cursor::new(&i.bytes)).with_guessed_format()?;
-            let (w, h) = reader
-                .into_dimensions()
+            let probed = crate::probe::probe(&i.bytes)
                 .with_context(|| format!("missing/invalid image bytes: {}", i.name))?;
+            let (w, h) = probed.upright();
             dims = Some((w as f64, h as f64));
+            // PureRef's own name for the real format (`JPG`, `TIFF`), never the file extension.
+            format = Some(
+                crate::probe::pureref_format(probed.mime)
+                    .with_context(|| format!("{} is not a format PureRef opens: {}", probed.mime, i.name))?,
+            );
         }
         let p = dims.map(|(w, h)| crate::geom::Placement::from_image(i, w, h));
         let default_world = p
@@ -236,7 +240,7 @@ pub(crate) fn write(source: &[u8], before: &PurBoard, after: &PurBoard) -> Resul
                 tx.execute("INSERT INTO images(id) VALUES (?)", [rid])?;
             }
             let (w, h) = dims.unwrap();
-            tx.execute("UPDATE images SET source_type=1,origin=?,source=?,format=?,checksum=?,data=?,width=?,height=? WHERE id=?",params![i.origin,i.source_path,i.ext.to_uppercase(),format!("{:x}",md5::compute(&i.bytes)),i.bytes,w,h,rid])?;
+            tx.execute("UPDATE images SET source_type=1,origin=?,source=?,format=?,checksum=?,data=?,width=?,height=? WHERE id=?",params![i.origin,i.source_path,format,format!("{:x}",md5::compute(&i.bytes)),i.bytes,w,h,rid])?;
             set(&tx, "items_images", "image", id, rid.into())?;
             if fresh {
                 let shared:Option<i64>=tx.query_row("SELECT id FROM images WHERE id<>? AND data=? AND origin=? AND source=? LIMIT 1",params![rid,i.bytes,i.origin,i.source_path],|r|r.get(0)).optional()?;
@@ -307,7 +311,20 @@ pub(crate) fn write(source: &[u8], before: &PurBoard, after: &PurBoard) -> Resul
                         [id],
                         |r| r.get(0),
                     )?;
-                    let itf = crate::v2::transform(&crate::v2::qbytes((&raw).into())?)?.0;
+                    let mut itf = crate::v2::transform(&crate::v2::qbytes((&raw).into())?)?.0;
+                    // New pixels of another size keep the image matrix's shear/mirror but are
+                    // re-centred where the old image's centre was, so the item does not shift.
+                    if bytes_changed
+                        && let Some((ow, oh)) =
+                            prev.and_then(|old| crate::probe::probe(&old.bytes)).map(|o| o.upright())
+                        && (ow as f64, oh as f64) != (p.w, p.h)
+                    {
+                        let (cx, cy) = itf.apply(ow as f64 / 2.0, oh as f64 / 2.0);
+                        let (nx, ny) = Aff { tx: 0.0, ty: 0.0, ..itf }.apply(p.w / 2.0, p.h / 2.0);
+                        itf.tx = cx - nx;
+                        itf.ty = cy - ny;
+                        set(&tx, "items_images", "image_transform", id, transform(itf).into())?;
+                    }
                     set(
                         &tx,
                         "items_images",
@@ -857,6 +874,51 @@ mod tests {
         out.extend_from_slice(&[0; 16]);
         out.extend_from_slice(&style.to_be_bytes());
         out
+    }
+
+    /// Every `images.format` cell of a written document.
+    fn formats(raw: &[u8]) -> Vec<String> {
+        let tmp = TempDb::new().unwrap();
+        std::fs::write(&tmp.0, crate::v2::sqlite_bytes(raw, crate::v2::sqlite_offset(raw).unwrap())).unwrap();
+        let db = Connection::open(&tmp.0).unwrap();
+        let mut q = db.prepare("SELECT format FROM images ORDER BY id").unwrap();
+        q.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    #[test]
+    fn format_comes_from_the_bytes_and_a_resized_replacement_stays_centred() {
+        let mut jpeg = vec![];
+        image::RgbImage::from_pixel(24, 12, image::Rgb([1, 2, 3]))
+            .write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+        let mut photo = image(1, "photo");
+        (photo.bytes, photo.ext, photo.crop, photo.rotation) = (jpeg, "jpeg".into(), None, 0.0);
+        let board = PurBoard {
+            version: String::new(),
+            images: vec![photo],
+            texts: vec![],
+            groups: vec![],
+            drawings: vec![],
+            scene: Default::default(),
+            warnings: vec![],
+        };
+        let raw = crate::write_v2::write(&board).unwrap();
+        assert_eq!(formats(&raw), ["JPG"], "PureRef's name, not the `.jpeg` extension");
+
+        // New pixels of another size (40 × 12 PNG) at the same place and scale.
+        let mut value = read_lossless_bytes(raw).unwrap();
+        let centre = |i: &crate::PurImage, w: f64, h: f64| (i.x + w * i.scale_x.abs() / 2.0, i.y + h * i.scale_y.abs() / 2.0);
+        let before = centre(&value.board.images[0], 24.0, 12.0);
+        let mut wide = vec![];
+        image::RgbImage::from_pixel(40, 12, image::Rgb([9, 9, 9]))
+            .write_to(&mut std::io::Cursor::new(&mut wide), image::ImageFormat::Png)
+            .unwrap();
+        value.board.images[0].bytes = wide;
+        let out = write(&value.source, &value.source_board, &value.board).unwrap();
+        assert_eq!(formats(&out).last().map(String::as_str), Some("PNG"), "the new resource row");
+        let back = crate::read_bytes(&out).unwrap();
+        let after = centre(&back.images[0], 40.0, 12.0);
+        assert!((after.0 - before.0).abs() < 1e-6 && (after.1 - before.1).abs() < 1e-6, "{before:?} -> {after:?}");
     }
 
     #[test]

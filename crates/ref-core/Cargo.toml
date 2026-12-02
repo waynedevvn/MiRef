@@ -8,6 +8,7 @@ license.workspace = true
 ref-editor = { path = "../ref-editor" }
 ref-text = { path = "../ref-text" }
 anyhow = "1"
+freedraw = "=1.0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 postcard = { version = "1", features = ["use-std"] }
@@ -25,6 +26,8 @@ ref-keep = { path = "../ref-keep" }
 # Same Loro as ref-editor; only to read version vectors of kept entries (keep.rs, doc.rs).
 loro = "1.18"
 semver = "1"
+# WHATWG URL parsing (the parser reqwest uses) for automatic-fetch host checks.
+url = "2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ref-pur = { path = "../ref-pur" }

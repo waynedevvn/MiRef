@@ -14,21 +14,14 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_TEXT, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_TEXT, CF_TIFF, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::core::{Owned, PCWSTR, w};
 
 const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFF_FFFF;
 const CLIPBOARD_OPEN_ATTEMPTS: usize = 6;
 const CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(10);
-
-// Win32 DIB compression constants (BI_*).
-const BI_RGB: u32 = 0;
-const BI_BITFIELDS: u32 = 3;
-const BI_JPEG: u32 = 4;
-const BI_PNG: u32 = 5;
-const BI_ALPHABITFIELDS: u32 = 6;
-const MAX_DIB_DIM: u32 = 32_768;
+const MAX_PUREREF_BINARY_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) static CF_GIF: LazyLock<u32> = LazyLock::new(|| register_format(w!("GIF")));
 pub(super) static CF_IMAGE_GIF: LazyLock<u32> = LazyLock::new(|| register_format(w!("image/gif")));
@@ -38,6 +31,12 @@ pub(super) static CF_PNG: LazyLock<u32> = LazyLock::new(|| register_format(w!("P
 pub(super) static CF_IMAGE_PNG: LazyLock<u32> = LazyLock::new(|| register_format(w!("image/png")));
 pub(super) static CF_JFIF: LazyLock<u32> = LazyLock::new(|| register_format(w!("JFIF")));
 pub(super) static CF_IMAGE_JPEG: LazyLock<u32> = LazyLock::new(|| register_format(w!("image/jpeg")));
+pub(super) static CF_IMAGE_AVIF: LazyLock<u32> = LazyLock::new(|| register_format(w!("image/avif")));
+pub(super) static CF_IMAGE_HEIC: LazyLock<u32> = LazyLock::new(|| register_format(w!("image/heic")));
+pub(super) static CF_IMAGE_HEIF: LazyLock<u32> = LazyLock::new(|| register_format(w!("image/heif")));
+pub(super) static CF_IMAGE_SVG: LazyLock<u32> = LazyLock::new(|| register_format(w!("image/svg+xml")));
+pub(super) static CF_IMAGE_QOI: LazyLock<u32> = LazyLock::new(|| register_format(w!("image/qoi")));
+pub(super) static CF_IMAGE_BMP: LazyLock<u32> = LazyLock::new(|| register_format(w!("image/bmp")));
 pub(super) static CF_HTML: LazyLock<u32> = LazyLock::new(|| register_format(w!("HTML Format")));
 pub(super) static CF_URL_W: LazyLock<u32> =
     LazyLock::new(|| register_format(w!("UniformResourceLocatorW")));
@@ -49,6 +48,15 @@ pub(super) static CF_FILE_GROUP_DESCRIPTOR_A: LazyLock<u32> =
     LazyLock::new(|| register_format(w!("FileGroupDescriptor")));
 pub(super) static CF_FILE_CONTENTS: LazyLock<u32> =
     LazyLock::new(|| register_format(w!("FileContents")));
+// Qt registers custom QMimeData formats on Windows as `application/x-qt-windows-mime;value="<mime>"`
+// or as the raw MIME name itself (`pureref/binary`), depending on Qt version / QLastResortMimes.
+pub(super) static CF_PUREREF_QT_MIME: LazyLock<u32> = LazyLock::new(|| {
+    register_format(w!("application/x-qt-windows-mime;value=\"pureref/binary\""))
+});
+pub(super) static CF_PUREREF_BINARY: LazyLock<u32> =
+    LazyLock::new(|| register_format(w!("pureref/binary")));
+pub(super) static CF_PUREREF_ANYMIME: LazyLock<u32> =
+    LazyLock::new(|| register_format(w!("com.trolltech.anymime.pureref--binary")));
 
 fn register_format(name: PCWSTR) -> u32 {
     let id = unsafe { RegisterClipboardFormatW(name) };
@@ -61,17 +69,25 @@ fn register_format(name: PCWSTR) -> u32 {
     id
 }
 
-/// Priority-ordered registered raw image clipboard formats `(format_id, core_uti)`.
-pub(super) fn registered_image_formats() -> [(u32, &'static str); 8] {
+/// Priority-ordered registered raw image clipboard formats `(format_id, core_uti)`, in the core's
+/// `raw_image_rank` order. Every one is an encoded file a source registered under its own type, so
+/// all of them precede the `CF_DIBV5`/`CF_DIB` bitmaps Windows synthesizes.
+pub(super) fn registered_image_formats() -> [(u32, &'static str); 14] {
     [
         (*CF_GIF, "com.compuserve.gif"),
         (*CF_IMAGE_GIF, "com.compuserve.gif"),
         (*CF_IMAGE_WEBP, "image/webp"),
         (*CF_WEBP, "image/webp"),
+        (*CF_IMAGE_AVIF, "image/avif"),
+        (*CF_IMAGE_HEIC, "image/heic"),
+        (*CF_IMAGE_HEIF, "image/heif"),
         (*CF_PNG, "public.png"),
         (*CF_IMAGE_PNG, "public.png"),
         (*CF_JFIF, "public.jpeg"),
         (*CF_IMAGE_JPEG, "public.jpeg"),
+        (*CF_IMAGE_SVG, "image/svg+xml"),
+        (*CF_IMAGE_QOI, "image/qoi"),
+        (*CF_IMAGE_BMP, "image/bmp"),
     ]
 }
 
@@ -137,11 +153,19 @@ impl Drop for LockedGlobal {
 }
 
 fn read_clipboard_bytes(format: u32) -> Option<Vec<u8>> {
+    read_clipboard_bytes_max(format, usize::MAX)
+}
+
+/// Read one clipboard format, refusing it before copying when its `GlobalSize` exceeds `max`.
+fn read_clipboard_bytes_max(format: u32, max: usize) -> Option<Vec<u8>> {
     if format == 0 {
         return None;
     }
     let handle = unsafe { GetClipboardData(format) }.ok()?;
     let locked = LockedGlobal::lock(HGLOBAL(handle.0))?;
+    if locked.size > max {
+        return None;
+    }
     let bytes = locked.as_bytes();
     (!bytes.is_empty()).then(|| bytes.to_vec())
 }
@@ -149,24 +173,44 @@ fn read_clipboard_bytes(format: u32) -> Option<Vec<u8>> {
 /// Read files, raw images (PNG/GIF/WebP/JPEG/CF_DIBV5/CF_DIB), URLs, HTML ("HTML Format"),
 /// or plain text from the Windows clipboard into the shared `SyncSnapshot`.
 pub fn read_clipboard() -> SyncSnapshot {
-    let Some(_guard) = ClipboardGuard::open() else {
-        return SyncSnapshot::default();
-    };
+    // File promises (Outlook, browsers) through the same bounded `IDataObject` reader as a drop,
+    // before the clipboard is opened here (OLE opens it itself while reading `FileContents`).
+    // Promised `.url` shortcuts come back as URLs (or local paths) on the same item.
+    let promised = super::drag::clipboard_promised_files();
 
-    let mut item = SyncItem::default();
+    let Some(_guard) = ClipboardGuard::open() else {
+        return if promised.promised_files.is_empty() && promised.urls.is_empty() && promised.local_paths.is_empty() {
+            SyncSnapshot::default()
+        } else {
+            SyncSnapshot { items: vec![promised] }
+        };
+    };
+    let mut item = promised;
 
     // 1. Local files (CF_HDROP).
     if let Ok(handle) = unsafe { GetClipboardData(CF_HDROP.0 as u32) }
         && let Some(locked) = LockedGlobal::lock(HGLOBAL(handle.0))
     {
         let hdrop = HDROP(locked.ptr as *mut _);
-        item.local_paths = read_hdrop_paths(hdrop);
+        item.local_paths.extend(read_hdrop_paths(hdrop));
     }
 
-    // 2. Raw images in priority order (GIF > WebP > PNG > JPEG > CF_DIBV5 > CF_DIB).
+    // PureRef clipboard binary (Qt custom Windows clipboard format), read first: its companion
+    // image is bounded.
+    for fmt in [*CF_PUREREF_QT_MIME, *CF_PUREREF_BINARY, *CF_PUREREF_ANYMIME] {
+        if let Some(bytes) = read_clipboard_bytes_max(fmt, MAX_PUREREF_BINARY_BYTES)
+            && !bytes.is_empty()
+        {
+            item.pureref_binary = Some(bytes);
+            break;
+        }
+    }
+    let image_cap = super::super::clipboard_image_cap(item.pureref_binary.is_some());
+
+    // 2. Raw images in priority order (registered encoded formats, then CF_DIBV5 > CF_DIB).
     for (fmt, uti) in registered_image_formats() {
-        if let Some(bytes) = read_clipboard_bytes(fmt)
-            && ref_core::library::sniff_mime_and_dims(&bytes).0.starts_with("image/")
+        if let Some(bytes) = read_clipboard_bytes_max(fmt, image_cap)
+            && ref_core::library::probe_media(&bytes).is_some_and(|(mime, _, _)| mime.starts_with("image/"))
         {
             item.images.push(RawImage { uti: uti.to_owned(), bytes });
             break;
@@ -174,8 +218,8 @@ pub fn read_clipboard() -> SyncSnapshot {
     }
     if item.images.is_empty() {
         for dib_fmt in [CF_DIBV5.0 as u32, CF_DIB.0 as u32] {
-            if let Some(bytes) = read_clipboard_bytes(dib_fmt)
-                && let Some(raw) = dib_to_raw_image(&bytes)
+            if let Some(bytes) = read_clipboard_bytes_max(dib_fmt, image_cap)
+                && let Some(raw) = super::super::dib::dib_to_raw_image_max(&bytes, image_cap)
             {
                 item.images.push(raw);
                 break;
@@ -214,6 +258,7 @@ pub fn read_clipboard() -> SyncSnapshot {
         && item.urls.is_empty()
         && item.html.is_empty()
         && item.text.as_deref().is_none_or(|t| t.is_empty())
+        && item.pureref_binary.is_none()
     {
         return SyncSnapshot::default();
     }
@@ -221,9 +266,28 @@ pub fn read_clipboard() -> SyncSnapshot {
 }
 
 /// Write plain UTF-16 text to the Windows clipboard with brief lock retry.
-/// Put a PNG on the clipboard as "PNG" (keeps alpha) and as CF_DIB (for apps that only read bitmaps).
-pub fn write_clipboard_png(png: &[u8]) {
-    let dib = png_to_dib(png);
+/// Registered clipboard formats for an encoded image MIME (a PNG goes in as the "PNG" rendition itself).
+fn exact_formats(mime: &str) -> Vec<u32> {
+    match mime {
+        "image/jpeg" => vec![*CF_JFIF, *CF_IMAGE_JPEG],
+        "image/gif" => vec![*CF_GIF, *CF_IMAGE_GIF],
+        "image/webp" => vec![*CF_IMAGE_WEBP, *CF_WEBP],
+        "image/avif" => vec![*CF_IMAGE_AVIF],
+        "image/heic" => vec![*CF_IMAGE_HEIC],
+        "image/heif" => vec![*CF_IMAGE_HEIF],
+        "image/svg+xml" => vec![*CF_IMAGE_SVG],
+        "image/qoi" => vec![*CF_IMAGE_QOI],
+        "image/bmp" => vec![*CF_IMAGE_BMP],
+        "image/tiff" => vec![CF_TIFF.0 as u32],
+        _ => Vec::new(),
+    }
+}
+
+/// ONE clipboard item: the payload text, the exact encoded image under its registered formats, and the PNG
+/// rendition (the bytes themselves for a PNG, else `compat`) as "PNG", CF_DIBV5 and CF_DIB.
+pub fn write_clipboard_image(text: &str, mime: &str, bytes: &[u8], compat: Option<&[u8]>) {
+    let png = if mime == "image/png" { Some(bytes) } else { compat };
+    let bitmaps = png.and_then(png_to_bitmaps);
     let Some(_guard) = ClipboardGuard::open() else {
         return;
     };
@@ -231,8 +295,19 @@ pub fn write_clipboard_png(png: &[u8]) {
         eprintln!("miref: EmptyClipboard failed: {err}");
         return;
     }
-    set_clipboard_bytes(*CF_PNG, png);
-    if let Some(dib) = dib {
+    if !text.is_empty() {
+        set_clipboard_utf16(text);
+    }
+    if mime != "image/png" {
+        for format in exact_formats(mime) {
+            set_clipboard_bytes(format, bytes);
+        }
+    }
+    if let Some(png) = png {
+        set_clipboard_bytes(*CF_PNG, png);
+    }
+    if let Some((dibv5, dib)) = bitmaps {
+        set_clipboard_bytes(CF_DIBV5.0 as u32, &dibv5);
         set_clipboard_bytes(CF_DIB.0 as u32, &dib);
     }
 }
@@ -262,8 +337,9 @@ fn set_clipboard_bytes(format: u32, bytes: &[u8]) {
     }
 }
 
-/// Decode a PNG into a bottom-up 32-bit BGRA DIB (BITMAPINFOHEADER + pixels).
-fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
+/// Decode a PNG into bottom-up 32-bit straight-alpha BGRA bitmaps: a `BITMAPV5HEADER` DIB with an explicit
+/// alpha mask (CF_DIBV5, read by apps that keep transparency) and a `BITMAPINFOHEADER` BI_RGB DIB (CF_DIB).
+fn png_to_bitmaps(png: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
     decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
     let mut reader = decoder.read_info().ok()?;
@@ -275,23 +351,40 @@ fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
         png::ColorType::GrayscaleAlpha => 2,
         _ => return None,
     };
-    let mut out = Vec::with_capacity(40 + w * h * 4);
-    out.extend_from_slice(&40u32.to_le_bytes());
-    out.extend_from_slice(&(w as i32).to_le_bytes());
-    out.extend_from_slice(&(h as i32).to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&32u16.to_le_bytes());
-    out.extend_from_slice(&[0; 4]); // BI_RGB
-    out.extend_from_slice(&((w * h * 4) as u32).to_le_bytes());
-    out.extend_from_slice(&[0; 16]);
+    let size = (w * h * 4) as u32;
+    let mut pixels = Vec::with_capacity(w * h * 4);
     for row in (0..h).rev() {
         let line = &buf[row * frame.line_size..row * frame.line_size + w * channels];
         for px in line.chunks_exact(channels) {
             let (r, g, b, a) = if channels == 4 { (px[0], px[1], px[2], px[3]) } else { (px[0], px[0], px[0], px[1]) };
-            out.extend_from_slice(&[b, g, r, a]);
+            pixels.extend_from_slice(&[b, g, r, a]);
         }
     }
-    Some(out)
+    let common = |out: &mut Vec<u8>, header: u32, compression: u32| {
+        out.extend_from_slice(&header.to_le_bytes());
+        out.extend_from_slice(&(w as i32).to_le_bytes());
+        out.extend_from_slice(&(h as i32).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&compression.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&[0; 16]);
+    };
+    let mut dib = Vec::with_capacity(40 + pixels.len());
+    common(&mut dib, 40, 0); // BI_RGB
+    dib.extend_from_slice(&pixels);
+    let mut v5 = Vec::with_capacity(124 + pixels.len());
+    common(&mut v5, 124, 3); // BI_BITFIELDS
+    for mask in [0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000] {
+        v5.extend_from_slice(&mask.to_le_bytes());
+    }
+    v5.extend_from_slice(b"BGRs"); // LCS_sRGB, little-endian 'sRGB'
+    v5.extend_from_slice(&[0; 36 + 12]); // endpoints, gamma
+    v5.extend_from_slice(&4u32.to_le_bytes()); // LCS_GM_IMAGES
+    v5.extend_from_slice(&[0; 12]); // profile data, profile size, reserved
+    debug_assert_eq!(v5.len(), 124);
+    v5.extend_from_slice(&pixels);
+    Some((v5, dib))
 }
 
 pub fn write_clipboard_text(text: &str) {
@@ -305,24 +398,12 @@ pub fn write_clipboard_text(text: &str) {
     set_clipboard_utf16(text);
 }
 
-/// Put text, a PNG and a CF_DIB into ONE clipboard item; an empty `text` writes the image alone.
+/// Put text and a PNG (with its CF_DIBV5/CF_DIB bitmaps) into ONE clipboard item; an empty `text` writes the
+/// image alone, no PNG writes the text alone.
 pub fn write_clipboard_rich(text: &str, png: Option<&[u8]>) {
-    let dib = png.and_then(png_to_dib);
-    let Some(_guard) = ClipboardGuard::open() else {
-        return;
-    };
-    if let Err(err) = unsafe { EmptyClipboard() } {
-        eprintln!("miref: EmptyClipboard failed: {err}");
-        return;
-    }
-    if !text.is_empty() {
-        set_clipboard_utf16(text);
-    }
-    if let Some(png) = png {
-        set_clipboard_bytes(*CF_PNG, png);
-    }
-    if let Some(dib) = dib {
-        set_clipboard_bytes(CF_DIB.0 as u32, &dib);
+    match png {
+        Some(png) => write_clipboard_image(text, "image/png", png, None),
+        None => write_clipboard_text(text),
     }
 }
 
@@ -500,232 +581,9 @@ pub(super) fn parse_cf_html(bytes: &[u8]) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-/// Convert raw `CF_DIBV5` or `CF_DIB` clipboard/drag bytes into a core [`RawImage`].
-///
-/// Decodes 24-bit and 32-bit uncompressed DIBs directly into lossless PNG so `CF_DIBV5`
-/// alpha masks are preserved accurately and Windows GDI's all-zero-alpha 32bpp quirk never
-/// produces invisible images; falls back to wrapping a `BITMAPFILEHEADER` for indexed/RLE DIBs.
-pub(super) fn dib_to_raw_image(dib: &[u8]) -> Option<RawImage> {
-    if dib.len() < 40 {
-        return None;
-    }
-    let header_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
-    if header_size < 40 || header_size > dib.len() {
-        return None;
-    }
-    let width_i32 = i32::from_le_bytes(dib[4..8].try_into().ok()?);
-    let height_i32 = i32::from_le_bytes(dib[8..12].try_into().ok()?);
-    let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
-    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
-    let colors_used = u32::from_le_bytes(dib[32..36].try_into().ok()?);
-
-    if width_i32 <= 0 || height_i32 == 0 {
-        return None;
-    }
-    let width = width_i32 as u32;
-    let height = height_i32.unsigned_abs();
-    if width > MAX_DIB_DIM || height > MAX_DIB_DIM {
-        return None;
-    }
-
-    // Embedded PNG / JPEG inside BITMAPV4/V5HEADER.
-    if compression == BI_PNG {
-        let payload = dib.get(header_size..)?.to_vec();
-        return (!payload.is_empty()).then_some(RawImage { uti: "public.png".into(), bytes: payload });
-    }
-    if compression == BI_JPEG {
-        let payload = dib.get(header_size..)?.to_vec();
-        return (!payload.is_empty()).then_some(RawImage { uti: "public.jpeg".into(), bytes: payload });
-    }
-
-    // Compute exact offset from start of DIB to pixel array.
-    // For BITMAPINFOHEADER (40 bytes), BI_BITFIELDS appends 3 DWORD masks (12 bytes) and
-    // BI_ALPHABITFIELDS appends 4 DWORD masks (16 bytes). For BITMAPV2..V5 (>= 52 bytes),
-    // the channel masks are already part of the header itself.
-    let extra_masks = if header_size == 40 {
-        match compression {
-            BI_BITFIELDS => 12usize,
-            BI_ALPHABITFIELDS => 16usize,
-            _ => 0usize,
-        }
-    } else {
-        0usize
-    };
-    let palette_entries = if bit_count <= 8 {
-        if colors_used == 0 { 1usize << bit_count } else { colors_used as usize }
-    } else if header_size == 40
-        && compression != BI_BITFIELDS
-        && compression != BI_ALPHABITFIELDS
-        && colors_used > 0
-    {
-        // Only treat biClrUsed as an inline color table for >8bpp DIBs if the buffer actually
-        // has room for both the palette and the full pixel array.
-        let bpp = (bit_count / 8) as usize;
-        let row_stride = ((width as usize).saturating_mul(bpp) + 3) & !3;
-        let pixel_bytes = row_stride.saturating_mul(height as usize);
-        let with_palette = header_size
-            .saturating_add(extra_masks)
-            .saturating_add((colors_used as usize).saturating_mul(4))
-            .saturating_add(pixel_bytes);
-        if with_palette <= dib.len() { colors_used as usize } else { 0usize }
-    } else {
-        0usize
-    };
-    let pixel_offset = header_size
-        .checked_add(extra_masks)?
-        .checked_add(palette_entries.checked_mul(4)?)?;
-    if pixel_offset >= dib.len() {
-        return None;
-    }
-
-    // Direct RGBA -> PNG conversion for 32bpp and 24bpp uncompressed DIBs.
-    if matches!(bit_count, 24 | 32)
-        && matches!(compression, BI_RGB | BI_BITFIELDS | BI_ALPHABITFIELDS)
-        && let Some(png_bytes) = decode_dib_24_32_to_png(
-            dib,
-            header_size,
-            pixel_offset,
-            width,
-            height,
-            height_i32 < 0,
-            bit_count,
-            compression,
-        )
-    {
-        return Some(RawImage { uti: "public.png".into(), bytes: png_bytes });
-    }
-
-    // General fallback: wrap with a valid 14-byte BITMAPFILEHEADER.
-    let file_size = u32::try_from(14usize.checked_add(dib.len())?).ok()?;
-    let bmp_pixel_offset = u32::try_from(14usize.checked_add(pixel_offset)?).ok()?;
-    let mut bmp = Vec::with_capacity(file_size as usize);
-    bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&file_size.to_le_bytes());
-    bmp.extend_from_slice(&[0u8; 4]);
-    bmp.extend_from_slice(&bmp_pixel_offset.to_le_bytes());
-    bmp.extend_from_slice(dib);
-    Some(RawImage { uti: "com.microsoft.bmp".into(), bytes: bmp })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn decode_dib_24_32_to_png(
-    dib: &[u8],
-    header_size: usize,
-    pixel_offset: usize,
-    width: u32,
-    height: u32,
-    top_down: bool,
-    bit_count: u16,
-    compression: u32,
-) -> Option<Vec<u8>> {
-    let w = width as usize;
-    let h = height as usize;
-    let bpp = (bit_count / 8) as usize;
-    let row_stride = (w.checked_mul(bpp)? + 3) & !3;
-    let needed = row_stride.checked_mul(h)?;
-    let pixels = dib.get(pixel_offset..pixel_offset.checked_add(needed)?)?;
-
-    let (r_mask, g_mask, b_mask, a_mask) = if bit_count == 32
-        && (compression == BI_BITFIELDS || compression == BI_ALPHABITFIELDS)
-    {
-        let r = u32::from_le_bytes(dib.get(40..44)?.try_into().ok()?);
-        let g = u32::from_le_bytes(dib.get(44..48)?.try_into().ok()?);
-        let b = u32::from_le_bytes(dib.get(48..52)?.try_into().ok()?);
-        let a = if header_size >= 56 || compression == BI_ALPHABITFIELDS {
-            u32::from_le_bytes(dib.get(52..56)?.try_into().ok()?)
-        } else {
-            0
-        };
-        (r, g, b, a)
-    } else {
-        (0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000)
-    };
-
-    let mut rgba = vec![0u8; w.checked_mul(h)?.checked_mul(4)?];
-    let mut any_nonzero_alpha = false;
-    let has_alpha_channel = bit_count == 32 && a_mask != 0;
-
-    for y in 0..h {
-        let src_y = if top_down { y } else { h - 1 - y };
-        let src_row = &pixels[src_y * row_stride..src_y * row_stride + w * bpp];
-        let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
-        if bit_count == 24 {
-            for x in 0..w {
-                let s = x * 3;
-                let d = x * 4;
-                dst_row[d] = src_row[s + 2];
-                dst_row[d + 1] = src_row[s + 1];
-                dst_row[d + 2] = src_row[s];
-                dst_row[d + 3] = 255;
-            }
-        } else if compression == BI_RGB {
-            for x in 0..w {
-                let s = x * 4;
-                let d = x * 4;
-                let a = src_row[s + 3];
-                if a != 0 {
-                    any_nonzero_alpha = true;
-                }
-                dst_row[d] = src_row[s + 2];
-                dst_row[d + 1] = src_row[s + 1];
-                dst_row[d + 2] = src_row[s];
-                dst_row[d + 3] = a;
-            }
-        } else {
-            for x in 0..w {
-                let s = x * 4;
-                let d = x * 4;
-                let px = u32::from_le_bytes([
-                    src_row[s],
-                    src_row[s + 1],
-                    src_row[s + 2],
-                    src_row[s + 3],
-                ]);
-                let a = if a_mask != 0 { extract_masked_channel(px, a_mask) } else { 255 };
-                if a != 0 {
-                    any_nonzero_alpha = true;
-                }
-                dst_row[d] = extract_masked_channel(px, r_mask);
-                dst_row[d + 1] = extract_masked_channel(px, g_mask);
-                dst_row[d + 2] = extract_masked_channel(px, b_mask);
-                dst_row[d + 3] = a;
-            }
-        }
-    }
-
-    // Many Windows apps (Paint, Snipping Tool, GDI screen capture) write 32bpp XRGB DIBs
-    // with alpha = 0 on every pixel. Treat all-zero alpha as opaque so pasted images stay visible.
-    if has_alpha_channel && !any_nonzero_alpha {
-        for chunk in rgba.chunks_exact_mut(4) {
-            chunk[3] = 255;
-        }
-    }
-
-    let mut out = Vec::new();
-    let mut encoder = png::Encoder::new(&mut out, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().ok()?;
-    writer.write_image_data(&rgba).ok()?;
-    writer.finish().ok()?;
-    Some(out)
-}
-
-fn extract_masked_channel(pixel: u32, mask: u32) -> u8 {
-    if mask == 0 {
-        return 0;
-    }
-    let shift = mask.trailing_zeros();
-    let max_val = mask >> shift;
-    let val = (pixel & mask) >> shift;
-    if max_val == 255 {
-        val as u8
-    } else if max_val > 0 {
-        ((u64::from(val) * 255 + u64::from(max_val) / 2) / u64::from(max_val)).min(255) as u8
-    } else {
-        0
-    }
-}
+/// Re-export the shared platform-neutral `CF_DIBV5` / `CF_DIB` decoder (`platform::dib`) so
+/// clipboard and OLE drag share one implementation that is also unit-tested on macOS/Linux.
+pub(super) use super::super::dib::dib_to_raw_image;
 
 /// Parse a Windows `.url` Internet Shortcut file (`[InternetShortcut]\r\nURL=https://...`).
 pub(super) fn parse_internet_shortcut_url(bytes: &[u8]) -> Option<String> {

@@ -556,9 +556,10 @@ fn read_db(db: &Connection, header: &[u8]) -> Result<PurBoard> {
                 }
                 let (mut iw, mut ih) = (s.w, s.h);
                 if iw <= 0.0 || ih <= 0.0 {
-                    let d = image::ImageReader::new(std::io::Cursor::new(&s.bytes))
-                        .with_guessed_format()?
-                        .into_dimensions()?;
+                    // Upright natural size, matching PureRef's auto-transformed reader.
+                    let d = crate::probe::probe(&s.bytes)
+                        .context("unreadable image header")?
+                        .upright();
                     (iw, ih) = (d.0 as f64, d.1 as f64);
                 }
                 let pix = itf.then(&w);

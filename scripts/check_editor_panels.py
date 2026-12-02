@@ -10,7 +10,7 @@ import re
 import sys
 
 # Editor-only panels that the core returns only while a menu or dialog is open: no sign of "this is an editor".
-OPEN_ONLY = {"mainMenu", "settings", "importMedia", "importProgress"}
+OPEN_ONLY = {"mainMenu", "settings", "importMedia", "importProgress", "importChoice"}
 
 def read(path):
     with open(path, encoding="utf-8") as f:

@@ -14,10 +14,8 @@ import {
   createMediaWorkerPool,
   filenameFromUrl,
   formatPickerAccept,
-  isHeicHeader,
   parseUriList,
   prepareInWorker,
-  renameHeicToJpeg,
   toOwnedBytes,
   type PreparedMeta,
 } from '../../src/media';
@@ -29,12 +27,6 @@ const tinyPng = new Uint8Array([
   0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
   0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02,
   0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-]);
-
-const tinyJpeg = new Uint8Array([
-  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
-  0x00, 0x01, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x00, 0x20, 0x01, 0x01, 0x11,
-  0x00, 0xff, 0xd9,
 ]);
 
 function makeFtyp(brand: string, compat: string[] = []): Uint8Array {
@@ -187,28 +179,7 @@ describe('EXIF orientation fixture (spec 6.5)', () => {
   });
 });
 
-describe('HEIC detection & helpers', () => {
-  it('detects HEIC/HEIF ftyp brands without flagging AVIF or MP4', () => {
-    expect(isHeicHeader(makeFtyp('heic'))).toBe(true);
-    expect(isHeicHeader(makeFtyp('heix'))).toBe(true);
-    expect(isHeicHeader(makeFtyp('hevc'))).toBe(true);
-    expect(isHeicHeader(makeFtyp('hevx'))).toBe(true);
-    expect(isHeicHeader(makeFtyp('mif1', ['heic']))).toBe(true);
-    expect(isHeicHeader(makeFtyp('msf1'))).toBe(true);
-    // AVIF and MP4 must never be classified as HEIC.
-    expect(isHeicHeader(makeFtyp('avif'))).toBe(false);
-    expect(isHeicHeader(makeFtyp('avis'))).toBe(false);
-    expect(isHeicHeader(makeFtyp('mif1', ['avif', 'miaf']))).toBe(false);
-    expect(isHeicHeader(makeFtyp('isom', ['mp42']))).toBe(false);
-    expect(isHeicHeader(tinyPng)).toBe(false);
-  });
-
-  it('renames .heic/.heif extensions to .jpg', () => {
-    expect(renameHeicToJpeg('IMG_1234.HEIC')).toBe('IMG_1234.jpg');
-    expect(renameHeicToJpeg('photo.heif')).toBe('photo.jpg');
-    expect(renameHeicToJpeg('photo')).toBe('photo.jpg');
-  });
-
+describe('media helpers', () => {
   it('parses uri-list, url filenames, picker accept, and owned byte buffers', () => {
     expect(parseUriList('# comment\r\nhttps://example.com/a.png\n\nhttps://example.com/b.jpg\n')).toEqual([
       'https://example.com/a.png',
@@ -216,6 +187,7 @@ describe('HEIC detection & helpers', () => {
     ]);
     expect(filenameFromUrl('https://example.com/path/my%20art.png?w=100#top')).toBe('my art.png');
     expect(formatPickerAccept(['png', 'jpg'], true)).toBe('image/*,video/*');
+    expect(formatPickerAccept(['pur'], true)).toBe('.pur');
     expect(formatPickerAccept(['png', '.jpg'], false)).toBe('.png,.jpg');
     expect(toOwnedBytes(tinyPng)).toBe(tinyPng);
     const sub = tinyPng.subarray(2, 10);
@@ -226,7 +198,7 @@ describe('HEIC detection & helpers', () => {
   });
 });
 
-describe('media worker pipeline (HEIC, IndexedDB write, pool sizing)', () => {
+describe('media worker pipeline (originals, IndexedDB write, pool sizing)', () => {
   it('sizes worker pool to 1 on phones and 2 on desktop', () => {
     const phonePool = createMediaWorkerPool({ phone: true, localDeps: {} });
     const deskPool = createMediaWorkerPool({ phone: false, localDeps: {} });
@@ -236,58 +208,42 @@ describe('media worker pipeline (HEIC, IndexedDB write, pool sizing)', () => {
     deskPool.destroy();
   });
 
-  it('converts HEIC to JPEG with a stubbed decoder, hashes the JPEG, and stores it via E14 worker entry', async () => {
+  it('stores HEIC as its original bytes, never converted', async () => {
     const factory = new IDBFactory();
     const heicBytes = makeFtyp('heic');
-    const seenMimes: string[] = [];
-    const prepareMedia = (bytes: Uint8Array): PreparedMeta => {
-      if (isHeicHeader(bytes)) {
-        seenMimes.push('image/heic');
-        return { hash: 'heic-hash', mime: 'image/heic', width: 512, height: 512, dhash: null };
-      }
-      seenMimes.push('image/jpeg');
-      return { hash: 'jpeg-hash-01', mime: 'image/jpeg', width: 32, height: 16, dhash: 0x1234n };
-    };
-
     const out = await prepareInWorker(
       { board: 'board-1', name: 'IMG_0001.HEIC', mimeHint: 'image/heic', bytes: heicBytes },
       {
-        prepareMedia,
-        convertHeic: async () => tinyJpeg.slice(),
+        prepareMedia: () => ({ hash: 'heic-hash', mime: 'image/heic', width: 80, height: 120, dhash: null }),
         writeBlob: (b, h, d) => putBlobFromWorker(b, h, d, factory),
       },
     );
 
-    expect(out.convertedFromHeic).toBe(true);
-    expect(out.name).toBe('IMG_0001.jpg');
+    expect(out.name).toBe('IMG_0001.HEIC');
     expect(out.stored).toBe(true);
-    expect(out.meta).toEqual({ hash: 'jpeg-hash-01', mime: 'image/jpeg', width: 32, height: 16, dhash: 0x1234n });
-    expect(seenMimes).toEqual(['image/heic', 'image/jpeg']);
-
-    // Verify E14's BlobStore reads back the converted JPEG bytes from IndexedDB.
+    expect(out.meta?.mime).toBe('image/heic');
     const bs = await BlobStore.load(await openDb(factory), { phone: false });
-    expect(bs.has('board-1', 'jpeg-hash-01')).toBe(true);
-    expect(bs.has('board-1', 'heic-hash')).toBe(false);
-    const stored = new Uint8Array(await (await bs.read('board-1', 'jpeg-hash-01'))!.arrayBuffer());
-    expect(stored).toEqual(tinyJpeg);
+    const stored = new Uint8Array(await (await bs.read('board-1', 'heic-hash'))!.arrayBuffer());
+    expect(stored).toEqual(heicBytes);
   });
 
-  it('never stores HEIC when the browser cannot decode it', async () => {
+  it('hands .pur/.mir archives to the core without preparing or storing them', async () => {
     const writeBlob = vi.fn(async () => 0);
-    const heicBytes = makeFtyp('heic');
-    const out = await prepareInWorker(
-      { board: 'board-1', name: 'shot.heic', mimeHint: 'image/heic', bytes: heicBytes },
-      {
-        prepareMedia: () => ({ hash: 'heic-hash', mime: 'image/heic', width: 512, height: 512, dhash: null }),
-        convertHeic: async () => null,
-        writeBlob,
-      },
-    );
-
-    expect(out.stored).toBe(false);
-    expect(out.convertedFromHeic).toBe(false);
-    expect(out.name).toBe('shot.heic');
+    const prepareMedia = vi.fn(() => ({ hash: 'h', mime: '', width: 0, height: 0, dhash: null }));
+    const bytes = new Uint8Array([1, 2, 3]);
+    const out = await prepareInWorker({ board: 'board-1', name: 'Study.PUR', mimeHint: '', bytes }, { prepareMedia, writeBlob });
+    expect(out).toMatchObject({ name: 'Study.PUR', meta: null, stored: false });
     expect(writeBlob).not.toHaveBeenCalled();
+    expect(prepareMedia).not.toHaveBeenCalled();
+  });
+
+  it('stores nothing for an unreadable header: the core gets the bytes and refuses them', async () => {
+    const writes: string[] = [];
+    const out = await prepareInWorker(
+      { board: 'board-1', name: 'cut.heic', mimeHint: 'image/heic', bytes: makeFtyp('heic') },
+      { prepareMedia: () => null, writeBlob: async (_b, h) => { writes.push(h); return 0; } },
+    );
+    expect([out.stored, out.meta, writes]).toEqual([false, null, []]);
   });
 });
 
@@ -357,6 +313,8 @@ describe('attachMediaIn (batching, refusal before reading, worker errors, picker
     const win = new FakeEventTarget();
     const { doc } = makeFakeDoc();
     let seq = 0;
+    let board = 'board-a';
+    let wakes = 0;
 
     const pool = createMediaWorkerPool({
       localDeps: {
@@ -370,7 +328,8 @@ describe('attachMediaIn (batching, refusal before reading, worker errors, picker
     const media = attachMediaIn({
       app,
       surface: makeFakeSurface(),
-      board: () => 'board-a',
+      board: () => board,
+      onWake: () => { wakes++; },
       blobs: bs,
       pool,
       win: win as unknown as Window,
@@ -408,6 +367,22 @@ describe('attachMediaIn (batching, refusal before reading, worker errors, picker
     expect(bs.has('board-a', 'hash-1')).toBe(true);
     expect(bs.has('board-a', 'hash-2')).toBe(true);
     expect(bs.has('board-a', 'hash-3')).toBe(true);
+    // Stored originals travel as metadata only: no bytes for wasm to copy.
+    expect((app.records[firstDropIdx].args[0] as DropPayload).files.every((f) => f.bytes.byteLength === 0)).toBe(true);
+
+    // The user opens board B while a drop on A is stored: it lands nowhere (kept under A, unpinned for eviction).
+    const wakesBefore = wakes;
+    win.dispatch('drop', {
+      clientX: 10,
+      clientY: 10,
+      dataTransfer: { files: [makeFakeFile('late.png', tinyPng)], types: ['Files'], getData: () => '' },
+    });
+    board = 'board-b';
+    await vi.waitFor(() => expect(bs.has('board-a', 'hash-4')).toBe(true));
+    await vi.waitFor(() => expect(wakes).toBeGreaterThan(wakesBefore));
+    expect(app.records.filter((r) => r.method === 'drop')).toHaveLength(1);
+    expect(bs.isPinned('board-a', 'hash-4')).toBe(false);
+    expect(bs.isPinned('board-a', 'hash-3')).toBe(true);
 
     media.destroy();
   });
@@ -512,11 +487,22 @@ describe('attachMediaIn (batching, refusal before reading, worker errors, picker
     expect(inputs[0].multiple).toBe(true);
     expect(inputs[0].accept).toBe('image/*,video/*');
 
-    // Picking a single file sends app.file('add-media', ...).
+    // Picking a single file sends its stored metadata as a drop: no bytes are copied into wasm.
+    const drops = () => app.records.filter((r) => r.method === 'drop');
+    const dropsBefore = drops().length;
     inputs[0].triggerChange([makeFakeFile('picked.png', tinyPng)]);
-    await vi.waitFor(() => expect(app.records.filter((r) => r.method === 'file').length).toBe(1));
-    expect(app.records.filter((r) => r.method === 'file')).toHaveLength(1);
-    expect(app.records.find((r) => r.method === 'file')!.args.slice(0, 2)).toEqual(['add-media', 'picked.png']);
+    await vi.waitFor(() => expect(drops().length).toBe(dropsBefore + 1));
+    const picked = drops().at(-1)!.args[0] as DropPayload;
+    expect(picked.files.map((f) => [f.name, f.prepared?.hash])).toEqual([['picked.png', 'p-hash']]);
+    expect(app.records.filter((r) => r.method === 'file')).toHaveLength(0);
+
+    // A replace pick goes by metadata too (`filePrepared`), never `file`.
+    app.filePrepared = (...args) => { app.records.push({ method: 'filePrepared', args }); return true; };
+    media.handleEffect({ kind: 'pickFile', purpose: 'replace', extensions: ['png'], multiple: false });
+    inputs[0].triggerChange([makeFakeFile('new.png', tinyPng)]);
+    await vi.waitFor(() => expect(app.records.some((r) => r.method === 'filePrepared')).toBe(true));
+    expect(app.records.find((r) => r.method === 'filePrepared')!.args.slice(0, 2)).toEqual(['replace', 'new.png']);
+    expect(app.records.filter((r) => r.method === 'file')).toHaveLength(0);
 
     media.destroy();
     expect(inputs[0].removed).toBe(true);
@@ -527,9 +513,19 @@ describe('attachMediaIn (batching, refusal before reading, worker errors, picker
     const win = new FakeEventTarget();
     const { doc } = makeFakeDoc();
     const fetchCalls: Array<{ url: string; init: RequestInit | undefined }> = [];
+    let currentBoard = 'b1';
     const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       fetchCalls.push({ url, init });
+      if (url.includes('switch')) {
+        // The user opens another board while the body downloads.
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'image/png' }),
+          arrayBuffer: async () => { currentBoard = 'b2'; return tinyPng.slice().buffer; },
+        } as Response;
+      }
       if (url.includes('fail')) {
         return { ok: false, status: 404, headers: new Headers() } as Response;
       }
@@ -553,10 +549,13 @@ describe('attachMediaIn (batching, refusal before reading, worker errors, picker
     const fakeClipboard = {
       read: async () => {
         if (!clipAllowed) throw new DOMException('denied', 'NotAllowedError');
+        // "Copy image": a re-encoded PNG plus the HTML naming the original, in ONE item.
+        const html = '<img src="https://cdn.example.com/original.jpg">';
         return [
           {
-            types: ['image/png'],
-            getType: async () => new Blob([tinyPng], { type: 'image/png' }),
+            types: ['image/png', 'text/html'],
+            getType: async (type: string) =>
+              type === 'text/html' ? new Blob([html], { type }) : new Blob([tinyPng], { type: 'image/png' }),
           } as unknown as ClipboardItem,
         ];
       },
@@ -572,7 +571,7 @@ describe('attachMediaIn (batching, refusal before reading, worker errors, picker
     const media = attachMediaIn({
       app,
       surface: makeFakeSurface(),
-      board: () => 'b1',
+      board: () => currentBoard,
       pool,
       fetchFn: fakeFetch,
       clipboard: fakeClipboard,
@@ -583,14 +582,19 @@ describe('attachMediaIn (batching, refusal before reading, worker errors, picker
     media.handleEffect({ kind: 'readClipboard' });
     await vi.waitFor(() => expect(app.records.filter((r) => r.method === 'drop').length).toBe(1));
     expect(app.records.filter((r) => r.method === 'drop')).toHaveLength(1);
-    expect((app.records.find((r) => r.method === 'drop')!.args[0] as DropPayload).fromPaste).toBe(true);
+    const clip = app.records.find((r) => r.method === 'drop')!.args[0] as DropPayload;
+    expect(clip.fromPaste).toBe(true);
+    expect(clip.files).toHaveLength(1);
+    expect(clip.html).toContain('original.jpg');
 
     clipAllowed = false;
     media.handleEffect({ kind: 'readClipboard' });
     await vi.waitFor(() => expect(app.records.some((r) => r.method === 'fileFailed' && r.args[0] === 'paste')).toBe(true));
     expect(app.records.find((r) => r.method === 'fileFailed' && r.args[0] === 'paste')).toBeDefined();
 
-    // Fetch image: no credentials, no referrer -> worker -> primeMedia -> app.file.
+    // Fetch image: no credentials, no referrer -> worker -> primeMedia -> app.filePrepared.
+    let takesPrepared = true;
+    app.filePrepared = (...args) => { app.records.push({ method: 'filePrepared', args }); return takesPrepared; };
     media.handleEffect({ kind: 'fetch', url: 'https://cdn.example.com/art.png', purpose: 'media-url:1' });
     // Fetch HTML page: bypasses worker -> app.file directly.
     media.handleEffect({ kind: 'fetch', url: 'https://example.com/page', purpose: 'media-url:2' });
@@ -599,10 +603,11 @@ describe('attachMediaIn (batching, refusal before reading, worker errors, picker
     await vi.waitFor(() => expect(app.records.filter((r) => r.args[0] === 'media-url:1' || r.args[0] === 'media-url:2' || r.args[0] === 'media-url:3').length).toBe(3));
 
     for (const c of fetchCalls) {
+      expect(c.init?.signal).toBeInstanceOf(AbortSignal);
       expect(c.init?.credentials).toBe('omit');
       expect(c.init?.referrerPolicy).toBe('no-referrer');
     }
-    expect(app.records.find((r) => r.method === 'file' && r.args[0] === 'media-url:1')?.args[1]).toBe('art.png');
+    expect(app.records.find((r) => r.method === 'filePrepared' && r.args[0] === 'media-url:1')?.args[1]).toBe('art.png');
     expect(app.records.find((r) => r.method === 'file' && r.args[0] === 'media-url:2')?.args[1]).toBe('page');
     expect(app.records.find((r) => r.method === 'fileFailed' && r.args[0] === 'media-url:3')?.args[1]).toBe('network');
 
@@ -613,6 +618,21 @@ describe('attachMediaIn (batching, refusal before reading, worker errors, picker
       expect(app.records.find((r) => r.method === 'fileFailed' && r.args[0] === 'media-url:4')?.args[1]).toBe('network'),
     );
     expect(fetchCalls.length).toBe(callsBefore);
+
+    // A stored download reaches the core as metadata; never `file` (no wasm copy), even when refused.
+    media.handleEffect({ kind: 'fetch', url: 'https://cdn.example.com/big.png', purpose: 'media-url:5' });
+    await vi.waitFor(() => expect(app.records.some((r) => r.method === 'filePrepared' && r.args[0] === 'media-url:5')).toBe(true));
+    expect(app.records.some((r) => r.method === 'file' && r.args[0] === 'media-url:5')).toBe(false);
+    takesPrepared = false;
+    media.handleEffect({ kind: 'fetch', url: 'https://cdn.example.com/big.png', purpose: 'media-url:6' });
+    await vi.waitFor(() => expect(app.records.some((r) => r.method === 'fileFailed' && r.args[0] === 'media-url:6')).toBe(true));
+    expect(app.records.some((r) => r.method === 'file' && r.args[0] === 'media-url:6')).toBe(false);
+
+    // A board switch during the download fails the fetch: nothing stored or placed on the new board.
+    takesPrepared = true;
+    media.handleEffect({ kind: 'fetch', url: 'https://cdn.example.com/switch.png', purpose: 'media-url:7' });
+    await vi.waitFor(() => expect(app.records.some((r) => r.method === 'fileFailed' && r.args[0] === 'media-url:7')).toBe(true));
+    expect(app.records.some((r) => (r.method === 'file' || r.method === 'filePrepared') && r.args[0] === 'media-url:7')).toBe(false);
 
     media.destroy();
   });
@@ -655,6 +675,20 @@ describe('attachMediaIn (batching, refusal before reading, worker errors, picker
     expect(drop.fromPaste).toBe(true);
     expect(drop.text).toBe(payload);
     expect(drop.files).toEqual([]);
+
+    // The DOM paste event (Edit > Paste, mobile callout) drops the preview the same way.
+    win.dispatch('paste', {
+      target: { tagName: 'CANVAS' },
+      clipboardData: {
+        files: [makeFakeFile('image.png', tinyPng)],
+        types: ['Files', 'text/plain'],
+        getData: (t: string) => (t === 'text/plain' ? payload : ''),
+      },
+    });
+    await vi.waitFor(() => expect(app.records.filter((r) => r.method === 'drop').length).toBe(2));
+    const pasted = app.records.filter((r) => r.method === 'drop')[1].args[0] as DropPayload;
+    expect(pasted.text).toBe(payload);
+    expect(pasted.files).toEqual([]);
     media.destroy();
   });
 });

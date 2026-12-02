@@ -3,6 +3,7 @@
 mod drag;
 pub mod tab_pointer;
 pub mod activation;
+mod levels;
 
 pub use drag::DragHookGuard;
 
@@ -38,6 +39,7 @@ pub const UPDATE_PLATFORM: &str = update::PLATFORM_MACOS;
 
 const STATE_FILE: &str = "window.json";
 const MAX_WINDOW_DIM: f32 = 16384.0;
+const NS_WINDOW_STYLE_MASK_RESIZABLE: usize = 1 << 3;
 const NS_WINDOW_STYLE_MASK_FULL_SCREEN: usize = 1 << 14;
 
 // ---------------------------------------------------------------------------
@@ -210,7 +212,11 @@ pub fn unregister_window(window: &Window) {
 
 fn unregister_window_key(key: usize, live_window: Option<Retained<NSWindow>>) {
     tab_pointer::on_ns_window_closed(key);
+    levels::forget(key);
     detach_canvas_key(key);
+    LOCKED_WINDOWS.with(|set| {
+        set.borrow_mut().remove(&key);
+    });
     LAST_RESTORED_BOUNDS.with(|cache| {
         cache.borrow_mut().remove(&key);
     });
@@ -302,6 +308,8 @@ thread_local! {
         std::cell::RefCell::new(HashMap::new());
     static LAST_SAVED_BOUNDS: std::cell::Cell<Option<RestoredWindowBounds>> =
         const { std::cell::Cell::new(None) };
+    static LOCKED_WINDOWS: std::cell::RefCell<std::collections::HashSet<usize>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 fn remember_restored_bounds(
@@ -373,6 +381,12 @@ fn sanitize_restored_bounds(
         height: height.clamp(theme::WINDOW_MIN_H, MAX_WINDOW_DIM).round(),
         maximized,
     })
+}
+
+/// The mouse position in global top-left logical coordinates (same space as `query_window_bounds`).
+pub(crate) fn mouse_screen_location() -> Option<[f32; 2]> {
+    let at = NSEvent::mouseLocation();
+    Some([at.x as f32, (primary_screen_height()? - at.y) as f32])
 }
 
 pub(crate) fn primary_screen_height() -> Option<f64> {
@@ -764,6 +778,147 @@ pub fn window_minimized(window: &Window) -> bool {
     content.window().is_some_and(|ns_window| ns_window.isMiniaturized())
 }
 
+/// Whether the window is zoomed (maximized) on macOS.
+pub fn window_is_maximized(window: &Window) -> bool {
+    ns_window_from_window(window).is_some_and(|ns_window| {
+        let is_zoomed: Bool = unsafe { msg_send![&*ns_window, isZoomed] };
+        is_zoomed.as_bool() || zoom_fills_work_area(&ns_window)
+    }) || window.is_maximized()
+}
+
+/// The green Zoom button on a borderless-style window can leave `isZoomed` false; the window still fills
+/// its screen's work area, which is what the square corners and the missing border follow.
+fn zoom_fills_work_area(ns_window: &NSWindow) -> bool {
+    let screen: Option<Retained<AnyObject>> = unsafe { msg_send![ns_window, screen] };
+    let Some(screen) = screen else { return false };
+    let frame: NSRect = unsafe { msg_send![ns_window, frame] };
+    let visible: NSRect = unsafe { msg_send![&*screen, visibleFrame] };
+    frame_fills(
+        [frame.origin.x, frame.origin.y, frame.size.width, frame.size.height],
+        [visible.origin.x, visible.origin.y, visible.size.width, visible.size.height],
+    )
+}
+
+/// Whether `frame` covers `work` (both `[x, y, w, h]`) within 2 pt on every side.
+fn frame_fills(frame: [f64; 4], work: [f64; 4]) -> bool {
+    const TOL: f64 = 2.;
+    work[2] > 0. && work[3] > 0.
+        && frame[0] <= work[0] + TOL
+        && frame[1] <= work[1] + TOL
+        && frame[0] + frame[2] >= work[0] + work[2] - TOL
+        && frame[1] + frame[3] >= work[1] + work[3] - TOL
+}
+
+/// Lock or unlock native macOS window movement and edge resizing.
+pub fn set_window_locked(window: &Window, locked: bool) {
+    let Some(ns_window) = ns_window_from_window(window) else { return };
+    let key = Retained::as_ptr(&ns_window) as usize;
+    LOCKED_WINDOWS.with(|set| {
+        let mut set = set.borrow_mut();
+        if locked {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+    });
+    unsafe {
+        let _: () = msg_send![&*ns_window, setMovable: Bool::new(!locked)];
+        let mask: usize = msg_send![&*ns_window, styleMask];
+        let next = if locked {
+            mask & !NS_WINDOW_STYLE_MASK_RESIZABLE
+        } else {
+            mask | NS_WINDOW_STYLE_MASK_RESIZABLE
+        };
+        if next != mask {
+            let _: () = msg_send![&*ns_window, setStyleMask: next];
+        }
+    }
+}
+
+/// Toggle macOS window maximize (`zoom:`), temporarily re-enabling resizable style if locked.
+pub fn toggle_maximize_window(window: &Window, cx: &mut gpui_kit::App) {
+    if window.is_fullscreen() {
+        window.toggle_fullscreen();
+        return;
+    }
+    let Some(ns_window) = ns_window_from_window(window) else {
+        window.zoom_window();
+        return;
+    };
+    let key = Retained::as_ptr(&ns_window) as usize;
+    let locked = LOCKED_WINDOWS.with(|set| set.borrow().contains(&key));
+    if !locked {
+        window.zoom_window();
+        return;
+    }
+    let weak = Weak::from_retained(&ns_window);
+    cx.defer(move |_| {
+        let Some(win) = weak.load() else { return };
+        unsafe {
+            let mask: usize = msg_send![&*win, styleMask];
+            let need_restore = (mask & NS_WINDOW_STYLE_MASK_RESIZABLE) == 0;
+            if need_restore {
+                let _: () = msg_send![&*win, setStyleMask: mask | NS_WINDOW_STYLE_MASK_RESIZABLE];
+            }
+            let _: () = msg_send![&*win, zoom: std::ptr::null_mut::<AnyObject>()];
+            if need_restore {
+                let cur: usize = msg_send![&*win, styleMask];
+                let _: () = msg_send![&*win, setStyleMask: cur & !NS_WINDOW_STYLE_MASK_RESIZABLE];
+            }
+        }
+    });
+}
+
+/// Visible work area (`[x, y, w, h]` in global top-left logical points) of `window`'s display.
+pub fn window_work_area(window: &Window, cx: &gpui_kit::App) -> Option<[f32; 4]> {
+    if let Some(ns_window) = ns_window_from_window(window)
+        && let Some(primary_h) = primary_screen_height()
+    {
+        let screen: Option<Retained<AnyObject>> = unsafe { msg_send![&*ns_window, screen] };
+        if let Some(screen) = screen {
+            let visible: NSRect = unsafe { msg_send![&*screen, visibleFrame] };
+            let r = appkit_frame_to_global_top_left(visible, primary_h);
+            if r.width > 0.0 && r.height > 0.0 {
+                return Some([r.x, r.y, r.width, r.height]);
+            }
+        }
+    }
+    connected_display_work_areas(cx)
+        .into_iter()
+        .next()
+        .map(|a| [a.visible.x, a.visible.y, a.visible.width, a.visible.height])
+}
+
+/// Move and resize `window` to global top-left logical rectangle `[x, y, w, h]`.
+pub fn set_window_frame(window: &Window, rect: [f32; 4], cx: &mut gpui_kit::App) {
+    if !rect.iter().all(|v| v.is_finite()) || rect[2] < 1.0 || rect[3] < 1.0 {
+        return;
+    }
+    let Some(ns_window) = ns_window_from_window(window) else { return };
+    let Some(primary_h) = primary_screen_height() else { return };
+    let frame = NSRect {
+        origin: NSPoint {
+            x: f64::from(rect[0]),
+            y: primary_h - f64::from(rect[1] + rect[3]),
+        },
+        size: NSSize {
+            width: f64::from(rect[2]),
+            height: f64::from(rect[3]),
+        },
+    };
+    let weak = Weak::from_retained(&ns_window);
+    cx.defer(move |_| {
+        let Some(win) = weak.load() else { return };
+        unsafe {
+            let style_mask: usize = msg_send![&*win, styleMask];
+            if (style_mask & NS_WINDOW_STYLE_MASK_FULL_SCREEN) != 0 {
+                return;
+            }
+            win.setFrame_display_animate(frame, true, false);
+        }
+    });
+}
+
 /// Shows or hides the macOS window buttons: overlay, focus and slideshow show none (13, 12, 14 demos).
 pub fn set_window_buttons(window: &Window, hidden: bool) {
     let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
@@ -771,21 +926,89 @@ pub fn set_window_buttons(window: &Window, hidden: bool) {
     // SAFETY: gpui's handle is its live content view, and this runs on the main thread.
     let content = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
     let Some(ns_window) = content.window() else { return };
-    for button in [objc2_app_kit::NSWindowButton::CloseButton, objc2_app_kit::NSWindowButton::MiniaturizeButton,
-        objc2_app_kit::NSWindowButton::ZoomButton] {
-        if let Some(b) = ns_window.standardWindowButton(button) { b.setHidden(hidden); }
+    use objc2_app_kit::NSWindowButton as B;
+    let buttons = [B::CloseButton, B::MiniaturizeButton, B::ZoomButton].map(|b| ns_window.standardWindowButton(b));
+    // Never toggle `hidden`: AppKit re-lays the titlebar after an unhide (and after our frame change),
+    // which showed the lights ~4pt up-left for a few frames before gpui moved them back. Keep them laid
+    // out at the strip's spot and only fade + disable them. AppKit can still re-lay them on its own
+    // (seen 17:19), so the shell calls this every render and we re-place them whenever they drifted.
+    for b in buttons.iter().flatten() {
+        if b.isHidden() {
+            b.setHidden(false);
+        }
+        if b.isEnabled() == hidden {
+            b.setEnabled(!hidden);
+        }
+        let alpha = if hidden { 0.0 } else { 1.0 };
+        if b.alphaValue() != alpha {
+            b.setAlphaValue(alpha);
+        }
+    }
+    if let Some(close) = &buttons[0] {
+        let o = close.frame().origin;
+        let (x, y) = (f64::from(crate::shell::tab_strip::LIGHTS_X), f64::from(crate::shell::tab_strip::LIGHTS_Y));
+        if (o.x - x).abs() > 0.25 || (o.y - y).abs() > 0.25 {
+            settle_traffic_lights(&ns_window, &buttons);
+        }
     }
 }
 
+/// Lets AppKit finish laying out the titlebar, then moves the buttons to the strip's spot.
+fn settle_traffic_lights(ns_window: &NSWindow, buttons: &[Option<Retained<objc2_app_kit::NSButton>>; 3]) {
+    // SAFETY: main thread, live AppKit views.
+    if let Some(theme_frame) = ns_window.contentView().and_then(|v| unsafe { v.superview() }) {
+        theme_frame.layoutSubtreeIfNeeded();
+    }
+    place_traffic_lights(ns_window, buttons);
+}
+
+/// Frames for the traffic lights at `(x, y)` from the window top: titlebar container `(origin_y,
+/// height)` and the three button x origins (same math gpui applies on layout).
+pub(crate) fn traffic_light_layout(window_h: f64, btn_w: f64, btn_h: f64, pad: f64, x: f64, y: f64) -> (f64, f64, [f64; 3]) {
+    let container_h = btn_h + y * 2.;
+    let step = btn_w + pad;
+    (window_h - container_h, container_h, [x, x + step, x + step * 2.])
+}
+
+fn place_traffic_lights(ns_window: &NSWindow, buttons: &[Option<Retained<objc2_app_kit::NSButton>>; 3]) {
+    let [Some(close), Some(mini), Some(zoom)] = buttons else { return };
+    // SAFETY: main thread, live AppKit views.
+    unsafe {
+        let Some(container) = close.superview().and_then(|v| v.superview()) else { return };
+        let (cf, mf) = (close.frame(), mini.frame());
+        let pad = mf.origin.x - cf.origin.x - cf.size.width;
+        let (x, y) = (f64::from(crate::shell::tab_strip::LIGHTS_X), f64::from(crate::shell::tab_strip::LIGHTS_Y));
+        let (oy, h, xs) = traffic_light_layout(ns_window.frame().size.height, cf.size.width, cf.size.height, pad, x, y);
+        let mut frame = container.frame();
+        frame.size.height = h;
+        frame.origin.y = oy;
+        container.setFrame(frame);
+        for (b, bx) in [close, mini, zoom].into_iter().zip(xs) {
+            b.setFrameOrigin(NSPoint::new(bx, y));
+        }
+    }
+}
+
+/// Running apps for "Always on top of…" (regular apps minus MiRef; no Screen Recording permission needed).
+pub fn list_app_windows() -> Vec<ref_core::modes::AppWindow> {
+    levels::list_app_windows()
+}
+
 /// Applies the core's window flags: level, see-through background, click-through, shadow and opacity.
-pub fn set_window_flags(window: &Window, on_top: bool, transparent: bool, click_through: bool, opacity: f64) {
+pub fn set_window_flags(
+    window: &Window,
+    level: ref_core::modes::WindowLevel,
+    transparent: bool,
+    click_through: bool,
+    opacity: f64,
+) {
     let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return };
     // SAFETY: gpui's handle is its live content view, and this runs on the main thread.
     let content = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
     let Some(ns_window) = content.window() else { return };
     let key = Retained::as_ptr(&ns_window) as usize;
-    ns_window.setLevel(if on_top { objc2_app_kit::NSFloatingWindowLevel } else { objc2_app_kit::NSNormalWindowLevel });
+    levels::apply(&ns_window, key, level);
     ns_window.setOpaque(!transparent);
     let clear = objc2_app_kit::NSColor::clearColor();
     let normal = objc2_app_kit::NSColor::windowBackgroundColor();
@@ -1356,11 +1579,6 @@ pub fn write_clipboard_text(text: String, cx: &mut gpui_kit::Context<crate::Stud
     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
 }
 
-pub fn write_clipboard_png(png: Vec<u8>, cx: &mut gpui_kit::Context<crate::Studio>) {
-    let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png);
-    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&image));
-}
-
 /// Write `public.utf8-plain-text` and `public.png` into ONE NSPasteboard item.
 ///
 /// `gpui`'s own writer keeps only the string when an item has several entries, so this talks to AppKit
@@ -1385,6 +1603,160 @@ pub fn write_clipboard_rich(text: String, png: Option<Vec<u8>>, _cx: &mut gpui_k
             let kind = NSString::from_str("public.png");
             let _: Bool = msg_send![pasteboard, setData: &*value, forType: &*kind];
         }
+    }
+}
+
+/// Pasteboard type of an encoded image MIME (PNG is the rendition flavor itself; QOI has no system type).
+fn image_uti(mime: &str) -> Option<&'static str> {
+    Some(match mime {
+        "image/jpeg" => "public.jpeg",
+        "image/gif" => "com.compuserve.gif",
+        "image/webp" => "org.webmproject.webp",
+        "image/avif" => "public.avif",
+        "image/heic" => "public.heic",
+        "image/heif" => "public.heif",
+        "image/tiff" => "public.tiff",
+        "image/bmp" => "com.microsoft.bmp",
+        "image/svg+xml" => "public.svg-image",
+        _ => return None,
+    })
+}
+
+/// Write ONE pasteboard item: the payload text, the exact encoded image under its UTI, and a `public.png`
+/// rendition next to non-PNG bytes (`compat`, decoded off the UI thread by `platform::compat_png`, which uses
+/// ImageIO for what Rust cannot decode). Nothing is decoded here: this runs on the UI thread.
+pub fn write_clipboard_image(
+    text: String, mime: String, bytes: Vec<u8>, compat: Option<Vec<u8>>, _cx: &mut gpui_kit::Context<crate::Studio>,
+) {
+    unsafe {
+        let pasteboard: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+        if pasteboard.is_null() {
+            return;
+        }
+        let _: isize = msg_send![pasteboard, clearContents];
+        if !text.is_empty() {
+            let value = NSString::from_str(&text);
+            let kind = NSString::from_str("public.utf8-plain-text");
+            let _: Bool = msg_send![pasteboard, setString: &*value, forType: &*kind];
+        }
+        let set = |kind: &str, data: &NSData| {
+            let kind = NSString::from_str(kind);
+            let _: Bool = msg_send![pasteboard, setData: data, forType: &*kind];
+        };
+        if mime == "image/png" {
+            set("public.png", &NSData::with_bytes(&bytes));
+            return;
+        }
+        let exact = NSData::with_bytes(&bytes);
+        if let Some(uti) = image_uti(&mime) {
+            set(uti, &exact);
+        }
+        if let Some(png) = compat {
+            set("public.png", &NSData::with_bytes(&png));
+        }
+    }
+}
+
+/// The general pasteboard's change count: it moves whenever any app writes the clipboard.
+pub fn clipboard_change_count() -> u64 {
+    unsafe {
+        let pasteboard: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+        if pasteboard.is_null() {
+            return 0;
+        }
+        let count: isize = msg_send![pasteboard, changeCount];
+        count as u64
+    }
+}
+
+#[link(name = "ImageIO", kind = "framework")]
+unsafe extern "C" {
+    static kCGImageSourceCreateThumbnailFromImageAlways: *const std::ffi::c_void;
+    static kCGImageSourceCreateThumbnailWithTransform: *const std::ffi::c_void;
+    static kCGImageSourceThumbnailMaxPixelSize: *const std::ffi::c_void;
+    fn CGImageSourceCreateWithData(data: *const std::ffi::c_void, options: *const std::ffi::c_void) -> *const std::ffi::c_void;
+    fn CGImageSourceGetCount(source: *const std::ffi::c_void) -> usize;
+    fn CGImageSourceGetPrimaryImageIndex(source: *const std::ffi::c_void) -> usize;
+    fn CGImageSourceCreateThumbnailAtIndex(
+        source: *const std::ffi::c_void, index: usize, options: *const std::ffi::c_void,
+    ) -> *const std::ffi::c_void;
+    fn CGImageDestinationCreateWithData(
+        data: *const std::ffi::c_void, kind: *const std::ffi::c_void, count: usize, options: *const std::ffi::c_void,
+    ) -> *const std::ffi::c_void;
+    fn CGImageDestinationAddImage(dest: *const std::ffi::c_void, image: *const std::ffi::c_void, props: *const std::ffi::c_void);
+    fn CGImageDestinationFinalize(dest: *const std::ffi::c_void) -> bool;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFBooleanTrue: *const std::ffi::c_void;
+    static kCFTypeDictionaryKeyCallBacks: u8;
+    static kCFTypeDictionaryValueCallBacks: u8;
+    fn CFRelease(object: *const std::ffi::c_void);
+    fn CFDataCreate(alloc: *const std::ffi::c_void, bytes: *const u8, len: isize) -> *const std::ffi::c_void;
+    fn CFDataCreateMutable(alloc: *const std::ffi::c_void, capacity: isize) -> *const std::ffi::c_void;
+    fn CFDataGetLength(data: *const std::ffi::c_void) -> isize;
+    fn CFDataGetBytePtr(data: *const std::ffi::c_void) -> *const u8;
+    fn CFNumberCreate(alloc: *const std::ffi::c_void, kind: isize, value: *const std::ffi::c_void) -> *const std::ffi::c_void;
+    fn CFDictionaryCreate(
+        alloc: *const std::ffi::c_void, keys: *const *const std::ffi::c_void, values: *const *const std::ffi::c_void,
+        count: isize, key_callbacks: *const u8, value_callbacks: *const u8,
+    ) -> *const std::ffi::c_void;
+}
+
+/// A Core Foundation object released on drop; `None` for a null result.
+struct Cf(*const std::ffi::c_void);
+
+impl Cf {
+    fn new(object: *const std::ffi::c_void) -> Option<Self> {
+        (!object.is_null()).then_some(Self(object))
+    }
+}
+
+impl Drop for Cf {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0) }
+    }
+}
+
+/// Upright PNG of an image ImageIO reads (HEIC/HEIF, which Rust does not decode): its primary image (never an
+/// auxiliary or thumbnail item at index 0) with EXIF/`irot`/`imir` baked in, at `side` (the caller probed the
+/// upright size and bounded the pixel count). ImageIO is thread-safe; this runs off the UI thread.
+pub fn native_compat_png(bytes: &[u8], side: u32) -> Option<Vec<u8>> {
+    unsafe {
+        let data = Cf::new(CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize))?;
+        let source = Cf::new(CGImageSourceCreateWithData(data.0, std::ptr::null()))?;
+        let count = CGImageSourceGetCount(source.0);
+        if count == 0 {
+            return None;
+        }
+        let index = CGImageSourceGetPrimaryImageIndex(source.0).min(count - 1);
+        let side = i64::from(side.clamp(1, 1 << 16));
+        // kCFNumberSInt64Type
+        let number = Cf::new(CFNumberCreate(std::ptr::null(), 4, (&side as *const i64).cast()))?;
+        let keys = [
+            kCGImageSourceCreateThumbnailFromImageAlways,
+            kCGImageSourceCreateThumbnailWithTransform,
+            kCGImageSourceThumbnailMaxPixelSize,
+        ];
+        let values = [kCFBooleanTrue, kCFBooleanTrue, number.0];
+        let options = Cf::new(CFDictionaryCreate(
+            std::ptr::null(), keys.as_ptr(), values.as_ptr(), keys.len() as isize,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks,
+        ))?;
+        let image = Cf::new(CGImageSourceCreateThumbnailAtIndex(source.0, index, options.0))?;
+        let out = Cf::new(CFDataCreateMutable(std::ptr::null(), 0))?;
+        let kind = NSString::from_str("public.png");
+        let kind_ref: *const NSString = &*kind;
+        let dest = Cf::new(CGImageDestinationCreateWithData(out.0, kind_ref.cast(), 1, std::ptr::null()))?;
+        CGImageDestinationAddImage(dest.0, image.0, std::ptr::null());
+        if !CGImageDestinationFinalize(dest.0) {
+            return None;
+        }
+        drop(dest);
+        let len = usize::try_from(CFDataGetLength(out.0)).ok()?;
+        let ptr = CFDataGetBytePtr(out.0);
+        (!ptr.is_null() && len > 0).then(|| std::slice::from_raw_parts(ptr, len).to_vec())
     }
 }
 
@@ -1896,6 +2268,22 @@ pub fn warm_activation_wake() -> async_channel::Receiver<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn traffic_lights_land_at_the_strip_spot() {
+        let (oy, h, xs) = super::traffic_light_layout(900., 14., 16., 6., 13., 13.5);
+        assert_eq!((oy, h), (900. - 43., 43.));
+        assert_eq!(xs, [13., 33., 53.]);
+    }
+
+    #[test]
+    fn a_frame_filling_the_work_area_counts_as_zoomed() {
+        let work = [0., 70., 1440., 805.];
+        assert!(super::frame_fills([0., 70., 1440., 805.], work));
+        assert!(super::frame_fills([-1., 69., 1442., 807.], work), "within the 2 pt tolerance");
+        assert!(!super::frame_fills([100., 100., 1000., 700.], work));
+        assert!(!super::frame_fills([0., 70., 1440., 700.], work), "shorter than the work area");
+    }
+
     use super::*;
     use crate::platform::InteractiveRect;
     use gpui_kit::WindowBounds;

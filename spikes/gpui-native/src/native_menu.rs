@@ -97,7 +97,10 @@ pub(crate) fn sync(
     for menu in &snapshot.menus {
         out.push(Menu::new(menu.label.clone()).items(convert_items(&menu.items, text_focused)));
     }
-    out.push(build_window_menu());
+    // The canvas-first Window menu comes from the core (Maximize, Minimize, …): the system one is its fallback.
+    if !snapshot.menus.iter().any(|m| m.key == "window") {
+        out.push(build_window_menu());
+    }
 
     let mut titles = std::collections::HashMap::new();
     titles.insert(tr("Services").into_owned(), "gearshape.2");
@@ -108,6 +111,8 @@ pub(crate) fn sync(
                     "recent" => "clock", "templates" => "doc.on.doc", "export" => "square.and.arrow.up",
                     "filter" => "line.3.horizontal.decrease.circle", "align" => "align.horizontal.left",
                     "arrange" | "sort" => "square.grid.2x2", "image" => "photo",
+                    "selection" => "cursorarrow.rays", "normalize" => "equal.square", "grid" => "grid",
+                    "insert" => "plus.square", "transform" => "rotate.right",
                     _ => "square.grid.2x2",
                 };
                 titles.insert(label.clone(), symbol);
@@ -178,7 +183,20 @@ fn command_symbol(id: &str) -> Option<&'static str> {
         "menu:file:new-tab" => "plus.square",
         "menu:file:close-tab" => "xmark",
         "menu:file:move-tab-window" => "macwindow",
-        "menu:file:reveal" => "folder",
+        "menu:file:reveal" | "menu:file:location" => "folder",
+        "menu:file:most-recent" => "clock.arrow.circlepath",
+        "menu:file:rename" | "menu:edit:note" => "pencil",
+        "menu:images:manage" => "photo.on.rectangle",
+        "menu:images:relink" => "link",
+        "menu:edit:copy-image" => "photo",
+        "menu:mode:transparent" => "cursorarrow.slash",
+        "menu:canvas:pack-optimize" => "arrow.clockwise",
+        "menu:window:maximize" => "arrow.up.left.and.arrow.down.right",
+        "menu:window:minimize" => "minus",
+        "menu:window:resize" => "viewfinder",
+        "menu:window:lock" => "lock",
+        "menu:window:new" => "macwindow",
+        "menu:grid:none" | "menu:grid:lines" | "menu:grid:dots" | "menu:eq:average" => "circle",
         "menu:file:versions" => "clock.arrow.circlepath",
         "menu:file:lan" => "network",
         "menu:file:clean-media" => "trash",
@@ -214,6 +232,10 @@ fn command_symbol(id: &str) -> Option<&'static str> {
         "menu:align:dist-v" |
         "menu:align:eq-area" |
         "menu:align:eq-height" |
+        "menu:align:eq-scale" |
+        "menu:align:eq-from-first" |
+        "menu:eq:from-first" |
+        "menu:eq:scale" |
         "menu:align:eq-size" |
         "menu:align:eq-width" |
         "menu:align:left" |
@@ -242,6 +264,10 @@ fn command_symbol(id: &str) -> Option<&'static str> {
         "menu:sort:random" |
         "menu:sort:reverse" => "square.grid.2x2",
         "menu:view:top" => "pin",
+        "menu:view:bottom" => "pin",
+        "menu:view:top-of" => "pin",
+        "menu:view:pin-toolbars" => "pin",
+        "menu:view:palette" => "command",
         "menu:edit:copy" => "doc.on.doc",
         "menu:edit:cut" => "scissors",
         "menu:edit:delete" => "trash",
@@ -279,6 +305,7 @@ fn command_symbol(id: &str) -> Option<&'static str> {
         "menu:tpl:web" |
         "menu:view:filter" => "circle",
         "menu:file:new" => "plus.square",
+        "menu:file:import-page" => "doc.badge.plus",
         "menu:file:open" => "folder",
         "menu:file:save" => "square.and.arrow.down",
         "menu:file:settings" => "gearshape",
@@ -303,6 +330,7 @@ fn command_symbol(id: &str) -> Option<&'static str> {
         "menu:view:comments" => "bubble.left",
         "menu:obj:group" |
         "menu:obj:ungroup" => "square.stack.3d.up",
+        "menu:obj:detach-ink" => "rectangle.on.rectangle.slash",
         "menu:obj:lock" |
         "menu:view:lock-canvas" => "lock",
         "menu:view:gray" => "circle.lefthalf.filled",
@@ -578,13 +606,40 @@ mod tests {
             }
         }
         let mut core = Core::new(Box::new(NullStore), 1);
-        for caps in [ref_core::Capabilities::all(), ref_core::Capabilities::macos(), ref_core::Capabilities::viewer()] {
+        for caps in [
+            ref_core::Capabilities::all(),
+            ref_core::Capabilities::macos(),
+            ref_core::Capabilities::viewer(),
+            ref_core::Capabilities::macos().with_canvas_first(),
+        ] {
             core.set_capabilities(caps);
             for editing in [false, true] {
                 for menu in platform_menus(&core, true, editing) { check(&menu.items); }
             }
         }
-        for id in ["menu:file:settings", "menu:help:updates", "menu:help:about", "menu:recent:open:dynamic"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut open = Core::new(Box::new(crate::store::FileStore::with_root(root.path().into())), 2);
+        open.set_capabilities(ref_core::Capabilities::all().with_canvas_first());
+        let created = ref_core::library::create(&mut open, "Menu", "");
+        assert!(open.board().is_some(), "a board is open: {created:?}");
+        let mut ids = Vec::new();
+        fn collect(items: &[PlatformMenuItem], ids: &mut Vec<String>) {
+            for item in items {
+                match item {
+                    PlatformMenuItem::Submenu { items, .. } => collect(items, ids),
+                    PlatformMenuItem::Command { id, .. } => ids.push(id.to_string()),
+                    PlatformMenuItem::Separator => {}
+                }
+            }
+        }
+        for editing in [false, true] {
+            for menu in platform_menus(&open, true, editing) {
+                check(&menu.items);
+                collect(&menu.items, &mut ids);
+            }
+        }
+        assert!(ids.iter().any(|id| id == "menu:file:open"), "open-board item listed: {ids:?}");
+        for id in ["menu:file:import-page", "menu:file:settings", "menu:help:updates", "menu:help:about", "menu:recent:open:dynamic"] {
             assert!(command_symbol(id).is_some(), "missing symbol for {id}");
         }
     }
@@ -608,11 +663,14 @@ mod tests {
         );
         assert_eq!(
             command_binding_specs("menu:file:new-tab", &defaults, true, false),
-            vec![("cmd-t".to_owned(), "!Input && !NumberInput")]
+            vec![("shift-cmd-n".to_owned(), "!Input && !NumberInput")]
         );
         assert_eq!(
             command_binding_specs("menu:file:close-tab", &defaults, true, false),
-            vec![("cmd-w".to_owned(), "!Input && !NumberInput")]
+            // Cmd+Q stays macOS Quit: Close tab only has the primary Ctrl/Cmd+W.
+            vec![
+                ("cmd-w".to_owned(), "!Input && !NumberInput"),
+            ]
         );
 
         let mut custom = BTreeMap::new();

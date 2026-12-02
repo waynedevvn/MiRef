@@ -8,6 +8,8 @@ export interface PanelAnchors {
   selectionBox?: [number, number, number, number] | null;
   /** Extra vertical clearance above `selectionBox[1]` for frame or page headings. */
   topLabelLift?: number;
+  /** Item and camera key that stays stable while text changes its projected bounds. */
+  selectionEditKey?: string;
   /** Screen position `[x, y]` of the open context menu (`Panel::ContextMenu`). */
   contextMenuAt?: [number, number] | null;
 }
@@ -32,7 +34,8 @@ export function parsePanelAnchors(raw: string | null | undefined): PanelAnchors 
     const contextMenuAt = isTuple(parsed.contextMenuAt, 2)
       ? (parsed.contextMenuAt as [number, number])
       : null;
-    return { selectionBox, topLabelLift, contextMenuAt };
+    const selectionEditKey = typeof parsed.selectionEditKey === 'string' ? parsed.selectionEditKey : undefined;
+    return { selectionBox, topLabelLift, selectionEditKey, contextMenuAt };
   } catch {
     return null;
   }
@@ -43,6 +46,8 @@ export interface UiContext {
   isTouch: () => boolean;
   iconBase: () => string;
   warnUnknown: (key: string) => void;
+  /** Return focus to the canvas text editor if it is still active. */
+  resumeTextEdit?: () => void;
   /** Core-translated accessible name (`App.labels`), or undefined when the core gives none. */
   label?: (key: UiLabel) => string | undefined;
   /**

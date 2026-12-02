@@ -189,18 +189,69 @@ pub fn window_minimized(_window: &Window) -> bool {
     false
 }
 
+pub fn window_is_maximized(window: &Window) -> bool {
+    window.is_maximized()
+}
+
+pub fn toggle_maximize_window(window: &Window, _cx: &mut gpui_kit::App) {
+    if window.is_fullscreen() {
+        window.toggle_fullscreen();
+    } else {
+        window.zoom_window();
+    }
+}
+
+pub fn set_window_locked(_window: &Window, _locked: bool) {}
+
+pub fn window_work_area(window: &Window, cx: &gpui_kit::App) -> Option<[f32; 4]> {
+    let display = window.display(cx).or_else(|| cx.displays().into_iter().next())?;
+    let v = display.visible_bounds();
+    Some([
+        f32::from(v.origin.x),
+        f32::from(v.origin.y),
+        f32::from(v.size.width),
+        f32::from(v.size.height),
+    ])
+}
+
+pub fn set_window_frame(window: &Window, rect: [f32; 4], cx: &mut gpui_kit::App) {
+    if !rect.iter().all(|v| v.is_finite()) || rect[2] < 1.0 || rect[3] < 1.0 {
+        return;
+    }
+    let handle = window.window_handle();
+    let w = rect[2];
+    let h = rect[3];
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, window, _| {
+            // A maximized window ignores resize requests: restore it first.
+            if window.is_maximized() {
+                window.zoom_window();
+            }
+            window.resize(gpui_kit::size(gpui_kit::px(w), gpui_kit::px(h)));
+        });
+    });
+}
+
 pub fn set_window_flags(
     _window: &Window,
-    on_top: bool,
+    level: ref_core::modes::WindowLevel,
     transparent: bool,
     click_through: bool,
     opacity: f64,
 ) {
-    if on_top || transparent || click_through || (opacity - 1.0).abs() > f64::EPSILON {
+    if level != ref_core::modes::WindowLevel::Normal
+        || transparent
+        || click_through
+        || (opacity - 1.0).abs() > f64::EPSILON
+    {
         WARN_FLAGS.call_once(|| {
             eprintln!("miref: window overlay/transparency flags are not yet supported on Linux");
         });
     }
+}
+
+pub fn list_app_windows() -> Vec<ref_core::modes::AppWindow> {
+    Vec::new()
 }
 
 pub fn set_overlay_interactive_rects(_window: &Window, _rects: Vec<super::InteractiveRect>) {}
@@ -273,6 +324,31 @@ fn read_clip_mime(wayland: bool, mime: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// Read one clipboard target through a bounded stdout reader: the helper is killed and the target
+/// dropped once it produces more than `max` bytes, so an oversized payload is never buffered.
+fn read_clip_mime_max(wayland: bool, mime: &str, max: usize) -> Option<Vec<u8>> {
+    let (cmd, args): (&str, Vec<&str>) = if wayland {
+        ("wl-paste", vec!["--no-newline", "--type", mime])
+    } else {
+        ("xclip", vec!["-selection", "clipboard", "-t", mime, "-o"])
+    };
+    let mut child = Command::new(cmd)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let read = super::read_bounded(stdout, max);
+    if read.is_none() {
+        let _ = child.kill();
+    }
+    let status = child.wait().ok()?;
+    let bytes = read?;
+    (status.success() && !bytes.is_empty()).then_some(bytes)
+}
+
 pub fn read_clipboard() -> SyncSnapshot {
     let order: &[bool] = if is_wayland_session() { &[true, false] } else { &[false, true] };
     let Some((wayland, targets)) = order.iter().find_map(|&w| read_clip_targets(w).map(|t| (w, t)))
@@ -298,9 +374,16 @@ pub fn read_clipboard() -> SyncSnapshot {
         }
     }
 
+    // Next to a PureRef payload the companion image is read through a bounded reader.
+    let pureref = ["pureref/binary", "application/x-qt-windows-mime;value=\"pureref/binary\""];
+    let image_cap = super::clipboard_image_cap(pureref.iter().any(|m| has(m)));
     for &mime in CLIP_IMAGE_MIMES {
         if has(mime)
-            && let Some(bytes) = read_clip_mime(wayland, mime)
+            && let Some(bytes) = if image_cap == usize::MAX {
+                read_clip_mime(wayland, mime)
+            } else {
+                read_clip_mime_max(wayland, mime, image_cap)
+            }
         {
             item.images.push(RawImage { uti: mime.to_owned(), bytes });
             break;
@@ -328,16 +411,37 @@ pub fn read_clipboard() -> SyncSnapshot {
         }
     }
 
+    for mime in pureref {
+        if has(mime)
+            && let Some(bytes) = read_clip_mime_max(wayland, mime, 16 * 1024 * 1024)
+            && !bytes.is_empty()
+        {
+            item.pureref_binary = Some(bytes);
+            break;
+        }
+    }
+
     if item.local_paths.is_empty()
         && item.images.is_empty()
         && item.urls.is_empty()
         && item.html.is_empty()
         && item.text.is_none()
+        && item.pureref_binary.is_none()
     {
         SyncSnapshot::default()
     } else {
         SyncSnapshot { items: vec![item] }
     }
+}
+
+/// No system change counter here: only MiRef's own writes order the clipboard.
+pub fn clipboard_change_count() -> u64 {
+    0
+}
+
+/// No platform decoder beyond the Rust ones on Linux.
+pub fn native_compat_png(_bytes: &[u8], _side: u32) -> Option<Vec<u8>> {
+    None
 }
 
 pub fn write_clipboard_text(text: String, cx: &mut Context<crate::Studio>) {
@@ -374,6 +478,32 @@ pub fn write_clipboard_rich(text: String, png: Option<Vec<u8>>, cx: &mut Context
         }
     } else {
         write_clipboard_text(text, cx);
+    }
+}
+
+/// One clipboard owner offers one type here: the payload text for `Cmd/Ctrl+C`, else the PNG (the rendition of
+/// a non-PNG original), else the exact bytes under their MIME.
+pub fn write_clipboard_image(
+    text: String, mime: String, bytes: Vec<u8>, compat: Option<Vec<u8>>, cx: &mut Context<crate::Studio>,
+) {
+    if !text.is_empty() {
+        write_clipboard_text(text, cx);
+    } else if mime == "image/png" {
+        write_clipboard_png(bytes, cx);
+    } else if let Some(png) = compat {
+        write_clipboard_png(png, cx);
+    } else {
+        let wayland = is_wayland_session();
+        let _ = std::thread::Builder::new().name("miref-clip-image".into()).spawn(move || {
+            let ok = if wayland {
+                pipe_to_command("wl-copy", &["--type", &mime], &bytes)
+            } else {
+                pipe_to_command("xclip", &["-selection", "clipboard", "-t", &mime, "-i"], &bytes)
+            };
+            if !ok {
+                eprintln!("miref: could not copy {mime} to clipboard (install wl-clipboard or xclip)");
+            }
+        });
     }
 }
 

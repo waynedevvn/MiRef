@@ -430,7 +430,7 @@ pub enum BackgroundEffect {
     SwitchLibraryFolder { path: String, move_boards: bool },
     OpenUrl(String),
     Copy(String),
-    CopyImage { png: Vec<u8> },
+    CopyImage { bytes: Vec<u8>, mime: String, text: String },
     RetryStartup,
     CheckLanFirewall,
 }
@@ -445,7 +445,8 @@ pub enum WindowEffect {
     BoardChanged,
     SettingsChanged,
     ReleaseImageCache,
-    WindowFlags { always_on_top: bool, transparent: bool, click_through: bool, opacity: f64 },
+    WindowFlags { level: ref_core::modes::WindowLevel, transparent: bool, click_through: bool, opacity: f64 },
+    ListAppWindows,
     DragWindow,
     Media {
         id: String,
@@ -635,7 +636,11 @@ pub fn route_effects<W: Copy>(
             Effect::OpenUrl(url) => routed.background.push(BackgroundEffect::OpenUrl(url)),
             Effect::RevealBoard(id) => routed.background.push(BackgroundEffect::RevealBoard(id)),
             Effect::Copy(text) => routed.background.push(BackgroundEffect::Copy(text)),
-            Effect::CopyImage { png } => routed.background.push(BackgroundEffect::CopyImage { png }),
+            Effect::CopyImage { bytes, mime, text } => {
+                routed.background.push(BackgroundEffect::CopyImage { bytes, mime, text })
+            }
+            // Desktop cores read media bytes themselves; per-image blob references are a web-shell effect.
+            Effect::ImageOutputs { .. } => {}
             Effect::RetryStartup => routed.background.push(BackgroundEffect::RetryStartup),
             Effect::OpenIntent(intent) => win_effects.push(WindowEffect::OpenIntent(intent)),
 
@@ -691,14 +696,21 @@ pub fn route_effects<W: Copy>(
                     session.mark_dirty_view();
                 }
             }
-            Effect::Window { always_on_top, transparent, click_through, opacity } => {
+            Effect::Window { level, transparent, click_through, opacity } => {
                 if target_window.is_some() {
                     win_effects.push(WindowEffect::WindowFlags {
-                        always_on_top,
+                        level,
                         transparent,
                         click_through,
                         opacity,
                     });
+                } else {
+                    session.mark_dirty_view();
+                }
+            }
+            Effect::ListAppWindows => {
+                if target_window.is_some() {
+                    win_effects.push(WindowEffect::ListAppWindows);
                 } else {
                     session.mark_dirty_view();
                 }
@@ -1701,7 +1713,7 @@ mod tests {
             cmd: false,
             ctrl: false,
             clicks: 2,
-            space: false,
+            space: false, held: None,
             pressure: None,
         };
         let enter = deliver_event(

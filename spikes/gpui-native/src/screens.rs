@@ -349,7 +349,7 @@ pub(crate) fn apply(studio: &mut Studio, screen: &str, window: &mut Window, cx: 
                         .find(|n| n.name == ref_core::fixtures::HERO).unwrap();
                     let at = studio.core.camera().to_screen([hero.x + hero.width / 2., hero.y + hero.height / 2.]);
                     let pointer = |at| Pointer { at, button: Button::Left, shift: false, alt: false,
-                        cmd: false, ctrl: false, clicks: 1, space: false, pressure: None };
+                        cmd: false, ctrl: false, clicks: 1, space: false, held: None, pressure: None };
                     let _ = studio.core.dispatch(Event::PointerDown(pointer(at)), &state);
                     let _ = studio.core.dispatch(Event::PointerMove(pointer([at[0] + 32., at[1] + 15.])), &state);
                 }
@@ -361,8 +361,8 @@ pub(crate) fn apply(studio: &mut Studio, screen: &str, window: &mut Window, cx: 
                 "13-overlay-mode" => {
                     let state = ui_state(studio);
                     for effect in studio.core.dispatch(Event::Run(Action::OverlayMode), &state) {
-                        if let Effect::Window { always_on_top, transparent, click_through, opacity } = effect {
-                            crate::platform::set_window_flags(window, always_on_top, transparent, click_through, opacity);
+                        if let Effect::Window { level, transparent, click_through, opacity } = effect {
+                            crate::platform::set_window_flags(window, level, transparent, click_through, opacity);
                         }
                     }
                 }
@@ -415,7 +415,7 @@ pub(crate) fn apply(studio: &mut Studio, screen: &str, window: &mut Window, cx: 
                     let cam = studio.core.camera();
                     let center = cam.to_screen([chest.x + chest.width / 2., chest.y + chest.height / 2.]);
                     let pointer = |at, shift| Pointer { at, button: Button::Left, shift, alt: false,
-                        cmd: false, ctrl: false, clicks: 1, space: false, pressure: None };
+                        cmd: false, ctrl: false, clicks: 1, space: false, held: None, pressure: None };
                     let _ = studio.core.dispatch(Event::PointerDown(pointer(center, false)), &state);
                     let _ = studio.core.dispatch(Event::PointerUp(pointer(center, false)), &state);
                     let zone = ref_core::select::overlay(&chest, &cam, studio.core.source_size(&chest))
