@@ -207,8 +207,9 @@ fn panel_names_are_fixed_and_round_trip() {
             | Panel::Pages | Panel::ContextMenu | Panel::Shortcuts | Panel::About | Panel::Toasts
             | Panel::ImportMedia | Panel::ImportProgress | Panel::ImportChoice | Panel::Properties | Panel::Layers | Panel::Comments
             | Panel::ItemComments | Panel::Table | Panel::Overlay | Panel::Slideshow | Panel::Player
-            | Panel::Empty | Panel::Palette => {}
+            | Panel::Empty | Panel::Palette | Panel::ManageImages | Panel::ExportImages | Panel::ExportScene
+            | Panel::HelpOverlay | Panel::LogViewer | Panel::UnsavedPrompt => {}
         }
     }
-    assert_eq!(Panel::NAMES.len(), 30);
+    assert_eq!(Panel::NAMES.len(), 36);
 }

@@ -1,5 +1,5 @@
 //! The Import media and Add media URL dialogs (`36-import-media.html`).
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use crate::theme;
 use crate::ui::{BadgeTone, ButtonKind, Choice, Node, Panel, Tone, Value, Widget};
 use crate::{Core, Effect, media};
@@ -13,6 +13,8 @@ pub enum View {
     Choose,
     /// Paste a direct media, YouTube, or Vimeo URL.
     Url,
+    /// Select which images discovered on an HTML page to download and add.
+    PageImages,
 }
 
 /// Media type chosen when adding a direct web URL.
@@ -47,7 +49,7 @@ impl MediaKind {
 }
 
 /// Core state for the Import media and Add media URL dialogs.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     /// Currently visible dialog step.
     pub view: View,
@@ -63,6 +65,24 @@ pub struct State {
     pub direct_url: bool,
     /// Active `Effect::Fetch` purpose token while a URL submitted from this dialog is downloading.
     pub fetching: Option<String>,
+    /// Source page URL when showing discovered page images (`View::PageImages`).
+    pub page_url: String,
+    /// Candidate image URLs discovered on `page_url` (`View::PageImages`).
+    pub page_images: Vec<String>,
+    /// Selection flags aligned with `page_images`.
+    pub page_selected: Vec<bool>,
+    /// Optional world-space target captured when the page URL was submitted or dropped.
+    pub page_target: Option<[f64; 2]>,
+    /// True when `View::PageImages` was opened from a canvas drop rather than the URL form.
+    pub page_from_drop: bool,
+}
+
+fn clear_page_images(state: &mut State) {
+    state.page_url.clear();
+    state.page_images.clear();
+    state.page_selected.clear();
+    state.page_target = None;
+    state.page_from_drop = false;
 }
 
 /// Open the Import media picker dialog.
@@ -71,6 +91,7 @@ pub fn open(core: &mut Core) {
     core.sync.import_media.error.clear();
     core.sync.import_media.direct_url = false;
     core.sync.import_media.fetching = None;
+    clear_page_images(&mut core.sync.import_media);
     core.dialog = Some(Panel::ImportMedia);
 }
 
@@ -80,7 +101,34 @@ pub fn open_url(core: &mut Core) {
     core.sync.import_media.error.clear();
     core.sync.import_media.direct_url = true;
     core.sync.import_media.fetching = None;
+    clear_page_images(&mut core.sync.import_media);
     core.dialog = Some(Panel::ImportMedia);
+}
+
+/// Open `Panel::ImportMedia` in batch-select mode for images discovered on an HTML page.
+pub(crate) fn open_page_images(
+    core: &mut Core,
+    page_url: &str,
+    images: Vec<String>,
+    target: Option<[f64; 2]>,
+    from_drop: bool,
+) -> Vec<Effect> {
+    if !core.caps.allows(crate::action::Action::AddMediaUrl)
+        && !core.caps.allows(crate::action::Action::ImportMedia)
+    {
+        return Vec::new();
+    }
+    let state = &mut core.sync.import_media;
+    state.error.clear();
+    state.fetching = None;
+    state.page_url = page_url.to_owned();
+    state.page_selected = vec![true; images.len()];
+    state.page_images = images;
+    state.page_target = target;
+    state.page_from_drop = from_drop;
+    state.view = View::PageImages;
+    core.dialog = Some(Panel::ImportMedia);
+    vec![Effect::View]
 }
 
 fn option_card(
@@ -270,6 +318,107 @@ fn build_url(state: &State) -> Node {
     Node::with("import-media", Widget::Dialog { title: tr("Add a reference from the web").into_owned() }, children)
 }
 
+fn build_page_images(state: &State) -> Node {
+    let total = state.page_images.len();
+    let selected_count = state
+        .page_images
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| state.page_selected.get(*i).copied().unwrap_or(false))
+        .count();
+    let host = media::url_host(&state.page_url).unwrap_or_else(|| state.page_url.as_str());
+    let total_s = total.to_string();
+    let count_s = selected_count.to_string();
+    let subtitle = trf(
+        "{count} images found on {host}",
+        &[("count", &total_s), ("host", host)],
+    );
+    let controls = Node::with(
+        "import-media:page-controls",
+        Widget::Row { gap: theme::SPACE_8 },
+        vec![
+            Node::leaf(
+                "import-media:select-all",
+                Widget::ActionButton {
+                    label: tr("Select all").into_owned(),
+                    icon: None,
+                    shortcut: None,
+                    kind: ButtonKind::Surface,
+                    disabled: selected_count == total,
+                },
+            ),
+            Node::leaf(
+                "import-media:select-none",
+                Widget::ActionButton {
+                    label: tr("Deselect all").into_owned(),
+                    icon: None,
+                    shortcut: None,
+                    kind: ButtonKind::Surface,
+                    disabled: selected_count == 0,
+                },
+            ),
+        ],
+    );
+    let item_nodes: Vec<Node> = state
+        .page_images
+        .iter()
+        .enumerate()
+        .map(|(i, url)| {
+            let selected = state.page_selected.get(i).copied().unwrap_or(false);
+            let label = match media::url_host(url) {
+                Some(img_host) if img_host != host => format!("{} ({img_host})", url_label(url)),
+                _ => url_label(url),
+            };
+            Node::leaf(
+                format!("import-media:page-item:{i}"),
+                Widget::Toggle { label, value: selected, disabled: false },
+            )
+        })
+        .collect();
+    let list = Node::with(
+        "import-media:page-list",
+        Widget::Stack { gap: theme::SPACE_4 },
+        item_nodes,
+    );
+    let footer = Node::with(
+        "import-media:foot",
+        Widget::Row { gap: theme::SPACE_8 },
+        vec![
+            Node::leaf(
+                "import-media:cancel",
+                Widget::ActionButton {
+                    label: tr("Cancel").into_owned(),
+                    icon: None,
+                    shortcut: None,
+                    kind: ButtonKind::Surface,
+                    disabled: false,
+                },
+            ),
+            Node::leaf(
+                "import-media:import-selected",
+                Widget::ActionButton {
+                    label: trf("Import ({count})", &[("count", &count_s)]),
+                    icon: None,
+                    shortcut: None,
+                    kind: ButtonKind::Gold,
+                    disabled: selected_count == 0,
+                },
+            ),
+        ],
+    );
+    let children = vec![
+        Node::leaf(
+            "import-media:page-summary",
+            Widget::Text { text: subtitle, tone: Tone::Muted },
+        ),
+        controls,
+        list,
+        Node::leaf("import-media:foot-divider", Widget::Divider),
+        footer,
+    ];
+    Node::with("import-media", Widget::Dialog { title: tr("Import images from page").into_owned() }, children)
+}
+
 /// Build the Import media or Add media URL dialog tree when open.
 pub fn build(core: &Core) -> Option<Node> {
     if core.dialog != Some(Panel::ImportMedia)
@@ -282,6 +431,7 @@ pub fn build(core: &Core) -> Option<Node> {
     Some(match state.view {
         View::Choose => build_choose(state),
         View::Url => build_url(state),
+        View::PageImages => build_page_images(state),
     })
 }
 
@@ -323,7 +473,12 @@ fn submit_url(core: &mut Core) -> Vec<Effect> {
         if core.sync.import_media.fetching.is_some() {
             return Vec::new();
         }
-        return match crate::media::request_url(core, &url, kind) {
+        let req = if crate::drop::names_media_file(&url) {
+            crate::media::request_url(core, &url, kind)
+        } else {
+            crate::media::request_page_url(core, &url, kind)
+        };
+        return match req {
             Ok(effects) => {
                 let purpose = effects.iter().find_map(|e| match e {
                     Effect::Fetch { purpose, .. } => Some(purpose.clone()),
@@ -399,6 +554,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             cancel_pending_fetch(core);
             core.dialog = None;
             core.sync.import_media.error.clear();
+            clear_page_images(&mut core.sync.import_media);
             vec![Effect::View]
         }
         ("import-media:files", Value::Click) => {
@@ -439,10 +595,54 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             }
             vec![Effect::View]
         }
+        ("import-media:select-all", Value::Click) => {
+            core.sync.import_media.page_selected.fill(true);
+            vec![Effect::View]
+        }
+        ("import-media:select-none", Value::Click) => {
+            core.sync.import_media.page_selected.fill(false);
+            vec![Effect::View]
+        }
+        ("import-media:import-selected", Value::Click) => {
+            if !core.caps.allows(crate::action::Action::AddMediaUrl)
+                && !core.caps.allows(crate::action::Action::ImportMedia)
+            {
+                return Vec::new();
+            }
+            let state = &mut core.sync.import_media;
+            let chosen: Vec<String> = state
+                .page_images
+                .iter()
+                .enumerate()
+                .filter_map(|(i, url)| state.page_selected.get(i).copied().unwrap_or(false).then(|| url.clone()))
+                .collect();
+            if chosen.is_empty() {
+                return Vec::new();
+            }
+            let target = state.page_target;
+            clear_page_images(state);
+            state.url.clear();
+            state.error.clear();
+            state.view = View::Choose;
+            core.dialog = None;
+            let mut fx = media::request_page_batch(core, chosen, target);
+            if !fx.contains(&Effect::View) {
+                fx.push(Effect::View);
+            }
+            fx
+        }
         ("import-media:cancel", Value::Click) => {
             cancel_pending_fetch(core);
             core.sync.import_media.error.clear();
-            if core.sync.import_media.direct_url {
+            if core.sync.import_media.view == View::PageImages {
+                let from_drop = core.sync.import_media.page_from_drop;
+                clear_page_images(&mut core.sync.import_media);
+                if from_drop {
+                    core.dialog = None;
+                } else {
+                    core.sync.import_media.view = View::Url;
+                }
+            } else if core.sync.import_media.direct_url {
                 core.dialog = None;
             } else {
                 core.sync.import_media.view = View::Choose;
@@ -454,6 +654,20 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
                 return Vec::new();
             }
             submit_url(core)
+        }
+        (other, val) if other.starts_with("import-media:page-item:") => {
+            let Ok(idx) = other["import-media:page-item:".len()..].parse::<usize>() else {
+                return Vec::new();
+            };
+            let Some(slot) = core.sync.import_media.page_selected.get_mut(idx) else {
+                return Vec::new();
+            };
+            match val {
+                Value::Bool(v) => *slot = v,
+                Value::Click => *slot = !*slot,
+                _ => return Vec::new(),
+            }
+            vec![Effect::View]
         }
         _ => Vec::new(),
     }
@@ -548,5 +762,69 @@ mod tests {
             Widget::Field { value, error, disabled: false, .. }
                 if value == "https://example.com/ref.png" && error == "File not found (404)."
         ));
+    }
+
+    #[test]
+    fn page_url_discovery_uses_pureref_prefix_and_batch_select_ui() {
+        let mut core = Core::new(Box::new(Mem::default()), 1);
+        core.board = Some(Board::from_items("Page scrape", vec![], 1).unwrap());
+        open_url(&mut core);
+        handle(&mut core, "import-media:url-input", Value::Text("https://example.com/gallery".into()));
+        let req = handle(&mut core, "import-media:submit", Value::Click);
+        let page_purpose = req
+            .iter()
+            .find_map(|e| match e {
+                Effect::Fetch { url, purpose } if url == "https://example.com/gallery" => Some(purpose.clone()),
+                _ => None,
+            })
+            .expect("expected page Effect::Fetch");
+        assert!(media::is_public_fetch(&page_purpose), "page scrape must enforce fetch_public_url: {page_purpose}");
+
+        let html = br#"<html><head>
+            <meta property="og:image" content="https://cdn.example.com/cover.png">
+        </head><body>
+            <a href="/art/one.jpg">One</a>
+            <img src="https://cdn.example.com/two.webp">
+        </body></html>"#;
+        let _ = crate::media::finish_fetch(&mut core, &page_purpose, "gallery", html.to_vec());
+        assert_eq!(core.dialog, Some(Panel::ImportMedia));
+        assert_eq!(core.sync.import_media.view, View::PageImages);
+
+        let tree = build(&core).unwrap();
+        assert!(tree.find("import-media:page-item:0").is_some());
+        assert!(tree.find("import-media:page-item:1").is_some());
+        assert!(tree.find("import-media:page-item:2").is_some());
+
+        // Deselect all disables Import, then re-select 2 items and import them.
+        handle(&mut core, "import-media:select-none", Value::Click);
+        let none_tree = build(&core).unwrap();
+        assert!(matches!(
+            &none_tree.find("import-media:import-selected").unwrap().widget,
+            Widget::ActionButton { disabled: true, .. }
+        ));
+        handle(&mut core, "import-media:page-item:0", Value::Bool(true));
+        handle(&mut core, "import-media:page-item:2", Value::Bool(true));
+        let batch_fx = handle(&mut core, "import-media:import-selected", Value::Click);
+        assert!(core.dialog.is_none());
+
+        let fetches: Vec<(String, String)> = batch_fx
+            .into_iter()
+            .filter_map(|e| match e {
+                Effect::Fetch { url, purpose } => Some((url, purpose)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fetches.len(), 2);
+        assert_eq!(fetches[0].0, "https://cdn.example.com/cover.png");
+        assert_eq!(fetches[1].0, "https://cdn.example.com/two.webp");
+        assert!(fetches.iter().all(|(_, p)| media::is_public_fetch(p)));
+
+        let img = image::RgbaImage::from_pixel(10, 10, image::Rgba([0, 255, 0, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png_bytes = png.into_inner();
+        let _ = crate::media::finish_fetch(&mut core, &fetches[0].1, "cover.png", png_bytes.clone());
+        let _ = crate::media::finish_fetch(&mut core, &fetches[1].1, "two.webp", png_bytes);
+        assert_eq!(core.board().unwrap().items().len(), 2);
     }
 }

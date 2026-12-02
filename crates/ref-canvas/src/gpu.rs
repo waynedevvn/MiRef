@@ -36,8 +36,11 @@ fn note_decoded_frame(gifs: &mut HashMap<u32, Gif>, key: &str, delay: f64, count
     let source = head.rsplit_once('@').map_or(head, |(source, _side)| source);
     let frame = frame.parse::<usize>().ok();
     for gif in gifs.values_mut().filter(|gif| gif.source == source) {
-        let was_still = gif.count == 1;
-        gif.count = count;
+        let was_still = gif.count <= 1;
+        gif.count = count.max(1);
+        if gif.count > 1 && gif.index >= gif.count {
+            gif.index %= gif.count;
+        }
         if frame == Some(gif.index) {
             gif.delay = delay;
             if was_still { gif.due = now + Duration::from_secs_f64(delay); }
@@ -54,7 +57,12 @@ use crate::{
     media::{self, Pool, Request},
     protocol::*,
     scene::{Bounds as WorldBounds, Scene},
-    types::{Board, Bounds, Media, MediaProgress, Pixels, RenderedImage, Stats, TextMode, TextPixels, colour_raster, display_values, env_text_mode, resolve_set_text_mode, rgba_to_bgra, rust_text, text_mode_for},
+    types::{
+        Board, Bounds, Media, MediaProgress, PerfMode, Pixels, RenderedImage, Stats, TextMode,
+        TextPixels, colour_raster, display_values, encode_pixels_png, encode_rgba_png,
+        env_text_mode, p3_to_srgb_rgb, perf_epoch, performance_mode, resolve_set_text_mode,
+        rgba_to_bgra, rust_text, screen_color_profile, text_mode_for,
+    },
     MAX_TEXTURE_BUDGET, MIN_TEXTURE_BUDGET, TEXTURE_BUDGET,
 };
 
@@ -213,8 +221,12 @@ pub(crate) struct Gpu {
     linear: wgpu::Sampler, bilinear: wgpu::Sampler, nearest: wgpu::Sampler,
     textures: HashMap<String,Picture>, image_keys: HashMap<u32,String>, previous: HashMap<u32,(String,Instant)>,
     gifs: HashMap<u32,Gif>, videos: HashMap<u32,Video>, failures: HashSet<String>, visible_keys: HashSet<String>,
-    media: HashMap<u32,Media>, media_last: HashMap<u32,(bool,Instant)>,
+    media: HashMap<u32,Media>, media_last: HashMap<u32,(bool,f64,f64,Instant)>,
     renderer_id: u64,
+    supported_color_spaces: wgpu::SurfaceColorSpaces,
+    screen_color_profile: bool,
+    perf_mode: PerfMode,
+    cached_perf_epoch: u64,
     pool: Option<Pool>, bounds: Bounds, batches: Vec<Batch>, cached_revision: u64, cached_structure: u64,
     media_revision: u64, cached_media: u64, start: Instant, last_view: View, camera_changed: Instant,
     board_key: Option<(PathBuf,Option<String>,u64)>, glyph_rebuild_pending: bool, text_pending: bool,
@@ -253,6 +265,80 @@ pub(crate) struct Gpu {
 #[inline]
 fn use_p3() -> bool {
     cfg!(target_os = "macos") && !display_values()
+}
+
+/// Chooses the wgpu swapchain colour space for `useScreenColorProfile` (`screen_profile`)
+/// given the surface's advertised `SurfaceColorSpaces`.
+pub(crate) fn choose_surface_color_space(
+    screen_profile: bool,
+    supported: wgpu::SurfaceColorSpaces,
+) -> wgpu::SurfaceColorSpace {
+    if screen_profile {
+        if supported.contains(wgpu::SurfaceColorSpaces::DISPLAY_P3) {
+            wgpu::SurfaceColorSpace::DisplayP3
+        } else if supported.contains(wgpu::SurfaceColorSpaces::SRGB) {
+            wgpu::SurfaceColorSpace::Srgb
+        } else {
+            wgpu::SurfaceColorSpace::Auto
+        }
+    } else if supported.contains(wgpu::SurfaceColorSpaces::SRGB) {
+        wgpu::SurfaceColorSpace::Srgb
+    } else if supported.contains(wgpu::SurfaceColorSpaces::DISPLAY_P3) {
+        wgpu::SurfaceColorSpace::DisplayP3
+    } else {
+        wgpu::SurfaceColorSpace::Auto
+    }
+}
+
+/// Applies the explicit `CGColorSpace` to `CAMetalLayer` after `wgpu::Surface::configure`:
+/// - `screen_profile == true`: copies the active display's `CGColorSpace` (`CGDisplayCopyColorSpace`).
+/// - `screen_profile == false && p3`: tags the layer as Display P3 (`kCGColorSpaceDisplayP3`).
+/// - `screen_profile == false && !p3`: tags the layer as standard sRGB (`kCGColorSpaceSRGB`).
+#[cfg(target_os = "macos")]
+fn apply_macos_layer_colorspace(layer: Option<&CAMetalLayer>, screen_profile: bool, p3: bool) {
+    /// Opaque `CGColorSpace`, encoded as objc expects for `setColorspace:` (debug builds verify it).
+    #[repr(C)]
+    struct CGColorSpaceRef {
+        _private: [u8; 0],
+    }
+    // SAFETY: matches CoreGraphics' `struct CGColorSpace *` encoding.
+    unsafe impl objc2::encode::RefEncode for CGColorSpaceRef {
+        const ENCODING_REF: objc2::encode::Encoding =
+            objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGColorSpace", &[]));
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayCopyColorSpace(display: u32) -> *const std::ffi::c_void;
+        fn CGColorSpaceCreateWithName(name: *const std::ffi::c_void) -> *const std::ffi::c_void;
+        static kCGColorSpaceSRGB: *const std::ffi::c_void;
+        static kCGColorSpaceDisplayP3: *const std::ffi::c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const std::ffi::c_void);
+    }
+    let Some(layer) = layer else { return; };
+    // SAFETY: CoreGraphics returns a +1 owned CGColorSpaceRef (or null); CAMetalLayer retains it
+    // inside `setColorspace:` so we release our local ownership right after the call.
+    unsafe {
+        let cs = if screen_profile {
+            let display_cs = CGDisplayCopyColorSpace(CGMainDisplayID());
+            if !display_cs.is_null() {
+                display_cs
+            } else {
+                CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3)
+            }
+        } else if p3 {
+            CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3)
+        } else {
+            CGColorSpaceCreateWithName(kCGColorSpaceSRGB)
+        };
+        if !cs.is_null() {
+            let _: () = objc2::msg_send![layer, setColorspace: cs.cast::<CGColorSpaceRef>()];
+            CFRelease(cs);
+        }
+    }
 }
 
 /// The app's dark canvas background, opaque: the backdrop before any board frame has arrived.
@@ -297,12 +383,7 @@ fn text_scale(world: Transform, dpr: f64) -> f64 {
 
 /// Inverse of [`color`]: when the canvas draws in Display P3, files are saved as untagged sRGB.
 fn p3_to_srgb(rgb: [u8; 3]) -> [u8; 3] {
-    let decode = |v: f32| if v <= 0.04045 { v/12.92 } else { ((v+0.055)/1.055).powf(2.4) };
-    let encode = |v: f32| if v <= 0.0031308 { v*12.92 } else { 1.055*v.powf(1./2.4)-0.055 };
-    let p: [f32;3] = std::array::from_fn(|i| decode(rgb[i] as f32/255.));
-    let s = [1.2249401*p[0]-0.2249404*p[1], -0.0420569*p[0]+1.0420571*p[1],
-        -0.0196376*p[0]-0.0786361*p[1]+1.0982735*p[2]];
-    std::array::from_fn(|i| (encode(s[i].clamp(0., 1.))*255.).round() as u8)
+    p3_to_srgb_rgb(rgb)
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -311,6 +392,7 @@ struct BackendInit {
     queue: wgpu::Queue,
     surface: Option<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
+    supported_color_spaces: wgpu::SurfaceColorSpaces,
 }
 
 #[cfg(target_os = "windows")]
@@ -453,11 +535,14 @@ fn try_init_dx12(
         view_formats: vec![],
     };
 
+    let mut supported_color_spaces = wgpu::SurfaceColorSpaces::empty();
     if let Some(surface) = &surface {
         let caps = surface.get_capabilities(&adapter);
         if !caps.formats.contains(&config.format) {
             return Err(format!("DX12 surface does not support Bgra8Unorm (caps={:?})", caps.formats));
         }
+        supported_color_spaces = caps.color_spaces(config.format);
+        config.color_space = choose_surface_color_space(screen_color_profile(), supported_color_spaces);
         config.alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
             wgpu::CompositeAlphaMode::PreMultiplied
         } else if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
@@ -495,7 +580,7 @@ fn try_init_dx12(
         target.is_none(),
     );
 
-    Ok(BackendInit { device, queue, surface, config })
+    Ok(BackendInit { device, queue, surface, config, supported_color_spaces })
 }
 
 #[cfg(target_os = "linux")]
@@ -638,6 +723,7 @@ fn try_init_linux(
         view_formats: vec![],
     };
 
+    let mut supported_color_spaces = wgpu::SurfaceColorSpaces::empty();
     if let Some(surface) = &surface {
         let caps = surface.get_capabilities(&adapter);
         config.format = if caps.formats.contains(&wgpu::TextureFormat::Bgra8Unorm) {
@@ -652,6 +738,8 @@ fn try_init_linux(
                 .or_else(|| caps.formats.first().copied())
                 .ok_or("Linux surface reported no supported texture formats")?
         };
+        supported_color_spaces = caps.color_spaces(config.format);
+        config.color_space = choose_surface_color_space(screen_color_profile(), supported_color_spaces);
         config.alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
             wgpu::CompositeAlphaMode::PreMultiplied
         } else if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
@@ -690,7 +778,7 @@ fn try_init_linux(
         target.is_none(),
     );
 
-    Ok(BackendInit { device, queue, surface, config })
+    Ok(BackendInit { device, queue, surface, config, supported_color_spaces })
 }
 
 impl Gpu {
@@ -714,8 +802,11 @@ impl Gpu {
     /// arriving before that tick would be dropped for a renderer the pool has never heard of.
     /// Offscreen exports (and `Gpu::new`) keep `None`: they decode synchronously in their own cache.
     pub(crate) fn new_for_renderer(target: Option<PlatformSurface<'_>>, renderer_id: u64, mailbox: Option<Arc<Mailbox>>) -> Result<Self,String> {
+        let initial_screen_profile = target.is_some() && screen_color_profile();
+        let initial_perf_mode = if target.is_some() { performance_mode() } else { PerfMode::Memory };
+        let initial_perf_epoch = perf_epoch();
         #[cfg(target_os = "macos")]
-        let (device, queue, surface, config, layer, unified_memory) = {
+        let (device, queue, surface, config, supported_color_spaces, layer, unified_memory) = {
             let descriptor = wgpu::InstanceDescriptor { backends: wgpu::Backends::METAL, ..wgpu::InstanceDescriptor::new_without_display_handle() };
             // Headless cache tests can opt into wgpu's noop backend with the wgpu/noop feature.
             #[cfg(test)]
@@ -738,26 +829,29 @@ impl Gpu {
                 // Everything is written through shared memory: a blit in a frame costs about 80 MB of driver memory.
                 required_features:wgpu::Features::IMMEDIATES|wgpu::Features::MAPPABLE_PRIMARY_BUFFERS,
                 required_limits:limits,..Default::default() })).map_err(|e| e.to_string())?;
-            let config = wgpu::SurfaceConfiguration { usage: wgpu::TextureUsages::RENDER_ATTACHMENT, format: wgpu::TextureFormat::Bgra8Unorm,
-                color_space: wgpu::SurfaceColorSpace::DisplayP3, width:1,height:1,present_mode:wgpu::PresentMode::Fifo,
+            let mut config = wgpu::SurfaceConfiguration { usage: wgpu::TextureUsages::RENDER_ATTACHMENT, format: wgpu::TextureFormat::Bgra8Unorm,
+                color_space: wgpu::SurfaceColorSpace::Srgb, width:1,height:1,present_mode:wgpu::PresentMode::Fifo,
                 // On Metal this only clears `opaque`; Core Animation reads the layer as premultiplied.
                 desired_maximum_frame_latency:1,alpha_mode:wgpu::CompositeAlphaMode::PostMultiplied,view_formats:vec![] };
+            let mut supported_color_spaces = wgpu::SurfaceColorSpaces::empty();
             if let Some(surface) = &surface {
                 let caps = surface.get_capabilities(&adapter);
-                if !caps.formats.contains(&config.format) || !caps.alpha_modes.contains(&config.alpha_mode)
-                    || !caps.color_spaces(config.format).contains(wgpu::SurfaceColorSpaces::DISPLAY_P3) {
-                    return Err("Metal canvas requires Display P3 BGRA and a transparent layer".into());
+                if !caps.formats.contains(&config.format) || !caps.alpha_modes.contains(&config.alpha_mode) {
+                    return Err("Metal canvas requires BGRA8Unorm and a transparent layer".into());
                 }
+                supported_color_spaces = caps.color_spaces(config.format);
+                config.color_space = choose_surface_color_space(initial_screen_profile || use_p3(), supported_color_spaces);
                 surface.configure(&device,&config);
             }
             let unified_memory = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }.is_some_and(|d| d.raw_device().hasUnifiedMemory());
             let layer = target.map(|l| unsafe { Retained::retain(l as *const CAMetalLayer as *mut CAMetalLayer).unwrap() });
-            (device, queue, surface, config, layer, unified_memory)
+            apply_macos_layer_colorspace(layer.as_deref(), initial_screen_profile, use_p3());
+            (device, queue, surface, config, supported_color_spaces, layer, unified_memory)
         };
         #[cfg(target_os = "windows")]
-        let BackendInit { device, queue, surface, config } = init_dx12_backend(target)?;
+        let BackendInit { device, queue, surface, config, supported_color_spaces } = init_dx12_backend(target)?;
         #[cfg(target_os = "linux")]
-        let BackendInit { device, queue, surface, config } = init_linux_backend(target)?;
+        let BackendInit { device, queue, surface, config, supported_color_spaces } = init_linux_backend(target)?;
 
         let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label:Some("canvas scene"),entries:&[
             wgpu::BindGroupLayoutEntry { binding:1,visibility:wgpu::ShaderStages::VERTEX_FRAGMENT,ty:wgpu::BindingType::Buffer { ty:wgpu::BufferBindingType::Storage { read_only:true },has_dynamic_offset:false,min_binding_size:None },count:None },
@@ -793,7 +887,12 @@ impl Gpu {
             logged_first_frame: false,
             pipeline, scene_layout, texture_layout, linear, bilinear, nearest,
             multisample_pipeline, multisample_target: None,
-            textures:HashMap::new(),image_keys:HashMap::new(),previous:HashMap::new(),gifs:HashMap::new(),videos:HashMap::new(),failures:HashSet::new(),visible_keys:HashSet::new(),media:HashMap::new(),media_last:HashMap::new(),renderer_id,pool,
+            textures:HashMap::new(),image_keys:HashMap::new(),previous:HashMap::new(),gifs:HashMap::new(),videos:HashMap::new(),failures:HashSet::new(),visible_keys:HashSet::new(),media:HashMap::new(),media_last:HashMap::new(),renderer_id,
+            supported_color_spaces,
+            screen_color_profile: initial_screen_profile,
+            perf_mode: initial_perf_mode,
+            cached_perf_epoch: initial_perf_epoch,
+            pool,
             bounds:Bounds::default(),batches:vec![],cached_revision:u64::MAX,cached_structure:u64::MAX,media_revision:0,cached_media:u64::MAX,start:Instant::now(),
             last_view:View::default(),camera_changed:Instant::now(),backdrop:color(DEFAULT_BACKDROP,1.,u32::MAX),board_key:None,glyph_rebuild_pending:false,text_pending:false,text_last:HashMap::new(),text_more:false,text_owed:false,acquire_wait:Duration::ZERO,text_rects:HashMap::new(),text_live:HashSet::new(),native_sides:HashMap::new(),blob_paths:HashMap::new(),video_frame:false,has_text:false,image_nodes:vec![],image_revision:u64::MAX,lod_pending:false,timing:(0,false,u64::MAX),gif_keys:HashSet::new(),texture_budget:TEXTURE_BUDGET,
             parked_boards: VecDeque::new(),
@@ -854,6 +953,56 @@ impl Gpu {
         self.texture_budget = clamped;
         self.trim_textures(None, 0);
     }
+    pub(crate) fn performance_mode(&self) -> PerfMode {
+        self.perf_mode
+    }
+    pub(crate) fn set_performance_mode(&mut self, mode: PerfMode) -> bool {
+        if self.perf_mode == mode { return false; }
+        self.perf_mode = mode;
+        if matches!(mode, PerfMode::NoCache | PerfMode::Disk) {
+            self.parked_boards.clear();
+        }
+        self.trim_textures(None, 0);
+        if mode == PerfMode::NoCache {
+            media::release_memory();
+        }
+        self.cached_revision = u64::MAX;
+        self.media_revision = self.media_revision.wrapping_add(1);
+        true
+    }
+    pub(crate) fn screen_color_profile(&self) -> bool {
+        self.screen_color_profile
+    }
+    pub(crate) fn set_screen_color_profile(&mut self, on: bool) -> bool {
+        if self.screen_color_profile == on { return false; }
+        self.screen_color_profile = on;
+        self.config.color_space = choose_surface_color_space(on || use_p3(), self.supported_color_spaces);
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.device, &self.config);
+        }
+        #[cfg(target_os = "macos")]
+        apply_macos_layer_colorspace(self.layer.as_deref(), on, use_p3());
+        self.cached_revision = u64::MAX;
+        true
+    }
+    /// Syncs live surface renderers when `ref_canvas::configure_perf` updates global settings.
+    pub(crate) fn sync_global_perf(&mut self) -> bool {
+        if self.surface.is_none() { return false; }
+        let epoch = perf_epoch();
+        if epoch == self.cached_perf_epoch { return false; }
+        self.cached_perf_epoch = epoch;
+        let mut changed = false;
+        changed |= self.set_performance_mode(performance_mode());
+        changed |= self.set_screen_color_profile(screen_color_profile());
+        changed
+    }
+    fn effective_texture_budget(&self) -> u64 {
+        match self.perf_mode {
+            PerfMode::Disk => (self.texture_budget / 2).max(MIN_TEXTURE_BUDGET),
+            PerfMode::NoCache => MIN_TEXTURE_BUDGET,
+            PerfMode::Memory | PerfMode::LowZoom => self.texture_budget,
+        }
+    }
     pub(crate) fn set_bounds(&mut self, bounds: Bounds) -> bool {
         if self.bounds.width == bounds.width && self.bounds.height == bounds.height && self.bounds.dpr == bounds.dpr { return false; }
         self.bounds = bounds;
@@ -869,7 +1018,11 @@ impl Gpu {
             surface.configure(&self.device,&self.config);
         }
         #[cfg(target_os = "macos")]
-        if let Some(layer) = &self.layer { layer.setContentsScale(bounds.dpr); layer.setMaximumDrawableCount(2); }
+        if let Some(layer) = &self.layer {
+            layer.setContentsScale(bounds.dpr);
+            layer.setMaximumDrawableCount(2);
+            apply_macos_layer_colorspace(Some(layer), self.screen_color_profile, use_p3());
+        }
         self.cached_revision = u64::MAX;
         true
     }
@@ -1134,13 +1287,39 @@ impl Gpu {
     }
 
     fn trim_textures(&mut self, replacing: Option<&str>, required: u64) {
+        if self.perf_mode == PerfMode::NoCache {
+            let mut evicted = !self.parked_boards.is_empty();
+            self.parked_boards.clear();
+            let before = self.textures.len();
+            self.textures.retain(|key, _| {
+                let keep = key.is_empty()
+                    || key.starts_with("glyphs:")
+                    || Some(key.as_str()) == replacing
+                    || self.visible_keys.contains(key)
+                    || self.text_live.contains(key);
+                if !keep {
+                    self.text_rects.remove(key);
+                    self.gif_keys.remove(key);
+                }
+                keep
+            });
+            if self.textures.len() != before {
+                evicted = true;
+                self.media_revision = self.media_revision.wrapping_add(1);
+            }
+            if evicted {
+                media::release_memory();
+            }
+            return;
+        }
+        let budget = self.effective_texture_budget();
         let active: u64 = self.textures.iter()
             .filter(|(key, _)| Some(key.as_str()) != replacing)
             .map(|(_, picture)| picture.bytes).sum();
         let mut total = active + self.parked_bytes() + required;
-        if total <= self.texture_budget { return; }
+        if total <= budget { return; }
         total -= self.drop_stale_text_rasters(replacing);
-        if total <= self.texture_budget { return; }
+        if total <= budget { return; }
 
         // Evict by last use across parked and off-screen active textures. Visible textures may
         // go over budget briefly. A single old picture can make enough room for a new upload.
@@ -1156,7 +1335,7 @@ impl Gpu {
 
         let mut trimmed_boards = HashSet::new();
         for (_, parked, key) in candidates {
-            if total <= self.texture_budget { break; }
+            if total <= budget { break; }
             if let Some(index) = parked {
                 let board = &mut self.parked_boards[index].1;
                 let bytes = board.textures.remove(&key).unwrap().bytes;
@@ -1179,6 +1358,10 @@ impl Gpu {
     }
 
     fn park_current_board(&mut self) {
+        if matches!(self.perf_mode, PerfMode::NoCache | PerfMode::Disk) {
+            self.board_key.take();
+            return;
+        }
         if let Some((root, Some(board), _)) = self.board_key.take() {
             let textures: HashMap<_, _> = self.textures.extract_if(|key, picture| {
                 let keep = !key.is_empty() && !["glyphs:", "text:", "video:", "export:"]
@@ -1374,13 +1557,13 @@ impl Gpu {
                 let need_seek = command.as_ref().and_then(|c| c.seek).filter(|t| t.is_finite());
                 let want_play = image.flags & 4 != 0 && w.min(h) >= 48. && command.as_ref().is_some_and(|c| c.playing)
                     && (video_playing.contains(&key) || video_playing.len() < 6);
-                let want_decoder = want_play || (image.flags & 4 != 0 && w.min(h) >= 48. && need_seek.is_some());
+                let want_decoder = want_play || (image.flags & 4 != 0 && need_seek.is_some());
                 let mut created = false;
                 if want_decoder {
                     let ratio = (12_400_000.-video_pixels).clamp(0.,12_400_000./6.)/(w*h).max(1.);
                     let fit = ratio.sqrt().min(1.);
-                    let decode_w = (w*fit).min(image.native[0] as f64).max(1.);
-                    let decode_h = (h*fit).min(image.native[1] as f64).max(1.);
+                    let decode_w = (w.max(64.)*fit).min(image.native[0] as f64).max(1.);
+                    let decode_h = (h.max(64.)*fit).min(image.native[1] as f64).max(1.);
                     if fit > 0. && !self.videos.contains_key(&id) && !self.failures.contains(&key) {
                         match self.blob(board,&image.source).ok_or(String::new()).and_then(|path| Video::new(&path,decode_w,decode_h)) {
                             Ok(video) => { self.videos.insert(id,video); created = true; }
@@ -1421,7 +1604,7 @@ impl Gpu {
                     if timing { timing_waiting += 1; }
                     if let Some(path) = self.blob(board,&image.source) {
                         let side = w.max(h).ceil().clamp(1.,2048.) as u32;
-                        requests.push(Request { renderer_id:self.renderer_id,binding_gen:board.binding_gen,key:format!("poster:{}",image.source),path,side,frame:0,video:true,cost:decode_cost(image.native,side) });
+                        requests.push(Request { renderer_id:self.renderer_id,binding_gen:board.binding_gen,key:format!("poster:{}",image.source),path,side,frame:0,video:true,cost:decode_cost(image.native,side),disk_mip:None });
                     }
                 }
                 continue;
@@ -1430,9 +1613,9 @@ impl Gpu {
             let scale = (world.0[0].hypot(world.0[1])).max(world.0[2].hypot(world.0[3]));
             let crop = image.crop[2].min(image.crop[3]).max(1e-6) as f64;
             let native = image.native[0].max(image.native[1]).max(1).min(self.native_sides.get(&image.source).copied().unwrap_or(u32::MAX));
-            let wanted = assets::lod_side(image.size[0] as f64/crop,image.size[1] as f64/crop,scale,old,self.bounds.dpr,native);
+            let wanted = assets::lod_side_biased(image.size[0] as f64/crop,image.size[1] as f64/crop,scale,old,self.bounds.dpr,native,self.perf_mode == PerfMode::LowZoom);
             let aspect = short_side_ratio(image.native);
-            let fair = (self.texture_budget as f64*0.9/(count*aspect*(4.*4./3.))).sqrt();
+            let fair = (self.effective_texture_budget() as f64*0.9/(count*aspect*(4.*4./3.))).sqrt();
             let fair = 2f64.powf(fair.max(1.).log2().floor()).clamp(1.,4096.) as u32;
             let side = wanted.min(fair).min(4096);
             let source = format!("{}@{side}",image.source);
@@ -1457,7 +1640,7 @@ impl Gpu {
                 // A replaced image on the same item starts at frame zero of its own source.
                 if gif.source != gif_source { *gif = start_gif(); }
                 if let Some(index) = seek {
-                    gif.index = index.min(gif.count.saturating_sub(1));
+                    gif.index = if gif.count > 1 { index % gif.count } else { index };
                     let rate = cmd.speed.clamp(0.25, 4.0);
                     gif.due = Instant::now() + Duration::from_secs_f64((gif.delay / rate).max(0.01));
                     if let Some(entry) = self.media.get_mut(&id) { entry.seek = None; }
@@ -1503,14 +1686,19 @@ impl Gpu {
             let next_missing = animate && self.gifs.get(&id).is_some_and(|gif| !self.textures.contains_key(&format!("{source}#{}",(gif.index+1)%gif.count)));
             if needs || next_missing {
                 if let Some(path) = self.blob(board,&image.source) {
-                    if needs { requests.push(Request { renderer_id:self.renderer_id,binding_gen:board.binding_gen,key:key.clone(),path:path.clone(),side,frame,video:false,cost:decode_cost(image.native,side) }); }
+                    let disk_mip = if self.perf_mode == PerfMode::Disk && image.media == 0 && frame == 0 {
+                        assets::disk_mip_path(&board.root, board.board.as_deref(), &image.source, side)
+                    } else {
+                        None
+                    };
+                    if needs { requests.push(Request { renderer_id:self.renderer_id,binding_gen:board.binding_gen,key:key.clone(),path:path.clone(),side,frame,video:false,cost:decode_cost(image.native,side),disk_mip }); }
                     if animate {
                         if let Some(gif) = self.gifs.get(&id) {
                             let next = (gif.index+1)%gif.count;
                             let next_key = format!("{source}#{next}");
                             self.visible_keys.insert(next_key.clone());
                             if !self.textures.contains_key(&next_key) && !self.failures.contains(&next_key) && !requests.iter().any(|r| r.key == next_key) {
-                                requests.push(Request { renderer_id:self.renderer_id,binding_gen:board.binding_gen,key:next_key,path,side,frame:next,video:false,cost:decode_cost(image.native,side) });
+                                requests.push(Request { renderer_id:self.renderer_id,binding_gen:board.binding_gen,key:next_key,path,side,frame:next,video:false,cost:decode_cost(image.native,side),disk_mip:None });
                             }
                         }
                     }
@@ -1555,10 +1743,12 @@ impl Gpu {
             if command.playing && !is_playing {
                 command.playing = false;
             }
-            let state = self.media_last.entry(id).or_insert((!is_playing, Instant::now() - Duration::from_secs(1)));
-            if state.0 != is_playing || state.1.elapsed() >= Duration::from_millis(250) {
+            let state = self.media_last.entry(id).or_insert((!is_playing, f64::NAN, f64::NAN, Instant::now() - Duration::from_secs(1)));
+            let stepped = !is_playing && ((state.1 - time).abs() > 1e-4 || !state.1.is_finite());
+            let duration_changed = (state.2 - duration).abs() > 1e-4 || !state.2.is_finite();
+            if state.0 != is_playing || stepped || duration_changed || state.3.elapsed() >= Duration::from_millis(250) {
                 progress.push(MediaProgress { id:id.to_string(), playing:is_playing, time, duration, binding_gen: board.binding_gen });
-                *state = (is_playing, Instant::now());
+                *state = (is_playing, time, duration, Instant::now());
             }
         }
         let changed = before != self.media_revision || std::mem::take(&mut self.video_frame);
@@ -2113,6 +2303,8 @@ impl Gpu {
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
                 eprintln!("ref-canvas: surface outdated/lost; reconfiguring {}x{}", self.config.width, self.config.height);
                 surface.configure(&self.device,&self.config);
+                #[cfg(target_os = "macos")]
+                apply_macos_layer_colorspace(self.layer.as_deref(), self.screen_color_profile, use_p3());
                 return true;
             }
             wgpu::CurrentSurfaceTexture::Timeout => return true,
@@ -2174,8 +2366,157 @@ impl Gpu {
             pool.rebind(board_key.2);
         }
     }
+    /// Reads back a single uploaded GPU texture 1:1 into straight-alpha RGBA8 PNG bytes.
+    fn readback_texture_png(&self, key: &str) -> Result<Vec<u8>, String> {
+        let picture = self.textures.get(key).ok_or_else(|| "Texture is not loaded".to_string())?;
+        let width = picture._texture.width().max(1);
+        let height = picture._texture.height().max(1);
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("canvas frame readback"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&Default::default());
+        let mut shape = Shape::zeroed();
+        shape.row0 = [1., 0., 0., 0.];
+        shape.row1 = [0., 1., 0., 0.];
+        shape.rect = [width as f32 * 0.5, height as f32 * 0.5, width as f32 * 0.5, height as f32 * 0.5];
+        shape.fill = [1., 1., 1., 1.];
+        shape.params = [0., 2., 0., 0.];
+        shape.uv = [0., 0., 1., 1.];
+        shape.timing = [-1., 0., 0., 0.];
+        let mut build = Build::default();
+        build.add(shape, key.to_owned(), true, None);
+        let gpu_batch = self.upload_build(build).ok_or_else(|| "Empty frame readback quad".to_string())?;
+        let camera = Camera {
+            row0: [1., 0., width as f32 * 0.5, 0.],
+            row1: [0., 1., height as f32 * 0.5, 0.],
+            viewport: [width as f32, height as f32, 1., 1.],
+            state: [self.start.elapsed().as_secs_f32(), 0., 0., 0.],
+            origin: [width as f32 * 0.5, height as f32 * 0.5, 0., 0.],
+        };
+        let stride = (width * 4).div_ceil(256) * 256;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("canvas frame readback buffer"),
+            size: stride as u64 * height as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("MiRef frame readback"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_immediates(0, bytemuck::bytes_of(&camera));
+            pass.set_bind_group(0, &gpu_batch.bind, &[]);
+            pass.set_vertex_buffer(0, gpu_batch.vertices.slice(..));
+            pass.set_bind_group(1, &picture.nearest, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: Some(height),
+                },
+            },
+            target.size(),
+        );
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback.slice(..).map_async(wgpu::MapMode::Read, move |result| { let _ = tx.send(result); });
+        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+        rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+        let mapped = readback.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        let convert_p3 = use_p3() && !key.starts_with("video:");
+        for row in mapped.chunks_exact(stride as usize) {
+            for pixel in row[..width as usize * 4].chunks_exact(4) {
+                let a = pixel[3] as u32;
+                let un = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a / 2) / a).min(255) as u8 };
+                let rgb = [un(pixel[2]), un(pixel[1]), un(pixel[0])];
+                let rgb = if convert_p3 { p3_to_srgb(rgb) } else { rgb };
+                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], pixel[3]]);
+            }
+        }
+        drop(mapped);
+        readback.unmap();
+        encode_rgba_png(width, height, rgba)
+    }
+
+    /// Extracts the current displayed frame of a GIF, animated WebP, or video node as PNG bytes.
+    pub(crate) fn extract_media_frame(&mut self, scene: &Scene, board: &Board, item_id: &str) -> Result<Vec<u8>, String> {
+        let node_id = item_id.parse::<u32>().map_err(|_| format!("Invalid media node id: {item_id}"))?;
+        let entry = scene.nodes.get(&node_id).ok_or_else(|| "Media node is not in the scene".to_string())?;
+        let Content::Image(image) = &entry.content else {
+            return Err("Scene node is not a media item".into());
+        };
+        if image.media == 2 {
+            let key = format!("video:{node_id}");
+            if let Some(video) = self.videos.get(&node_id)
+                && let Some(pixels) = video.frame()
+            {
+                self.upload(key.clone(), pixels);
+            }
+            if self.textures.contains_key(&key) {
+                return self.readback_texture_png(&key);
+            }
+            if let Some(path) = self.blob(board, &image.source) {
+                let side = image.native[0].max(image.native[1]).clamp(1, 4096);
+                let pixels = video::poster(&path, side)?;
+                return encode_pixels_png(&pixels, use_p3());
+            }
+            if let Some(key) = self.image_keys.get(&node_id).cloned()
+                && self.textures.contains_key(&key)
+            {
+                return self.readback_texture_png(&key);
+            }
+            return Err("Video frame is unavailable".into());
+        }
+        let frame = if let Some(gif) = self.gifs.get(&node_id) {
+            gif.index
+        } else if let Some(cmd) = self.media.get(&node_id) {
+            cmd.seek.unwrap_or(cmd.time).max(0.0).round() as usize
+        } else {
+            0
+        };
+        if let Some(path) = self.blob(board, &image.source) {
+            let side = image.native[0].max(image.native[1]).clamp(1, 16384);
+            let (pixels, _, _) = raster::decode_image(&path, side, frame)?;
+            return encode_pixels_png(&pixels, use_p3());
+        }
+        if let Some(key) = self.image_keys.get(&node_id).cloned()
+            && self.textures.contains_key(&key)
+        {
+            return self.readback_texture_png(&key);
+        }
+        Err("Media frame is unavailable".into())
+    }
+
     pub(crate) fn release_idle(&mut self) {
         self.multisample_target = None;
+        if self.perf_mode == PerfMode::NoCache {
+            self.trim_textures(None, 0);
+        }
         // No intermediate render targets or CPU pixel cache are retained. Poll once
         // to retire completed queue staging allocations, then sleep without polling.
         let _ = self.device.poll(wgpu::PollType::Poll);
@@ -2215,6 +2556,14 @@ impl Offscreen {
     pub fn set_bounds(&mut self, bounds: Bounds) { self.gpu.set_bounds(bounds); }
     pub fn set_text_mode(&mut self, mode: TextMode) { self.gpu.set_text_mode(mode); }
     pub fn text_mode(&self) -> TextMode { self.gpu.text_mode() }
+    pub fn set_performance_mode(&mut self, mode: PerfMode) { self.gpu.set_performance_mode(mode); }
+    pub fn performance_mode(&self) -> PerfMode { self.gpu.performance_mode() }
+    pub fn set_screen_color_profile(&mut self, on: bool) { self.gpu.set_screen_color_profile(on); }
+    pub fn screen_color_profile(&self) -> bool { self.gpu.screen_color_profile() }
+    pub fn set_media(&mut self, commands: Vec<Media>) { self.gpu.set_media(commands); }
+    pub fn extract_media_frame(&mut self, board: &Board, item_id: &str) -> Result<Vec<u8>, String> {
+        self.gpu.extract_media_frame(&self.scene, board, item_id)
+    }
     pub fn apply(&mut self, packet: &[u8]) -> Result<(), Error> {
         let frame = decode(packet)?;
         self.scene.apply(frame)
@@ -3620,7 +3969,7 @@ mod tests {
         // The sole worker must process the stale completion before it can start this probe.
         gpu.pool.as_ref().unwrap().schedule(3, vec![Request {
             renderer_id: gpu.renderer_id, binding_gen: 3, key: "probe".into(),
-            path: blobs.join(&hash), side: 1, frame: 0, video: false, cost: 4,
+            path: blobs.join(&hash), side: 1, frame: 0, video: false, cost: 4, disk_mip: None,
         }]);
         {
             let (lock, cv) = &*gate;
@@ -3703,7 +4052,7 @@ mod tests {
         gpu.pool = Some(Pool::from_shared(shared, gpu.renderer_id, mailbox, generation));
         gpu.rebind(&Board { root: "/root".into(), board: Some("board".into()), active: None, binding_gen: generation });
         gpu.set_media(vec![Media { id: "1".into(), playing: true, time: 1.5, seek: None, looping: true, muted: true, volume: 0., speed: 1. }]);
-        gpu.media_last.insert(1, (true, Instant::now()));
+        gpu.media_last.insert(1, (true, 1.5, 10.0, Instant::now()));
         gpu.upload("img:gif@64#0".into(), Pixels { width: 2, height: 2, bytes: vec![9; 16], mips: vec![] });
         assert_eq!(gpu.stats().textures, 1);
 
@@ -3739,6 +4088,149 @@ mod tests {
         // Offscreen exports keep their own synchronous cache: no shared client.
         let Ok(offscreen) = Gpu::new(None) else { return; };
         assert!(offscreen.pool.is_none());
+    }
+
+    #[test]
+    fn screen_color_profile_selects_expected_surface_color_space_and_marks_dirty() {
+        let both = wgpu::SurfaceColorSpaces::SRGB | wgpu::SurfaceColorSpaces::DISPLAY_P3;
+        assert_eq!(choose_surface_color_space(false, both), wgpu::SurfaceColorSpace::Srgb);
+        assert_eq!(choose_surface_color_space(true, both), wgpu::SurfaceColorSpace::DisplayP3);
+        // DXGI / Linux surfaces that only advertise sRGB fall back cleanly without panicking.
+        assert_eq!(
+            choose_surface_color_space(true, wgpu::SurfaceColorSpaces::SRGB),
+            wgpu::SurfaceColorSpace::Srgb
+        );
+        assert_eq!(
+            choose_surface_color_space(true, wgpu::SurfaceColorSpaces::empty()),
+            wgpu::SurfaceColorSpace::Auto
+        );
+
+        let Ok(mut gpu) = Gpu::new(None) else { return; };
+        gpu.supported_color_spaces = both;
+        gpu.cached_revision = 42;
+        assert!(!gpu.screen_color_profile());
+        assert!(gpu.set_screen_color_profile(true));
+        assert!(gpu.screen_color_profile());
+        assert_eq!(gpu.config.color_space, wgpu::SurfaceColorSpace::DisplayP3);
+        assert_eq!(gpu.cached_revision, u64::MAX);
+        assert!(!gpu.set_screen_color_profile(true), "no-op toggle returns false");
+        assert!(gpu.set_screen_color_profile(false));
+        assert!(!gpu.screen_color_profile());
+    }
+
+    #[test]
+    fn performance_modes_control_eviction_parking_and_disk_mip_budget() {
+        let Ok(mut gpu) = Gpu::new(None) else { return; };
+        let board = Board { root: "/library".into(), board: Some("a".into()), binding_gen: 1, ..Board::default() };
+        gpu.rebind(&board);
+        gpu.upload("visible@4#0".into(), Pixels { width: 4, height: 4, bytes: vec![1; 64], mips: vec![] });
+        gpu.upload("offscreen@4#0".into(), Pixels { width: 4, height: 4, bytes: vec![2; 64], mips: vec![] });
+        gpu.visible_keys.clear();
+        gpu.visible_keys.insert("visible@4#0".into());
+
+        // In Memory mode (well below 256 MiB budget), off-screen textures stay cached.
+        gpu.trim_textures(None, 0);
+        assert!(gpu.textures.contains_key("offscreen@4#0"));
+
+        // Switching to NoCache evicts non-visible textures immediately while keeping visible ones.
+        assert!(gpu.set_performance_mode(PerfMode::NoCache));
+        assert!(gpu.textures.contains_key("visible@4#0"));
+        assert!(!gpu.textures.contains_key("offscreen@4#0"), "NoCache must release off-screen textures immediately");
+        // NoCache does not park board textures across tab switches.
+        gpu.park(2);
+        assert!(gpu.parked_boards.is_empty());
+
+        // Disk mode also skips VRAM parking (reloads mips from boards/<id>/mips/) and halves GPU cache budget.
+        let board2 = Board { root: "/library".into(), board: Some("b".into()), binding_gen: 3, ..Board::default() };
+        gpu.rebind(&board2);
+        gpu.set_texture_budget(64 * 1024 * 1024);
+        assert!(gpu.set_performance_mode(PerfMode::Disk));
+        assert_eq!(gpu.effective_texture_budget(), 32 * 1024 * 1024);
+        gpu.upload("disk_img@4#0".into(), Pixels { width: 4, height: 4, bytes: vec![3; 64], mips: vec![] });
+        gpu.park(4);
+        assert!(gpu.parked_boards.is_empty(), "Disk mode should not retain parked VRAM boards");
+
+        // LowZoom switches mode cleanly and biases LOD downward at zoom < 1.0 (tested in assets.rs).
+        assert!(gpu.set_performance_mode(PerfMode::LowZoom));
+        assert_eq!(gpu.performance_mode(), PerfMode::LowZoom);
+    }
+
+    #[test]
+    fn gif_frame_step_and_extract_media_frame_readback_return_exact_frame_pngs() {
+        // Minimal valid 2-frame 2x1 GIF89a: frame 0 = red (#ff0000), frame 1 = blue (#0000ff).
+        let gif_bytes: &[u8] = &[
+            b'G', b'I', b'F', b'8', b'9', b'a',
+            2, 0, 1, 0, 0x80, 0, 0,
+            255, 0, 0, 0, 0, 255,
+            0x21, 0xFF, 0x0B, b'N', b'E', b'T', b'S', b'C', b'A', b'P', b'E', b'2', b'.', b'0',
+            0x03, 0x01, 0x00, 0x00, 0x00,
+            // Frame 0 (red)
+            0x21, 0xF9, 0x04, 0x04, 10, 0, 0, 0,
+            0x2C, 0, 0, 0, 0, 2, 0, 1, 0, 0,
+            0x02, 0x02, 0x04, 0x0A, 0x00,
+            // Frame 1 (blue)
+            0x21, 0xF9, 0x04, 0x04, 10, 0, 0, 0,
+            0x2C, 0, 0, 0, 0, 2, 0, 1, 0, 0,
+            0x02, 0x02, 0x4C, 0x0A, 0x00,
+            0x3B,
+        ];
+        let root = std::env::temp_dir().join(format!("ref-canvas-frame-step-{}", std::process::id()));
+        let hash = "c".repeat(64);
+        let blobs = root.join("bd").join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::write(blobs.join(&hash), gif_bytes).unwrap();
+
+        let Ok(mut gpu) = Gpu::new(None) else {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        };
+        let board = Board { root: root.clone(), board: Some("bd".into()), active: Some("bd".into()), binding_gen: 1 };
+        let scene = image_scene(&hash, 1);
+        gpu.set_bounds(Bounds { width: 128., height: 128., dpr: 1. });
+        gpu.rebind(&board);
+
+        // Step to frame 1 BEFORE frame count is known from decode: index 1 must NOT be clamped to 0.
+        gpu.set_media(vec![Media {
+            id: "1".into(), playing: false, time: 1., seek: Some(1.),
+            looping: true, muted: true, volume: 0., speed: 1.,
+        }]);
+        let (_, progress1) = gpu.update_media(&scene, &board, Arc::new(Mailbox::default()));
+        assert_eq!(gpu.gifs[&1].index, 1, "paused frame step must preserve target frame index");
+        assert!(progress1.iter().any(|p| p.id == "1" && (p.time - 1.0).abs() < 1e-4));
+
+        // Extract frame 1 -> must decode as a valid 2x1 blue PNG.
+        let png1 = gpu.extract_media_frame(&scene, &board, "1").expect("extract frame 1 png");
+        let img1 = image::load_from_memory_with_format(&png1, image::ImageFormat::Png).unwrap().into_rgba8();
+        assert_eq!(img1.dimensions(), (2, 1));
+        let p1 = img1.get_pixel(0, 0).0;
+        assert!(p1[2] > 200 && p1[0] < 40 && p1[3] == 255, "frame 1 should be blue, got {p1:?}");
+
+        // Step back to frame 0 -> must extract a valid 2x1 red PNG.
+        gpu.set_media(vec![Media {
+            id: "1".into(), playing: false, time: 0., seek: Some(0.),
+            looping: true, muted: true, volume: 0., speed: 1.,
+        }]);
+        let (_, _) = gpu.update_media(&scene, &board, Arc::new(Mailbox::default()));
+        assert_eq!(gpu.gifs[&1].index, 0);
+        let png0 = gpu.extract_media_frame(&scene, &board, "1").expect("extract frame 0 png");
+        let img0 = image::load_from_memory_with_format(&png0, image::ImageFormat::Png).unwrap().into_rgba8();
+        let p0 = img0.get_pixel(0, 0).0;
+        assert!(p0[0] > 200 && p0[2] < 40 && p0[3] == 255, "frame 0 should be red, got {p0:?}");
+
+        // Also verify GPU texture readback for an uploaded live video frame (BGRA green -> RGBA green PNG).
+        let video_scene = image_scene(&hash, 2);
+        gpu.upload("video:1".into(), Pixels {
+            width: 2, height: 2,
+            bytes: [0u8, 220, 10, 255].repeat(4),
+            mips: Vec::new(),
+        });
+        let video_png = gpu.extract_media_frame(&video_scene, &board, "1").expect("extract live video texture png");
+        let vimg = image::load_from_memory_with_format(&video_png, image::ImageFormat::Png).unwrap().into_rgba8();
+        assert_eq!(vimg.dimensions(), (2, 2));
+        let vp = vimg.get_pixel(0, 0).0;
+        assert!(vp[1] > 180 && vp[0] < 40 && vp[2] < 40 && vp[3] == 255, "video readback should be green, got {vp:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

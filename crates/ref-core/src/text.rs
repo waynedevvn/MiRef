@@ -1,6 +1,11 @@
 //! Connects board items to the shared Rust text core.
-use ref_editor::{Kind, Node as Item, TextFormat, TextRun};
+use ref_editor::{Kind, Node as Item, TextFormat, TextPara, TextRun};
 use ref_text::{Block, Laid, Line, Para, Span, Style};
+
+/// Built-in font families offered in text controls and font cycling (`⌥⌘.` / `⌥⌘,`).
+pub const FONT_FAMILIES: [&str; 3] = ["Open Sans", "Plus Jakarta Sans", "IBM Plex Mono"];
+const COPIED_TEXT_FORMAT_KEY: &str = ":text:copied-format";
+const INDENT_STEP: f64 = 40.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Affinity {
@@ -680,6 +685,16 @@ impl crate::Core {
                     self.text_state.drag = None;
                     return None;
                 }
+                if pointer.clicks == 1 && (pointer.cmd || pointer.ctrl) {
+                    let wt = world_to_text(&item, world);
+                    let scale = safe_scale(&item);
+                    let local = [wt[0] * scale, wt[1] * scale];
+                    if let Some(target) = link_at(&item, local).or_else(|| {
+                        item.url.clone().filter(|u| validate_link_target(u).is_ok())
+                    }) {
+                        return Some(open_link_target(self, &target));
+                    }
+                }
                 let total = item.text.chars().count();
                 self.sync_text_state(total);
                 let (idx, affinity) = index_and_affinity_at(&item, pointer.at, &cam);
@@ -1030,8 +1045,11 @@ impl crate::Core {
     /// - `Cmd`/`Ctrl`+`B`, `I`, `U` toggle bold, italic and underline;
     /// - `Alt`+`Shift`+`S` toggles strikethrough;
     /// - `Shift`+`Cmd`/`Ctrl`+`L`/`E`/`R`/`J` set left, centre, right and justified paragraph alignment;
-    /// - `Cmd`/`Ctrl`+`K` inserts a link. MiRef text runs carry no link yet, so the link selected inside the
-    ///   note becomes the item's source link (opened by Selection ▸ Open source, `Shift+Cmd+O`).
+    /// - `Shift`+`Cmd`/`Ctrl`+`.` / `,` increase and decrease font size;
+    /// - `Alt`+`Cmd`/`Ctrl`+`.` / `,` cycle next and previous font family;
+    /// - `Cmd`/`Ctrl`+`Tab` / `Shift`+`Cmd`/`Ctrl`+`Tab` indent and outdent paragraphs;
+    /// - `Shift`+`Cmd`/`Ctrl`+`V` passes through to the shell's plain-text paste;
+    /// - `Cmd`/`Ctrl`+`K` inserts a link (`http(s)://`, `file://`, `.pur`/`.mir`, or local path).
     pub(crate) fn style_key(&mut self, chord: &crate::keys::Chord) -> Vec<crate::Effect> {
         use crate::edit::{summarize_range, Edit};
         let primary = match self.platform { crate::Platform::Mac => chord.cmd && !chord.ctrl, _ => chord.ctrl && !chord.cmd };
@@ -1040,18 +1058,45 @@ impl crate::Core {
         if primary && !chord.alt && !chord.shift && chord.key == "k" {
             return self.link_key(&item);
         }
+        // `⇧⌘V` pastes without formatting via the shell's plain-text input handler.
+        if chord.shift && primary && !chord.alt && chord.key == "v" {
+            return Vec::new();
+        }
         let s = summarize_range(&item, self.text_range.clone());
         let change = if primary && !chord.alt && !chord.shift {
             match chord.key.as_str() {
                 "b" => Edit::Bold(!s.bold),
                 "i" => Edit::Italic(!s.italic),
                 "u" => Edit::Underline(!s.underline),
+                "tab" => Edit::Indent { delta: INDENT_STEP, para_range: overlapping_paras(&item.text, self.text_range.as_ref()) },
                 _ => return Vec::new(),
             }
         } else if chord.alt && chord.shift && !primary && chord.key == "s" {
             Edit::Strike(!s.strike)
-        } else if chord.shift && primary && !chord.alt && matches!(chord.key.as_str(), "l" | "e" | "r" | "j") {
-            Edit::Align(match chord.key.as_str() { "l" => 0, "e" => 1, "r" => 2, _ => 3 })
+        } else if chord.shift && primary && !chord.alt {
+            match chord.key.as_str() {
+                "l" => Edit::Align(0),
+                "e" => Edit::Align(1),
+                "r" => Edit::Align(2),
+                "j" => Edit::Align(3),
+                "." | ">" => {
+                    let step = if s.size < 14.0 { 1.0 } else { 2.0 };
+                    Edit::FontSize((s.size + step).clamp(1.0, 4096.0))
+                }
+                "," | "<" => {
+                    let step = if s.size <= 14.0 { -1.0 } else { -2.0 };
+                    Edit::FontSize((s.size + step).clamp(1.0, 4096.0))
+                }
+                "tab" => Edit::Indent { delta: -INDENT_STEP, para_range: overlapping_paras(&item.text, self.text_range.as_ref()) },
+                _ => return Vec::new(),
+            }
+        } else if chord.alt && primary && !chord.shift {
+            let cur_font = active_font(&item, self.text_range.as_ref());
+            match chord.key.as_str() {
+                "." | "≥" => Edit::FontFamily(step_font_family(&cur_font, true).into()),
+                "," | "≤" => Edit::FontFamily(step_font_family(&cur_font, false).into()),
+                _ => return Vec::new(),
+            }
         } else {
             return Vec::new()
         };
@@ -1059,14 +1104,14 @@ impl crate::Core {
         self.dispatch(crate::Event::Edit(ids, change), &Default::default())
     }
 
-    /// `Cmd`/`Ctrl`+`K` inside a note: the selected text must be an `http(s)` link, which becomes the note's
-    /// source link (inserted as one undo step through [`crate::edit::Edit::Link`]).
+    /// `Cmd`/`Ctrl`+`K` inside a note: the selected text must be a valid link (`http(s)://`, `file://`,
+    /// `.pur`/`.mir`, or local path), which becomes the note's source link via [`crate::edit::Edit::Link`].
     fn link_key(&mut self, item: &Item) -> Vec<crate::Effect> {
         let Some(range) = self.text_range.clone().filter(|range| !range.is_empty()) else {
             return vec![crate::Effect::Notice(crate::i18n::tr("Select a link in the note to insert it.").into_owned())];
         };
         let text: String = item.text.chars().skip(range.start).take(range.len()).collect();
-        let url = match crate::media::validate_http_url(text.trim()) {
+        let url = match validate_link_target(text.trim()) {
             Ok(url) => url,
             Err(error) => return vec![crate::Effect::Error(error)],
         };
@@ -1281,6 +1326,133 @@ mod tests {
     }
 
     #[test]
+    fn checklist_boxes_hit_testing_and_toggle_preserve_runs() {
+        let mut note = crate::tool::place(crate::tool::Tool::Note, [0., 0.], 1., 0).unwrap();
+        note.id = "n1".into();
+        note.text = "Header\n☐ First\n☑ Second".into();
+        note.text_scale = 2.0;
+        let (boxes, ticked): (Vec<[f64; 4]>, Vec<bool>) = checkbox_boxes(&note).into_iter().unzip();
+        assert_eq!(ticked, [false, true], "each box carries its own line's state");
+        let mut indented = note.clone();
+        (indented.text, indented.text_format) = ("  ☑ indented\n☐ unchecked".into(), None);
+        assert_eq!(checkbox_boxes(&indented).into_iter().map(|(_, on)| on).collect::<Vec<_>>(), [false]);
+        assert_eq!(boxes.len(), 2);
+        assert!(boxes[1][1] > boxes[0][1], "second box sits below first: {boxes:?}");
+        let c0 = [boxes[0][0] + boxes[0][2] / 2., boxes[0][1] + boxes[0][3] / 2.];
+        let c1 = [boxes[1][0] + boxes[1][2] / 2., boxes[1][1] + boxes[1][3] / 2.];
+        assert_eq!(checkbox_at(&note, c0), Some(1));
+        assert_eq!(checkbox_at(&note, c1), Some(2));
+        assert_eq!(checkbox_at(&note, [0., 0.]), None);
+
+        assert!(toggle_checkbox_line(&mut note, 1));
+        assert_eq!(note.text, "Header\n☑ First\n☑ Second");
+        assert!(toggle_checkbox_line(&mut note, 2));
+        assert_eq!(note.text, "Header\n☑ First\n☐ Second");
+    }
+
+    #[test]
+    fn note_chords_adjust_size_font_indent_and_plain_paste() {
+        let (mut core, editing) = note_session("First line\nSecond line");
+        let start_size = core.board().unwrap().get("n1").unwrap().font_size;
+        core.dispatch(crate::Event::TextKey(chord(".", true, false, true)), &editing);
+        assert!(core.board().unwrap().get("n1").unwrap().font_size > start_size);
+        core.dispatch(crate::Event::TextKey(chord(",", true, false, true)), &editing);
+        assert_eq!(core.board().unwrap().get("n1").unwrap().font_size, start_size);
+
+        core.dispatch(crate::Event::TextKey(chord(".", true, true, false)), &editing);
+        let font_after_next = core.board().unwrap().get("n1").unwrap().text_format.as_ref().unwrap().runs[0].font.clone();
+        assert_eq!(font_after_next, FONT_FAMILIES[1]);
+        core.dispatch(crate::Event::TextKey(chord(",", true, true, false)), &editing);
+        let font_after_prev = core.board().unwrap().get("n1").unwrap().text_format.as_ref().unwrap().runs[0].font.clone();
+        assert_eq!(font_after_prev, FONT_FAMILIES[0]);
+
+        // Caret on second line indents/outdents only that paragraph.
+        let line2_pos = "First line\nSec".chars().count();
+        core.text_range = Some(line2_pos..line2_pos);
+        core.dispatch(crate::Event::TextKey(chord("tab", true, false, false)), &editing);
+        let paras = &core.board().unwrap().get("n1").unwrap().text_format.as_ref().unwrap().paras;
+        assert_eq!((paras[0].indent, paras[1].indent), (0., INDENT_STEP));
+        core.dispatch(crate::Event::TextKey(chord("tab", true, false, true)), &editing);
+        let paras = &core.board().unwrap().get("n1").unwrap().text_format.as_ref().unwrap().paras;
+        assert_eq!((paras[0].indent, paras[1].indent), (0., 0.));
+
+        // Shift+Cmd+V returns empty so the native plain-text input pastes without formatting.
+        assert!(core.dispatch(crate::Event::TextKey(chord("v", true, false, true)), &editing).is_empty());
+    }
+
+    #[test]
+    fn copy_paste_formatting_auto_size_and_style_actions_round_trip() {
+        let mut core = crate::Core::new(Box::new(Store), 1);
+        let mut src = crate::tool::place(crate::tool::Tool::Note, [0., 0.], 1., 0).unwrap();
+        src.id = "n1".into();
+        src.text = "Source".into();
+        crate::edit::apply(&mut src, &crate::edit::Edit::Bold(true));
+        crate::edit::apply(&mut src, &crate::edit::Edit::FontSize(28.));
+        crate::edit::apply(&mut src, &crate::edit::Edit::LineHeight(1.75));
+        let mut dst = crate::tool::place(crate::tool::Tool::Note, [200., 0.], 1., 0).unwrap();
+        dst.id = "n2".into();
+        dst.text = "Target".into();
+        let board = crate::doc::Board::from_items("Board", vec![src, dst], 1).unwrap();
+        core.dispatch(crate::Event::Open(board), &Default::default());
+
+        core.selection = vec!["n1".into()];
+        let st = core.ui_state(false, false);
+        core.dispatch(crate::Event::Run(crate::action::Action::CopyTextFormatting), &st);
+        core.selection = vec!["n2".into()];
+        let st = core.ui_state(false, false);
+        core.dispatch(crate::Event::Run(crate::action::Action::PasteTextFormatting), &st);
+        let pasted = core.board().unwrap().get("n2").unwrap();
+        assert_eq!(pasted.font_size, 28.);
+        let fmt = pasted.text_format.as_ref().unwrap();
+        assert!(fmt.runs[0].bold);
+        assert_eq!(fmt.paras[0].line_height, 1.75);
+
+        core.dispatch(crate::Event::Run(crate::action::Action::ToggleNoteStyle), &st);
+        assert!(core.board().unwrap().get("n2").unwrap().compact);
+        let was_auto = core.board().unwrap().get("n2").unwrap().text_box.is_none();
+        core.dispatch(crate::Event::Run(crate::action::Action::ToggleNoteAutoSize), &st);
+        assert_eq!(core.board().unwrap().get("n2").unwrap().text_box.is_none(), !was_auto);
+        core.dispatch(crate::Event::Run(crate::action::Action::ToggleNoteAutoSize), &st);
+        assert_eq!(core.board().unwrap().get("n2").unwrap().text_box.is_none(), was_auto);
+    }
+
+    #[test]
+    fn local_and_pur_note_links_validate_hit_test_and_route() {
+        #[derive(Default)]
+        struct MemStore(std::collections::HashMap<String, Vec<u8>>);
+        impl crate::Store for MemStore {
+            fn read(&self, name: &str) -> Option<Vec<u8>> { self.0.get(name).cloned() }
+            fn write(&self, _: &str, _: &[u8]) -> std::io::Result<()> { Ok(()) }
+        }
+        let mut files = std::collections::HashMap::new();
+        files.insert("refs/board.pur".to_owned(), vec![1, 2, 3]);
+        let mut core = crate::Core::new(Box::new(MemStore(files)), 1);
+        core.caps = crate::Capabilities::all();
+        let mut note = crate::tool::place(crate::tool::Tool::Note, [0., 0.], 1., 0).unwrap();
+        note.id = "n1".into();
+        note.text = "Open refs/board.pur or file:///tmp/notes.txt or https://example.com".into();
+        fit(&mut note);
+        let board = crate::doc::Board::from_items("Board", vec![note.clone()], 1).unwrap();
+        core.dispatch(crate::Event::Open(board), &Default::default());
+
+        assert!(validate_link_target("javascript:alert(1)").is_err());
+        assert!(validate_link_target("file://").is_err());
+        assert!(validate_link_target("./local/image.png").is_ok());
+
+        let (_, laid) = laid_out(&note);
+        let pur_char = note.text.find("refs/board.pur").unwrap() + 2;
+        let pur_x = laid.lines[0].char_x[pur_char];
+        let pur_y = laid.lines[0].y + laid.lines[0].height / 2.;
+        assert_eq!(link_at(&note, [pur_x, pur_y]).as_deref(), Some("refs/board.pur"));
+
+        let fx = open_link_target(&mut core, "refs/board.pur");
+        assert!(matches!(fx.as_slice(), [crate::Effect::OpenIntent(intent)]
+            if matches!(&intent.source, crate::OpenSource::BoardFile { name, .. } if name == "board.pur")), "{fx:?}");
+        assert_eq!(open_link_target(&mut core, "file:///tmp/notes.txt"), vec![crate::Effect::OpenLocalPath("/tmp/notes.txt".into())]);
+        assert_eq!(open_link_target(&mut core, "https://example.com"), vec![crate::Effect::OpenUrl("https://example.com".into())]);
+    }
+
+    #[test]
     fn every_paragraph_and_wrapped_line_of_a_note_shares_one_alignment() {
         let mut note = crate::tool::place(crate::tool::Tool::Note, [0., 0.], 1., 0).unwrap();
         note.text = "hi\nhello world".into();
@@ -1345,4 +1517,451 @@ mod tests {
         assert!(compact.width < comfortable.width && compact.height < comfortable.height);
     }
 
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct CopiedTextFormat {
+    size: f64,
+    color: String,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    font: String,
+    weight: u16,
+    spacing: f64,
+    highlight: Option<String>,
+    align: u8,
+    top: f64,
+    bottom: f64,
+    indent: f64,
+    line_height: f64,
+}
+
+/// Step to the next (`forward == true`) or previous bundled font family.
+pub fn step_font_family(current: &str, forward: bool) -> &'static str {
+    let idx = FONT_FAMILIES.iter().position(|f| f.eq_ignore_ascii_case(current.trim()));
+    match (idx, forward) {
+        (Some(i), true) => FONT_FAMILIES[(i + 1) % FONT_FAMILIES.len()],
+        (Some(i), false) => FONT_FAMILIES[(i + FONT_FAMILIES.len() - 1) % FONT_FAMILIES.len()],
+        (None, true) => FONT_FAMILIES[0],
+        (None, false) => FONT_FAMILIES[FONT_FAMILIES.len() - 1],
+    }
+}
+
+fn active_font(item: &Item, range: Option<&std::ops::Range<usize>>) -> String {
+    let base = base_run(item);
+    if let (Some(r), Some(fmt)) = (range.filter(|r| !r.is_empty()), item.text_format.as_ref()) {
+        let mut offset = 0usize;
+        if let Some(run) = fmt.runs.iter().find(|run| {
+            offset += run.len as usize;
+            offset > r.start
+        }) {
+            return if run.font.is_empty() { base.font } else { run.font.clone() };
+        }
+    }
+    item.text_format
+        .as_ref()
+        .and_then(|f| f.runs.first())
+        .map(|r| if r.font.is_empty() { base.font.clone() } else { r.font.clone() })
+        .unwrap_or(base.font)
+}
+
+fn overlapping_paras(text: &str, range: Option<&std::ops::Range<usize>>) -> Option<(usize, usize)> {
+    let range = range?;
+    let mut lo = None;
+    let mut hi = 0usize;
+    let mut pos = 0usize;
+    for (idx, line) in text.split('\n').enumerate() {
+        let len = line.chars().count();
+        let end = pos + len;
+        if end >= range.start && pos <= range.end {
+            if lo.is_none() {
+                lo = Some(idx);
+            }
+            hi = idx + 1;
+        }
+        pos = end + 1;
+    }
+    lo.map(|s| (s, hi.max(s + 1)))
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
+fn decode_file_uri(raw: &str) -> Option<String> {
+    let tail = raw.get("file://".len()..)?;
+    let path = if let Some(rest) = tail.strip_prefix("localhost/") {
+        format!("/{rest}")
+    } else if tail.starts_with('/') {
+        let bytes = tail.as_bytes();
+        if bytes.len() >= 4 && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' && matches!(bytes[3], b'/' | b'\\') {
+            tail[1..].to_owned()
+        } else {
+            tail.to_owned()
+        }
+    } else {
+        return None;
+    };
+    if path.trim().is_empty() || path == "/" {
+        return None;
+    }
+    Some(path)
+}
+
+/// Validate a link target for `LINK_POPOVER_ID` / `Cmd/Ctrl+K`: accepts `http(s)://`, `miref://`,
+/// `file://`, `.pur`/`.mir` board paths, and relative/absolute local paths while rejecting unsafe schemes.
+pub fn validate_link_target(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(crate::i18n::tr("Enter a valid http:// or https:// URL.").into_owned());
+    }
+    if crate::sync::parse_board_link(trimmed).is_ok() {
+        return Ok(trimmed.to_owned());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return crate::media::validate_http_url(trimmed);
+    }
+    if lower.starts_with("file://") {
+        if decode_file_uri(trimmed).is_some() {
+            return Ok(trimmed.to_owned());
+        }
+        return Err(crate::i18n::tr("Enter a valid http:// or https:// URL.").into_owned());
+    }
+    // Reject explicit non-file URI schemes (`javascript:`, `data:`, `vbscript:`, etc.) while keeping Windows `C:\`.
+    if !is_windows_drive_path(trimmed)
+        && let Some(colon) = trimmed.find(':')
+        && !trimmed[..colon].contains(['/', '\\'])
+    {
+        return Err(crate::i18n::tr("Enter a valid http:// or https:// URL.").into_owned());
+    }
+    let looks_like_path = trimmed.starts_with(['/', '.', '~', '\\'])
+        || is_windows_drive_path(trimmed)
+        || trimmed.contains(['/', '\\'])
+        || lower.ends_with(".pur")
+        || lower.ends_with(".mir")
+        || (!trimmed.contains(char::is_whitespace)
+            && trimmed
+                .rsplit_once('.')
+                .is_some_and(|(stem, ext)| !stem.is_empty() && (1..=10).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric())));
+    if looks_like_path {
+        Ok(trimmed.to_owned())
+    } else {
+        Err(crate::i18n::tr("Enter a valid http:// or https:// URL.").into_owned())
+    }
+}
+
+/// Dispatch an item's link target (`OpenIntent` for `.pur`/`.mir`/board links, `OpenLocalPath` for local
+/// files, and `OpenUrl` for `http(s)://`).
+pub fn open_link_target(core: &mut crate::Core, raw: &str) -> Vec<crate::Effect> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if crate::sync::parse_board_link(trimmed).is_ok() {
+        return core.open_or_intent(crate::OpenSource::Link(trimmed.to_owned()), crate::OpenDisposition::Default);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return match crate::media::validate_http_url(trimmed) {
+            Ok(valid) => vec![crate::Effect::OpenUrl(valid)],
+            Err(msg) => vec![crate::Effect::Error(msg)],
+        };
+    }
+    let path = if lower.starts_with("file://") {
+        let Some(p) = decode_file_uri(trimmed) else {
+            return vec![crate::Effect::Error(crate::i18n::tr("Invalid local file link.").into_owned())];
+        };
+        p
+    } else if validate_link_target(trimmed).is_ok() {
+        trimmed.to_owned()
+    } else {
+        return vec![crate::Effect::Error(crate::i18n::tr("Invalid link target.").into_owned())];
+    };
+    let path_lower = path.to_ascii_lowercase();
+    if path_lower.ends_with(".pur") || path_lower.ends_with(".mir") {
+        if let Some(bytes) = core.store.read(&path).or_else(|| core.store.read(path.trim_start_matches('/')))
+            && !bytes.is_empty()
+        {
+            let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
+            return core.open_or_intent(
+                crate::OpenSource::BoardFile { name, bytes },
+                crate::OpenDisposition::Default,
+            );
+        }
+    }
+    vec![crate::Effect::OpenLocalPath(path)]
+}
+
+/// Open an item's attached `Node::url` using [`open_link_target`].
+pub fn open_item_link(core: &mut crate::Core, item: &Item) -> Vec<crate::Effect> {
+    let Some(url) = item.url.as_deref() else { return Vec::new() };
+    open_link_target(core, url)
+}
+
+/// Find a clickable link (`http(s)://`, `file://`, `.pur`/`.mir`, or local path) at item-local `[x, y]`.
+pub fn link_at(item: &Item, local: [f64; 2]) -> Option<String> {
+    if !matches!(item.kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse) || item.text.is_empty() {
+        return None;
+    }
+    let scale = safe_scale(item);
+    let [lx, ly] = [local[0] / scale, local[1] / scale];
+    let (_, laid) = laid_out(item);
+    let line = laid.lines.iter().find(|l| {
+        ly >= l.y && ly <= l.y + l.height && lx >= l.x && lx <= l.x + l.width
+    })?;
+    let (idx, _) = index_in_line(line, lx, false);
+    let chars: Vec<char> = item.text.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let pos = idx.min(chars.len().saturating_sub(1));
+    let pos = if chars[pos].is_whitespace() && pos > 0 && !chars[pos - 1].is_whitespace() {
+        pos - 1
+    } else {
+        pos
+    };
+    if chars[pos].is_whitespace() {
+        return None;
+    }
+    let mut lo = pos;
+    while lo > 0 && !chars[lo - 1].is_whitespace() {
+        lo -= 1;
+    }
+    let mut hi = pos + 1;
+    while hi < chars.len() && !chars[hi].is_whitespace() {
+        hi += 1;
+    }
+    let raw: String = chars[lo..hi].iter().collect();
+    let trimmed = raw.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';'));
+    validate_link_target(trimmed).ok()
+}
+
+/// `ToggleChecklist`, `CopyTextFormatting`, `PasteTextFormatting`, `ToggleNoteAutoSize`, `ToggleNoteStyle` (`v2-notes`).
+pub fn note_action(core: &mut crate::Core, action: crate::action::Action) -> Vec<crate::Effect> {
+    use crate::action::Action;
+    use crate::edit::{self, Edit};
+    let Some(board) = &core.board else { return Vec::new() };
+    let selected: Vec<Item> = core.selection.iter().filter_map(|id| board.get(id).cloned()).collect();
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    match action {
+        Action::CopyTextFormatting => {
+            let Some(item) = selected.iter().find(|i| matches!(i.kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse)) else {
+                return Vec::new();
+            };
+            let range = (core.selection.len() == 1).then(|| core.text_range.clone()).flatten();
+            let summary = edit::summarize_range(item, range.clone());
+            let base = base_run(item);
+            let run = range
+                .as_ref()
+                .filter(|r| !r.is_empty())
+                .and_then(|r| item.text_format.as_ref().and_then(|f| {
+                    let mut off = 0usize;
+                    f.runs.iter().find(|run| { off += run.len as usize; off > r.start })
+                }))
+                .or_else(|| item.text_format.as_ref().and_then(|f| f.runs.first()))
+                .unwrap_or(&base);
+            let para = edit::summarize_para(item);
+            let copied = CopiedTextFormat {
+                size: summary.size,
+                color: summary.color,
+                bold: summary.bold,
+                italic: summary.italic,
+                underline: summary.underline,
+                strike: summary.strike,
+                font: if run.font.is_empty() { base.font.clone() } else { run.font.clone() },
+                weight: weight_of(run),
+                spacing: run.spacing,
+                highlight: summary.highlight,
+                align: para.align,
+                top: para.top,
+                bottom: para.bottom,
+                indent: para.indent,
+                line_height: para.line_height,
+            };
+            if let Ok(json) = serde_json::to_string(&copied) {
+                core.setting_drafts.insert(COPIED_TEXT_FORMAT_KEY.into(), json);
+                vec![crate::Effect::Notice(crate::i18n::tr("Copied text formatting").into_owned()), crate::Effect::View]
+            } else {
+                Vec::new()
+            }
+        }
+        Action::PasteTextFormatting => {
+            if crate::sync::read_only(core) {
+                return vec![crate::Effect::Error(crate::i18n::tr("You can view this board but not edit it.").into_owned())];
+            }
+            let Some(fmt) = core.setting_drafts.get(COPIED_TEXT_FORMAT_KEY).and_then(|s| serde_json::from_str::<CopiedTextFormat>(s).ok()) else {
+                return vec![crate::Effect::Notice(crate::i18n::tr("Copy text formatting from a note first.").into_owned())];
+            };
+            let range = (core.selection.len() == 1).then(|| core.text_range.clone()).flatten().filter(|r| !r.is_empty());
+            let mut items = Vec::new();
+            for mut item in selected {
+                if item.locked || !matches!(item.kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse) {
+                    continue;
+                }
+                if let Some(r) = range.clone() {
+                    for ch in [
+                        Edit::FontSize(fmt.size),
+                        Edit::FontFamily(fmt.font.clone()),
+                        Edit::TextColor(fmt.color.clone()),
+                        Edit::Bold(fmt.bold),
+                        Edit::Italic(fmt.italic),
+                        Edit::Underline(fmt.underline),
+                        Edit::Strike(fmt.strike),
+                        Edit::Highlight(fmt.highlight.clone()),
+                    ] {
+                        edit::apply_range(&mut item, r.clone(), &ch);
+                    }
+                    if let Some((lo, hi)) = overlapping_paras(&item.text, Some(&r)) {
+                        let paras = edit::ensure_paras(&mut item);
+                        for p in paras.paras.iter_mut().take(hi).skip(lo) {
+                            *p = TextPara {
+                                align: fmt.align,
+                                top: fmt.top,
+                                bottom: fmt.bottom,
+                                indent: fmt.indent,
+                                line_height: fmt.line_height,
+                            };
+                        }
+                    }
+                } else {
+                    edit::map_runs(&mut item, |run| {
+                        run.size = fmt.size;
+                        run.color = fmt.color.clone();
+                        run.bold = fmt.bold;
+                        run.weight = fmt.weight;
+                        run.italic = fmt.italic;
+                        run.underline = fmt.underline;
+                        run.strike = fmt.strike;
+                        run.font = fmt.font.clone();
+                        run.spacing = fmt.spacing;
+                        run.highlight = fmt.highlight.clone();
+                    });
+                    item.font_size = fmt.size;
+                    edit::set_text_color(&mut item, fmt.color.clone());
+                    let tf = edit::ensure_paras(&mut item);
+                    tf.runs = edit::merge_runs(std::mem::take(&mut tf.runs));
+                    for p in &mut tf.paras {
+                        *p = TextPara {
+                            align: fmt.align,
+                            top: fmt.top,
+                            bottom: fmt.bottom,
+                            indent: fmt.indent,
+                            line_height: fmt.line_height,
+                        };
+                    }
+                }
+                if matches!(item.kind, Kind::Text | Kind::Note) {
+                    fit_centered(&mut item);
+                }
+                items.push(item);
+            }
+            if items.is_empty() { Vec::new() } else { core.commit_board(ref_editor::Command::Put { items }) }
+        }
+        Action::ToggleChecklist => {
+            let ids: Vec<String> = selected
+                .iter()
+                .filter(|i| !i.locked && edit::is_compatible(i, &Edit::Checklist))
+                .map(|i| i.id.clone())
+                .collect();
+            let Some(cmd) = crate::ops::edit(board, &ids, &Edit::Checklist) else { return Vec::new() };
+            core.commit_board(cmd)
+        }
+        Action::ToggleNoteAutoSize => {
+            let notes: Vec<&Item> = selected.iter().filter(|i| !i.locked && matches!(i.kind, Kind::Text | Kind::Note)).collect();
+            if notes.is_empty() {
+                return Vec::new();
+            }
+            let make_auto = notes.iter().any(|i| i.text_box.is_some());
+            let ids: Vec<String> = notes.iter().map(|i| i.id.clone()).collect();
+            let Some(cmd) = crate::ops::edit(board, &ids, &Edit::AutoSize(make_auto)) else { return Vec::new() };
+            core.commit_board(cmd)
+        }
+        Action::ToggleNoteStyle => {
+            let notes: Vec<&Item> = selected.iter().filter(|i| !i.locked && matches!(i.kind, Kind::Text | Kind::Note)).collect();
+            if notes.is_empty() {
+                return Vec::new();
+            }
+            let make_compact = notes.iter().any(|i| !i.compact);
+            let ids: Vec<String> = notes.iter().map(|i| i.id.clone()).collect();
+            let Some(cmd) = crate::ops::edit(board, &ids, &Edit::Compact(make_compact)) else { return Vec::new() };
+            core.commit_board(cmd)
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn checklist_line_entries(item: &Item) -> Vec<(usize, [f64; 4])> {
+    if !matches!(item.kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse) || item.text.is_empty() {
+        return Vec::new();
+    }
+    let (runs, laid) = laid_out(item);
+    let chars: Vec<char> = item.text.chars().collect();
+    let scale = safe_scale(item);
+    let mut line_starts = Vec::with_capacity(laid.lines.len());
+    let mut para_idx = 0usize;
+    for line in &laid.lines {
+        line_starts.push(para_idx);
+        if line.hard_break {
+            para_idx += 1;
+        }
+    }
+    let mut out = Vec::new();
+    for (line, para) in laid.lines.iter().zip(line_starts) {
+        let is_para_start = line.start == 0 || chars.get(line.start.wrapping_sub(1)) == Some(&'\n');
+        if !is_para_start
+            || !matches!(chars.get(line.start), Some('☐' | '☑'))
+            || chars.get(line.start + 1) != Some(&' ')
+            || line.char_x.len() < 2
+        {
+            continue;
+        }
+        let font_size = line.spans.first().and_then(|&s| runs.get(s)).map_or(item.font_size, |r| r.size);
+        let adv = (line.char_x[1] - line.char_x[0]).max(0.0);
+        let side = (font_size * 0.78).max(adv * 0.8).max(8.0);
+        let lx = (line.char_x[0] + (adv - side) * 0.5).max(0.0);
+        let ly = line.y + (line.height - side) * 0.5;
+        out.push((para, [lx * scale, ly * scale, side * scale, side * scale]));
+    }
+    out
+}
+
+/// Checkbox rects (item-local) of a checklist note's `"☐ "` / `"☑ "` lines (`v2-notes`).
+pub fn checkbox_boxes(item: &ref_editor::Node) -> Vec<([f64; 4], bool)> {
+    let paras: Vec<&str> = item.text.split('\n').collect();
+    checklist_line_entries(item)
+        .into_iter()
+        .map(|(para, rect)| (rect, paras.get(para).is_some_and(|line| line.starts_with('☑'))))
+        .collect()
+}
+
+/// 0-based `'\n'` line index of the checklist line whose box contains the item-local point, if any (`v2-notes`).
+pub fn checkbox_at(item: &ref_editor::Node, local: [f64; 2]) -> Option<usize> {
+    checklist_line_entries(item).into_iter().find_map(|(line_idx, [x, y, w, h])| {
+        (local[0] >= x && local[0] <= x + w && local[1] >= y && local[1] <= y + h).then_some(line_idx)
+    })
+}
+
+/// Toggle `"☐ "` ↔ `"☑ "` on the 0-based `'\n'` line `line_idx` while preserving formatting spans.
+pub fn toggle_checkbox_line(item: &mut Item, line_idx: usize) -> bool {
+    let mut lines: Vec<String> = item.text.split('\n').map(str::to_owned).collect();
+    let Some(line) = lines.get_mut(line_idx) else { return false };
+    if let Some(rest) = line.strip_prefix("☐ ") {
+        *line = format!("☑ {rest}");
+    } else if let Some(rest) = line.strip_prefix("☑ ") {
+        *line = format!("☐ {rest}");
+    } else {
+        return false;
+    }
+    let next = lines.join("\n");
+    if let Some(format) = item.text_format.take() {
+        item.text_format = Some(retext(format, &item.text, &next));
+    }
+    item.text = next;
+    true
 }

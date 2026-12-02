@@ -97,10 +97,39 @@ struct Prepared {
     stage: Option<tempfile::TempDir>,
 }
 
+/// Signed manifest bytes from `feed_url` (at most `MAX_MANIFEST_BYTES`).
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn fetch_manifest(feed_url: &str) -> Result<Vec<u8>> {
+    let client = http_client(Some(feed_url))?;
+    let response = client
+        .get(feed_url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .with_context(|| ref_core::i18n::tr("Could not reach the MiRef update feed.").into_owned())?;
+    let mut bytes = Vec::new();
+    response
+        .take((update::MAX_MANIFEST_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .with_context(|| ref_core::i18n::tr("Could not read the update manifest.").into_owned())?;
+    Ok(bytes)
+}
+
+/// The beta channel feed beside a stable feed: `update-studio-macos.json` → `update-studio-macos-beta.json`.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn beta_feed(stable: &str) -> String {
+    match stable.strip_suffix(".json") {
+        Some(stem) => format!("{stem}-beta.json"),
+        None => format!("{stable}-beta"),
+    }
+}
+
 /// Manages staging cleanup, verification, download, and handoff to the native updater helper.
 pub struct Updater {
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     root: PathBuf,
+    /// Config root holding the settings file (`includeBetaUpdates`).
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    config_root: PathBuf,
     prepared: Mutex<Option<Prepared>>,
 }
 
@@ -114,7 +143,13 @@ impl Updater {
             .spawn(move || {
                 let _ = cleanup_stale_stages(&cleanup_root);
             });
-        Self { root, prepared: Mutex::new(None) }
+        Self { root, config_root: store_root.to_path_buf(), prepared: Mutex::new(None) }
+    }
+
+    /// The `includeBetaUpdates` setting (#172), read at each check so a change applies at once.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    fn include_beta(&self) -> bool {
+        crate::store::setting_bool(&self.config_root, "includeBetaUpdates").unwrap_or(false)
     }
 
     /// Return a rollback failure status if `MiRefUpdater` just restored the previous version.
@@ -155,28 +190,27 @@ impl Updater {
         }
         #[cfg(not(target_os = "linux"))]
         {
-        let feed_url = std::env::var("MIREF_UPDATE_FEED")
+        let override_feed = std::env::var("MIREF_UPDATE_FEED")
             .ok()
             .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| crate::platform::UPDATE_FEED.into());
+            .filter(|s| !s.is_empty());
+        let stable_feed = override_feed.clone().unwrap_or_else(|| crate::platform::UPDATE_FEED.into());
         let platform = crate::platform::UPDATE_PLATFORM;
         if update::RELEASE_PUBLIC_KEY == [0; 32] {
             return Ok(UpdateStatus::Failed(
                 ref_core::i18n::tr("Automatic update checks are disabled in this local build.").into_owned(),
             ));
         }
-        let client = http_client(Some(&feed_url))?;
-        let response = client
-            .get(&feed_url)
-            .send()
-            .and_then(|r| r.error_for_status())
-            .with_context(|| ref_core::i18n::tr("Could not reach the MiRef update feed.").into_owned())?;
-        let mut bytes = Vec::new();
-        response
-            .take((update::MAX_MANIFEST_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .with_context(|| ref_core::i18n::tr("Could not read the update manifest.").into_owned())?;
+        // `includeBetaUpdates` (#172): the beta feed first, the stable feed when it cannot be read.
+        let beta = override_feed.is_none() && self.include_beta();
+        let bytes = match beta.then(|| fetch_manifest(&beta_feed(&stable_feed))) {
+            Some(Ok(bytes)) => bytes,
+            Some(Err(error)) => {
+                crate::log_sink::log(&format!("miref: beta update feed unavailable, using stable: {error:#}"));
+                fetch_manifest(&stable_feed)?
+            }
+            None => fetch_manifest(&stable_feed)?,
+        };
         let Some(release) = update::verify_manifest(&bytes, update::current_build(), platform)
             .with_context(|| ref_core::i18n::tr("Could not verify the update manifest signature.").into_owned())?
         else {
@@ -341,5 +375,18 @@ mod throttle_tests {
         assert!(!t.admit(11, 1000, t0 + Duration::from_millis(30)));
         assert!(t.admit(11, 1000, t0 + Duration::from_millis(300))); // 250 ms passed
         assert!(t.admit(1000, 1000, t0 + Duration::from_millis(301))); // final 100%
+    }
+
+    #[test]
+    fn beta_channel_reads_the_beta_feed_beside_stable_and_follows_the_setting() {
+        assert_eq!(
+            super::beta_feed("https://miref.e18.us/update-studio-macos.json"),
+            "https://miref.e18.us/update-studio-macos-beta.json"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let updater = super::Updater::new(dir.path());
+        assert!(!updater.include_beta(), "off by default");
+        std::fs::write(dir.path().join("settings.json"), r#"{"includeBetaUpdates":true}"#).unwrap();
+        assert!(updater.include_beta());
     }
 }

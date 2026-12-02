@@ -6,8 +6,61 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
+
+/// `-s <path>` / portable `MiRef.ini` settings file that replaces `<config_root>/settings.json` (`#173`).
+static SETTINGS_FILE: OnceLock<PathBuf> = OnceLock::new();
+
+#[allow(dead_code)] // Called from main.rs glue (v2-desktop-cli-ini-log Summary).
+/// Use `path` (`.json` or portable `.ini`) for settings for the rest of the process. First call wins.
+pub(crate) fn set_settings_file(path: PathBuf) -> bool {
+    SETTINGS_FILE.set(path).is_ok()
+}
+
+/// The settings file in use: the `-s` / portable override, else `<config_root>/settings.json`.
+pub(crate) fn settings_file(config_root: &Path) -> PathBuf {
+    SETTINGS_FILE.get().cloned().unwrap_or_else(|| config_root.join("settings.json"))
+}
+
+/// `settings.json` bytes from `path`, converting a portable `.ini`.
+pub(crate) fn read_settings_at(path: &Path) -> Option<Vec<u8>> {
+    if crate::portable_ini::is_ini(path) { crate::portable_ini::json_bytes(path) } else { fs::read(path).ok() }
+}
+
+/// Current settings as `settings.json` bytes (honours the `-s` / portable override).
+pub(crate) fn read_settings(config_root: &Path) -> Option<Vec<u8>> {
+    read_settings_at(&settings_file(config_root))
+}
+
+#[allow(dead_code)] // Called from main.rs glue (v2-desktop-cli-ini-log Summary).
+/// One text setting from the current settings file.
+pub(crate) fn setting_text(config_root: &Path, key: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_slice(&read_settings(config_root)?).ok()?;
+    val.get(key)?.as_str().map(str::to_owned)
+}
+
+/// One boolean setting from the current settings file.
+pub(crate) fn setting_bool(config_root: &Path, key: &str) -> Option<bool> {
+    let val: serde_json::Value = serde_json::from_slice(&read_settings(config_root)?).ok()?;
+    val.get(key)?.as_bool()
+}
+
+#[allow(dead_code)] // Called from main.rs glue (v2-desktop-cli-ini-log Summary).
+/// The `tempFolder` setting (`#156`) when it names a usable absolute folder, else the OS temp folder.
+pub(crate) fn temp_dir(config_root: &Path) -> PathBuf {
+    temp_dir_for(setting_text(config_root, "tempFolder").as_deref())
+}
+
+#[allow(dead_code)] // Called from main.rs glue (v2-desktop-cli-ini-log Summary).
+pub(crate) fn temp_dir_for(setting: Option<&str>) -> PathBuf {
+    setting
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute() && fs::create_dir_all(dir).is_ok() && dir.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+}
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -20,6 +73,8 @@ static BLOB_PUBLICATION_LOCK: Mutex<()> = Mutex::new(());
 pub struct FileStore {
     config_root: PathBuf,
     library_root: Arc<RwLock<PathBuf>>,
+    /// Settings file replacing `<config_root>/settings.json` (`-s`, portable `.ini`).
+    settings_file: Option<PathBuf>,
 }
 
 impl FileStore {
@@ -35,7 +90,7 @@ impl FileStore {
 
     /// Read a configured custom `libraryFolder` from `<config_root>/settings.json`, if non-empty.
     pub fn read_configured_library_folder(config_root: &Path) -> Option<PathBuf> {
-        let bytes = fs::read(config_root.join("settings.json")).ok()?;
+        let bytes = read_settings(config_root)?;
         let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         let raw = val.get("libraryFolder")?.as_str()?.trim();
         (!raw.is_empty()).then(|| PathBuf::from(raw))
@@ -43,12 +98,19 @@ impl FileStore {
 
     /// Construct a file store with separate local config root and switchable library root.
     pub fn with_roots(config_root: PathBuf, library_root: Arc<RwLock<PathBuf>>) -> Self {
-        Self { config_root, library_root }
+        Self { config_root, library_root, settings_file: SETTINGS_FILE.get().cloned() }
     }
 
     /// Construct a file store rooted at an explicit directory.
     pub fn with_root(root: PathBuf) -> Self {
-        Self { config_root: root.clone(), library_root: Arc::new(RwLock::new(root)) }
+        Self { config_root: root.clone(), library_root: Arc::new(RwLock::new(root)), settings_file: SETTINGS_FILE.get().cloned() }
+    }
+
+    /// Read and write settings at `path` (`.json` or portable `.ini`) instead of `<config_root>/settings.json`.
+    #[cfg(test)]
+    pub fn with_settings_file(mut self, path: PathBuf) -> Self {
+        self.settings_file = Some(path);
+        self
     }
 
     /// Device-local configuration directory (`settings.json`, `workspace.json`).
@@ -409,11 +471,17 @@ impl Store for FileStore {
     }
 
     fn read(&self, name: &str) -> Option<Vec<u8>> {
+        if name == "settings.json" && let Some(file) = &self.settings_file {
+            return read_settings_at(file);
+        }
         let (path, _) = self.resolve(name, false).ok()?;
         fs::read(path).ok()
     }
 
     fn exists(&self, name: &str) -> bool {
+        if name == "settings.json" && let Some(file) = &self.settings_file {
+            return file.is_file();
+        }
         self.resolve(name, false).ok().is_some_and(|(p, _)| p.is_file())
     }
 
@@ -426,6 +494,13 @@ impl Store for FileStore {
     fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         let _publication = (name.starts_with("blobs/") || name.contains("/blobs/"))
             .then(|| BLOB_PUBLICATION_LOCK.lock().unwrap());
+        if name == "settings.json" && let Some(file) = &self.settings_file {
+            return if crate::portable_ini::is_ini(file) {
+                crate::portable_ini::save_json(file, bytes)
+            } else {
+                atomic_write_robust(file, bytes)
+            };
+        }
         let (path, is_config) = self.resolve(name, false)?;
         self.write_resolved(&path, is_config, bytes)
     }
@@ -637,5 +712,30 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(!to.exists(), "the failed repair removes the file it could not restore");
         assert!(!dir.path().join(".old.bin.bak.tmp").exists(), "nor its backup");
+    }
+
+    #[test]
+    fn an_ini_settings_file_replaces_settings_json_for_core() {
+        let dir = tempfile::tempdir().unwrap();
+        let ini = dir.path().join("MiRef.ini");
+        fs::write(&ini, "[General]\nundoHistorySize=300\ntempFolder=\"\"\n").unwrap();
+        let store = || FileStore::with_root(dir.path().join("cfg")).with_settings_file(ini.clone());
+        let core = ref_core::Core::new(Box::new(store()), 1);
+        assert_eq!(core.settings().get("undoHistorySize"), Some(&ref_core::settings::Value::Int(300)));
+        store().write("settings.json", br#"{"undoHistorySize":250,"periodicSave":true}"#).unwrap();
+        let text = fs::read_to_string(&ini).unwrap();
+        assert!(text.contains("undoHistorySize=250") && text.contains("periodicSave=true"), "{text}");
+        assert!(!dir.path().join("cfg/settings.json").exists(), "the default file is never written");
+    }
+
+    #[test]
+    fn temp_folder_falls_back_to_the_os_temp_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom = dir.path().join("scratch");
+        assert_eq!(temp_dir_for(Some(custom.to_str().unwrap())), custom);
+        assert!(custom.is_dir(), "created on first use");
+        for bad in [None, Some(""), Some("relative/dir")] {
+            assert_eq!(temp_dir_for(bad), std::env::temp_dir(), "{bad:?}");
+        }
     }
 }

@@ -225,6 +225,11 @@ pub fn apply(
         item.group = source.group.as_ref().and_then(|id| group_ids.get(id).cloned());
         item.start_binding = source.start_binding.as_ref().and_then(|id| ids.get(id).cloned());
         item.end_binding = source.end_binding.as_ref().and_then(|id| ids.get(id).cloned());
+        item.parent_id = source
+            .parent_id
+            .as_ref()
+            .and_then(|id| ids.get(id).cloned())
+            .filter(|pid| pid != &item.id);
         item.x = (anchor[0] + (item.x - grab[0]) * scale).clamp(-MAX_EXTENT, MAX_EXTENT);
         item.y = (anchor[1] + (item.y - grab[1]) * scale).clamp(-MAX_EXTENT, MAX_EXTENT);
         scale_node_geometry(&mut item, scale);
@@ -1147,6 +1152,7 @@ mod tests {
                         name: "Pair".into(),
                         parent: Some("g1".to_string()),
                         fill: Some("#aabbcc80".into()),
+                        ..Default::default()
                     },
                 ),
             ]),
@@ -1182,5 +1188,33 @@ mod tests {
         let note = target.items().into_iter().find(|n| n.text == "one").unwrap().clone();
         assert_eq!(note.group.as_deref(), Some(leaf.as_str()));
         assert_eq!(target.groups()[&leaf].fill.as_deref(), Some("#aabbcc80"));
+    }
+
+    #[test]
+    fn parent_id_remaps_only_when_parent_transfers() {
+        let parent = node("parent", Kind::Image, 100.0, 100.0, 200.0, 150.0, 1.0);
+        let mut child = node("child", Kind::Note, 120.0, 120.0, 80.0, 40.0, 2.0);
+        child.text = "caption".into();
+        child.parent_id = Some("parent".into());
+        let mut core = core_with(vec![parent, child], 1.0, VIEW);
+
+        // Both copied together: child's parent_id remaps to the target's fresh parent ID.
+        core.selection = vec!["parent".into(), "child".into()];
+        let snap = snapshot(&core, [150.0, 150.0]).expect("snapshot");
+        let mut target = target_board();
+        let (groups, items) = place(&snap, &mut target, 1.0, VIEW, [300.0, 300.0]);
+        let new_parent = items.iter().find(|n| n.kind == Kind::Image).unwrap().id.clone();
+        let new_child = items.iter().find(|n| n.text == "caption").unwrap().clone();
+        assert_ne!(new_parent, "parent");
+        assert_eq!(new_child.parent_id.as_deref(), Some(new_parent.as_str()));
+        target.commit(Command::PutBundle { groups, items }).unwrap();
+        assert_eq!(target.get(&new_child.id).unwrap().parent_id.as_deref(), Some(new_parent.as_str()));
+
+        // Lone child copied without its parent clears parent_id so no dangling ID enters target.
+        core.selection = vec!["child".into()];
+        let lone_snap = snapshot(&core, [140.0, 130.0]).expect("lone snapshot");
+        let mut lone_target = target_board();
+        let (_, lone_items) = place(&lone_snap, &mut lone_target, 1.0, VIEW, [0.0, 0.0]);
+        assert_eq!(lone_items[0].parent_id, None);
     }
 }

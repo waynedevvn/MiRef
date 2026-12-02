@@ -419,6 +419,95 @@ pub(crate) fn scale_group_about_center(frame: &Node, members: &[Node], factor: f
     apply_group_scale(frame, members, scale, [rx, ry], zoom)
 }
 
+/// Where a handle drag scales from, chosen by the modifiers held during the drag (PureRef 2.1):
+/// plain = the opposite handle, `⌥` = the selection's centre, `⇧⌥` = each item's own centre.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pivot {
+    Handle,
+    Center,
+    EachCenter,
+}
+
+impl Pivot {
+    pub(crate) fn from_mods(shift: bool, alt: bool) -> Self {
+        match (alt, shift) {
+            (false, _) => Self::Handle,
+            (true, false) => Self::Center,
+            (true, true) => Self::EachCenter,
+        }
+    }
+}
+
+/// The drag mirrored through `from`: scaling about the centre moves both sides by the pointer delta.
+fn doubled(from: [f64; 2], to: [f64; 2]) -> [f64; 2] {
+    [2. * to[0] - from[0], 2. * to[1] - from[1]]
+}
+
+/// Resize one item with `pivot`: about its centre for `⌥` / `⇧⌥` (`shift` still toggles the ratio lock).
+pub(crate) fn resize_with_pivot(item: &Node, handle: Handle, from: [f64; 2], to: [f64; 2], shift: bool, pivot: Pivot) -> Node {
+    resize_for_with_pivot(item, handle, from, to, shift, pivot, false, false)
+}
+
+/// Mode-aware resize with `pivot` (`canvas_first` note scale-vs-reflow + `⌥`/`⇧⌥` centre pivot).
+pub(crate) fn resize_for_with_pivot(
+    item: &Node,
+    handle: Handle,
+    from: [f64; 2],
+    to: [f64; 2],
+    shift: bool,
+    pivot: Pivot,
+    canvas_first: bool,
+    editing_text: bool,
+) -> Node {
+    if pivot == Pivot::Handle {
+        return resize_for(item, handle, from, to, shift, canvas_first, editing_text);
+    }
+    let mut next = resize_for(item, handle, from, doubled(from, to), shift, canvas_first, editing_text);
+    let [cx, cy] = crate::transform::center(item);
+    let [nx, ny] = crate::transform::center(&next);
+    next.x += cx - nx;
+    next.y += cy - ny;
+    next
+}
+
+/// Scale a group or multi-selection with `pivot`: the anchored handle rule, about the frame's
+/// centre (`⌥`), or every member about its own centre by the same clamped factor (`⇧⌥`).
+pub(crate) fn resize_group_with_pivot(
+    frame: &Node,
+    members: &[Node],
+    handle: Handle,
+    from: [f64; 2],
+    to: [f64; 2],
+    zoom: f64,
+    pivot: Pivot,
+) -> Vec<Node> {
+    if pivot == Pivot::Handle {
+        return resize_group_at_zoom(frame, members, handle, from, to, zoom);
+    }
+    if !(frame.width > 0. && frame.height > 0.) {
+        return members.to_vec();
+    }
+    let factor = resize_box(frame, handle, from, doubled(from, to), true).width / frame.width;
+    if pivot == Pivot::Center {
+        return scale_group_about_center(frame, members, factor, zoom);
+    }
+    let range = group_scale_range(frame, members, zoom);
+    if !factor.is_finite() || factor <= 0. || range[0] > range[1] {
+        return members.to_vec();
+    }
+    let scale = clamp(factor, range);
+    if scale == 1. {
+        return members.to_vec();
+    }
+    members
+        .iter()
+        .map(|item| {
+            let anchor = [item.x + item.width * (1. - scale) * 0.5, item.y + item.height * (1. - scale) * 0.5];
+            apply_group_scale(item, std::slice::from_ref(item), scale, anchor, zoom).remove(0)
+        })
+        .collect()
+}
+
 /// Scale path points, table tracks (rows by `rows_sy`) and a note or text's type with its box.
 fn scale_contents(next: &mut Node, sx: f64, sy: f64, rows_sy: f64) {
     for point in &mut next.points {
@@ -981,6 +1070,32 @@ mod tests {
             let top = out.iter().map(|n| n.y).fold(f64::INFINITY, f64::min);
             assert!((left - union[0]).abs() < 1e-9 && (top - union[1]).abs() < 1e-9, "{handle:?} origin");
         }
+    }
+
+    #[test]
+    fn alt_scales_about_the_centre_and_shift_alt_scales_each_item_about_its_own() {
+        // One item, ⌥: the opposite corner mirrors the drag, so the centre stays put.
+        let img = image_node(true);
+        let next = resize_with_pivot(&img, Handle::BottomRight, [200., 100.], [250., 120.], false, Pivot::Center);
+        assert_eq!((next.width, next.height, next.x, next.y), (300., 140., -50., -20.));
+        assert_eq!(Pivot::from_mods(true, false), Pivot::Handle);
+        assert_eq!(Pivot::from_mods(false, true), Pivot::Center);
+        assert_eq!(Pivot::from_mods(true, true), Pivot::EachCenter);
+
+        // Two items side by side, frame 0..400 × 0..100; drag the right side 50 (mirrored: 100) → ×1.25.
+        let a = Node { id: "a".into(), ..image_node(true) };
+        let b = Node { id: "b".into(), x: 200., ..image_node(true) };
+        let members = [a.clone(), b.clone()];
+        let frame = Node { width: 400., ..image_node(true) };
+        let center = resize_group_with_pivot(&frame, &members, Handle::Right, [400., 50.], [450., 50.], 1., Pivot::Center);
+        assert_eq!((center[0].x, center[1].x, center[1].width), (-50., 200., 250.));
+        let each = resize_group_with_pivot(&frame, &members, Handle::Right, [400., 50.], [450., 50.], 1., Pivot::EachCenter);
+        for (orig, next) in members.iter().zip(&each) {
+            assert_eq!(crate::transform::center(next), crate::transform::center(orig), "{}", orig.id);
+            assert_eq!((next.width, next.height), (250., 125.));
+        }
+        let plain = resize_group_with_pivot(&frame, &members, Handle::Right, [400., 50.], [450., 50.], 1., Pivot::Handle);
+        assert_eq!(plain, resize_group_at_zoom(&frame, &members, Handle::Right, [400., 50.], [450., 50.], 1.));
     }
 
     #[test]

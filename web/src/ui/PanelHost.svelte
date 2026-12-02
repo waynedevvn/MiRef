@@ -558,6 +558,10 @@
   const importChoice = $derived(panelMap.get('importChoice') ?? null);
   const importProgress = $derived(panelMap.get('importProgress') ?? null);
   const palette = $derived(panelMap.get('palette') ?? null);
+  // v2 dialogs (stubs until v2-manage-export / v2-gesture-scene-hud fill their trees).
+  const manageImages = $derived(panelMap.get('manageImages') ?? null);
+  const exportImages = $derived(panelMap.get('exportImages') ?? null);
+  const helpOverlay = $derived(panelMap.get('helpOverlay') ?? null);
   // Keep the highlighted palette row visible while ↑/↓ move through a list longer than 10 rows.
   $effect(() => {
     if (!palette) return;
@@ -1473,6 +1477,21 @@
   {#if palette}
     <div class="miref-panel-palette" data-panel="palette">
       <NodeRenderer node={palette} panel="palette" />
+    </div>
+  {/if}
+  {#if manageImages}
+    <div class="miref-panel-manage-images" data-panel="manageImages">
+      <NodeRenderer node={manageImages} panel="manageImages" />
+    </div>
+  {/if}
+  {#if exportImages}
+    <div class="miref-panel-export-images" data-panel="exportImages">
+      <NodeRenderer node={exportImages} panel="exportImages" />
+    </div>
+  {/if}
+  {#if helpOverlay}
+    <div class="miref-panel-help-overlay" data-panel="helpOverlay">
+      <NodeRenderer node={helpOverlay} panel="helpOverlay" />
     </div>
   {/if}
   {#if importProgress}

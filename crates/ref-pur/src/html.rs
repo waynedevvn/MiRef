@@ -206,6 +206,240 @@ struct List {
     ordered: bool,
     n: u32,
     indent: f32,
+    check: Option<bool>,
+    suppress_marker: bool,
+}
+
+fn has_html_attr(tag: &str, name: &str) -> bool {
+    tag.split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| {
+            let key = tok.split_once('=').map_or(tok, |(k, _)| k);
+            key.eq_ignore_ascii_case(name)
+        })
+}
+
+fn parse_check_state(tag: &str, css: &str) -> Option<bool> {
+    for (k, v) in decls(css) {
+        if matches!(k.as_str(), "-qt-list-style" | "list-style-type" | "list-style") {
+            let lower = v.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "check-checked" | "checked" | "checkbox-checked" => return Some(true),
+                "check-unchecked" | "unchecked" | "checkbox" | "check" => return Some(false),
+                _ => {}
+            }
+        }
+    }
+    if let Some(val) = attrs(tag, "aria-checked").first() {
+        if val.eq_ignore_ascii_case("true") {
+            return Some(true);
+        }
+        if val.eq_ignore_ascii_case("false") {
+            return Some(false);
+        }
+    }
+    if let Some(val) = attrs(tag, "data-qt-marker").first() {
+        let lower = val.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "checked" | "check-checked" | "\u{2611}") {
+            return Some(true);
+        }
+        if matches!(lower.as_str(), "unchecked" | "check-unchecked" | "\u{2610}") {
+            return Some(false);
+        }
+    }
+    if attrs(tag, "type").iter().any(|v| v.eq_ignore_ascii_case("checkbox")) {
+        return Some(has_html_attr(tag, "checked"));
+    }
+    None
+}
+
+fn has_list_style_none(css: &str) -> bool {
+    decls(css).any(|(k, v)| {
+        matches!(k.as_str(), "list-style-type" | "list-style")
+            && v.trim().eq_ignore_ascii_case("none")
+    })
+}
+
+#[allow(dead_code)]
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn hex_rgba(c: [u8; 4]) -> String {
+    if c[3] == 255 {
+        format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+    } else {
+        format!("#{:02x}{:02x}{:02x}{:02x}", c[3], c[0], c[1], c[2])
+    }
+}
+
+/// Serialize a `PurText` note (runs, paragraphs, and `☐ `/`☑ ` checklist lines) as Qt rich HTML.
+pub fn to_html(note: &crate::PurText, k: f64) -> String {
+    let k = if k.is_finite() && k > 0.0 { k } else { 1.0 };
+    let chars: Vec<char> = note.text.chars().collect();
+    let lines: Vec<&str> = note.text.split('\n').collect();
+    let mut char_runs: Vec<&PurRun> = Vec::with_capacity(chars.len());
+    for r in &note.runs {
+        for _ in 0..r.len {
+            char_runs.push(r);
+        }
+    }
+    let fallback_run = PurRun {
+        len: 0,
+        size: note.size,
+        color: note.color,
+        bold: note.bold,
+        weight: if note.bold { 700 } else { 400 },
+        ..Default::default()
+    };
+
+    let mut body = String::from("<html><head><style>p, li { white-space: pre-wrap; }</style></head><body>");
+    let mut offset = 0usize;
+    let mut in_checklist = false;
+
+    for (line_idx, line) in lines.iter().enumerate() {
+        let line_chars: Vec<char> = line.chars().collect();
+        let para = note.paras.get(line_idx).cloned().unwrap_or_default();
+        let check = if line.starts_with("\u{2610} ") {
+            Some(false)
+        } else if line.starts_with("\u{2611} ") {
+            Some(true)
+        } else {
+            None
+        };
+
+        if check.is_some() && !in_checklist {
+            body.push_str("<ul style=\"-qt-list-indent: 0; list-style-type: none;\">");
+            in_checklist = true;
+        } else if check.is_none() && in_checklist {
+            body.push_str("</ul>");
+            in_checklist = false;
+        }
+
+        let skip_chars = usize::from(check.is_some()) * 2;
+        let align_attr = match para.align {
+            1 => " align=\"center\"",
+            2 => " align=\"right\"",
+            3 => " align=\"justify\"",
+            _ => "",
+        };
+        let mut p_css = String::new();
+        if let Some(checked) = check {
+            p_css.push_str(if checked {
+                "-qt-list-style: check-checked;"
+            } else {
+                "-qt-list-style: check-unchecked;"
+            });
+        }
+        let top_px = f64::from(para.top) * k;
+        let bottom_px = f64::from(para.bottom) * k;
+        if top_px.abs() > 0.01 {
+            p_css.push_str(&format!(" margin-top:{top_px:.2}px;"));
+        }
+        if bottom_px.abs() > 0.01 {
+            p_css.push_str(&format!(" margin-bottom:{bottom_px:.2}px;"));
+        }
+        if para.line_height > 0.0 {
+            p_css.push_str(&format!(" line-height:{:.0}%;", f64::from(para.line_height) * 100.0));
+        }
+        let indent_units = if para.indent > 0.0 {
+            ((f64::from(para.indent) * k) / f64::from(INDENT)).round() as i32
+        } else {
+            0
+        };
+        if indent_units > 0 {
+            p_css.push_str(&format!(" -qt-block-indent:{indent_units};"));
+        }
+
+        let tag = if check.is_some() { "li" } else { "p" };
+        if p_css.is_empty() {
+            body.push_str(&format!("<{tag}{align_attr}>"));
+        } else {
+            body.push_str(&format!("<{tag}{align_attr} style=\"{p_css}\">"));
+        }
+
+        let content_end = line_chars.len();
+        if skip_chars >= content_end {
+            if check.is_none() {
+                body.push_str("<br />");
+            }
+        } else {
+            let mut pos = skip_chars;
+            while pos < content_end {
+                let run = char_runs.get(offset + pos).copied().unwrap_or(&fallback_run);
+                let mut end = pos + 1;
+                while end < content_end {
+                    let next_run = char_runs.get(offset + end).copied().unwrap_or(&fallback_run);
+                    if next_run.size == run.size
+                        && next_run.color == run.color
+                        && next_run.bold == run.bold
+                        && next_run.italic == run.italic
+                        && next_run.underline == run.underline
+                        && next_run.strike == run.strike
+                        && next_run.weight == run.weight
+                        && next_run.font == run.font
+                        && next_run.highlight == run.highlight
+                        && next_run.spacing == run.spacing
+                    {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let segment: String = line_chars[pos..end].iter().collect();
+                let mut r_css = format!(
+                    "font-size:{:.2}px; color:{};",
+                    (f64::from(run.size.max(1.0)) * k),
+                    hex_rgba(run.color),
+                );
+                if !run.font.is_empty() {
+                    r_css.push_str(&format!(" font-family:'{}';", html_escape(&run.font)));
+                }
+                if run.bold || run.weight >= 600 {
+                    r_css.push_str(&format!(" font-weight:{};", run.weight.max(700)));
+                }
+                if run.italic {
+                    r_css.push_str(" font-style:italic;");
+                }
+                if run.underline || run.strike {
+                    let dec = match (run.underline, run.strike) {
+                        (true, true) => "underline line-through",
+                        (true, false) => "underline",
+                        (false, true) => "line-through",
+                        _ => unreachable!(),
+                    };
+                    r_css.push_str(&format!(" text-decoration:{dec};"));
+                }
+                if let Some(hi) = run.highlight {
+                    r_css.push_str(&format!(" background-color:{};", hex_rgba(hi)));
+                }
+                if run.spacing.abs() > 0.01 {
+                    r_css.push_str(&format!(" letter-spacing:{:.2}px;", f64::from(run.spacing) * k));
+                }
+                body.push_str(&format!("<span style=\"{r_css}\">{}</span>", html_escape(&segment)));
+                pos = end;
+            }
+        }
+        body.push_str(&format!("</{tag}>"));
+        offset += line_chars.len() + 1;
+    }
+
+    if in_checklist {
+        body.push_str("</ul>");
+    }
+    body.push_str("</body></html>");
+    body
 }
 
 pub fn parse(html: &str) -> Note {
@@ -292,6 +526,27 @@ pub fn parse(html: &str) -> Note {
                 }
                 continue;
             }
+            if name == "input"
+                && attrs(tag, "type")
+                    .iter()
+                    .any(|v| v.eq_ignore_ascii_case("checkbox"))
+            {
+                if in_block > 0 {
+                    let cur_line = o.text.rsplit('\n').next().unwrap_or("");
+                    if !cur_line.starts_with("\u{2610} ") && !cur_line.starts_with("\u{2611} ") {
+                        let st = stack.last().map(|s| s.1.clone()).expect("root");
+                        let marker = if has_html_attr(tag, "checked") {
+                            "\u{2611} "
+                        } else {
+                            "\u{2610} "
+                        };
+                        for c in marker.chars() {
+                            o.push(c, &st);
+                        }
+                    }
+                }
+                continue;
+            }
             if tag.ends_with('/') || matches!(name.as_str(), "img" | "meta" | "hr" | "link") {
                 continue;
             }
@@ -332,6 +587,8 @@ pub fn parse(html: &str) -> Note {
                     ordered: name == "ol",
                     n: 0,
                     indent: level * INDENT,
+                    check: parse_check_state(tag, &css),
+                    suppress_marker: has_list_style_none(&css),
                 });
             }
             if block {
@@ -364,11 +621,23 @@ pub fn parse(html: &str) -> Note {
                 {
                     l.n += 1;
                     indent += l.indent;
-                    let marker = if l.ordered {
-                        format!("{}. ", l.n)
-                    } else {
-                        "\u{2022} ".to_string()
-                    };
+                    if let Some(checked) = parse_check_state(tag, &css).or(l.check) {
+                        let marker = if checked { "\u{2611} " } else { "\u{2610} " };
+                        for c in marker.chars() {
+                            o.push(c, &st);
+                        }
+                    } else if !l.suppress_marker && !has_list_style_none(&css) {
+                        let marker = if l.ordered {
+                            format!("{}. ", l.n)
+                        } else {
+                            "\u{2022} ".to_string()
+                        };
+                        for c in marker.chars() {
+                            o.push(c, &st);
+                        }
+                    }
+                } else if let Some(checked) = parse_check_state(tag, &css) {
+                    let marker = if checked { "\u{2611} " } else { "\u{2610} " };
                     for c in marker.chars() {
                         o.push(c, &st);
                     }
@@ -536,5 +805,48 @@ mod tests {
             n.runs.iter().map(|r| r.len).sum::<u32>() as usize,
             n.text.chars().count()
         );
+    }
+
+    #[test]
+    fn qt_checklists_and_roundtrip() {
+        let h = "<html><body><ul style=\"-qt-list-indent: 1;\">\
+<li style=\"-qt-list-style: check-unchecked;\">Unchecked</li>\
+<li style=\"-qt-list-style: check-checked;\">Checked</li>\
+</ul></body></html>";
+        let parsed = parse(h);
+        assert_eq!(parsed.text, "\u{2610} Unchecked\n\u{2611} Checked");
+
+        let checkbox_html = "<html><body><ul style=\"list-style-type: none;\">\
+<li><input type=\"checkbox\" />Todo</li>\
+<li><input type=\"checkbox\" checked />Done</li>\
+</ul></body></html>";
+        let cb = parse(checkbox_html);
+        assert_eq!(cb.text, "\u{2610} Todo\n\u{2611} Done");
+
+        let note = crate::PurText {
+            text: "\u{2610} First\n\u{2611} Second\nNormal".into(),
+            size: 16.,
+            color: [32, 41, 54, 255],
+            runs: vec![PurRun {
+                len: "\u{2610} First\n\u{2611} Second\nNormal".chars().count() as u32,
+                size: 16.,
+                color: [32, 41, 54, 255],
+                font: "Open Sans".into(),
+                weight: 400,
+                ..Default::default()
+            }],
+            paras: vec![
+                PurPara { align: 0, top: 4., bottom: 6., indent: 0., line_height: 1.5 },
+                PurPara { align: 0, top: 4., bottom: 6., indent: 40., line_height: 1.5 },
+                PurPara { align: 1, top: 0., bottom: 8., indent: 0., line_height: 1.2 },
+            ],
+            ..Default::default()
+        };
+        let encoded = to_html(&note, 1.0);
+        let decoded = parse(&encoded);
+        assert_eq!(decoded.text, note.text);
+        assert_eq!(decoded.paras[0].line_height, 1.5);
+        assert_eq!(decoded.paras[1].indent, 40.0);
+        assert_eq!(decoded.paras[2].align, 1);
     }
 }

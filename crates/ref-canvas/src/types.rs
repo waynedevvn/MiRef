@@ -1,13 +1,94 @@
 //! Shared renderer types, settings, pixel mip builder, Rust text rasterizer, and pixel sampler.
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use crate::protocol::TextRun;
 
 static DISPLAY_VALUES: AtomicBool = AtomicBool::new(false);
 /// Sends sRGB values to the screen unchanged, as apps without colour management do. Set before the first frame.
 pub fn use_display_values(on: bool) { DISPLAY_VALUES.store(on, Ordering::Relaxed); }
 pub(crate) fn display_values() -> bool { DISPLAY_VALUES.load(Ordering::Relaxed) }
+
+static SCREEN_COLOR_PROFILE: AtomicBool = AtomicBool::new(false);
+/// Controls whether live swapchains use the display's colour profile (`true`) or standard sRGB (`false`).
+pub fn use_screen_color_profile(on: bool) {
+    SCREEN_COLOR_PROFILE.store(on, Ordering::Relaxed);
+    bump_perf_epoch();
+}
+pub(crate) fn screen_color_profile() -> bool { SCREEN_COLOR_PROFILE.load(Ordering::Relaxed) }
+
+/// PureRef-compatible mip/texture cache mode (`performanceMode` setting).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PerfMode {
+    /// Keep decoded mip textures in GPU/RAM cache up to the texture budget.
+    #[default]
+    Memory,
+    /// Cache decoded still-image mips on disk under `boards/<id>/mips/` and keep GPU cache leaner.
+    Disk,
+    /// Release non-visible decoded textures immediately after draw instead of caching them.
+    NoCache,
+    /// Bias mip/LOD selection downward when zoomed out (< 100%) to cut GPU memory and decode cost.
+    LowZoom,
+}
+
+impl PerfMode {
+    pub fn parse(value: &str) -> Self {
+        match value.trim() {
+            "disk" => Self::Disk,
+            "noCache" | "no_cache" => Self::NoCache,
+            "lowZoom" | "low_zoom" => Self::LowZoom,
+            _ => Self::Memory,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Disk => "disk",
+            Self::NoCache => "noCache",
+            Self::LowZoom => "lowZoom",
+        }
+    }
+
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Memory => 0,
+            Self::Disk => 1,
+            Self::NoCache => 2,
+            Self::LowZoom => 3,
+        }
+    }
+
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Disk,
+            2 => Self::NoCache,
+            3 => Self::LowZoom,
+            _ => Self::Memory,
+        }
+    }
+}
+
+static PERF_MODE: AtomicU8 = AtomicU8::new(0);
+static PERF_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the process-wide default performance / mip-cache mode.
+pub fn use_performance_mode(mode: PerfMode) {
+    PERF_MODE.store(mode.to_u8(), Ordering::Relaxed);
+    bump_perf_epoch();
+}
+
+pub(crate) fn performance_mode() -> PerfMode {
+    PerfMode::from_u8(PERF_MODE.load(Ordering::Relaxed))
+}
+
+pub(crate) fn bump_perf_epoch() {
+    PERF_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+pub(crate) fn perf_epoch() -> u64 {
+    PERF_EPOCH.load(Ordering::Acquire)
+}
 
 static RUST_TEXT: AtomicBool = AtomicBool::new(false);
 /// Draws text with the shared Rust text core instead of the system's. Set before the first frame.
@@ -270,6 +351,70 @@ pub(crate) fn rgba_to_bgra(bytes: &mut [u8]) {
     }
 }
 
+/// Converts a Display P3 encoded sRGB-transfer triplet back into untagged sRGB bytes.
+pub(crate) fn p3_to_srgb_rgb(rgb: [u8; 3]) -> [u8; 3] {
+    let decode = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let encode = |v: f32| if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1. / 2.4) - 0.055 };
+    let p: [f32; 3] = std::array::from_fn(|i| decode(rgb[i] as f32 / 255.));
+    let s = [
+        1.2249401 * p[0] - 0.2249404 * p[1],
+        -0.0420569 * p[0] + 1.0420571 * p[1],
+        -0.0196376 * p[0] - 0.0786361 * p[1] + 1.0982735 * p[2],
+    ];
+    std::array::from_fn(|i| (encode(s[i].clamp(0., 1.)) * 255.).round() as u8)
+}
+
+/// Encodes straight-alpha RGBA8 pixels into PNG bytes.
+pub fn encode_rgba_png(width: u32, height: u32, rgba: Vec<u8>) -> Result<Vec<u8>, String> {
+    let img = image::RgbaImage::from_raw(width, height, rgba)
+        .ok_or_else(|| "PNG buffer dimensions mismatch".to_string())?;
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|e| format!("PNG encode failed: {e}"))?;
+    Ok(out)
+}
+
+/// Unpremultiplies BGRA8 [`Pixels`] into straight-alpha RGBA8 and encodes as PNG bytes.
+pub(crate) fn encode_pixels_png(pixels: &Pixels, convert_p3: bool) -> Result<Vec<u8>, String> {
+    let expected = (pixels.width as usize)
+        .checked_mul(pixels.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "Pixel dimensions overflow".to_string())?;
+    if expected == 0 || pixels.bytes.len() < expected {
+        return Err("Pixel buffer is empty or truncated".into());
+    }
+    let mut rgba = Vec::with_capacity(expected);
+    for px in pixels.bytes[..expected].chunks_exact(4) {
+        let a = px[3] as u32;
+        let un = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a / 2) / a).min(255) as u8 };
+        let rgb = [un(px[2]), un(px[1]), un(px[0])];
+        let rgb = if convert_p3 { p3_to_srgb_rgb(rgb) } else { rgb };
+        rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], px[3]]);
+    }
+    encode_rgba_png(pixels.width, pixels.height, rgba)
+}
+
+/// Decodes a single frame of a GIF/WebP/image (or video poster) directly from `path` into PNG bytes.
+pub fn extract_file_frame_png(path: &Path, is_video: bool, frame: usize) -> Result<Vec<u8>, String> {
+    let pixels = if is_video {
+        #[cfg(target_os = "macos")]
+        { crate::macos::video::poster(path, 4096)? }
+        #[cfg(target_os = "windows")]
+        { crate::windows::video::poster(path, 4096)? }
+        #[cfg(target_os = "linux")]
+        { crate::linux::video::poster(path, 4096)? }
+    } else {
+        #[cfg(target_os = "macos")]
+        { crate::macos::raster::decode_image(path, 16384, frame)?.0 }
+        #[cfg(target_os = "windows")]
+        { crate::windows::raster::decode_image(path, 16384, frame)?.0 }
+        #[cfg(target_os = "linux")]
+        { crate::linux::raster::decode_image(path, 16384, frame)?.0 }
+    };
+    let convert_p3 = cfg!(target_os = "macos") && !display_values();
+    encode_pixels_png(&pixels, convert_p3)
+}
+
 struct SampleCache {
     path: PathBuf,
     len: u64,
@@ -442,5 +587,35 @@ mod tests {
         assert!(p0[0] > p0[2] && p0[3] == 255, "left pixel red-dominant: {p0:?}");
         assert!(p1[2] > p1[0] && p1[3] == 255, "right pixel blue-dominant: {p1:?}");
         assert_ne!(p0, p1);
+    }
+
+    #[test]
+    fn perf_mode_parses_all_variants_and_pixels_encode_to_valid_png() {
+        for (raw, expected) in [
+            ("memory", PerfMode::Memory),
+            ("disk", PerfMode::Disk),
+            ("noCache", PerfMode::NoCache),
+            ("no_cache", PerfMode::NoCache),
+            ("lowZoom", PerfMode::LowZoom),
+            ("low_zoom", PerfMode::LowZoom),
+            ("unknown", PerfMode::Memory),
+        ] {
+            assert_eq!(PerfMode::parse(raw), expected, "raw={raw}");
+        }
+        // Premultiplied BGRA: pixel 0 opaque red (B=0,G=0,R=255,A=255), pixel 1 50% green (B=0,G=128,R=0,A=128).
+        let pixels = Pixels {
+            width: 2,
+            height: 1,
+            bytes: vec![0, 0, 255, 255, 0, 128, 0, 128],
+            mips: Vec::new(),
+        };
+        let png = encode_pixels_png(&pixels, false).expect("encode png");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .expect("decode png")
+            .into_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [0, 255, 0, 128]);
     }
 }

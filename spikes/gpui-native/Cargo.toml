@@ -18,6 +18,7 @@ ref-text = { path = "../../crates/ref-text" }
 ref-scene = { path = "../../crates/ref-scene" }
 ref-sync = { path = "../../crates/ref-sync" }
 ref-keep = { path = "../../crates/ref-keep" }
+ref-pur = { path = "../../crates/ref-pur" }
 ref-auth = { path = "../../crates/ref-auth" }
 # The shipped bundle keeps the legacy Studio identifiers used by live update feeds.
 miref-updater = { path = "../../crates/miref-updater", features = ["studio"] }
@@ -38,6 +39,8 @@ png = "0.18.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "qoi"] }
 dirs = "6"
 sys-locale = "0.3"
+# System-wide shortcuts (#161): Carbon on macOS, RegisterHotKey on Windows, X11 on Linux.
+global-hotkey = "0.10"
 
 [build-dependencies]
 embed-resource = "3.0"
@@ -53,11 +56,14 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSNotification", "NSString", "NSURL"] }
 objc2-app-kit = { version = "0.3", features = ["NSResponder", "NSView", "NSWindow", "NSColor", "NSButton", "NSControl", "NSEvent", "NSWorkspace", "NSRunningApplication"] }
 objc2-quartz-core = { version = "0.3", features = ["CALayer", "CAMetalLayer"] }
+# SpaceMouse (#54): shared open so 3DxWare can keep the device.
+hidapi = { version = "2.6", default-features = false, features = ["macos-shared-device"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 zip = { version = "2", default-features = false, features = ["deflate"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
@@ -74,6 +80,8 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.62"
+# SpaceMouse (#54) over the native Windows HID API (no C build).
+hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -88,6 +96,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_Input_Touch",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -97,6 +107,7 @@ libc = "0.2"
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "file_chooser", "screenshot"] }
 async-io = "2"
 yeslogic-fontconfig-sys = { version = "6", features = ["dlopen"] }
+x11rb = "0.13"
 
 # Vietnamese Telex and VNI: input methods can commit arrow keys as text. Patched in vendor/gpui-fast-macos (typed_text.rs).
 # System notifications: delivery receipts on macOS/Windows and toast-only Windows identity (system_notifications.rs, platform.rs).

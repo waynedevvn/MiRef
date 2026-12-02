@@ -358,6 +358,7 @@ fn bundle(
         item.group = item.group.as_ref().and_then(|g| group_ids.get(g).cloned());
         item.start_binding = item.start_binding.as_ref().and_then(|id| ids.get(id).cloned());
         item.end_binding = item.end_binding.as_ref().and_then(|id| ids.get(id).cloned());
+        item.parent_id = item.parent_id.as_ref().and_then(|id| ids.get(id).cloned());
         item.x += dx;
         item.y += dy;
         item.z = base_z + 1. + index as f64;
@@ -482,7 +483,7 @@ mod tests {
         successful(library::file(&mut core, "add-media", "b.png", png(200)));
         let images: Vec<String> = core.board().unwrap().items().iter().filter(|n| n.kind == Kind::Image).map(|n| n.id.clone()).collect();
         let board = core.board.as_mut().unwrap();
-        let groups = BTreeMap::from([("g1".to_owned(), Group { name: "Refs".into(), parent: None, fill: None })]);
+        let groups = BTreeMap::from([("g1".to_owned(), Group { name: "Refs".into(), parent: None, fill: None, ..Default::default() })]);
         board.commit(Command::PutGroups { groups }).unwrap();
         let fields = serde_json::Map::from_iter([("group".to_owned(), serde_json::json!("g1"))]);
         board.commit(Command::Patch { ids: images, fields }).unwrap();

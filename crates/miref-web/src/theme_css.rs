@@ -125,7 +125,25 @@ pub fn theme_css(core: &Core) -> String {
     let _ = writeln!(out, "  --r-md: {}px;", theme::R_MD);
     let _ = writeln!(out, "  --r-lg: {}px;", theme::R_LG);
     let _ = writeln!(out, "  --r-pill: {}px;", theme::R_PILL);
+    // The 17 application colour roles of the active preset (`#122`).
+    for (role, hex) in theme::roles_for(core, theme::current_preset(core)).iter() {
+        let _ = writeln!(out, "  --role-{}: {hex};", role_css_name(role));
+    }
     out.push_str("}\n");
+    out
+}
+
+/// `canvasBackground` -> `canvas-background`.
+fn role_css_name(role: &str) -> String {
+    let mut out = String::with_capacity(role.len() + 2);
+    for ch in role.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('-');
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
     out
 }
 
@@ -148,5 +166,17 @@ mod tests {
         assert!(css.contains("--accent: #7c9cff;"));
         assert!(css.contains("--peer-0: #c8b698;"));
         assert!(css.contains("--ctl-h: 30px;"));
+    }
+
+    #[test]
+    fn emits_all_17_role_variables_for_the_active_preset() {
+        let mut core = Core::new(Box::new(NullStore), 1);
+        let css = theme_css(&core);
+        assert_eq!(css.matches("  --role-").count(), 17);
+        assert!(css.contains("--role-canvas-background: #171513;"));
+        assert!(css.contains("--role-menu-border:"));
+        theme::apply_preset(&mut core, ref_core::action::ThemePreset::Glass);
+        let css = theme_css(&core);
+        assert!(css.contains("--role-primary: #8fb8ff;"), "{css}");
     }
 }

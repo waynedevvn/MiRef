@@ -6,6 +6,17 @@ use rusqlite::{Connection, OptionalExtension, params, types::Value};
 use std::collections::HashSet;
 
 pub(crate) fn write(source: &[u8], before: &PurBoard, after: &PurBoard) -> Result<Vec<u8>> {
+    write_with_thumbnail(source, before, after, None)
+}
+
+/// `thumbnail: Some` replaces the thumbnail in `metadata` and in the container header; `None`
+/// keeps whatever the source has.
+pub(crate) fn write_with_thumbnail(
+    source: &[u8],
+    before: &PurBoard,
+    after: &PurBoard,
+    thumbnail: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let off = crate::v2::sqlite_offset(source).context("source is not PureRef 2")?;
     let tmp = TempDb::new()?;
     std::fs::write(&tmp.0, crate::v2::sqlite_bytes(source, off))?;
@@ -480,11 +491,14 @@ pub(crate) fn write(source: &[u8], before: &PurBoard, after: &PurBoard) -> Resul
             set(&tx, "items", "parent", id, parent.into())?;
         }
     }
+    if let Some(t) = thumbnail {
+        tx.execute("UPDATE metadata SET thumbnail=?", [t])?;
+    }
     tx.commit()?;
     let integrity: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     ensure!(integrity == "ok", "SQLite integrity: {integrity}");
     drop(db);
-    wrap_source(source, &std::fs::read(&tmp.0)?)
+    wrap_source(source, &std::fs::read(&tmp.0)?, thumbnail)
 }
 
 fn identities(b: &PurBoard) -> Vec<(i64, u8)> {
@@ -776,16 +790,35 @@ fn order(z: f64) -> Result<String> {
     raw.extend_from_slice(&payload);
     Ok(raw.into_iter().map(char::from).collect())
 }
-pub(crate) fn wrap_source(source: &[u8], db: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn wrap_source(source: &[u8], db: &[u8], thumbnail: Option<&[u8]>) -> Result<Vec<u8>> {
     let off = crate::v2::sqlite_offset(source).context("invalid source container")?;
     let h = source.len() - off;
     let (_, p) = crate::geom::qstring(source, 0)?;
     let (_, app_end) = crate::geom::qstring(source, p + 12)?;
     let (_, checksum_end) = crate::geom::qstring(source, app_end)?;
-    ensure!(h <= db.len() && checksum_end <= h, "invalid header extent");
+    ensure!(checksum_end <= h, "invalid header extent");
+    // The rewritten header always carries a 32-hex MD5 QString (4 + 64 bytes), whatever the
+    // source's checksum looked like, so the header/db split is measured on the output prefix.
+    let new_checksum_end = app_end + 4 + 64;
+    // `Some` swaps the header thumbnail (QByteArray); `None` keeps the source's.
+    let mut head = match thumbnail {
+        Some(t) => {
+            let mut v = u32::try_from(t.len())?.to_be_bytes().to_vec();
+            v.extend_from_slice(t);
+            v
+        }
+        None => source[checksum_end..h].to_vec(),
+    };
+    // Deleting images can shrink the database below the header: an old thumbnail then no
+    // longer fits behind it, so it is dropped (empty QByteArray).
+    if thumbnail.is_none() && new_checksum_end + head.len() > db.len() {
+        head = 0u32.to_be_bytes().to_vec();
+    }
+    let h = new_checksum_end + head.len();
+    ensure!(h <= db.len(), "invalid header extent");
     let mut prefix = source[..app_end].to_vec();
     prefix[p + 4..p + 12].copy_from_slice(&(db.len() as u64).to_be_bytes());
-    let mut tail = source[checksum_end..h].to_vec();
+    let mut tail = head;
     tail.extend_from_slice(&db[h..]);
     tail.extend_from_slice(&db[..h]);
     crate::geom::put_qstring(&mut prefix, &format!("{:x}", md5::compute(&tail)));
@@ -798,6 +831,58 @@ mod tests {
     use super::*;
     use crate::write_v2::rational;
     use crate::{PurText, read, read_lossless_bytes, write_lossless};
+
+    #[test]
+    fn wrap_source_handles_empty_checksum_and_shrunk_database() {
+        let jpeg = [vec![0xFF, 0xD8, 0xFF, 0xE0], vec![9; 80]].concat();
+        let base = crate::write_v2_bytes_with_thumbnail(
+            &crate::PurBoard {
+                version: String::new(),
+                images: vec![],
+                texts: vec![],
+                groups: vec![],
+                drawings: vec![],
+                scene: Default::default(),
+                warnings: vec![],
+            },
+            &[],
+            Some(&jpeg),
+        )
+        .unwrap();
+        let off = crate::v2::sqlite_offset(&base).unwrap();
+        let db = crate::v2::sqlite_bytes(&base, off);
+        let (_, p) = crate::geom::qstring(&base, 0).unwrap();
+        let (_, app_end) = crate::geom::qstring(&base, p + 12).unwrap();
+        // The same container, but with an empty header checksum (a valid 2.x variant).
+        let split = |thumb: &[u8]| {
+            let mut head = (thumb.len() as u32).to_be_bytes().to_vec();
+            head.extend_from_slice(thumb);
+            let mut out = base[..app_end].to_vec();
+            out[p + 4..p + 12].copy_from_slice(&(db.len() as u64).to_be_bytes());
+            crate::geom::put_qstring(&mut out, "");
+            let h = out.len() + head.len();
+            out.extend_from_slice(&head);
+            out.extend_from_slice(&db[h..]);
+            out.extend_from_slice(&db[..h]);
+            out
+        };
+        let source = split(&jpeg);
+        assert_eq!(crate::v2::sqlite_offset(&source), Some(db.len()));
+        for thumb in [None, Some(&jpeg[..])] {
+            let out = wrap_source(&source, &db, thumb).unwrap();
+            let o = crate::v2::sqlite_offset(&out).expect("output keeps a valid split");
+            assert_eq!(crate::v2::sqlite_bytes(&out, o), db);
+            assert_eq!(crate::extract_thumbnail_bytes(&out).as_deref(), Some(&jpeg[..]));
+        }
+        // A header thumbnail larger than the (shrunk) database is dropped instead of failing.
+        let big = [vec![0xFF, 0xD8, 0xFF, 1], vec![7; 10_000]].concat();
+        let source = split(&big);
+        let small = &db[..8192];
+        let out = wrap_source(&source, small, None).unwrap();
+        let o = crate::v2::sqlite_offset(&out).unwrap();
+        assert_eq!(crate::v2::sqlite_bytes(&out, o), small);
+        assert_eq!(crate::extract_thumbnail_bytes(&out), None);
+    }
 
     fn png(color: u8) -> Vec<u8> {
         let mut out = vec![];
@@ -1216,7 +1301,7 @@ mod tests {
         let db = Connection::open(&tmp.0).unwrap();
         db.execute("UPDATE images SET source_type=2,data=NULL,origin='do-not-open-origin',source='assets/local.png'",[]).unwrap();
         drop(db);
-        let raw = crate::write_v2::wrap(&std::fs::read(&tmp.0).unwrap()).unwrap();
+        let raw = crate::write_v2::wrap(&std::fs::read(&tmp.0).unwrap(), None).unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("assets")).unwrap();
         std::fs::write(dir.path().join("assets/local.png"), png(90)).unwrap();
@@ -1269,7 +1354,7 @@ mod tests {
         drop(db);
         std::fs::write(
             &path,
-            crate::write_v2::wrap(&std::fs::read(&tmp.0).unwrap()).unwrap(),
+            crate::write_v2::wrap(&std::fs::read(&tmp.0).unwrap(), None).unwrap(),
         )
         .unwrap();
         let remote = crate::read_lossless(&path).unwrap();
@@ -1417,7 +1502,7 @@ mod tests {
         db.execute("UPDATE items_notes SET fixed_size=?", [&fixed])
             .unwrap();
         drop(db);
-        let raw = crate::write_v2::wrap(&std::fs::read(&tmp.0).unwrap()).unwrap();
+        let raw = crate::write_v2::wrap(&std::fs::read(&tmp.0).unwrap(), None).unwrap();
         let mut value = read_lossless_bytes(raw).unwrap();
         value.board.texts[0].bold = true;
         value.board.texts[0].color = [25, 80, 140, 255];

@@ -40,8 +40,22 @@ pub fn build(core: &Core) -> Option<Node> {
         Node::leaf("slideshow:shuffle", Widget::IconButton {
             icon: "shuffle.svg".into(),
             tooltip: tr("Shuffle (no repeats until every image was shown)").into_owned(),
-            selected: slide.shuffle,
+            selected: slide.shuffle || slide.random,
             disabled: slide.ids.len() <= 2,
+        }),
+        Node::leaf("slideshow:order", Widget::ActionButton {
+            label: if slide.random { tr("Random") } else if slide.shuffle { tr("Shuffle") } else { tr("Ordered") }.into_owned(),
+            icon: None,
+            shortcut: None,
+            kind: ButtonKind::Ghost,
+            disabled: slide.ids.len() <= 2,
+        }),
+        Node::leaf("slideshow:fade", Widget::ActionButton {
+            label: match modes::slideshow_fade_mode(core) { "always" => tr("Always"), "all" => tr("Everything"), _ => tr("Controls only") }.into_owned(),
+            icon: None,
+            shortcut: None,
+            kind: ButtonKind::Ghost,
+            disabled: false,
         }),
         Node::leaf("slideshow:interval-cycle", Widget::ActionButton {
             label: if slide.timer_on() { timer_label(slide.interval_ms) } else { tr("Timer off").into_owned() },
@@ -115,6 +129,8 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     }
     if id == "slideshow:interval-cycle" { return modes::cycle_timer(core); }
     if id == "slideshow:shuffle" { return modes::toggle_shuffle(core); }
+    if id == "slideshow:order" { return modes::cycle_order(core); }
+    if id == "slideshow:fade" { return modes::cycle_fade(core); }
     let action = match id {
         "slideshow:prev" => Action::PreviousSlide,
         "slideshow:next" => Action::NextSlide,

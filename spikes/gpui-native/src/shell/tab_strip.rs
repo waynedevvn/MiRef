@@ -33,8 +33,9 @@ use crate::workspace::{TabId, WindowId};
 use crate::{Studio, col, ui_view};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, ElementId, Entity, KeyDownEvent, MouseButton, MouseDownEvent, ScrollDelta, ScrollEvent, Window,
-    ObjectFit, WindowControlArea, div, img, px, svg,
+    AnyElement, Context, ElementId, Entity, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent, Window,
+    ObjectFit, WindowControlArea, div, img, px, rgba, svg,
 };
 use ref_core::{Platform, action::Action, i18n::tr, theme};
 
@@ -160,6 +161,129 @@ pub(crate) struct State {
     pub(crate) insertion: Option<usize>,
     /// Open per-tab context menu.
     pub(crate) menu: Option<Menu>,
+    /// Window-local press position awaiting `moveWindowThreshold` before starting a titlebar move.
+    pub(crate) drag_start: Option<[f32; 2]>,
+}
+
+/// PureRef `titleBarVisibility` modes (`#117`) for when the top tab strip and traffic lights reveal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TitleBarVisibility {
+    /// Always visible unless a hiding mode (focus, overlay, slideshow) is active.
+    #[default]
+    Always,
+    /// Hidden until the pointer hovers the top window edge, toolbars are pinned, or held by a menu/drag.
+    Hover,
+    /// Hidden while idle; reveals whenever the cursor moves in the window (or hovered/pinned/held).
+    CursorMove,
+    /// Always hidden.
+    Never,
+}
+
+impl TitleBarVisibility {
+    /// Parse the `titleBarVisibility` setting value, defaulting to [`Self::Always`].
+    pub(crate) fn from_setting(raw: Option<&str>) -> Self {
+        match raw {
+            Some("hover") => Self::Hover,
+            Some("cursorMove") => Self::CursorMove,
+            Some("always") => Self::Always,
+            Some("never") => Self::Never,
+            _ => Self::Hover,
+        }
+    }
+}
+
+/// Pure inputs to [`titlebar_shown`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TitleBarInputs {
+    pub hides_chrome: bool,
+    pub canvas_first: bool,
+    pub pinned: bool,
+    pub edge_hovered: bool,
+    pub cursor_active: bool,
+    pub held: bool,
+}
+
+/// Whether the title bar (tab strip, top actions, native window buttons) should be revealed.
+pub(crate) const fn titlebar_shown(mode: TitleBarVisibility, i: TitleBarInputs) -> bool {
+    if i.hides_chrome {
+        return false;
+    }
+    match mode {
+        TitleBarVisibility::Always => true,
+        TitleBarVisibility::Hover => !i.canvas_first || i.pinned || i.edge_hovered || i.held,
+        TitleBarVisibility::CursorMove => {
+            !i.canvas_first || i.pinned || i.edge_hovered || i.cursor_active || i.held
+        }
+        TitleBarVisibility::Never => false,
+    }
+}
+
+/// Interaction and surface policy for the titlebar tab strip (`#52, #121, #129, #131, #134`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TitlebarPolicy {
+    /// Minimum pointer travel in logical pixels before a titlebar drag starts moving the window.
+    pub move_threshold: f32,
+    /// Whether double-clicking a blank titlebar region maximizes/restores the window.
+    pub double_click_maximize: bool,
+    /// Whether window movement is currently locked (explicit lock or maximized + `lockWindowMaximized`).
+    pub move_locked: bool,
+    /// Whether the user explicitly locked the window (`Action::LockWindow`), blocking maximize too.
+    pub explicit_locked: bool,
+    /// Whether the Glass preset translucent surface tint is active.
+    pub glass_tint: bool,
+}
+
+impl Default for TitlebarPolicy {
+    fn default() -> Self {
+        Self {
+            move_threshold: 5.0,
+            double_click_maximize: true,
+            move_locked: false,
+            explicit_locked: false,
+            glass_tint: false,
+        }
+    }
+}
+
+/// Action to take on a left-button press over a blank titlebar drag region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TitlebarPressAction {
+    Ignore,
+    StartMoveImmediately,
+    ArmMoveThreshold,
+    ToggleMaximize,
+}
+
+/// Whether dragging from `start` to `pos` has met or exceeded `threshold` logical pixels.
+pub(crate) fn exceeded_move_threshold(start: [f32; 2], pos: [f32; 2], threshold: f32) -> bool {
+    let dist = (pos[0] - start[0]).hypot(pos[1] - start[1]);
+    if threshold <= 0.0 { dist > 0.0 } else { dist >= threshold }
+}
+
+/// Pure routing for a left-button click on a blank titlebar drag area.
+pub(crate) fn classify_titlebar_press(
+    click_count: usize,
+    policy: TitlebarPolicy,
+) -> TitlebarPressAction {
+    match click_count {
+        1 => {
+            if policy.move_locked {
+                TitlebarPressAction::Ignore
+            } else if policy.move_threshold <= 0.0 {
+                TitlebarPressAction::StartMoveImmediately
+            } else {
+                TitlebarPressAction::ArmMoveThreshold
+            }
+        }
+        2 => {
+            if policy.double_click_maximize && !policy.explicit_locked {
+                TitlebarPressAction::ToggleMaximize
+            } else {
+                TitlebarPressAction::Ignore
+            }
+        }
+        _ => TitlebarPressAction::Ignore,
+    }
 }
 
 /// The open per-tab context menu of one native window.
@@ -533,6 +657,7 @@ pub(crate) fn render(
     trail: f32,
     windows: bool,
     has_selection: bool,
+    policy: TitlebarPolicy,
     state: &mut State,
     window: &mut Window,
     cx: &mut Context<WindowHost>,
@@ -561,6 +686,12 @@ pub(crate) fn render(
     };
     cx.global_mut::<DesktopWorkspace>().tab_strips.insert(id, hits);
 
+    let strip_bg = if policy.glass_tint {
+        rgba(0x0b1018b8)
+    } else {
+        col(theme::TAB_STRIP_BG)
+    };
+
     let mut out = Vec::new();
     out.push(
         div()
@@ -570,7 +701,7 @@ pub(crate) fn render(
             .left_0()
             .right_0()
             .h(px(STRIP_H))
-            .bg(col(theme::TAB_STRIP_BG))
+            .bg(strip_bg)
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -580,8 +711,10 @@ pub(crate) fn render(
                 ("tab-lead", id.get()),
                 layout.lead,
                 windows,
+                policy,
+                cx,
             ))
-            .child(titlebar_drag_area(("tab-gap", id.get()), layout.gap, windows))
+            .child(titlebar_drag_area(("tab-gap", id.get()), layout.gap, windows, policy, cx))
             .child(tab_viewport(id, tabs, &layout, state, cx))
             .child(plus_button(id, layout.plus, layout.overflow, cx))
             .into_any_element(),
@@ -602,11 +735,15 @@ pub(crate) fn render(
     out
 }
 
-/// A blank titlebar area: native caption drag on Windows, `start_window_move` elsewhere.
-///
-/// Double-click zoom (macOS) and Snap (Windows) stay on the platform's own titlebar path because
-/// the element is a `WindowControlArea::Drag` region rather than a pointer handler.
-fn titlebar_drag_area(id: impl Into<ElementId>, rect: [f32; 4], windows: bool) -> AnyElement {
+/// A blank titlebar area: native caption drag on Windows when unlocked with default double-click,
+/// threshold-gated `start_window_move` and `doubleClickTitleMaximize` everywhere else.
+fn titlebar_drag_area(
+    id: impl Into<ElementId>,
+    rect: [f32; 4],
+    windows: bool,
+    policy: TitlebarPolicy,
+    cx: &mut Context<WindowHost>,
+) -> AnyElement {
     let area = div()
         .id(id)
         .absolute()
@@ -615,23 +752,73 @@ fn titlebar_drag_area(id: impl Into<ElementId>, rect: [f32; 4], windows: bool) -
         .w(px(rect[2]))
         .h(px(rect[3]))
         .when(rect[2] > 0.0, |d| d.occlude());
-    let area = if windows {
+    // Keep Windows native `HTCAPTION` Aero Snap when unlocked and double-click maximize is enabled.
+    let use_native_win_drag = windows
+        && !policy.move_locked
+        && !policy.explicit_locked
+        && policy.double_click_maximize
+        && policy.move_threshold <= 5.0;
+    let area = if use_native_win_drag {
         area.window_control_area(WindowControlArea::Drag)
     } else {
-        area.on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, window, cx| {
-            cx.stop_propagation();
-            // A locked window neither moves nor zooms from its titlebar.
-            if crate::platform::window_locked(window) {
+        area.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |host, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                // Respect native lock when no studio is mounted as well as the studio's policy.
+                let effective_policy = TitlebarPolicy {
+                    move_locked: policy.move_locked || crate::platform::window_locked(window),
+                    ..policy
+                };
+                match classify_titlebar_press(event.click_count, effective_policy) {
+                    TitlebarPressAction::Ignore => {
+                        host.strip.drag_start = None;
+                    }
+                    TitlebarPressAction::StartMoveImmediately => {
+                        host.strip.drag_start = None;
+                        window.start_window_move();
+                    }
+                    TitlebarPressAction::ArmMoveThreshold => {
+                        host.strip.drag_start = Some([
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                        ]);
+                    }
+                    TitlebarPressAction::ToggleMaximize => {
+                        host.strip.drag_start = None;
+                        // If only maximized-lock held the native lock, release it so double-click
+                        // restores the window cleanly (`lockWindowMaximized` + `doubleClickTitleMaximize`).
+                        if !policy.explicit_locked && crate::platform::window_locked(window) {
+                            crate::platform::set_window_locked(window, false);
+                        }
+                        if cfg!(target_os = "macos") {
+                            window.titlebar_double_click();
+                        } else {
+                            crate::platform::toggle_maximize_window(window, cx);
+                        }
+                    }
+                }
+            }),
+        )
+        .on_mouse_move(cx.listener(move |host, event: &MouseMoveEvent, window, _| {
+            if event.pressed_button != Some(MouseButton::Left) {
+                host.strip.drag_start = None;
                 return;
             }
-            match event.click_count {
-                1 => window.start_window_move(),
-                // AppKit's automatic titlebar double-click zoom only fires for areas GPUI does not
-                // handle itself (`app_owns_titlebar_drag`), so forward it here.
-                2 => window.titlebar_double_click(),
-                _ => {}
+            let Some(start) = host.strip.drag_start else {
+                return;
+            };
+            let pos = [f32::from(event.position.x), f32::from(event.position.y)];
+            if exceeded_move_threshold(start, pos, policy.move_threshold) {
+                host.strip.drag_start = None;
+                if !policy.move_locked && !crate::platform::window_locked(window) {
+                    window.start_window_move();
+                }
             }
-        })
+        }))
+        .on_mouse_up(MouseButton::Left, cx.listener(|host, _: &MouseUpEvent, _, _| {
+            host.strip.drag_start = None;
+        }))
     };
     area.into_any_element()
 }
@@ -1569,5 +1756,85 @@ mod tests {
         assert!(!is_visible(false, false));
         // Focus, overlay and slideshow hide every piece of window chrome.
         assert!(!is_visible(true, true));
+    }
+
+    #[test]
+    fn titlebar_visibility_state_transitions() {
+        let base = TitleBarInputs {
+            hides_chrome: false,
+            canvas_first: true,
+            pinned: false,
+            edge_hovered: false,
+            cursor_active: false,
+            held: false,
+        };
+        assert_eq!(TitleBarVisibility::from_setting(Some("always")), TitleBarVisibility::Always);
+        assert_eq!(TitleBarVisibility::from_setting(Some("hover")), TitleBarVisibility::Hover);
+        assert_eq!(TitleBarVisibility::from_setting(Some("cursorMove")), TitleBarVisibility::CursorMove);
+        assert_eq!(TitleBarVisibility::from_setting(Some("never")), TitleBarVisibility::Never);
+        assert_eq!(TitleBarVisibility::from_setting(None), TitleBarVisibility::Hover, "canvas-first default");
+
+        // Always: visible at rest, suppressed only by hides_chrome (focus/overlay/slideshow).
+        assert!(titlebar_shown(TitleBarVisibility::Always, base));
+        assert!(!titlebar_shown(TitleBarVisibility::Always, TitleBarInputs { hides_chrome: true, ..base }));
+
+        // Hover: hidden at rest and on plain cursor movement; reveals on top-edge hover, pin, or held.
+        assert!(!titlebar_shown(TitleBarVisibility::Hover, base));
+        assert!(!titlebar_shown(TitleBarVisibility::Hover, TitleBarInputs { cursor_active: true, ..base }));
+        assert!(titlebar_shown(TitleBarVisibility::Hover, TitleBarInputs { edge_hovered: true, ..base }));
+        assert!(titlebar_shown(TitleBarVisibility::Hover, TitleBarInputs { pinned: true, ..base }));
+        assert!(titlebar_shown(TitleBarVisibility::Hover, TitleBarInputs { held: true, ..base }));
+        assert!(!titlebar_shown(
+            TitleBarVisibility::Hover,
+            TitleBarInputs { hides_chrome: true, edge_hovered: true, pinned: true, ..base },
+        ));
+
+        // CursorMove: hidden while idle; reveals on any cursor motion, edge hover, pin, or held.
+        assert!(!titlebar_shown(TitleBarVisibility::CursorMove, base));
+        assert!(titlebar_shown(TitleBarVisibility::CursorMove, TitleBarInputs { cursor_active: true, ..base }));
+        assert!(titlebar_shown(TitleBarVisibility::CursorMove, TitleBarInputs { edge_hovered: true, ..base }));
+        assert!(!titlebar_shown(
+            TitleBarVisibility::CursorMove,
+            TitleBarInputs { hides_chrome: true, cursor_active: true, ..base },
+        ));
+
+        // Never: stays hidden even when hovered, moving, or pinned.
+        assert!(!titlebar_shown(TitleBarVisibility::Never, base));
+        assert!(!titlebar_shown(
+            TitleBarVisibility::Never,
+            TitleBarInputs { edge_hovered: true, cursor_active: true, pinned: true, held: true, ..base },
+        ));
+    }
+
+    #[test]
+    fn titlebar_press_and_move_threshold() {
+        let default = TitlebarPolicy::default();
+        assert_eq!(classify_titlebar_press(1, default), TitlebarPressAction::ArmMoveThreshold);
+        assert_eq!(classify_titlebar_press(2, default), TitlebarPressAction::ToggleMaximize);
+
+        // Zero threshold moves immediately on press; positive threshold requires distance >= threshold.
+        assert_eq!(
+            classify_titlebar_press(1, TitlebarPolicy { move_threshold: 0.0, ..default }),
+            TitlebarPressAction::StartMoveImmediately,
+        );
+        assert!(!exceeded_move_threshold([10.0, 10.0], [13.0, 10.0], 5.0));
+        assert!(exceeded_move_threshold([10.0, 10.0], [13.0, 14.0], 5.0));
+        assert!(!exceeded_move_threshold([10.0, 10.0], [10.0, 10.0], 0.0));
+        assert!(exceeded_move_threshold([10.0, 10.0], [10.5, 10.0], 0.0));
+
+        // doubleClickTitleMaximize = false disables double-click zoom.
+        assert_eq!(
+            classify_titlebar_press(2, TitlebarPolicy { double_click_maximize: false, ..default }),
+            TitlebarPressAction::Ignore,
+        );
+
+        // lockWindowMaximized locks single-drag move while keeping double-click restore allowed;
+        // explicit LockWindow blocks both.
+        let max_locked = TitlebarPolicy { move_locked: true, explicit_locked: false, ..default };
+        assert_eq!(classify_titlebar_press(1, max_locked), TitlebarPressAction::Ignore);
+        assert_eq!(classify_titlebar_press(2, max_locked), TitlebarPressAction::ToggleMaximize);
+        let explicit = TitlebarPolicy { move_locked: true, explicit_locked: true, ..default };
+        assert_eq!(classify_titlebar_press(1, explicit), TitlebarPressAction::Ignore);
+        assert_eq!(classify_titlebar_press(2, explicit), TitlebarPressAction::Ignore);
     }
 }

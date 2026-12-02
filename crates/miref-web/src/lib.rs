@@ -51,7 +51,7 @@ const VIEWER_PANELS: [Panel; 11] = [
 
 /// Panels an editor shell draws (spec 6.2). Not in step 2: library, versions, LAN, gallery,
 /// shortcuts, about, comments and tables.
-const EDITOR_PANELS: [Panel; 21] = [
+const EDITOR_PANELS: [Panel; 24] = [
     Panel::TopBar,
     Panel::Dock,
     Panel::Selection,
@@ -73,6 +73,9 @@ const EDITOR_PANELS: [Panel; 21] = [
     Panel::Empty,
     Panel::Overlay,
     Panel::Palette,
+    Panel::ManageImages,
+    Panel::ExportImages,
+    Panel::HelpOverlay,
 ];
 
 /// Shell effects returned by `App.takeEffects()`, matching `ShellEffect` in `web/src/api.ts`.
@@ -1772,6 +1775,16 @@ fn effect_variant_name(effect: &Effect) -> &'static str {
         Effect::SwitchLibraryFolder { .. } => "SwitchLibraryFolder",
         Effect::ComputeDominantColors { .. } => "ComputeDominantColors",
         Effect::OpenIntent(_) => "OpenIntent",
+        Effect::SaveExternalPur => "SaveExternalPur",
+        Effect::CopyFiles(_) => "CopyFiles",
+        Effect::OpenLocalPath(_) => "OpenLocalPath",
+        Effect::SampleScreenPixel(_) => "SampleScreenPixel",
+        Effect::ExtractMediaFrame { .. } => "ExtractMediaFrame",
+        Effect::SyncGlobalHotkeys(_) => "SyncGlobalHotkeys",
+        Effect::SyncOverlayWindows(_) => "SyncOverlayWindows",
+        Effect::SyncPurAssoc { .. } => "SyncPurAssoc",
+        Effect::ConfigurePerf { .. } => "ConfigurePerf",
+        Effect::ReadLog => "ReadLog",
     }
 }
 
@@ -4304,18 +4317,21 @@ mod tests {
         app.finish_adjust_pick(first_read, &bytes);
         let _ = app.take_effects();
 
-        // HUD shows #AA2211 + swatch dot in overlay_json; no copy yet.
-        assert_eq!(app.core.hud_view().map(|h| (h.text, h.swatch)), Some(("#AA2211".into(), Some([0xaa, 0x22, 0x11]))));
+        // HUD shows #AA2211 (+ RGB/HSV readout) + swatch dot in overlay_json; no copy yet.
+        assert_eq!(
+            app.core.hud_view().map(|h| (h.text, h.swatch)),
+            Some(("#AA2211  RGB 170, 34, 17  HSV 7°, 90%, 67%".into(), Some([0xaa, 0x22, 0x11]))),
+        );
         let ov: serde_json::Value = serde_json::from_str(&app.overlay_json().unwrap()).unwrap();
         let hud_part = ov["parts"].as_array().unwrap().iter().find(|p| p["key"] == "pointer-hud").expect("pointer-hud label");
         assert_eq!(hud_part["style"], "hud");
-        assert_eq!(hud_part["text"], "#AA2211");
+        assert_eq!(hud_part["text"], "#AA2211  RGB 170, 34, 17  HSV 7°, 90%, 67%");
         assert_eq!(hud_part["dot"], "#aa2211");
 
         // Moving to right half hits the 1-entry cache synchronously without queueing another decode.
         app.pointer("move", 1, right[0], right[1], 0, 0, "mouse", 0);
         assert!(app.pending_adjust_pick.is_none(), "cached image must not re-decode on pointer move");
-        assert_eq!(app.core.hud_view().map(|h| h.text), Some("#1155CC".into()));
+        assert_eq!(app.core.hud_view().map(|h| h.text), Some("#1155CC  RGB 17, 85, 204  HSV 218°, 92%, 80%".into()));
 
         // Releasing S with stationary pointer dispatches HeldKeyUp('s'), copies hex once, clears HUD.
         assert!(app.key("s", "KeyS", 0, false), "HeldKeyUp('s') reports handled so shell drains effects");
@@ -4355,7 +4371,7 @@ mod tests {
         app.finish_adjust_pick(first, &bytes);
         assert!(!app.reading_pixel_pick);
         assert!(app.pending_adjust_pick.is_none(), "queued request answered from the fresh cache");
-        assert_eq!(app.core.hud_view().map(|h| h.text), Some("#1155CC".into()));
+        assert_eq!(app.core.hud_view().map(|h| h.text), Some("#1155CC  RGB 17, 85, 204  HSV 218°, 92%, 80%".into()));
 
         // A late read for an older sample never overwrites a newer synchronous void sample.
         app.pixel_image_cache = None;

@@ -2,10 +2,11 @@
 pub(crate) mod raster;
 pub(crate) mod video;
 
-pub use crate::media::set_memory_release;
+pub use crate::media::{cpu_allocation_pct, set_cpu_allocation_pct, set_memory_release};
 pub use crate::types::{
-    Board, Bounds, Media, MediaProgress, RenderedImage, Stats, TextMode,
-    sample_pixel, use_display_values, use_rust_text, use_text_mode,
+    Board, Bounds, Media, MediaProgress, PerfMode, RenderedImage, Stats, TextMode,
+    encode_rgba_png, extract_file_frame_png, sample_pixel, use_display_values,
+    use_performance_mode, use_rust_text, use_screen_color_profile, use_text_mode,
 };
 
 use std::sync::{Arc, Mutex};
@@ -23,7 +24,9 @@ pub struct Surface {
 }
 
 type ExportReply = Box<dyn FnOnce(Result<RenderedImage, String>) + Send>;
+type FrameReply = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
 struct Export { frame: Vec<u8>, board: Board, reply: ExportReply }
+struct FrameExtract { binding_gen: Option<u64>, item_id: String, reply: FrameReply }
 struct Shared {
     binding_gen: u64,
     bounds: Bounds,
@@ -34,8 +37,11 @@ struct Shared {
     purge: bool,
     budget: Option<u64>,
     text_mode: Option<TextMode>,
+    perf_mode: Option<PerfMode>,
+    screen_color_profile: Option<bool>,
     media: Vec<(u64, Media)>,
     exports: Vec<Export>,
+    frame_extracts: Vec<FrameExtract>,
 }
 
 pub struct Renderer {
@@ -70,8 +76,11 @@ impl Renderer {
             purge: false,
             budget: None,
             text_mode: None,
+            perf_mode: None,
+            screen_color_profile: None,
             media: Vec::new(),
             exports: Vec::new(),
+            frame_extracts: Vec::new(),
         }));
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let worker_mailbox = mailbox.clone();
@@ -100,7 +109,7 @@ impl Renderer {
                     else if !released { Some(Duration::from_secs(1).saturating_sub(last_draw.elapsed())) } else { None };
                 let incoming = worker_mailbox.receive(timeout);
                 if matches!(incoming, Receive::Closed) { break; }
-                let (binding_gen, bounds, board, rebound, suspended, detach, purge, budget, text_mode, media_cmds, exports) = {
+                let (binding_gen, bounds, board, rebound, suspended, detach, purge, budget, text_mode, perf_mode, screen_color_profile, media_cmds, exports, frame_extracts) = {
                     let mut shared = worker_shared.lock().unwrap();
                     (
                         shared.binding_gen,
@@ -112,10 +121,17 @@ impl Renderer {
                         std::mem::take(&mut shared.purge),
                         shared.budget.take(),
                         shared.text_mode.take(),
+                        shared.perf_mode.take(),
+                        shared.screen_color_profile.take(),
                         std::mem::take(&mut shared.media),
                         std::mem::take(&mut shared.exports),
+                        std::mem::take(&mut shared.frame_extracts),
                     )
                 };
+                let mut changed = text_mode.is_some() || budget.is_some();
+                changed |= gpu.sync_global_perf();
+                if let Some(mode) = perf_mode { changed |= gpu.set_performance_mode(mode); }
+                if let Some(on) = screen_color_profile { changed |= gpu.set_screen_color_profile(on); }
                 if let Some(mode) = text_mode { gpu.set_text_mode(mode); }
                 for export in exports {
                     let result = (|| {
@@ -130,7 +146,6 @@ impl Renderer {
                     (export.reply)(result);
                 }
                 if let Some(bytes) = budget { gpu.set_texture_budget(bytes); }
-                let mut changed = text_mode.is_some() || budget.is_some();
                 // Apply detach even when a rebind was queued before this wakeup.
                 match detach {
                     Some(gpu::Detach::Park) => gpu.park(binding_gen),
@@ -138,6 +153,9 @@ impl Renderer {
                     None => {}
                 }
                 if suspended {
+                    for req in frame_extracts {
+                        (req.reply)(Err("Renderer is suspended".into()));
+                    }
                     if detach.is_some() {
                         scene = Scene::default();
                         active_gen = binding_gen;
@@ -179,6 +197,14 @@ impl Renderer {
                 changed |= gpu.set_bounds(bounds);
                 let (media_changed, progress) = gpu.update_media(&scene, &board, worker_mailbox.clone());
                 changed |= media_changed;
+                for req in frame_extracts {
+                    if req.binding_gen.is_some_and(|g| g != active_gen) {
+                        (req.reply)(Err("Renderer rebound before frame extraction".into()));
+                    } else {
+                        let result = gpu.extract_media_frame(&scene, &board, &req.item_id);
+                        (req.reply)(result);
+                    }
+                }
                 if !progress.is_empty() && worker_mailbox.binding_gen() == active_gen && !worker_mailbox.is_suspended() {
                     for progress in progress {
                         if progress.binding_gen == active_gen {
@@ -349,11 +375,64 @@ impl Renderer {
     pub fn set_texture_budget(&self, bytes: u64) { self.shared.lock().unwrap().budget = Some(bytes); self.mailbox.wake(); }
     /// Switches canvas text rendering mode (ignored when `MIREF_TEXT` is set).
     pub fn set_text_mode(&self, mode: TextMode) { self.shared.lock().unwrap().text_mode = Some(mode); self.mailbox.wake(); }
+    /// Updates the performance / mip-cache mode (`memory`, `disk`, `noCache`, `lowZoom`).
+    pub fn set_performance_mode(&self, mode: PerfMode) {
+        self.shared.lock().unwrap().perf_mode = Some(mode);
+        self.mailbox.wake();
+    }
+    /// Toggles `useScreenColorProfile` (sRGB vs display DXGI swapchain colour space).
+    pub fn set_screen_color_profile(&self, on: bool) {
+        self.shared.lock().unwrap().screen_color_profile = Some(on);
+        self.mailbox.wake();
+    }
+    /// Applies `performanceMode`, `cpuAllocationPct`, and `useScreenColorProfile` on this renderer and shared pool.
+    pub fn configure_perf(&self, mode: &str, cpu_pct: u8, screen_profile: bool) {
+        crate::configure_perf(mode, cpu_pct, screen_profile);
+        let mut shared = self.shared.lock().unwrap();
+        shared.perf_mode = Some(PerfMode::parse(mode));
+        shared.screen_color_profile = Some(screen_profile);
+        drop(shared);
+        self.mailbox.wake();
+    }
+    /// Extracts the current displayed frame of a GIF, animated WebP, or video node as PNG bytes.
+    pub fn extract_media_frame(&self, item_id: String, reply: impl FnOnce(Result<Vec<u8>, String>) + Send + 'static) {
+        self.shared.lock().unwrap().frame_extracts.push(FrameExtract {
+            binding_gen: None,
+            item_id,
+            reply: Box::new(reply),
+        });
+        self.mailbox.wake();
+    }
+    /// Extracts the current frame only if `binding_gen` is still live and mounted.
+    pub fn extract_media_frame_for(
+        &self,
+        binding_gen: u64,
+        item_id: String,
+        reply: impl FnOnce(Result<Vec<u8>, String>) + Send + 'static,
+    ) -> bool {
+        let mut shared = self.shared.lock().unwrap();
+        if !shared.suspended && shared.binding_gen == binding_gen {
+            shared.frame_extracts.push(FrameExtract {
+                binding_gen: Some(binding_gen),
+                item_id,
+                reply: Box::new(reply),
+            });
+            drop(shared);
+            self.mailbox.wake();
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Drop for Renderer {
     fn drop(&mut self) {
         self.mailbox.close();
         if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        let leftover = std::mem::take(&mut self.shared.lock().unwrap().frame_extracts);
+        for req in leftover {
+            (req.reply)(Err("Renderer closed before frame extraction".into()));
+        }
     }
 }

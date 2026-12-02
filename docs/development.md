@@ -67,3 +67,6 @@ Google sign-in is off unless you build with your own Desktop OAuth client: put t
 A few tests open large real-world `.pur` boards that cannot be published. They look for them in `fixtures/` and are
 skipped when the file is missing; `fixtures/note-styles.pur` is included.
 
+## Installers
+
+`packaging/windows/installer.nsi` (NSIS) and `packaging/linux/package_linux.sh` (`.deb`/`.rpm`) wrap an already built app; they are not release scripts. Silent installs: Windows `MiRef-setup.exe /S [/ALLUSERS] [/D=<dir>]`, Debian `sudo apt-get install -y ./miref_<ver>_amd64.deb`, Fedora `sudo dnf install -y ./miref-<ver>-1.x86_64.rpm`. See `packaging/README.md`.

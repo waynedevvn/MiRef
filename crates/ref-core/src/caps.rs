@@ -288,7 +288,20 @@ impl Capabilities {
             | Action::OptimizeCanvas
             | Action::PackAllAndOptimize
             | Action::ManageImages
-            | Action::RelinkMissingImages => self.edit,
+            | Action::RelinkMissingImages
+            | Action::RenameSelection
+            | Action::ToggleChecklist
+            | Action::CopyTextFormatting
+            | Action::PasteTextFormatting
+            | Action::ToggleNoteAutoSize
+            | Action::ToggleNoteStyle
+            | Action::ToggleAttachNote
+            | Action::ToggleGroupLock => self.edit,
+
+            // v2 export dialogs: images export as browser downloads too; scene/1.x files and file clipboards are desktop.
+            Action::ExportImagesDialog | Action::CopyFrame => self.image_export,
+            Action::ExportSceneDialog | Action::ExportPurLegacy | Action::CopyAsFile => self.export,
+            Action::OpenLogViewer => self.help_dialogs && self.library,
 
             // View, navigation, playback and settings actions are always available.
             Action::FocusMode
@@ -306,6 +319,10 @@ impl Capabilities {
             | Action::FocusNextImage
             | Action::FocusPreviousImage
             | Action::ToggleGrid
+            | Action::SetGrid(_)
+            | Action::PrevFrame
+            | Action::NextFrame
+            | Action::OpenHelpOverlay
             | Action::ThemePreset(_)
             | Action::ActualSize
             | Action::FitAll

@@ -211,6 +211,7 @@ where
                     255 => Some(format!("#{r:02x}{g:02x}{b:02x}")),
                     _ => Some(rgba_color([r, g, b, a])),
                 }),
+                ..Default::default()
             },
         );
     }
@@ -422,6 +423,78 @@ where
     }
 
     Ok(result)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use ref_pur::{PurBoard, PurPara, PurRun, PurText};
+
+    #[test]
+    fn pur_v2_roundtrip_preserves_checklist_lines_runs_paras_and_compact() {
+        let text = "\u{2610} Unchecked\n\u{2611} Checked".to_string();
+        let note = PurText {
+            text: text.clone(),
+            x: 10.,
+            y: 20.,
+            w: 220.,
+            h: 80.,
+            size: 16.,
+            color: [32, 41, 54, 255],
+            background: Some([254, 249, 195, 255]),
+            compact: true,
+            runs: vec![PurRun {
+                len: text.chars().count() as u32,
+                size: 16.,
+                color: [32, 41, 54, 255],
+                bold: false,
+                italic: false,
+                underline: false,
+                strike: false,
+                weight: 400,
+                font: "IBM Plex Mono".into(),
+                highlight: None,
+                spacing: 0.,
+            }],
+            paras: vec![
+                PurPara {
+                    align: 0,
+                    top: 4.,
+                    bottom: 6.,
+                    indent: 0.,
+                    line_height: 1.5,
+                },
+                PurPara {
+                    align: 0,
+                    top: 4.,
+                    bottom: 6.,
+                    indent: 40.,
+                    line_height: 1.5,
+                },
+            ],
+            ..Default::default()
+        };
+        let pur_board = PurBoard {
+            version: "2.0.0".into(),
+            images: Vec::new(),
+            texts: vec![note],
+            groups: Vec::new(),
+            drawings: Vec::new(),
+            scene: Default::default(),
+            warnings: Vec::new(),
+        };
+        let bytes = ref_pur::write_v2_bytes(&pur_board, &[]).expect("write v2 pur");
+        let imported = pur(&bytes).expect("import v2 pur");
+        let item = &imported.items[0];
+        assert_eq!(item.text, "\u{2610} Unchecked\n\u{2611} Checked");
+        assert!(item.compact);
+        let fmt = item.text_format.as_ref().expect("text_format");
+        // The checklist prefix (`☐ `) is its own default-font run once read back from the HTML list.
+        assert!(fmt.runs.iter().any(|r| r.font == "IBM Plex Mono"), "{:?}", fmt.runs);
+        assert_eq!(fmt.paras.len(), 2);
+        assert_eq!(fmt.paras[0].line_height, 1.5);
+        assert_eq!(fmt.paras[1].indent, 40.);
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

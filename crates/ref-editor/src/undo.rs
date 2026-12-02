@@ -1,13 +1,12 @@
 //! Personal undo for shared boards. Each step remembers the before and after of
 //! every field this person changed. A field goes back only while it still holds
 //! this person's value, so undo never erases what someone else did later.
-use super::{Editor, GROUP_FILLS, GROUPS, GroupRecord, visible_group_fill};
+use super::{DEFAULT_UNDO_LIMIT, Editor, GROUP_FILLS, GROUP_LOCKS, GROUPS, GroupRecord, PARENTS, visible_group_fill};
 use anyhow::Result;
 use loro::{LoroMap, LoroValue, ToJson, ValueOrContainer};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const MAX_STEPS: usize = 500;
 const MAX_CHANGES: usize = 200_000;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const CHANGE_BYTES: usize = 160;
@@ -19,6 +18,8 @@ pub(crate) enum Target {
     Exists { id: String },
     Group { id: String },
     GroupFill { id: String },
+    GroupLock { id: String },
+    ItemParent { id: String },
     Meta { key: &'static str },
 }
 
@@ -38,7 +39,11 @@ impl Change {
     fn bytes(&self) -> usize {
         let target = match &self.target {
             Target::Item { id, key } => id.len() + key.len(),
-            Target::Exists { id } | Target::Group { id } | Target::GroupFill { id } => id.len(),
+            Target::Exists { id }
+            | Target::Group { id }
+            | Target::GroupFill { id }
+            | Target::GroupLock { id }
+            | Target::ItemParent { id } => id.len(),
             Target::Meta { .. } => 0,
         };
         let value = |v: &Option<String>| v.as_ref().map_or(0, String::len);
@@ -87,7 +92,6 @@ impl Step {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct History {
     undo: Vec<Step>,
     redo: Vec<Step>,
@@ -95,8 +99,27 @@ pub(crate) struct History {
     index: HashMap<Target, usize>,
     grouped: bool,
     added_open: bool,
+    max_steps: usize,
+}
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            open: Vec::new(),
+            index: HashMap::new(),
+            grouped: false,
+            added_open: false,
+            max_steps: DEFAULT_UNDO_LIMIT,
+        }
+    }
 }
 impl History {
+    pub(crate) fn set_limit(&mut self, max_steps: usize) {
+        self.max_steps = max_steps.max(1);
+        let excess = self.undo.len().saturating_sub(self.max_steps);
+        self.undo.drain(..excess);
+    }
     pub(crate) fn can_undo(&self) -> bool {
         !self.undo.is_empty() || self.open.iter().any(|c| c.before != c.after)
     }
@@ -160,7 +183,7 @@ impl History {
         let mut bytes: usize = self.undo.iter().map(|s| s.bytes).sum();
         let mut drop = 0;
         while self.undo.len() - drop > 1
-            && (self.undo.len() - drop > MAX_STEPS || total > MAX_CHANGES || bytes > MAX_BYTES)
+            && (self.undo.len() - drop > self.max_steps || total > MAX_CHANGES || bytes > MAX_BYTES)
         {
             total -= self.undo[drop].changes.len();
             bytes -= self.undo[drop].bytes;
@@ -182,6 +205,8 @@ impl Editor {
             Target::Exists { .. } => self.doc.get_map("studio:items"),
             Target::Group { .. } => self.doc.get_map(GROUPS),
             Target::GroupFill { .. } => self.doc.get_map(GROUP_FILLS),
+            Target::GroupLock { .. } => self.doc.get_map(GROUP_LOCKS),
+            Target::ItemParent { .. } => self.doc.get_map(PARENTS),
             Target::Meta { .. } => self.doc.get_map("studio"),
         }
     }
@@ -189,7 +214,11 @@ impl Editor {
         let map = self.target_map(target);
         let key = match target {
             Target::Item { key, .. } => key.as_str(),
-            Target::Exists { id } | Target::Group { id } | Target::GroupFill { id } => id.as_str(),
+            Target::Exists { id }
+            | Target::Group { id }
+            | Target::GroupFill { id }
+            | Target::GroupLock { id }
+            | Target::ItemParent { id } => id.as_str(),
             Target::Meta { key } => key,
         };
         let value = map.get(key)?;
@@ -210,12 +239,22 @@ impl Editor {
         match (target, value) {
             (Target::Exists { id }, value) => map.insert(id, value.is_some())?,
             (Target::Item { key, .. }, Some(value)) => map.insert(key, value)?,
-            (Target::Group { id } | Target::GroupFill { id }, Some(value)) => {
-                map.insert(id, value)?
-            }
+            (
+                Target::Group { id }
+                | Target::GroupFill { id }
+                | Target::GroupLock { id }
+                | Target::ItemParent { id },
+                Some(value),
+            ) => map.insert(id, value)?,
             (Target::Meta { key }, Some(value)) => map.insert(key, value)?,
             (Target::Item { key, .. }, None) => map.delete(key)?,
-            (Target::Group { id } | Target::GroupFill { id }, None) => map.delete(id)?,
+            (
+                Target::Group { id }
+                | Target::GroupFill { id }
+                | Target::GroupLock { id }
+                | Target::ItemParent { id },
+                None,
+            ) => map.delete(id)?,
             (Target::Meta { key }, None) => map.delete(key)?,
         }
         Ok(())
@@ -245,7 +284,8 @@ impl Editor {
                 stamp: None,
                 group_fill,
             });
-        } else if let Target::GroupFill { id } = &target
+        } else if let Target::GroupFill { id } | Target::GroupLock { id } | Target::ItemParent { id } =
+            &target
             && after.is_none()
             && self.target_map(&target).get(id).is_some()
         {
@@ -321,8 +361,14 @@ impl Editor {
             .filter(|fill| visible_group_fill(fill));
         let record = record.as_ref().map(serde_json::to_string).transpose()?;
         let fill = fill.map(serde_json::to_string).transpose()?;
+        let locked = group.is_some_and(|group| group.locked).then(|| "true".to_string());
         self.set(Target::Group { id: id.to_string() }, record)?;
-        self.set(Target::GroupFill { id: id.to_string() }, fill)
+        self.set(Target::GroupFill { id: id.to_string() }, fill)?;
+        self.set(Target::GroupLock { id: id.to_string() }, locked)
+    }
+    /// Write or clear an item's parent in the `studio:parents` side map.
+    pub(crate) fn set_parent(&mut self, id: &str, parent: Option<&str>) -> Result<()> {
+        self.set(Target::ItemParent { id: id.to_string() }, parent.map(str::to_string))
     }
     pub(crate) fn set_meta<T: serde::Serialize>(
         &mut self,
@@ -492,12 +538,25 @@ impl Editor {
                 }
                 continue;
             }
-            if !matches!(change.target, Target::Meta { .. } | Target::Group { .. }) {
+            if !matches!(
+                change.target,
+                Target::Meta { .. }
+                    | Target::Group { .. }
+                    | Target::GroupLock { .. }
+                    | Target::ItemParent { .. }
+            ) {
                 continue;
             }
             let current = self.read_target(&change.target);
-            let held =
-                matches!(&change.target, Target::Group { id } if held_groups.contains(id.as_str()));
+            let held = match &change.target {
+                Target::Group { id } => held_groups.contains(id.as_str()),
+                // A kept item keeps its parent; a parent that would close a loop is refused.
+                Target::ItemParent { id } => {
+                    held.contains(id.as_str())
+                        || to.as_deref().is_some_and(|parent| self.parent_would_cycle(id, parent))
+                }
+                _ => false,
+            };
             if current == *from && !held {
                 self.write_target(&change.target, to.as_deref())?;
                 done.push(change.clone());
@@ -828,5 +887,82 @@ mod tests {
         assert!(e.view().unwrap().redo);
         e.execute(patch("one", "y", 2.)).unwrap();
         assert!(!e.view().unwrap().redo);
+    }
+
+    #[test]
+    fn undo_limit_defaults_to_200_and_clamps() {
+        let mut e = Editor::new("b", "B").unwrap();
+        e.execute(Command::Put { items: vec![node("one")] }).unwrap();
+        for i in 0..250 {
+            e.execute_delta(patch("one", "x", f64::from(i))).unwrap();
+        }
+        assert_eq!(e.history.undo.len(), 200);
+        e.set_undo_limit(3);
+        assert_eq!(e.history.undo.len(), 10, "clamped to at least 10");
+        e.set_undo_limit(100_000);
+        for i in 0..2100 {
+            e.execute_delta(patch("one", "y", f64::from(i))).unwrap();
+        }
+        assert_eq!(e.history.undo.len(), 2000);
+    }
+
+    #[test]
+    fn group_lock_lives_in_side_map_and_undoes() {
+        let mut e = Editor::new("b", "B").unwrap();
+        let group = Group { name: "G".into(), locked: true, ..Group::default() };
+        e.execute(Command::PutGroups { groups: [("g".into(), group)].into() }).unwrap();
+        assert!(e.view().unwrap().groups["g"].locked);
+        let record = e.doc.get_map(GROUPS).get("g").unwrap().get_deep_value().to_json_value();
+        assert_eq!(record, Value::String(r#"{"name":"G","parent":null}"#.into()));
+        let unlocked = Group { name: "G".into(), ..Group::default() };
+        e.execute(Command::PutGroups { groups: [("g".into(), unlocked)].into() }).unwrap();
+        assert!(e.doc.get_map(GROUP_LOCKS).get("g").is_none(), "unlock deletes the entry");
+        e.execute(Command::Undo).unwrap();
+        assert!(e.view().unwrap().groups["g"].locked);
+        e.execute(Command::DeleteGroups { ids: vec!["g".into()] }).unwrap();
+        assert!(e.doc.get_map(GROUP_LOCKS).get("g").is_none(), "delete clears the lock");
+        // Orphan and invalid entries are ignored.
+        e.doc.get_map(GROUP_LOCKS).insert("ghost", "true").unwrap();
+        e.doc.get_map(GROUP_LOCKS).insert("g2", "yes").unwrap();
+        e.execute(Command::PutGroups { groups: [("g2".into(), Group::default())].into() }).unwrap();
+        let view = e.view().unwrap();
+        assert!(!view.groups.contains_key("ghost") && !view.groups["g2"].locked);
+    }
+
+    #[test]
+    fn item_parent_lives_in_side_map_with_cycle_check_and_undo() {
+        let mut e = Editor::new("b", "B").unwrap();
+        let mut child = node("child");
+        child.parent_id = Some("parent".into());
+        e.execute(Command::Put { items: vec![node("parent"), child] }).unwrap();
+        let view = e.view().unwrap();
+        let read = view.items.iter().find(|n| n.id == "child").unwrap();
+        assert_eq!(read.parent_id.as_deref(), Some("parent"));
+        assert!(e.doc.get_map("studio:item:child").get("parentId").is_none(), "never stored on the item");
+        assert_eq!(
+            e.doc.get_map(PARENTS).get("child").unwrap().get_deep_value().to_json_value(),
+            Value::String("parent".into())
+        );
+        // parent -> child would loop.
+        let err = e
+            .execute(Command::Patch {
+                ids: vec!["parent".into()],
+                fields: serde_json::Map::from_iter([("parentId".into(), Value::from("child"))]),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("Cycle"));
+        e.execute(Command::Patch {
+            ids: vec!["child".into()],
+            fields: serde_json::Map::from_iter([("parentId".into(), Value::Null)]),
+        })
+        .unwrap();
+        assert!(e.doc.get_map(PARENTS).get("child").is_none());
+        e.execute(Command::Undo).unwrap();
+        let view = e.view().unwrap();
+        assert_eq!(view.items.iter().find(|n| n.id == "child").unwrap().parent_id.as_deref(), Some("parent"));
+        // An orphan entry (parent not on the board) reads as no parent.
+        e.execute(Command::Delete { ids: vec!["parent".into()] }).unwrap();
+        let view = e.view().unwrap();
+        assert_eq!(view.items.iter().find(|n| n.id == "child").unwrap().parent_id, None);
     }
 }

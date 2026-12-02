@@ -2,7 +2,7 @@
 //! Bottom: `WM_WINDOWPOSCHANGING` in the parent subclass forces `HWND_BOTTOM` while the mode is on.
 //! Above window: an out-of-context `EVENT_SYSTEM_FOREGROUND` hook toggles `HWND_TOPMOST`/`HWND_NOTOPMOST`
 //! (never a cross-process owner via `GWLP_HWNDPARENT`).
-use ref_core::modes::{AppWindow, WindowLevel};
+use ref_core::modes::AppWindow;
 
 /// One top-level window as the OS reports it, before filtering.
 #[derive(Clone, Debug)]
@@ -217,12 +217,15 @@ mod sys {
                 }
                 refresh(parent, target, std::ptr::null_mut());
             }
-            WindowLevel::Normal | WindowLevel::Top => {
+            WindowLevel::Top => {
                 MODES.with(|m| m.borrow_mut().remove(&parent));
                 sync_hook();
-                if prev_target.is_some() {
-                    place(hwnd, Slot::NotTopmost);
-                }
+                place(hwnd, Slot::Topmost);
+            }
+            WindowLevel::Normal => {
+                MODES.with(|m| m.borrow_mut().remove(&parent));
+                sync_hook();
+                place(hwnd, Slot::NotTopmost);
             }
         }
     }

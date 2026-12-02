@@ -2,14 +2,21 @@
 // Release builds on Windows are a GUI app: no console window next to MiRef.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod board;
+mod cli_batch;
 mod device;
 mod drop_order;
 mod frame;
 mod item_drag;
 #[cfg(target_os = "macos")]
 mod native_menu;
+mod global_hotkeys;
+mod log_sink;
 mod media_prep;
 mod open_routing;
+mod overlay_windows;
+mod pen_touch;
+mod portable_ini;
+mod spacemouse;
 mod os_notify;
 mod platform;
 mod selection_bar;
@@ -72,6 +79,7 @@ actions!(miref_gpui, [Quit]);
 use native_menu::{MenuCommand, Quit};
 
 static LIGHT_THEME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GLASS_PRESET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ACTIVE_ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(theme::ACCENT);
 static ACTIVE_ACCENT: std::sync::RwLock<theme::AccentPalette> =
     std::sync::RwLock::new(theme::AccentPalette::DEFAULT);
@@ -79,6 +87,11 @@ static ACTIVE_ACCENT: std::sync::RwLock<theme::AccentPalette> =
 /// Whether the Light Studio UI appearance is currently active.
 pub(crate) fn is_light_theme() -> bool {
     LIGHT_THEME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the Glass appearance preset (`themePreset == "glass"`, `#121`) is currently active.
+pub(crate) fn is_glass_preset() -> bool {
+    GLASS_PRESET.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Active runtime dark+light accent palette.
@@ -196,6 +209,8 @@ struct Studio {
     /// Durable board state: the core, frame builder, ordered drops and send throttle. It survives
     /// moving the board to another window; only `mount`/`unmount` change around it.
     session: BoardSession,
+    /// Last pen end seen (tip or eraser) so the draw mode follows it.
+    pen: pen_touch::PenState,
     tab: TabId,
     session_id: SessionId,
     mounted: Option<AnyWindowHandle>,
@@ -232,6 +247,10 @@ struct Studio {
     fade_bottom: Cell<EdgeFade>,
     /// Pending hide of an edge after the pointer left it (~180 ms), by generation.
     edge_hide_gen: u64,
+    /// Cursor moved recently inside the window (`titleBarVisibility = "cursorMove"`, `#117`).
+    cursor_moved_reveal: bool,
+    /// Pending hide generation for `cursorMove` idle timeout.
+    cursor_hide_gen: u64,
     space: bool,
     /// Letter held for PureRef "Left MB + key" controls (V/Z/S/C/D), copied into `Pointer::held`.
     held_keys: ref_core::gesture::HeldKeys,
@@ -268,6 +287,10 @@ struct Studio {
     /// mount in another window drops them there.
     thumb_window: Option<AnyWindowHandle>,
     avatar_cache: HashMap<String, Option<Arc<gpui_kit::Image>>>,
+    /// The parent window was hidden while per-image overlay child windows are active (`#101`).
+    overlay_parent_hidden: bool,
+    /// Outside-window screen-pixel permission/unavailable notice already shown this session (`#43`).
+    screen_pixel_notice_shown: bool,
     services: services::Services,
     #[cfg(target_os = "macos")]
     last_native_menu: Option<native_menu::MenuSnapshot>,
@@ -392,6 +415,7 @@ fn pointer_button(button: MouseButton) -> Button {
     match button {
         MouseButton::Middle => Button::Middle,
         MouseButton::Right => Button::Right,
+        MouseButton::Navigate(NavigationDirection::Forward) => Button::Aux2,
         MouseButton::Navigate(_) => Button::Aux,
         _ => Button::Left,
     }
@@ -540,6 +564,7 @@ impl Studio {
                             platform::save_window_bounds(&studio.config_root, window);
                         }
                         studio.dispatch_event(Event::Tick, window, cx);
+                        studio.periodic_save(window, cx);
                     }).is_ok()
                 }).unwrap_or(false)
             });
@@ -617,6 +642,7 @@ impl Studio {
             stage_claim: None,
             board_identity: None,
             importing_board: None,
+            pen: pen_touch::PenState::default(),
             last_dispatch_error: None,
             last_dispatch_auth_requested: false,
             canvas: None,
@@ -637,6 +663,8 @@ impl Studio {
             fade_top: Cell::new(EdgeFade::new()),
             fade_bottom: Cell::new(EdgeFade::new()),
             edge_hide_gen: 0,
+            cursor_moved_reveal: false,
+            cursor_hide_gen: 0,
             space: false,
             held_keys: Default::default(),
             canvas_hovered: false,
@@ -663,6 +691,8 @@ impl Studio {
             favicon: Default::default(),
             thumb_window: None,
             avatar_cache: HashMap::new(),
+            overlay_parent_hidden: false,
+            screen_pixel_notice_shown: false,
             services,
             #[cfg(target_os = "macos")]
             last_native_menu: None,
@@ -694,6 +724,7 @@ impl Studio {
                 .or_else(|| ref_core::library::list(&self.core).first().map(|b| b.id.clone()))
                 .map(Event::OpenBoard),
             Source::File(path) => {
+                self.begin_external_pur_open(Some(path.clone()));
                 self.services.import_paths("import".into(), vec![path], vec![], window, cx);
                 None
             }
@@ -742,7 +773,8 @@ impl Studio {
         let hide_buttons = self.hides_window_buttons();
         self.buttons_hidden = hide_buttons;
         platform::set_window_buttons(window, hide_buttons);
-        platform::set_window_corners(window);
+        self.apply_platform_window_settings(window);
+        self.show_platform_notice();
         // Another tab may have changed the window-wide app opacity since this tab last mounted.
         self.core.reload_app_opacity();
         self.apply_window_policy(window);
@@ -762,17 +794,64 @@ impl Studio {
         m.overlay || m.focus || m.slideshow.is_some() || !self.titlebar_revealed()
     }
 
+    pub(crate) fn titlebar_visibility(&self) -> shell::tab_strip::TitleBarVisibility {
+        let raw = self.core.settings().get("titleBarVisibility").and_then(|v| match v {
+            ref_core::settings::Value::Text(s) => Some(s.as_str()),
+            _ => None,
+        });
+        shell::tab_strip::TitleBarVisibility::from_setting(raw)
+    }
+
+    pub(crate) fn move_window_threshold(&self) -> f32 {
+        match self.core.settings().get("moveWindowThreshold") {
+            Some(ref_core::settings::Value::Int(px)) => (*px).clamp(0, 32) as f32,
+            _ => 5.0,
+        }
+    }
+
+    pub(crate) fn double_click_title_maximize(&self) -> bool {
+        self.core.settings().get("doubleClickTitleMaximize")
+            != Some(&ref_core::settings::Value::Bool(false))
+    }
+
+    pub(crate) fn lock_window_maximized(&self) -> bool {
+        self.core.settings().get("lockWindowMaximized")
+            != Some(&ref_core::settings::Value::Bool(false))
+    }
+
+    pub(crate) fn window_border_enabled(&self) -> bool {
+        self.core.settings().get("windowBorder")
+            != Some(&ref_core::settings::Value::Bool(false))
+    }
+
+    pub(crate) fn overlay_per_image_enabled(&self) -> bool {
+        self.core.settings().get("overlayPerImageWindow")
+            != Some(&ref_core::settings::Value::Bool(false))
+    }
+
+    /// Reconcile native window lock with manual `LockWindow` and `lockWindowMaximized` (`#129`).
+    pub(crate) fn sync_window_lock(&self, window: &Window) {
+        let locked = window_host::effective_window_locked(
+            self.core.modes().window_locked,
+            platform::window_is_maximized(window),
+            self.lock_window_maximized(),
+        );
+        platform::set_window_locked(window, locked);
+    }
+
     /// Whether the top chrome (titlebar, tab strip, window buttons, top bar) is shown. Single place
-    /// for the rule so a later overlay-titlebar mode only changes this method.
+    /// for the rule so `titleBarVisibility` (`#117`) and hidden-chrome stay unified.
     pub(crate) fn titlebar_revealed(&self) -> bool {
-        let shown = edge_chrome_shown(
-            &EdgeChrome {
+        let shown = shell::tab_strip::titlebar_shown(
+            self.titlebar_visibility(),
+            shell::tab_strip::TitleBarInputs {
                 hides_chrome: self.core.modes().hides_chrome(),
                 canvas_first: self.core.capabilities().canvas_first,
                 pinned: self.core.chrome_pinned(),
-                edge: self.edge_top,
+                edge_hovered: self.edge_top,
+                cursor_active: self.cursor_moved_reveal,
+                held: self.native_drag_active || self.core.menu_open() || self.core.context_menu_open(),
             },
-            self.native_drag_active || self.core.menu_open() || self.core.context_menu_open(),
         );
         EdgeFade::step(&self.fade_top, shown)
     }
@@ -839,13 +918,53 @@ impl Studio {
             })
             .detach();
         }
+        // `titleBarVisibility = "cursorMove"` (#117): reveal on any cursor motion and hide after idle.
+        if self.titlebar_visibility() == shell::tab_strip::TitleBarVisibility::CursorMove {
+            self.cursor_hide_gen += 1;
+            let generation = self.cursor_hide_gen;
+            if !self.cursor_moved_reveal {
+                self.cursor_moved_reveal = true;
+                let hide_buttons = self.hides_window_buttons();
+                self.buttons_hidden = hide_buttons;
+                platform::set_window_buttons(window, hide_buttons);
+                self.core.set_traffic_lights_shown(!window.is_fullscreen() && !hide_buttons);
+                cx.notify();
+            }
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(CURSOR_MOVE_HIDE_MS)).await;
+                let _ = this.update(cx, |studio, cx| {
+                    if studio.cursor_hide_gen == generation && studio.cursor_moved_reveal {
+                        studio.cursor_moved_reveal = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     fn renderer(&self) -> Option<&Renderer> {
         self.canvas.as_ref().filter(|_| self.canvas_visible).map(|canvas| &canvas.renderer)
     }
 
-    fn apply_window_policy(&self, window: &Window) {
+    /// Apply the per-window platform settings (`#119`, `#130`, `#133`, `#128`) at mount and on change.
+    fn apply_platform_window_settings(&self, window: &Window) {
+        let s = PlatformWindowSettings::from_lookup(|key| self.core.settings().get(key));
+        platform::set_rounded_corners(window, s.rounded_corners);
+        platform::set_maximize_over_taskbar(window, s.maximize_over_taskbar);
+        platform::set_resize_border_width(window, s.resize_border_width);
+        platform::set_focus_on_drop(window, s.focus_on_drop);
+    }
+
+    /// Show a one-time platform notice (Wayland limits) as a normal notice.
+    fn show_platform_notice(&mut self) {
+        if let Some(message) = platform::take_platform_notice() {
+            self.core.push_notice(message, "");
+            self.dirty_view = true;
+        }
+    }
+
+    pub(crate) fn apply_window_policy(&self, window: &Window) {
         let modes = self.core.modes();
         let click_through = modes.effective_click_through();
         let opacity = if modes.overlay {
@@ -863,7 +982,7 @@ impl Studio {
             opacity,
         );
         platform::set_click_through_hotkey_for_window(window, click_through);
-        platform::set_window_locked(window, modes.window_locked);
+        self.sync_window_lock(window);
     }
 
     fn resize_window_to_selection(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
@@ -1168,6 +1287,11 @@ impl Studio {
         platform::set_overlay_interactive_rects(window, Vec::new());
         platform::set_click_through_hotkey_for_window(window, false);
         platform::set_window_locked(window, false);
+        overlay_windows::close_for_tab(self.tab, cx);
+        if std::mem::take(&mut self.overlay_parent_hidden) {
+            platform::restore_from_overlay(window, true);
+            self.apply_window_policy(window);
+        }
         #[cfg(target_os = "macos")]
         {
             self.last_native_menu = None;
@@ -1178,10 +1302,86 @@ impl Studio {
 
     /// Apply the core's canvas settings (texture budget, text mode) to this window's renderer.
     fn sync_renderer_settings(&self, cx: &App) {
+        {
+            use ref_core::settings::Value;
+            let settings = self.core.settings();
+            let mode = match settings.get("performanceMode") { Some(Value::Text(v)) => v.clone(), _ => String::new() };
+            let pct = match settings.get("cpuAllocationPct") { Some(Value::Int(v)) => (*v).clamp(10, 100) as u8, _ => 100 };
+            let profile = matches!(settings.get("useScreenColorProfile"), Some(Value::Bool(true)));
+            Self::apply_perf(&mode, pct, profile);
+        }
         if let Some(renderer) = self.renderer() {
             renderer.set_texture_budget(window_host::visible_texture_budget(self.core.texture_budget_bytes(), cx));
             renderer.set_text_mode(if self.core.sharp_text() { TextMode::Field } else { TextMode::Raster });
         }
+    }
+
+    /// Record the external `.pur` origin queued for an in-flight open/import on this tab.
+    pub(crate) fn begin_external_pur_open(&mut self, path: Option<std::path::PathBuf>) {
+        self.session.begin_external_pur_open(path);
+    }
+
+    /// The external `.pur` periodic save: a due tick dispatches its effects (a save job or a warning).
+    fn periodic_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let mut notify = false;
+        for effect in self.session.periodic_save_tick(unix_ms) {
+            match effect {
+                Effect::SaveExternalPur => {
+                    if let Some(job) = self.session.external_pur_save_job() {
+                        self.services.save_external_pur(job, window, cx);
+                    } else {
+                        self.dispatch_event(
+                            Event::ExternalPurSaved { mark: None, error: Some(String::new()) },
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                Effect::Notice(message) => {
+                    self.core.push_notice(message, "");
+                    notify = true;
+                }
+                _ => {}
+            }
+        }
+        if notify {
+            self.dirty_view = true;
+            cx.notify();
+        }
+    }
+
+    /// `performanceMode`, `cpuAllocationPct` and `useScreenColorProfile`: canvas modes plus the media worker share.
+    fn apply_perf(mode: &str, cpu_pct: u8, screen_profile: bool) {
+        ref_canvas::configure_perf(mode, cpu_pct, screen_profile);
+        media_prep::set_cpu_allocation_pct(cpu_pct);
+    }
+
+    /// `Effect::ExtractMediaFrame`: the renderer's current frame as PNG, answered with `Event::FramePng`.
+    fn extract_media_frame(&mut self, id: String, drag_out: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (tx, rx) = async_channel::bounded::<Result<Vec<u8>, String>>(1);
+        let queued = self.renderer().is_some_and(|renderer| {
+            renderer.extract_media_frame_for(self.session.binding_gen, id.clone(), move |result| {
+                let _ = tx.try_send(result);
+            })
+        });
+        if !queued {
+            self.set_error(ref_core::i18n::tr("Couldn't extract frame.").into_owned(), cx);
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rx.recv().await.unwrap_or_else(|_| Err("Renderer closed".into()));
+            let _ = this.update_in(cx, |studio, window, cx| match result {
+                Ok(bytes) => {
+                    studio.dispatch_event(Event::FramePng { id, bytes, drag_out }, window, cx);
+                }
+                Err(error) => {
+                    log_sink::write(&format!("error: extract frame: {error}"));
+                    studio.set_error(ref_core::i18n::tr("Couldn't extract frame.").into_owned(), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_external_urls(&mut self, urls: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1248,6 +1448,34 @@ impl Studio {
             cx.notify();
             return false;
         }
+        // An external `.pur` scene with unsaved edits saves, discards or asks first (`closeBehavior`).
+        if let Some(effects) = self.session.close_request() {
+            if effects.contains(&Effect::SaveExternalPur) {
+                // Closing: write now and close only once the file is on disk (a failure keeps it open).
+                let (mark, wrote) = match self.session.external_pur_save_job() {
+                    Some(job) => (job.mark.clone(), job.write()),
+                    // The export already reported its error.
+                    None => (None, Err(String::new())),
+                };
+                if let Err(message) = &wrote && !message.is_empty() {
+                    log_sink::write(&format!("error: {message}"));
+                }
+                let saved = wrote.is_ok();
+                // Commit the save result directly in `core` (marking clean or pushing the error toast)
+                // without re-emitting `CloseTab`: our caller already owns the close/replace transition.
+                let state = self.ui_state();
+                let _ = self.core.dispatch(Event::ExternalPurSaved { mark, error: wrote.err() }, &state);
+                if !saved {
+                    self.dirty_view = true;
+                    cx.notify();
+                    return false;
+                }
+            } else if !effects.is_empty() {
+                self.dirty_view = true;
+                cx.notify();
+                return false;
+            }
+        }
         true
     }
 
@@ -1307,7 +1535,12 @@ impl Studio {
                 self.native_drag_active = false;
                 if self.core.dragging_files() { self.dispatch_event(Event::DragFiles(false), window, cx); }
             }
-            platform::NativeDragEvent::Dropped(payload) => self.dispatch_drop(payload, window, cx),
+            platform::NativeDragEvent::Dropped(payload) => {
+                if platform::focus_on_drop(window) {
+                    platform::focus_window(window);
+                }
+                self.dispatch_drop(payload, window, cx);
+            }
         }
     }
 
@@ -1625,6 +1858,8 @@ impl Studio {
     fn sync_theme(&self, cx: &mut Context<Self>) {
         let light = self.core.is_light_theme();
         let prev_light = LIGHT_THEME.swap(light, std::sync::atomic::Ordering::Relaxed);
+        let glass = ref_core::theme::current_preset(&self.core) == ref_core::action::ThemePreset::Glass;
+        GLASS_PRESET.store(glass, std::sync::atomic::Ordering::Relaxed);
         let palette = self.core.accent_palette();
         let prev_accent = ACTIVE_ACCENT_RGB.swap(palette.dark.base, std::sync::atomic::Ordering::Relaxed);
         if prev_accent != palette.dark.base {
@@ -1808,7 +2043,7 @@ impl Studio {
             ctrl: e.modifiers.control,
             clicks: e.click_count as u32,
             space: self.space, held: self.held_keys.get(),
-            pressure: None,
+            pressure: pen_touch::current().map(|s| s.pressure.into()),
         }
     }
     fn pointer_from_move(&self, e: &MouseMoveEvent) -> Pointer {
@@ -1821,7 +2056,7 @@ impl Studio {
             ctrl: e.modifiers.control,
             clicks: 0,
             space: self.space, held: self.held_keys.get(),
-            pressure: None,
+            pressure: pen_touch::current().map(|s| s.pressure.into()),
         }
     }
     fn pointer_from_up(&self, e: &MouseUpEvent) -> Pointer {
@@ -1834,7 +2069,7 @@ impl Studio {
             ctrl: e.modifiers.control,
             clicks: e.click_count as u32,
             space: self.space, held: self.held_keys.get(),
-            pressure: None,
+            pressure: pen_touch::current().map(|s| s.pressure.into()),
         }
     }
 
@@ -1981,6 +2216,11 @@ impl Studio {
         } else {
             self.shell_ui.right_down = None;
         }
+        if let Some(sample) = pen_touch::current()
+            && let Some(action) = self.pen.eraser_action(sample)
+        {
+            self.dispatch_event(Event::Run(action), window, cx);
+        }
         let pointer = self.pointer_from_down(e);
         self.pointer_at = Some(pointer.at);
         let locked = self.core.modes().window_locked;
@@ -2065,10 +2305,15 @@ impl Studio {
             return;
         }
         // PureRef right-drag moves the window when windowed/unlocked, pans when maximized, and
-        // stays still when locked; a click under 4 px still opens the context menu on release.
+        // stays still when locked; clicks below `moveWindowThreshold` open the context menu on release.
+        let move_threshold = self.move_window_threshold();
         if e.pressed_button == Some(MouseButton::Right)
             && let Some(start) = self.shell_ui.right_down
-            && (f32::from(e.position.x) - start[0]).hypot(f32::from(e.position.y) - start[1]) >= 4.
+            && shell::tab_strip::exceeded_move_threshold(
+                start,
+                [f32::from(e.position.x), f32::from(e.position.y)],
+                move_threshold,
+            )
         {
             let drag_moves = self.core.drag_moves_window(
                 Button::Right, e.modifiers.shift, e.modifiers.alt, e.modifiers.control, e.modifiers.platform,
@@ -2144,10 +2389,11 @@ impl Studio {
             }
             return;
         }
+        let move_threshold = self.move_window_threshold();
         let right_click = if e.button == MouseButton::Right {
             self.shell_ui.right_down.take().and_then(|start| {
                 let pos = [f32::from(e.position.x), f32::from(e.position.y)];
-                ((pos[0] - start[0]).hypot(pos[1] - start[1]) < 4.).then_some(pos)
+                (!shell::tab_strip::exceeded_move_threshold(start, pos, move_threshold)).then_some(pos)
             })
         } else {
             None
@@ -2817,7 +3063,14 @@ impl Studio {
         let board_was_visible = self.core.board_visible();
         let waiting_before = self.core.waiting_for_access();
         let budget_before = self.core.texture_budget_bytes();
-        let appearance_before = (self.core.is_light_theme(), self.core.accent_palette());
+        let appearance_before = (
+            self.core.is_light_theme(),
+            self.core.accent_palette(),
+            ref_core::theme::current_preset(&self.core),
+        );
+        let app_opacity_before = ref_core::theme::app_opacity(&self.core);
+        let was_overlay = self.core.modes().overlay;
+        let selected_before: Vec<String> = self.core.selection().to_vec();
         let editing_table_before = self.core.editing_table().map(str::to_owned);
         let lan_open_before = self.core.panel(ref_core::ui::Panel::Lan).is_some();
         let was_import_finish_err = matches!(&event, Event::ImportFinish { result: Err(_), .. });
@@ -2834,6 +3087,10 @@ impl Studio {
         if matches!(event, Event::ImportFinish { .. }) {
             self.importing_board = None;
         }
+        let activate_on_open_intent = should_activate_on_open_intent(
+            matches!(&event, Event::Drop(payload) if !payload.from_paste),
+            platform::focus_on_drop(window),
+        );
         let effects = self.core.dispatch(event, &state);
         DesktopWorkspace::catalog_changed(self.tab, cx);
         if let Some(auth) = shared_auth {
@@ -2857,6 +3114,7 @@ impl Studio {
         // Reject a duplicate board before running net effects or rebinding so a second tab can
         // never claim sync ownership or paint pixels for a board already live elsewhere.
         if effects.iter().any(|e| matches!(e, Effect::BoardChanged)) && !self.record_board_identity(cx) {
+            self.session.cancel_external_pur_open();
             if presented {
                 self.finish_edit(window, cx);
                 self.clear_board_thumbnails(window, cx);
@@ -2894,7 +3152,10 @@ impl Studio {
         let mut pending_list_app_windows = false;
         let mut pending_media = Vec::new();
         let mut pending_open_intents: Vec<ref_core::OpenIntent> = Vec::new();
+        let mut pending_log: Option<String> = None;
+        let mut pending_events: Vec<Event> = Vec::new();
         let mut cancelled_import = false;
+        log_sink::record_effects(&effects);
         let mut need_all = self.mode_key() != mode_before;
         for effect in effects {
             match effect {
@@ -2905,7 +3166,13 @@ impl Studio {
                 }
                 Effect::Perform(Action::Maximize) => {
                     if presented {
+                        // `lockWindowMaximized` must not block un-maximizing via Action::Maximize;
+                        // only an explicit `Action::LockWindow` blocks maximize/restore.
+                        if !self.core.modes().window_locked && platform::window_locked(window) {
+                            platform::set_window_locked(window, false);
+                        }
                         platform::toggle_maximize_window(window, cx);
+                        self.sync_window_lock(window);
                     }
                 }
                 Effect::Perform(Action::Minimize) => {
@@ -2915,7 +3182,7 @@ impl Studio {
                 }
                 Effect::Perform(Action::LockWindow) => {
                     if presented {
-                        platform::set_window_locked(window, self.core.modes().window_locked);
+                        self.sync_window_lock(window);
                     }
                     need_view = true;
                 }
@@ -2934,15 +3201,48 @@ impl Studio {
                         need_view = true;
                     }
                 }
+                Effect::Perform(Action::CloseTab) => {
+                    if self.tabs_enabled() {
+                        window_host::dispatch_tab_action(self.tab, Action::CloseTab, cx);
+                    } else {
+                        window.remove_window();
+                    }
+                }
                 Effect::Perform(_) => {}
                 Effect::PickPixel { asset, uv } => pending_pixel = self.sample_asset_pixel(&asset, uv),
                 Effect::Window { level, transparent, click_through, opacity } => {
                     if presented {
+                        let mut hide_parent_after_flags = false;
+                        let mut focus_child_after_flags = false;
                         if !transparent {
                             window_host::remember_app_opacity(opacity);
+                            if ref_core::theme::app_opacity(&self.core) != app_opacity_before {
+                                let tab = self.tab;
+                                cx.defer(move |cx| window_host::broadcast_app_opacity(tab, opacity, cx));
+                            }
+                        } else if overlay_windows::has_session(self.tab) {
+                            overlay_windows::update_session_flags(self.tab, level, click_through, opacity, cx);
+                            let policy = overlay_windows::overlay_focus_policy(
+                                click_through,
+                                platform::has_global_click_through_hotkey(),
+                            );
+                            if !policy.hide_parent && std::mem::take(&mut self.overlay_parent_hidden) {
+                                platform::restore_from_overlay(window, true);
+                                self.focus.focus(window, cx);
+                            } else if policy.hide_parent && !self.overlay_parent_hidden {
+                                hide_parent_after_flags = true;
+                                focus_child_after_flags = policy.focus_first_child;
+                            }
                         }
                         platform::set_window_flags(window, level, transparent, click_through, opacity);
                         platform::set_click_through_hotkey_for_window(window, click_through);
+                        if hide_parent_after_flags {
+                            self.overlay_parent_hidden = platform::hide_for_overlay(window);
+                            if focus_child_after_flags {
+                                overlay_windows::focus_first_child(self.tab, cx);
+                            }
+                        }
+                        self.show_platform_notice();
                     }
                     need_all = true;
                 }
@@ -3020,8 +3320,12 @@ impl Studio {
                 }
                 Effect::View | Effect::Selection => need_view = true,
                 Effect::SettingsChanged => {
-                    // Theme/accent and canvas settings change per mutation, not per rendered frame.
-                    if appearance_before != (self.core.is_light_theme(), self.core.accent_palette()) {
+                    // Theme/accent/Glass and canvas settings change per mutation, not per rendered frame.
+                    if appearance_before != (
+                        self.core.is_light_theme(),
+                        self.core.accent_palette(),
+                        ref_core::theme::current_preset(&self.core),
+                    ) {
                         self.sync_theme(cx);
                     }
                     let budget = self.core.texture_budget_bytes();
@@ -3032,6 +3336,18 @@ impl Studio {
                     // `appOpacity` (settings page, presets, `settings.json` reload) is window-wide.
                     if presented {
                         self.apply_window_policy(window);
+                        self.apply_platform_window_settings(window);
+                        self.show_platform_notice();
+                        let hide_buttons = self.hides_window_buttons();
+                        self.buttons_hidden = hide_buttons;
+                        platform::set_window_buttons(window, hide_buttons);
+                        self.core.set_traffic_lights_shown(!window.is_fullscreen() && !hide_buttons);
+                        let app_opacity_now = ref_core::theme::app_opacity(&self.core);
+                        if app_opacity_now != app_opacity_before {
+                            let tab = self.tab;
+                            let alpha = app_opacity_now as f64 / 100.;
+                            cx.defer(move |cx| window_host::broadcast_app_opacity(tab, alpha, cx));
+                        }
                     }
                     need_view = true;
                 }
@@ -3076,6 +3392,8 @@ impl Studio {
                     if self.tabs_enabled() {
                         pending_open_intents.push(intent);
                     } else {
+                        let origin = open_routing::resolve_origin_path(&intent.source, None);
+                        self.begin_external_pur_open(origin);
                         let _ = self.dispatch_event(Event::ExecuteOpen(intent.source), window, cx);
                     }
                 }
@@ -3092,11 +3410,55 @@ impl Studio {
                     self.services.run_auth(out);
                 }
                 Effect::FetchAvatar { url } => self.services.fetch_avatar(url),
+                // v2 parity effects: stubs until their desktop task lands (docs/plans/2026-12-02-v2.md §4).
+                Effect::SyncGlobalHotkeys(bindings) => global_hotkeys::sync(bindings),
+                Effect::SyncOverlayWindows(windows) => {
+                    let lib = self.library_root();
+                    let board_id = self.core.board_id().map(str::to_owned);
+                    overlay_windows::sync(windows, &lib, board_id.as_deref(), cx);
+                }
+                Effect::ReadLog => {
+                    if let Some(text) = log_sink::read() {
+                        pending_log = Some(text);
+                    }
+                }
+                Effect::SaveExternalPur => {
+                    if let Some(job) = self.session.external_pur_save_job() {
+                        self.services.save_external_pur(job, window, cx);
+                    } else {
+                        // Always reply when no save job is started (export error or no external `.pur` path)
+                        // so `core` never stays stuck in a pending save state.
+                        pending_events.push(Event::ExternalPurSaved { mark: None, error: Some(String::new()) });
+                    }
+                }
+                Effect::OpenLocalPath(path) => self.services.open_local_path(&path, cx),
+                Effect::ExtractMediaFrame { id, drag_out } => self.extract_media_frame(id, drag_out, window, cx),
+                Effect::ConfigurePerf { mode, cpu_pct, screen_profile } => Self::apply_perf(&mode, cpu_pct, screen_profile),
+                Effect::CopyFiles(files) => self.services.copy_files(&files, cx),
+                Effect::SampleScreenPixel(at) => match screen_pixel_outcome(platform::sample_screen_pixel_for_window(window, at)) {
+                    Ok(rgba) => pending_events.push(Event::ScreenPixel(rgba)),
+                    Err(message) => {
+                        if should_emit_screen_pixel_notice(&mut self.screen_pixel_notice_shown) {
+                            self.core.push_notice(message, "");
+                            need_view = true;
+                        }
+                    }
+                },
+                Effect::SyncPurAssoc { file_assoc, thumbnails } => {
+                    if let Some((assoc, thumbs)) = pur_assoc_request(cfg!(windows), file_assoc, thumbnails)
+                        && let Err(error) = platform::sync_pur_assoc(assoc, thumbs)
+                    {
+                        crate::log_sink::write(&format!("error: pur association: {error}"));
+                        self.core.push_error(error, "");
+                        need_view = true;
+                    }
+                }
             }
         }
         let permission_changed = board_was_visible != self.core.board_visible();
         if board_changed {
             self.importing_board = None;
+            self.session.commit_board_change_external_pur();
             self.on_board_changed(window, cx);
             if let Some(path) = self.dump.as_ref()
                 && let Some(board) = self.core.board()
@@ -3104,17 +3466,22 @@ impl Studio {
                 let items: Vec<_> = board.items().into_iter().cloned().collect();
                 board::dump(path, &items);
             }
-        } else if (was_import_finish_err || cancelled_import || was_auth_terminal)
-            && self.core.board_id().is_none()
-            && !self.core.waiting_for_access()
-            && !self.last_dispatch_auth_requested
-        {
-            // Release any placeholder `TabSlot::Live` back to `TabSlot::Home` when an async import
-            // cancels/errors or a pending link auth terminates without opening a board.
-            let _ = self.record_board_identity(cx);
-        } else if presented && permission_changed {
-            self.rebind_canvas(window);
-            self.sync_window_title(window);
+        } else {
+            if was_import_finish_err || cancelled_import {
+                self.session.cancel_external_pur_open();
+            }
+            if (was_import_finish_err || cancelled_import || was_auth_terminal)
+                && self.core.board_id().is_none()
+                && !self.core.waiting_for_access()
+                && !self.last_dispatch_auth_requested
+            {
+                // Release any placeholder `TabSlot::Live` back to `TabSlot::Home` when an async import
+                // cancels/errors or a pending link auth terminates without opening a board.
+                let _ = self.record_board_identity(cx);
+            } else if presented && permission_changed {
+                self.rebind_canvas(window);
+                self.sync_window_title(window);
+            }
         }
         open_routing::note_grant_transition(
             self.tab,
@@ -3126,7 +3493,15 @@ impl Studio {
         );
         if !pending_open_intents.is_empty() {
             let tab = self.tab;
-            cx.defer(move |cx| open_routing::route_open_intents(tab, pending_open_intents, cx));
+            cx.defer(move |cx| {
+                open_routing::route_open_intents_with_focus(tab, pending_open_intents, activate_on_open_intent, cx);
+            });
+        }
+        if let Some(text) = pending_log {
+            let _ = self.dispatch_event(Event::LogContent(text), window, cx);
+        }
+        for event in pending_events {
+            let _ = self.dispatch_event(event, window, cx);
         }
         for (id, media) in pending_media {
             if let Some(canvas) = self.canvas.clone().filter(|_| self.canvas_visible) {
@@ -3189,6 +3564,101 @@ impl Studio {
         if pending_list_app_windows {
             let windows = platform::list_app_windows();
             self.dispatch_event(Event::AppWindows(windows), window, cx);
+        }
+        // Per-image overlay child windows (`#101`): open on enter (1..=32 selected media items),
+        // fall back to single-board overlay above 32 with a notice, commit one undo step on exit.
+        let now_overlay = self.core.modes().overlay;
+        if !was_overlay && now_overlay && presented {
+            let origin = platform::content_screen_origin(window).unwrap_or([0.0, 0.0]);
+            let plan = match self.core.board() {
+                Some(board) => {
+                    let items = board.items();
+                    overlay_windows::plan_overlay_windows(
+                        self.overlay_per_image_enabled(),
+                        &items,
+                        &selected_before,
+                        self.core.camera(),
+                        origin,
+                        self.core.modes().opacity,
+                    )
+                }
+                None => overlay_windows::OverlayPlan::SingleBoard { capped_count: None },
+            };
+            match plan {
+                overlay_windows::OverlayPlan::SingleBoard { capped_count: Some(count) } => {
+                    self.core.push_notice(
+                        ref_core::i18n::tr("Overlay mode"),
+                        ref_core::i18n::trf(
+                            "Selected {count} images (limit {limit}) — using single-window overlay.",
+                            &[
+                                ("count", &count.to_string()),
+                                ("limit", &overlay_windows::MAX_OVERLAY_ITEM_WINDOWS.to_string()),
+                            ],
+                        ),
+                    );
+                    need_view = true;
+                }
+                overlay_windows::OverlayPlan::SingleBoard { capped_count: None } => {}
+                overlay_windows::OverlayPlan::PerItem(specs) => {
+                    let lib = self.library_root();
+                    let board_id = self.core.board_id().map(str::to_owned);
+                    let modes = self.core.modes();
+                    let click_through = modes.effective_click_through();
+                    let policy = overlay_windows::overlay_focus_policy(
+                        click_through,
+                        platform::has_global_click_through_hotkey(),
+                    );
+                    overlay_windows::open_session(
+                        self.tab,
+                        specs,
+                        self.core.camera(),
+                        &lib,
+                        board_id.as_deref(),
+                        modes.effective_level(),
+                        click_through,
+                        policy.focus_first_child,
+                        cx,
+                    );
+                    if overlay_windows::has_session(self.tab) {
+                        if policy.hide_parent {
+                            self.overlay_parent_hidden = platform::hide_for_overlay(window);
+                        }
+                        if policy.focus_first_child {
+                            overlay_windows::focus_first_child(self.tab, cx);
+                        }
+                    }
+                }
+            }
+        } else if was_overlay && !now_overlay {
+            let commits = overlay_windows::close_and_collect_edits(self.tab, cx);
+            if std::mem::take(&mut self.overlay_parent_hidden) {
+                platform::restore_from_overlay(window, true);
+                if presented {
+                    // Re-apply window level/flags after remapping so X11 _NET_WM_STATE is restored.
+                    self.apply_window_policy(window);
+                }
+                self.focus.focus(window, cx);
+            }
+            if !commits.is_empty() {
+                let commit_effects = overlay_windows::commit_edits(&mut self.core, &commits);
+                log_sink::record_effects(&commit_effects);
+                for effect in commit_effects {
+                    match effect {
+                        Effect::Net(out) => self.services.run_net(out),
+                        Effect::Error(msg) => {
+                            self.last_dispatch_error = Some(msg);
+                        }
+                        Effect::Items { .. } => {
+                            self.scene.forget_extent();
+                        }
+                        _ => {}
+                    }
+                }
+                self.send_edits(cx);
+                title_changed = true;
+                need_all = true;
+                need_view = true;
+            }
         }
         self.refresh_favicon(window, cx);
         if presented && !board_changed && (title_changed || need_view && !view_only) {
@@ -3340,7 +3810,7 @@ impl Drop for Studio {
 static NAV_GAP: Mutex<Option<Instant>> = Mutex::new(None);
 static RENDER_GAP: Mutex<Option<Instant>> = Mutex::new(None);
 
-const MODAL_PANELS: [ref_core::ui::Panel; 11] = [
+const MODAL_PANELS: [ref_core::ui::Panel; 17] = [
     ref_core::ui::Panel::Settings,
     ref_core::ui::Panel::Shortcuts,
     ref_core::ui::Panel::About,
@@ -3351,6 +3821,12 @@ const MODAL_PANELS: [ref_core::ui::Panel; 11] = [
     ref_core::ui::Panel::ImportProgress,
     ref_core::ui::Panel::ImportChoice,
     ref_core::ui::Panel::Palette,
+    ref_core::ui::Panel::ManageImages,
+    ref_core::ui::Panel::ExportImages,
+    ref_core::ui::Panel::ExportScene,
+    ref_core::ui::Panel::HelpOverlay,
+    ref_core::ui::Panel::LogViewer,
+    ref_core::ui::Panel::UnsavedPrompt,
     ref_core::ui::Panel::Library,
 ];
 
@@ -3368,6 +3844,105 @@ fn canvas_bounds(window: &Window) -> CanvasBounds {
 const EDGE_TRIGGER: f32 = 14.;
 /// Delay before revealed chrome hides after the pointer leaves it.
 const EDGE_LEAVE_MS: u64 = 180;
+/// Idle delay before the titlebar hides under `titleBarVisibility = "cursorMove"` (`#117`).
+const CURSOR_MOVE_HIDE_MS: u64 = 1500;
+
+/// Per-window platform settings read from the core settings (`#119`, `#130`, `#133`, `#128`).
+#[derive(Debug, PartialEq, Eq)]
+struct PlatformWindowSettings {
+    rounded_corners: bool,
+    maximize_over_taskbar: bool,
+    resize_border_width: u32,
+    focus_on_drop: bool,
+}
+
+impl PlatformWindowSettings {
+    fn from_lookup<'a>(get: impl Fn(&str) -> Option<&'a ref_core::settings::Value>) -> Self {
+        use ref_core::settings::Value;
+        let flag = |key: &str, default: bool| match get(key) {
+            Some(Value::Bool(v)) => *v,
+            _ => default,
+        };
+        let width = match get("resizeBorderWidth") {
+            Some(Value::Int(v)) => (*v).clamp(0, i64::from(u32::MAX)) as u32,
+            _ => 10,
+        };
+        Self {
+            rounded_corners: flag("roundedWindowCorners", true),
+            maximize_over_taskbar: flag("maximizeOverTaskbar", false),
+            resize_border_width: platform::clamp_resize_border_width(width),
+            focus_on_drop: flag("focusOnDrop", true),
+        }
+    }
+}
+
+/// Map a screen sample to the core event payload, or a user notice when it cannot be read.
+fn screen_pixel_outcome(sample: platform::ScreenPixelSample) -> Result<[u8; 4], String> {
+    match sample {
+        platform::ScreenPixelSample::Color(rgba) => Ok(rgba),
+        platform::ScreenPixelSample::PermissionDenied(why) => Err(why),
+        platform::ScreenPixelSample::Unavailable => {
+            Err(ref_core::i18n::tr("Could not read the colour at that point.").into_owned())
+        }
+    }
+}
+
+/// Gate outside-window screen-pixel permission/unavailable notices to fire at most once per session (`#43`).
+fn should_emit_screen_pixel_notice(shown: &mut bool) -> bool {
+    if *shown {
+        false
+    } else {
+        *shown = true;
+        true
+    }
+}
+
+/// Whether an `Effect::OpenIntent` may activate its window (`focusOnDrop = false` suppresses activation
+/// only for external drops, not pastes or normal file opens, `#128`).
+const fn should_activate_on_open_intent(from_external_drop: bool, focus_on_drop: bool) -> bool {
+    !from_external_drop || focus_on_drop
+}
+
+/// The `.pur` association request to run: Windows only, and nothing is registered unless a flag is on
+/// (`associatePurFiles` defaults to off).
+const fn pur_assoc_request(windows: bool, file_assoc: bool, thumbnails: bool) -> Option<(bool, bool)> {
+    if windows { Some((file_assoc, thumbnails)) } else { None }
+}
+
+/// Whether the 1 px window border should be painted (`windowBorder`, `#118`).
+const fn show_window_border(
+    canvas_first: bool,
+    setting_enabled: bool,
+    fullscreen: bool,
+    maximized: bool,
+    overlay: bool,
+    click_through: bool,
+) -> bool {
+    canvas_first && setting_enabled && !fullscreen && !maximized && !overlay && !click_through
+}
+
+/// Subtle translucent surface tint painted when the Glass preset (`#121`) is active.
+fn glass_surface_tint(light: bool) -> Rgba {
+    if light { rgba(0xeaf2ff16) } else { rgba(0x9ec5ff10) }
+}
+
+/// Whether the user is holding `Ctrl` at process launch (`autoOpenLastScene` bypass, `#108`).
+fn launch_ctrl_held() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        objc2_app_kit::NSEvent::modifierFlags_class()
+            .contains(objc2_app_kit::NSEventModifierFlags::Control)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // VK_CONTROL = 0x11; high bit set indicates the key is down.
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x11) < 0 }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
 
 /// Inputs of the edge-reveal rule for one window edge.
 struct EdgeChrome {
@@ -3478,6 +4053,7 @@ impl Render for Studio {
         let strip_now = self.session.strip_visible();
         if size != self.size || dpr != self.dpr || strip_now != self.strip_viewport_active {
             (self.size, self.dpr, self.strip_viewport_active) = (size, dpr, strip_now);
+            self.sync_window_lock(window);
             platform::sync_canvas_bounds(window);
             platform::log_window_dpi(window, "viewport");
             if let Some(renderer) = self.renderer() { renderer.bounds(bounds); }
@@ -3597,6 +4173,9 @@ impl Render for Studio {
                     }
                     let dropped = paths.paths().to_vec();
                     if !dropped.is_empty() {
+                        if platform::focus_on_drop(window) {
+                            platform::focus_window(window);
+                        }
                         // One payload for the whole batch: one preparation pass, one shared scale, one
                         // undo step, and read errors travel with it.
                         this.drop_paths(dropped, window, cx);
@@ -3904,15 +4483,24 @@ impl Render for Studio {
             platform::render_window_controls(window, hide_buttons)
         };
         let item_drag_overlay = item_drag::render_overlay(self, cx);
-        // 1 px low-contrast window border inside the OS corners; absent when maximized, fullscreen,
-        // overlay or click-through (no frame to draw), flat inside.
-        let window_border = (self.core.capabilities().canvas_first
-            && !window.is_fullscreen()
-            && !platform::window_is_maximized(window)
-            && !self.core.modes().overlay
-            && !self.core.modes().effective_click_through())
+        let glass_active = is_glass_preset() && !self.core.modes().overlay;
+        // Subtle Glass preset surface tint (`#121`) over the translucent window.
+        let glass_tint = glass_active.then(|| {
+            div().absolute().inset_0().bg(glass_surface_tint(is_light_theme())).into_any_element()
+        });
+        // 1 px low-contrast window border inside the OS corners; gated by `windowBorder` (#118)
+        // and absent when maximized, fullscreen, overlay or click-through.
+        let window_border = show_window_border(
+            self.core.capabilities().canvas_first,
+            self.window_border_enabled(),
+            window.is_fullscreen(),
+            platform::window_is_maximized(window),
+            self.core.modes().overlay,
+            self.core.modes().effective_click_through(),
+        )
         .then(|| {
-            div().absolute().inset_0().border_1().border_color(col(theme::LINE_STRONG)).into_any_element()
+            let border_color = if glass_active { rgba(0x9ec5ff38) } else { col(theme::LINE_STRONG) };
+            div().absolute().inset_0().border_1().border_color(border_color).into_any_element()
         });
         let _ = self.sync_cursor(window);
         let cursor = shell::canvas_cursor(self.canvas_cursor);
@@ -4051,6 +4639,7 @@ impl Render for Studio {
                     .inset_0()
                     .size_full()
                 }))
+            .children(glass_tint)
             .children(canvas_overlays)
             .children(editor)
             .children(shell)
@@ -4145,7 +4734,29 @@ fn main() {
     ref_canvas::timing::start();
     ref_canvas::timing::frame::start();
     platform::init_process();
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let all_args: Vec<String> = std::env::args().skip(1).collect();
+    let ctrl_bypass = launch_ctrl_held();
+    log_sink::init(&store::FileStore::default_root());
+    match cli_batch::classify_args(&all_args) {
+        cli_batch::CliOutcome::RunBatch(batch) => {
+            std::process::exit(cli_batch::run(&batch));
+        }
+        cli_batch::CliOutcome::Error(message) => {
+            eprintln!("miref: {message}");
+            log_sink::write(&format!("cli: {message}"));
+            std::process::exit(1);
+        }
+        cli_batch::CliOutcome::Gui => {}
+    }
+    if let Some(file) = cli_batch::settings_arg(&all_args) {
+        if let Err(err) = portable_ini::ensure_settings_file(&file) {
+            log_sink::write(&format!("error: settings file {}: {err}", file.display()));
+        }
+        store::set_settings_file(file);
+    } else if let Some(file) = portable_ini::portable_file() {
+        store::set_settings_file(file);
+    }
+    let raw_args = cli_batch::strip_args(&all_args);
     let first = raw_args.first().cloned();
     let second = raw_args.get(1).cloned();
     // Colour-managed like PureRef: the canvas converts sRGB file colours to the Display P3 layer. Raw values made
@@ -4204,6 +4815,9 @@ fn main() {
         gpui_kit::init(cx);
         ref_canvas::set_memory_release(|| unsafe { mi_collect(false) });
         DesktopWorkspace::init(cx);
+        if !non_interactive_run {
+            window_host::start_input_devices(cx);
+        }
         open_routing::init(live_stats, cx);
         item_drag::init(cx);
         // Studio UI fonts (Plus Jakarta Sans variable + IBM Plex Mono) plus Open Sans for inline canvas text editing.
@@ -4271,7 +4885,7 @@ fn main() {
             while let Ok(batch) = open_urls_rx.try_recv() {
                 cold_urls.extend(batch);
             }
-            open_routing::startup_restore_or_open(cli_targets, cold_urls, live_stats, cx);
+            open_routing::startup_restore_or_open(cli_targets, cold_urls, live_stats, ctrl_bypass, cx);
         }
         DesktopWorkspace::finish_startup(cx);
         if !non_interactive_run {
@@ -4348,6 +4962,70 @@ mod tests {
         // Focus / overlay / slideshow suppress it even when pinned or hovered.
         assert!(!edge_chrome_shown(&c(true, true, true, true), true));
         assert!(!edge_chrome_shown(&c(true, false, false, false), false));
+    }
+
+    #[std::prelude::v1::test]
+    fn platform_window_settings_defaults_and_overrides() {
+        use ref_core::settings::Value;
+        let none = PlatformWindowSettings::from_lookup(|_| None);
+        assert_eq!(
+            none,
+            PlatformWindowSettings {
+                rounded_corners: true,
+                maximize_over_taskbar: false,
+                resize_border_width: 10,
+                focus_on_drop: true,
+            }
+        );
+        let map = std::collections::HashMap::from([
+            ("roundedWindowCorners", Value::Bool(false)),
+            ("maximizeOverTaskbar", Value::Bool(true)),
+            ("resizeBorderWidth", Value::Int(16)),
+            ("focusOnDrop", Value::Bool(false)),
+        ]);
+        let set = PlatformWindowSettings::from_lookup(|k| map.get(k));
+        assert!(!set.rounded_corners && set.maximize_over_taskbar && !set.focus_on_drop);
+        assert_eq!(set.resize_border_width, platform::clamp_resize_border_width(16));
+    }
+
+    #[std::prelude::v1::test]
+    fn screen_pixel_sample_maps_to_event_or_notice() {
+        use platform::ScreenPixelSample as S;
+        assert_eq!(screen_pixel_outcome(S::Color([1, 2, 3, 255])), Ok([1, 2, 3, 255]));
+        assert_eq!(screen_pixel_outcome(S::PermissionDenied("no access".into())), Err("no access".into()));
+        assert!(screen_pixel_outcome(S::Unavailable).is_err());
+
+        // Permission / unavailable notice must fire at most once per session (never spam at 60–120 Hz).
+        let mut shown = false;
+        assert!(should_emit_screen_pixel_notice(&mut shown));
+        assert!(!should_emit_screen_pixel_notice(&mut shown));
+        assert!(!should_emit_screen_pixel_notice(&mut shown));
+    }
+
+    #[std::prelude::v1::test]
+    fn focus_on_drop_gating_respects_setting_only_for_external_drops() {
+        assert!(should_activate_on_open_intent(true, true), "focusOnDrop=true focuses on drop");
+        assert!(!should_activate_on_open_intent(true, false), "focusOnDrop=false suppresses focus on drop");
+        assert!(should_activate_on_open_intent(false, false), "non-drop opens still activate");
+        assert!(should_activate_on_open_intent(false, true));
+    }
+
+    #[std::prelude::v1::test]
+    fn pur_assoc_runs_on_windows_only_and_passes_flags_through() {
+        assert_eq!(pur_assoc_request(true, false, false), Some((false, false)), "off registers nothing, only cleans up");
+        assert_eq!(pur_assoc_request(true, true, false), Some((true, false)));
+        assert_eq!(pur_assoc_request(false, true, true), None);
+    }
+
+    #[std::prelude::v1::test]
+    fn window_border_respects_setting_and_window_modes() {
+        assert!(show_window_border(true, true, false, false, false, false));
+        assert!(!show_window_border(true, false, false, false, false, false), "windowBorder=false hides border");
+        assert!(!show_window_border(false, true, false, false, false, false));
+        assert!(!show_window_border(true, true, true, false, false, false));
+        assert!(!show_window_border(true, true, false, true, false, false));
+        assert!(!show_window_border(true, true, false, false, true, false));
+        assert!(!show_window_border(true, true, false, false, false, true));
     }
 
     #[std::prelude::v1::test]

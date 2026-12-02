@@ -154,6 +154,7 @@ pub fn action_for_id(id: &str) -> Option<Action> {
         "menu:images:manage" => Action::ManageImages,
         "menu:images:relink" => Action::RelinkMissingImages,
         "menu:edit:copy-image" => Action::CopyAsImage,
+        "menu:edit:copy-file" => Action::CopyAsFile,
         "menu:edit:note" => Action::NewText,
         "menu:mode:transparent" => Action::TransparentToMouse,
         "menu:canvas:pack-optimize" => Action::PackAllAndOptimize,
@@ -168,6 +169,9 @@ pub fn action_for_id(id: &str) -> Option<Action> {
         "menu:export:selection" => Action::ExportSelection,
         "menu:export:folder" => Action::ExportBoardFolder,
         "menu:export:media" => Action::ExportMedia,
+        "menu:export:images" => Action::ExportImagesDialog,
+        "menu:export:scene" => Action::ExportSceneDialog,
+        "menu:export:pur-legacy" => Action::ExportPurLegacy,
 
         "menu:edit:undo" => Action::Undo,
         "menu:edit:redo" => Action::Redo,
@@ -201,8 +205,11 @@ pub fn action_for_id(id: &str) -> Option<Action> {
         "menu:obj:edit" => Action::EditText,
         "menu:obj:group" => Action::Group,
         "menu:obj:ungroup" => Action::Ungroup,
+        "menu:obj:parent" => Action::ParentItems,
         "menu:obj:detach-ink" => Action::DetachInk,
         "menu:obj:lock" => Action::ToggleLock,
+        "menu:obj:rename" => Action::RenameSelection,
+        "menu:obj:group-lock" => Action::ToggleGroupLock,
         "menu:obj:front" => Action::BringToFront,
         "menu:obj:forward" => Action::BringForward,
         "menu:obj:backward" => Action::SendBackward,
@@ -283,6 +290,8 @@ pub fn action_for_id(id: &str) -> Option<Action> {
         "menu:view:optimize" => Action::ReleaseImageCache,
 
         "menu:help:shortcuts" => Action::OpenShortcuts,
+        "menu:help:overlay" => Action::OpenHelpOverlay,
+        "menu:help:log" => Action::OpenLogViewer,
         "menu:help:updates" => Action::CheckUpdates,
         "menu:help:about" => Action::OpenAbout,
         _ => return None,
@@ -775,6 +784,16 @@ fn object_items(core: &Core, state: &action::State, active_sub: Option<&str>) ->
         item("menu:obj:ungroup", &tr("Ungroup"), None, sc(core, Action::Ungroup).as_deref(), false, no_ungroup, false),
         item("menu:obj:detach-ink", &tr("Detach from image"), None, sc(core, Action::DetachInk).as_deref(), false, no_detach, false),
         item("menu:obj:lock", &lock_label, None, sc(core, Action::ToggleLock).as_deref(), false, empty, false),
+        item("menu:obj:rename", &tr("Rename…"), None, sc(core, Action::RenameSelection).as_deref(), false, empty, false),
+        item(
+            "menu:obj:group-lock",
+            &if state.group_locked == Some(true) { tr("Unlock group") } else { tr("Lock group") },
+            None,
+            sc(core, Action::ToggleGroupLock).as_deref(),
+            false,
+            empty || state.group_locked.is_none(),
+            false,
+        ),
         Node::leaf("menu:obj:sep-2", Widget::Divider),
         sub_item("menu:sub:object:arrange", &tr("Arrange & pack"), active_sub == Some("arrange"), false),
         sub_item("menu:sub:object:align", &tr("Align & distribute"), active_sub == Some("align"), false),
@@ -899,6 +918,10 @@ fn help_items(core: &Core) -> Vec<Node> {
     if core.caps.allows(Action::OpenShortcuts) {
         rows.push(item("menu:help:shortcuts", &tr("Keyboard shortcuts"), None, sc(core, Action::OpenShortcuts).as_deref(), false, false, false));
     }
+    rows.push(item("menu:help:overlay", &tr("Help overlay"), None, sc(core, Action::OpenHelpOverlay).as_deref(), false, false, false));
+    if core.caps.allows(Action::OpenLogViewer) {
+        rows.push(item("menu:help:log", &tr("Show log"), None, sc(core, Action::OpenLogViewer).as_deref(), false, false, false));
+    }
     if core.caps.allows(Action::CheckUpdates) {
         rows.push(item("menu:help:updates", &tr("Check for updates…"), None, sc(core, Action::CheckUpdates).as_deref(), false, false, false));
     }
@@ -944,6 +967,9 @@ fn submenu_items(core: &Core, state: &action::State, cat: &str, sub: &str) -> Ve
             item("menu:export:png", &tr("Export PNG…"), None, None, false, !state.has_items, false),
             item("menu:export:svg", &tr("Export SVG…"), None, None, false, !state.has_items, false),
             item("menu:export:pur", &tr("Export PureRef (.pur)…"), None, None, false, !state.has_items, false),
+            item("menu:export:pur-legacy", &tr("Export PureRef 1.x scene…"), None, None, false, !state.has_items, false),
+            item("menu:export:scene", &tr("Export scene…"), None, sc(core, Action::ExportSceneDialog).as_deref(), false, !state.has_items, false),
+            item("menu:export:images", &tr("Export images…"), None, sc(core, Action::ExportImagesDialog).as_deref(), false, !state.has_items, false),
             Node::leaf("menu:export:sep", Widget::Divider),
             item(
                 "menu:export:selection",
@@ -1344,7 +1370,7 @@ mod tests {
         ));
 
         core.dispatch(Event::Ui(Panel::MainMenu, "menu:sub:object:align".into(), Value::Click), &state);
-        assert_eq!(active_submenu(&core), Some(("align", 8)));
+        assert_eq!(active_submenu(&core), Some(("align", 10)));
         let tree = core.panel(Panel::MainMenu).unwrap();
         assert!(matches!(
             &tree.find("menu:align:center-h").unwrap().widget,

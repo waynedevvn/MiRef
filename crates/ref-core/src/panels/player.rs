@@ -1,7 +1,8 @@
 //! Floating media playback bar for active GIF and video items (`23-media-player.html`).
+use crate::action::Action;
 use crate::i18n::{tr, tr_key, trf};
 use crate::ui::{ButtonKind, Node, Tone, Value, Widget};
-use crate::{Core, Effect, media, theme};
+use crate::{Core, Effect, media, sync, theme};
 use ref_editor::Kind;
 
 /// Tooltip shown on the playback speed cycle button (`player:speed`).
@@ -20,14 +21,33 @@ pub fn build(core: &Core) -> Option<Node> {
     } else {
         item.name.clone()
     };
+    let has_asset = item.asset.is_some();
 
     let mut children = vec![
+        Node::leaf(
+            "player:prev-frame",
+            Widget::IconButton {
+                icon: "chevron-left.svg".into(),
+                tooltip: tr("Previous frame").into_owned(),
+                selected: false,
+                disabled: false,
+            },
+        ),
         Node::leaf(
             "player:toggle",
             Widget::IconButton {
                 icon: if pb.playing { "pause.svg" } else { "play.svg" }.into(),
                 tooltip: if pb.playing { tr("Pause") } else { tr("Play") }.into_owned(),
                 selected: pb.playing,
+                disabled: false,
+            },
+        ),
+        Node::leaf(
+            "player:next-frame",
+            Widget::IconButton {
+                icon: "chevron-right.svg".into(),
+                tooltip: tr("Next frame").into_owned(),
+                selected: false,
                 disabled: false,
             },
         ),
@@ -133,6 +153,24 @@ pub fn build(core: &Core) -> Option<Node> {
             disabled: false,
         },
     ));
+    children.push(Node::leaf(
+        "player:copy-frame",
+        Widget::IconButton {
+            icon: "duplicate.svg".into(),
+            tooltip: tr("Copy frame").into_owned(),
+            selected: false,
+            disabled: !has_asset || !core.caps.allows(Action::CopyFrame),
+        },
+    ));
+    children.push(Node::leaf(
+        "player:extract-frame",
+        Widget::IconButton {
+            icon: "attach-image.svg".into(),
+            tooltip: tr("Extract frame to board").into_owned(),
+            selected: false,
+            disabled: !has_asset || !core.caps.edit || sync::read_only(core),
+        },
+    ));
     children.push(Node::leaf("player:sep-3", Widget::Divider));
     children.push(Node::leaf(
         "player:stop",
@@ -153,13 +191,21 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         return Vec::new();
     };
     match (id, value) {
+        ("player:prev-frame", Value::Click) => media::step_frame_id(core, &active_id, -1),
         ("player:toggle", Value::Click) => media::toggle(core, &active_id),
+        ("player:next-frame", Value::Click) => media::step_frame_id(core, &active_id, 1),
         ("player:restart", Value::Click) => media::restart(core, &active_id),
         ("player:seek", Value::Number(time)) => media::seek(core, &active_id, time),
         ("player:loop", Value::Click) => media::toggle_loop(core, &active_id),
         ("player:mute", Value::Click) => media::toggle_mute(core, &active_id),
         ("player:volume", Value::Number(vol)) => media::set_volume(core, &active_id, vol),
         ("player:speed", Value::Click) => media::cycle_speed(core, &active_id),
+        ("player:copy-frame", Value::Click) => media::copy_frame_id(core, &active_id),
+        ("player:extract-frame", Value::Click) => media::extract_frame_id(core, &active_id, true),
+        ("player:extract-frame", Value::Point(x, y)) => {
+            core.paste_at = Some(core.shown_camera().to_world([f64::from(x), f64::from(y)]));
+            media::extract_frame_id(core, &active_id, true)
+        }
         ("player:stop", Value::Click) => media::stop(core),
         _ => Vec::new(),
     }
@@ -264,5 +310,94 @@ mod tests {
         );
         let gif_resumed = handle(&mut core, "player:toggle", Value::Click);
         assert!(gif_resumed.iter().any(|e| matches!(e, Effect::Media { playing: true, seek: Some(t), .. } if t.abs() < 1e-6)));
+    }
+
+    #[test]
+    fn frame_step_wrap_copy_and_extract_for_gif_webp_and_video() {
+        let (mut core, _, _) = setup();
+        let img = image::RgbaImage::from_pixel(12, 8, image::Rgba([255, 0, 0, 255]));
+        let mut png_buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_buf, image::ImageFormat::Png).unwrap();
+        let png_bytes = png_buf.into_inner();
+
+        let mut gif = library::item("g1", Kind::Gif, 10.0, 20.0);
+        gif.name = "walk_cycle.webp".into();
+        gif.asset = Some("blob-g1".into());
+        let mut vid = library::item("v1", Kind::Video, 200.0, 20.0);
+        vid.name = "turntable.mp4".into();
+        vid.asset = Some("blob-v1".into());
+        let board = Board::from_items("Frames", vec![gif, vid], 1).unwrap();
+        core.dispatch(Event::Open(board), &Default::default());
+
+        // GIF / animated WebP frame step wrapping + pausing + player buttons.
+        let _ = media::open(&mut core, "g1");
+        core.dispatch(
+            Event::MediaProgress { id: "g1".into(), playing: true, time: 0.0, duration: 24.0 },
+            &Default::default(),
+        );
+        let tree = build(&core).unwrap();
+        assert!(tree.find("player:prev-frame").is_some());
+        assert!(tree.find("player:next-frame").is_some());
+        assert!(tree.find("player:copy-frame").is_some());
+        assert!(tree.find("player:extract-frame").is_some());
+
+        let prev = handle(&mut core, "player:prev-frame", Value::Click);
+        assert!(prev.iter().any(|e| matches!(
+            e,
+            Effect::Media { id, playing: false, seek: Some(t), .. } if id == "g1" && (*t - 23.0).abs() < 1e-6
+        )));
+        let next = handle(&mut core, "player:next-frame", Value::Click);
+        assert!(next.iter().any(|e| matches!(
+            e,
+            Effect::Media { id, playing: false, seek: Some(t), .. } if id == "g1" && t.abs() < 1e-6
+        )));
+
+        // Video frame step wrapping via Action::PrevFrame / Action::NextFrame.
+        core.selection = vec!["v1".into()];
+        core.dispatch(
+            Event::MediaProgress { id: "v1".into(), playing: true, time: 0.0, duration: 10.0 },
+            &Default::default(),
+        );
+        let v_prev = core.dispatch(Event::Run(Action::PrevFrame), &core.ui_state(false, false));
+        assert!(v_prev.iter().any(|e| matches!(
+            e,
+            Effect::Media { id, playing: false, seek: Some(t), .. } if id == "v1" && *t > 9.9 && *t < 10.0
+        )));
+        let v_next = core.dispatch(Event::Run(Action::NextFrame), &core.ui_state(false, false));
+        assert!(v_next.iter().any(|e| matches!(
+            e,
+            Effect::Media { id, playing: false, seek: Some(t), .. } if id == "v1" && t.abs() < 1e-6
+        )));
+
+        // CopyFrame -> ExtractMediaFrame { drag_out: false } -> Event::FramePng -> CopyImage.
+        let copy_req = core.dispatch(Event::Run(Action::CopyFrame), &core.ui_state(false, false));
+        assert!(copy_req.iter().any(|e| matches!(
+            e,
+            Effect::ExtractMediaFrame { id, drag_out: false } if id == "v1"
+        )));
+        let copied = core.dispatch(
+            Event::FramePng { id: "v1".into(), bytes: png_bytes.clone(), drag_out: false },
+            &core.ui_state(false, false),
+        );
+        assert!(copied.iter().any(|e| matches!(
+            e,
+            Effect::CopyImage { bytes, mime, .. } if *bytes == png_bytes && mime == "image/png"
+        )));
+
+        // Drag-frame-out -> ExtractMediaFrame { drag_out: true } -> Event::FramePng -> static PNG item.
+        let extract_req = handle(&mut core, "player:extract-frame", Value::Click);
+        assert!(extract_req.iter().any(|e| matches!(
+            e,
+            Effect::ExtractMediaFrame { id, drag_out: true } if id == "g1"
+        )));
+        let extracted = core.dispatch(
+            Event::FramePng { id: "g1".into(), bytes: png_bytes, drag_out: true },
+            &core.ui_state(false, false),
+        );
+        assert!(extracted.iter().any(|e| matches!(e, Effect::Items { changed, .. } if changed.len() == 1)));
+        let items = core.board().unwrap().items();
+        let frame_node = items.iter().find(|n| n.kind == Kind::Image).expect("static PNG item added");
+        assert_eq!(frame_node.name, "walk_cycle-frame.png");
+        assert_eq!((frame_node.width, frame_node.height), (12.0, 8.0));
     }
 }

@@ -299,6 +299,8 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         "ctx:fit" => run(core, Action::FitAll, &state),
         "ctx:settings" => run(core, Action::OpenSettings, &state),
         "ctx:shortcuts" => run(core, Action::OpenShortcuts, &state),
+        "ctx:help-overlay" => run(core, Action::OpenHelpOverlay, &state),
+        "ctx:rename" => run(core, Action::RenameSelection, &state),
         _ => Vec::new(),
     };
     if !effects.contains(&Effect::View) {
@@ -595,6 +597,7 @@ fn build_item_menu(core: &Core, board: &crate::doc::Board, state: &action::State
             row("ctx:front", &tr("Bring to front"), "bring-front.svg", sc(Action::BringToFront).as_deref(), false, locked, false),
             row("ctx:back", &tr("Send to back"), "send-back.svg", sc(Action::SendToBack).as_deref(), false, locked, false),
             row("ctx:lock", &lock_label, lock_icon, sc(Action::ToggleLock).as_deref(), false, false, false),
+            row("ctx:rename", &tr("Rename…"), "tool-text.svg", sc(Action::RenameSelection).as_deref(), false, false, false),
         ]);
     }
     if caps.allows(Action::CopyAsImage) {
@@ -758,6 +761,9 @@ fn build_canvas_menu(core: &Core, state: &action::State) -> Node {
     }
     if caps.allows(Action::OpenShortcuts) {
         rows.push(row("ctx:shortcuts", &tr("Keyboard shortcuts"), "tool-text.svg", sc(Action::OpenShortcuts).as_deref(), false, false, false));
+    }
+    if caps.help_dialogs {
+        rows.push(row("ctx:help-overlay", &tr("Help overlay"), "tool-text.svg", sc(Action::OpenHelpOverlay).as_deref(), false, false, false));
     }
     if core.canvas_first() {
         return pureref_canvas_menu(core, state, rows);

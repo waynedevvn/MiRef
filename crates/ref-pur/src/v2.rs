@@ -1,3 +1,4 @@
+#![cfg_attr(not(any(feature = "native", target_arch = "wasm32")), allow(unused_imports, dead_code))]
 //! PureRef 2.x: an SQLite database whose first page header was moved to the
 //! end of the file and replaced by a 1.x-style Qt header (see FORMAT.md).
 
@@ -186,6 +187,7 @@ pub(crate) fn sqlite_bytes(d: &[u8], off: usize) -> Vec<u8> {
 
 /// Byte columns are written by Qt either as BLOB or as TEXT holding the bytes
 /// as Latin-1 code points (UTF-8 encoded by SQLite).
+#[cfg(any(feature = "native", target_arch = "wasm32"))]
 pub(crate) fn qbytes(v: ValueRef) -> Result<Vec<u8>> {
     Ok(match v {
         ValueRef::Blob(b) => b.to_vec(),
@@ -201,6 +203,7 @@ pub(crate) fn qbytes(v: ValueRef) -> Result<Vec<u8>> {
     })
 }
 
+#[cfg(any(feature = "native", target_arch = "wasm32"))]
 fn text(v: ValueRef) -> String {
     match v {
         ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
@@ -356,6 +359,7 @@ pub fn read(data: &[u8], off: usize) -> Result<PurBoard> {
     read_db(&db, data)
 }
 
+#[cfg(any(feature = "native", target_arch = "wasm32"))]
 fn read_db(db: &Connection, header: &[u8]) -> Result<PurBoard> {
     let mut warnings = Vec::new();
     let mut version = db

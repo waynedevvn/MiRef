@@ -2927,7 +2927,9 @@ dependencies = [
 name = "miref-thumbs-win"
 version = "0.1.0"
 dependencies = [
+ "image",
  "png 0.18.1",
+ "ref-pur",
  "windows",
  "windows-core 0.62.2",
  "zip",

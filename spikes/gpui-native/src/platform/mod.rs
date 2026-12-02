@@ -703,6 +703,7 @@ pub fn clamp_window_bounds(
     }
     #[cfg(target_os = "windows")]
     {
+        let _ = default_size; // Windows clamps onto the saved display, not a default size.
         let saved = imp::SavedWindowState {
             x: bounds.x,
             y: bounds.y,
@@ -762,12 +763,17 @@ pub fn attach_canvas_host(window: &Window) -> Result<(CanvasSurface, WindowSurfa
 /// This is the explicit path for a window that closes before its [`WindowSurfaceGuard`] drops; both
 /// are safe to call, and neither touches another window's surface, hooks or click-through state.
 pub fn unregister_window(window: &Window) {
+    let id = window.window_handle().window_id();
+    LOCKED_WINDOWS.with(|set| { set.borrow_mut().remove(&id); });
+    MAXIMIZE_OVER_TASKBAR.with(|set| { set.borrow_mut().remove(&id); });
+    RESIZE_BORDER_WIDTHS.with(|map| { map.borrow_mut().remove(&id); });
+    FOCUS_ON_DROP.with(|map| { map.borrow_mut().remove(&id); });
     #[cfg(target_os = "macos")]
     imp::unregister_window(window);
     #[cfg(target_os = "windows")]
     imp::detach_canvas(window);
     #[cfg(target_os = "linux")]
-    let _ = window;
+    imp::unregister_window(window);
 }
 
 /// Ensure the platform canvas host matches the parent window's client bounds.
@@ -775,12 +781,12 @@ pub fn sync_canvas_bounds(window: &Window) {
     imp::sync_canvas_bounds(window);
 }
 
-/// Round the OS window corners (Windows 11 DWM; macOS windows already carry the system radius).
-pub fn set_window_corners(window: &Window) {
-    #[cfg(target_os = "windows")]
-    imp::set_window_corners(window);
-    #[cfg(not(target_os = "windows"))]
-    let _ = window;
+/// Toggle OS rounded window corners (`#119`: `roundedWindowCorners` setting).
+/// On Windows 11 uses `DWMWA_WINDOW_CORNER_PREFERENCE` (`DWMWCP_ROUND` / `DWMWCP_DONOTROUND`);
+/// on macOS adjusts the window frame/canvas corner radius without disturbing traffic lights.
+#[allow(dead_code)]
+pub fn set_rounded_corners(window: &Window, rounded: bool) {
+    imp::set_rounded_corners(window, rounded);
 }
 
 /// Show or hide the native window chrome buttons (overlay, focus, and slideshow hide them).
@@ -809,10 +815,150 @@ pub fn toggle_maximize_window(window: &Window, cx: &mut gpui_kit::App) {
     imp::toggle_maximize_window(window, cx);
 }
 
+/// Minimum, maximum, and default logical resize border width (`#133`, matches `settings.rs`).
+#[allow(dead_code)]
+pub const MIN_RESIZE_BORDER_WIDTH: u32 = 2;
+#[allow(dead_code)]
+pub const MAX_RESIZE_BORDER_WIDTH: u32 = 24;
+#[allow(dead_code)]
+pub const DEFAULT_RESIZE_BORDER_WIDTH: u32 = 10;
+
+/// Clamp a configured resize border width to `[2, 24]` logical pixels.
+#[allow(dead_code)]
+pub fn clamp_resize_border_width(width: u32) -> u32 {
+    width.clamp(MIN_RESIZE_BORDER_WIDTH, MAX_RESIZE_BORDER_WIDTH)
+}
+
+/// Outer resize border hit-test result for frameless windows (`#133`).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+/// Hit-test screen point `pt` against the outer `border_px` band of `rect = [left, top, right, bottom]`.
+#[allow(dead_code)]
+pub fn hit_test_resize_border(rect: [i32; 4], pt: [i32; 2], border_px: i32) -> Option<ResizeEdge> {
+    let [left, top, right, bottom] = rect;
+    let [x, y] = pt;
+    let w = right.saturating_sub(left);
+    let h = bottom.saturating_sub(top);
+    if border_px <= 0 || w <= 0 || h <= 0 || x < left || x >= right || y < top || y >= bottom {
+        return None;
+    }
+    let b = border_px.min(w / 2).min(h / 2).max(1);
+    let on_left = x < left + b;
+    let on_right = x >= right - b;
+    let on_top = y < top + b;
+    let on_bottom = y >= bottom - b;
+    match (on_left, on_right, on_top, on_bottom) {
+        (true, _, true, _) => Some(ResizeEdge::TopLeft),
+        (_, true, true, _) => Some(ResizeEdge::TopRight),
+        (true, _, _, true) => Some(ResizeEdge::BottomLeft),
+        (_, true, _, true) => Some(ResizeEdge::BottomRight),
+        (true, _, _, _) => Some(ResizeEdge::Left),
+        (_, true, _, _) => Some(ResizeEdge::Right),
+        (_, _, true, _) => Some(ResizeEdge::Top),
+        (_, _, _, true) => Some(ResizeEdge::Bottom),
+        _ => None,
+    }
+}
+
 thread_local! {
     /// Windows whose geometry is locked (`Lock window`), for every platform's move/zoom paths.
     static LOCKED_WINDOWS: std::cell::RefCell<std::collections::HashSet<gpui_kit::WindowId>> =
         std::cell::RefCell::default();
+    /// Windows configured to maximize over the taskbar / in their own Space (`#130`).
+    static MAXIMIZE_OVER_TASKBAR: std::cell::RefCell<std::collections::HashSet<gpui_kit::WindowId>> =
+        std::cell::RefCell::default();
+    /// Per-window logical resize border widths (`#133`).
+    static RESIZE_BORDER_WIDTHS: std::cell::RefCell<HashMap<gpui_kit::WindowId, u32>> =
+        std::cell::RefCell::default();
+    /// Per-window `focusOnDrop` preference (`#128`, defaults to `true`).
+    static FOCUS_ON_DROP: std::cell::RefCell<HashMap<gpui_kit::WindowId, bool>> =
+        std::cell::RefCell::default();
+}
+
+/// Configure whether maximizing `window` covers the taskbar (Windows) or enters its own Space (macOS, `#130`).
+#[allow(dead_code)]
+pub fn set_maximize_over_taskbar(window: &Window, over_taskbar: bool) {
+    let id = window.window_handle().window_id();
+    MAXIMIZE_OVER_TASKBAR.with(|set| {
+        let mut set = set.borrow_mut();
+        if over_taskbar { set.insert(id) } else { set.remove(&id) }
+    });
+    imp::set_maximize_over_taskbar(window, over_taskbar);
+}
+
+/// Whether `window` is configured to maximize over the taskbar / in its own Space (`#130`).
+#[allow(dead_code)]
+pub fn maximize_over_taskbar(window: &Window) -> bool {
+    let id = window.window_handle().window_id();
+    MAXIMIZE_OVER_TASKBAR.with(|set| set.borrow().contains(&id))
+}
+
+/// Configure the outer edge resize hit-test width in logical pixels (`#133`, clamped to `2..=24`).
+#[allow(dead_code)]
+pub fn set_resize_border_width(window: &Window, width_px: u32) {
+    let width = clamp_resize_border_width(width_px);
+    let id = window.window_handle().window_id();
+    RESIZE_BORDER_WIDTHS.with(|map| {
+        map.borrow_mut().insert(id, width);
+    });
+    imp::set_resize_border_width(window, width);
+}
+
+/// Current configured logical resize border width for `window` (`#133`, default `10`).
+#[allow(dead_code)]
+pub fn resize_border_width(window: &Window) -> u32 {
+    let id = window.window_handle().window_id();
+    RESIZE_BORDER_WIDTHS.with(|map| map.borrow().get(&id).copied().unwrap_or(DEFAULT_RESIZE_BORDER_WIDTH))
+}
+
+/// Configure whether external file/image drops activate and focus `window` (`#128`, default `true`).
+pub fn set_focus_on_drop(window: &Window, enabled: bool) {
+    let id = window.window_handle().window_id();
+    FOCUS_ON_DROP.with(|map| {
+        map.borrow_mut().insert(id, enabled);
+    });
+}
+
+/// Whether external file/image drops should focus `window` (`#128`, default `true`).
+pub fn focus_on_drop(window: &Window) -> bool {
+    let id = window.window_handle().window_id();
+    FOCUS_ON_DROP.with(|map| map.borrow().get(&id).copied().unwrap_or(true))
+}
+
+/// Activate and bring `window` to the foreground (used when `focusOnDrop` is enabled, `#128`).
+pub fn focus_window(window: &Window) {
+    imp::focus_window(window);
+}
+
+/// Query the live content/client area's top-left origin in global logical screen coordinates.
+/// Unlike [`query_window_bounds`] (which returns restored pre-maximize/pre-fullscreen geometry for
+/// session persistence), this always reflects the window's live on-screen position.
+pub fn content_screen_origin(window: &Window) -> Option<[f64; 2]> {
+    imp::content_screen_origin(window)
+}
+
+/// Drain a one-time platform notice (such as the Wayland window-stacking notice, `#100`).
+#[allow(dead_code)]
+pub fn take_platform_notice() -> Option<String> {
+    imp::take_platform_notice()
+}
+
+/// Sync Windows `.pur` file association (`#170`) and Explorer thumbnail handler (`#171`) registry
+/// entries under `HKCU\Software\Classes`. No-op on macOS and Linux.
+#[allow(dead_code)]
+pub fn sync_pur_assoc(file_assoc: bool, thumbnails: bool) -> Result<(), String> {
+    imp::sync_pur_assoc(file_assoc, thumbnails)
 }
 
 /// Lock or unlock native window movement and border resizing for `window`.
@@ -924,6 +1070,11 @@ pub fn set_click_through_hotkey_for_window(window: &Window, active: bool) {
     }
 }
 
+/// Whether this platform registers an active OS-level global hotkey to exit click-through mode.
+pub const fn has_global_click_through_hotkey() -> bool {
+    cfg!(target_os = "macos")
+}
+
 /// Show a custom rotated double-arrow cursor at `angle_deg`, or pass `None` to restore GPUI's cursor.
 pub fn set_rotate_cursor(angle_deg: Option<f64>) {
     imp::set_rotate_cursor(angle_deg);
@@ -1008,6 +1159,466 @@ pub fn write_clipboard_rich(text: String, png: Option<Vec<u8>>, cx: &mut Context
     imp::write_clipboard_rich(text, png, cx);
 }
 
+/// Stage `(filename, bytes)` entries into a temporary folder with sanitized filenames and put their
+/// OS file paths on the clipboard (`NSFilenamesPboardType`/`NSURL` on macOS, `CF_HDROP` on Windows,
+/// `text/uri-list` on Linux, `#113`). Returns the staged file paths on success.
+pub fn write_clipboard_files(files: &[(String, Vec<u8>)]) -> Result<Vec<PathBuf>, String> {
+    let base = crate::store::temp_dir(&crate::store::FileStore::config_root()).join("miref-copy-files");
+    let (batch_dir, paths) = stage_clipboard_files(&base, files)?;
+    note_clipboard_write();
+    if let Err(err) = imp::write_clipboard_file_paths(&paths) {
+        let _ = std::fs::remove_dir_all(&batch_dir);
+        return Err(err);
+    }
+    prune_old_staged_clipboard_dirs(&base, &batch_dir, 3);
+    Ok(paths)
+}
+
+static CLIPBOARD_FILE_BATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn is_windows_reserved_device_stem(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(upper.as_bytes(), [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9'])
+}
+
+/// Sanitize a single filename for `CopyAsFile` temp staging (strips traversal, separators, control
+/// chars, Windows-forbidden characters, and Windows reserved device names; falls back to `image-<n>.png`).
+pub(crate) fn sanitize_clipboard_filename(raw: &str, fallback_index: usize) -> String {
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = leaf
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches(|c| c == '.' || c == ' ');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return format!("image-{}.png", fallback_index + 1);
+    }
+    let safe = {
+        let stem = trimmed.split('.').next().unwrap_or(trimmed);
+        if is_windows_reserved_device_stem(stem) {
+            format!("_{trimmed}")
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    const MAX_CHARS: usize = 120;
+    if safe.chars().count() <= MAX_CHARS {
+        return safe;
+    }
+    if let Some((stem, ext)) = safe.rsplit_once('.')
+        && !stem.is_empty()
+        && ext.len() <= 12
+        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        let keep = MAX_CHARS.saturating_sub(ext.len() + 1).max(1);
+        let short_stem: String = stem.chars().take(keep).collect();
+        return format!("{short_stem}.{ext}");
+    }
+    safe.chars().take(MAX_CHARS).collect()
+}
+
+/// Stage `(filename, bytes)` files under a unique batch directory inside `base_dir`.
+#[allow(dead_code)]
+pub(crate) fn stage_clipboard_files(
+    base_dir: &Path,
+    files: &[(String, Vec<u8>)],
+) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    if files.is_empty() {
+        return Err(tr("No files to copy.").into_owned());
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let seq = CLIPBOARD_FILE_BATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let batch_dir = base_dir.join(format!("miref-clip-{}-{stamp}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&batch_dir)
+        .map_err(|err| format!("Could not prepare temporary clipboard folder: {err}"))?;
+    let mut used = std::collections::HashSet::new();
+    let mut paths = Vec::with_capacity(files.len());
+    for (idx, (raw_name, bytes)) in files.iter().enumerate() {
+        let base_name = sanitize_clipboard_filename(raw_name, idx);
+        let unique = dedup_staged_name(&base_name, &mut used);
+        let path = batch_dir.join(&unique);
+        std::fs::write(&path, bytes)
+            .map_err(|err| format!("Could not stage clipboard file {unique}: {err}"))?;
+        paths.push(path);
+    }
+    Ok((batch_dir, paths))
+}
+
+fn dedup_staged_name(name: &str, used: &mut std::collections::HashSet<String>) -> String {
+    if used.insert(name.to_ascii_lowercase()) {
+        return name.to_owned();
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (name, None),
+    };
+    for n in 2usize.. {
+        let candidate = match ext {
+            Some(e) => format!("{stem}-{n}.{e}"),
+            None => format!("{stem}-{n}"),
+        };
+        if used.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Keep at most `max_keep` newest `miref-clip-*` subdirectories under `base_dir` (always keeping `keep`).
+#[allow(dead_code)]
+pub(crate) fn prune_old_staged_clipboard_dirs(base_dir: &Path, keep: &Path, max_keep: usize) {
+    let Ok(entries) = std::fs::read_dir(base_dir) else { return };
+    let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if !name.starts_with("miref-clip-") || path == keep || !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let modified = entry.metadata().ok()?.modified().unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    let keep_others = max_keep.saturating_sub(1);
+    for (_, old_dir) in dirs.into_iter().skip(keep_others) {
+        let _ = std::fs::remove_dir_all(old_dir);
+    }
+}
+
+/// Encode a list of paths as a Win32 `CF_HDROP` (`DROPFILES` header + double-NUL UTF-16LE paths).
+#[cfg(any(target_os = "windows", test))]
+#[allow(dead_code)]
+pub(crate) fn encode_cf_hdrop(paths: &[PathBuf]) -> Vec<u8> {
+    // Win32 DROPFILES struct: pFiles (u32 = 20), pt.x (i32 = 0), pt.y (i32 = 0), fNC (u32 = 0), fWide (u32 = 1).
+    let mut out = Vec::with_capacity(20 + paths.len() * 64);
+    out.extend_from_slice(&20u32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    for path in paths {
+        let raw = path.to_string_lossy();
+        let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        for unit in trimmed.encode_utf16().filter(|&u| u != 0) {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// Result of sampling a single 1×1 screen pixel outside the MiRef window (`#43`).
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScreenPixelSample {
+    /// Sampled sRGB `[r, g, b, 255]` pixel at the requested global logical point.
+    Color([u8; 4]),
+    /// Screen-recording permission is missing (macOS) or unsupported on this compositor.
+    PermissionDenied(String),
+    /// Coordinate was invalid/out of bounds or no pixel could be read.
+    Unavailable,
+}
+
+/// Convert a window-local logical coordinate into a global screen coordinate given the window's
+/// live content origin and coordinate scale (`1.0` for logical points, display scale for physical pixels).
+pub(crate) fn window_local_to_screen_point(
+    origin: [f64; 2],
+    local_logical: [f64; 2],
+    scale: f64,
+) -> Option<[f64; 2]> {
+    if !origin[0].is_finite()
+        || !origin[1].is_finite()
+        || !local_logical[0].is_finite()
+        || !local_logical[1].is_finite()
+        || !scale.is_finite()
+        || scale <= 0.0
+    {
+        return None;
+    }
+    Some([origin[0] + local_logical[0] * scale, origin[1] + local_logical[1] * scale])
+}
+
+/// Align a global logical point to a backing-pixel origin and step size (`1 / scale`) on HiDPI/Retina displays.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn align_logical_sample_rect(global_logical: [f64; 2], scale: f64) -> ([f64; 2], f64) {
+    let s = if scale.is_finite() && scale >= 1.0 { scale } else { 1.0 };
+    let step = (1.0 / s).max(0.25);
+    let x = (global_logical[0] * s).floor() / s;
+    let y = (global_logical[1] * s).floor() / s;
+    ([x, y], step)
+}
+
+/// Sample a single 1×1 screen pixel at window-local logical point `[x, y]` relative to `window` (`#43`).
+pub fn sample_screen_pixel_for_window(window: &Window, local_logical: [f64; 2]) -> ScreenPixelSample {
+    if !local_logical[0].is_finite() || !local_logical[1].is_finite() {
+        return ScreenPixelSample::Unavailable;
+    }
+    imp::sample_screen_pixel_for_window(window, local_logical)
+}
+
+/// Sample a single 1×1 screen pixel at global logical point `[x, y]` (`#43`).
+#[allow(dead_code)]
+pub fn sample_screen_pixel(global_logical: [f64; 2]) -> ScreenPixelSample {
+    if !global_logical[0].is_finite() || !global_logical[1].is_finite() {
+        return ScreenPixelSample::Unavailable;
+    }
+    imp::sample_screen_pixel(global_logical)
+}
+
+/// Portable Windows platform helpers (shared with `platform/windows.rs` and `assoc.rs`, unit-tested on all OSes).
+#[cfg(any(target_os = "windows", test))]
+#[allow(dead_code)]
+pub(crate) mod win_helpers {
+    pub const PROGID_BOARD: &str = "MiRef.Board";
+    pub const THUMB_SHELLEX_IID: &str = "{e357fccd-a995-4576-b01f-234630154e96}";
+    /// Must match `CLSID_STR` in `crates/miref-thumbs-win/src/lib.rs`.
+    pub const THUMB_CLSID: &str = "{B7D9E3A4-4C81-4E2F-9A63-5D1F82C4E710}";
+
+    /// Map `roundedWindowCorners` (`#119`) to Win32 `DWM_WINDOW_CORNER_PREFERENCE`.
+    /// `2` = `DWMWCP_ROUND`, `1` = `DWMWCP_DONOTROUND`.
+    pub const fn dwm_corner_preference(rounded: bool) -> i32 {
+        if rounded { 2 } else { 1 }
+    }
+
+    /// Compute `WM_GETMINMAXINFO` `(ptMaxPosition, ptMaxSize)` for a monitor `[l, t, r, b]` and
+    /// work area `[l, t, r, b]` depending on `maximizeOverTaskbar` (`#130`).
+    pub fn maximize_minmax_rect(
+        monitor: [i32; 4],
+        work: [i32; 4],
+        over_taskbar: bool,
+    ) -> ([i32; 2], [i32; 2]) {
+        if over_taskbar {
+            ([0, 0], [(monitor[2] - monitor[0]).max(1), (monitor[3] - monitor[1]).max(1)])
+        } else {
+            (
+                [work[0] - monitor[0], work[1] - monitor[1]],
+                [(work[2] - work[0]).max(1), (work[3] - work[1]).max(1)],
+            )
+        }
+    }
+
+    /// Convert a 32-bit GDI `BGRA` DIB pixel to opaque sRGB `[R, G, B, 255]`.
+    pub const fn unpack_bgra_pixel(bgra: [u8; 4]) -> [u8; 4] {
+        [bgra[2], bgra[1], bgra[0], 255]
+    }
+
+    /// Declarative registry mutation emitted by [`plan_pur_assoc_ops`] for `#170` & `#171`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum RegOp {
+        SetSz { subkey: String, name: String, value: String },
+        /// Write `value` only when the key/value does not exist, is empty, or already equals `value`
+        /// (ASCII case-insensitive), so another app's (e.g. PureRef's) registration is never overwritten.
+        SetSzIfUnowned { subkey: String, name: String, value: String },
+        /// Delete a named value (empty `name` = default value) only if it equals `expected` (ASCII case-insensitive).
+        DeleteValueIfEquals { subkey: String, name: String, expected: String },
+        /// Delete a subkey tree only if its default value equals `expected` (ASCII case-insensitive).
+        DeleteKeyIfDefaultEquals { subkey: String, expected: String },
+    }
+
+    /// Whether a registry value may be written without clobbering another application's registration.
+    pub fn should_write_unowned_reg_value(existing: Option<&str>, desired: &str) -> bool {
+        match existing.map(str::trim) {
+            None | Some("") => true,
+            Some(current) => current.eq_ignore_ascii_case(desired),
+        }
+    }
+
+    /// Plan the `HKCU\Software\Classes` registry mutations for `.pur` file association (`#170`) and
+    /// Explorer `.pur` thumbnails (`#171`).
+    ///
+    /// Always keeps `.pur\OpenWithProgids\MiRef.Board` registered, and never overwrites or removes
+    /// another application's (e.g. PureRef's) `.pur` ProgID or `.pur\ShellEx` thumbnail handler.
+    pub fn plan_pur_assoc_ops(
+        file_assoc: bool,
+        thumbnails: bool,
+        thumb_dll: Option<&str>,
+    ) -> Vec<RegOp> {
+        let mut ops = Vec::new();
+        ops.push(RegOp::SetSz {
+            subkey: r"Software\Classes\.pur\OpenWithProgids".into(),
+            name: PROGID_BOARD.into(),
+            value: String::new(),
+        });
+        if file_assoc {
+            ops.push(RegOp::SetSzIfUnowned {
+                subkey: r"Software\Classes\.pur".into(),
+                name: String::new(),
+                value: PROGID_BOARD.into(),
+            });
+        } else {
+            ops.push(RegOp::DeleteValueIfEquals {
+                subkey: r"Software\Classes\.pur".into(),
+                name: String::new(),
+                expected: PROGID_BOARD.into(),
+            });
+        }
+
+        let pur_shellex = format!(r"Software\Classes\.pur\ShellEx\{THUMB_SHELLEX_IID}");
+        if thumbnails {
+            if let Some(dll) = thumb_dll.filter(|s| !s.is_empty()) {
+                ops.push(RegOp::SetSz {
+                    subkey: format!(r"Software\Classes\CLSID\{THUMB_CLSID}"),
+                    name: String::new(),
+                    value: "MiRef Thumbnail Provider".into(),
+                });
+                let inproc = format!(r"Software\Classes\CLSID\{THUMB_CLSID}\InprocServer32");
+                ops.push(RegOp::SetSz {
+                    subkey: inproc.clone(),
+                    name: String::new(),
+                    value: dll.to_owned(),
+                });
+                ops.push(RegOp::SetSz {
+                    subkey: inproc,
+                    name: "ThreadingModel".into(),
+                    value: "Apartment".into(),
+                });
+                ops.push(RegOp::SetSzIfUnowned {
+                    subkey: pur_shellex,
+                    name: String::new(),
+                    value: THUMB_CLSID.into(),
+                });
+            }
+        } else {
+            ops.push(RegOp::DeleteKeyIfDefaultEquals {
+                subkey: pur_shellex,
+                expected: THUMB_CLSID.into(),
+            });
+        }
+        ops
+    }
+}
+
+/// Portable Linux X11 EWMH helpers (shared with `platform/linux.rs`, unit-tested on all OSes).
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+pub(crate) mod x11_ewmh {
+    use ref_core::modes::{AppWindow, WindowLevel};
+
+    pub const NET_WM_STATE_REMOVE: u32 = 0;
+    pub const NET_WM_STATE_ADD: u32 = 1;
+    pub const NET_WM_SOURCE_APPLICATION: u32 = 1;
+
+    /// One `_NET_WM_STATE` client-message payload `[action, prop1, prop2, source, 0]`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct StateMessage(pub [u32; 5]);
+
+    /// Build the `_NET_WM_STATE` client-message payloads needed to transition to `level`.
+    /// For `AboveApp`, removes `_BELOW` first and lets the `_NET_ACTIVE_WINDOW` watcher toggle `_ABOVE`.
+    pub fn plan_level_messages(
+        level: WindowLevel,
+        atom_above: u32,
+        atom_below: u32,
+    ) -> Vec<StateMessage> {
+        match level {
+            WindowLevel::Top => vec![
+                StateMessage([NET_WM_STATE_REMOVE, atom_below, 0, NET_WM_SOURCE_APPLICATION, 0]),
+                StateMessage([NET_WM_STATE_ADD, atom_above, 0, NET_WM_SOURCE_APPLICATION, 0]),
+            ],
+            WindowLevel::Bottom => vec![
+                StateMessage([NET_WM_STATE_REMOVE, atom_above, 0, NET_WM_SOURCE_APPLICATION, 0]),
+                StateMessage([NET_WM_STATE_ADD, atom_below, 0, NET_WM_SOURCE_APPLICATION, 0]),
+            ],
+            WindowLevel::Normal => vec![StateMessage([
+                NET_WM_STATE_REMOVE,
+                atom_above,
+                atom_below,
+                NET_WM_SOURCE_APPLICATION,
+                0,
+            ])],
+            WindowLevel::AboveApp(_) => vec![StateMessage([
+                NET_WM_STATE_REMOVE,
+                atom_below,
+                0,
+                NET_WM_SOURCE_APPLICATION,
+                0,
+            ])],
+        }
+    }
+
+    /// Decide whether an X11 `AboveApp(target)` window should currently carry `_NET_WM_STATE_ABOVE`
+    /// given `_NET_ACTIVE_WINDOW`.
+    pub fn above_app_should_float(
+        target: u64,
+        active_xid: u32,
+        own_xids: &[u32],
+        currently_above: bool,
+    ) -> bool {
+        if active_xid == 0 || own_xids.contains(&active_xid) {
+            return currently_above;
+        }
+        u64::from(active_xid) == target
+    }
+
+    /// One `_NET_CLIENT_LIST` window entry read over X11.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct RawX11Window {
+        pub xid: u32,
+        pub pid: Option<u32>,
+        pub normal_type: bool,
+        pub title: String,
+    }
+
+    /// Filter X11 client-list windows into selectable non-MiRef titled normal windows.
+    pub fn filter_x11_windows(raw: Vec<RawX11Window>, own_pid: u32) -> Vec<AppWindow> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for w in raw {
+            if w.xid == 0 || !w.normal_type || w.pid == Some(own_pid) || !seen.insert(w.xid) {
+                continue;
+            }
+            let label = w.title.trim();
+            if label.is_empty() {
+                continue;
+            }
+            out.push(AppWindow { id: u64::from(w.xid), label: label.to_owned() });
+        }
+        out
+    }
+
+    /// Extract an opaque sRGB `[R, G, B, 255]` pixel from a 1×1 X11 `ZPixmap` reply using the root
+    /// visual's RGB channel masks.
+    pub fn decode_zpixmap_pixel(
+        data: &[u8],
+        red_mask: u32,
+        green_mask: u32,
+        blue_mask: u32,
+    ) -> Option<[u8; 4]> {
+        let pixel = if data.len() >= 4 {
+            u32::from_ne_bytes([data[0], data[1], data[2], data[3]])
+        } else if data.len() == 3 {
+            u32::from(data[0]) | (u32::from(data[1]) << 8) | (u32::from(data[2]) << 16)
+        } else {
+            return None;
+        };
+        let extract = |mask: u32| -> Option<u8> {
+            if mask == 0 {
+                return None;
+            }
+            let shift = mask.trailing_zeros();
+            let max = mask >> shift;
+            if max == 0 {
+                return None;
+            }
+            let val = (pixel & mask) >> shift;
+            Some(((val * 255 + max / 2) / max).min(255) as u8)
+        };
+        Some([extract(red_mask)?, extract(green_mask)?, extract(blue_mask)?, 255])
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Interactive screen region capture
 // ---------------------------------------------------------------------------
@@ -1020,6 +1631,16 @@ pub fn hide_for_capture(window: &Window) -> bool {
 /// Restore the host window after an interactive screen capture finishes.
 pub fn restore_after_capture(window: &Window, was_hidden: bool) {
     imp::restore_after_capture(window, was_hidden);
+}
+
+/// Hide the parent host window while per-image overlay child windows are active (`#101`).
+pub fn hide_for_overlay(window: &Window) -> bool {
+    imp::hide_for_overlay(window)
+}
+
+/// Restore the parent host window when per-image overlay exits or unmounts (`#101`).
+pub fn restore_from_overlay(window: &Window, was_hidden: bool) {
+    imp::restore_from_overlay(window, was_hidden);
 }
 
 /// Run an interactive screen region capture off the UI thread.
@@ -1622,5 +2243,216 @@ mod tests {
         // Bounded reader keeps up to `max` and refuses more.
         assert_eq!(super::read_bounded(&b"abcd"[..], 4).unwrap(), b"abcd");
         assert!(super::read_bounded(&b"abcde"[..], 4).is_none());
+    }
+
+    #[test]
+    fn clipboard_file_staging_sanitizes_dedups_and_prunes_old_batches() {
+        assert_eq!(super::sanitize_clipboard_filename("../../etc/passwd", 0), "passwd");
+        assert_eq!(super::sanitize_clipboard_filename(r"C:\bad:name*?.png", 0), "bad_name__.png");
+        assert_eq!(super::sanitize_clipboard_filename("...", 2), "image-3.png");
+        let long = format!("{}.webp", "a".repeat(200));
+        let clean_long = super::sanitize_clipboard_filename(&long, 0);
+        assert!(clean_long.ends_with(".webp") && clean_long.chars().count() <= 120);
+
+        let root = tempfile::tempdir().unwrap();
+        let (b1, p1) = super::stage_clipboard_files(
+            root.path(),
+            &[("photo.png".into(), b"one".to_vec()), ("photo.png".into(), b"two".to_vec())],
+        )
+        .unwrap();
+        assert_eq!(p1.len(), 2);
+        assert_eq!(p1[0].file_name().unwrap(), "photo.png");
+        assert_eq!(p1[1].file_name().unwrap(), "photo-2.png");
+        assert_eq!(std::fs::read(&p1[0]).unwrap(), b"one");
+        assert_eq!(std::fs::read(&p1[1]).unwrap(), b"two");
+
+        // Create 3 more batches and prune down to 2: latest batch stays.
+        let (b2, _) = super::stage_clipboard_files(root.path(), &[("a.png".into(), b"a".to_vec())]).unwrap();
+        let (b3, _) = super::stage_clipboard_files(root.path(), &[("b.png".into(), b"b".to_vec())]).unwrap();
+        super::prune_old_staged_clipboard_dirs(root.path(), &b3, 2);
+        assert!(b3.exists());
+        let remaining = std::fs::read_dir(root.path()).unwrap().count();
+        assert!(remaining <= 2, "expected at most 2 staged dirs, found {remaining} ({b1:?}, {b2:?})");
+    }
+
+    #[test]
+    fn cf_hdrop_encodes_dropfiles_header_and_double_nul_utf16_paths() {
+        let paths = vec![
+            std::path::PathBuf::from(r"\\?\C:\Temp\a.png"),
+            std::path::PathBuf::from(r"C:\Temp\b.jpg"),
+        ];
+        let buf = super::encode_cf_hdrop(&paths);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 20, "pFiles offset");
+        assert_eq!(u32::from_le_bytes(buf[16..20].try_into().unwrap()), 1, "fWide = TRUE");
+        let units: Vec<u16> = buf[20..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let decoded: Vec<String> = units
+            .split(|&u| u == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf16(s).unwrap())
+            .collect();
+        assert_eq!(decoded, vec![r"C:\Temp\a.png", r"C:\Temp\b.jpg"]);
+        assert_eq!(&units[units.len() - 2..], &[0, 0], "double-NUL terminated");
+    }
+
+    #[test]
+    fn windows_pur_assoc_plan_respects_toggles_and_never_hijacks_other_apps() {
+        use super::win_helpers::{
+            PROGID_BOARD, RegOp, THUMB_CLSID, THUMB_SHELLEX_IID, plan_pur_assoc_ops,
+            should_write_unowned_reg_value,
+        };
+
+        let pur_shellex = format!(r"Software\Classes\.pur\ShellEx\{THUMB_SHELLEX_IID}");
+
+        // Ownership predicate: write only when absent, empty, or already ours (never clobber PureRef).
+        assert!(should_write_unowned_reg_value(None, PROGID_BOARD));
+        assert!(should_write_unowned_reg_value(Some(""), PROGID_BOARD));
+        assert!(should_write_unowned_reg_value(Some("miref.board"), PROGID_BOARD));
+        assert!(!should_write_unowned_reg_value(Some("PureRef.Scene"), PROGID_BOARD));
+        assert!(!should_write_unowned_reg_value(Some("{11111111-2222-3333-4444-555555555555}"), THUMB_CLSID));
+
+        // Default (file_assoc = false, thumbnails = true): OpenWith kept, default .pur deleted only if ours,
+        // thumbnail CLSID + .pur ShellEx registered ONLY if unowned (never overwrites PureRef).
+        let ops = plan_pur_assoc_ops(false, true, Some(r"C:\MiRef\miref_thumbs_win.dll"));
+        assert!(ops.contains(&RegOp::SetSz {
+            subkey: r"Software\Classes\.pur\OpenWithProgids".into(),
+            name: PROGID_BOARD.into(),
+            value: String::new(),
+        }));
+        assert!(ops.contains(&RegOp::DeleteValueIfEquals {
+            subkey: r"Software\Classes\.pur".into(),
+            name: String::new(),
+            expected: PROGID_BOARD.into(),
+        }));
+        assert!(ops.contains(&RegOp::SetSzIfUnowned {
+            subkey: pur_shellex.clone(),
+            name: String::new(),
+            value: THUMB_CLSID.into(),
+        }));
+        assert!(!ops.iter().any(|op| matches!(op, RegOp::SetSz { subkey, .. } if subkey == &pur_shellex)));
+
+        // Both on -> associates .pur default + thumbnails without overwriting another app's handler.
+        let ops_on = plan_pur_assoc_ops(true, true, Some(r"C:\MiRef\miref_thumbs_win.dll"));
+        assert!(ops_on.contains(&RegOp::SetSzIfUnowned {
+            subkey: r"Software\Classes\.pur".into(),
+            name: String::new(),
+            value: PROGID_BOARD.into(),
+        }));
+        assert!(!ops_on.iter().any(|op| matches!(op, RegOp::SetSz { subkey, .. } if subkey == r"Software\Classes\.pur")));
+
+        // Both off -> removes only MiRef's own entries, keeping OpenWithProgids.
+        let ops_off = plan_pur_assoc_ops(false, false, Some(r"C:\MiRef\miref_thumbs_win.dll"));
+        assert!(ops_off.contains(&RegOp::DeleteKeyIfDefaultEquals {
+            subkey: pur_shellex,
+            expected: THUMB_CLSID.into(),
+        }));
+        assert!(!ops_off.iter().any(|op| matches!(op, RegOp::SetSz { subkey, .. } | RegOp::SetSzIfUnowned { subkey, .. } if subkey == r"Software\Classes\.pur")));
+    }
+
+    #[test]
+    fn screen_pixel_coordinate_offset_and_retina_alignment() {
+        use super::{align_logical_sample_rect, sanitize_clipboard_filename, window_local_to_screen_point};
+
+        // Window origin offset + scale (1.0 logical, 2.0 Retina/HiDPI physical).
+        assert_eq!(window_local_to_screen_point([100.0, 50.0], [-20.0, 30.0], 1.0), Some([80.0, 80.0]));
+        assert_eq!(window_local_to_screen_point([200.0, 100.0], [-10.0, 15.0], 2.0), Some([180.0, 130.0]));
+        assert_eq!(window_local_to_screen_point([f64::NAN, 0.0], [1.0, 1.0], 1.0), None);
+        assert_eq!(window_local_to_screen_point([0.0, 0.0], [1.0, 1.0], 0.0), None);
+
+        // Retina 2x logical backing-pixel alignment.
+        assert_eq!(align_logical_sample_rect([100.75, 50.25], 2.0), ([100.5, 50.0], 0.5));
+        assert_eq!(align_logical_sample_rect([100.75, 50.25], 1.0), ([100.0, 50.0], 1.0));
+
+        // Windows reserved device stems in CopyAsFile staging.
+        assert_eq!(sanitize_clipboard_filename("CON.png", 0), "_CON.png");
+        assert_eq!(sanitize_clipboard_filename("nul.jpg", 1), "_nul.jpg");
+        assert_eq!(sanitize_clipboard_filename("COM1.webp", 2), "_COM1.webp");
+        assert_eq!(sanitize_clipboard_filename("photo.png", 3), "photo.png");
+    }
+
+    #[test]
+    fn windows_dwm_corners_minmax_bgra_and_resize_border_hit_test() {
+        use super::win_helpers::{dwm_corner_preference, maximize_minmax_rect, unpack_bgra_pixel};
+        use super::{ResizeEdge, clamp_resize_border_width, hit_test_resize_border};
+
+        assert_eq!(dwm_corner_preference(true), 2);
+        assert_eq!(dwm_corner_preference(false), 1);
+        assert_eq!(unpack_bgra_pixel([10, 20, 30, 0]), [30, 20, 10, 255]);
+
+        // Taskbar at bottom (40 px) on a secondary monitor starting at x = 1920.
+        let mon = [1920, 0, 3840, 1080];
+        let work = [1920, 0, 3840, 1040];
+        assert_eq!(maximize_minmax_rect(mon, work, false), ([0, 0], [1920, 1040]));
+        assert_eq!(maximize_minmax_rect(mon, work, true), ([0, 0], [1920, 1080]));
+
+        assert_eq!(clamp_resize_border_width(0), 2);
+        assert_eq!(clamp_resize_border_width(10), 10);
+        assert_eq!(clamp_resize_border_width(99), 24);
+
+        let rect = [100, 50, 500, 350];
+        assert_eq!(hit_test_resize_border(rect, [102, 52], 10), Some(ResizeEdge::TopLeft));
+        assert_eq!(hit_test_resize_border(rect, [495, 55], 10), Some(ResizeEdge::TopRight));
+        assert_eq!(hit_test_resize_border(rect, [105, 345], 10), Some(ResizeEdge::BottomLeft));
+        assert_eq!(hit_test_resize_border(rect, [498, 349], 10), Some(ResizeEdge::BottomRight));
+        assert_eq!(hit_test_resize_border(rect, [104, 200], 10), Some(ResizeEdge::Left));
+        assert_eq!(hit_test_resize_border(rect, [492, 200], 10), Some(ResizeEdge::Right));
+        assert_eq!(hit_test_resize_border(rect, [300, 54], 10), Some(ResizeEdge::Top));
+        assert_eq!(hit_test_resize_border(rect, [300, 345], 10), Some(ResizeEdge::Bottom));
+        assert_eq!(hit_test_resize_border(rect, [300, 200], 10), None);
+        assert_eq!(hit_test_resize_border(rect, [99, 200], 10), None);
+    }
+
+    #[test]
+    fn x11_ewmh_levels_client_filter_and_zpixmap_pixel_decode() {
+        use super::x11_ewmh::{
+            NET_WM_SOURCE_APPLICATION, NET_WM_STATE_ADD, NET_WM_STATE_REMOVE, RawX11Window,
+            StateMessage, above_app_should_float, decode_zpixmap_pixel, filter_x11_windows,
+            plan_level_messages,
+        };
+        use ref_core::modes::{AppWindow, WindowLevel};
+
+        const ABOVE: u32 = 101;
+        const BELOW: u32 = 102;
+        assert_eq!(
+            plan_level_messages(WindowLevel::Top, ABOVE, BELOW),
+            vec![
+                StateMessage([NET_WM_STATE_REMOVE, BELOW, 0, NET_WM_SOURCE_APPLICATION, 0]),
+                StateMessage([NET_WM_STATE_ADD, ABOVE, 0, NET_WM_SOURCE_APPLICATION, 0]),
+            ]
+        );
+        assert_eq!(
+            plan_level_messages(WindowLevel::Bottom, ABOVE, BELOW),
+            vec![
+                StateMessage([NET_WM_STATE_REMOVE, ABOVE, 0, NET_WM_SOURCE_APPLICATION, 0]),
+                StateMessage([NET_WM_STATE_ADD, BELOW, 0, NET_WM_SOURCE_APPLICATION, 0]),
+            ]
+        );
+        assert_eq!(
+            plan_level_messages(WindowLevel::Normal, ABOVE, BELOW),
+            vec![StateMessage([NET_WM_STATE_REMOVE, ABOVE, BELOW, NET_WM_SOURCE_APPLICATION, 0])]
+        );
+
+        assert!(above_app_should_float(42, 42, &[10], false));
+        assert!(!above_app_should_float(42, 99, &[10], true));
+        assert!(above_app_should_float(42, 10, &[10], true), "MiRef itself keeps float state");
+        assert!(!above_app_should_float(42, 0, &[10], false));
+
+        let filtered = filter_x11_windows(
+            vec![
+                RawX11Window { xid: 1, pid: Some(7), normal_type: true, title: "MiRef".into() },
+                RawX11Window { xid: 2, pid: Some(8), normal_type: false, title: "Dock".into() },
+                RawX11Window { xid: 3, pid: Some(9), normal_type: true, title: "  ".into() },
+                RawX11Window { xid: 4, pid: Some(10), normal_type: true, title: "Krita".into() },
+                RawX11Window { xid: 4, pid: Some(10), normal_type: true, title: "Dup".into() },
+            ],
+            7,
+        );
+        assert_eq!(filtered, vec![AppWindow { id: 4, label: "Krita".into() }]);
+
+        // 24-bit TrueColor BGRX pixel (R=0x12, G=0x34, B=0x56).
+        let px = 0x0012_3456u32.to_ne_bytes();
+        assert_eq!(decode_zpixmap_pixel(&px, 0x00FF_0000, 0x0000_FF00, 0x0000_00FF), Some([0x12, 0x34, 0x56, 255]));
     }
 }

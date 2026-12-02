@@ -58,6 +58,16 @@ pub mod player;
 pub mod empty;
 /// Command palette and app/window picker dialog.
 pub mod palette;
+/// Manage images dialog.
+pub mod manage_images;
+/// Export images and Export scene dialogs.
+pub mod export_dialog;
+/// Help overlay of mouse and key controls.
+pub mod help_overlay;
+/// Application log viewer.
+pub mod log_viewer;
+/// Unsaved scene prompt.
+pub mod unsaved_prompt;
 
 
 /// Build the tree for one panel.
@@ -105,6 +115,12 @@ pub fn build(core: &Core, panel: Panel) -> Option<Node> {
         Panel::ItemComments => comments::build_item(core),
         Panel::Table => table::build(core),
         Panel::Palette => palette::build(core),
+        Panel::ManageImages => manage_images::build(core),
+        Panel::ExportImages => export_dialog::build(core, export_dialog::Kind::Images),
+        Panel::ExportScene => export_dialog::build(core, export_dialog::Kind::Scene),
+        Panel::HelpOverlay => help_overlay::build(core),
+        Panel::LogViewer => log_viewer::build(core),
+        Panel::UnsavedPrompt => unsaved_prompt::build(core),
         Panel::Overlay | Panel::Slideshow | Panel::Player => None,
     }
 }
@@ -117,6 +133,10 @@ fn panel_allowed(core: &Core, panel: Panel) -> bool {
         Panel::Shortcuts | Panel::About => core.caps.help_dialogs,
         Panel::Comments | Panel::ItemComments => core.caps.comments,
         Panel::Table => core.caps.tables,
+        Panel::ManageImages => core.caps.edit,
+        Panel::ExportImages => core.caps.image_export,
+        Panel::ExportScene => core.caps.export,
+        Panel::LogViewer => core.caps.help_dialogs && core.caps.library,
         _ => true,
     }
 }
@@ -156,6 +176,12 @@ pub fn handle(core: &mut Core, panel: Panel, id: &str, value: Value) -> Vec<Effe
         Panel::Overlay => overlay::handle(core, id, value),
         Panel::Slideshow => slideshow::handle(core, id, value),
         Panel::Palette => palette::handle(core, id, value),
+        Panel::ManageImages => manage_images::handle(core, id, value),
+        Panel::ExportImages => export_dialog::handle(core, export_dialog::Kind::Images, id, value),
+        Panel::ExportScene => export_dialog::handle(core, export_dialog::Kind::Scene, id, value),
+        Panel::HelpOverlay => help_overlay::handle(core, id, value),
+        Panel::LogViewer => log_viewer::handle(core, id, value),
+        Panel::UnsavedPrompt => unsaved_prompt::handle(core, id, value),
     }
 }
 

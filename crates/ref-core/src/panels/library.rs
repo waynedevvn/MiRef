@@ -685,12 +685,13 @@ pub fn build(core: &Core) -> Option<Node> {
     let recent_boards: Vec<_> = if searching {
         Vec::new()
     } else {
-        let mut opened: Vec<_> = recent.iter().filter(|r| !r.pinned).collect();
+        // `recentFilesCount` bounds the unpinned recents (`library::recent_files`).
+        let files = library::recent_files(core);
+        let mut opened: Vec<_> = files.iter().filter(|r| !r.pinned).collect();
         opened.sort_by(|a, b| b.opened.cmp(&a.opened));
         opened
             .into_iter()
             .filter_map(|r| boards.iter().find(|b| b.id == r.id))
-            .take(6)
             .collect()
     };
     let in_top = |id: &str| pinned_boards.iter().any(|b| b.id == id) || recent_boards.iter().any(|b| b.id == id);
@@ -1279,7 +1280,7 @@ mod tests {
         let recent = ids_in("library:recent:grid");
         let all = ids_in("library:all:grid");
         assert_eq!(pinned, vec![format!("board:{}", ids[7])]);
-        assert_eq!(recent.len(), 6);
+        assert_eq!(recent.len(), 5);
         assert_eq!(recent[0], format!("board:{}", ids[6]));
         assert!(tree.find("library:clear-recent").is_some());
         let mut seen: Vec<_> = pinned.iter().chain(&recent).chain(&all).cloned().collect();

@@ -38,6 +38,18 @@ pub struct HandleMetrics {
     pub rotate_offset: f64,
 }
 
+impl HandleMetrics {
+    /// Scale the hit radii by `gizmoHandleSize` (`scale` 1.0 = default); 0 disables hits (`gizmoEnabled` off).
+    pub fn with_hit_scale(self, scale: f64) -> Self {
+        Self {
+            hit_radius: self.hit_radius * scale,
+            edge_hit_radius: self.edge_hit_radius * scale,
+            rotate_handle: self.rotate_handle && scale > 0.,
+            ..self
+        }
+    }
+}
+
 /// Return resize and rotate handle metrics for the given pointer coarseness.
 pub const fn handle_metrics(coarse: bool) -> HandleMetrics {
     if coarse {

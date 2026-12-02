@@ -79,7 +79,25 @@ pub fn safe_filename_with_ext(name: &str, fallback: &str) -> String {
         .collect();
     let trimmed = cleaned.trim().trim_matches('.');
     let clipped: String = trimmed.chars().take(160).collect();
-    if clipped.trim().is_empty() { fallback.into() } else { clipped }
+    if clipped.trim().is_empty() {
+        fallback.into()
+    } else if windows_reserved_stem(&clipped) {
+        // `con.png`, `NUL.txt`, `com1` … name devices on Windows and can not be saved there.
+        format!("_{clipped}")
+    } else {
+        clipped
+    }
+}
+
+/// Whether the part of `name` before its first `.` is a Windows device name (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`–`COM9`, `LPT1`–`LPT9`), compared case-insensitively.
+fn windows_reserved_stem(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end().to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0')
 }
 
 #[cfg(feature = "cpu-export")]
@@ -669,7 +687,7 @@ pub fn build_svg(core: &Core, items: &[Node]) -> Result<String> {
                             Ok(decoded) => {
                                 let mut image = decoded.into_rgba8();
                                 if let Some(adjust) = adjust {
-                                    adjust_source(&mut image, &adjust, it.crop);
+                                    cpu_svg::adjust_source(&mut image, &adjust, it.crop);
                                 }
                                 let mut encoded = Cursor::new(Vec::new());
                                 image.write_to(&mut encoded, image::ImageFormat::Png)?;
@@ -2279,6 +2297,9 @@ pub fn export_selection(core: &Core) -> Vec<Effect> {
                 if it.end_binding.as_deref().is_some_and(|b| !kept_ids.contains(b)) {
                     it.end_binding = None;
                 }
+                if it.parent_id.as_deref().is_some_and(|p| !kept_ids.contains(p)) {
+                    it.parent_id = None;
+                }
                 it
             })
             .collect();
@@ -3309,5 +3330,815 @@ mod tests {
         assert_eq!(texts("1/3"), ["notice: Exported 2 images", "error: Skipped 1 images without a source file"]);
         assert_eq!(texts("3/3"), ["error: Skipped 3 images without a source file"]);
         assert_eq!(texts("png"), ["notice: Copied as PNG. Use Save original… for the original file."]);
+    }
+}
+
+// ---- v2: naming templates, Export images / Export scene, Copy as file, PureRef 1.x copy, CPU board render ----
+// docs/plans/2026-12-02-v2.md §2.2 (#31, #110–#113, #141, #155, #176). Originals pass through byte for byte unless
+// the user picked a format conversion or "include cropping" for an edited image.
+
+/// Default naming template: the original file name.
+pub const DEFAULT_NAME_TEMPLATE: &str = "%1";
+
+/// A setting's boolean value, or `default` when it is missing.
+pub(crate) fn setting_bool(core: &Core, key: &str, default: bool) -> bool {
+    match core.settings.get(key) {
+        Some(crate::settings::Value::Bool(value)) => *value,
+        _ => default,
+    }
+}
+
+/// A setting's whole-number value, or `default` when it is missing.
+pub(crate) fn setting_int(core: &Core, key: &str, default: i64) -> i64 {
+    match core.settings.get(key) {
+        Some(crate::settings::Value::Int(value)) => *value,
+        _ => default,
+    }
+}
+
+/// Expand a PureRef naming template: `%0` sanitized board title, `%1` original stem, `%2` 1-based index
+/// zero-padded to the count's width (at least two digits), `%3` `<w>x<h>`. Path separators and `..` are
+/// stripped after expansion, so a template never leaves the chosen folder.
+pub fn expand_name_template(template: &str, title: &str, stem: &str, index: usize, count: usize, size: (u32, u32)) -> String {
+    let digits = count.max(1).to_string().len().max(2);
+    let mut out = String::new();
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        let token = if c == '%' { chars.peek().copied().filter(|d| ('0'..='3').contains(d)) } else { None };
+        match token {
+            Some(d) => {
+                chars.next();
+                match d {
+                    '0' => out.push_str(&safe_title(title, 100)),
+                    '1' => out.push_str(stem),
+                    '2' => out.push_str(&format!("{index:0digits$}")),
+                    _ => out.push_str(&format!("{}x{}", size.0, size.1)),
+                }
+            }
+            None => out.push(c),
+        }
+    }
+    let mut cleaned: String = out.chars().map(|c| if matches!(c, '/' | '\\') { '_' } else { c }).collect();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", ".");
+    }
+    safe_filename_with_ext(&cleaned, "image")
+}
+
+/// File format of an exported or converted image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileFormat {
+    /// The original file, byte for byte.
+    #[default]
+    Original,
+    /// PNG.
+    Png,
+    /// JPEG (quality 95, alpha flattened on white).
+    Jpg,
+    /// BMP.
+    Bmp,
+}
+
+impl FileFormat {
+    /// Every format, in menu order.
+    pub const ALL: [FileFormat; 4] = [FileFormat::Original, FileFormat::Png, FileFormat::Jpg, FileFormat::Bmp];
+
+    /// Stable id used in dialogs.
+    pub fn id(self) -> &'static str {
+        match self {
+            FileFormat::Original => "original",
+            FileFormat::Png => "png",
+            FileFormat::Jpg => "jpg",
+            FileFormat::Bmp => "bmp",
+        }
+    }
+
+    /// Parse [`FileFormat::id`].
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.id() == id)
+    }
+
+    /// File extension, `None` for the original's own.
+    pub fn ext(self) -> Option<&'static str> {
+        match self {
+            FileFormat::Original => None,
+            other => Some(other.id()),
+        }
+    }
+
+    /// MIME of an encoded file in this format.
+    pub fn mime(self) -> Option<&'static str> {
+        match self {
+            FileFormat::Original => None,
+            FileFormat::Png => Some("image/png"),
+            FileFormat::Jpg => Some("image/jpeg"),
+            FileFormat::Bmp => Some("image/bmp"),
+        }
+    }
+}
+
+/// Encode RGBA pixels as `format` (`Original` means PNG here).
+#[cfg(feature = "cpu-export")]
+pub(crate) fn encode_as(image: &image::RgbaImage, format: FileFormat) -> Result<Vec<u8>> {
+    let mut out = Cursor::new(Vec::new());
+    match format {
+        FileFormat::Jpg => {
+            let mut rgb = image::RgbImage::new(image.width(), image.height());
+            for (dst, src) in rgb.pixels_mut().zip(image.pixels()) {
+                let a = u32::from(src[3]);
+                for i in 0..3 {
+                    dst[i] = ((u32::from(src[i]) * a + 255 * (255 - a) + 127) / 255) as u8;
+                }
+            }
+            rgb.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95))?;
+        }
+        FileFormat::Bmp => image.write_to(&mut out, image::ImageFormat::Bmp)?,
+        FileFormat::Png | FileFormat::Original => image.write_to(&mut out, image::ImageFormat::Png)?,
+    }
+    Ok(out.into_inner())
+}
+
+/// Decode an original upright for a user-confirmed conversion (shared with Manage images).
+#[cfg(feature = "cpu-export")]
+pub(crate) fn decode_upright_rgba(bytes: &[u8]) -> Result<image::RgbaImage> {
+    Ok(decode_source(bytes).context(tr("This image format can't be opened"))?.into_rgba8())
+}
+
+/// Options of the Export images dialog (`#110`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImagesOptions {
+    /// Output format.
+    pub format: FileFormat,
+    /// Apply crop, mask, flips and adjustments (edited images become a render of what the board shows).
+    pub include_cropping: bool,
+    /// `%0–%3` naming template.
+    pub template: String,
+}
+
+impl Default for ImagesOptions {
+    fn default() -> Self {
+        Self { format: FileFormat::Original, include_cropping: true, template: DEFAULT_NAME_TEMPLATE.into() }
+    }
+}
+
+/// Images an export writes: the selected images, else every visible image on the board, in board order.
+pub fn image_targets<'a>(board: &'a Board, selection: &[String]) -> Vec<&'a Node> {
+    let selected = selected_images(board, selection);
+    let mut out: Vec<&Node> = if selected.is_empty() {
+        board.items().into_iter().filter(|it| !it.hidden && crate::transform::is_image(it)).collect()
+    } else {
+        selected
+    };
+    out.retain(|it| it.asset.is_some());
+    out
+}
+
+/// Pixel size an export of `item` writes, for `%3`.
+fn output_size(core: &Core, item: &Node, include_cropping: bool) -> (u32, u32) {
+    let asset = item.asset.as_deref().and_then(|id| core.library.assets.get(id));
+    let (w, h) = asset.map_or((item.width, item.height), |a| (a.width, a.height));
+    let crop = if include_cropping { item.crop.unwrap_or(FULL_CROP) } else { FULL_CROP };
+    ((w * crop[2]).round().max(1.0) as u32, (h * crop[3]).round().max(1.0) as u32)
+}
+
+/// Names of the files an export writes (`%0–%3` expanded, deduplicated), with the extension each gets.
+pub fn export_names(core: &Core, items: &[&Node], opts: &ImagesOptions) -> Vec<String> {
+    let title = core.board.as_ref().map(|b| b.title().to_owned()).unwrap_or_default();
+    let mut used = BTreeSet::new();
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let asset = item.asset.as_deref().and_then(|id| core.library.assets.get(id));
+            let ext = match opts.format.ext() {
+                Some(ext) => ext.to_owned(),
+                None if opts.include_cropping && edit_snapshot(item).is_some() => "png".to_owned(),
+                None => {
+                    let name = image_save_name(item, asset, &output_mime(asset, None));
+                    name.rsplit_once('.').map_or("png", |(_, ext)| ext).to_owned()
+                }
+            };
+            let stem = expand_name_template(
+                &opts.template, &title, &image_original_stem(item, asset), i + 1, items.len(),
+                output_size(core, item, opts.include_cropping),
+            );
+            dedup_file_name(&stem, &ext, &mut used)
+        })
+        .collect()
+}
+
+/// Bytes one image exports as: the original whenever no conversion or cropping applies.
+#[cfg(feature = "cpu-export")]
+fn export_image_bytes(core: &Core, item: &Node, opts: &ImagesOptions) -> Result<Vec<u8>> {
+    if opts.include_cropping && edit_snapshot(item).is_some() {
+        let image = processed_image(core, item)?;
+        return encode_as(&image, opts.format);
+    }
+    let hash = item.asset.as_deref().context(tr("Original image file is unavailable."))?;
+    let bytes = library::blob(core, hash).context(tr("Original image file is unavailable."))?;
+    let mime = output_mime(core.library.assets.get(hash), Some(&bytes));
+    match opts.format.mime() {
+        None => Ok(bytes),
+        Some(target) if target == mime => Ok(bytes),
+        Some(_) => encode_as(&decode_upright_rgba(&bytes)?, opts.format),
+    }
+}
+
+/// Write the target images into `folder` (desktop) or hand them to the download sink (web).
+pub fn export_images_to(core: &Core, folder: String, opts: &ImagesOptions) -> Vec<Effect> {
+    let Some(board) = core.board.as_ref() else {
+        return vec![Effect::Error(tr("No board is open.").into_owned())];
+    };
+    let items = image_targets(board, &core.selection);
+    if items.is_empty() {
+        return vec![Effect::Error(tr("No images could be exported.").into_owned()), Effect::View];
+    }
+    let names = export_names(core, &items, opts);
+    #[cfg(feature = "cpu-export")]
+    {
+        let mut files = Vec::new();
+        let mut failed = 0usize;
+        for (item, name) in items.iter().zip(names) {
+            match export_image_bytes(core, item, opts) {
+                Ok(bytes) => files.push((name, bytes)),
+                Err(_) => failed += 1,
+            }
+        }
+        if files.is_empty() {
+            return vec![Effect::Error(tr("No images could be exported.").into_owned()), Effect::View];
+        }
+        let mut effects = Vec::new();
+        if failed > 0 {
+            effects.push(Effect::Notice(trf("Skipped {count} images without a source file", &[("count", &failed.to_string())])));
+        }
+        let notice = exported_notice(files.len());
+        effects.extend([Effect::SaveFiles { folder, files }, Effect::Notice(notice), Effect::View]);
+        effects
+    }
+    #[cfg(not(feature = "cpu-export"))]
+    {
+        // Web: the shell reads each blob (and renders edits in its worker); format conversion is desktop-only.
+        let _ = folder;
+        let outputs: Vec<ImageOutput> = items
+            .iter()
+            .zip(names)
+            .filter_map(|(item, name)| {
+                let mut out = if opts.include_cropping { image_output(core, item) } else { original_output(core, item) }.ok()?;
+                out.name = name;
+                Some(out)
+            })
+            .collect();
+        vec![Effect::ImageOutputs { target: OutputTarget::Download, text: String::new(), items: outputs, fallback: None }, Effect::View]
+    }
+}
+
+/// Start Export images: ask for a folder where the platform has a picker, else download right away.
+pub fn start_export_images(core: &Core, purpose: &str, opts: &ImagesOptions) -> Vec<Effect> {
+    if core.caps.folder_picker {
+        vec![Effect::PickFolder { purpose: purpose.into() }]
+    } else {
+        export_images_to(core, String::new(), opts)
+    }
+}
+
+/// Options of the Export scene dialog (`#111`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneOptions {
+    /// Output width in pixels.
+    pub width: u32,
+    /// Output height in pixels.
+    pub height: u32,
+    /// Fill with the canvas colour (else transparent).
+    pub background: bool,
+    /// Empty border in pixels around the content.
+    pub border: u32,
+    /// With a selection, also export items parented to the selected ones.
+    pub include_children: bool,
+}
+
+impl Default for SceneOptions {
+    fn default() -> Self {
+        Self { width: 1920, height: 1080, background: true, border: 0, include_children: true }
+    }
+}
+
+/// Largest Export scene side in pixels.
+pub const MAX_SCENE_SIDE: u32 = 16384;
+
+/// Items an Export scene draws: the whole board, or the selection (with frame contents and, when asked,
+/// every descendant parented to a selected item).
+pub fn scene_items(board: &Board, selection: &[String], include_children: bool) -> Vec<Node> {
+    if selection.is_empty() {
+        return target_items(board, selection);
+    }
+    let mut out = if include_children {
+        target_items(board, selection)
+    } else {
+        selection.iter().filter_map(|id| board.get(id)).filter(|it| !it.hidden).cloned().collect()
+    };
+    if include_children {
+        let mut ids: BTreeSet<String> = out.iter().map(|it| it.id.clone()).collect();
+        loop {
+            let added: Vec<Node> = board
+                .items()
+                .into_iter()
+                .filter(|it| !it.hidden && !ids.contains(&it.id) && it.parent_id.as_ref().is_some_and(|p| ids.contains(p)))
+                .cloned()
+                .collect();
+            if added.is_empty() {
+                break;
+            }
+            ids.extend(added.iter().map(|it| it.id.clone()));
+            out.extend(added);
+        }
+    }
+    out.sort_by(|a, b| a.z.total_cmp(&b.z).then(a.id.cmp(&b.id)));
+    out
+}
+
+/// Opaque canvas colour of the board.
+#[cfg(all(feature = "cpu-export", not(target_arch = "wasm32")))]
+fn canvas_rgba(core: &Core) -> [u8; 4] {
+    let mut bg = cpu_raster::rgba_from_u32(core.canvas_style().void_color);
+    bg[3] = 255;
+    bg
+}
+
+/// Rasterize `items` in bounded-memory chunks with per-item downscaling to output pixel footprint, fitted
+/// inside `width`×`height` minus `border`. `letterbox` keeps the exact output size (content centred);
+/// otherwise the PNG is the fitted content plus the border. Works for boards well over `MAX_SVG_MEDIA_BYTES`.
+#[cfg(all(feature = "cpu-export", not(target_arch = "wasm32")))]
+fn render_items_png(
+    core: &Core, items: &[Node], width: u32, height: u32, background: Option<[u8; 4]>, border: u32, letterbox: bool,
+) -> Result<Vec<u8>> {
+    const CHUNK_MEDIA_BYTES: usize = 16 * 1024 * 1024;
+    let (width, height) = (width.clamp(1, MAX_SCENE_SIDE), height.clamp(1, MAX_SCENE_SIDE));
+    let border = border.min(width.min(height).saturating_sub(1) / 2);
+    let visible: Vec<Node> = items.iter().filter(|it| !it.hidden).cloned().collect();
+    ensure!(!visible.is_empty(), "{}", tr("Add something to the board before exporting."));
+    let resolved = resolve_connectors(&visible);
+    let refs: Vec<&Node> = resolved.iter().collect();
+    let ext = camera::extent(&refs).context(tr("Add something to the board before exporting."))?;
+    let vx = ext[0] - 24.0;
+    let vy = ext[1] - 40.0;
+    let vw = ((ext[2] - ext[0]) + 48.0).max(1.0);
+    let vh = ((ext[3] - ext[1]) + 64.0).max(1.0);
+    let inner_w = f64::from(width - 2 * border);
+    let inner_h = f64::from(height - 2 * border);
+    let fit = (inner_w / vw).min(inner_h / vh);
+    let pw = ((vw * fit).round() as u32).clamp(1, width - 2 * border);
+    let ph = ((vh * fit).round() as u32).clamp(1, height - 2 * border);
+    let max_side = pw.max(ph).max(1);
+    let (cw, ch) = if letterbox { (width, height) } else { (pw + 2 * border, ph + 2 * border) };
+    let mut canvas = image::RgbaImage::from_pixel(cw, ch, image::Rgba(background.unwrap_or([0; 4])));
+    let ox = i64::from((cw.saturating_sub(pw)) / 2);
+    let oy = i64::from((ch.saturating_sub(ph)) / 2);
+
+    let flush = |nodes_svg: &mut String, chunk_bytes: &mut usize, canvas: &mut image::RgbaImage| -> Result<()> {
+        if nodes_svg.is_empty() {
+            return Ok(());
+        }
+        let svg = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{pw}\" height=\"{ph}\" \
+             viewBox=\"{vx} {vy} {vw} {vh}\" shape-rendering=\"geometricPrecision\">{nodes_svg}</svg>"
+        );
+        nodes_svg.clear();
+        *chunk_bytes = 0;
+        let content = ref_pur::decode::svg_rgba(svg.as_bytes(), max_side)?;
+        drop(svg);
+        image::imageops::overlay(canvas, &content, ox, oy);
+        Ok(())
+    };
+
+    let mut nodes_svg = String::new();
+    let mut chunk_bytes = 0usize;
+    let mut chunk_urls: BTreeMap<_, (String, bool)> = BTreeMap::new();
+
+    for it in &resolved {
+        let mut href: Option<String> = if it.kind == Kind::Image {
+            it.url.as_deref().and_then(|u| media::validate_http_url(u).ok())
+        } else {
+            None
+        };
+        let mut pre_cropped = false;
+
+        if let Some(asset_id) = it.asset.as_deref() {
+            let blob_id = if matches!(it.kind, Kind::Gif | Kind::Video) {
+                core.library
+                    .assets
+                    .get(asset_id)
+                    .and_then(|a| a.poster.as_deref())
+                    .or(Some(asset_id))
+            } else {
+                Some(asset_id)
+            };
+            if let Some(id) = blob_id {
+                let target_w = ((it.width * fit).ceil() as u32).clamp(1, max_side);
+                let target_h = ((it.height * fit).ceil() as u32).clamp(1, max_side);
+                let adjust = it.adjust.filter(|a| !a.is_identity());
+                let crop_bits = it.crop.map(|c| c.map(f64::to_bits));
+                let key = (id.to_owned(), target_w, target_h, crop_bits, it.adjust_key());
+                if let Some((cached_url, cached_cropped)) = chunk_urls.get(&key) {
+                    href = Some(cached_url.clone());
+                    pre_cropped = *cached_cropped;
+                } else if let Some(bytes) = library::blob(core, id) {
+                    let original_mime = output_mime(core.library.assets.get(id), Some(&bytes));
+                    let svg_safe = matches!(
+                        original_mime.as_str(),
+                        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml"
+                    );
+                    let probed = ref_pur::probe::probe(&bytes);
+                    let fast_keep = adjust.is_none()
+                        && it.crop.is_none()
+                        && svg_safe
+                        && bytes.len() <= 256 * 1024
+                        && probed.as_ref().is_some_and(|p| {
+                            p.orientation <= 1 && p.width <= target_w && p.height <= target_h
+                        });
+                    let prepared: Option<(String, Vec<u8>, bool)> = if fast_keep {
+                        Some((original_mime, bytes, false))
+                    } else {
+                        match decode_source(&bytes) {
+                            Ok(decoded) => {
+                                drop(bytes);
+                                let mut image = decoded.into_rgba8();
+                                if let Some(adjust) = adjust {
+                                    cpu_svg::adjust_source(&mut image, &adjust, it.crop);
+                                }
+                                let mut cropped = false;
+                                if let Some(c) = it.crop {
+                                    let (iw, ih) = image.dimensions();
+                                    if iw > 0 && ih > 0 {
+                                        let cx = ((c[0].clamp(0.0, 1.0) * f64::from(iw)).floor() as u32)
+                                            .min(iw.saturating_sub(1));
+                                        let cy = ((c[1].clamp(0.0, 1.0) * f64::from(ih)).floor() as u32)
+                                            .min(ih.saturating_sub(1));
+                                        let cw_px = ((c[2].clamp(0.0, 1.0) * f64::from(iw)).round().max(1.0) as u32)
+                                            .min(iw.saturating_sub(cx))
+                                            .max(1);
+                                        let ch_px = ((c[3].clamp(0.0, 1.0) * f64::from(ih)).round().max(1.0) as u32)
+                                            .min(ih.saturating_sub(cy))
+                                            .max(1);
+                                        image = image::imageops::crop_imm(&image, cx, cy, cw_px, ch_px).to_image();
+                                        cropped = true;
+                                    }
+                                }
+                                let (rw, rh) = image.dimensions();
+                                if rw > target_w || rh > target_h {
+                                    image = image::imageops::resize(
+                                        &image,
+                                        rw.min(target_w),
+                                        rh.min(target_h),
+                                        image::imageops::FilterType::Triangle,
+                                    );
+                                }
+                                let encoded = png_bytes(&image)?;
+                                Some(("image/png".to_owned(), encoded, cropped))
+                            }
+                            Err(e) if adjust.is_some() => return Err(e),
+                            Err(_) if svg_safe && bytes.len() <= CHUNK_MEDIA_BYTES => {
+                                Some((original_mime, bytes, false))
+                            }
+                            Err(_) => None,
+                        }
+                    };
+                    if let Some((mime, encoded, cropped)) = prepared {
+                        if chunk_bytes > 0 && chunk_bytes.saturating_add(encoded.len()) > CHUNK_MEDIA_BYTES {
+                            flush(&mut nodes_svg, &mut chunk_bytes, &mut canvas)?;
+                            chunk_urls.clear();
+                        }
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&encoded);
+                        let url = format!("data:{mime};base64,{b64}");
+                        chunk_bytes = chunk_bytes.saturating_add(encoded.len());
+                        chunk_urls.insert(key, (url.clone(), cropped));
+                        href = Some(url);
+                        pre_cropped = cropped;
+                    }
+                }
+            }
+        }
+
+        if pre_cropped {
+            let mut stripped = it.clone();
+            stripped.crop = None;
+            nodes_svg.push_str(&cpu_svg::svg_node(&stripped, href.as_deref()));
+        } else {
+            nodes_svg.push_str(&cpu_svg::svg_node(it, href.as_deref()));
+        }
+        if chunk_bytes >= CHUNK_MEDIA_BYTES {
+            flush(&mut nodes_svg, &mut chunk_bytes, &mut canvas)?;
+            chunk_urls.clear();
+        }
+    }
+
+    flush(&mut nodes_svg, &mut chunk_bytes, &mut canvas)?;
+    png_bytes(&canvas)
+}
+
+/// CPU PNG of the whole board at exactly `width`×`height` on the canvas colour, for `.pur` thumbnails and
+/// `-c exportScene` (`#155`, `#176`).
+#[cfg(all(feature = "cpu-export", not(target_arch = "wasm32")))]
+pub fn render_board_png_cpu(core: &Core, width: u32, height: u32) -> Result<Vec<u8>> {
+    let board = core.board.as_ref().context(tr("No board is open."))?;
+    let items = target_items(board, &[]);
+    render_items_png(core, &items, width, height, Some(canvas_rgba(core)), 0, true)
+}
+
+/// CPU board rendering needs `resvg`, which only native builds carry.
+#[cfg(not(all(feature = "cpu-export", not(target_arch = "wasm32"))))]
+pub fn render_board_png_cpu(_core: &Core, _width: u32, _height: u32) -> Result<Vec<u8>> {
+    anyhow::bail!("CPU board rendering is not available in this build")
+}
+
+/// Side of the scene thumbnail a `.pur` export embeds.
+pub const SCENE_THUMB_SIDE: u32 = 256;
+
+/// The `.pur` scene thumbnail (`generateSceneThumbnails`, `#155`): the board fitted in 256 px, or `None`.
+#[cfg(all(feature = "cpu-export", not(target_arch = "wasm32")))]
+pub(crate) fn scene_thumbnail_png(core: &Core, items: &[Node]) -> Option<Vec<u8>> {
+    if !setting_bool(core, "generateSceneThumbnails", true) {
+        return None;
+    }
+    let visible: Vec<Node> = items.iter().filter(|it| !it.hidden).cloned().collect();
+    render_items_png(core, &visible, SCENE_THUMB_SIDE, SCENE_THUMB_SIDE, Some(canvas_rgba(core)), 0, false).ok()
+}
+
+/// Export scene: a PNG of the board or selection at the dialog's size.
+pub fn export_scene(core: &Core, opts: &SceneOptions) -> Vec<Effect> {
+    let Some(board) = core.board.as_ref() else {
+        return vec![Effect::Error(tr("No board is open.").into_owned())];
+    };
+    let items = scene_items(board, &core.selection, opts.include_children);
+    if items.is_empty() {
+        return vec![Effect::Error(tr("Add something to the board before exporting.").into_owned())];
+    }
+    let name = format!("{}.png", safe_title(board.title(), 100));
+    #[cfg(all(feature = "cpu-export", not(target_arch = "wasm32")))]
+    {
+        let background = opts.background.then(|| canvas_rgba(core));
+        match render_items_png(core, &items, opts.width, opts.height, background, opts.border, true) {
+            Ok(bytes) => vec![Effect::SaveFile { name, bytes }, Effect::View],
+            Err(err) => vec![Effect::Error(err.to_string()), Effect::View],
+        }
+    }
+    #[cfg(not(all(feature = "cpu-export", not(target_arch = "wasm32"))))]
+    {
+        // Web: the shell renderer rasterizes the fitted rect (transparent, no letterbox).
+        let Some((rect, _)) = selection_rect(&items) else {
+            return vec![Effect::Error(tr("Add something to the board before exporting.").into_owned())];
+        };
+        let scale = (f64::from(opts.width.clamp(1, MAX_SCENE_SIDE)) / rect[2].max(1.0))
+            .min(f64::from(opts.height.clamp(1, MAX_SCENE_SIDE)) / rect[3].max(1.0));
+        vec![Effect::RenderPng { name, rect, scale, items: items.into_iter().map(|it| it.id).collect() }]
+    }
+}
+
+/// `clipboardMaxImagePx` (`#141`): longest side of a rendered clipboard image, `0` = no limit.
+pub fn clipboard_max_px(core: &Core) -> u32 {
+    setting_int(core, "clipboardMaxImagePx", 10_000).clamp(0, 32_768) as u32
+}
+
+/// Scale a rendered PNG down so its longest side is at most `max_px` (`0` keeps it).
+#[cfg(feature = "cpu-export")]
+fn cap_render(bytes: Vec<u8>, max_px: u32) -> Vec<u8> {
+    if max_px == 0 {
+        return bytes;
+    }
+    let Ok(image) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png) else { return bytes };
+    let longest = image.width().max(image.height());
+    if longest <= max_px {
+        return bytes;
+    }
+    let f = f64::from(max_px) / f64::from(longest);
+    let w = ((f64::from(image.width()) * f).round() as u32).max(1);
+    let h = ((f64::from(image.height()) * f).round() as u32).max(1);
+    let small = image::imageops::resize(&image.into_rgba8(), w, h, image::imageops::FilterType::Lanczos3);
+    png_bytes(&small).unwrap_or(bytes)
+}
+
+/// `CopyAsFile` (`#113`): the selected images as files on the clipboard — originals byte for byte, edited
+/// images as a PNG render capped by `clipboardMaxImagePx`.
+#[cfg(feature = "cpu-export")]
+pub fn copy_as_file(core: &mut Core) -> Vec<Effect> {
+    let Some(board) = core.board.as_ref() else {
+        return vec![Effect::Error(tr("No board is open.").into_owned())];
+    };
+    let images = selected_images(board, &core.selection);
+    if images.is_empty() {
+        return vec![Effect::Error(tr("Select a single image or GIF.").into_owned())];
+    }
+    let max_px = clipboard_max_px(core);
+    let mut used = BTreeSet::new();
+    let mut files = Vec::new();
+    for item in images {
+        let Ok((name, _, bytes)) = image_output_bytes(core, item) else { continue };
+        let bytes = if edit_snapshot(item).is_some() { cap_render(bytes, max_px) } else { bytes };
+        let asset = item.asset.as_deref().and_then(|id| core.library.assets.get(id));
+        let ext = name.rsplit_once('.').map_or("png", |(_, ext)| ext).to_owned();
+        files.push((dedup_file_name(&image_original_stem(item, asset), &ext, &mut used), bytes));
+    }
+    if files.is_empty() {
+        return vec![Effect::Error(tr("Original image file is unavailable.").into_owned())];
+    }
+    vec![Effect::CopyFiles(files), Effect::View]
+}
+
+/// Web: browsers cannot put files on the clipboard, so this copies the image itself.
+#[cfg(not(feature = "cpu-export"))]
+pub fn copy_as_file(core: &mut Core) -> Vec<Effect> {
+    copy_image(core)
+}
+
+/// `ExportPurLegacy` (`#112`): a PureRef 1.x `.pur` copy, warning when images become PNG in that copy.
+pub fn export_pur_legacy(core: &mut Core) -> Vec<Effect> {
+    library::export_pur_legacy(core)
+}
+
+#[cfg(all(test, feature = "cpu-export"))]
+mod v2_tests {
+    use super::*;
+    use crate::library::tests::{setup, successful};
+
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([200, 30, 40, 255]));
+        png_bytes(&img).unwrap()
+    }
+
+    fn board_with_images(names: &[(&str, Vec<u8>)]) -> Core {
+        let (mut core, _, _) = setup();
+        successful(library::create(&mut core, "My Board", ""));
+        for (name, bytes) in names {
+            successful(library::file(&mut core, "add-media", name, bytes.clone()));
+        }
+        core.selection.clear();
+        core
+    }
+
+    #[test]
+    fn name_template_expands_tokens_and_strips_traversal() {
+        let cases = [
+            ("%1", "shot", 1, 3, "shot"),
+            ("%0-%2", "shot", 4, 9, "My Board-04"),
+            ("%2_%1", "a", 7, 120, "007_a"),
+            ("%1@%3", "a", 1, 1, "a@640x480"),
+            ("../../%1", "x", 1, 1, "_._x"),
+            ("..\\%1/..", "x", 1, 1, "_x_"),
+            ("100%", "x", 1, 1, "100%"),
+            ("", "x", 1, 1, "image"),
+            // Windows device names get a prefix; look-alikes do not.
+            ("%1", "con", 1, 1, "_con"),
+            ("%1", "Lpt9.v2", 1, 1, "_Lpt9.v2"),
+            ("%1", "console", 1, 1, "console"),
+            ("%1", "com0", 1, 1, "com0"),
+        ];
+        for (template, stem, index, count, want) in cases {
+            let got = expand_name_template(template, "My Board", stem, index, count, (640, 480));
+            assert_eq!(got, want, "{template}");
+            assert!(!got.contains('/') && !got.contains('\\') && !got.contains(".."), "{got}");
+        }
+    }
+
+    #[test]
+    fn export_images_keep_originals_and_convert_only_when_asked() {
+        let original = png(8, 6);
+        let mut core = board_with_images(&[("red.png", original.clone()), ("blue.png", png(4, 4))]);
+        let opts = ImagesOptions { template: "%0_%2".into(), ..ImagesOptions::default() };
+        let effects = export_images_to(&core, "/tmp/out".into(), &opts);
+        let files = effects.iter().find_map(|e| match e { Effect::SaveFiles { files, .. } => Some(files.clone()), _ => None }).unwrap();
+        assert_eq!(files.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["My Board_01.png", "My Board_02.png"]);
+        assert_eq!(files[0].1, original, "original bytes pass through untouched");
+
+        let jpg = ImagesOptions { format: FileFormat::Jpg, ..ImagesOptions::default() };
+        let effects = export_images_to(&core, "/tmp/out".into(), &jpg);
+        let files = effects.iter().find_map(|e| match e { Effect::SaveFiles { files, .. } => Some(files.clone()), _ => None }).unwrap();
+        assert_eq!(files[0].0, "red.jpg");
+        assert_eq!(library::sniff_mime_and_dims(&files[0].1).0, "image/jpeg");
+
+        // A cropped image: with cropping it exports the crop's pixels, without it the original.
+        let id = core.board().unwrap().items().iter().find(|n| n.kind == Kind::Image).unwrap().id.clone();
+        let mut node = core.board().unwrap().get(&id).unwrap().clone();
+        node.crop = Some([0.0, 0.0, 0.5, 0.5]);
+        successful(core.commit_board(ref_editor::Command::Put { items: vec![node] }));
+        core.selection = vec![id];
+        let cropped = export_images_to(&core, String::new(), &ImagesOptions { template: "%1 %3".into(), ..ImagesOptions::default() });
+        let files = cropped.iter().find_map(|e| match e { Effect::SaveFiles { files, .. } => Some(files.clone()), _ => None }).unwrap();
+        let (_, w, h) = library::sniff_mime_and_dims(&files[0].1);
+        assert_eq!((files[0].0.as_str(), w, h), ("red 4x3.png", 4.0, 3.0));
+        let uncropped = export_images_to(&core, String::new(), &ImagesOptions { include_cropping: false, ..ImagesOptions::default() });
+        let files = uncropped.iter().find_map(|e| match e { Effect::SaveFiles { files, .. } => Some(files.clone()), _ => None }).unwrap();
+        assert_eq!(files[0].1, original);
+    }
+
+    #[test]
+    fn render_board_png_cpu_has_the_exact_size_and_scene_export_letterboxes() {
+        let core = board_with_images(&[("red.png", png(40, 20))]);
+        let bytes = render_board_png_cpu(&core, 200, 100).unwrap();
+        let img = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(img.dimensions(), (200, 100));
+        let centre = img.get_pixel(100, 50).0;
+        assert!(centre[0] > 150 && centre[1] < 80, "the image is drawn: {centre:?}");
+
+        let opts = SceneOptions { width: 300, height: 300, background: false, border: 10, include_children: true };
+        let effects = export_scene(&core, &opts);
+        let Some(Effect::SaveFile { name, bytes }) = effects.first() else { panic!("{effects:?}") };
+        let img = image::load_from_memory(bytes).unwrap().into_rgba8();
+        assert_eq!((name.as_str(), img.dimensions()), ("My Board.png", (300, 300)));
+        assert_eq!(img.get_pixel(0, 0).0[3], 0, "no background: transparent corners");
+    }
+
+    #[test]
+    fn export_scene_and_cpu_render_handle_boards_over_64_mib() {
+        let mut table = [0u32; 256];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+            *slot = c;
+        }
+        let crc32 = |parts: &[&[u8]]| -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for part in parts {
+                for &b in *part {
+                    crc = table[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
+                }
+            }
+            !crc
+        };
+        // Valid 128×128 PNG padded with a compliant ancillary `tEXt` chunk so each blob is ~3 MiB
+        // (24 distinct blobs = ~72 MiB > 64 MiB MAX_SVG_MEDIA_BYTES) while decoding in milliseconds.
+        let base = png(128, 128);
+        let iend = base.len() - 12;
+        let pad_zeros = vec![b'x'; 3_000_000];
+        let padded_png = |tag: u8| -> Vec<u8> {
+            let mut data = Vec::with_capacity(pad_zeros.len() + 6);
+            data.extend_from_slice(&[b'p', b'0' + (tag / 10), b'0' + (tag % 10), 0]);
+            data.extend_from_slice(&pad_zeros);
+            let mut out = Vec::with_capacity(base.len() + data.len() + 12);
+            out.extend_from_slice(&base[..iend]);
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(b"tEXt");
+            out.extend_from_slice(&data);
+            out.extend_from_slice(&crc32(&[b"tEXt", &data]).to_be_bytes());
+            out.extend_from_slice(&base[iend..]);
+            out
+        };
+
+        let (mut core, _, _) = setup();
+        successful(library::create(&mut core, "Huge Board", ""));
+        let mut total_bytes = 0usize;
+        for i in 0..24u8 {
+            let blob = padded_png(i);
+            total_bytes += blob.len();
+            successful(library::file(&mut core, "add-media", &format!("tile_{i:02}.png"), blob));
+        }
+        assert!(total_bytes > MAX_SVG_MEDIA_BYTES, "fixture must exceed 64 MiB ({total_bytes})");
+        let items = target_items(core.board().unwrap(), &[]);
+        assert!(build_svg(&core, &items).is_err(), "standalone SVG still enforces the 64 MiB cap");
+
+        let cpu_png = render_board_png_cpu(&core, 640, 360).expect("CPU board render succeeds over 64 MiB");
+        let img = image::load_from_memory(&cpu_png).unwrap().into_rgba8();
+        assert_eq!(img.dimensions(), (640, 360));
+
+        let opts = SceneOptions { width: 640, height: 360, background: true, border: 0, include_children: true };
+        let effects = export_scene(&core, &opts);
+        assert!(matches!(effects.first(), Some(Effect::SaveFile { bytes, .. }) if !bytes.is_empty()), "{effects:?}");
+        assert!(scene_thumbnail_png(&core, &items).is_some(), ".pur scene thumbnail also succeeds over 64 MiB");
+    }
+
+    #[test]
+    fn scene_items_follow_parents_only_with_include_children() {
+        let (mut core, _, _) = setup();
+        successful(library::create(&mut core, "Parents", ""));
+        let parent = library::item("p", Kind::Note, 0., 0.);
+        let mut child = library::item("c", Kind::Note, 400., 0.);
+        child.parent_id = Some("p".into());
+        let mut grandchild = library::item("g", Kind::Note, 800., 0.);
+        grandchild.parent_id = Some("c".into());
+        successful(core.commit_board(ref_editor::Command::Put { items: vec![parent, child, grandchild] }));
+        let board = core.board().unwrap();
+        let ids = |items: Vec<Node>| items.into_iter().map(|n| n.id).collect::<BTreeSet<_>>();
+        assert_eq!(ids(scene_items(board, &["p".into()], true)), ["c", "g", "p"].map(String::from).into());
+        assert_eq!(ids(scene_items(board, &["p".into()], false)), ["p"].map(String::from).into());
+    }
+
+    #[test]
+    fn copy_as_file_copies_originals_and_caps_edited_renders() {
+        let original = png(30, 10);
+        let mut core = board_with_images(&[("wide.png", original.clone())]);
+        let id = core.board().unwrap().items()[0].id.clone();
+        core.selection = vec![id.clone()];
+        let effects = copy_as_file(&mut core);
+        assert!(matches!(effects.first(), Some(Effect::CopyFiles(files)) if files == &vec![("wide.png".to_owned(), original.clone())]), "{effects:?}");
+
+        let mut node = core.board().unwrap().get(&id).unwrap().clone();
+        node.flip_x = true;
+        successful(core.commit_board(ref_editor::Command::Put { items: vec![node] }));
+        core.settings.set("clipboardMaxImagePx", crate::settings::Value::Int(15)).unwrap();
+        let effects = copy_as_file(&mut core);
+        let Some(Effect::CopyFiles(files)) = effects.first() else { panic!("{effects:?}") };
+        let (_, w, h) = library::sniff_mime_and_dims(&files[0].1);
+        assert_eq!((w, h), (15.0, 5.0), "an edited render is capped to the clipboard limit");
     }
 }

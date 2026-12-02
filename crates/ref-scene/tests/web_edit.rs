@@ -656,6 +656,8 @@ fn group_selection_zoom_draws_only_the_group_outline_and_handles() {
     let board = ref_core::doc::Board::from_items("Zoom group", items.into(), 1).unwrap();
     core.dispatch(Event::Open(board), &Default::default());
     core.dispatch(Event::Viewport([0., 0., SIZE[0] as f64, SIZE[1] as f64]), &Default::default());
+    // A locked group (the v2 default) shows no transform handles; this test needs them.
+    core.dispatch(Event::Set("groupsLockedByDefault".into(), ref_core::settings::Value::Bool(false)), &Default::default());
     for action in [Action::SelectAll, Action::Group] {
         core.dispatch(Event::Run(action), &core.ui_state(false, false));
     }

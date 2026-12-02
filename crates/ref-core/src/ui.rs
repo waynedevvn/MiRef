@@ -13,6 +13,9 @@ pub struct Node {
     pub widget: Widget,
     /// Child nodes for containers (`Stack`, `Row`, `Grid`, `Group`, `Card`, `Popover` content, `Menu`).
     pub children: Vec<Node>,
+    /// Character ranges (`start..end`) of the label to draw emphasised (palette fuzzy-match spans).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub highlight: Vec<(usize, usize)>,
     /// Id of the row this node is anchored to (the `ctx:sub:<key>` trigger for a `ctx:submenu`), so a shell
     /// can place it beside that row.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -806,6 +809,18 @@ pub enum Panel {
     Empty,
     /// The command palette and app/window picker dialog.
     Palette,
+    /// The Manage images dialog (rename, convert, discard cropped data, relink).
+    ManageImages,
+    /// The Export images dialog.
+    ExportImages,
+    /// The Export scene dialog.
+    ExportScene,
+    /// The help overlay of mouse and key controls.
+    HelpOverlay,
+    /// The application log viewer.
+    LogViewer,
+    /// The save / discard / cancel prompt for an unsaved scene.
+    UnsavedPrompt,
 }
 
 impl Panel {
@@ -841,6 +856,12 @@ impl Panel {
         (Panel::Player, "player"),
         (Panel::Empty, "empty"),
         (Panel::Palette, "palette"),
+        (Panel::ManageImages, "manageImages"),
+        (Panel::ExportImages, "exportImages"),
+        (Panel::ExportScene, "exportScene"),
+        (Panel::HelpOverlay, "helpOverlay"),
+        (Panel::LogViewer, "logViewer"),
+        (Panel::UnsavedPrompt, "unsavedPrompt"),
     ];
 
     /// Stable string name, for example `TopBar` -> `"topBar"`.
@@ -871,11 +892,15 @@ pub fn field_is_live(id: &str) -> bool {
     )
 }
 
-/// Prints like the derived form, leaving `anchor` out while unset so the panel-tree baselines stay stable.
+/// Prints like a derived `Debug`, leaving out `highlight` while empty and `anchor` while unset so the
+/// panel-tree baselines only change for nodes that really carry them.
 impl std::fmt::Debug for Node {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Node");
         s.field("id", &self.id).field("widget", &self.widget).field("children", &self.children);
+        if !self.highlight.is_empty() {
+            s.field("highlight", &self.highlight);
+        }
         if let Some(anchor) = &self.anchor {
             s.field("anchor", anchor);
         }
@@ -886,12 +911,12 @@ impl std::fmt::Debug for Node {
 impl Node {
     /// A node without children.
     pub fn leaf(id: impl Into<String>, widget: Widget) -> Self {
-        Self { id: id.into(), widget, children: Vec::new(), anchor: None, checked: None }
+        Self { id: id.into(), widget, children: Vec::new(), highlight: Vec::new(), anchor: None, checked: None }
     }
 
     /// A container node.
     pub fn with(id: impl Into<String>, widget: Widget, children: Vec<Node>) -> Self {
-        Self { id: id.into(), widget, children, anchor: None, checked: None }
+        Self { id: id.into(), widget, children, highlight: Vec::new(), anchor: None, checked: None }
     }
 
     /// Mark this node as a checkbox row in state `on` (see [`Node::checked`]).

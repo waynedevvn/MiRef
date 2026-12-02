@@ -506,7 +506,7 @@ fn build_single(core: &Core, node: &BoardNode, read_only: bool) -> Node {
     }
 
     if let Some(url) = &node.url
-        && media::validate_http_url(url).is_ok()
+        && crate::text::validate_link_target(url).is_ok()
     {
         children.push(Node::leaf(
             "properties:source",
@@ -901,6 +901,35 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             crate::text::fit(&mut next);
             next
         }),
+        ("properties:text:line-height", Value::Text(v)) => {
+            let cleaned = v.trim().trim_end_matches(['x', 'X']).trim();
+            let Ok(lh) = cleaned.parse::<f64>() else { return Vec::new() };
+            if !lh.is_finite() || lh <= 0. {
+                return Vec::new();
+            }
+            edit_all(core, &ids, Edit::LineHeight(lh))
+        }
+        ("properties:text:para-top" | "properties:text:para-bottom", Value::Text(v)) => {
+            let cleaned = v.trim().trim_end_matches("px").trim();
+            let Ok(px) = cleaned.parse::<f64>() else { return Vec::new() };
+            if !px.is_finite() || px < 0. {
+                return Vec::new();
+            }
+            let edit = if id.ends_with("para-top") {
+                Edit::ParaSpacing { top: Some(px), bottom: None }
+            } else {
+                Edit::ParaSpacing { top: None, bottom: Some(px) }
+            };
+            edit_all(core, &ids, edit)
+        }
+        ("properties:text:compact", Value::Text(v)) => {
+            let compact = match v.as_str() {
+                "compact" => true,
+                "comfortable" => false,
+                _ => return Vec::new(),
+            };
+            edit_all(core, &ids, Edit::Compact(compact))
+        }
         ("properties:text:pad-x" | "properties:text:pad-y", Value::Text(v)) => {
             let cleaned = v.trim().trim_end_matches("px").trim();
             let Ok(amount) = cleaned.parse::<f64>() else { return Vec::new() };
@@ -1169,7 +1198,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         ("properties:equal:height", Value::Click) => run_arrange(core, "equal:height", Layout::Height),
         ("properties:row", Value::Click) => run_arrange(core, "row", Layout::Row),
         ("properties:column", Value::Click) => run_arrange(core, "column", Layout::Column),
-        ("properties:source", Value::Click) => media::open_source_url(core),
+        ("properties:source", Value::Click) => crate::text::open_item_link(core, &first),
         _ => Vec::new(),
     }
 }
@@ -1720,6 +1749,42 @@ mod tests {
     }
 
     #[test]
+    fn text_spacing_compact_style_and_source_link() {
+        let mut core = Core::new(Box::new(NullStore), 1);
+        let mut note = crate::tool::place(crate::tool::Tool::Note, [0., 0.], 1., 0).unwrap();
+        note.id = "note".into();
+        note.text = "Hello".into();
+        note.url = Some("https://example.com/ref".into());
+        core.dispatch(Event::Open(Board::from_items("Board", vec![note], 1).unwrap()), &Default::default());
+        core.selection = vec!["note".into()];
+        core.dialog = Some(Panel::Properties);
+
+        let tree = core.panel(Panel::Properties).unwrap();
+        assert!(tree.find("properties:text:line-height").is_some());
+        assert!(tree.find("properties:text:para-top").is_some());
+        assert!(tree.find("properties:text:para-bottom").is_some());
+        assert!(tree.find("properties:text:compact").is_some());
+        assert!(tree.find("properties:source").is_some());
+
+        core.dispatch(Event::Ui(Panel::Properties, "properties:text:line-height".into(), Value::Text("1.75x".into())), &Default::default());
+        core.dispatch(Event::Ui(Panel::Properties, "properties:text:para-top".into(), Value::Text("5px".into())), &Default::default());
+        core.dispatch(Event::Ui(Panel::Properties, "properties:text:para-bottom".into(), Value::Text("12px".into())), &Default::default());
+        core.dispatch(Event::Ui(Panel::Properties, "properties:text:compact".into(), Value::Text("compact".into())), &Default::default());
+        core.dispatch(Event::Ui(Panel::Properties, "properties:text:font".into(), Value::Text("IBM Plex Mono".into())), &Default::default());
+
+        let updated = core.board().unwrap().get("note").unwrap();
+        let tf = updated.text_format.as_ref().unwrap();
+        assert_eq!(tf.paras[0].line_height, 1.75);
+        assert_eq!(tf.paras[0].top, 5.);
+        assert_eq!(tf.paras[0].bottom, 12.);
+        assert!(updated.compact);
+        assert_eq!(tf.runs[0].font, "IBM Plex Mono");
+
+        let fx = core.dispatch(Event::Ui(Panel::Properties, "properties:source".into(), Value::Click), &Default::default());
+        assert!(fx.iter().any(|e| matches!(e, Effect::OpenUrl(u) if u == "https://example.com/ref")));
+    }
+
+    #[test]
     fn canvas_first_chip_and_table_edits_run_from_properties() {
         let mut core = Core::new(Box::new(NullStore), 1);
         core.set_capabilities(crate::Capabilities::all().with_canvas_first());
@@ -1769,6 +1834,7 @@ mod tests {
 const PAPERS: [(&str, &str); 5] = theme::NOTE_PAPERS;
 fn build_text(core: &Core, node: &BoardNode, locked: bool) -> Node {
     let summary = edit::summarize_text(node);
+    let para_summary = edit::summarize_para(node);
     let tr_choices = |options: &[(&str, &str)]| options.iter().map(|(value, label)| Choice { value: (*value).into(), label: tr_str(label).into_owned(), icon: None }).collect();
     let hi = node.text_format.as_ref().and_then(|f| f.runs.iter().find_map(|r| r.highlight.clone())).unwrap_or_default();
     let padding = crate::text::padding(node);
@@ -1779,12 +1845,22 @@ fn build_text(core: &Core, node: &BoardNode, locked: bool) -> Node {
         .and_then(|f| f.runs.first())
         .map_or(default_font.as_str(), |r| r.font.as_str());
     let has_background = summary.box_fill != "transparent";
-    Node::with("properties", Widget::Stack { gap: 0. }, vec![
+    let line_height_text = format!("{:.2}", para_summary.line_height)
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
+        + "x";
+    let mut sections = vec![
         Node::leaf("properties:title", Widget::Text { text: tr("Text properties").into_owned(), tone: Tone::Normal }),
         Node::with("properties:sec:typography", Widget::Group { title: tr("Typography").into_owned() }, vec![
             Node::leaf("properties:text:font", Widget::Select { label: tr("Font").into_owned(), options: crate::panels::selection::font_family_choices(current_font),
                 value: current_font.into() }),
             Node::leaf("properties:text:align", Widget::Segmented { label: tr("Alignment").into_owned(), options: [("0", tr("Align left"), "text-align-left.svg"), ("1", tr("Align centre"), "text-align-center.svg"), ("2", tr("Align right"), "text-align-right.svg"), ("3", tr("Justify"), "text-align-justify.svg")].into_iter().map(|(v,l,i)| Choice { value: v.into(), label: l.into_owned(), icon: Some(i.into()) }).collect(), value: summary.align.to_string(), show_label: true }),
+            Node::with("properties:text:spacing", Widget::Row { gap: theme::SPACE_6 }, vec![
+                num_field("properties:text:line-height", &tr("Line height"), line_height_text, locked),
+                num_field("properties:text:para-top", &tr("Before"), format!("{}px", para_summary.top.round() as i32), locked),
+                num_field("properties:text:para-bottom", &tr("After"), format!("{}px", para_summary.bottom.round() as i32), locked),
+            ]),
             Node::with("properties:text:highlight-row", Widget::Row { gap: theme::SPACE_6 }, vec![
                 Node::leaf("properties:text:highlight", Widget::Colors { label: tr("Highlight").into_owned(), swatches: crate::panels::selection::HIGHLIGHTS.iter().map(|(v,l)| Choice { value: (*v).into(), label: tr_str(l).into_owned(), icon: None }).collect(), value: hi.clone(), clearable: true, hex_input: true, spectrum: Some(core.color_pickers.spectrum("properties:text:highlight", &hi)), error: String::new() }),
                 Node::leaf("properties:text:clear-highlight", Widget::ActionButton { label: tr("Clear").into_owned(), icon: None, shortcut: None, kind: ButtonKind::Surface, disabled: locked }),
@@ -1798,6 +1874,7 @@ fn build_text(core: &Core, node: &BoardNode, locked: bool) -> Node {
             Node::leaf("properties:text:paper", Widget::Colors { label: String::new(), swatches: tr_choices(&PAPERS), value: if has_background { summary.box_fill.clone() } else { String::new() }, clearable: false, hex_input: false, spectrum: None, error: String::new() }),
             Node::leaf("properties:text:background", Widget::Toggle { label: tr("Show background").into_owned(), value: has_background, disabled: locked }),
             Node::leaf("properties:text:style", Widget::Select { label: tr("Note style").into_owned(), options: vec![Choice { value: "sticky".into(), label: tr("Sticky card").into_owned(), icon: None }, Choice { value: "plain".into(), label: tr("Plain text").into_owned(), icon: None }], value: if node.kind == Kind::Note { "sticky" } else { "plain" }.into() }),
+            Node::leaf("properties:text:compact", Widget::Select { label: tr("Note layout").into_owned(), options: vec![Choice { value: "comfortable".into(), label: tr("Comfortable").into_owned(), icon: None }, Choice { value: "compact".into(), label: tr("Compact").into_owned(), icon: None }], value: if node.compact { "compact" } else { "comfortable" }.into() }),
             Node::leaf("properties:text:wrap", Widget::Select { label: tr("Text box").into_owned(), options: vec![Choice { value: "wrap".into(), label: tr("Wrap to width").into_owned(), icon: None }, Choice { value: "auto".into(), label: tr("Auto width").into_owned(), icon: None }], value: if node.text_box.is_some() { "wrap" } else { "auto" }.into() }),
             Node::leaf("properties:text:screen-size", Widget::Toggle { label: tr("Keep size on screen").into_owned(), value: node.keep_screen_size, disabled: locked }),
         ]),
@@ -1809,5 +1886,22 @@ fn build_text(core: &Core, node: &BoardNode, locked: bool) -> Node {
             Node::leaf("properties:text:rounded", Widget::Toggle { label: tr("Rounded background").into_owned(), value: node.rounded, disabled: locked }),
             Node::leaf("properties:text:outline", Widget::Toggle { label: tr("Outline").into_owned(), value: node.stroke_width > 0., disabled: locked }),
         ]),
-    ])
+    ];
+    if let Some(url) = &node.url
+        && crate::text::validate_link_target(url).is_ok()
+    {
+        sections.push(Node::leaf(
+            "properties:source",
+            Widget::Button {
+                label: tr("Open source URL").into_owned(),
+                icon: Some("external-link.svg".into()),
+                shortcut: None,
+                selected: false,
+                disabled: false,
+                danger: false,
+                swatch: None,
+            },
+        ));
+    }
+    Node::with("properties", Widget::Stack { gap: 0. }, sections)
 }

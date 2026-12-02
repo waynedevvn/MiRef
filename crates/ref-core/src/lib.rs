@@ -190,6 +190,8 @@ pub trait Device {
     fn process_state(&self, _pid: u32) -> ProcessState { ProcessState::Unknown }
     /// Default desktop library folder path displayed when `libraryFolder` is empty.
     fn default_library_dir(&self) -> String { String::new() }
+    /// Real path of `settings.json` on this device, shown in Settings (`#173`); empty when unknown.
+    fn settings_path(&self) -> String { String::new() }
     /// X25519 between this device's node key and `their_public` (a compressed Ed25519 key), for opening sealed
     /// board keys. Shells implement it with `ref_keep::keys::node_dh`.
     fn dh(&self, _their_public: &[u8; 32]) -> Option<[u8; 32]> { None }
@@ -419,6 +421,23 @@ pub enum Event {
     AppWindows(Vec<modes::AppWindow>),
     /// A tracked PureRef held letter (`c`, `d`, `s`, `v`, `z`) was released.
     HeldKeyUp(char),
+    // v2 PureRef parity events (docs/plans/2026-12-02-v2.md §2.1).
+    /// 3Dconnexion SpaceMouse axes, normalized per report.
+    SpaceMouse { dx: f64, dy: f64, dz: f64, rx: f64, ry: f64, rz: f64 },
+    /// RGBA sampled on screen for an `Effect::SampleScreenPixel` request.
+    ScreenPixel([u8; 4]),
+    /// A GIF/video frame extracted for an `Effect::ExtractMediaFrame` request.
+    FramePng { id: String, bytes: Vec<u8>, drag_out: bool },
+    /// A system-wide hotkey registered by `Effect::SyncGlobalHotkeys` fired.
+    GlobalShortcut(Action),
+    /// Log text read for an `Effect::ReadLog` request.
+    LogContent(String),
+    /// The user asked to close the window or tab; the core may prompt about an unsaved scene first.
+    CloseRequested,
+    /// An `Effect::SaveExternalPur` write finished: `error` is `None` when the file is on disk, else why it
+    /// failed (also when the shell had no external `.pur` to write). `mark` identifies the scene revision that
+    /// was written so an older periodic save never completes a newer save-and-close.
+    ExternalPurSaved { mark: Option<String>, error: Option<String> },
 }
 
 /// Requested tab placement for a desktop [`OpenIntent`].
@@ -708,6 +727,27 @@ pub enum Effect {
     /// [`Core`]. The desktop host routes the intent to an existing tab, an empty Home tab, or a new
     /// tab and then calls [`Core::execute_open`] on the chosen session.
     OpenIntent(OpenIntent),
+    // v2 PureRef parity effects (docs/plans/2026-12-02-v2.md §2.1).
+    /// Save the open external `.pur` scene in place, off-thread, without a dialog.
+    SaveExternalPur,
+    /// Put files (`name`, bytes) on the system clipboard.
+    CopyFiles(Vec<(String, Vec<u8>)>),
+    /// Open a local file or folder with the system handler.
+    OpenLocalPath(String),
+    /// Sample the screen pixel at this global logical point; answer with `Event::ScreenPixel`.
+    SampleScreenPixel([f64; 2]),
+    /// Extract the current frame of a GIF/video item; answer with `Event::FramePng`.
+    ExtractMediaFrame { id: String, drag_out: bool },
+    /// Register exactly these system-wide hotkeys (`action`, chord spec).
+    SyncGlobalHotkeys(Vec<(Action, String)>),
+    /// Open, move or close the per-image overlay windows to match this list.
+    SyncOverlayWindows(Vec<modes::OverlayItemWindow>),
+    /// Apply the `.pur` file association and Explorer thumbnail settings.
+    SyncPurAssoc { file_assoc: bool, thumbnails: bool },
+    /// Apply performance settings (cache mode, worker CPU share, screen colour profile).
+    ConfigurePerf { mode: String, cpu_pct: u8, screen_profile: bool },
+    /// Read the application log; answer with `Event::LogContent`.
+    ReadLog,
 }
 
 /// Resolved canvas backdrop, sheet, and grid settings computed by core.
@@ -825,6 +865,8 @@ pub struct Core {
     pub(crate) shape_tool: tool::ShapeTool,
     draw_mode: DrawMode,
     pub(crate) draw_session: bool,
+    /// Parent, group and strokes of the running draw session (`#95`); cleared once the session ends.
+    draw_scope: DrawScope,
     erase_hover: Option<String>,
     select_mode: SelectMode,
     shaped_marquee: Option<select::Marquee>,
@@ -956,6 +998,16 @@ pub struct Core {
     pub(crate) my_comments: std::cell::RefCell<identity::MyComments>,
 }
 
+/// What a draw session ties its strokes to (`#95`): the item selected when it started becomes their parent and the
+/// strokes of one session share a group.
+#[derive(Clone, Debug, Default)]
+struct DrawScope {
+    parent: Option<String>,
+    group: Option<String>,
+    strokes: Vec<String>,
+    started: bool,
+}
+
 impl Core {
     /// Load settings through the store and initialize an empty workspace.
     pub fn new(store: Box<dyn Store>, seed: u64) -> Self {
@@ -986,6 +1038,7 @@ impl Core {
             shape_tool: tool::ShapeTool::default(),
             draw_mode: DrawMode::default(),
             draw_session: false,
+            draw_scope: DrawScope::default(),
             erase_hover: None,
             select_mode: SelectMode::default(),
             shaped_marquee: None,
@@ -1068,6 +1121,8 @@ impl Core {
             lang: i18n::Lang::En,
         };
         core.sync_language();
+        core.gesture.sync_settings(&core.settings);
+        core.apply_undo_limit();
         core
     }
 
@@ -1217,7 +1272,15 @@ impl Core {
     ///
     /// Delegates to [`select::handle_metrics`].
     pub fn handle_metrics(&self) -> select::HandleMetrics {
-        select::handle_metrics(self.coarse_pointer)
+        select::handle_metrics(self.coarse_pointer).with_hit_scale(self.gizmo_hit_scale())
+    }
+
+    /// Hit-test scale for the handles: `gizmoHandleSize` / 10 px, zero while `gizmoEnabled` is off.
+    pub(crate) fn gizmo_hit_scale(&self) -> f64 {
+        if !export::setting_bool(self, "gizmoEnabled", true) {
+            return 0.;
+        }
+        export::setting_int(self, "gizmoHandleSize", 10).clamp(4, 24) as f64 / 10.
     }
 
     /// Persist any dirty board changes and emit pending `net::Out::Doc` updates immediately,
@@ -1664,7 +1727,19 @@ impl Core {
         effects
     }
 
+    /// Push `undoHistorySize` to the open board and the gesture settings to the recognizer.
+    pub(crate) fn apply_undo_limit(&mut self) {
+        let steps = match self.settings.get("undoHistorySize") {
+            Some(settings::Value::Int(n)) => usize::try_from(*n).unwrap_or(200),
+            _ => 200,
+        };
+        if let Some(board) = self.board.as_mut() {
+            board.set_undo_limit(steps.clamp(10, 2000));
+        }
+    }
+
     pub(crate) fn on_setting_applied(&mut self, key: &str) -> Vec<Effect> {
+        self.gesture.sync_settings(&self.settings);
         match key {
             "notifyNews" if self.caps.updates => vec![Effect::CheckNotices],
             "language" => {
@@ -1672,6 +1747,10 @@ impl Core {
                 Vec::new()
             }
             "autoplayMedia" => media::apply_autoplay_setting(self),
+            "undoHistorySize" => {
+                self.apply_undo_limit();
+                Vec::new()
+            }
             "userColor" | "displayName" => sync::update_user(self),
             "syncConnection" | "syncRelayUrl" => sync::on_sync_settings_changed(self),
             "canvasFlipX" => {
@@ -1838,6 +1917,19 @@ impl Core {
     /// Read the currently selected item IDs.
     pub fn selection(&self) -> &[String] {
         &self.selection
+    }
+
+    /// Restore a saved selection list (dropping any IDs no longer present on the board).
+    pub fn restore_selection(&mut self, ids: Vec<String>) -> Vec<Effect> {
+        let valid: Vec<String> = match &self.board {
+            Some(board) => ids.into_iter().filter(|id| board.get(id).is_some()).collect(),
+            None => Vec::new(),
+        };
+        if valid == self.selection {
+            return Vec::new();
+        }
+        self.selection = valid;
+        vec![Effect::Selection, Effect::View]
     }
 
     /// Read the active navigation or placement tool.
@@ -2232,7 +2324,12 @@ impl Core {
         let members = self.selected_group_members()?;
         self.group_frame_recomputes.set(self.group_frame_recomputes.get() + 1);
         let mut zoom_dependent = false;
-        let mut locked = false;
+        // A locked Group record (Layers lock, bar button) locks the whole group like locked members.
+        let mut locked = self.board.as_ref().is_some_and(|board| {
+            members.first().and_then(|item| board.item_outermost_group(item)).is_some_and(|root| {
+                board.groups().get(root).is_some_and(|g| g.locked)
+            })
+        });
         let mut visible = Vec::with_capacity(members.len());
         for item in &members {
             locked |= item.locked;
@@ -2265,7 +2362,11 @@ impl Core {
             return cached.group.as_ref().map(|g| g.locked);
         }
         if self.has_remote_previews() {
-            return self.selected_group_members().map(|members| members.iter().any(|item| item.locked));
+            let board = self.board.as_ref()?;
+            return self.selected_group_members().map(|members| {
+                members.iter().any(|item| item.locked)
+                    || members.first().and_then(|item| board.item_outermost_group(item)).is_some_and(|root| board.groups().get(root).is_some_and(|g| g.locked))
+            });
         }
         self.cached_selected_group(false, self.shown_camera().zoom).map(|group| group.locked)
     }
@@ -2497,6 +2598,7 @@ impl Core {
             | gesture::State::Crop { .. }
             | gesture::State::Create { .. }
             | gesture::State::Erase { .. }
+            | gesture::State::ContinuousSelect { .. }
             | gesture::State::Marquee { .. } => {
                 return if self.tool == Tool::Select { CanvasCursor::Default } else { CanvasCursor::Crosshair };
             }
@@ -2710,7 +2812,7 @@ impl Core {
                 at: hud_near_pointer(*pointer, self.viewport),
             }),
             gesture::State::ColorProbe { .. } => self.color_probe.map(|(rgb, at)| HudView {
-                text: format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
+                text: gesture::color_hud_text(rgb),
                 swatch: Some(rgb),
                 at: hud_near_pointer(at, self.viewport),
             }),
@@ -2721,7 +2823,7 @@ impl Core {
                 let px = (u * sw + 1e-6).floor().clamp(0.0, (sw - 1.0).max(0.0)) as u64;
                 let py = (v * sh + 1e-6).floor().clamp(0.0, (sh - 1.0).max(0.0)) as u64;
                 Some(HudView {
-                    text: format!("{px}, {py}"),
+                    text: gesture::image_info_text(item, Some((sw, sh)), Some([px, py])),
                     swatch: None,
                     at: hud_near_pointer(*at, self.viewport),
                 })
@@ -2937,6 +3039,15 @@ impl Core {
                         Vec::new()
                     };
                 }
+                // Escape leaves an entered group only when nothing above the canvas (menu, dialog,
+                // slideshow, overlay, crop mode, colour pick) is waiting for it.
+                if keys::is_cancel_chord(&chord) && self.gesture.entered_group().is_some()
+                    && self.dialog.is_none() && self.popover.is_none() && self.modes.slideshow.is_none()
+                    && !self.modes.overlay && !self.crop_mode && !self.adjust_pick
+                {
+                    self.gesture.leave_group();
+                    return vec![Effect::View];
+                }
                 if self.adjust_pick && keys::is_cancel_chord(&chord) {
                     return self.run_action(Action::ClearSelection);
                 }
@@ -2998,7 +3109,10 @@ impl Core {
                 effects.extend(media::reset(self));
                 let changed = board.items().into_iter().map(|item| item.id.clone()).collect();
                 self.modes.slideshow = None;
+                self.gesture.leave_group();
                 self.board = Some(board);
+                self.apply_undo_limit();
+                self.gesture.sync_settings(&self.settings);
                 self.crop_mode = false;
                 self.crop_scale_group = None;
                 self.editing_text = false;
@@ -3010,6 +3124,7 @@ impl Core {
                 self.text_range = None;
                 self.cancel_text_pointer();
                 self.selection.clear();
+                panels::layers::clear_hierarchy_selection(self);
                 self.close_properties_if_unselected();
                 self.layers_collapsed.clear();
                 self.tool = Tool::Select;
@@ -3035,9 +3150,12 @@ impl Core {
                 effects
             }
             Event::Viewport(area) => {
+                let old = self.viewport;
                 self.viewport = area;
                 if self.modes.slideshow.is_some() { return modes::fit_slide(self); }
-                self.keep_caret_visible()
+                let mut effects = modes::scale_scene_on_resize(self, old);
+                effects.extend(self.keep_caret_visible());
+                effects
             }
             Event::PointerDown(pointer) => self.handle_pointer(pointer, PointerPhase::Down, state.editing_text),
             Event::PointerMove(pointer) => self.handle_pointer(pointer, PointerPhase::Move, state.editing_text),
@@ -3046,8 +3164,10 @@ impl Core {
             Event::PointerCancel => self.cancel_gesture(),
             Event::Wheel(wheel) => {
                 self.gesture.clear_group_click();
-                if self.modes.slideshow.is_some() || self.waiting_for_access() { return Vec::new(); }
-                if wheel.alt {
+                if self.waiting_for_access() { return Vec::new(); }
+                let sliding = self.modes.slideshow.is_some();
+                if sliding && !modes::camera_locked(self) { modes::pause_on_manual_nav(self); }
+                if wheel.alt && !sliding {
                     if let Some(target) = self.crop_scale_target(wheel.at, true) {
                         let unit = if wheel.lines { 16.0 } else { 1.0 };
                         let delta = (wheel.dy * unit).clamp(-200.0, 200.0) * if self.nav().invert { -1.0 } else { 1.0 };
@@ -3076,15 +3196,20 @@ impl Core {
             }
             Event::Pinch { at, delta, alt } => {
                 self.gesture.clear_group_click();
-                if self.modes.slideshow.is_some()
-                    || self.waiting_for_access()
-                    || !delta.is_finite()
-                {
+                if self.waiting_for_access() || !delta.is_finite() {
                     return Vec::new();
                 }
                 let scale = 1.0 + delta;
                 if !scale.is_finite() || scale <= 0.0 {
                     return Vec::new();
+                }
+                let sliding = self.modes.slideshow.is_some();
+                if sliding && !modes::camera_locked(self) { modes::pause_on_manual_nav(self); }
+                if sliding {
+                    let next = self.camera.zoom_at(at, self.camera.zoom * scale);
+                    if next == self.camera || modes::camera_locked(self) { return Vec::new(); }
+                    self.camera = next;
+                    return vec![Effect::View];
                 }
                 if let Some(target) = self.crop_scale_target(at, alt) {
                     return self.apply_crop_scale(target, at, scale);
@@ -3389,6 +3514,13 @@ impl Core {
                 }
             }
             Event::HeldKeyUp(ch) => self.handle_held_key_up(ch),
+            Event::SpaceMouse { dx, dy, dz, rx, ry, rz } => gesture::on_space_mouse(self, [dx, dy, dz], [rx, ry, rz]),
+            Event::ScreenPixel(rgba) => gesture::on_screen_pixel(self, rgba),
+            Event::FramePng { id, bytes, drag_out } => media::on_frame_png(self, id, bytes, drag_out),
+            Event::GlobalShortcut(action) => modes::on_global_shortcut(self, action),
+            Event::LogContent(text) => panels::log_viewer::on_log_content(self, text),
+            Event::CloseRequested => panels::unsaved_prompt::on_close_requested(self),
+            Event::ExternalPurSaved { mark, error } => panels::unsaved_prompt::on_saved(self, mark, error),
         }
     }
 
@@ -3411,6 +3543,8 @@ impl Core {
                     self.modes.click_through = reloaded_modes.click_through;
                     self.modes.overlay_on_top = reloaded_modes.overlay_on_top;
                     self.settings = reloaded;
+                    self.gesture.sync_settings(&self.settings);
+                    self.apply_undo_limit();
                     self.sync_language();
                 }
                 let mut effects = vec![Effect::SettingsChanged, Effect::View];
@@ -3589,6 +3723,9 @@ impl Core {
                 read_only: !self.caps.edit || sync::read_only(self),
                 drag_copy: self.caps.tabs && self.caps.allows(Action::Copy),
                 coarse: self.coarse_pointer,
+                mouse: &crate::nav::MouseBindings::default(),
+                platform: self.platform,
+                handle_scale: self.gizmo_hit_scale(),
             };
             self.gesture.finish_held_key(ch, &ctx)
         };
@@ -3671,6 +3808,9 @@ impl Core {
 
     fn handle_pointer(&mut self, pointer: Pointer, phase: PointerPhase, editing_text: bool) -> Vec<Effect> {
         self.last_pointer = Some(pointer.at);
+        if !self.draw_session {
+            self.draw_scope = DrawScope::default();
+        }
         if self.modes.slideshow.is_some() || self.waiting_for_access() { return Vec::new(); }
         if self.swallow_press {
             match phase {
@@ -3682,6 +3822,16 @@ impl Core {
                 }
                 PointerPhase::Move | PointerPhase::Hold => return Vec::new(),
             }
+        }
+        if matches!(phase, PointerPhase::Down)
+            && let Some(effects) = self.reedit_drawing(&pointer)
+        {
+            return effects;
+        }
+        if matches!(phase, PointerPhase::Down)
+            && let Some(effects) = self.record_mouse_press(&pointer)
+        {
+            return effects;
         }
         // Phone: a press on the board while a menu or sheet is open only closes it (spec 2026-11-22). Desktop menus
         // close and let the press through, as before.
@@ -3728,6 +3878,7 @@ impl Core {
                 self.sync.local_cursor = Some(world);
             }
         }
+        self.prune_entered_group();
         let mut closed_menu = false;
         if matches!(phase, PointerPhase::Down)
             && self
@@ -3737,6 +3888,11 @@ impl Core {
         {
             self.popover = None;
             closed_menu = true;
+        }
+        if matches!(phase, PointerPhase::Move) {
+            if let Some(effects) = self.continuous_select(&pointer) {
+                return effects;
+            }
         }
         let was_hover = self.gesture.connector_hover_target().map(str::to_owned);
         let hud_before = self.hud_view();
@@ -3752,6 +3908,8 @@ impl Core {
         let pen_width = self.pen_width();
         // The stroke under the eraser while no button is down; any other phase or tool clears it.
         let mut hover_next: Option<String> = None;
+        let mut open_file_on_empty = false;
+        let mouse_bindings = if matches!(phase, PointerPhase::Down) { panels::shortcuts::mouse_bindings(self) } else { Default::default() };
         let outcomes = {
             let Some(board) = &self.board else {
                 let mut effects = discard_fx;
@@ -3775,6 +3933,20 @@ impl Core {
                 .filter(|node| node.id != gesture::PREVIEW_CREATE_ID && self.modes.shows(node))
                 .map(|node| resolve_item_for_view(board, node, cam.zoom))
                 .collect();
+            let mut shown = shown;
+            // `bringSelectedToFront` (#143): selected unlocked media hit-test above everything, like they draw.
+            if export::setting_bool(self, "bringSelectedToFront", false) {
+                let mut lift = shown.iter().map(|node| node.z).fold(0., f64::max);
+                for node in &mut shown {
+                    if matches!(node.kind, Kind::Image | Kind::Gif | Kind::Video)
+                        && !node.locked
+                        && self.selection.contains(&node.id)
+                    {
+                        lift += 1.;
+                        node.to_mut().z = lift;
+                    }
+                }
+            }
             let items: Vec<&ref_editor::Node> = shown.iter().map(|n| n.as_ref()).collect();
             let unshown: Vec<_> = if matches!(phase, PointerPhase::Down) && self.selection.len() > 1 {
                 self.unshown_selected_group_members(board).into_iter()
@@ -3814,6 +3986,9 @@ impl Core {
                 read_only: !self.caps.edit || sync::read_only(self),
                 drag_copy: self.caps.tabs && self.caps.allows(Action::Copy),
                 coarse: self.coarse_pointer,
+                mouse: &mouse_bindings,
+                platform: self.platform,
+                handle_scale: self.gizmo_hit_scale(),
             };
             if matches!(phase, PointerPhase::Move)
                 && ctx.tool == Tool::Draw
@@ -3826,12 +4001,20 @@ impl Core {
                     .map(|index| ctx.items[index].id.clone());
             }
             match phase {
+                PointerPhase::Down if self.gesture.opens_on_empty_double_click(&pointer, &ctx) => {
+                    open_file_on_empty = true;
+                    Vec::new()
+                }
                 PointerPhase::Down => self.gesture.down(&pointer, &ctx),
                 PointerPhase::Move => self.gesture.moved(&pointer, &ctx),
                 PointerPhase::Up => self.gesture.up(&pointer, &ctx),
                 PointerPhase::Hold => self.gesture.hold(&pointer, &ctx),
             }
         };
+        if open_file_on_empty {
+            // `doubleClickEmptyToOpen` (off by default): a double-click on empty canvas opens the file picker.
+            return self.run_action(Action::ImportFile);
+        }
         let was_working = self.working;
         match phase {
             PointerPhase::Down => {
@@ -3878,6 +4061,141 @@ impl Core {
         effects
     }
 
+    /// Click-to-record (Mouse controls tab): the next button press, with its modifiers, becomes the binding of
+    /// the action being recorded. `None` when nothing is recording.
+    pub(crate) fn record_mouse_press(&mut self, pointer: &Pointer) -> Option<Vec<Effect>> {
+        let action = self.shortcuts.mouse_recording.take()?;
+        let mut mods = nav::mods(pointer.shift, pointer.alt, pointer.ctrl, pointer.cmd);
+        let primary_bit = match self.platform {
+            Platform::Mac => nav::CMD,
+            Platform::Windows | Platform::Linux => nav::CTRL,
+        };
+        let primary = mods & primary_bit != 0;
+        mods &= !primary_bit;
+        let spec = nav::MouseBinding { button: nav::MouseButton::from(pointer.button), primary, mods }.spec();
+        let mut effects = panels::shortcuts::handle(self, &format!("shortcuts:mouse:{}", action.id()), ui::Value::Text(spec));
+        effects.push(Effect::View);
+        Some(effects)
+    }
+
+    /// A draw session starts: the single selected item becomes the parent of its strokes (`#95`).
+    fn begin_draw_scope(&mut self) {
+        let parent = match (self.selection.as_slice(), self.board.as_ref()) {
+            ([only], Some(board)) if board.get(only).is_some_and(|item| item.kind != Kind::Path && !item.locked) => Some(only.clone()),
+            _ => None,
+        };
+        self.draw_scope = DrawScope { parent, group: None, strokes: Vec::new(), started: true };
+    }
+
+    /// Tie a finished draw-session stroke to the session (`#95`): the item selected when the session began is its
+    /// parent, and from the second stroke on every stroke of the session shares one group. Returns the group to
+    /// create and the first stroke re-saved into it, when this stroke started the group.
+    #[allow(clippy::type_complexity)]
+    fn scope_stroke(&mut self, stroke: &mut ref_editor::Node) -> Option<(String, ref_editor::Group, Option<ref_editor::Node>)> {
+        // Undo, a delete or a peer may have removed what the session remembers: never point at it.
+        if let Some(board) = self.board.as_ref() {
+            let scope = &mut self.draw_scope;
+            scope.parent = scope.parent.take().filter(|id| board.get(id).is_some());
+            scope.group = scope.group.take().filter(|gid| board.groups().contains_key(gid));
+            scope.strokes.retain(|id| board.get(id).is_some());
+        }
+        let locked = self.settings().get("groupsLockedByDefault") == Some(&settings::Value::Bool(true));
+        if let Some(parent) = self.draw_scope.parent.clone() {
+            stroke.parent_id = Some(parent);
+        }
+        let mut created = None;
+        if let Some(gid) = self.draw_scope.group.clone() {
+            stroke.group = Some(gid);
+        } else if let Some(first_id) = self.draw_scope.strokes.first().cloned() {
+            let board = self.board.as_mut()?;
+            let mut first = board.get(&first_id)?.clone();
+            if first.group.is_none() {
+                let gid = board.new_id();
+                first.group = Some(gid.clone());
+                stroke.group = Some(gid.clone());
+                self.draw_scope.group = Some(gid.clone());
+                let group = ref_editor::Group { name: i18n::tr("Drawing").into_owned(), locked, ..Default::default() };
+                created = Some((gid, group, Some(first)));
+            }
+        }
+        self.draw_scope.strokes.push(stroke.id.clone());
+        created
+    }
+
+    /// Double-click on a drawn stroke re-enters its draw session: draw tool on, with the stroke's parent and
+    /// group. `None` when the press is not such a double-click.
+    fn reedit_drawing(&mut self, pointer: &Pointer) -> Option<Vec<Effect>> {
+        if pointer.clicks != 2 || pointer.button != gesture::Button::Left || pointer.shift || pointer.alt
+            || pointer.cmd || pointer.ctrl || self.tool != Tool::Select || self.crop_mode || self.editing_text
+            || sync::read_only(self) || !self.caps.allows(Action::Tool(Tool::Draw))
+        {
+            return None;
+        }
+        let cam = self.shown_camera();
+        let board = self.board.as_ref()?;
+        let shown: Vec<_> = board.items().into_iter().filter(|node| self.modes.shows(node)).collect();
+        let hit = select::hit_at(&shown, cam.to_world(pointer.at), cam.zoom)?;
+        let stroke = shown[hit];
+        if stroke.kind != Kind::Path || stroke.locked {
+            return None;
+        }
+        let scope = DrawScope { parent: stroke.parent_id.clone(), group: stroke.group.clone(), strokes: vec![stroke.id.clone()], started: true };
+        let mut effects = self.run_action(Action::Tool(Tool::Draw));
+        self.draw_session = true;
+        self.draw_scope = scope;
+        if !effects.contains(&Effect::View) {
+            effects.push(Effect::View);
+        }
+        Some(effects)
+    }
+
+    /// Buttonless continuous select/deselect (`mouseBindings`): hovering with the bound modifiers held adds
+    /// or removes the item under the pointer. `None` when no such binding is active.
+    /// Leave the entered group once it was deleted (empty-group GC, ungroup, undo) or unlocked.
+    fn prune_entered_group(&mut self) {
+        let gone = self.gesture.entered_group().is_some_and(|entered| {
+            self.board.as_ref().is_none_or(|board| board.groups().get(entered).is_none_or(|g| !g.locked))
+        });
+        if gone {
+            self.gesture.leave_group();
+        }
+    }
+
+    fn continuous_select(&mut self, pointer: &Pointer) -> Option<Vec<Effect>> {
+        let held = nav::mods(pointer.shift, pointer.alt, pointer.ctrl, pointer.cmd);
+        if held == 0 || self.tool != Tool::Select || self.gesture.active() || self.crop_mode || self.editing_text {
+            return None;
+        }
+        let action = panels::shortcuts::mouse_bindings(self).continuous(held, self.platform)?;
+        let add = match action {
+            nav::MouseAction::ContinuousSelect => true,
+            nav::MouseAction::ContinuousDeselect => false,
+            _ => return None,
+        };
+        let cam = self.shown_camera();
+        let board = self.board.as_ref()?;
+        let shown: Vec<_> = board.items().into_iter().filter(|node| self.modes.shows(node)).collect();
+        let index = select::hit_at(&shown, cam.to_world(pointer.at), cam.zoom)?;
+        // Inside an entered group only its own items take part.
+        if let Some(entered) = self.gesture.entered_group()
+            && !shown[index].group.as_deref().is_some_and(|g| gesture::group_chain(board.groups(), g).contains(&entered))
+        {
+            return Some(Vec::new());
+        }
+        let id = shown[index].id.clone();
+        let present = self.selection.contains(&id);
+        if add == present {
+            return Some(Vec::new());
+        }
+        if add {
+            self.selection.push(id);
+        } else {
+            self.selection.retain(|s| *s != id);
+        }
+        panels::layers::clear_hierarchy_selection(self);
+        Some(vec![Effect::Selection, Effect::View])
+    }
+
     /// Fade the stroke under the eraser (local only: it never enters the board preview, so peers do not see it).
     fn set_erase_hover(&mut self, next: Option<String>) -> Option<Effect> {
         if self.erase_hover == next {
@@ -3901,6 +4219,7 @@ impl Core {
                     }
                 }
                 Outcome::Select(ids) => {
+                    panels::layers::clear_hierarchy_selection(self);
                     if ids != self.selection {
                         self.crop_mode = false;
                         self.text_range = None;
@@ -4016,8 +4335,21 @@ impl Core {
                             nodes = attach::attach(&board.items(), stroke);
                         }
                     }
-                    let items = nodes;
-                    effects.extend(self.commit_board(Command::Put { items }));
+                    let mut items = nodes;
+                    let mut group_put = None;
+                    if self.draw_session && self.tool == Tool::Draw && items.len() == 1 && items[0].kind == Kind::Path
+                        && items[0].parent_id.is_none() && items[0].group.is_none() {
+                        group_put = self.scope_stroke(&mut items[0]);
+                    }
+                    // The session's new group, the first stroke moved into it and this stroke are one undo step.
+                    let command = match group_put {
+                        Some((gid, group, first)) => {
+                            let items = first.into_iter().chain(items).collect();
+                            Command::PutBundle { groups: BTreeMap::from([(gid, group)]), items }
+                        }
+                        None => Command::Put { items },
+                    };
+                    effects.extend(self.commit_board(command));
                 }
                 Outcome::Marquee(rect) => {
                     self.sync.local_drag_rect = rect;
@@ -4350,6 +4682,7 @@ impl Core {
                     effects.push(Effect::View);
                 }
                 if sel_changed {
+                    panels::layers::clear_hierarchy_selection(self);
                     if self.close_properties_if_unselected() {
                         effects.push(Effect::View);
                     }
@@ -4434,7 +4767,7 @@ impl Core {
             Action::CleanUnusedMedia => library::clean_unused_media(self),
             Action::OptimizeCanvas => media::optimize_canvas(self),
             Action::PackAllAndOptimize => media::pack_all_and_optimize(self),
-            Action::ManageImages => media::manage_images(self),
+            Action::ManageImages => self.open_dialog(ui::Panel::ManageImages, Vec::new()),
             Action::RelinkMissingImages => library::relink_missing(self),
             Action::OpenMostRecent => library::open_most_recent(self),
             Action::OpenSceneLocation => library::open_scene_location(self),
@@ -4533,8 +4866,12 @@ impl Core {
                 }
                 // The draw session survives only Draw <-> Rectangle/Ellipse switches; any other
                 // tool (including one set directly, e.g. after an eyedropper cancel) ends it.
+                let was_session = self.draw_session;
                 self.draw_session = tool == Tool::Draw
                     || (self.draw_session && is_draw_tool(self.tool) && is_draw_tool(tool));
+                if self.draw_session && !was_session {
+                    self.begin_draw_scope();
+                }
                 self.tool = tool;
                 match tool {
                     Tool::Rectangle => {
@@ -4658,6 +4995,7 @@ impl Core {
                     _ => None,
                 }) {
                     self.selection = created;
+                    panels::layers::clear_hierarchy_selection(self);
                     if !effects.contains(&Effect::Selection) {
                         effects.push(Effect::Selection);
                     }
@@ -4725,8 +5063,10 @@ impl Core {
                     .collect();
                 if next != self.selection {
                     self.selection = next;
+                    panels::layers::clear_hierarchy_selection(self);
                     vec![Effect::Selection]
                 } else {
+                    panels::layers::clear_hierarchy_selection(self);
                     Vec::new()
                 }
             }
@@ -4794,6 +5134,9 @@ impl Core {
                 if self.tool != Tool::Select {
                     self.tool = Tool::Select;
                     effects.push(Effect::View);
+                }
+                if !keep_selection {
+                    panels::layers::clear_hierarchy_selection(self);
                 }
                 if !keep_selection && !self.selection.is_empty() {
                     self.selection.clear();
@@ -4962,7 +5305,7 @@ impl Core {
                 effects
             }
             // A parent holds its children: parenting is grouping the selection under a new parent.
-            Action::ParentItems => ops::group(self, false),
+            Action::ParentItems => ops::parent_items(self),
             Action::TransparentToMouse | Action::LockWindow => modes::run(self, action),
             // A locked window keeps its geometry: PureRef ignores maximize/resize while locked.
             Action::Maximize | Action::ResizeToSelection if self.modes.window_locked => Vec::new(),
@@ -4974,7 +5317,40 @@ impl Core {
             Action::IncreaseAppOpacity => theme::step_app_opacity(self, true),
             Action::ThemePreset(preset) => theme::apply_preset(self, preset),
             Action::PenColor => theme::open_pen_color(self),
+            Action::SetGrid(mode) => nav::set_grid(self, mode),
+            Action::RenameSelection => ops::rename_selection(self),
+            Action::PrevFrame => media::step_frame(self, -1),
+            Action::NextFrame => media::step_frame(self, 1),
+            Action::CopyFrame => media::copy_frame(self),
+            Action::ToggleChecklist
+            | Action::CopyTextFormatting
+            | Action::PasteTextFormatting
+            | Action::ToggleNoteAutoSize
+            | Action::ToggleNoteStyle => text::note_action(self, action),
+            Action::ToggleAttachNote => attach::toggle_attach_note(self),
+            Action::ToggleGroupLock => ops::toggle_group_lock(self),
+            Action::ExportPurLegacy => export::export_pur_legacy(self),
+            Action::CopyAsFile => export::copy_as_file(self),
+            Action::OpenHelpOverlay => self.open_dialog(ui::Panel::HelpOverlay, Vec::new()),
+            Action::OpenLogViewer => self.open_dialog(ui::Panel::LogViewer, vec![Effect::ReadLog]),
+            Action::ExportImagesDialog => self.open_dialog(ui::Panel::ExportImages, Vec::new()),
+            Action::ExportSceneDialog => self.open_dialog(ui::Panel::ExportScene, Vec::new()),
         }
+    }
+
+    /// Open a modal dialog, closing any popover, followed by `extra` shell effects.
+    fn open_dialog(&mut self, panel: ui::Panel, extra: Vec<Effect>) -> Vec<Effect> {
+        let previous = self.dialog.replace(panel);
+        // A panel that builds nothing (chrome hidden, capability off) must not leave a phantom
+        // dialog that swallows paste, capture and the next Escape.
+        if panels::build(self, panel).is_none() {
+            self.dialog = previous;
+            return Vec::new();
+        }
+        self.popover = None;
+        let mut effects = vec![Effect::View];
+        effects.extend(extra);
+        effects
     }
 
     fn transform_selection(&mut self, action: Action) -> Vec<Effect> {
@@ -5027,7 +5403,7 @@ impl Core {
     where F: FnMut(&ref_editor::Node) -> ref_editor::Node {
         let Some(board) = &self.board else { return Vec::new() };
         let mut items: Vec<_> = self.selection.iter().filter_map(|id| board.get(id))
-            .filter(|item| !item.locked).map(&mut f).collect();
+            .filter(|item| !item.locked || panels::layers::is_hierarchy_selected(self, &item.id)).map(&mut f).collect();
         if items.is_empty() {
             Vec::new()
         } else {
@@ -5323,7 +5699,7 @@ impl Core {
         }
     }
 
-    fn copy_sampled_color(&self, rgb: [u8; 3]) -> Vec<Effect> {
+    pub(crate) fn copy_sampled_color(&self, rgb: [u8; 3]) -> Vec<Effect> {
         let hex = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
         let display = hex.to_ascii_uppercase();
         vec![
@@ -5333,9 +5709,23 @@ impl Core {
         ]
     }
 
+    fn point_outside_viewport(&self, screen: [f64; 2]) -> bool {
+        let [vx, vy, vw, vh] = self.viewport;
+        vw > 0.0
+            && vh > 0.0
+            && (screen[0] < vx || screen[1] < vy || screen[0] >= vx + vw || screen[1] >= vy + vh)
+    }
+
     fn pick_pixel_at(&mut self, screen: [f64; 2]) -> Vec<Effect> {
         self.pixel_sample_generation = self.pixel_sample_generation.wrapping_add(1);
         let Some(board) = &self.board else { return Vec::new() };
+        if self.eyedropper_mode == 3
+            && !self.adjust_pick
+            && self.caps.windows
+            && self.point_outside_viewport(screen)
+        {
+            return vec![Effect::SampleScreenPixel(screen)];
+        }
         let cam = self.shown_camera();
         let world = cam.to_world(screen);
         self.eyedropper_at = Some(world);
@@ -6139,7 +6529,7 @@ mod tests {
         core.set_capabilities(caps::Capabilities::all().with_canvas_first());
         core.dialog = Some(ui::Panel::Settings);
         let mut all_ids = Vec::new();
-        for tab in ["canvas", "navigation", "drawing", "profile", "advanced"] {
+        for tab in ["performance", "appearance", "saving", "window", "images", "shortcuts", "system"] {
             core.dispatch(
                 Event::Ui(ui::Panel::Settings, "settings:nav".into(), ui::Value::Text(tab.into())),
                 &Default::default(),
@@ -6147,7 +6537,7 @@ mod tests {
             let tree = core.panel(ui::Panel::Settings).unwrap();
             all_ids.extend(panel_ids_from(&tree));
         }
-        for spec in settings::specs().iter().filter(|spec| spec.group != "Internal") {
+        for spec in settings::specs().iter().filter(|spec| spec.group != "Internal" && !spec.label.is_empty()) {
             assert!(all_ids.contains(&format!("setting:{}", spec.key)), "missing {}", spec.key);
         }
     }
@@ -6318,6 +6708,8 @@ mod tests {
 
     fn markup_board(items: Vec<ref_editor::Node>) -> Core {
         let mut core = Core::new(Box::new(MemoryStore::default()), 1);
+        // Group transforms are tested here; groups are locked by default in v2, which disables them.
+        core.dispatch(Event::Set("groupsLockedByDefault".into(), settings::Value::Bool(false)), &Default::default());
         let board = doc::Board::from_items("Markup", items, 1).unwrap();
         core.dispatch(Event::Open(board), &Default::default());
         core
@@ -6928,6 +7320,8 @@ mod tests {
         b.rotation = 180.;
         let mut core = markup_board(vec![a, b]);
         core.selection = vec!["a".into(), "b".into()];
+        // These tests transform the group as a unit; a locked group (the v2 default) would disable that.
+        core.dispatch(Event::Set("groupsLockedByDefault".into(), settings::Value::Bool(false)), &Default::default());
         run_markup_action(&mut core, Action::Group);
         core
     }
@@ -7010,9 +7404,7 @@ mod tests {
         core.selection = vec!["a".into(), "b".into()];
         let st = core.ui_state(false, false);
         core.dispatch(Event::Run(Action::ParentItems), &st);
-        let board = core.board().unwrap();
-        let (ga, gb) = (board.get("a").unwrap().group.clone(), board.get("b").unwrap().group.clone());
-        assert!(ga.is_some() && ga == gb);
+        assert_eq!(core.board().unwrap().get("b").unwrap().parent_id.as_deref(), Some("a"));
     }
 
     #[test]
@@ -10041,8 +10433,8 @@ mod ink_tests {
         }
         let mut core = core_with(vec![img, s1, s2]);
         let groups: BTreeMap<String, Group> = [
-            ("g-root".to_owned(), Group { name: "root".into(), parent: None, fill: None }),
-            ("g-in".to_owned(), Group { name: "in".into(), parent: Some("g-root".into()), fill: None }),
+            ("g-root".to_owned(), Group { name: "root".into(), parent: None, fill: None, ..Default::default() }),
+            ("g-in".to_owned(), Group { name: "in".into(), parent: Some("g-root".into()), fill: None, ..Default::default() }),
         ].into();
         core.commit_board(Command::PutGroups { groups: groups.clone() });
         core.selection = vec!["s1".into()];
@@ -10675,7 +11067,7 @@ mod viewer_tests {
         let fx_px = core.dispatch(Event::Pixel([0x12, 0x34, 0x56, 0xff]), &s);
         assert!(!fx_px.iter().any(|e| matches!(e, Effect::Copy(_) | Effect::Notice(_))), "probe must not copy early");
         let hud = core.hud_view().expect("color probe HUD");
-        assert_eq!(hud.text, "#123456");
+        assert_eq!(hud.text, "#123456  RGB 18, 52, 86  HSV 210°, 79%, 34%");
         assert_eq!(hud.swatch, Some([0x12, 0x34, 0x56]));
         // Stationary HeldKeyUp('s') copies once and clears HUD; later PointerUp is a no-op.
         let fx_up = core.dispatch(Event::HeldKeyUp('s'), &s);
@@ -10687,7 +11079,7 @@ mod viewer_tests {
 
         // 2. Held D coordinates: respects flip_x and 90° rotation, clears on stationary HeldKeyUp('d').
         core.dispatch(Event::PointerDown(held_ptr([150., 125.], 'd', false)), &s);
-        assert_eq!(core.hud_view().map(|h| h.text), Some("100, 50".into()));
+        assert!(core.hud_view().is_some_and(|h| h.text.ends_with("Pixel 100, 50")));
         core.dispatch(Event::HeldKeyUp('d'), &s);
         assert!(core.hud_view().is_none());
 
@@ -10696,7 +11088,7 @@ mod viewer_tests {
         flipped.flip_x = true;
         core.commit_board(Command::Put { items: vec![flipped] });
         core.dispatch(Event::PointerDown(held_ptr([150., 125.], 'd', false)), &s);
-        assert_eq!(core.hud_view().map(|h| h.text), Some("300, 50".into()));
+        assert!(core.hud_view().is_some_and(|h| h.text.ends_with("Pixel 300, 50")));
         core.dispatch(Event::HeldKeyUp('d'), &s);
 
         // Rotated 90° CW around centre (200, 150): local top-left (0, 0) lands at world (250, 50).
@@ -10705,7 +11097,7 @@ mod viewer_tests {
         rotated.rotation = 90.;
         core.commit_board(Command::Put { items: vec![rotated] });
         core.dispatch(Event::PointerDown(held_ptr([250., 50.], 'd', false)), &s);
-        assert_eq!(core.hud_view().map(|h| h.text), Some("0, 0".into()));
+        assert!(core.hud_view().is_some_and(|h| h.text.ends_with("Pixel 0, 0")));
         core.dispatch(Event::HeldKeyUp('d'), &s);
         assert!(core.hud_view().is_none());
 
@@ -10791,5 +11183,308 @@ mod viewer_tests {
         core.dispatch(Event::PointerMove(drag), &s);
         core.dispatch(Event::Key(keys::parse("escape").unwrap()), &s);
         assert!(!core.gesture_active());
+    }
+}
+
+#[cfg(test)]
+mod v2_glue_tests {
+    use super::*;
+    use crate::gesture::Button;
+
+    fn press(at: [f64; 2], button: Button, clicks: u32) -> Pointer {
+        Pointer { at, button, shift: false, alt: false, cmd: false, ctrl: false, clicks, space: false, held: None, pressure: None }
+    }
+
+    fn open(items: Vec<ref_editor::Node>) -> Core {
+        let mut core = Core::new(Box::new(library::tests::Memory::default()), 1);
+        core.dispatch(Event::Open(doc::Board::from_items("Glue", items, 1).unwrap()), &Default::default());
+        core.dispatch(Event::Viewport([0., 0., 800., 600.]), &Default::default());
+        core.camera = Camera { x: 0., y: 0., zoom: 1., flip_x: false };
+        core
+    }
+
+    fn set(core: &mut Core, key: &str, value: settings::Value) {
+        core.dispatch(Event::Set(key.into(), value), &Default::default());
+    }
+
+    #[test]
+    fn manage_images_action_opens_the_dialog() {
+        let mut core = open(Vec::new());
+        core.dispatch(Event::Run(Action::ManageImages), &Default::default());
+        assert_eq!(core.dialog, Some(ui::Panel::ManageImages));
+    }
+
+    #[test]
+    fn viewport_resize_scales_the_scene_only_with_the_setting() {
+        let mut core = open(Vec::new());
+        core.dispatch(Event::Viewport([0., 0., 1600., 1200.]), &Default::default());
+        assert!((core.camera.zoom - 1.).abs() < 1e-9, "off by default");
+        set(&mut core, "scaleSceneOnResize", settings::Value::Bool(true));
+        core.dispatch(Event::Viewport([0., 0., 800., 600.]), &Default::default());
+        assert!((core.camera.zoom - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn import_settings_file_is_routed_to_the_settings_importer() {
+        let mut core = open(Vec::new());
+        let bytes = br#"{"undoHistorySize": 500}"#.to_vec();
+        core.dispatch(Event::File { purpose: "import-settings".into(), name: "s.json".into(), bytes }, &Default::default());
+        assert_eq!(core.settings.get("undoHistorySize"), Some(&settings::Value::Int(500)));
+    }
+
+    #[test]
+    fn undo_history_size_limits_the_open_board() {
+        let mut core = open(vec![library::item("a", Kind::Note, 0., 0.)]);
+        set(&mut core, "undoHistorySize", settings::Value::Int(10));
+        for i in 0..14 {
+            let mut item = core.board().unwrap().get("a").unwrap().clone();
+            item.x = f64::from(i + 1);
+            core.commit_board(Command::Put { items: vec![item] });
+        }
+        let mut undone = 0;
+        while core.board().unwrap().can_undo() && undone < 50 {
+            let st = core.ui_state(false, false);
+            core.dispatch(Event::Run(Action::Undo), &st);
+            undone += 1;
+        }
+        assert_eq!(undone, 10);
+    }
+
+    #[test]
+    fn group_lock_record_locks_the_selected_group() {
+        let mut core = open(vec![library::item("a", Kind::Note, 0., 0.), library::item("b", Kind::Note, 300., 0.)]);
+        core.selection = vec!["a".into(), "b".into()];
+        let st = core.ui_state(false, false);
+        core.dispatch(Event::Run(Action::Group), &st);
+        let locked = core.ui_state(false, false).group_locked;
+        assert_eq!(locked, Some(false), "groups default unlocked (PureRef)");
+        core.dispatch(Event::Run(Action::ToggleGroupLock), &core.ui_state(false, false));
+        assert_eq!(core.ui_state(false, false).group_locked, Some(true));
+        core.dispatch(Event::Run(Action::ToggleGroupLock), &core.ui_state(false, false));
+        assert_eq!(core.ui_state(false, false).group_locked, Some(false));
+    }
+
+    #[test]
+    fn locked_item_moves_when_selected_through_the_hierarchy() {
+        let mut locked = library::item("a", Kind::Note, 0., 0.);
+        locked.locked = true;
+        let other = library::item("c", Kind::Note, 300., 0.);
+        let mut core = open(vec![locked, other]);
+        core.selection = vec!["a".into()];
+        let before = core.board().unwrap().get("a").unwrap().x;
+        core.transform_selected(|item| { let mut n = item.clone(); n.x += 10.; n });
+        assert_eq!(core.board().unwrap().get("a").unwrap().x, before, "locked stays put");
+        panels::layers::mark_hierarchy_selected(&mut core);
+        core.transform_selected(|item| { let mut n = item.clone(); n.x += 10.; n });
+        assert_eq!(core.board().unwrap().get("a").unwrap().x, before + 10.);
+        // A later canvas selection clears the hierarchy drafts so re-selecting `"a"` on canvas stays locked.
+        let moved = core.board().unwrap().get("a").unwrap().x;
+        core.apply_outcomes(vec![Outcome::Select(vec!["c".into()])], [false, false], false, false, false, None);
+        core.apply_outcomes(vec![Outcome::Select(vec!["a".into()])], [false, false], false, false, false, None);
+        assert!(!panels::layers::is_hierarchy_selected(&core, "a"), "re-selecting on canvas must not re-match stale draft");
+        core.transform_selected(|item| { let mut n = item.clone(); n.x += 10.; n });
+        assert_eq!(core.board().unwrap().get("a").unwrap().x, moved, "canvas re-select keeps locked item immutable");
+        // ClearSelection also drops the hierarchy draft even before another canvas click.
+        panels::layers::mark_hierarchy_selected(&mut core);
+        let st = core.ui_state(false, false);
+        core.dispatch(Event::Run(Action::ClearSelection), &st);
+        core.selection = vec!["a".into()];
+        assert!(!panels::layers::is_hierarchy_selected(&core, "a"), "ClearSelection removed the draft key");
+    }
+
+    #[test]
+    fn double_click_on_empty_canvas_opens_a_file_only_when_enabled() {
+        let mut core = open(Vec::new());
+        let has_pick = |fx: &[Effect]| fx.iter().any(|e| matches!(e, Effect::PickFile { .. }));
+        let off = core.dispatch(Event::PointerDown(press([300., 300.], Button::Left, 2)), &Default::default());
+        assert!(!has_pick(&off), "doubleClickEmptyToOpen is off by default");
+        set(&mut core, "doubleClickEmptyToOpen", settings::Value::Bool(true));
+        let on = core.dispatch(Event::PointerDown(press([300., 300.], Button::Left, 2)), &Default::default());
+        assert!(has_pick(&on));
+    }
+
+    #[test]
+    fn gizmo_settings_scale_handle_hit_radius() {
+        let mut core = open(Vec::new());
+        let base = core.handle_metrics().hit_radius;
+        set(&mut core, "gizmoHandleSize", settings::Value::Int(20));
+        assert!((core.handle_metrics().hit_radius - base * 2.).abs() < 1e-9);
+        set(&mut core, "gizmoEnabled", settings::Value::Bool(false));
+        assert_eq!(core.handle_metrics().hit_radius, 0.);
+    }
+
+    #[test]
+    fn bring_selected_to_front_makes_the_selected_image_win_the_hit() {
+        let mut under = library::item("under", Kind::Image, 0., 0.);
+        let mut over = library::item("over", Kind::Image, 0., 0.);
+        (under.width, under.height, over.width, over.height) = (200., 200., 200., 200.);
+        under.z = 2.;
+        over.z = 1.;
+        let mut core = open(vec![under, over]);
+        set(&mut core, "bringSelectedToFront", settings::Value::Bool(true));
+        core.selection = vec!["over".into()];
+        core.dispatch(Event::PointerDown(press([100., 100.], Button::Left, 1)), &Default::default());
+        core.dispatch(Event::PointerUp(press([100., 100.], Button::Left, 1)), &Default::default());
+        assert_eq!(core.selection(), ["over"], "the selected image stays on top");
+    }
+
+    #[test]
+    fn rebound_mouse_button_pans_and_click_to_record_binds_it() {
+        let mut core = open(Vec::new());
+        core.shortcuts.mouse_recording = Some(nav::MouseAction::Pan);
+        core.dispatch(Event::PointerDown(press([10., 10.], Button::Aux, 1)), &Default::default());
+        assert!(core.shortcuts.mouse_recording.is_none());
+        let bindings = panels::shortcuts::mouse_bindings(&core);
+        assert_eq!(bindings.effective(nav::MouseAction::Pan), ["mouse4"]);
+        core.dispatch(Event::PointerDown(press([10., 10.], Button::Aux, 1)), &Default::default());
+        let fx = core.dispatch(Event::PointerMove(press([60., 40.], Button::Aux, 1)), &Default::default());
+        assert!(core.gesture_active() || !fx.is_empty());
+        assert_eq!(bindings.override_act(Button::Aux, 0, Platform::Mac), Some(nav::Act::Pan));
+    }
+
+    #[test]
+    fn continuous_select_binding_selects_the_hovered_item() {
+        let mut note = library::item("a", Kind::Note, 0., 0.);
+        (note.width, note.height) = (200., 100.);
+        let mut core = open(vec![note]);
+        let bindings = r#"{"continuous-select":["shift+none"]}"#;
+        set(&mut core, "mouseBindings", settings::Value::Text(bindings.into()));
+        let mut hover = press([50., 50.], Button::Left, 1);
+        hover.shift = true;
+        core.dispatch(Event::PointerMove(hover), &Default::default());
+        assert_eq!(core.selection(), ["a"]);
+    }
+
+    #[test]
+    fn entered_group_yields_escape_and_ends_with_its_group_or_board() {
+        let mut a = library::item("a", Kind::Note, 0., 0.);
+        a.group = Some("g".into());
+        let mut core = open(vec![a]);
+        let locked = |locked| BTreeMap::from([("g".to_string(), ref_editor::Group { locked, ..Default::default() })]);
+        core.commit_board(Command::PutGroups { groups: locked(true) });
+        let esc = |core: &mut Core| {
+            let st = core.ui_state(false, false);
+            core.dispatch(Event::Key(keys::parse("escape").unwrap()), &st);
+        };
+        core.gesture.entered_group = Some("g".into());
+        core.dialog = Some(ui::Panel::Settings);
+        esc(&mut core);
+        assert_eq!(core.gesture.entered_group(), Some("g"), "the dialog takes Escape");
+        core.dialog = None;
+        esc(&mut core);
+        assert_eq!(core.gesture.entered_group(), None);
+        // Unlocking the group (or its GC) ends it at the next pointer event.
+        core.gesture.entered_group = Some("g".into());
+        core.commit_board(Command::PutGroups { groups: locked(false) });
+        core.dispatch(Event::PointerMove(press([500., 500.], Button::Left, 1)), &Default::default());
+        assert_eq!(core.gesture.entered_group(), None);
+        // Opening a board ends it.
+        core.gesture.entered_group = Some("g".into());
+        core.dispatch(Event::Open(doc::Board::from_items("Other", Vec::new(), 1).unwrap()), &Default::default());
+        assert_eq!(core.gesture.entered_group(), None);
+    }
+
+    #[test]
+    fn draw_session_parents_to_the_selected_item_and_groups_its_strokes() {
+        let mut host = library::item("host", Kind::Rectangle, 0., 0.);
+        (host.width, host.height) = (100., 100.);
+        let mut core = open(vec![host]);
+        core.selection = vec!["host".into()];
+        let st = core.ui_state(false, false);
+        core.dispatch(Event::Key(keys::parse("shift+mod+d").unwrap()), &st);
+        assert!(core.draw_session);
+        for y in [300., 400.] {
+            core.dispatch(Event::PointerDown(press([300., y], Button::Left, 1)), &st);
+            core.dispatch(Event::PointerMove(press([340., y + 20.], Button::Left, 1)), &st);
+            core.dispatch(Event::PointerMove(press([380., y + 10.], Button::Left, 1)), &st);
+            core.dispatch(Event::PointerUp(press([380., y + 10.], Button::Left, 1)), &st);
+        }
+        let board = core.board().unwrap();
+        let strokes: Vec<_> = board.items().into_iter().filter(|n| n.kind == Kind::Path).collect();
+        assert_eq!(strokes.len(), 2);
+        assert!(strokes.iter().all(|n| n.parent_id.as_deref() == Some("host")), "parented to the selected item");
+        assert!(strokes[0].group.is_some() && strokes[0].group == strokes[1].group, "one group per session");
+        let gid = strokes[0].group.clone().unwrap();
+        assert!(!board.groups()[&gid].locked, "groupsLockedByDefault defaults false");
+        // One undo removes stroke 2 with the group; stroke 1 is ungrouped again, no group left behind.
+        core.run_action(Action::Undo);
+        let board = core.board().unwrap();
+        let strokes: Vec<_> = board.items().into_iter().filter(|n| n.kind == Kind::Path).collect();
+        assert_eq!(strokes.len(), 1);
+        assert_eq!(strokes[0].group, None);
+        assert!(!board.groups().contains_key(&gid));
+        // Undo the first stroke and the host, then draw again: no stale group or parent ids.
+        core.run_action(Action::Undo);
+        core.commit_board(Command::Delete { ids: vec!["host".into()] });
+        for y in [500., 600.] {
+            core.dispatch(Event::PointerDown(press([300., y], Button::Left, 1)), &st);
+            core.dispatch(Event::PointerMove(press([340., y + 20.], Button::Left, 1)), &st);
+            core.dispatch(Event::PointerMove(press([380., y + 10.], Button::Left, 1)), &st);
+            core.dispatch(Event::PointerUp(press([380., y + 10.], Button::Left, 1)), &st);
+        }
+        let board = core.board().unwrap();
+        let strokes: Vec<_> = board.items().into_iter().filter(|n| n.kind == Kind::Path).collect();
+        assert_eq!(strokes.len(), 2);
+        assert!(strokes.iter().all(|n| n.parent_id.is_none()), "deleted parent is dropped");
+        let new_gid = strokes[0].group.clone().expect("a fresh group");
+        assert!(board.groups().contains_key(&new_gid) && strokes[1].group.as_deref() == Some(new_gid.as_str()));
+    }
+
+    #[test]
+    fn double_clicking_a_stroke_re_enters_draw_mode() {
+        let mut core = open(Vec::new());
+        let st = core.ui_state(false, false);
+        core.dispatch(Event::Key(keys::parse("shift+mod+d").unwrap()), &st);
+        core.dispatch(Event::PointerDown(press([100., 100.], Button::Left, 1)), &st);
+        core.dispatch(Event::PointerMove(press([160., 130.], Button::Left, 1)), &st);
+        core.dispatch(Event::PointerMove(press([220., 100.], Button::Left, 1)), &st);
+        core.dispatch(Event::PointerUp(press([220., 100.], Button::Left, 1)), &st);
+        core.run_action(Action::Tool(Tool::Select));
+        assert_eq!(core.tool(), Tool::Select);
+        core.dispatch(Event::PointerDown(press([100., 100.], Button::Left, 2)), &st);
+        assert_eq!(core.tool(), Tool::Draw);
+        assert!(core.draw_session);
+    }
+
+    #[test]
+    fn color_probe_emits_sample_screen_pixel_when_pointer_leaves_viewport() {
+        let mut core = open(Vec::new());
+        core.set_capabilities(Capabilities::all());
+        let st = core.ui_state(false, false);
+        core.dispatch(Event::Viewport([0., 0., 800., 600.]), &st);
+
+        let mut down = press([100., 100.], Button::Left, 1);
+        down.held = Some('s');
+        let inside = core.dispatch(Event::PointerDown(down), &st);
+        assert!(
+            !inside.iter().any(|e| matches!(e, Effect::SampleScreenPixel(_))),
+            "inside viewport must sample board, not OS screen: {inside:?}"
+        );
+
+        let mut outside_pt = press([-25., 140.], Button::Left, 1);
+        outside_pt.held = Some('s');
+        let outside = core.dispatch(Event::PointerMove(outside_pt), &st);
+        assert!(
+            outside.contains(&Effect::SampleScreenPixel([-25., 140.])),
+            "leaving viewport during ColorProbe must emit SampleScreenPixel: {outside:?}"
+        );
+
+        let hud_fx = core.dispatch(Event::ScreenPixel([12, 34, 56, 128]), &st);
+        assert_eq!(hud_fx, vec![Effect::View]);
+        assert_eq!(core.color_probe.map(|(rgb, _)| rgb), Some([12, 34, 56]));
+
+        let up_fx = core.dispatch(Event::PointerUp(outside_pt), &st);
+        assert!(up_fx.contains(&Effect::Copy("#0c2238".into())), "{up_fx:?}");
+
+        // Web / non-windows capability must never emit SampleScreenPixel.
+        let mut web_caps = Capabilities::all();
+        web_caps.windows = false;
+        core.set_capabilities(web_caps);
+        core.dispatch(Event::PointerDown(down), &st);
+        let web_outside = core.dispatch(Event::PointerMove(outside_pt), &st);
+        assert!(
+            !web_outside.iter().any(|e| matches!(e, Effect::SampleScreenPixel(_))),
+            "caps.windows=false must not emit SampleScreenPixel: {web_outside:?}"
+        );
     }
 }

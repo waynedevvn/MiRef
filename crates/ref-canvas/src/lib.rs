@@ -29,11 +29,22 @@ pub mod linux;
 pub use gpu::Offscreen;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub use types::{
-    Board, Bounds, Media, MediaProgress, RenderedImage, Stats, TextMode,
-    sample_pixel, use_display_values, use_rust_text, use_text_mode,
+    Board, Bounds, Media, MediaProgress, PerfMode, RenderedImage, Stats, TextMode,
+    encode_rgba_png, extract_file_frame_png, sample_pixel, use_display_values,
+    use_performance_mode, use_rust_text, use_screen_color_profile, use_text_mode,
 };
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-pub use media::set_memory_release;
+pub use media::{cpu_allocation_pct, set_cpu_allocation_pct, set_memory_release, worker_limit_for_pct};
+
+/// Applies `performanceMode`, `cpuAllocationPct`, and `useScreenColorProfile` process-wide and wakes
+/// all live render threads so open windows adopt the changes immediately.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub fn configure_perf(mode: &str, cpu_pct: u8, screen_profile: bool) {
+    types::use_performance_mode(types::PerfMode::parse(mode));
+    types::use_screen_color_profile(screen_profile);
+    media::set_cpu_allocation_pct(cpu_pct);
+    media::wake_all_renderers();
+}
 
 #[cfg(target_os = "macos")]
 pub use macos::Renderer;

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -17,6 +17,36 @@ static RELEASE: OnceLock<fn()> = OnceLock::new();
 pub fn set_memory_release(release: fn()) { let _ = RELEASE.set(release); }
 pub(crate) fn release_memory() { if let Some(release) = RELEASE.get() { release(); } }
 
+static CPU_ALLOCATION_PCT: AtomicU8 = AtomicU8::new(100);
+
+/// Converts `cpuAllocationPct` (`10..=100`) into an active worker concurrency cap in `1..=max_workers`.
+pub fn worker_limit_for_pct(max_workers: usize, cpu_pct: u8) -> usize {
+    let max_workers = max_workers.max(1);
+    let pct = usize::from(cpu_pct.clamp(10, 100));
+    ((max_workers * pct) / 100).clamp(1, max_workers)
+}
+
+/// Updates the `AtomicUsize` active-worker concurrency gate on the global decode [`SharedPool`].
+pub fn set_cpu_allocation_pct(pct: u8) {
+    let clamped = pct.clamp(10, 100);
+    CPU_ALLOCATION_PCT.store(clamped, Ordering::Relaxed);
+    if let Some(shared) = SHARED_POOL.get() {
+        shared.set_cpu_allocation_pct(clamped);
+    }
+}
+
+/// Returns the current `cpuAllocationPct` setting (`10..=100`).
+pub fn cpu_allocation_pct() -> u8 {
+    CPU_ALLOCATION_PCT.load(Ordering::Relaxed)
+}
+
+/// Wakes every registered live renderer's mailbox (used when global perf/colourspace settings change).
+pub(crate) fn wake_all_renderers() {
+    if let Some(shared) = SHARED_POOL.get() {
+        shared.wake_all();
+    }
+}
+
 static NEXT_RENDERER_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) fn next_renderer_id() -> u64 {
     NEXT_RENDERER_ID.fetch_add(1, Ordering::Relaxed)
@@ -32,6 +62,8 @@ pub(crate) struct Request {
     pub frame: usize,
     pub video: bool,
     pub cost: u64,
+    /// Optional `boards/<id>/mips/<hash>_<side>.mip` cache path when `PerfMode::Disk` is active.
+    pub disk_mip: Option<PathBuf>,
 }
 
 pub(crate) struct Decoded {
@@ -125,34 +157,60 @@ impl Work {
 type DecoderFn = Arc<dyn Fn(&Request) -> Result<(Pixels, usize, f64), String> + Send + Sync>;
 
 fn decode_request(request: &Request) -> Result<(Pixels, usize, f64), String> {
-    #[cfg(target_os = "macos")]
+    if let Some(mip_path) = &request.disk_mip
+        && !request.video
+        && request.frame == 0
+        && let Some(hit) = crate::assets::read_disk_mip(mip_path, crate::types::display_values())
     {
-        objc2::rc::autoreleasepool(|_| if request.video {
-            crate::macos::video::poster(&request.path, request.side).map(|pixels| (pixels, 1, 0.1))
-        } else {
-            crate::macos::raster::decode_image(&request.path, request.side, request.frame)
-        })
+        return Ok(hit);
     }
-    #[cfg(target_os = "windows")]
-    {
-        if request.video {
-            crate::windows::video::poster(&request.path, request.side).map(|pixels| (pixels, 1, 0.1))
-        } else {
-            crate::windows::raster::decode_image(&request.path, request.side, request.frame)
+    let result = {
+        #[cfg(target_os = "macos")]
+        {
+            objc2::rc::autoreleasepool(|_| if request.video {
+                crate::macos::video::poster(&request.path, request.side).map(|pixels| (pixels, 1, 0.1))
+            } else {
+                crate::macos::raster::decode_image(&request.path, request.side, request.frame)
+            })
         }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if request.video {
-            crate::linux::video::poster(&request.path, request.side).map(|pixels| (pixels, 1, 0.1))
-        } else {
-            crate::linux::raster::decode_image(&request.path, request.side, request.frame)
+        #[cfg(target_os = "windows")]
+        {
+            if request.video {
+                crate::windows::video::poster(&request.path, request.side).map(|pixels| (pixels, 1, 0.1))
+            } else {
+                crate::windows::raster::decode_image(&request.path, request.side, request.frame)
+            }
         }
+        #[cfg(target_os = "linux")]
+        {
+            if request.video {
+                crate::linux::video::poster(&request.path, request.side).map(|pixels| (pixels, 1, 0.1))
+            } else {
+                crate::linux::raster::decode_image(&request.path, request.side, request.frame)
+            }
+        }
+    };
+    if let (Some(mip_path), Ok((pixels, count, delay))) = (&request.disk_mip, &result)
+        && !request.video
+        && request.frame == 0
+        && *count == 1
+    {
+        let _ = crate::assets::write_disk_mip(
+            mip_path,
+            pixels,
+            *count,
+            *delay,
+            crate::types::display_values(),
+        );
     }
+    result
 }
 
 pub(crate) struct SharedPool {
     work: Arc<(Mutex<Work>, Condvar)>,
+    max_active: Arc<AtomicUsize>,
+    #[cfg(test)]
+    active_workers: Arc<AtomicUsize>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -165,20 +223,26 @@ impl SharedPool {
                 .map_or(4, usize::from)
                 .saturating_sub(2)
                 .clamp(2, 6);
-            Self::spawn(count, DECODE_BUDGET, Arc::new(decode_request))
+            let limit = worker_limit_for_pct(count, cpu_allocation_pct());
+            Self::spawn(count, limit, DECODE_BUDGET, Arc::new(decode_request))
         }).clone()
     }
 
     #[cfg(test)]
     pub(crate) fn with_decoder(thread_count: usize, decode_budget: u64, decoder: DecoderFn) -> Arc<SharedPool> {
-        Self::spawn(thread_count.max(1), decode_budget, decoder)
+        let count = thread_count.max(1);
+        Self::spawn(count, count, decode_budget, decoder)
     }
 
-    fn spawn(thread_count: usize, decode_budget: u64, decoder: DecoderFn) -> Arc<SharedPool> {
+    fn spawn(thread_count: usize, initial_limit: usize, decode_budget: u64, decoder: DecoderFn) -> Arc<SharedPool> {
         let work = Arc::new((Mutex::new(Work::new(decode_budget)), Condvar::new()));
+        let max_active = Arc::new(AtomicUsize::new(initial_limit.clamp(1, thread_count.max(1))));
+        let active_workers = Arc::new(AtomicUsize::new(0));
         let mut threads = Vec::with_capacity(thread_count);
         for index in 0..thread_count {
             let shared = work.clone();
+            let max_active = max_active.clone();
+            let active_workers = active_workers.clone();
             let decoder = decoder.clone();
             threads.push(
                 std::thread::Builder::new()
@@ -193,7 +257,11 @@ impl SharedPool {
                                 let mut rested = false;
                                 loop {
                                     if work.stopped { break None; }
-                                    if let Some(req) = work.pop_next() {
+                                    let limit = max_active.load(Ordering::Acquire).max(1);
+                                    if active_workers.load(Ordering::Acquire) < limit
+                                        && let Some(req) = work.pop_next()
+                                    {
+                                        active_workers.fetch_add(1, Ordering::AcqRel);
                                         break Some(req);
                                     }
                                     if rested {
@@ -211,13 +279,14 @@ impl SharedPool {
                                 }
                             };
                             let Some(request) = request else { break; };
-                            // A decoder that panics must not leak its budget, or every window stops
-                            // decoding once `decoding` reaches 192 MiB.
+                            // A decoder that panics must not leak its budget or active worker slot,
+                            // or every window stops decoding once `decoding` reaches 192 MiB.
                             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoder(&request)))
                                 .unwrap_or_else(|_| Err("Image decoder panicked".into()));
                             let mut discarded = None;
                             let wake_mailbox = {
                                 let mut work = shared.0.lock().unwrap();
+                                active_workers.fetch_sub(1, Ordering::AcqRel);
                                 work.decoding = work.decoding.saturating_sub(request.cost);
                                 if let Some(client) = work.clients.get_mut(&request.renderer_id) {
                                     if client.binding_gen == request.binding_gen {
@@ -256,7 +325,46 @@ impl SharedPool {
                     .expect("create image decoder"),
             );
         }
-        Arc::new(Self { work, threads })
+        Arc::new(Self {
+            work,
+            max_active,
+            #[cfg(test)]
+            active_workers,
+            threads,
+        })
+    }
+
+    pub(crate) fn set_cpu_allocation_pct(&self, pct: u8) {
+        let limit = worker_limit_for_pct(self.threads.len(), pct);
+        self.set_max_active_workers(limit);
+    }
+
+    pub(crate) fn set_max_active_workers(&self, max: usize) {
+        let clamped = max.clamp(1, self.threads.len().max(1));
+        self.max_active.store(clamped, Ordering::Release);
+        let _guard = self.work.0.lock().unwrap();
+        drop(_guard);
+        self.work.1.notify_all();
+    }
+
+    pub(crate) fn wake_all(&self) {
+        let mailboxes: Vec<Arc<Mailbox>> = {
+            let work = self.work.0.lock().unwrap();
+            work.clients.values().map(|c| c.mailbox.clone()).collect()
+        };
+        for mailbox in mailboxes {
+            mailbox.wake();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_active_workers(&self) -> usize {
+        self.max_active.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_workers(&self) -> usize {
+        self.active_workers.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -499,6 +607,7 @@ mod tests {
             frame: 0,
             video: false,
             cost,
+            disk_mip: None,
         }
     }
 
@@ -822,5 +931,128 @@ mod tests {
         let decoded = decoded.expect("the decode budget must be released after a decoder panic");
         assert_eq!(decoded.key, "img:after_panic");
         assert_eq!(pool.pending(), 0);
+    }
+
+    #[test]
+    fn cpu_allocation_pct_gates_active_worker_concurrency_and_unblocks_when_raised() {
+        assert_eq!(worker_limit_for_pct(6, 100), 6);
+        assert_eq!(worker_limit_for_pct(6, 50), 3);
+        assert_eq!(worker_limit_for_pct(6, 10), 1);
+        assert_eq!(worker_limit_for_pct(4, 25), 1);
+        assert_eq!(worker_limit_for_pct(4, 50), 2);
+        assert_eq!(worker_limit_for_pct(4, 0), 1);
+
+        #[derive(Default)]
+        struct Gate {
+            in_flight: usize,
+            peak: usize,
+            started: usize,
+            release_phase1: bool,
+            release_phase2: bool,
+        }
+        let gate = Arc::new((Mutex::new(Gate::default()), Condvar::new()));
+        let decoder_gate = gate.clone();
+        let decoder: DecoderFn = Arc::new(move |req: &Request| {
+            let (lock, cv) = &*decoder_gate;
+            let mut g = lock.lock().unwrap();
+            g.in_flight += 1;
+            g.peak = g.peak.max(g.in_flight);
+            g.started += 1;
+            let phase2 = req.key.starts_with("p2:");
+            cv.notify_all();
+            while if phase2 { !g.release_phase2 } else { !g.release_phase1 } {
+                g = cv.wait_timeout(g, Duration::from_secs(5)).unwrap().0;
+            }
+            g.in_flight -= 1;
+            cv.notify_all();
+            Ok((test_pixels(0x44), 1, 0.1))
+        });
+
+        let shared = SharedPool::with_decoder(4, DECODE_BUDGET, decoder);
+        // Cap 4 threads to 25% -> 1 active worker at a time.
+        shared.set_cpu_allocation_pct(25);
+        assert_eq!(shared.max_active_workers(), 1);
+
+        let r1 = next_renderer_id();
+        let r2 = next_renderer_id();
+        let m1 = Arc::new(Mailbox::default());
+        let m2 = Arc::new(Mailbox::default());
+        let p1 = Pool::from_shared(shared.clone(), r1, m1.clone(), 1);
+        let p2 = Pool::from_shared(shared.clone(), r2, m2.clone(), 1);
+
+        // Two distinct renderers bypass MAX_READY_PER_CLIENT so all 4 threads would run if ungated.
+        p1.schedule(1, vec![make_req(r1, 1, "p1:a", 4096), make_req(r1, 1, "p1:b", 4096)]);
+        p2.schedule(1, vec![make_req(r2, 1, "p1:c", 4096), make_req(r2, 1, "p1:d", 4096)]);
+
+        {
+            let (lock, cv) = &*gate;
+            let mut g = lock.lock().unwrap();
+            while g.started < 1 {
+                g = cv.wait(g).unwrap();
+            }
+            assert_eq!(g.in_flight, 1);
+            assert_eq!(g.peak, 1);
+            // Raising to 50% (limit = 2) wakes a second worker while the first is still blocked.
+            drop(g);
+            shared.set_cpu_allocation_pct(50);
+            assert_eq!(shared.max_active_workers(), 2);
+            let mut g = lock.lock().unwrap();
+            while g.started < 2 {
+                g = cv.wait(g).unwrap();
+            }
+            assert_eq!(g.in_flight, 2);
+            assert_eq!(g.peak, 2);
+            g.release_phase1 = true;
+            cv.notify_all();
+        }
+
+        // Drain all 4 jobs across both renderers.
+        let mut drained = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while drained < 4 && std::time::Instant::now() < deadline {
+            while p1.receive(1).is_some() { drained += 1; }
+            while p2.receive(1).is_some() { drained += 1; }
+            if drained < 4 {
+                let _ = m1.receive(Some(Duration::from_millis(5)));
+                let _ = m2.receive(Some(Duration::from_millis(5)));
+            }
+        }
+        assert_eq!(drained, 4);
+        assert_eq!(shared.active_workers(), 0);
+        assert_eq!(gate.0.lock().unwrap().peak, 2, "peak concurrency must never exceed the 50% cap of 2");
+    }
+
+    #[test]
+    fn decode_request_populates_and_reuses_disk_mip_cache() {
+        let root = std::env::temp_dir().join(format!("ref-canvas-disk-mip-worker-{}", std::process::id()));
+        let hash = "d".repeat(64);
+        let blob_path = root.join("bd").join("blobs").join(&hash);
+        std::fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+        let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 140, 220, 255]));
+        img.save_with_format(&blob_path, image::ImageFormat::Png).unwrap();
+        let mip_path = crate::assets::disk_mip_path(&root, Some("bd"), &hash, 8).expect("valid disk mip path");
+        assert!(!mip_path.exists());
+
+        let req = Request {
+            renderer_id: 1,
+            binding_gen: 1,
+            key: format!("{hash}@8#0"),
+            path: blob_path.clone(),
+            side: 8,
+            frame: 0,
+            video: false,
+            cost: 1024,
+            disk_mip: Some(mip_path.clone()),
+        };
+        let (first, count1, _) = decode_request(&req).expect("first decode populates disk mip");
+        assert_eq!((first.width, first.height, count1), (8, 8, 1));
+        assert!(mip_path.is_file(), "disk mip must be written under boards/<id>/mips/");
+
+        // Remove the source blob: second decode must hit the disk mip cache directly.
+        std::fs::remove_file(&blob_path).unwrap();
+        let (cached, count2, _) = decode_request(&req).expect("second decode hits disk mip cache");
+        assert_eq!((cached.width, cached.height, count2), (8, 8, 1));
+        assert_eq!(cached.bytes, first.bytes);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

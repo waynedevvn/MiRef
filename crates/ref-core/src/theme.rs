@@ -1892,10 +1892,15 @@ pub const fn appearance_preset(preset: ThemePreset) -> AppearancePreset {
 /// Apply a PureRef appearance preset, persist it, and reapply the window alpha.
 pub fn apply_preset(core: &mut Core, preset: ThemePreset) -> Vec<Effect> {
     let values = appearance_preset(preset);
-    let writes: [(&str, Value); 4] = [
+    // A saved `primary` / `canvasBackground` role override of this preset wins over the factory look.
+    let overrides = role_overrides(core, preset);
+    let accent = overrides.get("primary").cloned().unwrap_or_else(|| values.accent.to_owned());
+    let background = overrides.get("canvasBackground").cloned().unwrap_or_else(|| values.background.to_owned());
+    let writes: [(&str, Value); 5] = [
+        ("themePreset", Value::Text(preset.slug().into())),
         ("theme", Value::Text(values.theme.into())),
-        ("accentColor", Value::Text(values.accent.into())),
-        ("canvasBackground", Value::Text(values.background.into())),
+        ("accentColor", Value::Text(accent)),
+        ("canvasBackground", Value::Text(background)),
         ("appOpacity", Value::Int(values.opacity)),
     ];
     for (key, value) in writes {
@@ -1967,6 +1972,209 @@ pub fn open_pen_color(core: &mut Core) -> Vec<Effect> {
     core.dialog = Some(crate::ui::Panel::Settings);
     core.popover = None;
     vec![Effect::View]
+}
+
+// ============================================================================
+// 17-role application colours (`#122`) and the Custom 1-4 preset editor (`#121`)
+// ============================================================================
+
+/// PureRef's 17 application colour roles, in editor order.
+pub const ROLES: [&str; 17] = [
+    "canvas", "canvasBackground", "grid", "border", "selection", "text", "textHover", "disabled",
+    "menuBackground", "menuBorder", "primary", "secondary", "success", "warning", "error", "scrollbar", "tooltip",
+];
+
+/// Normalize `#rgb` / `#rrggbb` to lowercase `#rrggbb`.
+pub fn normalize_hex6(value: &str) -> Option<String> {
+    let hex = value.trim().strip_prefix('#')?;
+    if !matches!(hex.len(), 3 | 6) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let expanded: String = if hex.len() == 3 { hex.chars().flat_map(|c| [c, c]).collect() } else { hex.into() };
+    Some(format!("#{expanded}").to_ascii_lowercase())
+}
+
+/// Display label of a colour role.
+pub fn role_label(role: &str) -> &'static str {
+    match role {
+        "canvas" => crate::i18n::tr_key("Canvas"),
+        "canvasBackground" => crate::i18n::tr_key("Canvas background"),
+        "grid" => crate::i18n::tr_key("Grid"),
+        "border" => crate::i18n::tr_key("Border"),
+        "selection" => crate::i18n::tr_key("Selection"),
+        "text" => crate::i18n::tr_key("Text"),
+        "textHover" => crate::i18n::tr_key("Text hover"),
+        "disabled" => crate::i18n::tr_key("Disabled"),
+        "menuBackground" => crate::i18n::tr_key("Menu background"),
+        "menuBorder" => crate::i18n::tr_key("Menu border"),
+        "primary" => crate::i18n::tr_key("Primary"),
+        "secondary" => crate::i18n::tr_key("Secondary"),
+        "success" => crate::i18n::tr_key("Success"),
+        "warning" => crate::i18n::tr_key("Warning"),
+        "error" => crate::i18n::tr_key("Error"),
+        "scrollbar" => crate::i18n::tr_key("Scrollbar"),
+        "tooltip" => crate::i18n::tr_key("Tooltip"),
+        _ => "",
+    }
+}
+
+/// The 17 resolved role colours of one preset as `#rrggbb`, indexed like [`ROLES`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleColors(pub [String; 17]);
+
+impl RoleColors {
+    /// Colour of `role`, if it is one of [`ROLES`].
+    pub fn get(&self, role: &str) -> Option<&str> {
+        ROLES.iter().position(|r| *r == role).map(|i| self.0[i].as_str())
+    }
+
+    /// Iterate `(role, hex)` in editor order.
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        ROLES.iter().copied().zip(self.0.iter().map(String::as_str))
+    }
+}
+
+/// Factory role colours of a preset: the dark/light base with the preset's accent and canvas background.
+pub fn builtin_roles(preset: ThemePreset) -> RoleColors {
+    let look = appearance_preset(preset);
+    let light = look.theme == "light";
+    let (canvas, grid, border, text, hover, disabled, menu, menu_border, secondary, scroll, tip) = if light {
+        ("#f3f1ed", "#dcd8d0", "#cfcac1", "#24211d", "#000000", "#a39d92", "#fbfaf8", "#d6d1c8", "#6e685e", "#bdb7ac", "#ece9e3")
+    } else {
+        ("#171513", "#2a2724", "#3a3632", "#e8e4dc", "#ffffff", "#6f6a62", "#1f1c19", "#3a3632", "#8a857b", "#4a4640", "#2b2825")
+    };
+    let background = if look.background.is_empty() { canvas } else { look.background };
+    let values = [
+        canvas, background, grid, border, look.accent, text, hover, disabled, menu, menu_border,
+        look.accent, secondary, "#5ec48e", "#e0a94a", "#e5584f", scroll, tip,
+    ];
+    RoleColors(values.map(str::to_owned))
+}
+
+fn overrides_map(core: &Core) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> {
+    match core.settings.get("themeOverrides") {
+        Some(Value::Text(raw)) => serde_json::from_str(raw).unwrap_or_default(),
+        _ => Default::default(),
+    }
+}
+
+/// Sparse role overrides saved for `preset` in `themeOverrides`.
+pub fn role_overrides(core: &Core, preset: ThemePreset) -> std::collections::BTreeMap<String, String> {
+    overrides_map(core).remove(preset.slug()).unwrap_or_default()
+}
+
+/// Role colours of `preset`: the factory look with its saved overrides layered on top.
+pub fn roles_for(core: &Core, preset: ThemePreset) -> RoleColors {
+    let mut roles = builtin_roles(preset);
+    for (role, hex) in role_overrides(core, preset) {
+        if let Some(i) = ROLES.iter().position(|r| *r == role) {
+            roles.0[i] = hex;
+        }
+    }
+    roles
+}
+
+/// The preset selected by the `themePreset` setting (`Dark` when unset or unknown).
+pub fn current_preset(core: &Core) -> ThemePreset {
+    match core.settings.get("themePreset") {
+        Some(Value::Text(id)) => ThemePreset::ALL.into_iter().find(|p| p.slug() == id).unwrap_or(ThemePreset::Dark),
+        _ => ThemePreset::Dark,
+    }
+}
+
+fn save_overrides(
+    core: &mut Core,
+    map: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+) -> Result<(), String> {
+    let json = serde_json::to_string(map).map_err(|e| e.to_string())?;
+    settings::save_key(&*core.store, &mut core.settings, "themeOverrides", Value::Text(json)).map_err(|e| e.to_string())
+}
+
+/// Override one role colour of `preset` (`hex` is normalized; an equal-to-factory colour drops the override),
+/// then re-apply the preset when it is the active one so the canvas follows.
+pub fn set_role(core: &mut Core, preset: ThemePreset, role: &str, hex: &str) -> Vec<Effect> {
+    if !ROLES.contains(&role) {
+        return Vec::new();
+    }
+    let Some(norm) = normalize_hex6(hex) else {
+        return vec![Effect::Error(crate::i18n::tr("Enter a colour like #1a2b3c.").into_owned())];
+    };
+    let mut map = overrides_map(core);
+    let entry = map.entry(preset.slug().to_owned()).or_default();
+    if builtin_roles(preset).get(role) == Some(norm.as_str()) {
+        entry.remove(role);
+    } else {
+        entry.insert(role.to_owned(), norm);
+    }
+    if entry.is_empty() {
+        map.remove(preset.slug());
+    }
+    if let Err(error) = save_overrides(core, &map) {
+        return vec![Effect::Error(error)];
+    }
+    let mut effects = if current_preset(core) == preset { apply_preset(core, preset) } else { Vec::new() };
+    effects.push(Effect::SettingsChanged);
+    effects.push(Effect::View);
+    effects
+}
+
+/// Drop every override of `preset` (back to the factory look).
+pub fn reset_roles(core: &mut Core, preset: ThemePreset) -> Vec<Effect> {
+    let mut map = overrides_map(core);
+    map.remove(preset.slug());
+    if let Err(error) = save_overrides(core, &map) {
+        return vec![Effect::Error(error)];
+    }
+    let mut effects = if current_preset(core) == preset { apply_preset(core, preset) } else { Vec::new() };
+    effects.push(Effect::SettingsChanged);
+    effects.push(Effect::View);
+    effects
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+    use crate::library::tests::Memory;
+
+    fn core() -> Core {
+        Core::new(Box::new(Memory::default()), 1)
+    }
+
+    #[test]
+    fn every_preset_has_17_valid_distinct_role_colours() {
+        for preset in ThemePreset::ALL {
+            let roles = builtin_roles(preset);
+            assert_eq!(roles.iter().count(), 17);
+            for (role, hex) in roles.iter() {
+                assert_eq!(normalize_hex6(hex).as_deref(), Some(hex), "{preset:?} {role}");
+            }
+        }
+        assert_eq!(builtin_roles(ThemePreset::Glass).get("primary"), Some("#8fb8ff"));
+        assert_ne!(builtin_roles(ThemePreset::Dark).get("text"), builtin_roles(ThemePreset::Light).get("text"));
+    }
+
+    #[test]
+    fn role_override_layers_on_the_preset_and_resets() {
+        let mut core = core();
+        apply_preset(&mut core, ThemePreset::Custom2);
+        assert_eq!(core.settings.get("themePreset"), Some(&Value::Text("custom2".into())));
+        let effects = set_role(&mut core, ThemePreset::Custom2, "primary", "#112233");
+        assert!(effects.contains(&Effect::View));
+        assert_eq!(roles_for(&core, ThemePreset::Custom2).get("primary"), Some("#112233"));
+        assert_eq!(core.settings.get("accentColor"), Some(&Value::Text("#112233".into())), "active preset follows");
+        assert_eq!(roles_for(&core, ThemePreset::Custom1).get("primary"), builtin_roles(ThemePreset::Custom1).get("primary"));
+        reset_roles(&mut core, ThemePreset::Custom2);
+        assert_eq!(roles_for(&core, ThemePreset::Custom2), builtin_roles(ThemePreset::Custom2));
+        assert_eq!(core.settings.get("themeOverrides"), Some(&Value::Text("{}".into())));
+    }
+
+    #[test]
+    fn invalid_role_or_colour_is_rejected() {
+        let mut core = core();
+        assert!(set_role(&mut core, ThemePreset::Custom1, "nope", "#112233").is_empty());
+        assert!(matches!(set_role(&mut core, ThemePreset::Custom1, "text", "zz").as_slice(), [Effect::Error(_)]));
+        assert!(role_overrides(&core, ThemePreset::Custom1).is_empty());
+    }
 }
 
 #[cfg(test)]

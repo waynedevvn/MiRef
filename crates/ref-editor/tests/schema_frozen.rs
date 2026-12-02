@@ -1,6 +1,6 @@
 //! Schema freeze (web edit spec 6.11): the serialized keys of `Node` and its parts equal the list recorded from
 //! commit 85b82c8 (Beta 8). Adding a key fails here.
-use loro::{ExportMode, LoroDoc};
+use loro::{ExportMode, LoroDoc, ToJson};
 use ref_editor::{Command, Editor, Group, LineEnd, Node};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -24,6 +24,7 @@ fn released_group_reader_accepts_filled_snapshots_and_updates() {
         name: "Header".into(),
         parent: Some("root".into()),
         fill: Some("#ff000080".into()),
+        locked: true,
     };
     editor
         .execute(Command::PutGroups {
@@ -70,6 +71,7 @@ fn released_group_reader_accepts_filled_snapshots_and_updates() {
         .unwrap();
     assert_eq!(renamed_view.groups["child"].name, "Renamed");
     assert_eq!(renamed_view.groups["child"].fill, group.fill);
+    assert!(renamed_view.groups["child"].locked, "lock survives a legacy rename");
 
     group.fill = Some("#0000ff".into());
     editor
@@ -157,6 +159,8 @@ fn node_and_parts_keep_the_beta8_keys() {
     .unwrap_or_else(|e| panic!("a default Node no longer deserializes from the Beta 8 shape: {e}\n{RULE}"));
     // Keys left out while unset (skip_serializing_if) only show when set.
     (node.start_head, node.end_head, node.keep_screen_size) = (Some(LineEnd::None), Some(LineEnd::None), true);
+    // `parentId` is skipped while unset and never stored in the item map (see `item_parent_is_not_stored_on_the_item`).
+    assert!(serde_json::to_value(&node).unwrap().get("parentId").is_none());
     let v = serde_json::to_value(&node).unwrap();
     check("Node", &v, NODE);
     check("TextFormat", &v["textFormat"], TEXT_FORMAT);
@@ -164,4 +168,25 @@ fn node_and_parts_keep_the_beta8_keys() {
     check("TextPara", &v["textFormat"]["paras"][0], TEXT_PARA);
     check("Table", &v["table"], TABLE);
     check("Cell", &v["table"]["rows"][0][0], CELL);
+}
+
+#[test]
+fn item_parent_is_not_stored_on_the_item() {
+    let mut editor = Editor::new("board", "Board").unwrap();
+    let base = json!({"kind": "rectangle", "x": 0, "y": 0, "width": 1, "height": 1, "rotation": 0, "opacity": 1,
+        "z": 0, "locked": false, "name": "", "fill": "#ffffff", "stroke": "#000000", "strokeWidth": 0, "text": "",
+        "fontSize": 1, "points": [], "asset": null, "url": null, "comment": ""});
+    let mut parent = base.clone();
+    parent["id"] = json!("p");
+    let mut child = base;
+    child["id"] = json!("c");
+    child["parentId"] = json!("p");
+    let items: Vec<Node> = vec![serde_json::from_value(parent).unwrap(), serde_json::from_value(child).unwrap()];
+    editor.execute(Command::Put { items }).unwrap();
+    let released = LoroDoc::new();
+    released.import(&editor.snapshot().unwrap()).unwrap();
+    let stored = released.get_map("studio:item:c").get_deep_value().to_json_value();
+    let stored_keys: BTreeSet<String> = keys(&stored);
+    let frozen: BTreeSet<String> = NODE.iter().map(|s| s.to_string()).collect();
+    assert!(stored_keys.is_subset(&frozen), "stored item keys beyond Beta 8: {:?}", stored_keys.difference(&frozen));
 }

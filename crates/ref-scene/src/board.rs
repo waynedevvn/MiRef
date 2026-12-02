@@ -376,9 +376,53 @@ fn rich_text(f: &mut Frame, id: u32, i: &Item, hide: bool) {
         if s.underline { decor.push(Draw { shape: Shape::Rect([x, y + size * 1.1, w, thick]), fill: color(&s.color), stroke: 0, width: 0. }); }
         if s.strike { decor.push(Draw { shape: Shape::Rect([x, y + size * 0.6, w, thick]), fill: color(&s.color), stroke: 0, width: 0. }); }
     }
+    checkboxes(&mut decor, i, scale);
     f.graphics(id + 2, &decor);
     let list = runs_for(laid.fragments.iter().map(|p| { let s = &laid.runs[p.run]; (p.text.as_str(), p.x, p.baseline, s, text::family_of(s)) }));
     write_runs(f, id + 1, &list);
+}
+
+const MISSING_FILL: u32 = 0x2b30_38ff;
+const MISSING_EDGE: u32 = 0x5a63_70ff;
+
+/// The placeholder for media whose blob is missing (#32): a dark slate card naming the file and
+/// saying "Missing" (`Relink…` finds it again). Call [`place`] with `asset` cleared first.
+pub fn missing_card(f: &mut Frame, index: usize, i: &Item, name: &str) {
+    let id = body(index);
+    let (w, h) = (i.width as f32, i.height as f32);
+    let edge = (w.min(h) / 200.).max(1.);
+    f.graphics(id, &[Draw { shape: Shape::Round([0., 0., w, h], (w.min(h) * 0.04).min(12.)), fill: MISSING_FILL, stroke: MISSING_EDGE, width: edge }]);
+    let mut card = i.clone();
+    card.kind = Kind::Text;
+    card.asset = None;
+    card.text_format = None;
+    card.text = format!("{name}\nMissing");
+    card.text_scale = 1.;
+    card.font_size = (i.height / 12.).clamp(8., 96.);
+    card.text_color = Some(hex(0xc8cf_d9ff));
+    rich_text(f, id, &card, false);
+}
+
+/// Vector checkboxes over a checklist's `"☐ "` / `"☑ "` lines (`text::checkbox_boxes`, item-local),
+/// drawn in the text layer's scaled space: a rounded outline, filled with a check when ticked.
+fn checkboxes(decor: &mut Vec<Draw<'_>>, i: &Item, scale: f64) {
+    let boxes = ref_core::text::checkbox_boxes(i);
+    if boxes.is_empty() || !(scale.is_finite() && scale > 0.) {
+        return;
+    }
+    let ink = color(i.text_format.as_ref().and_then(|f| f.runs.first()).map_or("#1f1d1aff", |r| r.color.as_str()));
+    for ([x, y, w, h], on) in boxes {
+        let r = [(x / scale) as f32, (y / scale) as f32, (w / scale) as f32, (h / scale) as f32];
+        let radius = r[2].min(r[3]) * 0.2;
+        decor.push(Draw { shape: Shape::Round(r, radius), fill: if on { ink } else { 0 }, stroke: ink, width: (r[2] / 10.).max(1.) });
+        if on {
+            // A white tick inside the filled box: two strokes as one thin quad strip each.
+            let [bx, by, bw, bh] = r;
+            let t = (bw / 8.).max(1.);
+            decor.push(Draw { shape: Shape::Rect([bx + bw * 0.22, by + bh * 0.5, bw * 0.22, t]), fill: 0xffff_ffff, stroke: 0, width: 0. });
+            decor.push(Draw { shape: Shape::Rect([bx + bw * 0.4, by + bh * 0.28, t, bh * 0.4]), fill: 0xffff_ffff, stroke: 0, width: 0. });
+        }
+    }
 }
 
 const UI_FONT: &str = "Plus Jakarta Sans";

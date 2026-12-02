@@ -92,6 +92,7 @@ impl DesktopWorkspace {
         let harness = std::env::var_os("MIREF_CHECK_SIZE").is_some()
             || std::env::var_os("MIREF_SCREEN").is_some()
             || std::env::var_os("MIREF_GALLERY").is_some_and(|v| v == "1");
+        init_app_opacity(&config_root);
         cx.set_global(Self {
             tabs: Workspace::new(),
             home: HashMap::new(),
@@ -157,6 +158,7 @@ impl DesktopWorkspace {
         })
         .detach();
         cx.on_app_quit(|cx| {
+            crate::overlay_windows::close_all(cx);
             crate::open_routing::persist_clean_quit_manifest(cx);
             let views = cx.global::<Self>().views();
             for view in views {
@@ -462,6 +464,8 @@ pub(crate) struct WindowHost {
     pointer: Option<platform::TabPointerWindowGuard>,
     observing_move: bool,
     visible: bool,
+    /// Whether `defaultWindowMode` (`#125`) has already been applied once for this window.
+    applied_default_mode: bool,
     _activation: Subscription,
     _visibility: Subscription,
 }
@@ -490,14 +494,24 @@ impl WindowHost {
                 cx.global_mut::<DesktopWorkspace>().tabs.focus(host.id);
                 if let Some((_, view)) = &host.mounted {
                     view.update(cx, |studio, cx| {
-                        // PureRef: activating the window from Dock/taskbar/Cmd+Tab restores pointer input.
-                        if studio.core.modes().transparent_to_mouse {
+                        // PureRef `disableClickThroughOnActivate` (#132): only turn off click-through
+                        // on window activation when the user enabled that setting.
+                        let disable_on_activate = studio
+                            .core
+                            .settings()
+                            .get("disableClickThroughOnActivate")
+                            == Some(&ref_core::settings::Value::Bool(true));
+                        if should_disable_click_through_on_activate(
+                            studio.core.modes().effective_click_through(),
+                            disable_on_activate,
+                        ) {
                             studio.dispatch_event(click_through_off(), window, cx);
                         }
                         studio.refresh_native_menus(window, cx);
                     });
                 }
             } else {
+                host.strip.drag_start = None;
                 if let Some((_, view)) = &host.mounted {
                     view.update(cx, |studio, cx| {
                         studio.shell_ui.dragging_bar = None;
@@ -542,6 +556,7 @@ impl WindowHost {
             pointer: platform::register_tab_pointer_window(id, window),
             observing_move: false,
             visible,
+            applied_default_mode: false,
             _activation: activation,
             _visibility: visibility,
         };
@@ -611,6 +626,11 @@ impl WindowHost {
         self.detach(window, cx);
         if let Some((tab, view)) = next {
             let canvas = self.canvas.clone();
+            let apply_default_mode = !self.applied_default_mode && !cx.global::<DesktopWorkspace>().harness;
+            if apply_default_mode {
+                self.applied_default_mode = true;
+            }
+            let host_id = self.id;
             view.update(cx, |studio, cx| {
                 studio.mount(
                     canvas,
@@ -620,6 +640,38 @@ impl WindowHost {
                     window,
                     cx,
                 );
+                if apply_default_mode {
+                    let mode = DefaultWindowMode::from_setting(
+                        studio.core.settings().get("defaultWindowMode").and_then(|v| match v {
+                            ref_core::settings::Value::Text(s) => Some(s.as_str()),
+                            _ => None,
+                        }),
+                    );
+                    let plan = default_window_mode_plan(mode);
+                    if let Some(action) = plan.action {
+                        let already = match action {
+                            Action::AlwaysOnTop => studio.core.modes().level == ref_core::modes::WindowLevel::Top,
+                            Action::AlwaysOnBottom => studio.core.modes().level == ref_core::modes::WindowLevel::Bottom,
+                            Action::OverlayMode => studio.core.modes().overlay,
+                            _ => false,
+                        };
+                        if !already {
+                            studio.dispatch_event(Event::Run(action), window, cx);
+                        }
+                    }
+                    if plan.maximize && !platform::window_is_maximized(window) && !window.is_fullscreen() {
+                        cx.defer(move |cx| {
+                            let _ = update_host(host_id, cx, |host, window, cx| {
+                                if !platform::window_is_maximized(window) && !window.is_fullscreen() {
+                                    platform::toggle_maximize_window(window, cx);
+                                    if let Some((_, view)) = &host.mounted {
+                                        view.update(cx, |studio, _| studio.sync_window_lock(window));
+                                    }
+                                }
+                            });
+                        });
+                    }
+                }
             });
             self._view_changed = Some(cx.observe(&view, |_, _, cx| cx.notify()));
             self.mounted = Some((tab, view));
@@ -723,6 +775,7 @@ impl WindowHost {
             ws.home.remove(tab);
         }
         for (tab, view) in views {
+            crate::overlay_windows::close_for_tab(tab, cx);
             let tab_skipped = skipped.contains(&tab);
             view.update(cx, |studio, _| studio.close_before_quit(tab_skipped));
         }
@@ -748,6 +801,10 @@ impl Render for WindowHost {
         let mut windows = platform.is_windows();
         let mut has_selection = false;
         let mut strip_alpha = 1.0_f32;
+        let mut policy = tab_strip::TitlebarPolicy {
+            glass_tint: crate::is_glass_preset(),
+            ..tab_strip::TitlebarPolicy::default()
+        };
         if let Some(view) = &view {
             let studio = view.read(cx);
             strip_visible = tab_strip::visible(studio);
@@ -762,6 +819,16 @@ impl Render for WindowHost {
                 );
                 windows = studio.core.platform().is_windows();
                 has_selection = strip_has_selection(&studio.core);
+                let maximized = platform::window_is_maximized(window);
+                let explicit_locked = studio.core.modes().window_locked;
+                let lock_max = studio.lock_window_maximized();
+                policy = tab_strip::TitlebarPolicy {
+                    move_threshold: studio.move_window_threshold(),
+                    double_click_maximize: studio.double_click_title_maximize(),
+                    move_locked: effective_window_locked(explicit_locked, maximized, lock_max),
+                    explicit_locked,
+                    glass_tint: crate::is_glass_preset(),
+                };
             }
         }
         let mut actions: Option<AnyElement> = None;
@@ -797,6 +864,7 @@ impl Render for WindowHost {
                 insets.1,
                 windows,
                 has_selection,
+                policy,
                 &mut self.strip,
                 window,
                 cx,
@@ -988,6 +1056,120 @@ thread_local! {
     static APP_OPACITY: std::cell::Cell<f64> = const { std::cell::Cell::new(1.) };
 }
 
+/// Parse `appOpacity` (`10..=100`, default `100`) from `settings.json` bytes into `0.10..=1.0`.
+pub(crate) fn app_opacity_from_json(bytes: &[u8]) -> f64 {
+    let pct = serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| v.get("appOpacity")?.as_i64())
+        .unwrap_or(100)
+        .clamp(ref_core::theme::MIN_APP_OPACITY, 100);
+    pct as f64 / 100.
+}
+
+/// Seed `APP_OPACITY` from the current settings file at startup so opening windows never flash 1.0.
+pub(crate) fn init_app_opacity(config_root: &std::path::Path) {
+    if let Some(bytes) = store::read_settings(config_root) {
+        remember_app_opacity(app_opacity_from_json(&bytes));
+    }
+}
+
+/// Broadcast a window-wide `appOpacity` change (`#120`) to every other live non-overlay window.
+pub(crate) fn broadcast_app_opacity(source_tab: TabId, opacity: f64, cx: &mut App) {
+    remember_app_opacity(opacity);
+    let host_ids: Vec<WindowId> = cx
+        .try_global::<DesktopWorkspace>()
+        .map(|ws| ws.hosts.keys().copied().collect())
+        .unwrap_or_default();
+    for id in host_ids {
+        let _ = update_host(id, cx, |host, window, cx| {
+            match &host.mounted {
+                Some((tab, _)) if *tab == source_tab => {}
+                Some((_, view)) => {
+                    view.update(cx, |studio, cx| {
+                        studio.core.reload_app_opacity();
+                        if !studio.core.modes().overlay {
+                            studio.apply_window_policy(window);
+                        }
+                        cx.notify();
+                    });
+                }
+                None => {
+                    platform::set_window_flags(
+                        window,
+                        ref_core::modes::WindowLevel::Normal,
+                        false,
+                        false,
+                        app_opacity(),
+                    );
+                }
+            }
+        });
+    }
+}
+
+/// Default startup window mode (`defaultWindowMode`, `#125`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DefaultWindowMode {
+    #[default]
+    Normal,
+    AlwaysOnTop,
+    AlwaysOnBottom,
+    Maximized,
+    Overlay,
+}
+
+impl DefaultWindowMode {
+    pub(crate) fn from_setting(raw: Option<&str>) -> Self {
+        match raw {
+            Some("alwaysOnTop") => Self::AlwaysOnTop,
+            Some("alwaysOnBottom") => Self::AlwaysOnBottom,
+            Some("maximized") => Self::Maximized,
+            Some("overlay") => Self::Overlay,
+            _ => Self::Normal,
+        }
+    }
+}
+
+/// One-time startup actions derived from [`DefaultWindowMode`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DefaultWindowModePlan {
+    pub action: Option<Action>,
+    pub maximize: bool,
+}
+
+pub(crate) const fn default_window_mode_plan(mode: DefaultWindowMode) -> DefaultWindowModePlan {
+    match mode {
+        DefaultWindowMode::Normal => DefaultWindowModePlan { action: None, maximize: false },
+        DefaultWindowMode::AlwaysOnTop => {
+            DefaultWindowModePlan { action: Some(Action::AlwaysOnTop), maximize: false }
+        }
+        DefaultWindowMode::AlwaysOnBottom => {
+            DefaultWindowModePlan { action: Some(Action::AlwaysOnBottom), maximize: false }
+        }
+        DefaultWindowMode::Maximized => DefaultWindowModePlan { action: None, maximize: true },
+        DefaultWindowMode::Overlay => {
+            DefaultWindowModePlan { action: Some(Action::OverlayMode), maximize: false }
+        }
+    }
+}
+
+/// Whether the window's movement/resize geometry is currently locked (`#129`).
+pub(crate) const fn effective_window_locked(
+    explicit_locked: bool,
+    maximized: bool,
+    lock_while_maximized: bool,
+) -> bool {
+    explicit_locked || (maximized && lock_while_maximized)
+}
+
+/// Whether activating the window should turn off click-through (`#132`).
+pub(crate) const fn should_disable_click_through_on_activate(
+    effective_click_through: bool,
+    setting_enabled: bool,
+) -> bool {
+    effective_click_through && setting_enabled
+}
+
 /// Remember the window-wide app opacity a Studio last applied (normal, non-overlay windows).
 pub(crate) fn remember_app_opacity(opacity: f64) {
     if opacity.is_finite() {
@@ -1071,6 +1253,11 @@ pub(crate) fn open_window(
                 hwnd: platform::win_tab_pointer::window_key(window),
             },
         );
+        if INPUT_TX.get().is_some()
+            && let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(&*window)
+        {
+            crate::pen_touch::install(handle.as_raw(), push_input);
+        }
         host.update(cx, |host, cx| {
             host.install_drag(window, cx);
             host.start_media_delivery(cx);
@@ -1666,6 +1853,29 @@ pub(crate) fn next_new_window_rect(
 
 /// Open a new desktop window hosting a fresh Home/Library tab (`Action::NewWindow`, `⌥⇧⌘N`).
 pub(crate) fn open_new_window(origin: Option<AnyWindowHandle>, cx: &mut App) {
+    let _ = open_new_window_with_origin(origin, false, cx);
+}
+
+/// Open a new staggered desktop window for file routing (`openFilesIn = "newWindow"`, `#135`).
+pub(crate) fn open_new_window_for_routing(
+    origin: Option<WindowId>,
+    live_stats: bool,
+    cx: &mut App,
+) -> anyhow::Result<WindowId> {
+    let handle = origin.and_then(|id| {
+        cx.try_global::<DesktopWorkspace>()?
+            .hosts
+            .get(&id)
+            .map(|h| h.window)
+    });
+    open_new_window_with_origin(handle, live_stats, cx)
+}
+
+fn open_new_window_with_origin(
+    origin: Option<AnyWindowHandle>,
+    live_stats: bool,
+    cx: &mut App,
+) -> anyhow::Result<WindowId> {
     let wanted = [theme::WINDOW_DEFAULT_W, theme::WINDOW_DEFAULT_H];
     let origin_rect = origin.and_then(|handle| {
         handle
@@ -1685,14 +1895,14 @@ pub(crate) fn open_new_window(origin: Option<AnyWindowHandle>, cx: &mut App) {
             None,
         )
     };
-    let _ = open_window(
+    open_window(
         Some((Source::Library, None, false)),
         bounds,
         display,
         true,
-        false,
+        live_stats,
         cx,
-    );
+    )
 }
 
 /// Publish the tab strip's explicit "Copy selection to this board" command.
@@ -1815,6 +2025,38 @@ fn handle_tab_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut Ap
 }
 
 /// Deliver a core event to the active tab of `window_id`, if one is live.
+static INPUT_TX: std::sync::OnceLock<async_channel::Sender<Event>> = std::sync::OnceLock::new();
+
+/// Queue an input-device event (SpaceMouse, global hotkey, pen/touch gesture) for the active tab; safe from any thread.
+pub(crate) fn push_input(event: Event) {
+    if let Some(tx) = INPUT_TX.get() {
+        let _ = tx.try_send(event);
+    }
+}
+
+/// Start the SpaceMouse reader and the global-hotkey listener (before the first hotkey sync) and
+/// forward their events to the focused window's active tab.
+pub(crate) fn start_input_devices(cx: &mut App) {
+    let (tx, rx) = async_channel::unbounded::<Event>();
+    if INPUT_TX.set(tx).is_err() {
+        return;
+    }
+    crate::global_hotkeys::listen(push_input);
+    crate::spacemouse::spawn(push_input);
+    cx.spawn(async move |cx| {
+        while let Ok(event) = rx.recv().await {
+            cx.update(|cx| {
+                let target = DesktopWorkspace::focused_window(cx)
+                    .or_else(|| cx.try_global::<DesktopWorkspace>()?.tabs.focused_window());
+                if let Some(id) = target {
+                    deliver_to_active_tab(id, event, cx);
+                }
+            });
+        }
+    })
+    .detach();
+}
+
 pub(crate) fn deliver_to_active_tab(window_id: WindowId, event: Event, cx: &mut App) {
     if cx.try_global::<DesktopWorkspace>().is_none_or(|ws| ws.quitting) {
         return;
@@ -3119,5 +3361,49 @@ mod tests {
         };
         let next = next_new_window_rect(Some(origin), [1280.0, 800.0]);
         assert_eq!((next.x, next.y, next.width, next.height, next.maximized), (128.0, 108.0, 1100.0, 700.0, false));
+    }
+
+    #[test]
+    fn default_window_mode_lock_maximized_activate_and_app_opacity_policies() {
+        // defaultWindowMode (#125)
+        assert_eq!(
+            default_window_mode_plan(DefaultWindowMode::from_setting(Some("normal"))),
+            DefaultWindowModePlan { action: None, maximize: false },
+        );
+        assert_eq!(
+            default_window_mode_plan(DefaultWindowMode::from_setting(Some("alwaysOnTop"))),
+            DefaultWindowModePlan { action: Some(Action::AlwaysOnTop), maximize: false },
+        );
+        assert_eq!(
+            default_window_mode_plan(DefaultWindowMode::from_setting(Some("alwaysOnBottom"))),
+            DefaultWindowModePlan { action: Some(Action::AlwaysOnBottom), maximize: false },
+        );
+        assert_eq!(
+            default_window_mode_plan(DefaultWindowMode::from_setting(Some("maximized"))),
+            DefaultWindowModePlan { action: None, maximize: true },
+        );
+        assert_eq!(
+            default_window_mode_plan(DefaultWindowMode::from_setting(Some("overlay"))),
+            DefaultWindowModePlan { action: Some(Action::OverlayMode), maximize: false },
+        );
+        assert_eq!(DefaultWindowMode::from_setting(None), DefaultWindowMode::Normal);
+
+        // lockWindowMaximized (#129)
+        assert!(!effective_window_locked(false, false, true));
+        assert!(effective_window_locked(false, true, true));
+        assert!(!effective_window_locked(false, true, false));
+        assert!(effective_window_locked(true, false, false));
+        assert!(effective_window_locked(true, true, false));
+
+        // disableClickThroughOnActivate (#132)
+        assert!(!should_disable_click_through_on_activate(true, false));
+        assert!(!should_disable_click_through_on_activate(false, true));
+        assert!(should_disable_click_through_on_activate(true, true));
+
+        // appOpacity JSON parsing + clamping (#120)
+        assert!((app_opacity_from_json(br#"{"appOpacity": 80}"#) - 0.80).abs() < 1e-9);
+        assert!((app_opacity_from_json(br#"{"appOpacity": 2}"#) - 0.10).abs() < 1e-9);
+        assert!((app_opacity_from_json(br#"{"appOpacity": 150}"#) - 1.0).abs() < 1e-9);
+        assert!((app_opacity_from_json(br#"{}"#) - 1.0).abs() < 1e-9);
     }
 }

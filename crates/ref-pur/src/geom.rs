@@ -1,6 +1,6 @@
 //! Affine maths, Qt stream helpers, and the item ↔ `PurImage` conversion.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 /// Qt-style affine: (u, v) → (a·u + c·v + tx, b·u + d·v + ty)
 /// (QTransform m11=a, m12=b, m21=c, m22=d, dx=tx, dy=ty).
@@ -191,6 +191,15 @@ pub fn slice(d: &[u8], p: usize, n: usize) -> Result<&[u8]> {
         None => bail!("truncated stream: need {n} bytes at {p}, have {}", d.len()),
     }
 }
+/// [`qstring`] for header fields that are short by construction (version, app name, checksum):
+/// refuses a long declared length instead of decoding it.
+pub fn short_qstring(d: &[u8], p: usize) -> Result<(String, usize)> {
+    let n = u32_at(d, p)?;
+    if n != u32::MAX && n > 256 {
+        bail!("header QString length {n} at {p} is implausible");
+    }
+    qstring(d, p)
+}
 /// QString: u32 byte length (0xffffffff = null) + UTF-16BE. Returns (text, next offset).
 pub fn qstring(d: &[u8], p: usize) -> Result<(String, usize)> {
     let n = u32_at(d, p)?;
@@ -222,11 +231,14 @@ pub fn png_len(d: &[u8], p: usize) -> Result<usize> {
     if slice(d, p, 8)? != b"\x89PNG\r\n\x1a\n" {
         bail!("no PNG signature at {p}");
     }
-    let mut q = p + 8;
+    let mut q = p.checked_add(8).context("PNG offset overflow")?;
     loop {
-        let len = u32_at(d, q)? as usize;
-        let kind = slice(d, q + 4, 4)?;
-        let end = q + 12 + len;
+        let len = usize::try_from(u32_at(d, q)?).context("PNG chunk length overflow")?;
+        let kind = slice(d, q.checked_add(4).context("PNG offset overflow")?, 4)?;
+        let end = q
+            .checked_add(12)
+            .and_then(|e| e.checked_add(len))
+            .context("PNG chunk length overflow")?;
         if end > d.len() {
             bail!("PNG chunk at {q} runs past the end");
         }
@@ -240,6 +252,27 @@ pub fn png_len(d: &[u8], p: usize) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn png_len_survives_hostile_chunk_lengths() {
+        let mut d = b"\x89PNG\r\n\x1a\n".to_vec();
+        d.extend_from_slice(&(u32::MAX - 11).to_be_bytes());
+        d.extend_from_slice(b"IEND");
+        d.extend_from_slice(&[0; 16]);
+        assert!(png_len(&d, 0).is_err());
+        assert!(png_len(&d, usize::MAX - 3).is_err());
+        let mut ok = b"\x89PNG\r\n\x1a\n".to_vec();
+        ok.extend_from_slice(&0u32.to_be_bytes());
+        ok.extend_from_slice(b"IEND");
+        ok.extend_from_slice(&[0; 4]);
+        assert_eq!(png_len(&ok, 0).unwrap(), 20);
+    }
+    #[test]
+    fn short_qstring_rejects_long_lengths() {
+        let mut d = 300u32.to_be_bytes().to_vec();
+        d.extend_from_slice(&[0; 300]);
+        assert!(short_qstring(&d, 0).is_err());
+        assert!(qstring(&d, 0).is_ok());
+    }
     #[test]
     fn parts_roundtrip() {
         for (sx, sy, r) in [

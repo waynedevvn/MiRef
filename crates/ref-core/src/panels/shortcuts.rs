@@ -5,7 +5,8 @@ use crate::keys::{self, Chord, KeyToken};
 use crate::settings;
 use crate::theme;
 use crate::tool::Tool;
-use crate::ui::{ButtonKind, Node, Panel, Tone, Value, Widget};
+use crate::nav::{MouseAction, MouseBindings, MOUSE_ACTIONS};
+use crate::ui::{ButtonKind, Choice, Node, Panel, TabStyle, Tone, Value, Widget};
 use crate::{Core, Effect, Platform};
 
 /// Pending conflict resolution after recording a chord already assigned to another action.
@@ -30,15 +31,80 @@ pub(crate) struct State {
     pub row_error: Option<(Action, String)>,
     /// Inline status message from the latest shortcuts import.
     pub import_notice: Option<(String, bool)>,
+    /// Mouse controls tab is showing (Keyboard tab otherwise).
+    pub mouse_tab: bool,
+    /// Inline error of a mouse binding field (`action`, message).
+    pub mouse_error: Option<(MouseAction, String)>,
+    /// Mouse action waiting for its next button press (click-to-record, `Core::record_mouse_press`).
+    pub mouse_recording: Option<MouseAction>,
 }
 
 impl State {
     pub(crate) fn clear(&mut self) {
         self.recording = None;
+        self.mouse_recording = None;
         self.conflict = None;
         self.row_error = None;
         self.import_notice = None;
+        self.mouse_tab = false;
+        self.mouse_error = None;
     }
+}
+
+fn text_setting(core: &Core, key: &str) -> String {
+    match core.settings.get(key) {
+        Some(settings::Value::Text(text)) => text.clone(),
+        _ => String::new(),
+    }
+}
+
+/// User mouse bindings from the `mouseBindings` setting.
+pub fn mouse_bindings(core: &Core) -> MouseBindings {
+    MouseBindings::from_json(&text_setting(core, "mouseBindings"))
+}
+
+/// Actions marked Global (system-wide) in the `globalShortcuts` setting.
+pub fn global_actions(core: &Core) -> Vec<Action> {
+    serde_json::from_str::<Vec<String>>(&text_setting(core, "globalShortcuts"))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|id| action::from_id(id))
+        .collect()
+}
+
+/// System-wide hotkeys to register: each Global action with its primary effective chord.
+pub fn global_hotkeys(core: &Core) -> Vec<(Action, String)> {
+    global_actions(core)
+        .into_iter()
+        .filter_map(|a| keys::effective_specs(a, core.settings.shortcuts()).into_iter().next().map(|spec| (a, spec)))
+        .collect()
+}
+
+/// Persist one JSON text setting.
+fn save_text(core: &mut Core, key: &str, json: String) -> Vec<Effect> {
+    match settings::save_key(&*core.store, &mut core.settings, key, settings::Value::Text(json)) {
+        Ok(()) => vec![Effect::SettingsChanged, Effect::View],
+        Err(error) => vec![Effect::Error(error.to_string()), Effect::View],
+    }
+}
+
+fn save_globals(core: &mut Core, list: &[Action]) -> Vec<Effect> {
+    let ids: Vec<&str> = list.iter().map(|a| a.id()).collect();
+    let mut effects = save_text(core, "globalShortcuts", serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into()));
+    if core.caps.windows {
+        effects.push(Effect::SyncGlobalHotkeys(global_hotkeys(core)));
+    }
+    effects
+}
+
+/// Export keyboard overrides, mouse bindings and Global flags as one JSON file (`#159,164`).
+pub fn export_all(core: &Core) -> String {
+    let doc = serde_json::json!({
+        "keys": core.settings.shortcuts(),
+        "mouse": mouse_bindings(core).overrides,
+        "global": global_actions(core).iter().map(|a| a.id()).collect::<Vec<_>>(),
+    });
+    serde_json::to_string_pretty(&doc).expect("shortcuts export serializes")
 }
 
 #[derive(Clone, Copy)]
@@ -133,6 +199,9 @@ fn sections() -> &'static [DialogSection] {
                 DialogEntry { label: "Overlay mode (assets only)", kind: A(Action::OverlayMode) },
                 DialogEntry { label: "Slideshow", kind: A(Action::Slideshow) },
                 DialogEntry { label: "Toggle grid", kind: A(Action::ToggleGrid) },
+                DialogEntry { label: "Grid: none", kind: A(Action::SetGrid(crate::action::GridMode::None)) },
+                DialogEntry { label: "Grid: dots", kind: A(Action::SetGrid(crate::action::GridMode::Dots)) },
+                DialogEntry { label: "Grid: lines", kind: A(Action::SetGrid(crate::action::GridMode::Lines)) },
                 DialogEntry { label: "Layers & pages", kind: A(Action::ToggleLayers) },
                 DialogEntry { label: "Canvas grayscale", kind: A(Action::CanvasGrayscale) },
                 DialogEntry { label: "Flip view horizontally", kind: A(Action::FlipView) },
@@ -207,6 +276,7 @@ fn sections() -> &'static [DialogSection] {
                 DialogEntry { label: "Duplicate", kind: A(Action::Duplicate) },
                 DialogEntry { label: "Select all", kind: A(Action::SelectAll) },
                 DialogEntry { label: "Select duplicates", kind: A(Action::SelectDuplicates) },
+                DialogEntry { label: "Rename…", kind: A(Action::RenameSelection) },
                 DialogEntry { label: "Group", kind: A(Action::Group) },
                 DialogEntry { label: "Ungroup", kind: A(Action::Ungroup) },
                 DialogEntry { label: "Parent items", kind: A(Action::ParentItems) },
@@ -274,6 +344,14 @@ fn sections() -> &'static [DialogSection] {
                     kind: H(&[K("⇧⌘L"), K("E"), K("R"), K("J")], &[K("Ctrl+Shift+L"), K("E"), K("R"), K("J")]),
                 },
                 DialogEntry {
+                    label: "Note font size / font",
+                    kind: H(&[K("⇧⌘."), K("⇧⌘,"), S("/"), K("⌥⌘."), K("⌥⌘,")], &[K("Ctrl+Shift+."), K("Ctrl+Shift+,"), S("/"), K("Ctrl+Alt+."), K("Ctrl+Alt+,")]),
+                },
+                DialogEntry {
+                    label: "Note indent / outdent / paste plain",
+                    kind: H(&[K("⌘⇥"), K("⇧⌘⇥"), S("/"), K("⇧⌘V")], &[K("Ctrl+Tab"), K("Ctrl+Shift+Tab"), S("/"), K("Ctrl+Shift+V")]),
+                },
+                DialogEntry {
                     label: "Open media player",
                     kind: H(&[K("Double-click")], &[K("Double-click")]),
                 },
@@ -300,7 +378,9 @@ fn entry_allowed(core: &Core, entry: &DialogEntry) -> bool {
             "Rotate / snapped 15°"
             | "Straight line (Draw tool)"
             | "Note formatting (B/I/U/S/Link)"
-            | "Note align (L/C/R/J)" => core.caps.edit,
+            | "Note align (L/C/R/J)"
+            | "Note font size / font"
+            | "Note indent / outdent / paste plain" => core.caps.edit,
             _ => true,
         },
     }
@@ -388,6 +468,12 @@ fn action_row(core: &Core, section_id: &str, idx: usize, label: &str, action: Ac
         format!("shortcuts:bind:{action_id}"),
         Widget::ActionButton { label: text, icon: None, shortcut: None, kind, disabled: false },
     )];
+    if core.caps.windows && !unbound {
+        key_controls.push(Node::leaf(
+            format!("shortcuts:global:{action_id}"),
+            Widget::Toggle { label: tr("Global").into_owned(), value: global_actions(core).contains(&action), disabled: false },
+        ));
+    }
     if overridden {
         key_controls.push(Node::leaf(
             format!("shortcuts:reset:{action_id}"),
@@ -471,6 +557,93 @@ fn action_row(core: &Core, section_id: &str, idx: usize, label: &str, action: Ac
     Node::with(format!("shortcuts:{section_id}:{idx}:wrap"), Widget::Stack { gap: theme::SPACE_4 }, stack)
 }
 
+fn mouse_label(bindings: &MouseBindings, action: MouseAction, platform: Platform) -> String {
+    let labels: Vec<String> = bindings
+        .effective(action)
+        .iter()
+        .filter_map(|s| crate::nav::MouseBinding::parse(s))
+        .map(|b| b.display(platform))
+        .collect();
+    if labels.is_empty() { tr("Unbound").into_owned() } else { labels.join(" / ") }
+}
+
+/// Mouse controls tab: one row per mouse action with an editable binding list (`#37,160`).
+fn mouse_body(core: &Core, query: &str) -> Node {
+    let bindings = mouse_bindings(core);
+    let rows: Vec<Node> = MOUSE_ACTIONS
+        .iter()
+        .filter(|(action, id, label, _)| {
+            query.is_empty()
+                || label.to_lowercase().contains(query)
+                || tr_str(label).to_lowercase().contains(query)
+                || id.contains(query)
+                || mouse_label(&bindings, *action, core.platform).to_lowercase().contains(query)
+        })
+        .map(|(action, id, label, _)| {
+            let error = core.shortcuts.mouse_error.as_ref().filter(|(a, _)| a == action).map(|(_, m)| m.clone());
+            let mut controls = vec![Node::leaf(
+                format!("shortcuts:mouse:{id}"),
+                Widget::Field {
+                    label: String::new(),
+                    value: bindings.effective(*action).join(", "),
+                    placeholder: tr("e.g. alt+lmb, mouse4, ctrl+shift+none").into_owned(),
+                    max_len: 200,
+                    error: error.unwrap_or_default(),
+                    disabled: false,
+                },
+            )];
+            let recording = core.shortcuts.mouse_recording == Some(*action);
+            controls.push(Node::leaf(
+                format!("shortcuts:mouse-record:{id}"),
+                Widget::ActionButton {
+                    label: if recording { tr("Press a button…").into_owned() } else { tr("Record").into_owned() },
+                    icon: None,
+                    shortcut: None,
+                    kind: if recording { ButtonKind::GoldSoft } else { ButtonKind::Ghost },
+                    disabled: false,
+                },
+            ));
+            if bindings.overrides.contains_key(*id) {
+                controls.push(Node::leaf(
+                    format!("shortcuts:mouse-reset:{id}"),
+                    Widget::ActionButton { label: "Reset".into(), icon: None, shortcut: None, kind: ButtonKind::Ghost, disabled: false },
+                ));
+            }
+            Node::with(
+                format!("shortcuts:mouse-row:{id}"),
+                Widget::Row { gap: theme::SPACE_8 },
+                vec![
+                    Node::leaf(
+                        format!("shortcuts:mouse-row:{id}:label"),
+                        Widget::Text { text: tr_str(label).into_owned(), tone: Tone::Normal },
+                    ),
+                    Node::leaf(
+                        format!("shortcuts:mouse-row:{id}:keys"),
+                        Widget::Kbd { keys: mouse_label(&bindings, *action, core.platform), boxed: true },
+                    ),
+                    Node::with(format!("shortcuts:mouse-row:{id}:edit"), Widget::Row { gap: theme::SPACE_4 }, controls),
+                ],
+            )
+        })
+        .collect();
+    if rows.is_empty() {
+        return Node::leaf("shortcuts:empty", Widget::Text { text: tr("No matching shortcuts").into_owned(), tone: Tone::Muted });
+    }
+    let hint = Node::leaf(
+        "shortcuts:mouse:hint",
+        Widget::Text {
+            text: tr("Buttons: lmb, mmb, rmb, mouse4, mouse5, or none (modifiers held while moving). Separate bindings with commas.")
+                .into_owned(),
+            tone: Tone::Muted,
+        },
+    );
+    Node::with(
+        "shortcuts:body",
+        Widget::Stack { gap: theme::SPACE_8 },
+        vec![hint, Node::with("shortcuts:group:mouse", Widget::Group { title: tr("Mouse controls").into_owned() }, rows)],
+    )
+}
+
 /// Build the Keyboard shortcuts dialog (`04-shortcuts`) when it is open.
 pub fn build(core: &Core) -> Option<Node> {
     if core.dialog != Some(Panel::Shortcuts) {
@@ -502,8 +675,20 @@ pub fn build(core: &Core) -> Option<Node> {
         ],
     );
 
+    let tabs = Node::leaf(
+        "shortcuts:tabs",
+        Widget::Tabs {
+            options: vec![
+                Choice { value: "keyboard".into(), label: tr("Keyboard").into_owned(), icon: None },
+                Choice { value: "mouse".into(), label: tr("Mouse controls").into_owned(), icon: None },
+            ],
+            value: if core.shortcuts.mouse_tab { "mouse" } else { "keyboard" }.into(),
+            style: TabStyle::Panel,
+        },
+    );
+
     let mut columns: [Vec<Node>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    for section in sections() {
+    for section in sections().iter().filter(|_| !core.shortcuts.mouse_tab) {
         let rows: Vec<Node> = section
             .entries
             .iter()
@@ -533,7 +718,9 @@ pub fn build(core: &Core) -> Option<Node> {
         })
         .collect();
 
-    let body = if col_nodes.is_empty() {
+    let body = if core.shortcuts.mouse_tab {
+        mouse_body(core, &query)
+    } else if col_nodes.is_empty() {
         Node::leaf(
             "shortcuts:empty",
             Widget::Text { text: tr("No matching shortcuts").into_owned(), tone: Tone::Muted },
@@ -578,7 +765,9 @@ pub fn build(core: &Core) -> Option<Node> {
             icon: None,
             shortcut: None,
             kind: ButtonKind::Ghost,
-            disabled: core.settings.shortcuts().is_empty(),
+            disabled: core.settings.shortcuts().is_empty()
+                && mouse_bindings(core).overrides.is_empty()
+                && global_actions(core).is_empty(),
         },
     ));
     let footer_actions = Node::with(
@@ -605,7 +794,7 @@ pub fn build(core: &Core) -> Option<Node> {
         ],
     );
 
-    let mut children = vec![header];
+    let mut children = vec![header, tabs];
     if let Some((msg, is_err)) = &core.shortcuts.import_notice {
         children.push(Node::leaf(
             "shortcuts:notice",
@@ -648,6 +837,10 @@ fn apply_binding(core: &mut Core, target: Action, specs: Vec<String>, unbind: &[
 
 /// Intercept raw key events while recording a shortcut, before normal dispatch.
 pub(crate) fn capture_key(core: &mut Core, chord: &Chord) -> Option<Vec<Effect>> {
+    // Not a recording, but the earliest key hook: typing in the context menu hands off to the palette.
+    if let Some(effects) = super::palette::type_from_context_menu(core, chord) {
+        return Some(effects);
+    }
     let target = core.shortcuts.recording?;
     if core.dialog != Some(Panel::Shortcuts) {
         core.shortcuts.clear();
@@ -708,13 +901,32 @@ pub(crate) fn import_file(core: &mut Core, bytes: Vec<u8>) -> Vec<Effect> {
         core.shortcuts.import_notice = Some((msg.clone(), true));
         return vec![Effect::Error(msg), Effect::View];
     };
-    let report = match keys::import_json(&text) {
+    // v2 files hold `{keys, mouse, global}`; older files are the bare keyboard map.
+    let value: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+    let bundle = value.as_ref().filter(|v| v.get("keys").is_some_and(serde_json::Value::is_object));
+    let parsed = match bundle {
+        Some(v) => keys::import_json_value(&v["keys"]),
+        None => keys::import_json(&text),
+    };
+    let mut report = match parsed {
         Ok(report) => report,
         Err(msg) => {
             core.shortcuts.import_notice = Some((msg.clone(), true));
             return vec![Effect::Error(msg), Effect::View];
         }
     };
+    let mut extra = Vec::new();
+    if let Some(v) = bundle {
+        let (mouse, unknown, invalid) = MouseBindings::from_value(&v["mouse"]);
+        report.unknown_actions.extend(unknown.into_iter().map(|id| format!("mouse:{id}")));
+        report.invalid_entries.extend(invalid.into_iter().map(|id| format!("mouse:{id}")));
+        extra.extend(save_text(core, "mouseBindings", mouse.to_json()));
+        let globals: Vec<Action> = v["global"]
+            .as_array()
+            .map(|ids| ids.iter().filter_map(|id| id.as_str().and_then(action::from_id)).collect())
+            .unwrap_or_default();
+        extra.extend(save_globals(core, &globals));
+    }
     core.shortcuts.recording = None;
     core.shortcuts.conflict = None;
     core.shortcuts.row_error = None;
@@ -732,6 +944,7 @@ pub(crate) fn import_file(core: &mut Core, bytes: Vec<u8>) -> Vec<Effect> {
     core.shortcuts.import_notice = Some((summary.clone(), has_warnings));
 
     let mut effects = persist_overrides(core, report.overrides);
+    effects.extend(extra);
     if !effects.iter().any(|e| matches!(e, Effect::Error(_))) {
         effects.push(Effect::Notice(summary));
     }
@@ -781,7 +994,67 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         map.remove(action.id());
         return persist_overrides(core, map);
     }
+    if let Some(action_id) = id.strip_prefix("shortcuts:global:")
+        && let Value::Bool(on) = value
+    {
+        let Some(action) = action::from_id(action_id).filter(|a| core.caps.windows && core.caps.allows(*a)) else {
+            return Vec::new();
+        };
+        let mut list = global_actions(core);
+        list.retain(|a| *a != action);
+        if on {
+            list.push(action);
+        }
+        return save_globals(core, &list);
+    }
+    if let Some(mouse_id) = id.strip_prefix("shortcuts:mouse:")
+        && let Value::Text(ref text) = value
+    {
+        let Some(action) = MouseAction::from_id(mouse_id) else { return Vec::new() };
+        let mut specs = Vec::new();
+        for raw in text.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            let Some(spec) = crate::nav::normalize_mouse_spec(raw) else {
+                core.shortcuts.mouse_error = Some((action, trf("Not a mouse binding: {spec}", &[("spec", raw)])));
+                return vec![Effect::View];
+            };
+            if !specs.contains(&spec) {
+                specs.push(spec);
+            }
+        }
+        let mut bindings = mouse_bindings(core);
+        // A binding used by another action moves here (the other action loses it).
+        for spec in &specs {
+            for other in bindings.conflicts(action, spec) {
+                let rest: Vec<String> = bindings.effective(other).into_iter().filter(|s| s != spec).collect();
+                bindings.set(other, rest);
+            }
+        }
+        bindings.set(action, specs);
+        core.shortcuts.mouse_error = None;
+        return save_text(core, "mouseBindings", bindings.to_json());
+    }
+    if let Some(mouse_id) = id.strip_prefix("shortcuts:mouse-record:")
+        && matches!(value, Value::Click)
+    {
+        let action = MouseAction::from_id(mouse_id);
+        core.shortcuts.mouse_recording = if core.shortcuts.mouse_recording == action { None } else { action };
+        return vec![Effect::View];
+    }
+    if let Some(mouse_id) = id.strip_prefix("shortcuts:mouse-reset:")
+        && matches!(value, Value::Click)
+    {
+        let mut bindings = mouse_bindings(core);
+        bindings.overrides.remove(mouse_id);
+        core.shortcuts.mouse_error = None;
+        return save_text(core, "mouseBindings", bindings.to_json());
+    }
     match (id, value) {
+        ("shortcuts:tabs", Value::Text(tab)) => {
+            core.shortcuts.mouse_tab = tab == "mouse";
+            core.shortcuts.recording = None;
+            core.shortcuts.conflict = None;
+            vec![Effect::View]
+        }
         ("shortcuts" | "shortcuts:done", Value::Click) => {
             core.dialog = None;
             core.settings.shortcuts_filter.clear();
@@ -809,8 +1082,12 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             vec![Effect::View]
         }
         ("shortcuts:reset-all", Value::Click) => {
+            let mouse_tab = core.shortcuts.mouse_tab;
             core.shortcuts.clear();
+            core.shortcuts.mouse_tab = mouse_tab;
             let mut effects = persist_overrides(core, std::collections::BTreeMap::new());
+            effects.extend(save_text(core, "mouseBindings", "{}".into()));
+            effects.extend(save_globals(core, &[]));
             if !effects.iter().any(|e| matches!(e, Effect::Error(_))) {
                 effects.push(Effect::Notice(tr("Reset all shortcuts to defaults.").into_owned()));
             }
@@ -822,7 +1099,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             }
             core.shortcuts.recording = None;
             core.shortcuts.conflict = None;
-            let json = keys::export_json(core.settings.shortcuts());
+            let json = export_all(core);
             vec![Effect::SaveFile { name: "miref-shortcuts.json".into(), bytes: json.into_bytes() }]
         }
         ("shortcuts:import", Value::Click) => {
@@ -993,4 +1270,87 @@ mod tests {
             Widget::IconButton { tooltip, .. } if tooltip == "Sticky note (⌥N)"
         ));
     }
+
+    #[test]
+    fn sheet_lists_grid_rename_and_note_chords() {
+        let (mut core, _, _) = setup();
+        core.dialog = Some(Panel::Shortcuts);
+        let tree = build(&core).unwrap();
+        for id in ["set-grid.none", "set-grid.dots", "set-grid.lines", "rename-selection"] {
+            assert!(tree.find(&format!("shortcuts:bind:{id}")).is_some(), "{id}");
+        }
+        handle(&mut core, "shortcuts:filter", Value::Text("indent".into()));
+        assert!(build(&core).unwrap().find("shortcuts:group:components").is_some());
+    }
+
+    #[test]
+    fn mouse_tab_edits_moves_conflicts_and_resets() {
+        let (mut core, _, _) = setup();
+        core.set_platform(Platform::Mac);
+        core.dialog = Some(Panel::Shortcuts);
+        handle(&mut core, "shortcuts:tabs", Value::Text("mouse".into()));
+        let tree = build(&core).unwrap();
+        assert!(tree.find("shortcuts:group:canvas").is_none(), "keyboard rows hidden on the mouse tab");
+        assert!(matches!(
+            &tree.find("shortcuts:mouse-row:pan:keys").unwrap().widget,
+            Widget::Kbd { keys, .. } if keys == "MMB + ⌥ + LMB" || keys.starts_with("MMB / ⌥ + LMB")
+        ));
+        assert!(tree.find("shortcuts:mouse:continuous-deselect").is_some());
+
+        // Buttonless continuous deselect + a side button stolen from Pan.
+        handle(&mut core, "shortcuts:mouse:continuous-deselect", Value::Text("Shift+Ctrl+none, mouse4".into()));
+        let b = mouse_bindings(&core);
+        assert_eq!(b.effective(MouseAction::ContinuousDeselect), vec!["ctrl+shift+none", "mouse4"]);
+        assert!(!b.effective(MouseAction::Pan).contains(&"mouse4".to_string()), "mouse4 moved off Pan");
+        assert_eq!(b.continuous(crate::nav::CTRL | crate::nav::SHIFT, Platform::Mac), Some(MouseAction::ContinuousDeselect));
+
+        // Invalid text shows an inline error and keeps the stored bindings.
+        handle(&mut core, "shortcuts:mouse:zoom", Value::Text("wheel".into()));
+        assert!(matches!(
+            &build(&core).unwrap().find("shortcuts:mouse:zoom").unwrap().widget,
+            Widget::Field { error, .. } if error.contains("wheel")
+        ));
+        assert!(!mouse_bindings(&core).overrides.contains_key("zoom"));
+
+        handle(&mut core, "shortcuts:mouse-reset:continuous-deselect", Value::Click);
+        assert!(!mouse_bindings(&core).overrides.contains_key("continuous-deselect"));
+        handle(&mut core, "shortcuts:reset-all", Value::Click);
+        assert!(mouse_bindings(&core).overrides.is_empty());
+        assert!(core.shortcuts.mouse_tab, "reset all keeps the tab");
+    }
+
+    #[test]
+    fn global_toggle_syncs_hotkeys_and_bundle_roundtrips() {
+        let (mut core, _, _) = setup();
+        core.dialog = Some(Panel::Shortcuts);
+        assert!(build(&core).unwrap().find("shortcuts:global:command-palette").is_some());
+        let fx = handle(&mut core, "shortcuts:global:command-palette", Value::Bool(true));
+        let synced = fx.iter().find_map(|e| match e { Effect::SyncGlobalHotkeys(list) => Some(list.clone()), _ => None }).unwrap();
+        assert_eq!(synced.first().map(|(a, _)| *a), Some(Action::CommandPalette));
+        assert_eq!(global_actions(&core), vec![Action::CommandPalette]);
+        handle(&mut core, "shortcuts:mouse:zoom", Value::Text("mouse5".into()));
+        handle(&mut core, "shortcuts:bind:new-board", Value::Click);
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Key(keys::parse_for("alt+mod+k", core.platform).unwrap()), &state);
+
+        let bytes = handle(&mut core, "shortcuts:export", Value::Click)
+            .into_iter()
+            .find_map(|e| match e { Effect::SaveFile { bytes, .. } => Some(bytes), _ => None })
+            .unwrap();
+        handle(&mut core, "shortcuts:reset-all", Value::Click);
+        assert!(global_actions(&core).is_empty() && mouse_bindings(&core).overrides.is_empty() && core.settings.shortcuts().is_empty());
+
+        let fx = import_file(&mut core, bytes);
+        assert!(fx.iter().any(|e| matches!(e, Effect::SyncGlobalHotkeys(l) if l.len() == 1)));
+        assert_eq!(global_actions(&core), vec![Action::CommandPalette]);
+        assert_eq!(mouse_bindings(&core).effective(MouseAction::Zoom), vec!["mouse5"]);
+        assert_eq!(core.settings.shortcuts().get("new-board"), Some(&vec!["alt+mod+k".to_owned()]));
+
+        // Unknown mouse actions are reported; legacy flat files still import.
+        let fx = import_file(&mut core, br#"{"keys":{},"mouse":{"spin":["lmb"]},"global":[]}"#.to_vec());
+        assert!(fx.iter().any(|e| matches!(e, Effect::Notice(m) if m.contains("mouse:spin"))));
+        import_file(&mut core, br#"{"new-board":["mod+u"]}"#.to_vec());
+        assert_eq!(core.settings.shortcuts().get("new-board"), Some(&vec!["mod+u".to_owned()]));
+    }
 }
+

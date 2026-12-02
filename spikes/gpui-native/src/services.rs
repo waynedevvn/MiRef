@@ -708,12 +708,7 @@ impl Services {
         let target_root = library_root.clone();
         let target_board = board.clone();
         let spawned = std::thread::Builder::new().name("miref-fetch".into()).spawn(move || {
-            // PureRef clipboard sources are automatic, untrusted requests: public hosts only.
-            let result = if purpose.starts_with(ref_core::media::PUREREF_FETCH_PREFIX) {
-                fetch_public_url(&url, ref_core::media::PUREREF_FETCH_MAX_BYTES)
-            } else {
-                fetch_url(&url)
-            };
+            let result = fetch_for_purpose(&url, &purpose);
             let event = match result {
                 Ok((name, bytes)) => match board.as_deref().filter(|_| crate::media_prep::may_prepare_fetch(&purpose, &bytes)) {
                     Some(board) => match prepare_fetched_guarded(
@@ -1336,6 +1331,46 @@ impl Services {
         platform::open_url(url, cx);
     }
 
+    /// Open a local file from a note link (`Effect::OpenLocalPath`); failures become an error toast.
+    pub fn open_local_path(&self, path: &str, cx: &mut Context<Studio>) {
+        if let Err(error) = open_local_path(path) {
+            crate::log_sink::write(&format!("error: open local path: {error}"));
+            let view = cx.entity();
+            cx.defer(move |cx| view.update(cx, |studio, cx| studio.set_error(error, cx)));
+        }
+    }
+
+    /// Put the selected images on the clipboard as files (`Effect::CopyFiles`, `#113`); failures become an error toast.
+    pub fn copy_files(&self, files: &[(String, Vec<u8>)], cx: &mut Context<Studio>) {
+        if let Err(error) = platform::write_clipboard_files(files) {
+            crate::log_sink::write(&format!("error: copy files: {error}"));
+            let view = cx.entity();
+            cx.defer(move |cx| view.update(cx, |studio, cx| studio.set_error(error, cx)));
+        }
+    }
+
+    /// Write an external `.pur` (`Effect::SaveExternalPur`, `#106`/`#107`) off the UI thread; a failure keeps the
+    /// previous file and shows an error toast.
+    /// The result goes back to the core as `Event::ExternalPurSaved`, which shows a failure and lets a
+    /// save-and-close finish only once the file is on disk.
+    pub fn save_external_pur(&self, job: crate::session::PurSaveJob, window: &mut Window, cx: &mut Context<Studio>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let mark = job.mark.clone();
+            let wrote = cx.background_executor().spawn(async move { job.write() }).await;
+            if let Err(message) = &wrote {
+                crate::log_sink::write(&format!("error: {message}"));
+            }
+            let _ = this.update_in(cx, |studio, window, cx| {
+                studio.dispatch_event(
+                    ref_core::Event::ExternalPurSaved { mark, error: wrote.err() },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
     /// Copy plain text to the system clipboard.
     pub fn copy_text(&self, text: String, cx: &mut Context<Studio>) {
         platform::write_clipboard_text(text, cx);
@@ -1550,7 +1585,10 @@ fn read_drop_paths(
             reading(None);
         }
         match read {
-            Ok(bytes) => files.push(ref_core::drop::DropFile { name, bytes }),
+            Ok(bytes) => {
+                crate::open_routing::remember_pur_origin(path, &bytes);
+                files.push(ref_core::drop::DropFile { name, bytes });
+            }
             Err(err) => errors.push(ref_core::i18n::trf(
                 "Could not read file: {error}",
                 &[("error", &err.to_string())],
@@ -1673,6 +1711,7 @@ async fn import_paths_task(
                 studio.set_busy(Some(label), cx);
             });
         }
+        let origin_path = path.clone();
         let read = cx
             .background_executor()
             .spawn(async move { std::fs::read(&path) })
@@ -1684,6 +1723,12 @@ async fn import_paths_task(
             }
             match read {
                 Ok(bytes) => {
+                    crate::open_routing::remember_pur_origin(&origin_path, &bytes);
+                    if !studio.tabs_enabled()
+                        && matches!(purpose.as_str(), "import" | "import-current" | "import-new-tab" | "drop")
+                    {
+                        studio.begin_external_pur_open(Some(origin_path));
+                    }
                     studio.dispatch_event(Event::File { purpose, name, bytes }, window, cx);
                 }
                 Err(err) => {
@@ -1758,6 +1803,69 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
     }
+}
+
+/// Whether a fetch purpose is an automatic request (PureRef clipboard sources, page-scrape images, `#35`) that
+/// must go through [`fetch_public_url`]: public hosts only, re-checked at every redirect hop.
+fn uses_public_fetch(purpose: &str) -> bool {
+    ref_core::media::is_public_fetch(purpose)
+}
+
+/// Fetch a core `Effect::Fetch`: URL downloads may be pages in disguise whose HTML is scraped and
+/// followed, so they use [`fetch_public_url`] (PureRef clipboard sources with their smaller cap).
+fn fetch_for_purpose(url: &str, purpose: &str) -> Result<(String, Vec<u8>), String> {
+    if purpose.starts_with(ref_core::media::PUREREF_FETCH_PREFIX) {
+        fetch_public_url(url, ref_core::media::PUREREF_FETCH_MAX_BYTES)
+    } else if uses_public_fetch(purpose) {
+        fetch_public_url(url, MAX_MEDIA_FILE_BYTES)
+    } else {
+        fetch_url(url)
+    }
+}
+
+#[allow(dead_code)] // Called from main.rs glue (v2-desktop-cli-ini-log Summary).
+/// Open a local file named by a note link (`Effect::OpenLocalPath`) with its default application. Only
+/// existing regular files and folders are opened; `file://` URLs are decoded first.
+pub(crate) fn open_local_path(raw: &str) -> Result<(), String> {
+    let path = local_link_path(raw).ok_or_else(|| ref_core::i18n::trf("Could not open {path}", &[("path", raw)]))?;
+    // A link in a shared board must never launch a program: programs and scripts are only shown in the folder.
+    if runs_code(&path) {
+        platform::reveal_path(&path);
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut command = std::process::Command::new("explorer");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut command = std::process::Command::new("xdg-open");
+    command.arg(&path).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Whether opening `path` with its default application would run code (apps, installers, scripts, shortcuts).
+fn runs_code(path: &Path) -> bool {
+    const RUNNABLE: [&str; 24] = [
+        "app", "exe", "com", "bat", "cmd", "msi", "msix", "ps1", "vbs", "vbe", "js", "jse", "wsf", "scr",
+        "lnk", "url", "pif", "cpl", "reg", "jar", "sh", "command", "tool", "workflow",
+    ];
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| RUNNABLE.iter().any(|r| e.eq_ignore_ascii_case(r)))
+}
+
+#[allow(dead_code)] // Called from main.rs glue (v2-desktop-cli-ini-log Summary).
+/// The existing local path a note link names (`file://…`, absolute or `~`-free relative to the cwd).
+fn local_link_path(raw: &str) -> Option<PathBuf> {
+    let raw = raw.trim();
+    let path = match raw.strip_prefix("file://") {
+        Some(rest) => {
+            let url = reqwest::Url::parse(&format!("file://{rest}")).ok()?;
+            url.to_file_path().ok()?
+        }
+        None => PathBuf::from(raw),
+    };
+    let meta = std::fs::metadata(&path).ok()?;
+    (meta.is_file() || meta.is_dir()).then_some(path)
 }
 
 /// Fetch an automatic (not user-typed) media URL: public http(s) only — checked on the canonical
@@ -2186,7 +2294,7 @@ pub fn fetch_for_session(
     let failed_purpose = purpose.clone();
     let worker_sender = sender.clone();
     let spawned = std::thread::Builder::new().name("miref-fetch".into()).spawn(move || {
-        let result = fetch_url(&url);
+        let result = fetch_for_purpose(&url, &purpose);
         let event = match result {
             Ok((name, bytes)) => match board.as_deref() {
                 Some(board) => match prepare_fetched_guarded(
@@ -2432,11 +2540,14 @@ pub fn import_paths_for_session(
                 let _ = worker_sender.send(SessionEvent::Reading(None));
             }
             let delivered = match read {
-                Ok(bytes) => worker_sender.send(SessionEvent::Core(Event::File {
-                    purpose: purpose.clone(),
-                    name,
-                    bytes,
-                })),
+                Ok(bytes) => {
+                    crate::open_routing::remember_pur_origin(&path, &bytes);
+                    worker_sender.send(SessionEvent::Core(Event::File {
+                        purpose: purpose.clone(),
+                        name,
+                        bytes,
+                    }))
+                }
                 Err(err) => worker_sender.send(SessionEvent::Error(ref_core::i18n::trf(
                     "Could not read file: {error}",
                     &[("error", &err.to_string())],
@@ -2637,6 +2748,24 @@ mod tests {
     use super::*;
     use crate::services::delivery::DeliveryHub;
     use crate::workspace::WindowId;
+
+    #[test]
+    fn page_scrape_fetches_use_the_public_only_fetcher_and_local_links_must_exist() {
+        let prefix = ref_core::media::PUREREF_FETCH_PREFIX;
+        let public = ref_core::media::PUBLIC_FETCH_PREFIX;
+        assert!(uses_public_fetch(&format!("{prefix}7")) && uses_public_fetch(&format!("{prefix}8:64x48")));
+        assert!(uses_public_fetch(&format!("{public}7")), "dropped, pasted and typed URLs are public-only");
+        assert!(!uses_public_fetch("thumb:7"));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ref sheet.png");
+        std::fs::write(&file, b"x").unwrap();
+        let url = reqwest::Url::from_file_path(&file).unwrap();
+        assert_eq!(local_link_path(url.as_str()), Some(file.clone()));
+        assert_eq!(local_link_path(file.to_str().unwrap()), Some(file));
+        assert_eq!(local_link_path(dir.path().join("gone.png").to_str().unwrap()), None);
+        assert!(runs_code(Path::new("/x/Setup.EXE")) && runs_code(Path::new("/x/Tool.app")));
+        assert!(!runs_code(Path::new("/x/ref.png")) && !runs_code(Path::new("/x/scene.pur")));
+    }
 
     #[test]
     fn automatic_fetch_never_connects_to_a_private_destination() {

@@ -1,7 +1,8 @@
 //! Windows Explorer shell thumbnail provider (`IThumbnailProvider` + `IInitializeWithStream`)
-//! for MiRef board bundles (`.mir`).
+//! for MiRef board bundles (`.mir`) and PureRef boards (`.pur`, 2.x JPEG/PNG header thumbnail or
+//! the first PNG of a 1.x file).
 
-use std::io::{Cursor, Read, Seek};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 
 /// Fixed COM CLSID for the MiRef Windows thumbnail handler:
 /// `{B7D9E3A4-4C81-4E2F-9A63-5D1F82C4E710}`.
@@ -13,7 +14,12 @@ const MAX_DIMENSION: u32 = 4096;
 /// Extract `thumbnail.png` bytes from a seekable ZIP bundle without loading the whole archive.
 fn extract_thumbnail_png<R: Read + Seek>(reader: R) -> Option<Vec<u8>> {
     let mut archive = zip::ZipArchive::new(reader).ok()?;
-    let entry = archive.by_name("thumbnail.png").ok()?;
+    let name = if archive.file_names().any(|n| n == "thumbnail.png") {
+        "thumbnail.png"
+    } else {
+        "thumbnail.jpg"
+    };
+    let entry = archive.by_name(name).ok()?;
     if entry.size() == 0 || entry.size() > MAX_THUMBNAIL_BYTES {
         return None;
     }
@@ -25,14 +31,62 @@ fn extract_thumbnail_png<R: Read + Seek>(reader: R) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// Decode a PNG into RGBA8 pixels and proportionally downscale to fit within `max_side x max_side`.
-fn decode_and_fit_rgba(png_bytes: &[u8], max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
+/// Thumbnail bytes (PNG or JPEG) of a `.mir` ZIP bundle or a `.pur` board, sniffed from the
+/// stream. A `.pur` is read only up to `MAX_THUMBNAIL_BYTES` from its start.
+fn extract_stream_thumbnail<R: Read + Seek>(mut reader: R) -> Option<Vec<u8>> {
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic).ok()?;
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    if magic == *b"PK\x03\x04" {
+        return extract_thumbnail_png(reader);
+    }
+    let mut prefix = Vec::new();
+    reader.take(MAX_THUMBNAIL_BYTES).read_to_end(&mut prefix).ok()?;
+    ref_pur::extract_thumbnail_from_prefix(&prefix)
+}
+
+/// Decode a PNG or JPEG into RGBA8 pixels and proportionally downscale to fit within
+/// `max_side x max_side`.
+fn decode_and_fit_rgba(bytes: &[u8], max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
     if max_side == 0 {
         return None;
     }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        // Header dimensions first: a tiny crafted JPEG must not allocate its full frame.
+        let (w, h) = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Jpeg)
+            .into_dimensions()
+            .ok()?;
+        if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION {
+            return None;
+        }
+        let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?;
+        if (img.width(), img.height()) != (w, h) {
+            return None;
+        }
+        return Some(fit_rgba(w, h, img.to_rgba8().into_raw(), max_side));
+    }
+    decode_png_fit(bytes, max_side)
+}
+
+fn fit_rgba(w: u32, h: u32, rgba: Vec<u8>, max_side: u32) -> (u32, u32, Vec<u8>) {
+    let longest = w.max(h);
+    if longest <= max_side {
+        return (w, h, rgba);
+    }
+    let scale = f64::from(max_side) / f64::from(longest);
+    let dst_w = ((f64::from(w) * scale).round() as u32).clamp(1, max_side);
+    let dst_h = ((f64::from(h) * scale).round() as u32).clamp(1, max_side);
+    (dst_w, dst_h, resize_rgba(&rgba, w, h, dst_w, dst_h))
+}
+
+fn decode_png_fit(png_bytes: &[u8], max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
+    let header = reader.info();
+    if header.width == 0 || header.height == 0 || header.width > MAX_DIMENSION || header.height > MAX_DIMENSION {
+        return None;
+    }
     let mut raw = vec![0u8; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut raw).ok()?;
     if info.width == 0 || info.height == 0 || info.width > MAX_DIMENSION || info.height > MAX_DIMENSION {
@@ -64,15 +118,7 @@ fn decode_and_fit_rgba(png_bytes: &[u8], max_side: u32) -> Option<(u32, u32, Vec
         }
         png::ColorType::Indexed => return None,
     };
-    let longest = info.width.max(info.height);
-    if longest <= max_side {
-        return Some((info.width, info.height, rgba));
-    }
-    let scale = f64::from(max_side) / f64::from(longest);
-    let dst_w = ((f64::from(info.width) * scale).round() as u32).clamp(1, max_side);
-    let dst_h = ((f64::from(info.height) * scale).round() as u32).clamp(1, max_side);
-    let scaled = resize_rgba(&rgba, info.width, info.height, dst_w, dst_h);
-    Some((dst_w, dst_h, scaled))
+    Some(fit_rgba(info.width, info.height, rgba, max_side))
 }
 
 fn resize_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
@@ -110,7 +156,7 @@ fn resize_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
 
 #[cfg(windows)]
 mod win_com {
-    use super::{decode_and_fit_rgba, extract_thumbnail_png};
+    use super::{decode_and_fit_rgba, extract_stream_thumbnail};
     use std::ffi::c_void;
     use std::io::{self, Read, Seek, SeekFrom};
     use std::ptr;
@@ -196,7 +242,7 @@ mod win_com {
                 return Err(Error::from(ERROR_ALREADY_INITIALIZED));
             }
             let stream = pstream.ok()?.clone();
-            let png = extract_thumbnail_png(ComStream(stream)).ok_or_else(|| Error::from(E_FAIL))?;
+            let png = extract_stream_thumbnail(ComStream(stream)).ok_or_else(|| Error::from(E_FAIL))?;
             *slot = Some(png);
             Ok(())
         }
@@ -348,6 +394,21 @@ mod tests {
         out
     }
 
+    #[test]
+    fn oversized_dimensions_are_rejected_from_the_header() {
+        assert!(decode_and_fit_rgba(&make_png(MAX_DIMENSION + 1, 1, [1, 2, 3, 255]), 256).is_none());
+        let mut jpeg = Vec::new();
+        image::RgbImage::from_pixel(MAX_DIMENSION + 1, 2, image::Rgb([9, 9, 9]))
+            .write_to(&mut Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+        assert!(decode_and_fit_rgba(&jpeg, 256).is_none());
+        let mut small = Vec::new();
+        image::RgbImage::from_pixel(8, 8, image::Rgb([9, 9, 9]))
+            .write_to(&mut Cursor::new(&mut small), image::ImageFormat::Jpeg)
+            .unwrap();
+        assert_eq!(decode_and_fit_rgba(&small, 256).map(|(w, h, _)| (w, h)), Some((8, 8)));
+    }
+
     fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut buf = Cursor::new(Vec::new());
         {
@@ -375,6 +436,43 @@ mod tests {
         // Does not upscale when requested size exceeds source dimensions.
         let (w2, h2, _) = decode_and_fit_rgba(&extracted, 512).expect("unscaled");
         assert_eq!((w2, h2), (400, 200));
+    }
+
+    fn make_jpeg(w: u32, h: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        image::RgbImage::from_pixel(w, h, image::Rgb([10, 200, 30]))
+            .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Jpeg)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn pur_header_jpeg_and_png_decode_and_stream_sniffs_kind() {
+        let board = ref_pur::PurBoard {
+            version: String::new(),
+            images: vec![],
+            texts: vec![],
+            groups: vec![],
+            drawings: vec![],
+            scene: Default::default(),
+            warnings: vec![],
+        };
+        let jpeg = make_jpeg(300, 100);
+        let pur = ref_pur::write_v2_bytes_with_thumbnail(&board, &[], Some(&jpeg)).unwrap();
+        let got = extract_stream_thumbnail(Cursor::new(pur)).expect("pur jpeg thumbnail");
+        assert_eq!(got, jpeg);
+        let (w, h, px) = decode_and_fit_rgba(&got, 150).expect("jpeg decodes");
+        assert_eq!((w, h), (150, 50));
+        assert!(px[1] > 150 && px[0] < 60, "green-ish pixel, got {:?}", &px[..4]);
+
+        let png = make_png(40, 20, [1, 2, 3, 255]);
+        let pur = ref_pur::write_v2_bytes_with_thumbnail(&board, &[], Some(&png)).unwrap();
+        let got = extract_stream_thumbnail(Cursor::new(pur)).expect("pur png thumbnail");
+        assert_eq!(decode_and_fit_rgba(&got, 64).unwrap().0, 40);
+
+        // `.mir` bundles go through the same entry point.
+        let bundle = make_zip(&[("thumbnail.png", &png)]);
+        assert_eq!(extract_stream_thumbnail(Cursor::new(bundle)).unwrap(), png);
     }
 
     #[test]

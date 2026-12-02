@@ -2,9 +2,112 @@
 //! already sniffed and hashed the files; this publishes each content-addressed blob (reusing a
 //! complete copy, repairing a partial one) and computes the perceptual hash, so the core applies the
 //! result without a second decode, hash, or fsync on the UI thread.
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use ref_core::Store;
 use ref_core::drop::{DropFile, ResolvedMedia};
 use ref_core::library::{self, PrimedMedia};
+
+static CPU_ALLOCATION_PCT: AtomicU8 = AtomicU8::new(100);
+
+/// Converts `cpuAllocationPct` (`10..=100`) into an active media-prep worker cap in `1..=max_workers`.
+pub fn worker_limit_for_pct(max_workers: usize, cpu_pct: u8) -> usize {
+    let max_workers = max_workers.max(1);
+    let pct = usize::from(cpu_pct.clamp(10, 100));
+    ((max_workers * pct) / 100).clamp(1, max_workers)
+}
+
+fn available_workers() -> usize {
+    std::thread::available_parallelism().map_or(4, usize::from).clamp(1, 32)
+}
+
+/// Active-worker concurrency gate backed by `AtomicUsize` limit + active counters.
+pub(crate) struct WorkerGate {
+    limit: AtomicUsize,
+    active: AtomicUsize,
+    wait: (Mutex<()>, Condvar),
+}
+
+pub(crate) struct WorkerSlot<'a> {
+    gate: &'a WorkerGate,
+}
+
+impl Drop for WorkerSlot<'_> {
+    fn drop(&mut self) {
+        let _guard = self.gate.wait.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.gate.active.fetch_sub(1, Ordering::AcqRel);
+        drop(_guard);
+        self.gate.wait.1.notify_one();
+    }
+}
+
+impl WorkerGate {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit: AtomicUsize::new(limit.max(1)),
+            active: AtomicUsize::new(0),
+            wait: (Mutex::new(()), Condvar::new()),
+        }
+    }
+
+    pub(crate) fn set_limit(&self, limit: usize) {
+        self.limit.store(limit.max(1), Ordering::Release);
+        let _guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
+        drop(_guard);
+        self.wait.1.notify_all();
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit.load(Ordering::Acquire).max(1)
+    }
+
+    pub(crate) fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn acquire(&self) -> WorkerSlot<'_> {
+        let mut guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
+        while self.active.load(Ordering::Acquire) >= self.limit.load(Ordering::Acquire).max(1) {
+            guard = self.wait.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        self.active.fetch_add(1, Ordering::AcqRel);
+        drop(guard);
+        WorkerSlot { gate: self }
+    }
+}
+
+static GLOBAL_GATE: OnceLock<WorkerGate> = OnceLock::new();
+
+fn global_gate() -> &'static WorkerGate {
+    GLOBAL_GATE.get_or_init(|| {
+        let limit = worker_limit_for_pct(available_workers(), CPU_ALLOCATION_PCT.load(Ordering::Relaxed));
+        WorkerGate::new(limit)
+    })
+}
+
+/// Updates the `AtomicUsize` concurrency cap for off-thread drop/fetch media preparation.
+#[allow(dead_code)]
+pub fn set_cpu_allocation_pct(pct: u8) {
+    let clamped = pct.clamp(10, 100);
+    CPU_ALLOCATION_PCT.store(clamped, Ordering::Relaxed);
+    let limit = worker_limit_for_pct(available_workers(), clamped);
+    global_gate().set_limit(limit);
+}
+
+#[allow(dead_code)]
+pub fn cpu_allocation_pct() -> u8 {
+    CPU_ALLOCATION_PCT.load(Ordering::Relaxed)
+}
+
+#[allow(dead_code)]
+pub fn worker_limit() -> usize {
+    global_gate().limit()
+}
+
+#[allow(dead_code)]
+pub fn active_workers() -> usize {
+    global_gate().active()
+}
 
 /// Blobs stored for a drop, ready for `Event::DropResolved`.
 #[derive(Debug, Default)]
@@ -44,6 +147,7 @@ fn dhash_for(mime: &str, bytes: &[u8]) -> Option<u64> {
 pub fn prepare_drop(store: &dyn Store, board: &str, media: Vec<(usize, ResolvedMedia)>) -> PreparedDrop {
     let mut out = PreparedDrop::default();
     for (index, ResolvedMedia { file: DropFile { bytes, .. }, hash, mime, width, height }) in media {
+        let _slot = global_gate().acquire();
         if let Err(err) = publish_blob(store, board, &hash, &bytes) {
             out.failed.push(index);
             out.errors.push(ref_core::i18n::trf("Could not save file: {error}", &[("error", &err.to_string())]));
@@ -62,6 +166,7 @@ pub fn prepare_drop(store: &dyn Store, board: &str, media: Vec<(usize, ResolvedM
 /// them as `Event::FilePrepared`. `None` means the bytes are not media it can take this way (an HTML
 /// page, an unsupported container): the shell then sends the plain `Event::File`.
 pub fn prepare_fetched(store: &dyn Store, board: &str, bytes: &[u8]) -> Option<PreparedFetch> {
+    let _slot = global_gate().acquire();
     // A malformed header is never published: the core refuses the plain file instead.
     let (mime, width, height) = library::probe_media(bytes)?;
     if !library::is_supported_media_mime(&mime) {
@@ -313,5 +418,70 @@ mod tests {
         assert!(!may_prepare_fetch(&format!("{}7:9x6", ref_core::media::PUREREF_FETCH_PREFIX), &png(1)));
         assert!(!may_prepare_fetch(&purpose, b"\x00\x00\x00\x18ftypmp42 not an image"));
         assert!(may_prepare_fetch("media-url:3", b"anything"), "other fetches are unchanged");
+    }
+
+    #[test]
+    fn worker_gate_caps_concurrent_media_prep_and_unblocks_when_raised() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        assert_eq!(worker_limit_for_pct(8, 100), 8);
+        assert_eq!(worker_limit_for_pct(8, 25), 2);
+        assert_eq!(worker_limit_for_pct(8, 10), 1);
+
+        let gate = Arc::new(WorkerGate::new(1));
+        #[derive(Default)]
+        struct State {
+            in_flight: usize,
+            peak: usize,
+            entered: usize,
+            release: bool,
+        }
+        let state = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let gate = gate.clone();
+            let state = state.clone();
+            handles.push(std::thread::spawn(move || {
+                let _slot = gate.acquire();
+                let (lock, cv) = &*state;
+                let mut s = lock.lock().unwrap();
+                s.in_flight += 1;
+                s.peak = s.peak.max(s.in_flight);
+                s.entered += 1;
+                cv.notify_all();
+                while !s.release {
+                    s = cv.wait_timeout(s, Duration::from_secs(5)).unwrap().0;
+                }
+                s.in_flight -= 1;
+                cv.notify_all();
+            }));
+        }
+
+        {
+            let (lock, cv) = &*state;
+            let mut s = lock.lock().unwrap();
+            while s.entered < 1 {
+                s = cv.wait(s).unwrap();
+            }
+            assert_eq!(s.in_flight, 1);
+            assert_eq!(gate.active(), 1);
+            // Raise limit to 2 while thread 1 holds its slot; thread 2 enters, thread 3 stays gated.
+            drop(s);
+            gate.set_limit(2);
+            let mut s = lock.lock().unwrap();
+            while s.entered < 2 {
+                s = cv.wait(s).unwrap();
+            }
+            assert_eq!(s.in_flight, 2);
+            assert_eq!(s.peak, 2);
+            s.release = true;
+            cv.notify_all();
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(gate.active(), 0);
+        assert_eq!(state.0.lock().unwrap().peak, 2);
     }
 }

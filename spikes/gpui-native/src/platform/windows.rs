@@ -71,6 +71,8 @@ pub(self) struct SurfaceRegistry {
     surfaces: HashMap<isize, SurfaceEntry>,
     click_through: HashMap<isize, WinClickThroughState>,
     window_locked: HashSet<isize>,
+    maximize_over_taskbar: HashSet<isize>,
+    resize_border_width: HashMap<isize, u32>,
     subclassed: HashSet<isize>,
 }
 
@@ -81,6 +83,8 @@ impl SurfaceRegistry {
             surfaces: HashMap::new(),
             click_through: HashMap::new(),
             window_locked: HashSet::new(),
+            maximize_over_taskbar: HashSet::new(),
+            resize_border_width: HashMap::new(),
             subclassed: HashSet::new(),
         }
     }
@@ -154,8 +158,36 @@ impl SurfaceRegistry {
     pub(self) fn unregister_window(&mut self, parent_hwnd: isize) -> Option<isize> {
         self.click_through.remove(&parent_hwnd);
         self.window_locked.remove(&parent_hwnd);
+        self.maximize_over_taskbar.remove(&parent_hwnd);
+        self.resize_border_width.remove(&parent_hwnd);
         self.subclassed.remove(&parent_hwnd);
         self.surfaces.remove(&parent_hwnd).map(|e| e.child_hwnd)
+    }
+
+    pub(self) fn set_maximize_over_taskbar(&mut self, parent_hwnd: isize, enabled: bool) {
+        if parent_hwnd == 0 {
+            return;
+        }
+        if enabled {
+            self.maximize_over_taskbar.insert(parent_hwnd);
+        } else {
+            self.maximize_over_taskbar.remove(&parent_hwnd);
+        }
+    }
+
+    pub(self) fn is_maximize_over_taskbar(&self, parent_hwnd: isize) -> bool {
+        parent_hwnd != 0 && self.maximize_over_taskbar.contains(&parent_hwnd)
+    }
+
+    pub(self) fn set_resize_border_width(&mut self, parent_hwnd: isize, width_px: u32) {
+        if parent_hwnd == 0 {
+            return;
+        }
+        self.resize_border_width.insert(parent_hwnd, super::clamp_resize_border_width(width_px));
+    }
+
+    pub(self) fn resize_border_width(&self, parent_hwnd: isize) -> Option<u32> {
+        self.resize_border_width.get(&parent_hwnd).copied()
     }
 
     pub(self) fn set_window_locked(&mut self, parent_hwnd: isize, locked: bool) {
@@ -855,22 +887,86 @@ mod imp {
             }
         }
         let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-        if msg == WM_NCHITTEST && SURFACES.with(|reg| reg.borrow().is_window_locked(parent_raw)) {
-            let hit = result as u32;
-            if matches!(
-                hit,
-                HTCAPTION
-                    | windows_sys::Win32::UI::WindowsAndMessaging::HTMAXBUTTON
-                    | HTLEFT
-                    | HTRIGHT
-                    | HTTOP
-                    | HTTOPLEFT
-                    | HTTOPRIGHT
-                    | HTBOTTOM
-                    | HTBOTTOMLEFT
-                    | HTBOTTOMRIGHT
-            ) {
-                return HTCLIENT as LRESULT;
+        if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_GETMINMAXINFO
+            && lparam != 0
+            && SURFACES.with(|reg| reg.borrow().is_maximize_over_taskbar(parent_raw))
+        {
+            use windows_sys::Win32::Graphics::Gdi::{
+                GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::MINMAXINFO;
+            let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            if !mon.is_null() {
+                let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if unsafe { GetMonitorInfoW(mon, &mut info) } != 0 {
+                    let (pos, size) = super::super::win_helpers::maximize_minmax_rect(
+                        [info.rcMonitor.left, info.rcMonitor.top, info.rcMonitor.right, info.rcMonitor.bottom],
+                        [info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom],
+                        true,
+                    );
+                    let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
+                    mmi.ptMaxPosition = POINT { x: pos[0], y: pos[1] };
+                    mmi.ptMaxSize = POINT { x: size[0], y: size[1] };
+                }
+            }
+        }
+        if msg == WM_NCHITTEST {
+            if SURFACES.with(|reg| reg.borrow().is_window_locked(parent_raw)) {
+                let hit = result as u32;
+                if matches!(
+                    hit,
+                    HTCAPTION
+                        | windows_sys::Win32::UI::WindowsAndMessaging::HTMAXBUTTON
+                        | HTLEFT
+                        | HTRIGHT
+                        | HTTOP
+                        | HTTOPLEFT
+                        | HTTOPRIGHT
+                        | HTBOTTOM
+                        | HTBOTTOMLEFT
+                        | HTBOTTOMRIGHT
+                ) {
+                    return HTCLIENT as LRESULT;
+                }
+            } else if unsafe { IsZoomed(hwnd) } == 0
+                && let Some(border_logical) = SURFACES.with(|reg| reg.borrow().resize_border_width(parent_raw))
+            {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    GetWindowRect, HTCLOSE, HTMAXBUTTON, HTMINBUTTON,
+                };
+                let hit = result as u32;
+                if !matches!(hit, HTCLOSE | HTMAXBUTTON | HTMINBUTTON) {
+                    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    if unsafe { GetWindowRect(hwnd, &mut rc) } != 0 {
+                        let sx = (lparam & 0xFFFF) as i16 as i32;
+                        let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                        let scale = super::dpi_scale_f32(unsafe { GetDpiForWindow(hwnd) });
+                        let border_px = (border_logical as f32 * scale).round().max(1.0) as i32;
+                        match super::super::hit_test_resize_border(
+                            [rc.left, rc.top, rc.right, rc.bottom],
+                            [sx, sy],
+                            border_px,
+                        ) {
+                            Some(super::super::ResizeEdge::Left) => return HTLEFT as LRESULT,
+                            Some(super::super::ResizeEdge::Right) => return HTRIGHT as LRESULT,
+                            Some(super::super::ResizeEdge::Top) => return HTTOP as LRESULT,
+                            Some(super::super::ResizeEdge::Bottom) => return HTBOTTOM as LRESULT,
+                            Some(super::super::ResizeEdge::TopLeft) => return HTTOPLEFT as LRESULT,
+                            Some(super::super::ResizeEdge::TopRight) => return HTTOPRIGHT as LRESULT,
+                            Some(super::super::ResizeEdge::BottomLeft) => return HTBOTTOMLEFT as LRESULT,
+                            Some(super::super::ResizeEdge::BottomRight) => return HTBOTTOMRIGHT as LRESULT,
+                            None if matches!(
+                                hit,
+                                HTLEFT | HTRIGHT | HTTOP | HTTOPLEFT | HTTOPRIGHT | HTBOTTOM | HTBOTTOMLEFT | HTBOTTOMRIGHT
+                            ) =>
+                            {
+                                return HTCLIENT as LRESULT;
+                            }
+                            None => {}
+                        }
+                    }
+                }
             }
         }
         if (msg == WM_SIZE && wparam != SIZE_MINIMIZED as usize)
@@ -1028,12 +1124,12 @@ mod imp {
 
     pub fn set_window_buttons(_window: &Window, _hidden: bool) {}
 
-    /// Windows 11: ask DWM for round corners (`DWMWA_WINDOW_CORNER_PREFERENCE` = `DWMWCP_ROUND`);
-    /// DWM squares them itself while the window is maximized. Older Windows ignores the attribute.
-    pub fn set_window_corners(window: &Window) {
+    /// Windows 11: ask DWM for round or square corners (`DWMWA_WINDOW_CORNER_PREFERENCE`, `#119`).
+    /// DWM squares rounded windows itself while maximized. Older Windows ignores the attribute.
+    pub fn set_rounded_corners(window: &Window, rounded: bool) {
         use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
         const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-        let corner: i32 = 2; // DWMWCP_ROUND
+        let corner: i32 = super::super::win_helpers::dwm_corner_preference(rounded);
         let Some(raw) = window_hwnd_raw(window) else { return };
         // SAFETY: `raw` is this live window's HWND and the value is a 4-byte i32 as the attribute requires.
         unsafe {
@@ -1044,6 +1140,56 @@ mod imp {
                 std::mem::size_of::<i32>() as u32,
             );
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_window_corners(window: &Window) {
+        set_rounded_corners(window, true);
+    }
+
+    /// Configure whether maximizing `window` covers the taskbar (`WM_GETMINMAXINFO`, `#130`).
+    pub fn set_maximize_over_taskbar(window: &Window, over_taskbar: bool) {
+        let Some(parent_raw) = window_hwnd_raw(window) else { return };
+        if over_taskbar && !ensure_parent_subclass(parent_raw) {
+            return;
+        }
+        SURFACES.with(|reg| reg.borrow_mut().set_maximize_over_taskbar(parent_raw, over_taskbar));
+        let hwnd = parent_raw as HWND;
+        if unsafe { IsZoomed(hwnd) != 0 } {
+            // Re-maximize so the updated WM_GETMINMAXINFO takes effect immediately.
+            unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+                ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+
+    /// Configure the outer edge resize hit-test band in logical DIPs (`WM_NCHITTEST`, `#133`).
+    pub fn set_resize_border_width(window: &Window, width_px: u32) {
+        let Some(parent_raw) = window_hwnd_raw(window) else { return };
+        if !ensure_parent_subclass(parent_raw) {
+            return;
+        }
+        SURFACES.with(|reg| reg.borrow_mut().set_resize_border_width(parent_raw, width_px));
+    }
+
+    /// Bring `window` to the foreground and focus it (`focusOnDrop`, `#128`).
+    pub fn focus_window(window: &Window) {
+        let Some(raw) = window_hwnd_raw(window) else { return };
+        let hwnd = raw as HWND;
+        // SAFETY: live HWND on the UI thread.
+        unsafe {
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+        }
+    }
+
+    pub fn take_platform_notice() -> Option<String> {
+        None
+    }
+
+    pub fn sync_pur_assoc(file_assoc: bool, thumbnails: bool) -> std::result::Result<(), String> {
+        assoc::sync_pur_assoc(file_assoc, thumbnails).map_err(|e| e.to_string())
     }
 
     pub fn list_app_windows() -> Vec<ref_core::modes::AppWindow> {
@@ -1271,6 +1417,212 @@ mod imp {
         _cx: &mut Context<crate::Studio>,
     ) {
         clipboard::write_clipboard_rich(&text, png.as_deref());
+    }
+
+    /// Put staged file paths on the Windows clipboard as `CF_HDROP` (`DROPFILES`, `#113`).
+    pub fn write_clipboard_file_paths(paths: &[PathBuf]) -> std::result::Result<(), String> {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows::Win32::System::Memory::{
+            GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+        };
+        use windows::Win32::System::Ole::CF_HDROP;
+        use windows::core::Owned;
+
+        if paths.is_empty() {
+            return Err("No file paths to copy".into());
+        }
+        let payload = super::super::encode_cf_hdrop(paths);
+        let mut opened = false;
+        for attempt in 0..6 {
+            if unsafe { OpenClipboard(None) }.is_ok() {
+                opened = true;
+                break;
+            }
+            if attempt + 1 < 6 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        if !opened {
+            return Err("Could not open Windows clipboard".into());
+        }
+        struct ClipGuard;
+        impl Drop for ClipGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseClipboard();
+                }
+            }
+        }
+        let _guard = ClipGuard;
+        unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+        let global = unsafe { GlobalAlloc(GMEM_MOVEABLE, payload.len()) }
+            .map(|g| unsafe { Owned::new(g) })
+            .map_err(|e| format!("GlobalAlloc(CF_HDROP) failed: {e}"))?;
+        let ptr = unsafe { GlobalLock(*global) };
+        if ptr.is_null() {
+            return Err("GlobalLock(CF_HDROP) failed".into());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr.cast::<u8>(), payload.len());
+            let _ = GlobalUnlock(*global);
+        }
+        match unsafe { SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(global.0))) } {
+            Ok(_) => {
+                // Windows owns the HGLOBAL after a successful SetClipboardData.
+                std::mem::forget(global);
+                Ok(())
+            }
+            Err(e) => Err(format!("SetClipboardData(CF_HDROP) failed: {e}")),
+        }
+    }
+
+    /// Query the live client-area top-left origin in global logical DIP coordinates.
+    pub fn content_screen_origin(window: &Window) -> Option<[f64; 2]> {
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        let hwnd = window_hwnd_raw(window)? as HWND;
+        let mut pt = POINT { x: 0, y: 0 };
+        if unsafe { ClientToScreen(hwnd, &mut pt) } == 0 {
+            return None;
+        }
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let scale = f64::from(super::dpi_scale_f32(dpi)).max(1.0);
+        Some([f64::from(pt.x) / scale, f64::from(pt.y) / scale])
+    }
+
+    /// Sample one 1×1 screen pixel at window-local logical DIPs relative to `window` (`#43`).
+    /// Converts directly through `ClientToScreen(hwnd, (0, 0))` + `GetDpiForWindow(hwnd)` so
+    /// mixed-DPI multi-monitor setups sample the exact physical pixel.
+    pub fn sample_screen_pixel_for_window(
+        window: &Window,
+        local_logical: [f64; 2],
+    ) -> super::super::ScreenPixelSample {
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        let Some(raw) = window_hwnd_raw(window) else {
+            return super::super::ScreenPixelSample::Unavailable;
+        };
+        let hwnd = raw as HWND;
+        let mut origin = POINT { x: 0, y: 0 };
+        if unsafe { ClientToScreen(hwnd, &mut origin) } == 0 {
+            return super::super::ScreenPixelSample::Unavailable;
+        }
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let scale = f64::from(super::dpi_scale_f32(dpi)).max(1.0);
+        let Some([px_f, py_f]) = super::super::window_local_to_screen_point(
+            [f64::from(origin.x), f64::from(origin.y)],
+            local_logical,
+            scale,
+        ) else {
+            return super::super::ScreenPixelSample::Unavailable;
+        };
+        sample_screen_pixel_physical(px_f.round() as i32, py_f.round() as i32)
+    }
+
+    /// Sample one 1×1 screen pixel at global logical point `[x, y]` via GDI `BitBlt` (`#43`).
+    pub fn sample_screen_pixel(global_logical: [f64; 2]) -> super::super::ScreenPixelSample {
+        use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+        use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
+
+        let approx_pt = POINT {
+            x: global_logical[0].round() as i32,
+            y: global_logical[1].round() as i32,
+        };
+        let dpi = unsafe {
+            let mon = MonitorFromPoint(approx_pt, MONITOR_DEFAULTTONEAREST);
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            if !mon.is_null() && GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0 && dpi_x > 0 {
+                dpi_x
+            } else {
+                GetDpiForSystem()
+            }
+        };
+        let scale = f64::from(super::dpi_scale_f32(dpi));
+        let px = (global_logical[0] * scale).round() as i32;
+        let py = (global_logical[1] * scale).round() as i32;
+        sample_screen_pixel_physical(px, py)
+    }
+
+    fn sample_screen_pixel_physical(px: i32, py: i32) -> super::super::ScreenPixelSample {
+        use windows_sys::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
+            CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC,
+            HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
+        };
+
+        let screen_dc = unsafe { GetDC(std::ptr::null_mut()) };
+        if screen_dc.is_null() {
+            return super::super::ScreenPixelSample::Unavailable;
+        }
+        struct DcGuard(HDC);
+        impl Drop for DcGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { ReleaseDC(std::ptr::null_mut(), self.0) };
+                }
+            }
+        }
+        let _screen_guard = DcGuard(screen_dc);
+
+        let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+        if mem_dc.is_null() {
+            return super::super::ScreenPixelSample::Unavailable;
+        }
+        let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: 1,
+            biHeight: -1,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bmp: HBITMAP = unsafe {
+            CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0)
+        };
+        if bmp.is_null() || bits.is_null() {
+            unsafe {
+                if !bmp.is_null() {
+                    DeleteObject(bmp as HGDIOBJ);
+                }
+                DeleteDC(mem_dc);
+            }
+            return super::super::ScreenPixelSample::Unavailable;
+        }
+        let old = unsafe { SelectObject(mem_dc, bmp as HGDIOBJ) };
+        let ok = unsafe { BitBlt(mem_dc, 0, 0, 1, 1, screen_dc, px, py, SRCCOPY | CAPTUREBLT) } != 0;
+        let bgra = if ok {
+            let slice = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), 4) };
+            [slice[0], slice[1], slice[2], slice[3]]
+        } else {
+            [0; 4]
+        };
+        unsafe {
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp as HGDIOBJ);
+            DeleteDC(mem_dc);
+        }
+        if ok {
+            super::super::ScreenPixelSample::Color(super::super::win_helpers::unpack_bgra_pixel(bgra))
+        } else {
+            super::super::ScreenPixelSample::Unavailable
+        }
+    }
+
+    pub fn hide_for_overlay(window: &Window) -> bool {
+        hide_for_capture(window)
+    }
+
+    pub fn restore_from_overlay(window: &Window, was_hidden: bool) {
+        restore_after_capture(window, was_hidden);
     }
 
     pub fn hide_for_capture(window: &Window) -> bool {

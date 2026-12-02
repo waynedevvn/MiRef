@@ -26,3 +26,25 @@ The macOS script builds arm64 and x86_64 binaries, the `MiRefUpdater` helper, an
 The Windows script cross-builds x86_64 and produces `dist/<version>/MiRef-<version>-windows-x86_64.zip` containing `MiRef.exe`, `MiRefUpdater.exe`, and `miref_thumbs_win.dll`.
 
 `sign_studio_release.cjs` retains its legacy name because the live update feeds use the Studio product and feed identifiers. It signs a generated archive manifest; it does not publish anything.
+
+## Installers (Windows NSIS, Linux deb/rpm)
+
+These package an already built app; they never build, sign or publish.
+
+Windows: stage `MiRef.exe`, `MiRefUpdater.exe` and `miref_thumbs_win.dll` in one folder, then
+`makensis -DVERSION=0.2.0 -DSTAGE=<folder> -DOUTFILE=MiRef-0.2.0-setup.exe packaging/windows/installer.nsi`.
+Silent install for IT deployment:
+
+```bat
+MiRef-0.2.0-setup.exe /S                      rem per user, default folder
+MiRef-0.2.0-setup.exe /S /ALLUSERS            rem per machine (elevated prompt)
+MiRef-0.2.0-setup.exe /S /D=C:\Tools\MiRef    rem custom folder; /D= must be the last argument
+"C:\Tools\MiRef\Uninstall.exe" /S             rem silent uninstall
+```
+
+The installer registers `.mir` and the Explorer thumbnail handler (`.mir` and `.pur` previews).
+It never associates `.pur`.
+
+Linux: `MIREF_VERSION=0.2.0 MIREF_BIN=<built miref-gpui> bash packaging/linux/package_linux.sh [deb] [rpm]`
+writes `dist/<version>/miref_<version>_amd64.deb` and `miref-<version>-1.x86_64.rpm`. Silent install:
+`sudo apt-get install -y ./miref_0.2.0_amd64.deb` or `sudo dnf install -y ./miref-0.2.0-1.x86_64.rpm`.

@@ -433,6 +433,16 @@ pub enum BackgroundEffect {
     CopyImage { bytes: Vec<u8>, mime: String, text: String },
     RetryStartup,
     CheckLanFirewall,
+    // v2 parity effects (the owning desktop task executes them).
+    /// Write an external `.pur` (`#106`, `#107`) off-thread with [`crate::session::PurSaveJob::write`].
+    /// Library boards never produce it: `Effect::SaveExternalPur` is ignored for them while routing.
+    SaveExternalPur(crate::session::PurSaveJob),
+    CopyFiles(Vec<(String, Vec<u8>)>),
+    OpenLocalPath(String),
+    SyncGlobalHotkeys(Vec<(ref_core::action::Action, String)>),
+    SyncPurAssoc { file_assoc: bool, thumbnails: bool },
+    ConfigurePerf { mode: String, cpu_pct: u8, screen_profile: bool },
+    ReadLog,
 }
 
 /// Window-only and presentation effects routed strictly to the session's current mounted `WindowHost`.
@@ -473,6 +483,10 @@ pub enum WindowEffect {
     NotifyToast,
     /// A desktop open intent (`caps.tabs`): the owning window decides the target tab.
     OpenIntent(ref_core::OpenIntent),
+    // v2 parity effects bound to the mounted window.
+    SampleScreenPixel([f64; 2]),
+    ExtractMediaFrame { id: String, drag_out: bool },
+    SyncOverlayWindows(Vec<ref_core::modes::OverlayItemWindow>),
 }
 
 /// Partitioned output of routing one batch of core [`Effect`]s for a [`BoardSession`].
@@ -538,6 +552,7 @@ pub fn flush_pending_edits<W>(
         match effect {
             Effect::Net(out) => routed.background.push(BackgroundEffect::Net(out)),
             Effect::Error(message) => {
+                crate::log_sink::write(&format!("error: {message}"));
                 session.core.push_error(message, "");
                 if !session.is_mounted() {
                     session.mark_dirty_view();
@@ -547,6 +562,11 @@ pub fn flush_pending_edits<W>(
         }
     }
     routed
+}
+
+/// Wall-clock milliseconds for the periodic `.pur` save interval.
+pub(crate) fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Push `Effect::Error` and `Effect::Notice` payloads produced by direct non-`dispatch` core calls
@@ -576,6 +596,7 @@ pub fn route_effects<W: Copy>(
     if effects.is_empty() {
         return routed;
     }
+    crate::log_sink::record_effects(&effects);
     if effects.iter().all(|e| matches!(e, Effect::Net(net::Out::Presence { .. }))) {
         for effect in effects {
             if let Effect::Net(out) = effect {
@@ -643,6 +664,36 @@ pub fn route_effects<W: Copy>(
             Effect::ImageOutputs { .. } => {}
             Effect::RetryStartup => routed.background.push(BackgroundEffect::RetryStartup),
             Effect::OpenIntent(intent) => win_effects.push(WindowEffect::OpenIntent(intent)),
+            Effect::SaveExternalPur => {
+                if let Some(job) = session.external_pur_save_job() {
+                    routed.background.push(BackgroundEffect::SaveExternalPur(job));
+                }
+            }
+            Effect::CopyFiles(files) => routed.background.push(BackgroundEffect::CopyFiles(files)),
+            Effect::OpenLocalPath(path) => routed.background.push(BackgroundEffect::OpenLocalPath(path)),
+            Effect::SyncGlobalHotkeys(keys) => routed.background.push(BackgroundEffect::SyncGlobalHotkeys(keys)),
+            Effect::SyncPurAssoc { file_assoc, thumbnails } => {
+                routed.background.push(BackgroundEffect::SyncPurAssoc { file_assoc, thumbnails })
+            }
+            Effect::ConfigurePerf { mode, cpu_pct, screen_profile } => {
+                routed.background.push(BackgroundEffect::ConfigurePerf { mode, cpu_pct, screen_profile })
+            }
+            Effect::ReadLog => routed.background.push(BackgroundEffect::ReadLog),
+            Effect::SampleScreenPixel(at) => {
+                if target_window.is_some() {
+                    win_effects.push(WindowEffect::SampleScreenPixel(at));
+                }
+            }
+            Effect::ExtractMediaFrame { id, drag_out } => {
+                if target_window.is_some() {
+                    win_effects.push(WindowEffect::ExtractMediaFrame { id, drag_out });
+                }
+            }
+            Effect::SyncOverlayWindows(windows) => {
+                if target_window.is_some() {
+                    win_effects.push(WindowEffect::SyncOverlayWindows(windows));
+                }
+            }
 
             // --- View & window-bound effects ---
             Effect::View => {
@@ -878,7 +929,8 @@ pub(crate) fn deliver_event<W: Copy>(
     match event {
         SessionEvent::Tick => {
             let state = session.core.ui_state(false, false);
-            let effects = session.core.dispatch(Event::Tick, &state);
+            let mut effects = session.core.dispatch(Event::Tick, &state);
+            effects.extend(session.periodic_save_tick(unix_ms()));
             routed.extend(route_effects(session, effects, owner, now, true));
         }
         SessionEvent::SendGapElapsed => {
@@ -1736,6 +1788,21 @@ mod tests {
                 assert!(has_table_item, "editing_table transition must emit WindowEffect::Items: {routed:?}");
             }
             other => panic!("expected Delivered, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn save_external_pur_becomes_a_write_job_only_for_external_pur_sessions() {
+        let (mut session, _store, _) = shared_session(31);
+        let routed = route_effects::<u8>(&mut session, vec![Effect::SaveExternalPur], None, Instant::now(), false);
+        assert!(routed.background.is_empty(), "library boards autosave: {routed:?}");
+
+        let dir = tempfile::tempdir().unwrap();
+        session.set_external_pur(Some(dir.path().join("Board.pur")));
+        let routed = route_effects::<u8>(&mut session, vec![Effect::SaveExternalPur], None, Instant::now(), false);
+        match routed.background.as_slice() {
+            [BackgroundEffect::SaveExternalPur(job)] => assert_eq!(job.path, dir.path().join("Board.pur")),
+            other => panic!("expected one write job, got {other:?}"),
         }
     }
 }

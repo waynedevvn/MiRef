@@ -1,6 +1,6 @@
 //! External drag-and-drop and clipboard paste resolution (browser drags, local files, URLs, HTML).
 use crate::i18n::tr;
-use crate::{Core, Effect, arrange, library, media, ops, sync, theme};
+use crate::{Core, Effect, library, media, ops, sync, theme};
 use base64::Engine as _;
 use ref_editor::{Command, Kind, Node};
 use std::collections::HashSet;
@@ -365,7 +365,7 @@ fn pick_best_raw_image_with_limit(images: &[RawImage], max_file_bytes: u64) -> O
 
 /// Infer a fallback [`Kind`] from a URL path extension when MIME sniffing is inconclusive.
 /// Whether a URL's path names a media file (`.jpg`, `.png`, `.gif`, `.mp4`, …) rather than a page.
-fn names_media_file(url: &str) -> bool {
+pub(crate) fn names_media_file(url: &str) -> bool {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let last = path.rsplit('/').next().unwrap_or("");
     let Some((_, ext)) = last.rsplit_once('.') else { return false };
@@ -1044,7 +1044,21 @@ fn parse_html_tags(html: &str) -> Vec<HtmlTag> {
     tags
 }
 
+const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HTML_MEDIA: usize = 100;
+
+fn is_direct_image_href(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    matches!(
+        path.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif"
+    )
+}
+
 fn push_html_candidate(raw: &str, base_url: Option<&str>, seen: &mut HashSet<String>, out: &mut Vec<HtmlMedia>) {
+    if out.len() >= MAX_HTML_MEDIA {
+        return;
+    }
     let Some(resolved) = resolve_relative_url(raw, base_url) else { return };
     if resolved.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
         if let Some(file) = decode_data_image(&resolved) {
@@ -1101,16 +1115,24 @@ fn collect_img_candidates(tag: &HtmlTag, out: &mut Vec<SrcsetCandidate>) {
     }
 }
 
-/// Extract deduplicated media candidates from an HTML fragment (`<picture>`, `<img>`, `<video>`, `<source>`).
-/// For each `<img>` / `<picture>`, picks the largest entry from `srcset` when present, falling back to `src`.
+/// Extract deduplicated media candidates from an HTML document or fragment (`<meta>` og/twitter,
+/// direct image `<a href>`, `<picture>`, `<img>`, `<video>`, `<source>`), capped at `2 MiB` input
+/// and 100 deduplicated candidates.
 pub fn extract_html_media(html: &str, base_url: Option<&str>) -> Vec<HtmlMedia> {
-    let tags = parse_html_tags(html);
+    let mut cap = html.len().min(MAX_HTML_BYTES);
+    while !html.is_char_boundary(cap) {
+        cap -= 1;
+    }
+    let tags = parse_html_tags(&html[..cap]);
     let html_base = tags.iter().find_map(|tag| {
         (!tag.closing && tag.name == "base")
             .then(|| tag.attr("href").map(str::trim).filter(|s| !s.is_empty()))
             .flatten()
     });
-    let base_url = base_url.or(html_base);
+    let resolved_base = html_base
+        .and_then(|hb| resolve_relative_url(hb, base_url))
+        .or_else(|| base_url.map(str::to_owned));
+    let base_url = resolved_base.as_deref();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut in_picture = false;
@@ -1121,14 +1143,33 @@ pub fn extract_html_media(html: &str, base_url: Option<&str>) -> Vec<HtmlMedia> 
     let mut in_google_imgres_anchor = false;
 
     for tag in &tags {
+        if out.len() >= MAX_HTML_MEDIA {
+            break;
+        }
         match (tag.name.as_str(), tag.closing) {
+            ("meta", false) => {
+                let key = tag
+                    .attr("property")
+                    .or_else(|| tag.attr("name"))
+                    .map(|s| s.trim().to_ascii_lowercase());
+                if matches!(
+                    key.as_deref(),
+                    Some("og:image" | "og:image:secure_url" | "og:image:url" | "twitter:image" | "twitter:image:src")
+                ) && let Some(content) = tag.attr("content").map(str::trim).filter(|s| !s.is_empty())
+                {
+                    push_html_candidate(content, base_url, &mut seen, &mut out);
+                }
+            }
             ("a", false) => {
                 if let Some(href) = tag.attr("href").map(str::trim).filter(|s| !s.is_empty())
                     && let Some(resolved) = resolve_relative_url(href, base_url)
-                    && let Some(unwrapped) = unwrap_google_imgres(&resolved)
                 {
-                    push_html_candidate(&unwrapped, base_url, &mut seen, &mut out);
-                    in_google_imgres_anchor = true;
+                    if let Some(unwrapped) = unwrap_google_imgres(&resolved) {
+                        push_html_candidate(&unwrapped, base_url, &mut seen, &mut out);
+                        in_google_imgres_anchor = true;
+                    } else if is_direct_image_href(&resolved) {
+                        push_html_candidate(&resolved, base_url, &mut seen, &mut out);
+                    }
                 }
             }
             ("a", true) => {
@@ -2376,6 +2417,7 @@ fn apply_resolved_drop(
                 matches!(kind, Kind::Image | Kind::Gif),
             );
         }
+        let nearest = media::default_nearest_sampling(core);
         let board = core.board.as_mut().unwrap();
         *base_z += 1.0;
         let mut item = library::item(&board.new_id(), kind, 0.0, 0.0);
@@ -2383,6 +2425,9 @@ fn apply_resolved_drop(
         item.height = asset.height;
         item.name = name;
         item.asset = Some(asset.id);
+        if matches!(kind, Kind::Image | Kind::Gif | Kind::Video) {
+            item.nearest = nearest;
+        }
         item.z = *base_z;
         sync_nodes.push(item);
     }
@@ -2455,15 +2500,18 @@ fn apply_resolved_drop(
             media::scale_media_node(core, node, scale);
         }
         let gap = f64::from(theme::ARRANGE_GAP) / core.shown_camera().zoom.max(1e-6);
-        arrange::pack_centered(&mut sync_nodes, target, gap);
+        media::pack_or_center_new_nodes(core, &mut sync_nodes, target, gap);
+        let select = media::select_new_images(core);
         let board = core.board.as_mut().unwrap();
         match board.commit(Command::Put { items: sync_nodes }) {
             Ok(change) => {
                 core.library.dirty = true;
                 placed_ids = change.changed.clone();
-                core.selection = change.changed.clone();
-                effects.push(Effect::Items { changed: change.changed, deleted: change.deleted });
-                effects.push(Effect::Selection);
+                effects.push(Effect::Items { changed: change.changed.clone(), deleted: change.deleted });
+                if select {
+                    core.selection = change.changed;
+                    effects.push(Effect::Selection);
+                }
                 crate::dedup::warn_if_duplicate(core, existing_dup, &mut effects);
             }
             Err(err) => effects.push(Effect::Error(err.to_string())),
@@ -4819,4 +4867,145 @@ mod tests {
         // The canonical URL is what the shell requests.
         assert_eq!(v("HTTPS://I.PINIMG.COM/a.jpg").unwrap(), "https://i.pinimg.com/a.jpg");
     }
+
+    #[test]
+    fn page_image_extraction_covers_base_meta_anchors_caps_and_public_filter() {
+        // <base href> relative to page URL + meta og/twitter + direct image <a href> + srcset + non-public filter.
+        let html = r#"<html><head>
+            <base href="/gallery/">
+            <meta property="og:image" content="hero.png">
+            <meta name="twitter:image" content="https://cdn.example.com/card.webp">
+        </head><body>
+            <a href="full.avif?v=1">Full</a>
+            <a href="subpage.html">Ignore non-image link</a>
+            <img src="small.jpg" srcset="small.jpg 400w, big.jpg 1200w">
+            <img src="http://127.0.0.1/internal.png">
+            <img src="hero.png">
+        </body></html>"#;
+        assert_eq!(
+            extract_page_images(html, "https://art.example.com/user/index.html"),
+            vec![
+                "https://art.example.com/gallery/hero.png",
+                "https://cdn.example.com/card.webp",
+                "https://art.example.com/gallery/full.avif?v=1",
+                "https://art.example.com/gallery/big.jpg",
+            ]
+        );
+
+        // 100-URL deduplicated limit.
+        let mut many = String::from("<html><body>");
+        for i in 0..120 {
+            many.push_str(&format!(r#"<img src="https://example.com/{i}.png"><img src="https://example.com/{i}.png">"#));
+        }
+        many.push_str("</body></html>");
+        let extracted = extract_page_images(&many, "https://example.com/");
+        assert_eq!(extracted.len(), 100);
+        assert_eq!(extracted[0], "https://example.com/0.png");
+        assert_eq!(extracted[99], "https://example.com/99.png");
+
+        // 2 MiB HTML byte cap.
+        let mut huge = " ".repeat(2 * 1024 * 1024 + 64);
+        huge.push_str(r#"<img src="https://example.com/after-cap.png">"#);
+        assert!(extract_page_images(&huge, "https://example.com/").is_empty());
+    }
+
+    #[test]
+    fn drop_settings_apply_sampling_select_pack_and_order() {
+        let (mut core, _, _) = setup();
+        library::create(&mut core, "Drop settings", "");
+        core.dispatch(Event::Viewport([0., 0., 1600., 1200.]), &Default::default());
+
+        // 1. defaultImageSampling = nearest, selectNewImages = false, packNewImages = false.
+        let _ = core.settings.set("defaultImageSampling", crate::settings::Value::Text("nearest".into()));
+        let _ = core.settings.set("selectNewImages", crate::settings::Value::Bool(false));
+        let _ = core.settings.set("packNewImages", crate::settings::Value::Bool(false));
+
+        let existing_id = {
+            let board = core.board.as_mut().unwrap();
+            let n = library::item("keep-sel", Kind::Rectangle, -500.0, -500.0);
+            let id = n.id.clone();
+            board.commit(Command::Put { items: vec![n] }).unwrap();
+            id
+        };
+        core.selection = vec![existing_id.clone()];
+
+        let mut seed_byte: u8 = 10;
+        let mut two_files = |names: [&str; 2]| {
+            DropPayload {
+                items: names
+                    .into_iter()
+                    .map(|name| {
+                        seed_byte = seed_byte.wrapping_add(37);
+                        DropItem {
+                            local_files: vec![DropFile {
+                                name: name.into(),
+                                bytes: tiny_png(40, 60, [seed_byte, seed_byte.wrapping_mul(3), 90, 255]),
+                            }],
+                            ..Default::default()
+                        }
+                    })
+                    .collect(),
+                at: Some([800.0, 600.0]),
+                ..Default::default()
+            }
+        };
+
+        let fx = core.dispatch(Event::Drop(two_files(["z.png", "a.png"])), &Default::default());
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Selection)), "selectNewImages=false must keep selection");
+        assert_eq!(core.selection, vec![existing_id]);
+        let dropped: Vec<_> = core
+            .board()
+            .unwrap()
+            .items()
+            .into_iter()
+            .filter(|n| matches!(n.kind, Kind::Image))
+            .collect();
+        assert_eq!(dropped.len(), 2);
+        assert!(dropped.iter().all(|n| n.nearest), "defaultImageSampling=nearest");
+        // packNewImages=false stacks both centered on drop target (identical x, y).
+        assert!((dropped[0].x - dropped[1].x).abs() < 1e-6 && (dropped[0].y - dropped[1].y).abs() < 1e-6);
+
+        // 2. packNewImages = true + packNewBy = "name" vs "order", selectNewImages = true.
+        let _ = core.settings.set("defaultImageSampling", crate::settings::Value::Text("bilinear".into()));
+        let _ = core.settings.set("selectNewImages", crate::settings::Value::Bool(true));
+        let _ = core.settings.set("packNewImages", crate::settings::Value::Bool(true));
+        let _ = core.settings.set("packNewBy", crate::settings::Value::Text("name".into()));
+
+        core.dispatch(Event::Drop(two_files(["zebra.png", "alpha.png"])), &Default::default());
+        let board = core.board().unwrap();
+        let alpha = board.get(&core.selection[0]).unwrap();
+        let zebra = board.get(&core.selection[1]).unwrap();
+        let (alpha, zebra) = if alpha.name == "alpha.png" { (alpha, zebra) } else { (zebra, alpha) };
+        assert!(!alpha.nearest && !zebra.nearest);
+        assert!((alpha.y, alpha.x) < (zebra.y, zebra.x), "packNewBy=name puts alpha.png before zebra.png");
+
+        let _ = core.settings.set("packNewBy", crate::settings::Value::Text("order".into()));
+        core.dispatch(Event::Drop(two_files(["second.png", "first.png"])), &Default::default());
+        let board = core.board().unwrap();
+        let first_added = core.selection.iter().map(|id| board.get(id).unwrap()).find(|n| n.name == "second.png").unwrap();
+        let next_added = core.selection.iter().map(|id| board.get(id).unwrap()).find(|n| n.name == "first.png").unwrap();
+        assert!((first_added.y, first_added.x) < (next_added.y, next_added.x), "packNewBy=order preserves drop order");
+    }
+}
+
+// ---- v2 entry points (stubs from `v2-contracts`; docs/plans/2026-12-02-v2.md §2.1). The owning Wave 2/3 task fills them in. ----
+
+/// Image URLs discovered in a fetched HTML page (`og:image`, `twitter:image`, direct image links),
+/// capped at 100 and deduplicated (`v2-media-url`).
+pub fn extract_page_images(html: &str, base: &str) -> Vec<String> {
+    let base_url = (!base.trim().is_empty()).then_some(base);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in extract_html_media(html, base_url) {
+        if let HtmlMedia::Url(raw) = item
+            && let Ok(valid) = media::validate_public_http_url(&raw)
+            && seen.insert(valid.clone())
+        {
+            out.push(valid);
+            if out.len() >= MAX_HTML_MEDIA {
+                break;
+            }
+        }
+    }
+    out
 }

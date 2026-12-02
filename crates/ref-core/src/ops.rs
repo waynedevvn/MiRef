@@ -50,12 +50,19 @@ pub fn duplicate(board: &mut Board, ids: &[String], zoom: f64) -> Option<Command
             copy.id = fresh_id(board);
             copy.start_binding = Some(start.clone());
             copy.end_binding = Some(end.clone());
+            if let Some(parent) = item.parent_id.as_ref().and_then(|id| id_map.get(id)) {
+                copy.parent_id = Some(parent.clone());
+            }
             copies.push(copy);
         } else {
             let mut copy = edit::duplicate_item(item, zoom);
             copy.id = id_map[&item.id].clone();
             if let Some(group) = crate::attach::remap_group(item.group.as_deref(), &id_map) {
                 copy.group = group;
+            }
+            // A duplicated parent takes its duplicated children along; a lone child stays under its parent.
+            if let Some(parent) = item.parent_id.as_ref().and_then(|id| id_map.get(id)) {
+                copy.parent_id = Some(parent.clone());
             }
             copies.push(copy);
         }
@@ -200,22 +207,30 @@ pub fn toggle_grayscale(board: &Board, ids: &[String]) -> Option<Command> {
 
 /// Rotate selected unlocked images/GIFs by `delta` degrees in one undo step.
 pub fn rotate_images(board: &Board, ids: &[String], delta: f64) -> Option<Command> {
-    let items: Vec<_> = selected(board, ids)
+    let mut items: Vec<_> = selected(board, ids)
         .into_iter()
         .filter(|item| !item.locked && crate::transform::is_image(item))
         .map(|item| crate::transform::rotate_step(&item, delta))
         .collect();
-    (!items.is_empty()).then_some(Command::Put { items })
+    if items.is_empty() {
+        return None;
+    }
+    crate::doc::append_descendant_transforms(board, &mut items);
+    Some(Command::Put { items })
 }
 
 /// Reset rotation to zero for selected unlocked images/GIFs in one undo step.
 pub fn reset_rotation(board: &Board, ids: &[String]) -> Option<Command> {
-    let items: Vec<_> = selected(board, ids)
+    let mut items: Vec<_> = selected(board, ids)
         .into_iter()
         .filter(|item| !item.locked && crate::transform::is_image(item) && item.rotation != 0.0)
         .map(|item| crate::transform::reset_rotation(&item))
         .collect();
-    (!items.is_empty()).then_some(Command::Put { items })
+    if items.is_empty() {
+        return None;
+    }
+    crate::doc::append_descendant_transforms(board, &mut items);
+    Some(Command::Put { items })
 }
 
 /// Reset crop for selected unlocked cropped media items in one undo step.
@@ -298,7 +313,11 @@ pub fn match_image_size(board: &Board, ids: &[String], mode: MatchSize) -> Optio
         next.y = item.y + (item.height - next.height) / 2.0;
         updated.push(next);
     }
-    (!updated.is_empty()).then_some(Command::Put { items: updated })
+    if updated.is_empty() {
+        return None;
+    }
+    crate::doc::append_descendant_transforms(board, &mut updated);
+    Some(Command::Put { items: updated })
 }
 
 /// Apply an item edit to all selected unlocked items.
@@ -420,6 +439,20 @@ pub fn paste(core: &mut crate::Core, text: &str) -> Vec<crate::Effect> {
     if copied {
         let _ = crate::library::import_pasted_assets(core, &items, &copied_assets, source_board.as_deref());
     }
+    let auto_parent = core.settings().get("autoParentPastedNotes")
+        == Some(&crate::settings::Value::Bool(true));
+    let anchor_parent = if auto_parent {
+        core.selection
+            .first()
+            .and_then(|id| core.board.as_ref()?.get(id))
+            .filter(|n| n.kind != Kind::Page)
+            .map(|n| n.id.clone())
+    } else {
+        None
+    };
+    // A lone child keeps an outside parent only on the board it was copied from; another board's
+    // item that happens to share the id is not its parent.
+    let same_board = source_board.is_some() && source_board == core.board_id;
     let board = core.board.as_mut().unwrap();
     let ids: std::collections::BTreeMap<_, _> = items.iter()
         .map(|item| (item.id.clone(), fresh_id(board))).collect();
@@ -462,6 +495,21 @@ pub fn paste(core: &mut crate::Core, text: &str) -> Vec<crate::Effect> {
         };
         item.start_binding = item.start_binding.as_ref().and_then(|id| ids.get(id).cloned());
         item.end_binding = item.end_binding.as_ref().and_then(|id| ids.get(id).cloned());
+        item.parent_id = item
+            .parent_id
+            .take()
+            .and_then(|id: String| match ids.get(id.as_str()) {
+                Some(new) => Some(new.clone()),
+                None => (same_board && board.committed(&id).is_some()).then_some(id),
+            })
+            .filter(|pid| pid != &item.id);
+        if item.parent_id.is_none()
+            && matches!(item.kind, Kind::Note | Kind::Text)
+            && let Some(anchor) = &anchor_parent
+            && anchor != &item.id
+        {
+            item.parent_id = Some(anchor.clone());
+        }
         if copied
             && item.kind == Kind::Connector
             && had_binding
@@ -577,19 +625,45 @@ pub fn group(core: &mut crate::Core, ungroup: bool) -> Vec<crate::Effect> {
         return vec![crate::Effect::Error(crate::i18n::tr("You can view this board but not edit it.").into_owned())];
     }
     let new_fill = core.new_group_fill();
+    let default_locked = core.settings().get("groupsLockedByDefault")
+        == Some(&crate::settings::Value::Bool(true));
     let Some(board) = &mut core.board else { return Vec::new() };
     let selection = selected(board, &core.selection);
     if ungroup {
         let any_grouped = selection.iter().any(|item| item.group.is_some());
-        if !any_grouped {
+        let any_parented = selection.iter().any(|item| item.parent_id.is_some());
+        if !any_grouped && !any_parented {
             return vec![crate::Effect::Notice(crate::i18n::tr("Selection is not grouped.").into_owned()), crate::Effect::View];
+        }
+        if !any_grouped && any_parented {
+            let unparented: Vec<Node> = selection
+                .into_iter()
+                .filter(|item| !item.locked && item.parent_id.is_some())
+                .map(|mut item| {
+                    item.parent_id = None;
+                    item
+                })
+                .collect();
+            if unparented.is_empty() {
+                return vec![crate::Effect::Notice(crate::i18n::tr("Unlock items to ungroup them.").into_owned()), crate::Effect::View];
+            }
+            let mut effects = core.commit_board(Command::Put { items: unparented });
+            if !effects.contains(&crate::Effect::View) {
+                effects.push(crate::Effect::View);
+            }
+            return effects;
         }
         let roots: BTreeSet<String> = selection
             .iter()
             .filter(|item| !item.locked)
             .filter_map(|item| board.item_outermost_group(item).map(str::to_owned))
             .collect();
-        if roots.is_empty() {
+        let ungrouped_parented: Vec<Node> = selection
+            .iter()
+            .filter(|item| !item.locked && item.group.is_none() && item.parent_id.is_some())
+            .cloned()
+            .collect();
+        if roots.is_empty() && ungrouped_parented.is_empty() {
             return vec![crate::Effect::Notice(crate::i18n::tr("Unlock items to ungroup them.").into_owned()), crate::Effect::View];
         }
         let mut put_groups: BTreeMap<String, Group> = BTreeMap::new();
@@ -608,6 +682,10 @@ pub fn group(core: &mut crate::Core, ungroup: bool) -> Vec<crate::Effect> {
                 next.group = None;
                 put_items.push(next);
             }
+        }
+        for mut item in ungrouped_parented {
+            item.parent_id = None;
+            put_items.push(item);
         }
         for root in &roots {
             let locked_direct = board.items().iter().any(|i| i.locked && i.group.as_deref() == Some(root.as_str()));
@@ -669,7 +747,10 @@ pub fn group(core: &mut crate::Core, ungroup: bool) -> Vec<crate::Effect> {
     }
     let new_gid = fresh_id(board);
     let mut put_groups: BTreeMap<String, Group> = BTreeMap::new();
-    put_groups.insert(new_gid.clone(), Group { fill: new_fill, ..Group::default() });
+    put_groups.insert(
+        new_gid.clone(),
+        Group { fill: new_fill, locked: default_locked, ..Group::default() },
+    );
     let mut locked_roots: BTreeSet<String> = BTreeSet::new();
     for root in &touched_roots {
         let has_locked = board
@@ -729,7 +810,11 @@ pub fn nudge(board: &Board, ids: &[String], x: i8, y: i8) -> Option<Command> {
         item.x += f64::from(x);
         item.y += f64::from(y);
     }
-    (!items.is_empty()).then_some(Command::Put { items })
+    if items.is_empty() {
+        return None;
+    }
+    crate::doc::append_descendant_transforms(board, &mut items);
+    Some(Command::Put { items })
 }
 
 /// Step each selected run past one neighbor without changing locked items' z values.
@@ -795,6 +880,56 @@ mod g1_tests {
         core.board = Some(Board::from_items("G1", nodes, 42).unwrap());
         core.selection = vec!["n0".into(), "n1".into(), "n2".into()];
         core
+    }
+
+    #[test]
+    fn duplicate_remaps_parent_only_when_the_parent_is_copied_too() {
+        let mut nodes: Vec<Node> = ["p", "c"].iter().map(|id| library::item(id, Kind::Rectangle, 0., 0.)).collect();
+        nodes[1].parent_id = Some("p".into());
+        let mut board = Board::from_items("G1", nodes, 42).unwrap();
+        let copies = |cmd: Option<Command>| match cmd {
+            Some(Command::Put { items }) => items,
+            other => panic!("{other:?}"),
+        };
+        let both = copies(duplicate(&mut board, &["p".into(), "c".into()], 1.));
+        let (p2, c2) = (&both[0], &both[1]);
+        assert_eq!(c2.parent_id.as_deref(), Some(p2.id.as_str()));
+        let lone = copies(duplicate(&mut board, &["c".into()], 1.));
+        assert_eq!(lone[0].parent_id.as_deref(), Some("p"));
+    }
+
+    #[test]
+    fn paste_keeps_an_outside_parent_only_on_the_source_board() {
+        let mut core = setup();
+        let mut child = library::item("c", Kind::Rectangle, 0., 0.);
+        child.parent_id = Some("p".into());
+        let nodes = vec![library::item("p", Kind::Rectangle, 0., 0.), child.clone()];
+        core.board = Some(Board::from_items("G1", nodes, 42).unwrap());
+        let payload = |source: Option<String>| {
+            let bundle = ClipboardBundle {
+                items: vec![child.clone()],
+                groups: BTreeMap::new(),
+                assets: BTreeMap::new(),
+                source_board: source,
+            };
+            format!("miref-items:v2:{}", serde_json::to_string(&bundle).unwrap())
+        };
+        let pasted_parent = |core: &Core| {
+            let board = core.board().unwrap();
+            let new: Vec<_> = board.items().into_iter().filter(|n| n.id != "p" && n.id != "c").collect();
+            assert_eq!(new.len(), 1);
+            new[0].parent_id.clone()
+        };
+        let here = core.board_id.clone();
+        assert!(here.is_some());
+        paste(&mut core, &payload(here));
+        assert_eq!(pasted_parent(&core).as_deref(), Some("p"));
+
+        let mut other = setup();
+        let nodes = vec![library::item("p", Kind::Rectangle, 0., 0.), child.clone()];
+        other.board = Some(Board::from_items("G1", nodes, 43).unwrap());
+        paste(&mut other, &payload(Some("another-board".into())));
+        assert_eq!(pasted_parent(&other), None);
     }
 
     fn run(core: &mut Core, action: Action) -> Vec<Effect> {
@@ -1447,4 +1582,275 @@ pub fn wrap_selection(core: &mut crate::Core) -> Vec<crate::Effect> {
     frame.id = board.new_id(); frame.x = l-pad; frame.y = t-pad;
     frame.width = r-l+pad*2.; frame.height = b-t+pad*2.; frame.z = z-1.;
     core.commit_board(Command::Put { items: vec![frame] })
+}
+
+// ---- v2 entry points (docs/plans/2026-12-02-v2.md §2.1 / §4). ----
+
+/// Reparent one item under `new_parent_id` (or root when `None`), refusing cycles.
+pub fn reparent(board: &Board, child_id: &str, new_parent_id: Option<&str>) -> Option<Command> {
+    let mut child = board.get(child_id)?.clone();
+    if let Some(pid) = new_parent_id {
+        if board.get(pid).is_none() || crate::doc::is_item_descendant(board, pid, child_id) {
+            return None;
+        }
+    }
+    let next_parent = new_parent_id.map(str::to_owned);
+    if child.parent_id == next_parent {
+        return None;
+    }
+    child.parent_id = next_parent;
+    Some(Command::Put { items: vec![child] })
+}
+
+/// Pure helper: parent `ids[1..]` to `ids[0]` (`studio:parents`), skipping locked items and cycles.
+pub fn parent(board: &Board, ids: &[String]) -> Option<Command> {
+    if ids.len() < 2 {
+        return None;
+    }
+    let parent_id = &ids[0];
+    if board.get(parent_id).is_none() {
+        return None;
+    }
+    let mut updated = Vec::new();
+    let mut seen = HashSet::from([parent_id.as_str()]);
+    for child_id in &ids[1..] {
+        if !seen.insert(child_id.as_str()) {
+            continue;
+        }
+        let Some(child) = board.get(child_id) else { continue };
+        if child.locked || crate::doc::is_item_descendant(board, parent_id, child_id) {
+            continue;
+        }
+        if child.parent_id.as_deref() != Some(parent_id.as_str()) {
+            let mut next = child.clone();
+            next.parent_id = Some(parent_id.clone());
+            updated.push(next);
+        }
+    }
+    (!updated.is_empty()).then_some(Command::Put { items: updated })
+}
+
+/// `Action::ParentItems` (`P`): parent selected items (`selection[1..]`) to the first selected item.
+pub fn parent_items(core: &mut crate::Core) -> Vec<crate::Effect> {
+    if crate::sync::read_only(core) {
+        return vec![crate::Effect::Error(
+            crate::i18n::tr("You can view this board but not edit it.").into_owned(),
+        )];
+    }
+    let Some(board) = core.board.as_ref() else { return Vec::new() };
+    if core.selection.len() < 2 {
+        return vec![
+            crate::Effect::Notice(
+                crate::i18n::tr("Select at least 2 items to parent.").into_owned(),
+            ),
+            crate::Effect::View,
+        ];
+    }
+    let Some(command) = parent(board, &core.selection) else {
+        return vec![
+            crate::Effect::Notice(
+                crate::i18n::tr("Cannot parent an item to its own descendant.").into_owned(),
+            ),
+            crate::Effect::View,
+        ];
+    };
+    let mut effects = core.commit_board(command);
+    if !effects.contains(&crate::Effect::View) {
+        effects.push(crate::Effect::View);
+    }
+    effects
+}
+
+/// `RenameSelection` (`F2`): rename the selected item or group in the Layers hierarchy (`#89`).
+pub fn rename_selection(core: &mut crate::Core) -> Vec<crate::Effect> {
+    if !core.caps.edit || crate::sync::read_only(core) || core.editing_text {
+        return Vec::new();
+    }
+    crate::panels::layers::begin_rename_selection(core)
+}
+
+/// `ToggleGroupLock`: lock or unlock the selected group (`#84`).
+pub fn toggle_group_lock(core: &mut crate::Core) -> Vec<crate::Effect> {
+    if !core.caps.edit || crate::sync::read_only(core) {
+        return vec![crate::Effect::Error(
+            crate::i18n::tr("You can view this board but not edit it.").into_owned(),
+        )];
+    }
+    let Some(board) = core.board.as_ref() else { return Vec::new() };
+    let mut group_ids: BTreeSet<String> = BTreeSet::new();
+    if let Some(gid) = crate::panels::layers::selected_group_id(core)
+        && board.groups().contains_key(gid)
+    {
+        group_ids.insert(gid.to_owned());
+    } else {
+        let mut all_selected_in_one_outer = None;
+        if core.selection.len() >= 2
+            && let Some(first) = board.get(&core.selection[0])
+            && let Some(root) = board.item_outermost_group(first)
+            && core
+                .selection
+                .iter()
+                .filter_map(|id| board.get(id))
+                .all(|n| board.item_outermost_group(n) == Some(root))
+        {
+            all_selected_in_one_outer = Some(root.to_owned());
+        }
+        if let Some(root) = all_selected_in_one_outer {
+            group_ids.insert(root);
+        } else {
+            for id in &core.selection {
+                if board.groups().contains_key(id) {
+                    group_ids.insert(id.clone());
+                } else if let Some(g) = board.get(id).and_then(|n| n.group.as_deref()) {
+                    group_ids.insert(g.to_owned());
+                }
+            }
+        }
+    }
+    let existing: Vec<(String, Group)> = group_ids
+        .into_iter()
+        .filter_map(|gid| board.groups().get(&gid).cloned().map(|g| (gid, g)))
+        .collect();
+    if existing.is_empty() {
+        return Vec::new();
+    }
+    let next_locked = !existing.iter().all(|(_, g)| g.locked);
+    let groups: BTreeMap<String, Group> = existing
+        .into_iter()
+        .map(|(gid, mut g)| {
+            g.locked = next_locked;
+            (gid, g)
+        })
+        .collect();
+    let mut effects = core.commit_board(Command::PutGroups { groups });
+    if !effects.contains(&crate::Effect::View) {
+        effects.push(crate::Effect::View);
+    }
+    effects
+}
+
+#[cfg(test)]
+mod v2_hierarchy_tests {
+    use super::*;
+    use crate::{Effect, Event, action::Action, library, settings::Value};
+
+    #[test]
+    fn parent_items_sets_parent_prevents_cycles_and_ungroup_unparents() {
+        let (mut core, _, _) = library::tests::setup();
+        let a = library::item("a", Kind::Image, 0., 0.);
+        let b = library::item("b", Kind::Image, 200., 0.);
+        let c = library::item("c", Kind::Note, 220., 20.);
+        core.board = Some(Board::from_items("P", vec![a, b, c], 1).unwrap());
+
+        core.selection = vec!["a".into(), "b".into(), "c".into()];
+        let fx = parent_items(&mut core);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Error(_))));
+        let board = core.board().unwrap();
+        assert_eq!(board.get("b").unwrap().parent_id.as_deref(), Some("a"));
+        assert_eq!(board.get("c").unwrap().parent_id.as_deref(), Some("a"));
+
+        // Attempting to parent `a` to its child `b` is rejected without mutating `a`.
+        core.selection = vec!["b".into(), "a".into()];
+        let fx = parent_items(&mut core);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Notice(_))));
+        assert_eq!(core.board().unwrap().get("a").unwrap().parent_id, None);
+
+        // Ungroup unparents `b` cleanly and Undo restores it.
+        core.selection = vec!["b".into()];
+        let fx = group(&mut core, true);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Error(_))));
+        assert_eq!(core.board().unwrap().get("b").unwrap().parent_id, None);
+        assert_eq!(core.board().unwrap().get("c").unwrap().parent_id.as_deref(), Some("a"));
+        core.dispatch(Event::Run(Action::Undo), &core.ui_state(false, false));
+        assert_eq!(core.board().unwrap().get("b").unwrap().parent_id.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn paste_remaps_parent_id_and_respects_auto_parent_pasted_notes() {
+        let (mut core, _, _) = library::tests::setup();
+        let parent = library::item("p", Kind::Image, 0., 0.);
+        let mut child = library::item("c", Kind::Note, 20., 20.);
+        child.parent_id = Some("p".into());
+        core.board = Some(Board::from_items("Paste", vec![parent, child], 1).unwrap());
+
+        // Copy both parent and child, then paste: pasted child points to pasted parent.
+        core.selection = vec!["p".into(), "c".into()];
+        let payload = copy(&mut core, false)
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::CopyRich { text, .. } | Effect::CopyImage { text, .. } => Some(text),
+                _ => None,
+            })
+            .unwrap();
+        library::tests::successful(paste(&mut core, &payload));
+        assert_eq!(core.selection.len(), 2);
+        let board = core.board().unwrap();
+        let pasted_p = core.selection.iter().find(|id| board.get(id).unwrap().kind == Kind::Image).unwrap();
+        let pasted_c = core.selection.iter().find(|id| board.get(id).unwrap().kind == Kind::Note).unwrap();
+        assert_ne!(pasted_p, "p");
+        assert_eq!(board.get(pasted_c).unwrap().parent_id.as_deref(), Some(pasted_p.as_str()));
+
+        // With `autoParentPastedNotes` enabled, pasting plain text while `p` is selected parents it to `p`.
+        core.dispatch(Event::Set("autoParentPastedNotes".into(), Value::Bool(true)), &Default::default());
+        core.selection = vec!["p".into()];
+        library::tests::successful(paste(&mut core, "Attached pasted note"));
+        let note_id = core.selection[0].clone();
+        assert_eq!(core.board().unwrap().get(&note_id).unwrap().parent_id.as_deref(), Some("p"));
+    }
+
+    #[test]
+    fn groups_locked_by_default_and_toggle_group_lock() {
+        let (mut core, _, _) = library::tests::setup();
+        let a = library::item("a", Kind::Image, 0., 0.);
+        let b = library::item("b", Kind::Image, 200., 0.);
+        core.board = Some(Board::from_items("Locks", vec![a, b], 1).unwrap());
+        core.selection = vec!["a".into(), "b".into()];
+
+        group(&mut core, false);
+        let gid = core.board().unwrap().get("a").unwrap().group.clone().unwrap();
+        assert!(!core.board().unwrap().groups()[&gid].locked, "groups default unlocked (PureRef)");
+
+        let st = core.ui_state(false, false);
+        core.dispatch(Event::Run(Action::ToggleGroupLock), &st);
+        assert!(core.board().unwrap().groups()[&gid].locked);
+        core.dispatch(Event::Run(Action::ToggleGroupLock), &st);
+        assert!(!core.board().unwrap().groups()[&gid].locked);
+
+        // Opting into `groupsLockedByDefault` still locks newly created groups.
+        core.dispatch(Event::Set("groupsLockedByDefault".into(), crate::settings::Value::Bool(true)), &st);
+        let c = library::item("c", Kind::Image, 400., 0.);
+        let d = library::item("d", Kind::Image, 600., 0.);
+        core.commit_board(Command::Put { items: vec![c, d] });
+        core.selection = vec!["c".into(), "d".into()];
+        group(&mut core, false);
+        let gid2 = core.board().unwrap().get("c").unwrap().group.clone().unwrap();
+        assert!(core.board().unwrap().groups()[&gid2].locked);
+    }
+
+    #[test]
+    fn nudge_and_rotate_propagate_to_unselected_descendants() {
+        let mut p = library::item("p", Kind::Image, 100., 100.);
+        p.width = 200.;
+        p.height = 100.;
+        let mut c = library::item("c", Kind::Note, 250., 140.);
+        c.width = 40.;
+        c.height = 20.;
+        c.parent_id = Some("p".into());
+        let board = Board::from_items("Xform", vec![p, c], 1).unwrap();
+
+        let Command::Put { items } = nudge(&board, &["p".into()], 15, -10).unwrap() else {
+            panic!("expected put");
+        };
+        let moved_c = items.iter().find(|n| n.id == "c").unwrap();
+        assert_eq!((moved_c.x, moved_c.y), (265., 130.));
+
+        let Command::Put { items } = rotate_images(&board, &["p".into()], 90.0).unwrap() else {
+            panic!("expected put");
+        };
+        let rot_c = items.iter().find(|n| n.id == "c").unwrap();
+        // Parent center is (200, 150); child center (270, 150) rotated +90° lands at (200, 220).
+        assert!((rot_c.x + rot_c.width / 2. - 200.).abs() < 1e-6);
+        assert!((rot_c.y + rot_c.height / 2. - 220.).abs() < 1e-6);
+        assert!((rot_c.rotation - 90.0).abs() < 1e-6);
+    }
 }

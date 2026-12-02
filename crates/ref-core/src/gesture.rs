@@ -1,6 +1,6 @@
 //! Pure pointer and wheel gesture state machine ported from Studio's scene.
 use crate::camera::Camera;
-use crate::nav::Act;
+use crate::nav::{Act, MouseAction};
 use crate::resize;
 use crate::select::{self, Handle, Marquee, RotateEdge};
 use crate::tool::{DrawMode, SelectMode, Tool};
@@ -17,8 +17,10 @@ pub enum Button {
     Middle,
     /// Secondary button.
     Right,
-    /// Back/forward or other extra button (pen barrel buttons often arrive as these).
+    /// Back (Mouse 4) or other extra button (pen barrel buttons often arrive as these).
     Aux,
+    /// Forward (Mouse 5) extra button.
+    Aux2,
 }
 
 /// Normalized pointer input in screen coordinates.
@@ -182,6 +184,12 @@ pub struct Ctx<'a> {
     pub drag_copy: bool,
     /// Whether the active pointer is coarse (touch). Used by E2 for touch gesture rules (spec 6.8).
     pub coarse: bool,
+    /// User mouse-button re-bindings (`mouseBindings`); empty keeps the navigation preset in charge.
+    pub mouse: &'a crate::nav::MouseBindings,
+    /// Platform `mod` mouse bindings resolve for (⌘ on macOS, Ctrl elsewhere).
+    pub platform: crate::Platform,
+    /// Hit-radius scale from `gizmoHandleSize` (1.0 default; 0 when `gizmoEnabled` is off).
+    pub handle_scale: f64,
 }
 
 /// Read-only snapshot of an active canvas item drag (`State::Move` or `State::DragCopyOnly`)
@@ -284,19 +292,45 @@ impl TransformTarget {
         }
     }
 
-    fn resize(&self, handle: Handle, start: [f64; 2], end: [f64; 2], shift: bool, zoom: f64, canvas_first: bool, editing_text: bool) -> Vec<Node> {
+    /// Handle resize; `⌥` held during the drag scales about the centre, `⇧⌥` each item about its own.
+    /// Uses PureRef's two-mode note resize rule when `canvas_first` is enabled.
+    fn resize(
+        &self,
+        handle: Handle,
+        start: [f64; 2],
+        end: [f64; 2],
+        p: &Pointer,
+        zoom: f64,
+        canvas_first: bool,
+        editing_text: bool,
+    ) -> Vec<Node> {
+        let pivot = resize::Pivot::from_mods(p.shift, p.alt);
         match self {
-            Self::Item(item) => vec![resize::resize_for(item, handle, start, end, shift, canvas_first, editing_text)],
-            Self::Group { frame, members } => resize::resize_group_at_zoom(frame, members, handle, start, end, zoom),
+            Self::Item(item) => vec![resize::resize_for_with_pivot(
+                item,
+                handle,
+                start,
+                end,
+                p.shift,
+                pivot,
+                canvas_first,
+                editing_text,
+            )],
+            Self::Group { frame, members } => resize::resize_group_with_pivot(frame, members, handle, start, end, zoom, pivot),
         }
     }
 
-    fn rotate(&self, rotation: f64) -> Vec<Node> {
+    /// Rotate to `rotation`; with `each` (`⇧⌥`) every group member turns about its own centre.
+    fn rotate(&self, rotation: f64, each: bool) -> Vec<Node> {
         match self {
             Self::Item(item) => {
                 let mut next = item.clone();
                 next.rotation = rotation;
                 vec![next]
+            }
+            Self::Group { frame, members } if each => {
+                let delta = rotation - frame.rotation;
+                members.iter().map(|item| transform::rotate_about(item, transform::center(item), delta)).collect()
             }
             Self::Group { frame, members } => {
                 let pivot = transform::center(frame);
@@ -364,6 +398,9 @@ pub(crate) enum State {
         start_screen: Option<[f64; 2]>,
     },
     Crop { original: Node, edge: usize, start: [f64; 2], had_preview: bool },
+    /// A re-bound Continuous select / deselect button is held: items under the pointer join (`add`) or
+    /// leave the selection as it passes over them.
+    ContinuousSelect { add: bool },
     /// The source follows the drag behind a fixed crop window.
     CropPan { original: Node, start: [f64; 2], last_world: [f64; 2], had_preview: bool },
     /// Vertical drag scales the image inside its fixed crop window (held `⇧V`).
@@ -454,6 +491,21 @@ enum PendingFocus {
     Group { root: String, members: Option<Vec<String>> },
 }
 
+/// Settings the gesture recognizer follows; [`Gesture::sync_settings`] copies them from the settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GestureOpts {
+    /// `dragIntoGroups` (#146): an ungrouped item dropped inside a group's frame joins that group.
+    pub drag_into_groups: bool,
+    /// `doubleClickEmptyToOpen` (#114): a double-click on the empty canvas asks to open a file.
+    pub double_click_empty_to_open: bool,
+}
+
+impl Default for GestureOpts {
+    fn default() -> Self {
+        Self { drag_into_groups: true, double_click_empty_to_open: false }
+    }
+}
+
 /// Stateful pointer gesture recognizer for pan, move, resize, and marquee.
 #[derive(Default)]
 pub struct Gesture {
@@ -464,6 +516,11 @@ pub struct Gesture {
     group_frame_click: Option<(String, [f64; 2])>,
     /// Item or group a double-click press will focus on release, unless the press drags instead.
     pending_focus: Option<PendingFocus>,
+    /// Locked group entered by a double-click (#38, #86): presses and marquees then pick its direct
+    /// children until an outside click or `leave_group` (Escape).
+    pub(crate) entered_group: Option<String>,
+    /// Settings the gesture reads (`sync_settings`).
+    pub(crate) opts: GestureOpts,
     /// A plain press on a grouped item inside a larger selection: a release without a drag narrows to it.
     narrow_to: Option<String>,
     ink_serial: u64,
@@ -495,11 +552,35 @@ impl Gesture {
         // crop mode and text editing, so other tools keep their own Alt/Shift gestures.
         let plain_left = p.button == Button::Left && ctx.tool == Tool::Select && !ctx.crop_mode && !ctx.editing_text;
         let primary = p.cmd || p.ctrl;
+        let held_mods = crate::nav::mods(p.shift, p.alt, p.ctrl, p.cmd);
+        // A held letter tool (`S`, `D`, `V`, …) owns a plain left press over any re-bound mouse action.
+        let bindable = (p.button != Button::Left || (plain_left && p.held.is_none())) && !ctx.read_only;
+        // Mouse controls the user re-bound (`mouseBindings`); un-bound actions keep their built-in gestures.
+        let bound = if bindable { ctx.mouse.override_action(p.button, held_mods, ctx.platform) } else { None };
+        let canvas_select = ctx.tool == Tool::Select && !ctx.crop_mode && !ctx.editing_text;
+        if canvas_select && let Some(action @ (MouseAction::ContinuousSelect | MouseAction::ContinuousDeselect)) = bound {
+            let add = action == MouseAction::ContinuousSelect;
+            self.state = State::ContinuousSelect { add };
+            return continuous_select_at(ctx, ctx.camera.to_world(p.at), add).into_iter().collect();
+        }
+        if canvas_select && p.button != Button::Left && bound == Some(MouseAction::Rotate)
+            && let Some(outcomes) = self.start_body_rotate(p, ctx, None)
+        {
+            return outcomes;
+        }
+        // Built-in chords: ⌥⌘ scale unless Scale was re-bound; ⌥⇧ flip / ⌥⇧⌘ opacity unless the press is
+        // re-bound to another action.
+        let scale_chord = if ctx.mouse.is_overridden(MouseAction::Scale) {
+            bound == Some(MouseAction::Scale)
+        } else {
+            bound.is_none() && plain_left && p.alt && primary && !p.shift
+        };
+        let fixed_chord = bound.is_none() && plain_left && p.alt && p.shift;
         // Selection modifier drags (⌥⇧ flip, ⌥⇧⌘ opacity, ⌥⌘ scale) take precedence over nav-preset
         // Alt-pan. Like PureRef they act on the current selection wherever the press lands (empty canvas too,
         // keeping the selection); with nothing selected a press on an item selects it first, and empty canvas
         // falls through to today's preset behaviour.
-        if plain_left && !ctx.read_only && p.alt && (p.shift || primary) {
+        if canvas_select && !ctx.read_only && (scale_chord || fixed_chord) {
             let world = ctx.camera.to_world(p.at);
             // A selection that holds only locked items / bound connectors keeps the selection and does nothing:
             // no re-selection, no marquee, no pan.
@@ -527,20 +608,19 @@ impl Gesture {
             if !selected.is_empty() || hit.is_some() || fill_ids.is_some() {
                 let (originals, outcomes) = match (hit, fill_ids) {
                     (Some(item), _) => {
-                        let (next_selection, outcomes) = select_for_press(item, false, ctx);
+                        let (next_selection, outcomes) = select_for_press(item, false, ctx, self.entered_group.as_deref());
                         (unlocked_originals(&next_selection, ctx), outcomes)
                     }
                     (None, Some(ids)) => (unlocked_originals(&ids, ctx), vec![Outcome::Select(ids)]),
                     (None, None) => (selected, Vec::new()),
                 };
-                if originals.is_empty() {
+                if originals.is_empty() || in_locked_group(&originals, ctx, self.entered_group.as_deref()) {
                     return outcomes;
                 }
-                let kind = match (p.shift, primary) {
-                    (true, true) => ModDragKind::Opacity,
-                    (true, false) => ModDragKind::Flip,
-                    (false, true) => ModDragKind::Scale,
-                    (false, false) => unreachable!(),
+                let kind = match (scale_chord, primary) {
+                    (true, _) => ModDragKind::Scale,
+                    (false, true) => ModDragKind::Opacity,
+                    (false, false) => ModDragKind::Flip,
                 };
                 let frame = matches!(kind, ModDragKind::Scale | ModDragKind::Flip)
                     .then(|| transform::group_frame(originals.iter()));
@@ -562,8 +642,12 @@ impl Gesture {
             }
         }
         let held = if plain_left && !ctx.read_only { p.held } else { None };
-        let act = if p.button != Button::Left || plain_left {
-            ctx.nav.preset.act(p.button, crate::nav::mods(p.shift, p.alt, p.ctrl, p.cmd))
+        // A re-bound camera drag, else the preset's — unless the press is re-bound to another action (or a
+        // held letter owns a plain left press).
+        let act = if bound.is_some() {
+            bound.and_then(MouseAction::act)
+        } else if p.button != Button::Left || (plain_left && held.is_none()) {
+            ctx.nav.preset.act(p.button, held_mods)
         } else {
             None
         };
@@ -601,7 +685,7 @@ impl Gesture {
                 && let Some(idx) = select::hit_any_at(ctx.items, world, ctx.camera.zoom)
             {
                 let item = ctx.items[idx];
-                let (next_selection, outcomes) = select_for_press(item, p.shift, ctx);
+                let (next_selection, outcomes) = select_for_press(item, p.shift, ctx, self.entered_group.as_deref());
                 if !next_selection.is_empty() {
                     self.state = State::DragCopyOnly {
                         start_screen: p.at,
@@ -790,6 +874,22 @@ impl Gesture {
         // An exposed group fill selects and moves its whole group; it is never an item hit.
         let fill = fill_press_target(ctx, world, hit).or_else(|| frame_press_target(ctx, world, hit));
         let hit = if fill.is_some() { None } else { hit };
+        // Entered group (#38, #86): a click outside it leaves; a double-click on a locked group enters it.
+        if p.button == Button::Left && !p.shift
+            && let Some(entered) = self.entered_group.clone()
+            && !hit.is_some_and(|item| inside_group(item, ctx, &entered))
+        {
+            self.entered_group = None;
+        }
+        if plain_left && p.clicks >= 2 && !p.shift
+            && let Some(item) = hit
+            && let Some(group) = scoped_group(item, ctx, self.entered_group.as_deref())
+            && ctx.groups.get(group).is_some_and(|g| g.locked)
+        {
+            self.entered_group = Some(group.to_owned());
+            let ids = entered_ids(item, ctx, group);
+            return if ids.as_slice() == ctx.selection { Vec::new() } else { vec![Outcome::Select(ids)] };
+        }
         let slop = if ctx.coarse { TOUCH_DRAG_PX } else { MOUSE_DRAG_PX };
         let double_click = |item: &Node| {
             // The platform counts nearby presses, including presses on other canvas targets.
@@ -856,7 +956,7 @@ impl Gesture {
                     }
                 } else if ctx.editing_text {
                     if matches!(item.kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse) {
-                        let metrics = select::handle_metrics(ctx.coarse);
+                        let metrics = select::handle_metrics(ctx.coarse).with_hit_scale(ctx.handle_scale);
                         if let Some(handle) = select::handle_at_with_band(item, &ctx.camera, p.at, metrics, p.clicks < 2) {
                             self.state = State::Resize {
                                 target: TransformTarget::Item(item.clone()),
@@ -868,7 +968,7 @@ impl Gesture {
                         }
                     }
                 } else {
-                    let metrics = select::handle_metrics(ctx.coarse);
+                    let metrics = select::handle_metrics(ctx.coarse).with_hit_scale(ctx.handle_scale);
                     if let Some(end) = select::connector_end_at(item, &ctx.camera, p.at, metrics) {
                         let fixed_id = match end {
                             select::ConnectorEnd::Start => item.end_binding.clone(),
@@ -919,9 +1019,14 @@ impl Gesture {
         {
             let mut frame = transform::group_frame(members.iter().copied());
             frame.locked |= ctx.unshown_group_members.iter().any(|item| item.locked);
-            let metrics = select::handle_metrics(ctx.coarse);
-            let handle = select::handle_at_with_band(&frame, &ctx.camera, p.at, metrics, p.clicks < 2);
-            let edge = select::rotate_zone_at_with(&frame, &ctx.camera, p.at, metrics);
+            // A locked Group record locks the whole group like the core's frame: no (hidden) handles.
+            let owned: Vec<Node> = members.iter().take(1).map(|n| (*n).clone()).collect();
+            frame.locked |= in_locked_group(&owned, ctx, self.entered_group.as_deref());
+            let metrics = select::handle_metrics(ctx.coarse).with_hit_scale(ctx.handle_scale);
+            let handle = (!frame.locked)
+                .then(|| select::handle_at_with_band(&frame, &ctx.camera, p.at, metrics, p.clicks < 2))
+                .flatten();
+            let edge = (!frame.locked).then(|| select::rotate_zone_at_with(&frame, &ctx.camera, p.at, metrics)).flatten();
             if handle.is_some() || edge.is_some() {
                 let members = members.into_iter()
                     .chain(ctx.unshown_group_members.iter().copied())
@@ -943,7 +1048,7 @@ impl Gesture {
             let sel_ids: std::collections::HashSet<&str> = ctx.selection.iter().map(String::as_str).collect();
             let selected: Vec<&Node> = ctx.items.iter().copied().filter(|item| sel_ids.contains(item.id.as_str())).collect();
             if let Some((frame, members)) = multi_scale(&selected, ctx.unshown_group_members) {
-                let metrics = select::handle_metrics(ctx.coarse);
+                let metrics = select::handle_metrics(ctx.coarse).with_hit_scale(ctx.handle_scale);
                 let handle = select::handle_at_with_band(&frame, &ctx.camera, p.at, metrics, p.clicks < 2);
                 let edge = select::rotate_zone_at_with(&frame, &ctx.camera, p.at, metrics);
                 if handle.is_some() || edge.is_some() {
@@ -961,50 +1066,17 @@ impl Gesture {
         // PureRef "Left MB + ⌘/Ctrl" rotates the item under the pointer (free); with Shift it snaps to 15°.
         // After every handle check, so ⌘-drag on a handle keeps its snap-disabled resize / param / connector end.
         // macOS Ctrl+click is a right-click, so only ⌘ counts there.
-        if plain_left && !ctx.read_only && !p.alt && p.held.is_none()
-            && (p.cmd || (p.ctrl && !cfg!(target_os = "macos")))
+        // A re-bound Rotate follows its binding; otherwise the built-in chord (macOS Ctrl+click is a
+        // right-click, so only ⌘ counts there).
+        let rotate_chord = if ctx.mouse.is_overridden(MouseAction::Rotate) {
+            bound == Some(MouseAction::Rotate)
+        } else {
+            bound.is_none() && !p.alt && (p.cmd || (p.ctrl && ctx.platform != crate::Platform::Mac))
+        };
+        if plain_left && !ctx.read_only && p.held.is_none() && rotate_chord
+            && let Some(outcomes) = self.start_body_rotate(p, ctx, fill.as_deref())
         {
-            // Like PureRef, ⌘-drag turns the current selection around its centre wherever the press lands (empty
-            // canvas too, keeping the selection). With nothing selected: the item under the pointer, else a group's
-            // exposed fill or empty interior/padding (a group always turns as a whole).
-            let has_selection = !ctx.selection.is_empty();
-            let item = select::hit_at(ctx.items, world, ctx.camera.zoom).map(|idx| ctx.items[idx]);
-            let pressed = match (item, &fill) {
-                _ if has_selection => Some((ctx.selection.to_vec(), None)),
-                (_, Some(ids)) => Some((ids.clone(), None)),
-                (Some(item), None) if item.kind != Kind::Connector => Some((Vec::new(), Some(item))),
-                (Some(_), None) => None,
-                (None, None) => group_frame_hit(ctx, world, None, p.at, slop).map(|(_, ids, _)| (ids, None)),
-            };
-            if let Some((ids, item)) = pressed {
-                let (next_selection, outcomes) = match item {
-                    Some(item) => select_for_press(item, false, ctx),
-                    None if same_set(ctx.selection, &ids) => (ids, Vec::new()),
-                    None => (ids.clone(), vec![Outcome::Select(ids)]),
-                };
-                let originals: Vec<Node> = unlocked_originals(&next_selection, ctx)
-                    .into_iter()
-                    .filter(|n| n.kind != Kind::Connector)
-                    .collect();
-                if originals.is_empty() {
-                    return outcomes;
-                }
-                let target = match originals.as_slice() {
-                    [only] => TransformTarget::Item(only.clone()),
-                    _ => {
-                        let members: Vec<Node> = originals
-                            .into_iter()
-                            .chain(ctx.unshown_group_members.iter().copied().cloned())
-                            .collect();
-                        TransformTarget::Group { frame: transform::group_frame(members.iter()), members }
-                    }
-                };
-                self.state = rotate_state(target, RotateEdge::Right, world, p.at);
-                if let State::Rotate { start_screen, .. } = &mut self.state {
-                    *start_screen = Some(p.at);
-                }
-                return outcomes;
-            }
+            return outcomes;
         }
         if let Some(ids) = fill {
             let same = same_set(ctx.selection, &ids);
@@ -1097,7 +1169,7 @@ impl Gesture {
                     }
                     return Vec::new();
                 }
-                let group_ids = group_ids_for(item, ctx);
+                let group_ids = group_ids_for(item, ctx, self.entered_group.as_deref());
                 self.state = State::Pan {
                     start: p.at,
                     camera: ctx.camera,
@@ -1140,7 +1212,7 @@ impl Gesture {
         }
         if let Some(item) = hit {
             if item.locked {
-                let (next_selection, outcomes) = select_for_press(item, p.shift, ctx);
+                let (next_selection, outcomes) = select_for_press(item, p.shift, ctx, self.entered_group.as_deref());
                 if !next_selection.is_empty() {
                     self.state = State::DragCopyOnly {
                         start_screen: p.at,
@@ -1161,7 +1233,7 @@ impl Gesture {
                     self.narrow_to = Some(item.id.clone());
                 }
             }
-            let (next_selection, mut outcomes) = select_for_press(item, p.shift && !p.space, ctx);
+            let (next_selection, mut outcomes) = select_for_press(item, p.shift && !p.space, ctx, self.entered_group.as_deref());
             let originals = unlocked_originals(&next_selection, ctx);
             if let Some(id) = focus {
                 if originals.is_empty() {
@@ -1228,11 +1300,64 @@ impl Gesture {
     }
 
     /// Update an active gesture as the pointer moves.
+    /// Body rotate (⌘-drag, or a re-bound Rotate button): like PureRef, turns the current selection around
+    /// its centre wherever the press lands (empty canvas too, keeping the selection). With nothing selected:
+    /// the item under the pointer, else a group's exposed fill or empty interior/padding.
+    fn start_body_rotate(&mut self, p: &Pointer, ctx: &Ctx, fill: Option<&[String]>) -> Option<Vec<Outcome>> {
+        let world = ctx.camera.to_world(p.at);
+        let slop = if ctx.coarse { TOUCH_DRAG_PX } else { MOUSE_DRAG_PX };
+        let has_selection = !ctx.selection.is_empty();
+        let item = select::hit_at(ctx.items, world, ctx.camera.zoom).map(|idx| ctx.items[idx]);
+        let fill_owned;
+        let fill = match fill {
+            Some(ids) => Some(ids),
+            None => {
+                fill_owned = fill_press_target(ctx, world, item);
+                fill_owned.as_deref()
+            }
+        };
+        let (ids, item) = match (item, fill) {
+            _ if has_selection => (ctx.selection.to_vec(), None),
+            (_, Some(ids)) => (ids.to_vec(), None),
+            (Some(item), None) if item.kind != Kind::Connector => (Vec::new(), Some(item)),
+            (Some(_), None) => return None,
+            (None, None) => (group_frame_hit(ctx, world, None, p.at, slop)?.1, None),
+        };
+        let (next_selection, outcomes) = match item {
+            Some(item) => select_for_press(item, false, ctx, self.entered_group.as_deref()),
+            None if same_set(ctx.selection, &ids) => (ids, Vec::new()),
+            None => (ids.clone(), vec![Outcome::Select(ids)]),
+        };
+        let originals: Vec<Node> = unlocked_originals(&next_selection, ctx)
+            .into_iter()
+            .filter(|n| n.kind != Kind::Connector)
+            .collect();
+        if originals.is_empty() || in_locked_group(&originals, ctx, self.entered_group.as_deref()) {
+            return Some(outcomes);
+        }
+        let target = match originals.as_slice() {
+            [only] => TransformTarget::Item(only.clone()),
+            _ => {
+                let members: Vec<Node> = originals
+                    .into_iter()
+                    .chain(ctx.unshown_group_members.iter().copied().cloned())
+                    .collect();
+                TransformTarget::Group { frame: transform::group_frame(members.iter()), members }
+            }
+        };
+        self.state = rotate_state(target, RotateEdge::Right, world, p.at);
+        if let State::Rotate { start_screen, .. } = &mut self.state {
+            *start_screen = Some(p.at);
+        }
+        Some(outcomes)
+    }
+
     pub fn moved(&mut self, p: &Pointer, ctx: &Ctx) -> Vec<Outcome> {
         self.clear_dragged_group_click(p, ctx);
         let world = ctx.camera.to_world(p.at);
         match &mut self.state {
             State::Idle => Vec::new(),
+            State::ContinuousSelect { add } => continuous_select_at(ctx, world, *add).into_iter().collect(),
             State::Pan { start, camera, dragged, .. } => {
                 if !*dragged {
                     if screen_dist(p.at, *start) <= TOUCH_DRAG_PX {
@@ -1285,7 +1410,7 @@ impl Gesture {
                     return Vec::new();
                 }
                 *had_preview = true;
-                vec![Outcome::Preview(target.resize(*handle, *start, world, p.shift, ctx.camera.zoom, ctx.canvas_first, ctx.editing_text))]
+                vec![Outcome::Preview(target.resize(*handle, *start, world, p, ctx.camera.zoom, ctx.canvas_first, ctx.editing_text))]
             }
             State::ParamHandle { original, kind, start, had_preview } => {
                 if world == *start && !*had_preview {
@@ -1302,14 +1427,14 @@ impl Gesture {
                 if !*had_preview && start_screen.is_some_and(|s| screen_dist(p.at, s) <= drag_slop(ctx)) {
                     return Vec::new();
                 }
-                *rotation = drag_rotation(target.frame(), *start_angle, world, p.shift);
+                *rotation = drag_rotation(target.frame(), *start_angle, world, p.shift && !p.alt);
                 *pointer = p.at;
                 *had_preview = true;
-                vec![Outcome::Preview(target.rotate(*rotation))]
+                vec![Outcome::Preview(target.rotate(*rotation, p.shift && p.alt))]
             }
             State::Crop { original, edge, start, had_preview } => {
                 *had_preview = true;
-                let next = transform::crop_drag(original, *edge, [world[0]-start[0], world[1]-start[1]]);
+                let next = crop_drag_locked(original, *edge, [world[0]-start[0], world[1]-start[1]], p);
                 vec![Outcome::Preview(vec![next])]
             }
             State::CropPan { original, start, last_world, had_preview } => {
@@ -1390,7 +1515,8 @@ impl Gesture {
                     *smoother = None;
                     *preview = None;
                     sketch_points.clear();
-                    outcomes.push(Outcome::Preview(vec![build_create_node(*tool, &[*start, *end], None, ctx, *zoom, true)]));
+                    let end = constrained_end(*tool, ctx, *start, *end, *tool == Tool::Draw || p.shift);
+                    outcomes.push(Outcome::Preview(vec![build_create_node(*tool, &[*start, end], None, ctx, *zoom, true)]));
                     return outcomes;
                 }
                 if let Some(builder) = ink {
@@ -1404,7 +1530,8 @@ impl Gesture {
                     sample_contour(sketch_points, world, false);
                 }
                 let Some(smoother) = smoother.as_mut() else {
-                    return vec![Outcome::Preview(vec![build_create_node(*tool, &[*start, *end], None, ctx, *zoom, true)])];
+                    let end = constrained_end(*tool, ctx, *start, *end, p.shift);
+                    return vec![Outcome::Preview(vec![build_create_node(*tool, &[*start, end], None, ctx, *zoom, true)])];
                 };
                 smoother.set_zoom(ctx.camera.zoom);
                 if !smoother.push(world, pressure) {
@@ -1467,7 +1594,7 @@ impl Gesture {
                 // Live selection: the same hit rule as on release, only sent when the set changed.
                 let mut sampled = points.clone();
                 sample_contour(&mut sampled, world, *mode != SelectMode::Lasso);
-                let ids = marquee_ids(ctx, *mode, &sampled, base, p.shift);
+                let ids = scope_ids(self.entered_group.as_deref(), ctx, marquee_ids(ctx, *mode, &sampled, base, p.shift));
                 let mut outcomes = vec![outline];
                 if ids.as_slice() != ctx.selection {
                     outcomes.push(Outcome::Select(ids));
@@ -1498,7 +1625,8 @@ impl Gesture {
                 }
                 resolve_tap(target, p, ctx)
             }
-            State::Idle | State::Pan { .. } | State::Zoom { .. } | State::DragCopyOnly { .. } => Vec::new(),
+            State::Idle | State::Pan { .. } | State::Zoom { .. } | State::DragCopyOnly { .. }
+            | State::ContinuousSelect { .. } => Vec::new(),
             State::Move { start, start_screen, originals, had_preview, coarse, held_at } => {
                 if let Some(at) = held_at && !had_preview && screen_dist(p.at, start_screen) <= TOUCH_DRAG_PX {
                     return vec![Outcome::ContextMenu(at)];
@@ -1514,13 +1642,17 @@ impl Gesture {
                 if dx == 0. && dy == 0. {
                     return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
                 }
-                vec![Outcome::Commit(shifted(&originals, dx, dy))]
+                let mut next = shifted(&originals, dx, dy);
+                if self.opts.drag_into_groups {
+                    join_groups(&mut next, ctx);
+                }
+                vec![Outcome::Commit(next)]
             }
             State::Resize { target, handle, start, had_preview } => {
                 if world == start {
                     return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
                 }
-                let next = target.resize(handle, start, world, p.shift, ctx.camera.zoom, ctx.canvas_first, ctx.editing_text);
+                let next = target.resize(handle, start, world, p, ctx.camera.zoom, ctx.canvas_first, ctx.editing_text);
                 if next == target.originals() {
                     return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
                 }
@@ -1543,7 +1675,7 @@ impl Gesture {
                 let frame = target.frame();
                 let angle = angle_to(frame, world);
                 if !had_preview && angle == start_angle { return Vec::new(); }
-                let next = target.rotate(drag_rotation(frame, start_angle, world, p.shift));
+                let next = target.rotate(drag_rotation(frame, start_angle, world, p.shift && !p.alt), p.shift && p.alt);
                 if next == target.originals() {
                     return if had_preview { vec![Outcome::Preview(Vec::new())] } else { Vec::new() };
                 }
@@ -1551,7 +1683,7 @@ impl Gesture {
             }
             State::Crop { original, edge, start, had_preview } => {
                 if !had_preview { return Vec::new(); }
-                vec![Outcome::Commit(vec![transform::crop_drag(&original, edge, [world[0]-start[0], world[1]-start[1]])])]
+                vec![Outcome::Commit(vec![crop_drag_locked(&original, edge, [world[0]-start[0], world[1]-start[1]], p)])]
             }
             State::CropPan { original, start, had_preview, .. } => {
                 if world == start {
@@ -1598,6 +1730,8 @@ impl Gesture {
                     p.pressure()
                 };
                 let end = if is_finite_point(world) { world } else { end };
+                // `⇧` snaps a straight line to 0/45/90° and a box shape to 1:1 (only once the drag showed it).
+                let snapped_end = constrained_end(tool, ctx, start, end, if tool == Tool::Draw { line } else { p.shift });
                 if let Some(mut builder) = ink {
                     builder.push(end, p.pressure.filter(|&p| p.is_finite() && p > 0.0).map(|_| pressure));
                     let live = builder.live();
@@ -1633,10 +1767,10 @@ impl Gesture {
                         smoother.finish(end, pressure);
                         build_freehand_node(smoother, ctx, zoom, false)
                     } else {
-                        build_create_node(tool, &[start, end], None, ctx, zoom, false)
+                        build_create_node(tool, &[start, snapped_end], None, ctx, zoom, false)
                     }
                 } else {
-                    build_create_node(tool, &[start, end], None, ctx, zoom, false)
+                    build_create_node(tool, &[start, snapped_end], None, ctx, zoom, false)
                 };
                 vec![Outcome::Commit(vec![node])]
             }
@@ -1715,7 +1849,7 @@ impl Gesture {
                 }
                 let mut outcomes = vec![clear_marquee(mode)];
                 sample_contour(&mut points, world, mode != SelectMode::Lasso);
-                let ids = marquee_ids(ctx, mode, &points, &base, p.shift);
+                let ids = scope_ids(self.entered_group.as_deref(), ctx, marquee_ids(ctx, mode, &points, &base, p.shift));
                 if ids.as_slice() != ctx.selection {
                     outcomes.push(Outcome::Select(ids));
                 }
@@ -1768,7 +1902,7 @@ impl Gesture {
             let next_selection = if ctx.selection.iter().any(|id| id == &item.id) {
                 ctx.selection.to_vec()
             } else {
-                let group_ids = group_ids_for(item, ctx);
+                let group_ids = group_ids_for(item, ctx, self.entered_group.as_deref());
                 outcomes.push(Outcome::Select(group_ids.clone()));
                 group_ids
             };
@@ -1862,7 +1996,8 @@ impl Gesture {
         self.pending_focus = None;
         self.narrow_to = None;
         match std::mem::take(&mut self.state) {
-            State::Idle | State::DragCopyOnly { .. } | State::ColorProbe { .. } | State::CoordProbe { .. } => Vec::new(),
+            State::Idle | State::DragCopyOnly { .. } | State::ColorProbe { .. } | State::CoordProbe { .. }
+            | State::ContinuousSelect { .. } => Vec::new(),
             State::Create { ink: Some(_), .. } => vec![Outcome::LiveInk],
             State::Pan { .. } | State::Zoom { .. } | State::Move { .. } | State::Resize { .. }
             | State::ParamHandle { .. } | State::Rotate { .. } | State::Crop { .. } | State::CropPan { .. }
@@ -1974,6 +2109,149 @@ impl Gesture {
     }
 }
 
+impl Gesture {
+    /// Copy the settings the recognizer follows (`dragIntoGroups`, `doubleClickEmptyToOpen`).
+    /// `Core` calls it when settings load or change (wiring in `lib.rs`, outside this task's files).
+    #[allow(dead_code)]
+    pub(crate) fn sync_settings(&mut self, settings: &crate::settings::Settings) {
+        use crate::settings::Value;
+        let flag = |key: &str, default: bool| match settings.get(key) {
+            Some(Value::Bool(on)) => *on,
+            _ => default,
+        };
+        let defaults = GestureOpts::default();
+        self.opts = GestureOpts {
+            drag_into_groups: flag("dragIntoGroups", defaults.drag_into_groups),
+            double_click_empty_to_open: flag("doubleClickEmptyToOpen", defaults.double_click_empty_to_open),
+        };
+    }
+
+    /// The locked group the user entered by double-clicking it, if any.
+    pub fn entered_group(&self) -> Option<&str> {
+        self.entered_group.as_deref()
+    }
+
+    /// Leave the entered group (Escape, board switch).
+    pub fn leave_group(&mut self) {
+        self.entered_group = None;
+    }
+
+    /// Whether a double-click press on the empty canvas should open a file (`doubleClickEmptyToOpen`).
+    pub fn opens_on_empty_double_click(&self, p: &Pointer, ctx: &Ctx) -> bool {
+        self.opts.double_click_empty_to_open
+            && p.clicks == 2
+            && p.button == Button::Left
+            && !p.shift && !p.alt && !p.cmd && !p.ctrl
+            && ctx.tool == Tool::Select
+            && !ctx.crop_mode && !ctx.editing_text
+            && select::hit_any_at(ctx.items, ctx.camera.to_world(p.at), ctx.camera.zoom).is_none()
+            && fill_press_target(ctx, ctx.camera.to_world(p.at), None).is_none()
+    }
+}
+
+/// Group ids from `group` up to its outermost ancestor (cycle-safe).
+pub(crate) fn group_chain<'a>(groups: &'a BTreeMap<String, Group>, group: &'a str) -> Vec<&'a str> {
+    let mut chain = vec![group];
+    let mut at = group;
+    while let Some(parent) = groups.get(at).and_then(|g| g.parent.as_deref()) {
+        if chain.contains(&parent) || chain.len() > 64 {
+            break;
+        }
+        chain.push(parent);
+        at = parent;
+    }
+    chain
+}
+
+/// The group a press on `item` acts on: the outermost one, or inside `entered` the one just below it.
+/// `None` when the item is ungrouped or is a direct child of `entered`.
+fn scoped_group<'a>(item: &'a Node, ctx: &'a Ctx, entered: Option<&str>) -> Option<&'a str> {
+    let chain = group_chain(ctx.groups, item.group.as_deref()?);
+    match entered.and_then(|e| chain.iter().position(|g| *g == e)) {
+        Some(0) => None,
+        Some(at) => Some(chain[at - 1]),
+        None => chain.last().copied(),
+    }
+}
+
+/// Whether `item` lies inside the entered group (at any depth).
+fn inside_group(item: &Node, ctx: &Ctx, entered: &str) -> bool {
+    item.group.as_deref().is_some_and(|g| group_chain(ctx.groups, g).contains(&entered))
+}
+
+/// The ids a press on `item` selects while `entered` is open: the item itself when it is a direct
+/// child, else every item of the child group it belongs to.
+fn entered_ids(item: &Node, ctx: &Ctx, entered: &str) -> Vec<String> {
+    match scoped_group(item, ctx, Some(entered)) {
+        None => vec![item.id.clone()],
+        Some(child) => ctx
+            .items
+            .iter()
+            .filter(|i| i.group.as_deref().is_some_and(|g| group_chain(ctx.groups, g).contains(&child)))
+            .map(|i| i.id.clone())
+            .collect(),
+    }
+}
+
+/// `dragIntoGroups`: give each moved ungrouped item whose centre lands inside another group's frame
+/// that group (the smallest such frame). Items already grouped keep their group.
+fn join_groups(moved: &mut [Node], ctx: &Ctx) {
+    let moving: HashSet<&str> = moved.iter().map(|n| n.id.as_str()).collect();
+    let frames: Vec<(String, Node)> = ctx
+        .groups
+        .keys()
+        .filter(|gid| !gid.starts_with(crate::attach::PREFIX))
+        .filter_map(|gid| {
+            let members: Vec<&Node> = ctx
+                .items
+                .iter()
+                .copied()
+                .filter(|i| !moving.contains(i.id.as_str()) && i.group.as_deref().is_some_and(|g| group_chain(ctx.groups, g).contains(&gid.as_str())))
+                .collect();
+            (!members.is_empty()).then(|| (gid.clone(), transform::group_frame(members.into_iter())))
+        })
+        .collect();
+    for node in moved.iter_mut().filter(|n| n.group.is_none() && n.kind != Kind::Connector) {
+        let [cx, cy] = transform::center(node);
+        let inside = |f: &Node| cx >= f.x && cx <= f.x + f.width && cy >= f.y && cy <= f.y + f.height;
+        if let Some((gid, _)) = frames
+            .iter()
+            .filter(|(_, f)| inside(f))
+            .min_by(|(_, a), (_, b)| (a.width * a.height).total_cmp(&(b.width * b.height)))
+        {
+            node.group = Some(gid.clone());
+        }
+    }
+}
+
+/// Whether any of `nodes` belongs to a locked outermost group (`#84`) outside the entered group: such a
+/// group transforms only through a hierarchy selection (`#90`), never by canvas handles or drags.
+fn in_locked_group(nodes: &[Node], ctx: &Ctx, entered: Option<&str>) -> bool {
+    nodes.iter().any(|n| {
+        n.group.as_deref().is_some_and(|g| {
+            let root = crate::doc::outermost_group_id(ctx.groups, g);
+            ctx.groups.get(root).is_some_and(|group| group.locked) && !entered.is_some_and(|e| inside_group(n, ctx, e))
+        })
+    })
+}
+
+/// The selection after a continuous select (`add`) / deselect pass over `world`, when it changes.
+fn continuous_select_at(ctx: &Ctx, world: [f64; 2], add: bool) -> Option<Outcome> {
+    let idx = select::hit_at(ctx.items, world, ctx.camera.zoom)?;
+    let id = &ctx.items[idx].id;
+    let present = ctx.selection.contains(id);
+    if add == present {
+        return None;
+    }
+    let mut next = ctx.selection.to_vec();
+    if add {
+        next.push(id.clone());
+    } else {
+        next.retain(|s| s != id);
+    }
+    Some(Outcome::Select(next))
+}
+
 fn rotate_state(target: TransformTarget, edge: RotateEdge, world: [f64; 2], pointer: [f64; 2]) -> State {
     State::Rotate {
         start_angle: angle_to(target.frame(), world),
@@ -1994,6 +2272,83 @@ fn angle_to(frame: &Node, world: [f64; 2]) -> f64 {
 fn drag_rotation(frame: &Node, start_angle: f64, world: [f64; 2], snap: bool) -> f64 {
     let rotation = frame.rotation + (angle_to(frame, world) - start_angle).to_degrees();
     if snap { (rotation / 15.).round() * 15. } else { rotation }
+}
+
+/// PureRef `⇧` while drawing: a straight pen line or line shape snaps to the nearest 45° keeping its
+/// length; a rectangle, ellipse or frame becomes 1:1 (the longer side wins). Other tools are unchanged.
+fn constrained_end(tool: Tool, ctx: &Ctx, start: [f64; 2], end: [f64; 2], shift: bool) -> [f64; 2] {
+    if !shift {
+        return end;
+    }
+    let (dx, dy) = (end[0] - start[0], end[1] - start[1]);
+    let is_line = tool == Tool::Draw || (tool == Tool::Rectangle && ctx.shape_tool.is_line());
+    if is_line {
+        let len = dx.hypot(dy);
+        let step = std::f64::consts::FRAC_PI_4;
+        let angle = (dy.atan2(dx) / step).round() * step;
+        return [start[0] + len * angle.cos(), start[1] + len * angle.sin()];
+    }
+    if matches!(tool, Tool::Rectangle | Tool::Ellipse | Tool::Frame) {
+        let side = dx.abs().max(dy.abs());
+        let sign = |v: f64| if v < 0. { -1. } else { 1. };
+        return [start[0] + side * sign(dx), start[1] + side * sign(dy)];
+    }
+    end
+}
+
+/// A crop-gizmo handle drag; `⇧` keeps the crop's on-board aspect ratio and `⇧⌥` makes it square.
+/// Side handles drive the other side about the crop's centre; corners keep the opposite corner.
+fn crop_drag_locked(item: &Node, edge: usize, delta: [f64; 2], p: &Pointer) -> Node {
+    let next = transform::crop_drag(item, edge, delta);
+    if !p.shift || !(item.width > 0. && item.height > 0.) {
+        return next;
+    }
+    const FULL: [f64; 4] = [0., 0., 1., 1.];
+    let c0 = item.crop.unwrap_or(FULL);
+    let c1 = next.crop.unwrap_or(FULL);
+    if !(c0[2] > 0. && c0[3] > 0.) {
+        return next;
+    }
+    let ratio = if p.alt { 1. } else { item.width / item.height };
+    // World units per source unit: the visible frame shows exactly the crop rect.
+    let (px, py) = (item.width / c0[2], item.height / c0[3]);
+    let (mut w, mut h) = (c1[2] * px, c1[3] * py);
+    match edge {
+        0 | 2 => h = w / ratio,
+        1 | 3 => w = h * ratio,
+        _ if w / h > ratio => h = w / ratio,
+        _ => w = h * ratio,
+    }
+    // Per axis: the side the handle does not move is the anchor (from the handle and flips, never from
+    // the clamped result, which can sit on the anchor); an axis no handle moved stays centred.
+    let axis = |lo0: f64, len0: f64, moved: bool, moves_low: bool| -> (Option<f64>, f64) {
+        if !moved {
+            return (None, lo0 + len0 / 2.);
+        }
+        if moves_low { (Some(lo0 + len0), -1.) } else { (Some(lo0), 1.) }
+    };
+    let (moves_x, moves_y) = (edge != 1 && edge != 3, edge != 0 && edge != 2);
+    let ax = axis(c0[0], c0[2], moves_x, matches!(edge, 0 | 4 | 7) != item.flip_x);
+    let ay = axis(c0[1], c0[3], moves_y, matches!(edge, 1 | 4 | 5) != item.flip_y);
+    // Largest length that still fits the source on each axis.
+    let room = |(anchor, at): (Option<f64>, f64)| match anchor {
+        Some(a) if at > 0. => 1. - a,
+        Some(a) => a,
+        None => 2. * at.min(1. - at),
+    };
+    let (mut cw, mut ch) = (w / px, h / py);
+    let k = (room(ax) / cw).min(room(ay) / ch).min(1.);
+    if !(k.is_finite() && k > 0.) {
+        return next;
+    }
+    (cw, ch) = (cw * k, ch * k);
+    let place = |(anchor, at): (Option<f64>, f64), len: f64| match anchor {
+        Some(a) if at > 0. => a,
+        Some(a) => a - len,
+        None => at - len / 2.,
+    };
+    let rect = [place(ax, cw), place(ay, ch), cw, ch];
+    transform::set_crop_box(item, rect)
 }
 
 /// Apply wheel zoom or pan using `scene.ts` and `navigation.ts::wheelIntent` rules.
@@ -2598,6 +2953,14 @@ fn shifted(originals: &[Node], dx: f64, dy: f64) -> Vec<Node> {
 
 /// What a marquee over `points` selects: the items it touches (the press-time selection too when Shift is held).
 /// A marquee no larger than a touch slop selects nothing and keeps the pre-existing selection untouched.
+/// Inside an entered group, a marquee picks only that group's items.
+fn scope_ids(entered: Option<&str>, ctx: &Ctx, ids: Vec<String>) -> Vec<String> {
+    let Some(entered) = entered else { return ids };
+    ids.into_iter()
+        .filter(|id| ctx.items.iter().any(|i| &i.id == id && inside_group(i, ctx, entered)))
+        .collect()
+}
+
 fn marquee_ids(ctx: &Ctx, mode: SelectMode, points: &[[f64; 2]], base: &[String], shift: bool) -> Vec<String> {
     let rect = select::contour_bounds(points).expect("marquee has a start point");
     let mut ids = if shift { base.to_vec() } else { Vec::new() };
@@ -2810,30 +3173,21 @@ fn group_frame_hit(
     best.map(|(root, members, _, _)| build(root, &members))
 }
 
-/// A press, tap or shift-click on a group member acts on that member alone (PureRef); the whole group is
-/// selected from its empty space instead. An image's attached ink group stays one unit.
-fn group_ids_for(item: &Node, ctx: &Ctx) -> Vec<String> {
-    if !ctx.canvas_first {
-        let Some(g) = item.group.as_deref() else { return vec![item.id.clone()] };
-        let root = crate::doc::outermost_group_id(ctx.groups, g);
-        let mut members: Vec<String> = ctx
-            .items
-            .iter()
-            .copied()
-            .filter(|i| i.group.as_deref().is_some_and(|ig| crate::doc::outermost_group_id(ctx.groups, ig) == root))
-            .map(|i| i.id.clone())
-            .collect();
-        if !members.contains(&item.id) {
-            members.push(item.id.clone());
-        }
-        return members;
+/// A press, tap or shift-click on an unlocked group member acts on that member alone under `canvas_first`
+/// (PureRef); the whole group is selected from its empty space instead. An image's attached ink group, an
+/// explicitly locked group (until entered by double-click), and the web viewer (`!canvas_first`) stay one unit.
+fn group_ids_for(item: &Node, ctx: &Ctx, entered: Option<&str>) -> Vec<String> {
+    if let Some(entered) = entered.filter(|e| inside_group(item, ctx, e)) {
+        return entered_ids(item, ctx, entered);
     }
-    let ink_root = item
-        .group
-        .as_deref()
-        .map(|g| crate::doc::outermost_group_id(ctx.groups, g))
-        .filter(|root| root.starts_with(crate::attach::PREFIX));
-    let Some(root) = ink_root else { return vec![item.id.clone()] };
+    let Some(g) = item.group.as_deref() else { return vec![item.id.clone()] };
+    let root = crate::doc::outermost_group_id(ctx.groups, g);
+    let whole_group = !ctx.canvas_first
+        || root.starts_with(crate::attach::PREFIX)
+        || ctx.groups.get(root).is_some_and(|group| group.locked);
+    if !whole_group {
+        return vec![item.id.clone()];
+    }
     let mut members: Vec<String> = ctx
         .items
         .iter()
@@ -2847,9 +3201,9 @@ fn group_ids_for(item: &Node, ctx: &Ctx) -> Vec<String> {
     members
 }
 
-fn select_for_press(item: &Node, shift: bool, ctx: &Ctx) -> (Vec<String>, Vec<Outcome>) {
+fn select_for_press(item: &Node, shift: bool, ctx: &Ctx, entered: Option<&str>) -> (Vec<String>, Vec<Outcome>) {
     let mut outcomes = Vec::new();
-    let group_ids = group_ids_for(item, ctx);
+    let group_ids = group_ids_for(item, ctx, entered);
     let next_selection = if shift {
         let mut next = ctx.selection.to_vec();
         if next.iter().any(|id| id == &item.id) {
@@ -2990,6 +3344,12 @@ mod tests {
             read_only: false,
             drag_copy: false,
             coarse: false,
+            mouse: {
+                static NONE: std::sync::OnceLock<crate::nav::MouseBindings> = std::sync::OnceLock::new();
+                NONE.get_or_init(Default::default)
+            },
+            platform: crate::Platform::Mac,
+            handle_scale: 1.0,
         }
     }
 
@@ -3161,6 +3521,92 @@ mod tests {
     }
 
     #[test]
+    fn locked_group_never_transforms_on_canvas() {
+        let mut a = node(Tool::Rectangle, "a", 100., 100., false);
+        let mut b = node(Tool::Rectangle, "b", 400., 100., false);
+        (a.group, b.group) = (Some("g".into()), Some("g".into()));
+        let items = [&a, &b];
+        let sel = ["a".to_string(), "b".to_string()];
+        for locked in [true, false] {
+            let groups = BTreeMap::from([("g".to_string(), Group { locked, ..Default::default() })]);
+            let c = Ctx { groups: &groups, ..ctx(&items, &sel, Tool::Select) };
+            // Bottom-right corner handle of the group frame.
+            let mut g = Gesture::default();
+            g.down(&pointer([640. - 1., 260. - 1.]), &c);
+            assert_eq!(matches!(g.state, State::Resize { .. }), !locked, "handle, locked={locked}");
+            // ⌘-drag body rotate and ⌥⌘ scale on a member.
+            let mut g = Gesture::default();
+            g.down(&Pointer { cmd: true, ..pointer([200., 180.]) }, &c);
+            assert_eq!(g.is_rotating(), !locked, "rotate, locked={locked}");
+            let mut g = Gesture::default();
+            g.down(&Pointer { cmd: true, alt: true, ..pointer([200., 180.]) }, &c);
+            assert_eq!(matches!(g.state, State::ModDrag { .. }), !locked, "scale, locked={locked}");
+            // Inside the entered group the member is scoped on its own and transforms.
+            let mut g = Gesture { entered_group: Some("g".into()), ..Gesture::default() };
+            g.down(&Pointer { cmd: true, ..pointer([200., 180.]) }, &c);
+            assert!(g.is_rotating(), "entered, locked={locked}");
+        }
+    }
+
+    #[test]
+    fn rebound_mouse_controls_drive_the_canvas() {
+        use crate::nav::MouseBindings;
+        let mut image = node(Tool::Rectangle, "img", 100., 100., false);
+        image.kind = Kind::Image;
+        let items = [&image];
+        let selected = ["img".to_string()];
+        let on = [320., 180.];
+        let press = |button, f: fn(&mut Pointer)| {
+            let mut p = Pointer { button, ..pointer(on) };
+            f(&mut p);
+            p
+        };
+        let with = |json: &str| Box::leak(Box::new(MouseBindings::from_json(json))) as &MouseBindings;
+        let mut c = ctx(&items, &selected, Tool::Select);
+        // Mouse 5 is its own button and pans by default like Mouse 4.
+        let mut g = Gesture::default();
+        g.down(&press(Button::Aux2, |_| {}), &c);
+        assert!(matches!(g.state, State::Pan { .. }));
+        // Rotate on RMB (on Windows `mod` is Ctrl); the old ⌘-drag chord is released.
+        c.mouse = with(r#"{"rotate":["mod+rmb"]}"#);
+        c.platform = crate::Platform::Windows;
+        let mut g = Gesture::default();
+        g.down(&press(Button::Right, |p| p.ctrl = true), &c);
+        assert!(g.is_rotating(), "re-bound rotate");
+        c.platform = crate::Platform::Mac;
+        let mut g = Gesture::default();
+        g.down(&press(Button::Right, |p| p.ctrl = true), &c);
+        assert!(!g.is_rotating(), "mod is ⌘ on macOS");
+        let mut g = Gesture::default();
+        g.down(&press(Button::Left, |p| p.cmd = true), &c);
+        assert!(!g.is_rotating(), "⌘-drag no longer rotates");
+        // Scale on Mouse 4; ⌥⌘-drag no longer scales.
+        c.mouse = with(r#"{"scale":["mouse4"]}"#);
+        let mut g = Gesture::default();
+        g.down(&press(Button::Aux, |_| {}), &c);
+        assert!(matches!(g.state, State::ModDrag { kind: ModDragKind::Scale, .. }));
+        let mut g = Gesture::default();
+        g.down(&press(Button::Left, |p| { p.alt = true; p.cmd = true }), &c);
+        assert!(!matches!(g.state, State::ModDrag { .. }));
+        // Continuous deselect on Mouse 4 removes the item under the pointer; Mouse 5 keeps panning.
+        c.mouse = with(r#"{"continuous-deselect":["mouse4"],"pan":["mmb","alt+lmb","mouse5"]}"#);
+        let mut g = Gesture::default();
+        assert_eq!(g.down(&press(Button::Aux, |_| {}), &c), vec![Outcome::Select(Vec::new())]);
+        g.up(&press(Button::Aux, |_| {}), &c);
+        let mut g = Gesture::default();
+        g.down(&press(Button::Aux2, |_| {}), &c);
+        assert!(matches!(g.state, State::Pan { .. }));
+        // A held letter owns a plain left press over a camera re-bound to LMB.
+        c.mouse = with(r#"{"pan":["lmb"]}"#);
+        let mut g = Gesture::default();
+        g.down(&press(Button::Left, |_| {}), &c);
+        assert!(matches!(g.state, State::Pan { .. }));
+        let mut g = Gesture::default();
+        g.down(&press(Button::Left, |p| p.held = Some('d')), &c);
+        assert!(!matches!(g.state, State::Pan { .. }), "held D shows image info");
+    }
+
+    #[test]
     #[cfg(target_os = "macos")]
     fn ctrl_click_never_rotates_on_macos() {
         let mut image = node(Tool::Rectangle, "img", 100., 100., false);
@@ -3193,6 +3639,152 @@ mod tests {
             assert!((*actual - expected).abs() < 1e-9);
         }
         assert!((nodes[0].x - 112.).abs() < 1e-9 && (nodes[0].y - 108.).abs() < 1e-9);
+    }
+
+    #[test]
+    fn shift_locks_crop_aspect_and_shift_alt_makes_it_square() {
+        let mut image = node(Tool::Rectangle, "image", 100., 100., false);
+        image.kind = Kind::Image;
+        image.crop = Some([0.25, 0.25, 0.5, 0.5]);
+        let items = [&image]; let selected = ["image".into()];
+        let mut context = ctx(&items, &selected, Tool::Select); context.crop_mode = true;
+        for (alt, ratio) in [(false, 1.5), (true, 1.)] {
+            let mut gesture = Gesture::default();
+            gesture.down(&pointer([100., 100.]), &context); // top-left crop corner
+            let mut mv = pointer([112., 140.]);
+            (mv.shift, mv.alt) = (true, alt);
+            let preview = gesture.moved(&mv, &context);
+            let committed = gesture.up(&mv, &context);
+            let [Outcome::Preview(nodes)] = preview.as_slice() else { panic!("crop preview") };
+            let [Outcome::Commit(final_nodes)] = committed.as_slice() else { panic!("crop commit") };
+            assert_eq!(nodes, final_nodes);
+            let n = &nodes[0];
+            assert!((n.width / n.height - ratio).abs() < 1e-9, "alt={alt}: {}x{}", n.width, n.height);
+            // The opposite (bottom-right) corner stays put.
+            let c = n.crop.unwrap();
+            assert!((c[0] + c[2] - 0.75).abs() < 1e-9 && (c[1] + c[3] - 0.75).abs() < 1e-9, "{c:?}");
+        }
+        // A crop flush with the source's top-left: the clamped top-left handle still anchors bottom-right.
+        image.crop = Some([0., 0., 0.5, 0.5]);
+        let shift = Pointer { shift: true, ..pointer([0., 0.]) };
+        for delta in [[0., 20.], [-10., 20.]] {
+            let c = crop_drag_locked(&image, 4, delta, &shift).crop.unwrap();
+            assert!((c[0] + c[2] - 0.5).abs() < 1e-9 && (c[1] + c[3] - 0.5).abs() < 1e-9, "{delta:?}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn shift_alt_rotates_each_selected_item_about_its_own_centre() {
+        let a = node(Tool::Rectangle, "a", 100., 100., false);
+        let b = node(Tool::Rectangle, "b", 500., 100., false);
+        let items = [&a, &b];
+        let selected = ["a".to_owned(), "b".to_owned()];
+        let c = ctx(&items, &selected, Tool::Select);
+        let mut g = Gesture::default();
+        let mut down = pointer([320., 180.]);
+        down.cmd = true;
+        g.down(&down, &c);
+        assert!(g.is_rotating());
+        let mut mv = pointer([420., 80.]);
+        (mv.cmd, mv.shift, mv.alt) = (true, true, true);
+        g.moved(&mv, &c);
+        let committed = g.up(&mv, &c);
+        let [Outcome::Commit(nodes)] = committed.as_slice() else { panic!("expected rotate commit") };
+        for (orig, next) in [&a, &b].into_iter().zip(nodes) {
+            assert_eq!(transform::center(next), transform::center(orig), "{}", orig.id);
+            assert!(next.rotation != 0. && next.rotation == nodes[0].rotation, "{}", next.rotation);
+        }
+    }
+
+    #[test]
+    fn shift_snaps_line_shapes_to_45_degrees_and_box_shapes_to_one_to_one() {
+        let mut c_line = ctx(&[], &[], Tool::Rectangle);
+        c_line.shape_tool = crate::tool::ShapeTool::Line;
+        let mut c_rect = ctx(&[], &[], Tool::Ellipse);
+        c_rect.shape_tool = crate::tool::ShapeTool::Ellipse;
+        c_rect.draw_session = true;
+        for (c, expect) in [(&c_line, None), (&c_rect, Some((80., 80.)))] {
+            let mut g = Gesture::default();
+            g.down(&pointer([100., 100.]), c);
+            assert!(matches!(g.state, State::Create { .. }), "{expect:?}");
+            let mv = Pointer { shift: true, ..pointer([180., 170.]) };
+            g.moved(&mv, c);
+            let up = g.up(&mv, c);
+            let [Outcome::Commit(nodes)] = up.as_slice() else { panic!("commit {expect:?}: {}", up.len()) };
+            match expect {
+                Some(size) => assert_eq!((nodes[0].width, nodes[0].height), size),
+                None => {
+                    let [a, b] = [nodes[0].points[0], nodes[0].points[1]];
+                    assert!(((b[0] - a[0]).abs() - (b[1] - a[1]).abs()).abs() < 1e-9, "45°: {:?}", nodes[0].points);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn held_s_and_d_readouts_show_rgb_hsv_hex_and_image_info() {
+        assert_eq!(color_hud_text([0xAA, 0x22, 0x11]), "#AA2211  RGB 170, 34, 17  HSV 7°, 90%, 67%");
+        assert_eq!(color_hud_text([0, 0, 0]), "#000000  RGB 0, 0, 0  HSV 0°, 0%, 0%");
+        let mut image = node(Tool::Rectangle, "img", 0., 0., false);
+        image.kind = Kind::Image;
+        image.name = "cat.png".into();
+        image.crop = Some([0., 0., 0.5, 1.]);
+        image.rotation = 90.;
+        image.flip_x = true;
+        let text = image_info_text(&image, Some((960., 320.)), Some([12, 34]));
+        assert_eq!(text, "cat.png\n960 × 320 px\nCrop 480 × 320 px\nScale 50 %\nSize 240 × 160\nRotation 90.0°\nFlipped H\nPixel 12, 34");
+    }
+
+    #[test]
+    fn double_click_enters_a_locked_group_and_scopes_clicks_and_marquees_until_an_outside_click() {
+        let mut a = node(Tool::Rectangle, "a", 0., 0., false);
+        let mut b = node(Tool::Rectangle, "b", 300., 0., false);
+        let free = node(Tool::Rectangle, "free", 0., 400., false);
+        (a.group, b.group) = (Some("g".into()), Some("g".into()));
+        let groups: BTreeMap<String, Group> =
+            [("g".to_owned(), Group { name: "g".into(), locked: true, ..Default::default() })].into();
+        let items = [&a, &b, &free];
+        let whole = ["a".to_owned(), "b".to_owned()];
+        let mut c = ctx(&items, &whole, Tool::Select);
+        c.groups = &groups;
+        let mut g = Gesture::default();
+        let double = Pointer { clicks: 2, ..pointer([100., 80.]) };
+        assert_eq!(g.down(&double, &c), [Outcome::Select(vec!["a".into()])]);
+        assert_eq!(g.entered_group(), Some("g"));
+        g.cancel();
+        // Inside, a click on a member selects that member only.
+        let only_a = ["a".to_owned()];
+        let mut c = ctx(&items, &only_a, Tool::Select);
+        c.groups = &groups;
+        let out = g.down(&pointer([400., 80.]), &c);
+        assert!(out.contains(&Outcome::Select(vec!["b".into()])), "{out:?}");
+        g.cancel();
+        assert_eq!(scope_ids(g.entered_group(), &c, vec!["a".into(), "free".into()]), ["a"]);
+        // A click outside leaves the group.
+        g.down(&pointer([100., 480.]), &c);
+        assert_eq!(g.entered_group(), None);
+    }
+
+    #[test]
+    fn dropping_an_ungrouped_item_inside_a_group_frame_joins_it_unless_turned_off() {
+        let mut a = node(Tool::Rectangle, "a", 0., 0., false);
+        let mut b = node(Tool::Rectangle, "b", 600., 0., false);
+        (a.group, b.group) = (Some("g".into()), Some("g".into()));
+        let loose = node(Tool::Rectangle, "loose", 0., 400., false);
+        let groups: BTreeMap<String, Group> = [("g".to_owned(), Group { name: "g".into(), ..Default::default() })].into();
+        let items = [&a, &b, &loose];
+        let selected = ["loose".to_owned()];
+        let mut c = ctx(&items, &selected, Tool::Select);
+        c.groups = &groups;
+        for (on, expect) in [(true, Some("g".to_owned())), (false, None)] {
+            let mut g = Gesture::default();
+            g.opts.drag_into_groups = on;
+            g.down(&pointer([120., 480.]), &c);
+            g.moved(&pointer([420., 120.]), &c);
+            let up = g.up(&pointer([420., 120.]), &c);
+            let [Outcome::Commit(nodes)] = up.as_slice() else { panic!("move commit: {up:?}") };
+            assert_eq!(nodes[0].group, expect, "dragIntoGroups={on}");
+        }
     }
 
     #[test]
@@ -3793,11 +4385,14 @@ mod tests {
         let [Outcome::LiveInk, Outcome::Preview(items)] = line.as_slice() else {
             panic!("the live overlay should clear when the line preview replaces it");
         };
-        assert_eq!(items[0].points, [[0., 0.], [60., 15.]]);
+        // PureRef `⇧`: the straight line snaps to the nearest 45° (here horizontal) and keeps its length.
+        let snapped = [[0., 0.], [60f64.hypot(15.), 0.]];
+        let near = |pts: &[[f64; 2]]| pts.len() == 2 && pts.iter().zip(snapped).all(|(a, b)| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9);
+        assert!(near(&items[0].points), "{:?}", items[0].points);
         let result = gesture.up(&end, &context);
         let [Outcome::Commit(items)] = result.as_slice() else { panic!("expected a line") };
         assert!(items[0].ink.is_none() && items[0].pressures.is_none());
-        assert_eq!(items[0].points, [[0., 0.], [60., 15.]]);
+        assert!(near(&items[0].points), "{:?}", items[0].points);
     }
 
     #[test]
@@ -4264,4 +4859,118 @@ mod tests {
         assert!(g.down(&ss_locked, &c).is_empty());
         assert!(matches!(g.state, State::Pan { .. }));
     }
+}
+
+// ---- v2 entry points (stubs from `v2-contracts`; docs/plans/2026-12-02-v2.md §2.1). The owning Wave 2/3 task fills them in. ----
+
+/// Screen pixels one full SpaceMouse push pans per report.
+const SPACE_MOUSE_PAN_PX: f64 = 24.;
+/// Zoom factor exponent per full push/pull of the cap.
+const SPACE_MOUSE_ZOOM: f64 = 0.05;
+
+/// `Event::SpaceMouse`: pan with the cap's x/y and zoom about the view centre with its z (push in =
+/// zoom in). Rotation axes are ignored (the canvas camera does not rotate); a locked canvas stays put.
+pub fn on_space_mouse(core: &mut crate::Core, translate: [f64; 3], _rotate: [f64; 3]) -> Vec<crate::Effect> {
+    if core.board.is_none() || crate::modes::camera_locked(core) || !translate.iter().all(|v| v.is_finite()) {
+        return Vec::new();
+    }
+    let [dx, dy, dz] = translate.map(|v| v.clamp(-1., 1.));
+    let cam = core.camera;
+    let mut next = Camera { x: cam.x - dx * SPACE_MOUSE_PAN_PX, y: cam.y - dy * SPACE_MOUSE_PAN_PX, ..cam };
+    if dz != 0. {
+        let v = core.viewport;
+        next = next.zoom_at([v[0] + v[2] / 2., v[1] + v[3] / 2.], next.zoom * (-dz * SPACE_MOUSE_ZOOM).exp());
+    }
+    if next == cam {
+        return Vec::new();
+    }
+    core.set_camera(next);
+    vec![crate::Effect::View]
+}
+
+/// `Event::ScreenPixel`: a colour sampled outside the window answers a held-`S` probe (#43). Its
+/// alpha is dropped: the readout ignores opacity, like PureRef's picker.
+pub fn on_screen_pixel(core: &mut crate::Core, rgba: [u8; 4]) -> Vec<crate::Effect> {
+    let rgb = [rgba[0], rgba[1], rgba[2]];
+    if core.eyedropper_mode == 3 && core.color_probe_commit_pending {
+        core.color_probe_commit_pending = false;
+        core.eyedropper_mode = 0;
+        core.eyedropper_at = None;
+        core.color_probe = None;
+        core.color_probe_at = None;
+        return core.copy_sampled_color(rgb);
+    }
+    if !matches!(core.gesture.state, State::ColorProbe { .. }) {
+        return Vec::new();
+    }
+    let Some(at) = core.color_probe_at.or(core.color_probe.map(|(_, at)| at)) else { return Vec::new() };
+    let probe = Some((rgb, at));
+    if core.color_probe == probe {
+        return Vec::new();
+    }
+    core.color_probe = probe;
+    vec![crate::Effect::View]
+}
+
+/// Held-`S` readout (#43): hex, RGB and HSV of the picked colour (opacity ignored).
+pub fn color_hud_text(rgb: [u8; 3]) -> String {
+    let [r, g, b] = rgb;
+    let [h, s, v] = rgb_to_hsv(rgb);
+    format!("#{r:02X}{g:02X}{b:02X}  RGB {r}, {g}, {b}  HSV {h}°, {s}%, {v}%")
+}
+
+/// RGB to HSV, rounded to whole degrees and percent.
+fn rgb_to_hsv([r, g, b]: [u8; 3]) -> [u32; 3] {
+    let [r, g, b] = [r, g, b].map(|c| f64::from(c) / 255.);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d == 0. {
+        0.
+    } else if max == r {
+        60. * ((g - b) / d).rem_euclid(6.)
+    } else if max == g {
+        60. * ((b - r) / d + 2.)
+    } else {
+        60. * ((r - g) / d + 4.)
+    };
+    let s = if max == 0. { 0. } else { d / max };
+    [(h.round() as u32) % 360, (s * 100.).round() as u32, (max * 100.).round() as u32]
+}
+
+/// Held-`D` readout (#44): name, source pixels, on-board size, scale, rotation, flips, crop, and the
+/// source pixel under the pointer.
+pub fn image_info_text(item: &Node, source: Option<(f64, f64)>, pixel: Option<[u64; 2]>) -> String {
+    let mut lines = Vec::new();
+    if !item.name.is_empty() {
+        lines.push(item.name.clone());
+    }
+    if let Some((sw, sh)) = source {
+        let crop = item.crop.unwrap_or([0., 0., 1., 1.]);
+        let (cw, ch) = ((sw * crop[2]).round(), (sh * crop[3]).round());
+        lines.push(format!("{} × {} px", sw.round(), sh.round()));
+        if item.crop.is_some() {
+            lines.push(format!("Crop {cw} × {ch} px"));
+        }
+        if cw > 0. {
+            lines.push(format!("Scale {:.0} %", item.width / cw * 100.));
+        }
+    }
+    lines.push(format!("Size {:.0} × {:.0}", item.width, item.height));
+    if item.rotation.rem_euclid(360.) != 0. {
+        lines.push(format!("Rotation {:.1}°", item.rotation.rem_euclid(360.)));
+    }
+    match (item.flip_x, item.flip_y) {
+        (true, true) => lines.push("Flipped H + V".into()),
+        (true, false) => lines.push("Flipped H".into()),
+        (false, true) => lines.push("Flipped V".into()),
+        _ => {}
+    }
+    if item.opacity < 1. {
+        lines.push(format!("Opacity {:.0} %", item.opacity * 100.));
+    }
+    if let Some([x, y]) = pixel {
+        lines.push(format!("Pixel {x}, {y}"));
+    }
+    lines.join("\n")
 }

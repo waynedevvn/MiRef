@@ -74,6 +74,24 @@ impl Camera {
         }
     }
 
+    /// Camera after the canvas area changes from `old` to `new` (`[x, y, w, h]`) with
+    /// `scaleSceneOnResize`: zoom scales by the smaller side ratio and the world point at the
+    /// old centre stays at the new centre, so the scene keeps its proportion in the window (`#126`).
+    pub fn scaled_for_resize(self, old: [f64; 4], new: [f64; 4]) -> Camera {
+        if old[2] < 1. || old[3] < 1. || new[2] < 1. || new[3] < 1. { return self; }
+        let ratio = (new[2] / old[2]).min(new[3] / old[3]);
+        if !ratio.is_finite() || ratio <= 0. { return self; }
+        let world = self.to_world([old[0] + old[2] / 2., old[1] + old[3] / 2.]);
+        let zoom = (self.zoom * ratio).clamp(ZOOM_MIN, ZOOM_MAX);
+        let sx = if self.flip_x { -zoom } else { zoom };
+        Camera {
+            x: new[0] + new[2] / 2. - world[0] * sx,
+            y: new[1] + new[3] / 2. - world[1] * zoom,
+            zoom,
+            flip_x: self.flip_x,
+        }
+    }
+
     /// Center `extent` (`[x0, y0, x1, y1]`) inside `area` (`[x, y, w, h]` on screen) at zoom <= 2.
     pub fn fit(extent: [f64; 4], area: [f64; 4]) -> Camera {
         Self::fit_flipped(extent, area, false)

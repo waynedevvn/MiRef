@@ -353,7 +353,18 @@ pub struct PurGroupSpec {
 /// transform, preserving nesting, names and backgrounds without moving member world transforms.
 #[cfg(feature = "native")]
 pub fn write_v2_bytes(board: &PurBoard, groups: &[PurGroupSpec]) -> Result<Vec<u8>> {
-    let flat = write_v2::write(board)?;
+    write_v2_bytes_with_thumbnail(board, groups, None)
+}
+
+/// [`write_v2_bytes`] that also stores a JPEG/PNG `thumbnail` in `metadata.thumbnail` and in
+/// the container header, where Explorer/Finder-style previewers read it.
+#[cfg(feature = "native")]
+pub fn write_v2_bytes_with_thumbnail(
+    board: &PurBoard,
+    groups: &[PurGroupSpec],
+    thumbnail: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let flat = write_v2::write_with_thumbnail(board, thumbnail)?;
     if groups.is_empty() {
         return Ok(flat);
     }
@@ -492,13 +503,81 @@ pub fn read_bytes(data: &[u8]) -> Result<PurBoard> {
         bail!("file is too small to be a PureRef document");
     }
     if let Some(off) = v2::sqlite_offset(data) {
+        #[cfg(any(feature = "native", target_arch = "wasm32"))]
         return v2::read(data, off);
+        // A build without a SQLite backend (e.g. the Explorer thumbnail DLL) reads only the header.
+        #[cfg(not(any(feature = "native", target_arch = "wasm32")))]
+        {
+            let _ = off;
+            bail!("reading PureRef 2 scenes needs the native feature");
+        }
     }
     let (ver, _) = geom::qstring(data, 0).context("not a PureRef file (no version string)")?;
     if ver.starts_with("1.") {
         return v1::read(data);
     }
     bail!("unsupported PureRef layout (version string {ver:?})")
+}
+
+fn is_jpeg_or_png(b: &[u8]) -> bool {
+    b.starts_with(&[0xFF, 0xD8, 0xFF]) || b.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
+/// The preview thumbnail of a `.pur`: the JPEG/PNG in a 2.x container header, or the first PNG
+/// of a 1.x file. `None` when the file has none (empty header thumbnail, unknown layout).
+pub fn extract_thumbnail_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    thumbnail_in(data, true)
+}
+
+/// [`extract_thumbnail_bytes`] for a leading slice of the file (a shell previewer reads a bounded
+/// prefix instead of a whole multi-hundred-MB board). A 1.x file only yields a PNG that lies
+/// entirely inside the prefix.
+pub fn extract_thumbnail_from_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
+    thumbnail_in(prefix, false)
+}
+
+fn thumbnail_in(data: &[u8], whole: bool) -> Option<Vec<u8>> {
+    let v2_header = if whole {
+        v2::sqlite_offset(data).map(|off| data.len() - off)
+    } else {
+        let (ver, _) = geom::short_qstring(data, 0).ok()?;
+        // 2.0 carries no thumbnail QByteArray after the checksum.
+        (ver.starts_with("2.") && ver != "2.0").then_some(usize::MAX)
+    };
+    if let Some(header) = v2_header {
+        let (ver, p) = geom::short_qstring(data, 0).ok()?;
+        if ver == "2.0" {
+            return None;
+        }
+        let (_, app_end) = geom::short_qstring(data, p.checked_add(12)?).ok()?;
+        let (_, checksum_end) = geom::short_qstring(data, app_end).ok()?;
+        let n = geom::u32_at(data, checksum_end).ok()?;
+        if n == u32::MAX || n > MAX_THUMBNAIL_BYTES {
+            return None;
+        }
+        let n = n as usize;
+        let end = checksum_end.checked_add(4)?.checked_add(n)?;
+        // The header (everything moved behind the database) must hold the whole thumbnail.
+        if end > header {
+            return None;
+        }
+        let t = data.get(checksum_end + 4..end)?;
+        return (n > 0 && is_jpeg_or_png(t)).then(|| t.to_vec());
+    }
+    let sig = b"\x89PNG\r\n\x1a\n";
+    let at = data.windows(8).position(|w| w == sig)?;
+    let len = geom::png_len(data, at).ok()?;
+    let png = data.get(at..at.checked_add(len)?)?;
+    (png.len() <= MAX_THUMBNAIL_BYTES as usize).then(|| png.to_vec())
+}
+
+/// Largest preview thumbnail [`extract_thumbnail_bytes`] will copy out of a file.
+const MAX_THUMBNAIL_BYTES: u32 = 16 * 1024 * 1024;
+
+/// Serialize a board in the PureRef 1.x layout (PNG-only; an upright, non-grayscale PNG passes
+/// through byte for byte, anything else is re-encoded upright).
+pub fn write_v1_bytes(board: &PurBoard) -> Result<Vec<u8>> {
+    v1::write(board)
 }
 
 /// Write a PureRef 2.1 board, retaining rich text, note style and image flags.
@@ -915,6 +994,114 @@ mod tests {
         let b = read_bytes(&out).unwrap();
         assert_eq!(b.images.len(), 205);
         assert_eq!(b.texts.len(), 111);
+    }
+
+    fn empty_board() -> PurBoard {
+        PurBoard {
+            version: String::new(),
+            images: vec![],
+            texts: vec![],
+            groups: vec![],
+            drawings: vec![],
+            scene: Default::default(),
+            warnings: vec![],
+        }
+    }
+
+    #[test]
+    fn hostile_thumbnail_headers_return_none() {
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4];
+        let bytes = write_v2_bytes_with_thumbnail(&empty_board(), &[], Some(&jpeg)).unwrap();
+        let (_, p) = geom::qstring(&bytes, 0).unwrap();
+        let (_, a) = geom::qstring(&bytes, p + 12).unwrap();
+        let (_, c) = geom::qstring(&bytes, a).unwrap();
+        for bad in [u32::MAX, MAX_THUMBNAIL_BYTES + 1] {
+            let mut b = bytes.clone();
+            b[c..c + 4].copy_from_slice(&bad.to_be_bytes());
+            assert_eq!(extract_thumbnail_from_prefix(&b), None);
+            assert_eq!(extract_thumbnail_bytes(&b), None);
+        }
+        // A 2.0 prefix has no thumbnail array: never read SQLite bytes as a length.
+        let mut v20 = Vec::new();
+        geom::put_qstring(&mut v20, "2.0");
+        v20.extend_from_slice(&bytes[p..]);
+        assert_eq!(extract_thumbnail_from_prefix(&v20), None);
+        // Oversized version string.
+        let mut long = 1000u32.to_be_bytes().to_vec();
+        long.extend_from_slice(&[0; 1000]);
+        assert_eq!(extract_thumbnail_from_prefix(&long), None);
+    }
+
+    #[test]
+    fn thumbnail_lands_in_header_and_sqlite_and_none_writes_empty() {
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4, 5, 6, 7, 8];
+        // An empty board is tiny: the header must still fit inside the database.
+        let bytes = write_v2_bytes_with_thumbnail(&empty_board(), &[], Some(&jpeg)).unwrap();
+        assert_eq!(extract_thumbnail_bytes(&bytes).as_deref(), Some(&jpeg[..]));
+        assert_eq!(extract_thumbnail_from_prefix(&bytes[..300]).as_deref(), Some(&jpeg[..]));
+        let off = v2::sqlite_offset(&bytes).unwrap();
+        let tmp = write_v2::TempDb::new().unwrap();
+        fs::write(&tmp.0, v2::sqlite_bytes(&bytes, off)).unwrap();
+        let db = rusqlite::Connection::open(&tmp.0).unwrap();
+        let stored: Vec<u8> = db.query_row("SELECT thumbnail FROM metadata", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, jpeg);
+        assert!(read_bytes(&bytes).is_ok());
+
+        let none = write_v2_bytes(&empty_board(), &[]).unwrap();
+        assert_eq!(extract_thumbnail_bytes(&none), None);
+        let (_, p) = geom::qstring(&none, 0).unwrap();
+        let (_, a) = geom::qstring(&none, p + 12).unwrap();
+        let (_, c) = geom::qstring(&none, a).unwrap();
+        assert_eq!(geom::u32_at(&none, c).unwrap(), 0);
+    }
+
+    #[test]
+    fn thumbnail_survives_a_later_patch_and_v1_first_png_is_found() {
+        let png = {
+            let mut o = vec![];
+            image::RgbImage::new(2, 2)
+                .write_to(&mut std::io::Cursor::new(&mut o), image::ImageFormat::Png)
+                .unwrap();
+            o
+        };
+        let bytes = write_v2_bytes_with_thumbnail(&empty_board(), &[], Some(&png)).unwrap();
+        let value = read_lossless_bytes(bytes).unwrap();
+        let again = patch::write(&value.source, &value.source_board, &value.board).unwrap();
+        assert_eq!(extract_thumbnail_bytes(&again).as_deref(), Some(&png[..]));
+
+        let mut board = empty_board();
+        let mut im = |bytes: &[u8]| PurImage { bytes: bytes.to_vec(), ..board_image() };
+        board.images.push(im(&png));
+        let v1 = write_v1_bytes(&board).unwrap();
+        assert_eq!(extract_thumbnail_bytes(&v1).as_deref(), Some(&png[..]));
+    }
+
+    fn board_image() -> PurImage {
+        PurImage {
+            source_id: None,
+            bytes: vec![],
+            ext: "png".into(),
+            name: "t".into(),
+            x: 0.0,
+            y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation: 0.0,
+            crop: None,
+            z: 0.0,
+            grayscale: false,
+            placed: true,
+            source: String::new(),
+            origin: String::new(),
+            source_path: String::new(),
+            opacity: 1.0,
+            locked: false,
+            comment: None,
+            playback_state: 0,
+            playback_frame: 0,
+            playback_speed: 1.0,
+            smooth: true,
+        }
     }
 
     #[test]

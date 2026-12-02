@@ -107,6 +107,8 @@ pub struct Slideshow {
     pub paused: bool,
     /// Random order: every slide shows once per round before any repeats.
     pub shuffle: bool,
+    /// Random order (`slideshowOrder = random`): any slide but the one just shown, repeats allowed later.
+    pub random: bool,
     /// Timer choice is a custom length rather than a preset.
     pub custom: bool,
     /// Last custom timer length, in milliseconds.
@@ -152,6 +154,13 @@ impl Slideshow {
     }
     /// Next index: linear wrap, or the next unseen slide of the shuffled round.
     fn advance(&mut self) {
+        if self.random {
+            if self.ids.len() < 2 { return; }
+            let mut next = self.next_rand(self.ids.len() - 1);
+            if next >= self.index { next += 1; }
+            self.go(next);
+            return;
+        }
         if !self.shuffle {
             self.index = (self.index + 1) % self.ids.len();
             return;
@@ -161,7 +170,7 @@ impl Slideshow {
         if let Some(next) = self.bag.pop() { self.go(next); }
     }
     fn retreat(&mut self) {
-        if !self.shuffle {
+        if !self.shuffle && !self.random {
             self.index = (self.index + self.ids.len() - 1) % self.ids.len();
         } else if let Some(prev) = self.history.pop() {
             self.index = prev;
@@ -377,6 +386,25 @@ fn persist_slideshow(core: &mut Core) {
 }
 
 /// Pause a running timer, resume a paused one, or start the remembered one when off.
+/// How much slideshow chrome fades while idle: `always`, `controls` (default) or `all` (`slideshowFadeMode`, `#97`).
+pub fn slideshow_fade_mode(core: &Core) -> &'static str {
+    match core.settings.get("slideshowFadeMode") {
+        Some(Value::Text(t)) if t == "always" => "always",
+        Some(Value::Text(t)) if t == "all" => "all",
+        _ => "controls",
+    }
+}
+
+/// A manual camera move (zoom/pan) during a slideshow pauses timed playback (`#98`).
+pub fn pause_on_manual_nav(core: &mut Core) {
+    let now = core.device.now_ms();
+    if let Some(slide) = core.modes.slideshow.as_mut().filter(|s| s.playing) {
+        slide.elapsed_ms = now.saturating_sub(slide.last_ms);
+        slide.playing = false;
+        slide.paused = true;
+    }
+}
+
 pub(crate) fn toggle_timer(core: &mut Core) -> Vec<Effect> {
     let now = core.device.now_ms();
     let Some(slide) = core.modes.slideshow.as_mut() else { return Vec::new() };
@@ -398,10 +426,31 @@ pub(crate) fn toggle_timer(core: &mut Core) -> Vec<Effect> {
 /// Toggle shuffle: a fresh round starts from the current slide.
 pub(crate) fn toggle_shuffle(core: &mut Core) -> Vec<Effect> {
     let Some(slide) = core.modes.slideshow.as_mut() else { return Vec::new() };
-    slide.shuffle = !slide.shuffle;
+    if slide.random { slide.random = false; slide.shuffle = true; } else { slide.shuffle = !slide.shuffle; }
     slide.history.clear();
     slide.refill();
     persist_slideshow(core);
+    vec![Effect::View]
+}
+
+/// Cycle the slide order: ordered, shuffle, random (`slideshowOrder`, `#97`).
+pub(crate) fn cycle_order(core: &mut Core) -> Vec<Effect> {
+    let Some(slide) = core.modes.slideshow.as_mut() else { return Vec::new() };
+    let next = if slide.random { "ordered" } else if slide.shuffle { "random" } else { "shuffle" };
+    slide.shuffle = next == "shuffle";
+    slide.random = next == "random";
+    slide.history.clear();
+    slide.refill();
+    let _ = core.settings.set("slideshowOrder", Value::Text(next.into()));
+    persist_slideshow(core);
+    vec![Effect::View]
+}
+
+/// Cycle the idle fade: controls only, everything, always (`slideshowFadeMode`, `#97`).
+pub(crate) fn cycle_fade(core: &mut Core) -> Vec<Effect> {
+    let next = match slideshow_fade_mode(core) { "controls" => "all", "all" => "always", _ => "controls" };
+    let _ = core.settings.set("slideshowFadeMode", Value::Text(next.into()));
+    let _ = core.store.write("settings.json", core.settings.to_json().as_bytes());
     vec![Effect::View]
 }
 
@@ -555,7 +604,9 @@ pub(crate) fn run(core: &mut Core, action: Action) -> Vec<Effect> {
                 return effects;
             }
             let Some(board) = &core.board else { return Vec::new() };
-            let (ids, index) = slideshow_order(&board.items(), &core.selection);
+            let items = board.items();
+            let selection = crate::arrange::expand_groups(&items, &core.selection);
+            let (ids, index) = slideshow_order(&items, &selection);
             if ids.is_empty() {
                 return vec![
                     Effect::Notice(crate::i18n::tr("Add an image or GIF to start a slideshow.").into_owned()),
@@ -566,12 +617,15 @@ pub(crate) fn run(core: &mut Core, action: Action) -> Vec<Effect> {
             core.popover = None;
             core.dialog = None;
             let now = core.device.now_ms();
-            let shuffle = setting(core, "slideshowShuffle");
+            let order = core.settings.get("slideshowOrder").and_then(|v| if let Value::Text(t) = v { Some(t.clone()) } else { None })
+                .unwrap_or_default();
+            let random = order == "random";
+            let shuffle = !random && (order == "shuffle" || setting(core, "slideshowShuffle"));
             let saved = match core.settings.get("slideshowTimerMs") { Some(Value::Int(ms)) => (*ms).max(0) as u64, _ => 0 };
             let custom = saved > 0 && !TIMER_PRESETS.contains(&saved);
             let mut slide = Slideshow {
                 ids, index, playing: saved > 0, interval_ms: if saved > 0 { saved } else { TIMER_PRESETS[0] },
-                paused: false, shuffle, custom, custom_ms: if custom { saved } else { CUSTOM_DEFAULT_MS },
+                paused: false, shuffle, random, custom, custom_ms: if custom { saved } else { CUSTOM_DEFAULT_MS },
                 last_ms: now, elapsed_ms: 0, bag: Vec::new(), history: Vec::new(),
                 rng: now.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
                 prev_camera: core.camera,
@@ -617,6 +671,18 @@ pub(crate) fn fit(core: &mut Core, selection: bool) -> Vec<Effect> {
     let Some(extent) = camera::extent(&items) else { return Vec::new() };
     if core.viewport[2] <= 0. || core.viewport[3] <= 0. { return Vec::new(); }
     core.camera = Camera::fit_flipped(extent, core.viewport, core.camera.flip_x);
+    vec![Effect::View]
+}
+
+/// Viewport changed from `old` to the area now in `core.viewport`: with `scaleSceneOnResize` the
+/// camera zooms proportionally (`#126`). Call before `fit_slide`-style refits; no-op otherwise.
+pub fn scale_scene_on_resize(core: &mut Core, old: [f64; 4]) -> Vec<Effect> {
+    if !setting(core, "scaleSceneOnResize") || core.modes.slideshow.is_some() || camera_locked(core) {
+        return Vec::new();
+    }
+    let next = core.camera.scaled_for_resize(old, core.viewport);
+    if next == core.camera { return Vec::new(); }
+    core.camera = next;
     vec![Effect::View]
 }
 
@@ -679,6 +745,13 @@ pub(crate) fn key(core: &mut Core, chord: &Chord, editing: bool) -> Option<Vec<E
             "arrowright" | "right" | " " | "space" | "pagedown" | "arrowdown" => step(core, 1),
             "arrowleft" | "left" | "pageup" | "arrowup" | "backspace" => step(core, -1),
             "p" if !chord.cmd && !chord.ctrl && !chord.alt && !chord.shift => run(core, Action::SlideshowPlay),
+            "+" | "=" | "-" | "_" if !chord.cmd && !chord.ctrl && !chord.alt => {
+                pause_on_manual_nav(core);
+                let [vx, vy, vw, vh] = core.viewport;
+                let factor = if matches!(chord.key.as_str(), "-" | "_") { 1. / crate::camera::ZOOM_STEP } else { crate::camera::ZOOM_STEP };
+                core.camera = core.camera.zoom_at([vx + vw / 2., vy + vh / 2.], core.camera.zoom * factor);
+                vec![Effect::View]
+            }
             "home" | "end" => {
                 let last = core.modes.slideshow.as_ref().expect("active slideshow").ids.len().saturating_sub(1);
                 jump_to(core, if chord.key == "home" { 0 } else { last })
@@ -1106,6 +1179,101 @@ mod tests {
         let items = (0..n).map(|i| { let mut x = node(&format!("n{i}"), i as f64 * 100., 0.); x.kind = Kind::Image; x }).collect();
         core(items)
     }
+    fn set(c: &mut Core, key: &str, value: Value) {
+        let state = c.ui_state(false, false);
+        c.dispatch(Event::Set(key.into(), value), &state);
+    }
+
+    #[test]
+    fn random_order_never_repeats_immediately() {
+        let mut c = images(4);
+        set(&mut c, "slideshowOrder", Value::Text("random".into()));
+        key(&mut c, "alt+s");
+        assert!(c.modes.slideshow.as_ref().unwrap().random);
+        let mut at = shown(&c);
+        for _ in 0..60 { step(&mut c, 1); assert_ne!(shown(&c), at); at = shown(&c); }
+        let (now, next) = (shown(&c), { step(&mut c, 1); shown(&c) });
+        step(&mut c, -1);
+        assert_eq!(shown(&c), now, "going back replays history");
+        assert_ne!(now, next);
+    }
+
+    #[test]
+    fn slideshow_expands_selected_group_and_shuffle_order_setting() {
+        let mut c = images(4);
+        for id in ["n1", "n2"] {
+            let mut item = c.board.as_ref().unwrap().get(id).unwrap().clone();
+            item.parent_id = Some("n0".into());
+            c.commit_board(ref_editor::Command::Put { items: vec![item] });
+        }
+        set(&mut c, "slideshowOrder", Value::Text("shuffle".into()));
+        c.selection = vec!["n0".into()];
+        key(&mut c, "alt+s");
+        let slide = c.modes.slideshow.as_ref().unwrap();
+        assert_eq!(slide.ids, ["n0", "n1", "n2"], "the parent image and its children");
+        assert!(slide.shuffle && !slide.random);
+    }
+
+    #[test]
+    fn wheel_pauses_slideshow_and_order_and_fade_buttons_cycle() {
+        let mut c = images(4);
+        key(&mut c, "alt+s");
+        configure_slideshow(&mut c, true, 30_000);
+        let st = c.ui_state(false, false);
+        let zoom = c.camera.zoom;
+        let wheel = Wheel { at: [400., 300.], dx: 0., dy: -100., ctrl: false, shift: false, alt: false, lines: false, precise: false };
+        c.dispatch(Event::Wheel(wheel), &st);
+        assert!(c.modes.slideshow.as_ref().unwrap().paused, "wheel pauses timed playback");
+        assert!(c.camera.zoom != zoom);
+        // Order: ordered -> shuffle -> random -> ordered; the shuffle button stays selected for random.
+        for (order, shuffle, random) in [("shuffle", true, false), ("random", false, true), ("ordered", false, false)] {
+            crate::panels::slideshow::handle(&mut c, "slideshow:order", crate::ui::Value::Click);
+            let slide = c.modes.slideshow.as_ref().unwrap();
+            assert_eq!((slide.shuffle, slide.random), (shuffle, random), "{order}");
+            let tree = crate::panels::slideshow::build(&c).unwrap();
+            let crate::ui::Widget::IconButton { selected, .. } = tree.find("slideshow:shuffle").unwrap().widget else { panic!() };
+            assert_eq!(selected, shuffle || random);
+        }
+        crate::panels::slideshow::handle(&mut c, "slideshow:fade", crate::ui::Value::Click);
+        assert_eq!(slideshow_fade_mode(&c), "all");
+    }
+
+    #[test]
+    fn manual_zoom_pauses_playback_and_fade_mode_reads_setting() {
+        let mut c = images(3);
+        key(&mut c, "alt+s");
+        configure_slideshow(&mut c, true, 30_000);
+        let zoom = c.camera.zoom;
+        key(&mut c, "+");
+        assert!(c.modes.slideshow.as_ref().unwrap().paused && !c.modes.slideshow.as_ref().unwrap().playing);
+        assert!(c.camera.zoom > zoom);
+        assert_eq!(slideshow_fade_mode(&c), "controls");
+        set(&mut c, "slideshowFadeMode", Value::Text("all".into()));
+        assert_eq!(slideshow_fade_mode(&c), "all");
+    }
+
+    #[test]
+    fn set_grid_none_still_snaps_and_resize_scales_scene() {
+        let mut c = core(vec![node("a", 13., 29.)]);
+        let state = c.ui_state(false, false);
+        c.dispatch(Event::Run(Action::SetGrid(crate::action::GridMode::None)), &state);
+        assert_eq!(c.settings.get("grid"), Some(&Value::Text("none".into())));
+        set(&mut c, "snap", Value::Bool(true));
+        let mut nodes = vec![node("a", 13., 29.)];
+        snap_nodes(&c, &mut nodes, false, false);
+        assert_eq!((nodes[0].x, nodes[0].y), (24., 24.), "snap ignores grid=none");
+        // scaleSceneOnResize: half the width halves the zoom, centre stays put.
+        let old = c.viewport;
+        let centre = c.camera.to_world([old[0] + old[2] / 2., old[1] + old[3] / 2.]);
+        set(&mut c, "scaleSceneOnResize", Value::Bool(true));
+        c.viewport = [0., 0., old[2] / 2., old[3]];
+        let z = c.camera.zoom;
+        assert!(!scale_scene_on_resize(&mut c, old).is_empty());
+        assert!((c.camera.zoom - z / 2.).abs() < 1e-9);
+        let after = c.camera.to_world([c.viewport[2] / 2., c.viewport[3] / 2.]);
+        assert!((after[0] - centre[0]).abs() < 1e-6 && (after[1] - centre[1]).abs() < 1e-6);
+    }
+
     fn shown(c: &Core) -> usize { c.modes.slideshow.as_ref().unwrap().index }
 
     #[test]
@@ -1476,4 +1644,22 @@ mod tests {
         assert_eq!(slide_centre(true), (720., 450.), "desktop: centred in the full 1440x900 window");
         assert_ne!(slide_centre(false), (720., 450.), "web keeps the inset stage");
     }
+}
+
+// ---- v2 entry points (stubs from `v2-contracts`; docs/plans/2026-12-02-v2.md §2.1). The owning Wave 2/3 task fills them in. ----
+
+/// One borderless per-image overlay window (`#101`): the item and its screen rect in logical pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverlayItemWindow {
+    /// Item id on the board.
+    pub id: String,
+    /// `[x, y, width, height]` on screen, logical pixels.
+    pub rect: [f64; 4],
+    /// Content hash of the item's media blob.
+    pub asset: Option<String>,
+}
+
+/// `Event::GlobalShortcut`: a system-wide hotkey fired while MiRef may be in the background (`v2-platform-input-hid`).
+pub fn on_global_shortcut(_core: &mut Core, _action: Action) -> Vec<Effect> {
+    Vec::new()
 }

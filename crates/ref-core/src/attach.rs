@@ -175,4 +175,133 @@ mod tests {
         assert_eq!(remap_group(Some("abc-1"), &ids), None);
         assert_eq!(remap_group(None, &ids), None);
     }
+
+    #[test]
+    fn toggle_attach_note_attaches_to_top_image_under_note_and_detaches() {
+        let (mut core, _, _) = crate::library::tests::setup();
+        let mut img_low = image("img-low", 0., 0.);
+        img_low.z = 1.;
+        let mut img_top = image("img-top", 0., 0.);
+        img_top.z = 2.;
+        let mut note = crate::library::item("note", Kind::Note, 40., 20.);
+        note.width = 80.;
+        note.height = 40.;
+        note.z = 5.;
+        core.board = Some(Board::from_items("Attach", vec![img_low, img_top, note], 1).unwrap());
+        core.selection = vec!["note".into()];
+
+        let fx = toggle_attach_note(&mut core);
+        assert!(!fx.iter().any(|e| matches!(e, crate::Effect::Error(_))));
+        assert_eq!(core.board().unwrap().get("note").unwrap().parent_id.as_deref(), Some("img-top"));
+
+        // Toggling again detaches the note.
+        toggle_attach_note(&mut core);
+        assert_eq!(core.board().unwrap().get("note").unwrap().parent_id, None);
+    }
+}
+
+// ---- v2 entry points (stubs from `v2-contracts`; docs/plans/2026-12-02-v2.md §2.1). The owning Wave 2/3 task fills them in. ----
+
+fn bounds_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+}
+
+fn note_under_target<'a>(board: &'a Board, items: &[&'a Node], note: &Node) -> Option<&'a Node> {
+    let center = [note.x + note.width / 2., note.y + note.height / 2.];
+    let nb = crate::arrange::bounds(note);
+    let is_media = |n: &Node| matches!(n.kind, Kind::Image | Kind::Gif | Kind::Video);
+    let eligible = |cand: &&Node| {
+        cand.id != note.id
+            && !cand.hidden
+            && !cand.locked
+            && cand.kind != Kind::Page
+            && !crate::doc::is_item_descendant(board, &cand.id, &note.id)
+    };
+    items
+        .iter()
+        .copied()
+        .filter(eligible)
+        .filter(|c| crate::select::point_in_item(c, center))
+        .max_by(|a, b| is_media(a).cmp(&is_media(b)).then(a.z.total_cmp(&b.z)))
+        .or_else(|| {
+            items
+                .iter()
+                .copied()
+                .filter(eligible)
+                .filter(|c| bounds_overlap(nb, crate::arrange::bounds(c)))
+                .max_by(|a, b| is_media(a).cmp(&is_media(b)).then(a.z.total_cmp(&b.z)))
+        })
+}
+
+/// `ToggleAttachNote`: attach the selected note to the image under it (or selected anchor), or detach it.
+pub fn toggle_attach_note(core: &mut crate::Core) -> Vec<crate::Effect> {
+    if !core.caps.edit || crate::sync::read_only(core) {
+        return vec![crate::Effect::Error(
+            crate::i18n::tr("You can view this board but not edit it.").into_owned(),
+        )];
+    }
+    let Some(board) = core.board.as_ref() else { return Vec::new() };
+    let notes: Vec<Node> = core
+        .selection
+        .iter()
+        .filter_map(|id| board.get(id))
+        .filter(|n| !n.locked && matches!(n.kind, Kind::Note | Kind::Text))
+        .cloned()
+        .collect();
+    if notes.is_empty() {
+        return Vec::new();
+    }
+    let note_ids: std::collections::HashSet<&str> = notes.iter().map(|n| n.id.as_str()).collect();
+    let explicit_target = core
+        .selection
+        .iter()
+        .filter_map(|id| board.get(id))
+        .filter(|n| !note_ids.contains(n.id.as_str()) && n.kind != Kind::Page)
+        .max_by(|a, b| {
+            matches!(a.kind, Kind::Image | Kind::Gif | Kind::Video)
+                .cmp(&matches!(b.kind, Kind::Image | Kind::Gif | Kind::Video))
+                .then(a.z.total_cmp(&b.z))
+        })
+        .map(|n| n.id.clone());
+
+    let mut updated = Vec::new();
+    if let Some(target_id) = explicit_target {
+        let already_all = notes.iter().all(|n| n.parent_id.as_deref() == Some(target_id.as_str()));
+        for mut note in notes {
+            if already_all {
+                note.parent_id = None;
+                updated.push(note);
+            } else if !crate::doc::is_item_descendant(board, &target_id, &note.id) {
+                note.parent_id = Some(target_id.clone());
+                updated.push(note);
+            }
+        }
+    } else if notes.iter().any(|n| n.parent_id.is_some()) {
+        for mut note in notes {
+            if note.parent_id.take().is_some() {
+                updated.push(note);
+            }
+        }
+    } else {
+        let items = board.items();
+        for mut note in notes {
+            if let Some(target) = note_under_target(board, &items, &note) {
+                note.parent_id = Some(target.id.clone());
+                updated.push(note);
+            }
+        }
+    }
+    if updated.is_empty() {
+        return vec![
+            crate::Effect::Notice(
+                crate::i18n::tr("Place the note over an image or item to attach it.").into_owned(),
+            ),
+            crate::Effect::View,
+        ];
+    }
+    let mut effects = core.commit_board(Command::Put { items: updated });
+    if !effects.contains(&crate::Effect::View) {
+        effects.push(crate::Effect::View);
+    }
+    effects
 }

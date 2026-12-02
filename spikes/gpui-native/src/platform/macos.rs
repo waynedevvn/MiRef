@@ -217,6 +217,12 @@ fn unregister_window_key(key: usize, live_window: Option<Retained<NSWindow>>) {
     LOCKED_WINDOWS.with(|set| {
         set.borrow_mut().remove(&key);
     });
+    MAXIMIZE_OWN_SPACE.with(|set| {
+        set.borrow_mut().remove(&key);
+    });
+    SAVED_THEME_CORNERS.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
     LAST_RESTORED_BOUNDS.with(|cache| {
         cache.borrow_mut().remove(&key);
     });
@@ -310,6 +316,13 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static LOCKED_WINDOWS: std::cell::RefCell<std::collections::HashSet<usize>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
+    /// Windows configured to maximize in their own macOS Space (`maximizeOverTaskbar`, `#130`).
+    static MAXIMIZE_OWN_SPACE: std::cell::RefCell<std::collections::HashSet<usize>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+    /// Original `(cornerRadius, masksToBounds)` of each window's `NSThemeFrame` layer saved before
+    /// clearing rounding (`roundedWindowCorners = false`) so toggling `false -> true` restores it.
+    static SAVED_THEME_CORNERS: std::cell::RefCell<HashMap<usize, (f64, bool)>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
 fn remember_restored_bounds(
@@ -809,6 +822,150 @@ fn frame_fills(frame: [f64; 4], work: [f64; 4]) -> bool {
         && frame[1] + frame[3] >= work[1] + work[3] - TOL
 }
 
+/// Convert a live `NSView` (`content`) inside `ns_window` into global top-left logical coordinates
+/// via `bounds` → `convertRect:toView:nil` → `convertRectToScreen:`.
+///
+/// Using the content view's own frame honours `NSWindowStyleMaskFullSizeContentView` (transparent
+/// titlebar windows), whereas `-[NSWindow contentRectForFrameRect:]` ignores that style mask and
+/// shifts the origin down by the ~28 pt titlebar height.
+unsafe fn ns_view_screen_origin(
+    content: &AnyObject,
+    ns_window: &AnyObject,
+    primary_h: f64,
+) -> Option<[f64; 2]> {
+    let bounds: NSRect = unsafe { msg_send![content, bounds] };
+    let win_rect: NSRect =
+        unsafe { msg_send![content, convertRect: bounds, toView: std::ptr::null::<AnyObject>()] };
+    let screen_rect: NSRect = unsafe { msg_send![ns_window, convertRectToScreen: win_rect] };
+    let tl = appkit_frame_to_global_top_left(screen_rect, primary_h);
+    if tl.x.is_finite() && tl.y.is_finite() {
+        Some([f64::from(tl.x), f64::from(tl.y)])
+    } else {
+        None
+    }
+}
+
+/// Query the live content-view top-left origin in global top-left logical screen coordinates.
+/// Unlike [`query_window_bounds`], this reflects the live on-screen frame even while maximized or
+/// in native macOS fullscreen.
+pub fn content_screen_origin(window: &Window) -> Option<[f64; 2]> {
+    let content = ns_view_from_window(window)?;
+    let ns_window = content.window()?;
+    let primary_h = primary_screen_height()?;
+    // SAFETY: main thread, live AppKit `NSView` and `NSWindow`.
+    unsafe { ns_view_screen_origin(&content, &ns_window, primary_h) }
+}
+
+/// Whether macOS `set_rounded_corners` should clear `NSThemeFrame`'s layer corner radius.
+/// When `rounded == true` or in native fullscreen, `content_layer` and `CAMetalLayer` stay
+/// unmasked (`cornerRadius = 0.0`, `masksToBounds = NO`) so AppKit's native `NSThemeFrame`
+/// provides system continuous corners in windowed mode and un-rounded edges in fullscreen.
+pub(crate) const fn macos_clear_theme_frame_rounding(rounded: bool, is_fullscreen: bool) -> bool {
+    !rounded && !is_fullscreen
+}
+
+/// Toggle rounded corners on macOS (`#119`) without changing `styleMask` or disturbing traffic lights.
+/// Never applies a circular clip to `content_layer` or `CAMetalLayer`, preserving AppKit's native
+/// continuous window corners in windowed mode and unclipped corners in native fullscreen.
+pub fn set_rounded_corners(window: &Window, rounded: bool) {
+    let Some(content) = ns_view_from_window(window) else { return };
+    let Some(ns_window) = content.window() else { return };
+    let key = Retained::as_ptr(&ns_window) as usize;
+    let style_mask: usize = unsafe { msg_send![&*ns_window, styleMask] };
+    let is_fullscreen = window.is_fullscreen() || (style_mask & NS_WINDOW_STYLE_MASK_FULL_SCREEN) != 0;
+    let clear_theme = macos_clear_theme_frame_rounding(rounded, is_fullscreen);
+    // SAFETY: main thread, live AppKit views & CALayers.
+    unsafe {
+        if let Some(theme_frame) = content.superview() {
+            let layer: *mut AnyObject = msg_send![&*theme_frame, layer];
+            if !layer.is_null() {
+                if clear_theme {
+                    SAVED_THEME_CORNERS.with(|map| {
+                        map.borrow_mut().entry(key).or_insert_with(|| {
+                            let radius: f64 = msg_send![layer, cornerRadius];
+                            let masks: Bool = msg_send![layer, masksToBounds];
+                            (radius, masks.as_bool())
+                        });
+                    });
+                    let _: () = msg_send![layer, setCornerRadius: 0.0f64];
+                    let _: () = msg_send![layer, setMasksToBounds: Bool::NO];
+                } else if rounded && !is_fullscreen {
+                    let saved = SAVED_THEME_CORNERS.with(|map| map.borrow_mut().remove(&key));
+                    if let Some((radius, masks)) = saved {
+                        let _: () = msg_send![layer, setCornerRadius: radius];
+                        let _: () = msg_send![layer, setMasksToBounds: Bool::new(masks)];
+                    }
+                }
+            }
+        }
+        // Always leave content_layer and CAMetalLayer unmasked so fullscreen is never clipped
+        // and native NSThemeFrame continuous rounding works cleanly in windowed mode.
+        let content_layer: *mut AnyObject = msg_send![&*content, layer];
+        if !content_layer.is_null() {
+            let _: () = msg_send![content_layer, setCornerRadius: 0.0f64];
+            let _: () = msg_send![content_layer, setMasksToBounds: Bool::NO];
+        }
+        LAYERS.with(|l| {
+            if let Some(entry) = l.borrow().get(&key) {
+                let _: () = msg_send![&*entry.layer, setCornerRadius: 0.0f64];
+                let _: () = msg_send![&*entry.layer, setMasksToBounds: Bool::NO];
+            }
+        });
+        let _: () = msg_send![&*ns_window, invalidateShadow];
+    }
+}
+
+/// Configure whether maximizing `window` opens in its own macOS Space (`#130`).
+pub fn set_maximize_over_taskbar(window: &Window, own_space: bool) {
+    let Some(ns_window) = ns_window_from_window(window) else { return };
+    let key = Retained::as_ptr(&ns_window) as usize;
+    MAXIMIZE_OWN_SPACE.with(|set| {
+        let mut set = set.borrow_mut();
+        if own_space {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+    });
+    if own_space {
+        const FULL_SCREEN_PRIMARY: usize = 1 << 7;
+        const FULL_SCREEN_AUXILIARY: usize = 1 << 8;
+        const FULL_SCREEN_NONE: usize = 1 << 9;
+        // SAFETY: main thread, live NSWindow.
+        unsafe {
+            let cur: usize = msg_send![&*ns_window, collectionBehavior];
+            let next = (cur & !(FULL_SCREEN_AUXILIARY | FULL_SCREEN_NONE)) | FULL_SCREEN_PRIMARY;
+            if next != cur {
+                let _: () = msg_send![&*ns_window, setCollectionBehavior: next];
+            }
+        }
+    }
+}
+
+/// Store the logical resize border width (`#133`); macOS AppKit handles native window edge hit-testing.
+pub fn set_resize_border_width(_window: &Window, _width_px: u32) {}
+
+/// Activate MiRef and bring `window` to key focus (`focusOnDrop`, `#128`).
+pub fn focus_window(window: &Window) {
+    let Some(ns_window) = ns_window_from_window(window) else { return };
+    ns_window.makeKeyAndOrderFront(None);
+    // SAFETY: main thread, shared NSApplication.
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        if !app.is_null() {
+            let _: () = msg_send![app, activateIgnoringOtherApps: Bool::YES];
+        }
+    }
+}
+
+pub fn take_platform_notice() -> Option<String> {
+    None
+}
+
+pub fn sync_pur_assoc(_file_assoc: bool, _thumbnails: bool) -> Result<(), String> {
+    Ok(())
+}
+
 /// Lock or unlock native macOS window movement and edge resizing.
 pub fn set_window_locked(window: &Window, locked: bool) {
     let Some(ns_window) = ns_window_from_window(window) else { return };
@@ -835,7 +992,8 @@ pub fn set_window_locked(window: &Window, locked: bool) {
     }
 }
 
-/// Toggle macOS window maximize (`zoom:`), temporarily re-enabling resizable style if locked.
+/// Toggle macOS window maximize (`zoom:` in current Space, or native fullscreen Space when
+/// `maximizeOverTaskbar` / own Space is enabled, `#130`), temporarily re-enabling resizable style if locked.
 pub fn toggle_maximize_window(window: &Window, cx: &mut gpui_kit::App) {
     if window.is_fullscreen() {
         window.toggle_fullscreen();
@@ -846,6 +1004,11 @@ pub fn toggle_maximize_window(window: &Window, cx: &mut gpui_kit::App) {
         return;
     };
     let key = Retained::as_ptr(&ns_window) as usize;
+    let own_space = MAXIMIZE_OWN_SPACE.with(|set| set.borrow().contains(&key));
+    if own_space {
+        window.toggle_fullscreen();
+        return;
+    }
     let locked = LOCKED_WINDOWS.with(|set| set.borrow().contains(&key));
     if !locked {
         window.zoom_window();
@@ -1657,6 +1820,41 @@ pub fn write_clipboard_image(
     }
 }
 
+/// Put staged file paths on the general pasteboard as `NSURL` file objects plus legacy
+/// `NSFilenamesPboardType` so both modern and legacy macOS apps accept file drops/pastes (`#113`).
+pub fn write_clipboard_file_paths(paths: &[PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("No file paths to copy".into());
+    }
+    let urls: Vec<Retained<NSURL>> = paths.iter().filter_map(NSURL::from_file_path).collect();
+    if urls.is_empty() {
+        return Err("Could not build file URLs for clipboard".into());
+    }
+    let path_strings: Vec<Retained<NSString>> = paths
+        .iter()
+        .map(|p| NSString::from_str(&p.to_string_lossy()))
+        .collect();
+    // SAFETY: AppKit NSPasteboard writes run on the main thread (or with thread-safe Foundation objects).
+    unsafe {
+        let pasteboard: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+        if pasteboard.is_null() {
+            return Err("System pasteboard is unavailable".into());
+        }
+        let _: isize = msg_send![pasteboard, clearContents];
+        let url_array = NSArray::from_retained_slice(&urls);
+        let ok: Bool = msg_send![pasteboard, writeObjects: &*url_array];
+        let filenames_type = NSString::from_str("NSFilenamesPboardType");
+        let type_arr = NSArray::from_retained_slice(&[filenames_type.clone()]);
+        let _: isize = msg_send![pasteboard, addTypes: &*type_arr, owner: std::ptr::null::<AnyObject>()];
+        let str_array = NSArray::from_retained_slice(&path_strings);
+        let plist_ok: Bool = msg_send![pasteboard, setPropertyList: &*str_array, forType: &*filenames_type];
+        if !ok.as_bool() && !plist_ok.as_bool() {
+            return Err("Could not write file paths to macOS pasteboard".into());
+        }
+    }
+    Ok(())
+}
+
 /// The general pasteboard's change count: it moves whenever any app writes the clipboard.
 pub fn clipboard_change_count() -> u64 {
     unsafe {
@@ -1762,6 +1960,126 @@ pub fn native_compat_png(bytes: &[u8], side: u32) -> Option<Vec<u8>> {
 
 const SCREEN_RECORDING_NOTICE: &str =
     ref_core::i18n::tr_key("Allow MiRef in System Settings → Privacy & Security → Screen Recording, then try again.");
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    static kCGColorSpaceSRGB: *const std::ffi::c_void;
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGWindowListCreateImage(
+        screen_bounds: NSRect,
+        list_option: u32,
+        window_id: u32,
+        image_option: u32,
+    ) -> *const std::ffi::c_void;
+    fn CGColorSpaceCreateWithName(name: *const std::ffi::c_void) -> *const std::ffi::c_void;
+    fn CGColorSpaceCreateDeviceRGB() -> *const std::ffi::c_void;
+    fn CGBitmapContextCreate(
+        data: *mut std::ffi::c_void,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: *const std::ffi::c_void,
+        bitmap_info: u32,
+    ) -> *const std::ffi::c_void;
+    fn CGContextDrawImage(
+        context: *const std::ffi::c_void,
+        rect: NSRect,
+        image: *const std::ffi::c_void,
+    );
+}
+
+/// Sample one 1×1 screen pixel at window-local logical coordinates relative to `window` (`#43`).
+/// Converts through the live content-view screen origin and aligns to the display's Retina scale.
+pub fn sample_screen_pixel_for_window(window: &Window, local_logical: [f64; 2]) -> super::ScreenPixelSample {
+    let Some(origin) = content_screen_origin(window) else {
+        return super::ScreenPixelSample::Unavailable;
+    };
+    let Some(global_logical) = super::window_local_to_screen_point(origin, local_logical, 1.0) else {
+        return super::ScreenPixelSample::Unavailable;
+    };
+    let scale = f64::from(window.scale_factor()).max(1.0);
+    sample_screen_pixel_scaled(global_logical, scale)
+}
+
+/// Sample one 1×1 screen pixel at global top-left logical coordinates (`#43`).
+/// Checks `CGPreflightScreenCaptureAccess()` first so denied permission falls back non-blockingly
+/// with a notice instead of hanging or spamming prompts.
+pub fn sample_screen_pixel(global_logical: [f64; 2]) -> super::ScreenPixelSample {
+    sample_screen_pixel_scaled(global_logical, 1.0)
+}
+
+fn sample_screen_pixel_scaled(global_logical: [f64; 2], scale: f64) -> super::ScreenPixelSample {
+    const CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+    const CG_NULL_WINDOW_ID: u32 = 0;
+    const CG_WINDOW_IMAGE_BEST_RESOLUTION: u32 = 0;
+    const CG_WINDOW_IMAGE_NOMINAL_RESOLUTION: u32 = 1 << 4;
+    const CG_IMAGE_ALPHA_NONE_SKIP_LAST: u32 = 5;
+    const CG_BITMAP_BYTE_ORDER_32_BIG: u32 = 2 << 12;
+
+    if !unsafe { CGPreflightScreenCaptureAccess() } {
+        return super::ScreenPixelSample::PermissionDenied(
+            ref_core::i18n::tr(SCREEN_RECORDING_NOTICE).into_owned(),
+        );
+    }
+    let ([sx, sy], step) = super::align_logical_sample_rect(global_logical, scale);
+    let image_option = if scale > 1.0 {
+        CG_WINDOW_IMAGE_BEST_RESOLUTION
+    } else {
+        CG_WINDOW_IMAGE_NOMINAL_RESOLUTION
+    };
+    let rect = NSRect {
+        origin: NSPoint { x: sx, y: sy },
+        size: NSSize { width: step, height: step },
+    };
+    let Some(image) = Cf::new(unsafe {
+        CGWindowListCreateImage(
+            rect,
+            CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY,
+            CG_NULL_WINDOW_ID,
+            image_option,
+        )
+    }) else {
+        return super::ScreenPixelSample::Unavailable;
+    };
+    let space = Cf::new(unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) })
+        .or_else(|| Cf::new(unsafe { CGColorSpaceCreateDeviceRGB() }));
+    let Some(space) = space else {
+        return super::ScreenPixelSample::Unavailable;
+    };
+    let mut rgba = [0u8; 4];
+    let Some(ctx) = Cf::new(unsafe {
+        CGBitmapContextCreate(
+            rgba.as_mut_ptr().cast(),
+            1,
+            1,
+            8,
+            4,
+            space.0,
+            CG_IMAGE_ALPHA_NONE_SKIP_LAST | CG_BITMAP_BYTE_ORDER_32_BIG,
+        )
+    }) else {
+        return super::ScreenPixelSample::Unavailable;
+    };
+    let dst = NSRect {
+        origin: NSPoint { x: 0.0, y: 0.0 },
+        size: NSSize { width: 1.0, height: 1.0 },
+    };
+    // SAFETY: `ctx` writes into our 4-byte stack buffer `rgba` which outlives `ctx`.
+    unsafe { CGContextDrawImage(ctx.0, dst, image.0) };
+    drop(ctx);
+    super::ScreenPixelSample::Color([rgba[0], rgba[1], rgba[2], 255])
+}
+
+/// Hide the host window while per-image overlay child windows are active (`#101`).
+pub fn hide_for_overlay(window: &Window) -> bool {
+    hide_for_capture(window)
+}
+
+/// Restore the host window when per-image overlay exits (`#101`).
+pub fn restore_from_overlay(window: &Window, was_hidden: bool) {
+    restore_after_capture(window, was_hidden);
+}
 
 /// Hide the host window before interactive capture unless it is in native fullscreen.
 pub fn hide_for_capture(window: &Window) -> bool {
@@ -2751,6 +3069,97 @@ mod tests {
             // Different in-process GPUIPanel -> Window B -> internal!
             source_slot.write(Retained::as_ptr(&proxy_panel_a).cast_mut());
             assert!(gpui_macos_is_internal_drag(win_b_ptr, info_ptr));
+        }
+    }
+
+    #[test]
+    fn macos_rounded_corners_never_clips_fullscreen_or_overrides_native_rounding() {
+        assert!(!macos_clear_theme_frame_rounding(true, false), "windowed rounded=true leaves NSThemeFrame native");
+        assert!(!macos_clear_theme_frame_rounding(true, true), "fullscreen rounded=true must not mask");
+        assert!(!macos_clear_theme_frame_rounding(false, true), "fullscreen rounded=false must not touch theme frame");
+        assert!(macos_clear_theme_frame_rounding(false, false), "windowed rounded=false clears theme frame rounding");
+    }
+
+    #[test]
+    fn macos_content_screen_origin_uses_content_view_not_titlebar_inset() {
+        use objc2::runtime::{AnyClass, ClassBuilder, Sel};
+        use objc2::sel;
+
+        extern "C" fn mock_bounds(this: &AnyObject, _cmd: Sel) -> NSRect {
+            unsafe { *this.class().instance_variable(c"mirefBounds").unwrap().load_ptr::<NSRect>(this) }
+        }
+        extern "C" fn mock_convert_to_view(
+            this: &AnyObject,
+            _cmd: Sel,
+            rect: NSRect,
+            to_view: *const AnyObject,
+        ) -> NSRect {
+            assert!(to_view.is_null(), "expected toView:nil for window base coordinates");
+            let offset = unsafe {
+                *this.class().instance_variable(c"mirefWinOffset").unwrap().load_ptr::<NSPoint>(this)
+            };
+            NSRect::new(
+                NSPoint::new(rect.origin.x + offset.x, rect.origin.y + offset.y),
+                rect.size,
+            )
+        }
+        extern "C" fn mock_convert_to_screen(this: &AnyObject, _cmd: Sel, rect: NSRect) -> NSRect {
+            let origin = unsafe {
+                *this.class().instance_variable(c"mirefWinOrigin").unwrap().load_ptr::<NSPoint>(this)
+            };
+            NSRect::new(
+                NSPoint::new(rect.origin.x + origin.x, rect.origin.y + origin.y),
+                rect.size,
+            )
+        }
+
+        unsafe {
+            let view_cls = AnyClass::get(c"MiRefTestContentView").unwrap_or_else(|| {
+                let mut b = ClassBuilder::new(c"MiRefTestContentView", class!(NSObject)).unwrap();
+                b.add_ivar::<NSRect>(c"mirefBounds");
+                b.add_ivar::<NSPoint>(c"mirefWinOffset");
+                b.add_method(sel!(bounds), mock_bounds as extern "C" fn(_, Sel) -> NSRect);
+                b.add_method(
+                    sel!(convertRect:toView:),
+                    mock_convert_to_view as extern "C" fn(_, Sel, NSRect, *const AnyObject) -> NSRect,
+                );
+                b.register()
+            });
+            let win_cls = AnyClass::get(c"MiRefTestScreenWindow").unwrap_or_else(|| {
+                let mut b = ClassBuilder::new(c"MiRefTestScreenWindow", class!(NSObject)).unwrap();
+                b.add_ivar::<NSPoint>(c"mirefWinOrigin");
+                b.add_method(
+                    sel!(convertRectToScreen:),
+                    mock_convert_to_screen as extern "C" fn(_, Sel, NSRect) -> NSRect,
+                );
+                b.register()
+            });
+
+            let view: Retained<AnyObject> = msg_send![view_cls, new];
+            let win: Retained<AnyObject> = msg_send![win_cls, new];
+            let bounds_slot = view.class().instance_variable(c"mirefBounds").unwrap().load_ptr::<NSRect>(&view);
+            let offset_slot = view.class().instance_variable(c"mirefWinOffset").unwrap().load_ptr::<NSPoint>(&view);
+            let origin_slot = win.class().instance_variable(c"mirefWinOrigin").unwrap().load_ptr::<NSPoint>(&win);
+
+            let primary_h = 900.0;
+            // Window at AppKit (100, 200) size 800x600 => top edge is y=800 => global top-left y=100.
+            origin_slot.write(NSPoint::new(100.0, 200.0));
+            offset_slot.write(NSPoint::new(0.0, 0.0));
+
+            // 1. FullSizeContentView window: content view spans the full 600 pt height (including the
+            // 28 pt transparent titlebar), so origin must be [100, 100], NOT [100, 128].
+            bounds_slot.write(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 600.0)));
+            assert_eq!(ns_view_screen_origin(&view, &win, primary_h), Some([100.0, 100.0]));
+
+            // 2. Non-FullSizeContentView titled window: content view is 572 pt tall => origin [100, 128].
+            bounds_slot.write(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 572.0)));
+            assert_eq!(ns_view_screen_origin(&view, &win, primary_h), Some([100.0, 128.0]));
+
+            // 3. Inset subview: convertRect:toView:nil offset (10, 20) reflects directly in screen origin.
+            bounds_slot.write(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(780.0, 550.0)));
+            offset_slot.write(NSPoint::new(10.0, 20.0));
+            // Screen rect: x = 110, y_bottom = 220, h = 550 => top = 770 => global y = 900 - 770 = 130.
+            assert_eq!(ns_view_screen_origin(&view, &win, primary_h), Some([110.0, 130.0]));
         }
     }
 }

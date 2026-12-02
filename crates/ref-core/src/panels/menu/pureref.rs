@@ -133,6 +133,7 @@ pub(super) fn dropdown_rows(core: &Core, state: &action::State, cat: &str, activ
             take(&p, "menu:edit:cut"),
             take(&p, "menu:edit:copy"),
             command(core, "menu:edit:copy-image", "Copy as image", Action::CopyAsImage, false, !action::enabled(Action::CopyAsImage, state)),
+            command(core, "menu:edit:copy-file", "Copy as file", Action::CopyAsFile, false, !action::enabled(Action::CopyAsFile, state)),
             take(&p, "menu:edit:paste"),
             take(&p, "menu:edit:duplicate"),
             sep(2),
@@ -251,6 +252,9 @@ pub(super) fn submenu_rows(core: &Core, state: &action::State, cat: &str, sub: &
             take(&p, "menu:obj:lock"),
             take(&p, "menu:obj:group"),
             take(&p, "menu:obj:ungroup"),
+            command(core, "menu:obj:parent", "Parent", Action::ParentItems, false, !action::enabled(Action::ParentItems, state)),
+            take(&p, "menu:obj:group-lock"),
+            take(&p, "menu:obj:rename"),
             sep(1),
             named(&p, "menu:img:crop", "Crop image"),
             named(&p, "menu:obj:comments", "Comment"),
@@ -377,7 +381,7 @@ pub(crate) fn ctx_rows(core: &Core, state: &action::State, group: &str, sub: Opt
     let rows = match group {
         "copy" => {
             let rows = dropdown_rows(core, state, "edit", None);
-            ["menu:edit:cut", "menu:edit:copy", "menu:edit:copy-image"]
+            ["menu:edit:cut", "menu:edit:copy", "menu:edit:copy-image", "menu:edit:copy-file"]
                 .iter()
                 .filter_map(|id| rows.iter().find(|n| n.id == *id).cloned())
                 .collect()

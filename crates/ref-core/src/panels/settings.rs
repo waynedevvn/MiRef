@@ -11,13 +11,33 @@ use std::borrow::Cow;
 /// Visible label for the custom accent colour picker trigger in Settings > Canvas.
 pub const ACCENT_CUSTOM_LABEL: &str = tr_key("Custom");
 
-const SECTIONS: [(&str, &str, &str); 5] = [
-    ("canvas", "Canvas", "sliders.svg"),
-    ("navigation", "Navigation", "tool-select.svg"),
-    ("drawing", "Drawing & text", "tool-draw.svg"),
-    ("profile", "Profile", "profile.svg"),
-    ("advanced", "Advanced", "settings.svg"),
+/// Draft key marking the open "Restore all defaults" confirmation.
+const RESTORE_KEY: &str = ":restore-confirm";
+
+/// PureRef's seven Settings pages: (id, title, icon), in sidebar order. `settings::PAGES` holds the titles.
+const SECTIONS: [(&str, &str, &str); 7] = [
+    ("performance", "Performance", "sliders.svg"),
+    ("appearance", "Appearance", "tool-select.svg"),
+    ("saving", "Saving", "settings.svg"),
+    ("window", "Window", "settings.svg"),
+    ("images", "Images", "tool-draw.svg"),
+    ("shortcuts", "Shortcuts", "settings.svg"),
+    ("system", "System", "profile.svg"),
 ];
+
+/// Page shown when none was chosen yet.
+const DEFAULT_PAGE: &str = "appearance";
+
+/// Map a stored or requested page id (including the pre-v2 tab ids) to one of the seven pages.
+fn canonical_page(id: &str) -> &'static str {
+    match id {
+        "canvas" => "appearance",
+        "navigation" => "shortcuts",
+        "drawing" => "images",
+        "profile" | "advanced" => "system",
+        other => SECTIONS.iter().find(|(key, _, _)| *key == other).map_or(DEFAULT_PAGE, |(key, _, _)| key),
+    }
+}
 
 /// Whether a settings row places its control on its own line below the label and description
 /// because the control (multiple buttons or a wide select) would squeeze the label column below 240 px.
@@ -315,27 +335,48 @@ fn setting_node(core: &Core, spec: &settings::Spec) -> Node {
 }
 
 fn setting_visible(core: &Core, key: &str) -> bool {
+    let caps = &core.caps;
     match key {
-        "showComments" => core.caps.comments,
+        // Stored by their own editors (Shortcuts dialog, colour roles), never as a plain row.
+        "mouseBindings" | "globalShortcuts" | "themeOverrides" => false,
+        "showComments" => caps.comments,
         "pinToolbars" => core.canvas_first(),
-        "libraryFolder" => core.caps.library,
-        "syncConnection" | "syncRelayUrl" => core.caps.lan,
-        "keepDefault" => core.caps.share_manage
-            && crate::keep::keeper_available(core),
-        "notifyUpdates" | "notifyNews" => core.caps.updates,
+        "libraryFolder" => caps.library,
+        "syncConnection" | "syncRelayUrl" => caps.lan,
+        "keepDefault" => caps.share_manage && crate::keep::keeper_available(core),
+        "notifyUpdates" | "notifyNews" | "includeBetaUpdates" => caps.updates,
+        // Desktop file, cache and window-chrome settings.
+        "performanceMode" | "cpuAllocationPct" | "tempFolder" | "generateSceneThumbnails" | "useScreenColorProfile"
+        | "periodicSave" | "periodicSaveMinutes" | "unsavedSceneBehavior" | "autoOpenLastScene" | "recentFilesCount"
+        | "showRecentOnStart" | "doubleClickEmptyToOpen" | "associatePurFiles" | "explorerPurThumbnails" => caps.library,
+        "titleBarVisibility" | "windowBorder" | "roundedWindowCorners" | "defaultWindowMode" | "focusOnDrop"
+        | "lockWindowMaximized" | "maximizeOverTaskbar" | "doubleClickTitleMaximize" | "disableClickThroughOnActivate"
+        | "resizeBorderWidth" | "moveWindowThreshold" | "openFilesIn" | "trackpadGestures" | "overlayPerImageWindow" => {
+            caps.windows
+        }
+        // Canvas editing defaults.
+        "alignmentPadding" | "gizmoEnabled" | "gizmoHandleSize" | "gizmoFadeInactive" | "imageBorders"
+        | "bringSelectedToFront" | "selectNewImages" | "packNewImages" | "packNewBy" | "autoParentPastedNotes"
+        | "dragIntoGroups" | "dragOutOfGroups" | "groupsLockedByDefault" | "penColor" | "penWidth" | "selectAllOnEdit" => {
+            caps.edit
+        }
         _ => true,
     }
 }
 
-fn section_group(core: &Core, id: &str, title: &str, subtitle: Cow<'static, str>, footer_hint: Option<Cow<'static, str>>) -> Node {
+fn section_group(core: &Core, id: &str, title: &str, subtitle: Cow<'static, str>, footer_hint: Option<Cow<'static, str>>) -> Option<Node> {
     let mut children = vec![Node::leaf(
         format!("settings:desc:{id}"),
         Widget::Text { text: subtitle.into_owned(), tone: Tone::Muted },
     )];
+    let before = children.len();
     for spec in settings::specs() {
         if spec.group == title && setting_visible(core, spec.key) {
             children.push(setting_node(core, spec));
         }
+    }
+    if children.len() == before {
+        return None;
     }
     if let Some(hint) = footer_hint {
         children.push(Node::leaf(
@@ -343,7 +384,7 @@ fn section_group(core: &Core, id: &str, title: &str, subtitle: Cow<'static, str>
             Widget::Text { text: hint.into_owned(), tone: Tone::Muted },
         ));
     }
-    Node::with(format!("group:{title}"), Widget::Group { title: tr_str(title).into_owned() }, children)
+    Some(Node::with(format!("group:{title}"), Widget::Group { title: tr_str(title).into_owned() }, children))
 }
 
 fn maintenance_group(core: &Core) -> Node {
@@ -406,10 +447,242 @@ fn maintenance_group(core: &Core) -> Node {
     Node::with("group:Maintenance", Widget::Group { title: tr("Maintenance").into_owned() }, rows)
 }
 
+/// Whether a settings page has anything to show for the current capabilities.
+fn page_has_content(core: &Core, page: &str, title: &str) -> bool {
+    let has = |group: &str| settings::specs().iter().any(|s| s.group == group && setting_visible(core, s.key));
+    match page {
+        "appearance" | "shortcuts" | "system" => true,
+        "images" => has(title) || has("Drawing & text"),
+        _ => has(title),
+    }
+}
+
+fn button(id: &str, label: &str, kind: ButtonKind, disabled: bool) -> Node {
+    Node::leaf(id, Widget::ActionButton { label: label.to_owned(), icon: None, shortcut: None, kind, disabled })
+}
+
+fn text_row(id: &str, text: String, tone: Tone) -> Node {
+    Node::leaf(id, Widget::Text { text, tone })
+}
+
+/// Shortcuts page extras: where the key, mouse and global bindings are edited.
+fn shortcuts_group(core: &Core) -> Node {
+    let mut rows = vec![text_row(
+        "settings:shortcuts:desc",
+        tr("Edit keyboard, mouse and global shortcuts in the Keyboard shortcuts dialog.").into_owned(),
+        Tone::Muted,
+    )];
+    if core.caps.help_dialogs {
+        rows.push(button("settings:open-shortcuts", &tr("Keyboard shortcuts…"), ButtonKind::Surface, false));
+    }
+    Node::with("group:Shortcuts", Widget::Group { title: tr("Shortcuts").into_owned() }, rows)
+}
+
+/// Application colour roles of the active preset (`#121`, `#122`): one colour picker per role.
+fn roles_group(core: &Core) -> Node {
+    let preset = theme::current_preset(core);
+    let roles = theme::roles_for(core, preset);
+    let overridden = theme::role_overrides(core, preset);
+    let mut rows = vec![text_row(
+        "settings:roles:desc",
+        trf("Colours of the {preset} preset.", &[("preset", &tr_str(preset.label()))]),
+        Tone::Muted,
+    )];
+    for (role, hex) in roles.iter() {
+        rows.push(Node::leaf(
+            format!("settings:role:{role}"),
+            Widget::Colors {
+                label: tr_str(theme::role_label(role)).into_owned(),
+                swatches: palette(),
+                value: hex.to_owned(),
+                clearable: false,
+                hex_input: true,
+                spectrum: None,
+                error: core.setting_errors.get(&format!("role:{role}")).cloned().unwrap_or_default(),
+            },
+        ));
+    }
+    rows.push(button("settings:roles:reset", &tr("Reset preset colours"), ButtonKind::Ghost, overridden.is_empty()));
+    Node::with("group:Colours", Widget::Group { title: tr("Colours").into_owned() }, rows)
+}
+
+/// Settings export / import / restore, settings location and the language template.
+fn tools_group(core: &Core) -> Node {
+    let mut rows = vec![
+        text_row("settings:file:desc", match core.device.settings_path() {
+            path if path.is_empty() => tr("Settings are stored in settings.json in the MiRef data folder.").into_owned(),
+            path => path,
+        }, Tone::Muted),
+    ];
+    if core.caps.export {
+        rows.push(button("settings:export", &tr("Export settings…"), ButtonKind::Surface, false));
+        rows.push(button("settings:language-template", &tr("Export language template…"), ButtonKind::Surface, false));
+    }
+    if core.caps.import {
+        rows.push(button("settings:import", &tr("Import settings…"), ButtonKind::Surface, false));
+    }
+    rows.push(button("settings:restore-defaults", &tr("Restore all defaults…"), ButtonKind::DangerQuiet, false));
+    Node::with("group:Tools", Widget::Group { title: tr("Settings file").into_owned() }, rows)
+}
+
+fn restore_confirm() -> Node {
+    Node::with(
+        "settings:restore-confirm",
+        Widget::Dialog { title: tr("Restore all defaults").into_owned() },
+        vec![
+            text_row(
+                "settings:restore-confirm:body",
+                tr("Every setting returns to its default, except your language, profile and library folder. This cannot be undone.").into_owned(),
+                Tone::Normal,
+            ),
+            Node::with(
+                "settings:restore-confirm:footer",
+                Widget::Row { gap: theme::SPACE_8 },
+                vec![
+                    button("settings:restore-confirm:cancel", &tr("Cancel"), ButtonKind::Surface, false),
+                    button("settings:restore-confirm:yes", &tr("Restore defaults"), ButtonKind::Gold, false),
+                ],
+            ),
+        ],
+    )
+}
+
+/// Keys kept by "Restore all defaults" (identity and environment, not preferences).
+const RESTORE_KEEPS: [&str; 5] = ["language", "displayName", "userColor", "libraryFolder", "syncRelayUrl"];
+
+fn pur_assoc_effect(core: &Core) -> Effect {
+    let flag = |k: &str| matches!(core.settings.get(k), Some(settings::Value::Bool(true)));
+    Effect::SyncPurAssoc {
+        file_assoc: flag("associatePurFiles"),
+        thumbnails: flag("explorerPurThumbnails"),
+    }
+}
+
+/// Reset every setting except [`RESTORE_KEEPS`] to its default and persist (`#167`).
+pub fn restore_defaults(core: &mut Core) -> Vec<Effect> {
+    let defaults = settings::Settings::new();
+    let mut effects = Vec::new();
+    for spec in settings::specs() {
+        if RESTORE_KEEPS.contains(&spec.key) || (spec.group == "Internal" && spec.key != "shortcuts") {
+            continue;
+        }
+        let Some(value) = defaults.get(spec.key).cloned() else { continue };
+        if core.settings.get(spec.key) == Some(&value) {
+            continue;
+        }
+        if let Err(error) = settings::save_key(&*core.store, &mut core.settings, spec.key, value) {
+            return vec![Effect::Error(error.to_string())];
+        }
+        effects.extend(core.on_setting_applied(spec.key));
+        if !matches!(spec.key, "associatePurFiles" | "explorerPurThumbnails") {
+            effects.extend(side_effects(core, spec.key));
+        }
+    }
+    if core.caps.library {
+        // Always emit once with the final defaults so Windows syncs the registry whenever its
+        // current registration differs (even if in-memory values already matched defaults).
+        effects.push(pur_assoc_effect(core));
+    }
+    core.setting_drafts.retain(|key, _| key.starts_with(':'));
+    core.setting_errors.clear();
+    effects.extend([Effect::SettingsChanged, Effect::View]);
+    effects
+}
+
+/// Pretty JSON of every persisted setting (`miref-settings.json`).
+pub fn export_json(core: &Core) -> String {
+    let value: serde_json::Value = serde_json::from_str(&core.settings.to_json()).unwrap_or_default();
+    serde_json::to_string_pretty(&value).unwrap_or_default()
+}
+
+/// Import a `miref-settings.json`: valid known keys are applied, unknown or invalid ones are skipped.
+/// The shell routes `Event::File { purpose: "import-settings", .. }` here.
+pub fn import_file(core: &mut Core, bytes: Vec<u8>) -> Vec<Effect> {
+    let Ok(text) = String::from_utf8(bytes) else {
+        return vec![Effect::Error(tr("This is not a MiRef settings file.").into_owned())];
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return vec![Effect::Error(tr("This is not a MiRef settings file.").into_owned())];
+    };
+    let candidate = settings::Settings::from_json(&text);
+    let defaults = settings::Settings::new();
+    let mut effects = Vec::new();
+    let mut applied = 0usize;
+    let mut saw_pur_assoc = false;
+    for (key, raw) in &map {
+        let Some(spec) = settings::specs().iter().find(|s| s.key == key) else { continue };
+        let Some(value) = candidate.get(spec.key).cloned() else { continue };
+        // A rejected entry falls back to the default: skip it unless it really is what the file says.
+        let accepted = serde_json::to_value(&value).is_ok_and(|v| &v == raw) || defaults.get(spec.key) != Some(&value);
+        if !accepted {
+            continue;
+        }
+        if settings::save_key(&*core.store, &mut core.settings, spec.key, value).is_ok() {
+            applied += 1;
+            effects.extend(core.on_setting_applied(spec.key));
+            if matches!(spec.key, "associatePurFiles" | "explorerPurThumbnails") {
+                saw_pur_assoc = true;
+            } else {
+                effects.extend(side_effects(core, spec.key));
+            }
+        }
+    }
+    if saw_pur_assoc && core.caps.library {
+        // Emit once with both final values even when matching in-memory defaults (e.g. `true`),
+        // so Windows syncs the registry whenever its current registration differs.
+        effects.push(pur_assoc_effect(core));
+    }
+    effects.push(Effect::SettingsChanged);
+    effects.push(Effect::Notice(trf("Imported {n} settings.", &[("n", &applied.to_string())])));
+    effects.push(Effect::View);
+    effects
+}
+
+/// A translation template: every interface string mapped to itself, for translators.
+fn language_template() -> String {
+    let keys: std::collections::BTreeMap<String, serde_json::Value> =
+        serde_json::from_str(include_str!("../../locales/vi.json")).unwrap_or_default();
+    let template: std::collections::BTreeMap<&str, &str> = keys.keys().map(|k| (k.as_str(), k.as_str())).collect();
+    serde_json::to_string_pretty(&template).unwrap_or_default()
+}
+
+/// Shell effects a setting change needs beyond persisting it (`on_setting_applied` covers the rest).
+fn side_effects(core: &mut Core, key: &str) -> Vec<Effect> {
+    let text = |k: &str| match core.settings.get(k) {
+        Some(settings::Value::Text(v)) => v.clone(),
+        _ => String::new(),
+    };
+    let int = |k: &str, d: i64| match core.settings.get(k) {
+        Some(settings::Value::Int(v)) => *v,
+        _ => d,
+    };
+    let flag = |k: &str| matches!(core.settings.get(k), Some(settings::Value::Bool(true)));
+    match key {
+        "performanceMode" | "cpuAllocationPct" | "useScreenColorProfile" if core.caps.library => {
+            vec![Effect::ConfigurePerf {
+                mode: text("performanceMode"),
+                cpu_pct: int("cpuAllocationPct", 100).clamp(10, 100) as u8,
+                screen_profile: flag("useScreenColorProfile"),
+            }]
+        }
+        "associatePurFiles" | "explorerPurThumbnails" if core.caps.library => {
+            vec![Effect::SyncPurAssoc { file_assoc: flag("associatePurFiles"), thumbnails: flag("explorerPurThumbnails") }]
+        }
+        "themePreset" => {
+            let preset = theme::current_preset(core);
+            theme::apply_preset(core, preset)
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Build the Settings dialog tree (`03-settings`) when it is open.
 pub fn build(core: &Core) -> Option<Node> {
     if core.dialog != Some(Panel::Settings) {
         return None;
+    }
+    if core.setting_drafts.contains_key(RESTORE_KEY) {
+        return Some(restore_confirm());
     }
     if core.caps.library && let Some(pending) = &core.library.pending_folder {
         let target_display = match &pending.target {
@@ -464,9 +737,10 @@ pub fn build(core: &Core) -> Option<Node> {
         ));
     }
 
-    let active = core.settings.ui_section.as_deref().unwrap_or("canvas");
+    let active = canonical_page(core.settings.ui_section.as_deref().unwrap_or(DEFAULT_PAGE));
     let nav_options: Vec<Choice> = SECTIONS
         .into_iter()
+        .filter(|(value, label, _)| page_has_content(core, value, label))
         .map(|(value, label, icon)| Choice {
             value: value.into(),
             label: tr_str(label).into_owned(),
@@ -556,7 +830,8 @@ pub fn build(core: &Core) -> Option<Node> {
                     Use File → Save board file to keep a portable copy with its media.",
                 )
             }),
-        );
+        )
+        .unwrap_or_else(|| Node::with("group:Profile", Widget::Group { title: tr("Profile").into_owned() }, Vec::new()));
         if core.caps.share_manage {
             let account_row = if let Some(user) = &core.auth.user {
                 let desc = if !user.name.trim().is_empty() && !user.name.eq_ignore_ascii_case(&user.email) {
@@ -653,19 +928,38 @@ pub fn build(core: &Core) -> Option<Node> {
     };
 
     match active {
-        "navigation" => children.push(navigation()),
-        "drawing" => children.push(drawing()),
-        "profile" => children.push(profile()),
-        "advanced" => {
-            children.push(advanced());
+        "performance" => children.extend(section_group(
+            core,
+            "performance",
+            "Performance",
+            tr("Memory, caching and undo history."),
+            None,
+        )),
+        "saving" => children.extend(section_group(core, "saving", "Saving", tr("When and how scenes are saved."), None)),
+        "window" => children.extend(section_group(core, "window", "Window", tr("Window modes, chrome and gestures."), None)),
+        "images" => {
+            children.extend(section_group(core, "images", "Images", tr("How images are placed, selected and shown."), None));
+            children.extend(drawing());
+        }
+        "shortcuts" => {
+            children.extend(navigation());
+            children.push(shortcuts_group(core));
+        }
+        "system" => {
+            children.push(profile());
+            children.extend(advanced());
             if core.caps.updates {
-                children.push(notifications());
+                children.extend(notifications());
             }
+            children.extend(section_group(core, "system", "System", tr("Updates and file associations."), None));
             children.push(maintenance_group(core));
+            children.push(tools_group(core));
         }
         _ => {
-            children.push(canvas());
-            children.push(view_group());
+            children.extend(canvas());
+            children.extend(view_group());
+            children.extend(section_group(core, "appearance", "Appearance", tr("Presets, opacity and window chrome."), None));
+            children.push(roles_group(core));
         }
     }
 
@@ -703,6 +997,52 @@ pub fn build(core: &Core) -> Option<Node> {
 
 /// Apply a change to one of the Settings dialog nodes.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    if matches!(id, "settings:restore-confirm" | "settings:restore-confirm:cancel") && matches!(value, Value::Click) {
+        core.setting_drafts.remove(RESTORE_KEY);
+        return vec![Effect::View];
+    }
+    if id == "settings:restore-confirm:yes" && matches!(value, Value::Click) {
+        core.setting_drafts.remove(RESTORE_KEY);
+        return restore_defaults(core);
+    }
+    if matches!(value, Value::Click) {
+        match id {
+            "settings:restore-defaults" => {
+                core.setting_drafts.insert(RESTORE_KEY.into(), "1".into());
+                return vec![Effect::View];
+            }
+            "settings:export" if core.caps.export => {
+                return vec![Effect::SaveFile { name: "miref-settings.json".into(), bytes: export_json(core).into_bytes() }];
+            }
+            "settings:language-template" if core.caps.export => {
+                return vec![Effect::SaveFile { name: "miref-language-template.json".into(), bytes: language_template().into_bytes() }];
+            }
+            "settings:import" if core.caps.import => {
+                return vec![Effect::PickFile { purpose: "import-settings".into(), extensions: vec!["json".into()] }];
+            }
+            "settings:open-shortcuts" if core.caps.help_dialogs => {
+                core.dialog = Some(Panel::Shortcuts);
+                return vec![Effect::View];
+            }
+            "settings:roles:reset" => {
+                let preset = theme::current_preset(core);
+                return theme::reset_roles(core, preset);
+            }
+            _ => {}
+        }
+    }
+    if let Some(role) = id.strip_prefix("settings:role:")
+        && let Value::Text(hex) = &value
+        && theme::ROLES.contains(&role)
+    {
+        let preset = theme::current_preset(core);
+        if theme::normalize_hex6(hex).is_none() {
+            core.setting_errors.insert(format!("role:{role}"), tr("Enter a colour like #2458d3").into_owned());
+            return vec![Effect::View];
+        }
+        core.setting_errors.remove(&format!("role:{role}"));
+        return theme::set_role(core, preset, role, hex);
+    }
     if id == "settings:library-confirm" && matches!(value, Value::Click) {
         core.library.pending_folder = None;
         return vec![Effect::View];
@@ -726,7 +1066,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     if matches!(id, "settings" | "settings:done") && matches!(value, Value::Click) {
         core.dialog = None;
         core.library.pending_folder = None;
-        core.setting_drafts.retain(|key, _| key.starts_with(':'));
+        core.setting_drafts.retain(|key, _| key.starts_with(':') && key != RESTORE_KEY);
         core.setting_errors.clear();
         core.settings.ui_section = None;
         return vec![Effect::View];
@@ -746,8 +1086,10 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     if id == "settings:nav"
         && let Value::Text(section) = value
     {
-        if SECTIONS.iter().any(|(key, _, _)| *key == section) {
-            core.settings.ui_section = Some(section);
+        if SECTIONS.iter().any(|(key, _, _)| *key == section)
+            || matches!(section.as_str(), "canvas" | "navigation" | "drawing" | "profile" | "advanced")
+        {
+            core.settings.ui_section = Some(canonical_page(&section).to_owned());
         }
         return vec![Effect::View];
     }
@@ -890,6 +1232,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     match settings::save_key(&*core.store, &mut core.settings, key, next) {
         Ok(()) => {
             let mut effects = core.on_setting_applied(key);
+            effects.extend(side_effects(core, key));
             effects.push(Effect::SettingsChanged);
             effects.push(Effect::View);
             effects
@@ -981,7 +1324,7 @@ mod tests {
             panic!("expected settings:nav tabs");
         };
         let tab_ids: Vec<&str> = nav_tabs.iter().map(|t| t.value.as_str()).collect();
-        assert_eq!(tab_ids, ["canvas", "navigation", "drawing", "profile", "advanced"]);
+        assert_eq!(tab_ids, ["performance", "appearance", "saving", "window", "images", "shortcuts", "system"]);
         // No per-tab collapsible Advanced block on any tab.
         for tab in tab_ids {
             handle(&mut core, "settings:nav", Value::Text(tab.into()));
@@ -1266,5 +1609,172 @@ mod tests {
         assert!(effects.contains(&Effect::FetchAvatar {
             url: "https://lh3.googleusercontent.com/a/pending-guest=s96-c".into(),
         }));
+    }
+
+    fn ids(node: &Node, out: &mut Vec<String>) {
+        out.push(node.id.clone());
+        for child in &node.children {
+            ids(child, out);
+        }
+    }
+
+    fn page_ids(core: &mut Core, page: &str) -> Vec<String> {
+        handle(core, "settings:nav", Value::Text(page.into()));
+        let mut out = Vec::new();
+        ids(&build(core).unwrap(), &mut out);
+        out
+    }
+
+    #[test]
+    fn every_page_setting_renders_on_its_page_for_the_desktop_caps() {
+        let (mut core, _, _) = setup();
+        core.caps = crate::Capabilities::all();
+        core.dialog = Some(Panel::Settings);
+        let mut all = Vec::new();
+        for (page, title, _) in SECTIONS {
+            let page_ids = page_ids(&mut core, page);
+            for spec in settings::specs().iter().filter(|s| s.group == title) {
+                if matches!(spec.key, "mouseBindings" | "globalShortcuts" | "themeOverrides") {
+                    assert!(!page_ids.contains(&format!("setting:{}", spec.key)));
+                } else {
+                    assert!(page_ids.contains(&format!("setting:{}", spec.key)), "{page}: missing {}", spec.key);
+                }
+            }
+            all.extend(page_ids);
+        }
+        // The 17 colour roles live on Appearance.
+        for role in theme::ROLES {
+            assert!(all.contains(&format!("settings:role:{role}")), "missing role {role}");
+        }
+    }
+
+    #[test]
+    fn pages_follow_the_capability_set() {
+        let (mut core, _, _) = setup();
+        core.set_capabilities(crate::Capabilities::viewer());
+        core.dialog = Some(Panel::Settings);
+        let tree = build(&core).unwrap();
+        let Widget::Tabs { options, .. } = &tree.find("settings:nav").unwrap().widget else { panic!() };
+        let pages: Vec<&str> = options.iter().map(|o| o.value.as_str()).collect();
+        assert!(!pages.contains(&"saving"), "desktop-only saving page is hidden: {pages:?}");
+        assert!(pages.contains(&"appearance") && pages.contains(&"system"));
+        let appearance = page_ids(&mut core, "appearance");
+        assert!(!appearance.contains(&"setting:titleBarVisibility".to_owned()), "window chrome is desktop only");
+        assert!(appearance.contains(&"setting:themePreset".to_owned()));
+        let system = page_ids(&mut core, "system");
+        assert!(!system.contains(&"settings:export".to_owned()) && !system.contains(&"settings:import".to_owned()));
+        assert!(system.contains(&"settings:restore-defaults".to_owned()));
+    }
+
+    #[test]
+    fn settings_json_export_import_and_restore_round_trip() {
+        let (mut core, _, _) = setup();
+        core.caps = crate::Capabilities::all();
+        core.dialog = Some(Panel::Settings);
+        handle(&mut core, "setting:undoHistorySize", Value::Text("500".into()));
+        handle(&mut core, "setting:periodicSave", Value::Bool(false));
+        handle(&mut core, "setting:displayName", Value::Text("Mia".into()));
+        let effects = handle(&mut core, "settings:export", Value::Click);
+        let [Effect::SaveFile { name, bytes }] = effects.as_slice() else { panic!("{effects:?}") };
+        assert_eq!(name, "miref-settings.json");
+        let json = bytes.clone();
+
+        // Restore asks first, then resets everything except the profile.
+        assert!(build(&core).unwrap().find("settings:restore-confirm").is_none());
+        handle(&mut core, "settings:restore-defaults", Value::Click);
+        assert!(build(&core).unwrap().find("settings:restore-confirm").is_some());
+        handle(&mut core, "settings:restore-confirm:cancel", Value::Click);
+        assert!(build(&core).unwrap().find("settings:restore-confirm").is_none());
+        assert_eq!(core.settings.get("undoHistorySize"), Some(&settings::Value::Int(500)), "cancel changes nothing");
+        handle(&mut core, "settings:restore-defaults", Value::Click);
+        handle(&mut core, "settings:restore-confirm:yes", Value::Click);
+        assert_eq!(core.settings.get("undoHistorySize"), Some(&settings::Value::Int(200)));
+        assert_eq!(core.settings.get("periodicSave"), settings::Settings::new().get("periodicSave"));
+        assert_eq!(core.settings.get("displayName"), Some(&settings::Value::Text("Mia".into())), "profile kept");
+
+        // Importing the export brings the values back; garbage and unknown keys are refused or skipped.
+        let effects = import_file(&mut core, json);
+        assert!(effects.iter().any(|e| matches!(e, Effect::Notice(_))), "{effects:?}");
+        assert_eq!(core.settings.get("undoHistorySize"), Some(&settings::Value::Int(500)));
+        assert_eq!(core.settings.get("periodicSave"), Some(&settings::Value::Bool(false)));
+        assert!(matches!(import_file(&mut core, b"not json".to_vec()).as_slice(), [Effect::Error(_)]));
+        import_file(&mut core, br#"{"nope": 1, "undoHistorySize": "x"}"#.to_vec());
+        assert_eq!(core.settings.get("undoHistorySize"), Some(&settings::Value::Int(500)), "invalid value keeps the old one");
+        assert!(matches!(
+            handle(&mut core, "settings:import", Value::Click).as_slice(),
+            [Effect::PickFile { purpose, .. }] if purpose == "import-settings"
+        ));
+    }
+
+    #[test]
+    fn language_template_lists_every_catalog_key() {
+        let template: std::collections::BTreeMap<String, String> = serde_json::from_str(&language_template()).unwrap();
+        assert!(template.len() > 100);
+        assert!(template.iter().all(|(k, v)| k == v));
+    }
+
+    #[test]
+    fn preset_choice_and_role_colours_apply_through_the_dialog() {
+        let (mut core, _, _) = setup();
+        core.dialog = Some(Panel::Settings);
+        let effects = handle(&mut core, "setting:themePreset", Value::Text("glass".into()));
+        assert!(effects.contains(&Effect::View));
+        assert_eq!(core.settings.get("appOpacity"), Some(&settings::Value::Int(80)), "Glass applies its opacity");
+        handle(&mut core, "settings:role:primary", Value::Text("#102030".into()));
+        assert_eq!(core.settings.get("accentColor"), Some(&settings::Value::Text("#102030".into())));
+        let tree = build(&core).unwrap();
+        let Widget::Colors { value, .. } = &tree.find("settings:role:primary").unwrap().widget else { panic!() };
+        assert_eq!(value, "#102030");
+        assert!(matches!(&tree.find("settings:roles:reset").unwrap().widget, Widget::ActionButton { disabled: false, .. }));
+        handle(&mut core, "settings:role:text", Value::Text("zz".into()));
+        assert!(core.setting_errors.contains_key("role:text"));
+        handle(&mut core, "settings:roles:reset", Value::Click);
+        assert_eq!(core.settings.get("accentColor"), Some(&settings::Value::Text("#8fb8ff".into())));
+    }
+
+    #[test]
+    fn desktop_settings_emit_their_shell_effects() {
+        let (mut core, _, _) = setup();
+        core.caps = crate::Capabilities::all();
+        core.dialog = Some(Panel::Settings);
+        let effects = handle(&mut core, "setting:cpuAllocationPct", Value::Text("40".into()));
+        assert!(effects.iter().any(|e| matches!(e, Effect::ConfigurePerf { cpu_pct: 40, .. })), "{effects:?}");
+        let effects = handle(&mut core, "setting:associatePurFiles", Value::Bool(true));
+        assert!(effects.contains(&Effect::SyncPurAssoc { file_assoc: true, thumbnails: true }), "{effects:?}");
+    }
+
+    #[test]
+    fn restore_and_import_emit_sync_pur_assoc_even_when_matching_defaults() {
+        let (mut core, _, _) = setup();
+        core.caps = crate::Capabilities::all();
+        // Fresh core already has defaults: associatePurFiles = false, explorerPurThumbnails = true.
+        // Restoring defaults must still emit one SyncPurAssoc so Windows reconciles the registry.
+        let reset = restore_defaults(&mut core);
+        let syncs: Vec<_> = reset.iter().filter(|e| matches!(e, Effect::SyncPurAssoc { .. })).collect();
+        assert_eq!(syncs, vec![&Effect::SyncPurAssoc { file_assoc: false, thumbnails: true }]);
+
+        // Importing `explorerPurThumbnails: true` (matching in-memory default) must still emit SyncPurAssoc.
+        let import_same = import_file(&mut core, br#"{"explorerPurThumbnails": true}"#.to_vec());
+        let syncs: Vec<_> = import_same.iter().filter(|e| matches!(e, Effect::SyncPurAssoc { .. })).collect();
+        assert_eq!(syncs, vec![&Effect::SyncPurAssoc { file_assoc: false, thumbnails: true }]);
+
+        // Importing both keys emits exactly one SyncPurAssoc with both final values.
+        let import_both = import_file(
+            &mut core,
+            br#"{"associatePurFiles": true, "explorerPurThumbnails": false}"#.to_vec(),
+        );
+        let syncs: Vec<_> = import_both.iter().filter(|e| matches!(e, Effect::SyncPurAssoc { .. })).collect();
+        assert_eq!(syncs, vec![&Effect::SyncPurAssoc { file_assoc: true, thumbnails: false }]);
+
+        // Importing unrelated keys only does not touch .pur associations.
+        let import_other = import_file(&mut core, br#"{"undoHistorySize": 300}"#.to_vec());
+        assert!(!import_other.iter().any(|e| matches!(e, Effect::SyncPurAssoc { .. })), "{import_other:?}");
+
+        // Web (caps.library == false) never emits SyncPurAssoc on reset or import.
+        core.caps.library = false;
+        assert!(!restore_defaults(&mut core).iter().any(|e| matches!(e, Effect::SyncPurAssoc { .. })));
+        assert!(!import_file(&mut core, br#"{"explorerPurThumbnails": true}"#.to_vec())
+            .iter()
+            .any(|e| matches!(e, Effect::SyncPurAssoc { .. })));
     }
 }

@@ -526,7 +526,7 @@ mod tests {
     }
 
     fn group(parent: Option<&str>, fill: Option<&str>) -> Group {
-        Group { name: String::new(), parent: parent.map(str::to_owned), fill: fill.map(str::to_owned) }
+        Group { name: String::new(), parent: parent.map(str::to_owned), fill: fill.map(str::to_owned), ..Default::default() }
     }
 
     fn core_with(items: Vec<Node>, groups: &[(&str, Group)]) -> Core {
@@ -1050,7 +1050,7 @@ mod tests {
     }
 
     fn named(name: &str) -> Group {
-        Group { name: name.into(), parent: None, fill: None }
+        Group { name: name.into(), parent: None, fill: None, ..Default::default() }
     }
 
     #[test]

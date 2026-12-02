@@ -55,6 +55,35 @@ impl ThemePreset {
 }
 
 /// A command the shell can perform on the current board.
+/// Canvas grid style set by [`Action::SetGrid`]; the `grid` setting's choice values.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum GridMode {
+    None,
+    Dots,
+    Lines,
+}
+
+impl GridMode {
+    pub const ALL: [Self; 3] = [Self::None, Self::Dots, Self::Lines];
+
+    /// The `grid` setting value.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Dots => "dots",
+            Self::Lines => "lines",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "Grid: none",
+            Self::Dots => "Grid: dots",
+            Self::Lines => "Grid: lines",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Action {
     /// Toggle focus mode.
@@ -331,6 +360,44 @@ pub enum Action {
     ThemePreset(ThemePreset),
     /// Open the draw pen colour picker while drawing (`Ctrl+T` / `⌘T`).
     PenColor,
+
+    // v2 PureRef parity actions (docs/plans/2026-12-02-v2.md §2.1); stubs until their Wave 2/3 task lands.
+    /// Set the canvas grid style directly.
+    SetGrid(GridMode),
+    /// Rename the selected item or group (`F2`).
+    RenameSelection,
+    /// Step the selected GIF or video one frame back.
+    PrevFrame,
+    /// Step the selected GIF or video one frame forward.
+    NextFrame,
+    /// Copy the current frame of the selected GIF or video as an image.
+    CopyFrame,
+    /// Turn the selected note's lines into a checklist (or back).
+    ToggleChecklist,
+    /// Copy the selected note's text formatting.
+    CopyTextFormatting,
+    /// Apply the copied text formatting to the selected notes.
+    PasteTextFormatting,
+    /// Toggle whether the selected note grows with its text.
+    ToggleNoteAutoSize,
+    /// Switch the selected note between PureRef's plain and boxed styles.
+    ToggleNoteStyle,
+    /// Attach the selected note to the image under it (or detach it).
+    ToggleAttachNote,
+    /// Lock or unlock the selected group.
+    ToggleGroupLock,
+    /// Export the board as a PureRef 1.x `.pur` file.
+    ExportPurLegacy,
+    /// Copy the selected images to the clipboard as files.
+    CopyAsFile,
+    /// Show the help overlay of mouse and key controls.
+    OpenHelpOverlay,
+    /// Open the application log viewer.
+    OpenLogViewer,
+    /// Open the Export images dialog.
+    ExportImagesDialog,
+    /// Open the Export scene dialog.
+    ExportSceneDialog,
 }
 
 impl Action {
@@ -550,6 +617,26 @@ impl Action {
             Self::ThemePreset(ThemePreset::Custom3) => "theme-preset.custom3",
             Self::ThemePreset(ThemePreset::Custom4) => "theme-preset.custom4",
             Self::PenColor => "pen-color",
+            Self::SetGrid(GridMode::None) => "set-grid.none",
+            Self::SetGrid(GridMode::Dots) => "set-grid.dots",
+            Self::SetGrid(GridMode::Lines) => "set-grid.lines",
+            Self::RenameSelection => "rename-selection",
+            Self::PrevFrame => "prev-frame",
+            Self::NextFrame => "next-frame",
+            Self::CopyFrame => "copy-frame",
+            Self::ToggleChecklist => "toggle-checklist",
+            Self::CopyTextFormatting => "copy-text-formatting",
+            Self::PasteTextFormatting => "paste-text-formatting",
+            Self::ToggleNoteAutoSize => "toggle-note-auto-size",
+            Self::ToggleNoteStyle => "toggle-note-style",
+            Self::ToggleAttachNote => "toggle-attach-note",
+            Self::ToggleGroupLock => "toggle-group-lock",
+            Self::ExportPurLegacy => "export-pur-legacy",
+            Self::CopyAsFile => "copy-as-file",
+            Self::OpenHelpOverlay => "open-help-overlay",
+            Self::OpenLogViewer => "open-log-viewer",
+            Self::ExportImagesDialog => "export-images-dialog",
+            Self::ExportSceneDialog => "export-scene-dialog",
         }
     }
 }
@@ -1111,7 +1198,27 @@ pub fn specs() -> Vec<Spec> {
         Spec { action: Action::DecreaseAppOpacity, label: "Decrease application opacity", icon: None, keys: &["shift+mod+-"] },
         Spec { action: Action::IncreaseAppOpacity, label: "Increase application opacity", icon: None, keys: &["shift+mod++", "shift+mod+="] },
         Spec { action: Action::PenColor, label: "Pen color", icon: None, keys: &["mod+t"] },
+        Spec { action: Action::RenameSelection, label: "Rename…", icon: None, keys: &["f2"] },
+        Spec { action: Action::PrevFrame, label: "Previous frame", icon: None, keys: &[] },
+        Spec { action: Action::NextFrame, label: "Next frame", icon: None, keys: &[] },
+        Spec { action: Action::CopyFrame, label: "Copy frame", icon: None, keys: &[] },
+        Spec { action: Action::ToggleChecklist, label: "Checklist", icon: None, keys: &[] },
+        Spec { action: Action::CopyTextFormatting, label: "Copy text formatting", icon: None, keys: &[] },
+        Spec { action: Action::PasteTextFormatting, label: "Paste text formatting", icon: None, keys: &[] },
+        Spec { action: Action::ToggleNoteAutoSize, label: "Auto-size note", icon: None, keys: &[] },
+        Spec { action: Action::ToggleNoteStyle, label: "Toggle note style", icon: None, keys: &[] },
+        Spec { action: Action::ToggleAttachNote, label: "Attach note", icon: None, keys: &[] },
+        Spec { action: Action::ToggleGroupLock, label: "Lock group", icon: None, keys: &[] },
+        Spec { action: Action::ExportPurLegacy, label: "Export PureRef 1.x scene…", icon: None, keys: &[] },
+        Spec { action: Action::CopyAsFile, label: "Copy as file", icon: None, keys: &[] },
+        Spec { action: Action::OpenHelpOverlay, label: "Help overlay", icon: None, keys: &[] },
+        Spec { action: Action::OpenLogViewer, label: "Show log", icon: None, keys: &[] },
+        Spec { action: Action::ExportImagesDialog, label: "Export images…", icon: None, keys: &[] },
+        Spec { action: Action::ExportSceneDialog, label: "Export scene…", icon: None, keys: &[] },
     ]);
+    for mode in GridMode::ALL {
+        specs.push(Spec { action: Action::SetGrid(mode), label: mode.label(), icon: None, keys: &[] });
+    }
     for preset in ThemePreset::ALL {
         let keys: &'static [&'static str] = match preset {
             ThemePreset::Dark => &["alt+1"],
@@ -1278,6 +1385,21 @@ pub fn enabled(action: Action, state: &State) -> bool {
         | Action::IncreaseAppOpacity
         | Action::ThemePreset(_)
         | Action::PenColor => !state.editing_text,
+        Action::SetGrid(_) | Action::OpenHelpOverlay | Action::OpenLogViewer => !state.editing_text,
+        Action::RenameSelection => state.has_selection && !state.editing_text,
+        Action::ToggleChecklist
+        | Action::PasteTextFormatting
+        | Action::ToggleNoteAutoSize
+        | Action::ToggleNoteStyle
+        | Action::ToggleAttachNote => state.has_selection && state.is_text && !state.locked && !state.editing_text,
+        Action::CopyTextFormatting => state.has_selection && state.is_text && !state.editing_text,
+        Action::ToggleGroupLock => state.has_selection && state.group_locked.is_some() && !state.editing_text,
+        Action::PrevFrame | Action::NextFrame | Action::CopyFrame | Action::CopyAsFile => {
+            state.has_selection && state.is_media && !state.editing_text
+        }
+        Action::ExportPurLegacy | Action::ExportImagesDialog | Action::ExportSceneDialog => {
+            state.has_items && !state.editing_text
+        }
     }
 }
 
@@ -1416,8 +1538,26 @@ mod tests {
             Action::DecreaseAppOpacity,
             Action::IncreaseAppOpacity,
             Action::PenColor,
+            Action::RenameSelection,
+            Action::PrevFrame,
+            Action::NextFrame,
+            Action::CopyFrame,
+            Action::ToggleChecklist,
+            Action::CopyTextFormatting,
+            Action::PasteTextFormatting,
+            Action::ToggleNoteAutoSize,
+            Action::ToggleNoteStyle,
+            Action::ToggleAttachNote,
+            Action::ToggleGroupLock,
+            Action::ExportPurLegacy,
+            Action::CopyAsFile,
+            Action::OpenHelpOverlay,
+            Action::OpenLogViewer,
+            Action::ExportImagesDialog,
+            Action::ExportSceneDialog,
         ];
         actions.extend(ThemePreset::ALL.into_iter().map(Action::ThemePreset));
+        actions.extend(GridMode::ALL.into_iter().map(Action::SetGrid));
         actions.extend(crate::tool::ALL.into_iter().map(Action::Tool));
         actions.extend(ShapeTool::ALL.into_iter().map(Action::ShapeTool));
         actions.extend([DrawMode::Pen, DrawMode::Sketch, DrawMode::Highlighter, DrawMode::Eraser].into_iter().map(Action::DrawMode));
@@ -1444,7 +1584,7 @@ mod tests {
         let all = all_actions();
         // Exhaustiveness guard: the compiler forces a new `Action` variant into `variant_index`, and the
         // count below then fails until `all_actions()` holds at least one value of that variant.
-        const VARIANTS: usize = 136;
+        const VARIANTS: usize = 154;
         let variant_index = |a: Action| -> usize {
             match a {
                 Action::FocusMode => 0,
@@ -1581,8 +1721,26 @@ mod tests {
                 Action::IncreaseAppOpacity => 131,
                 Action::ThemePreset(_) => 132,
                 Action::PenColor => 133,
-                Action::PinToolbars => 134,
-                Action::RenameBoard => 135,
+                Action::SetGrid(_) => 134,
+                Action::RenameSelection => 135,
+                Action::PrevFrame => 136,
+                Action::NextFrame => 137,
+                Action::CopyFrame => 138,
+                Action::ToggleChecklist => 139,
+                Action::CopyTextFormatting => 140,
+                Action::PasteTextFormatting => 141,
+                Action::ToggleNoteAutoSize => 142,
+                Action::ToggleNoteStyle => 143,
+                Action::ToggleAttachNote => 144,
+                Action::ToggleGroupLock => 145,
+                Action::ExportPurLegacy => 146,
+                Action::CopyAsFile => 147,
+                Action::OpenHelpOverlay => 148,
+                Action::OpenLogViewer => 149,
+                Action::ExportImagesDialog => 150,
+                Action::ExportSceneDialog => 151,
+                Action::PinToolbars => 152,
+                Action::RenameBoard => 153,
             }
         };
         let covered: HashSet<usize> = all.iter().map(|&a| variant_index(a)).collect();

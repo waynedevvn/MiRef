@@ -225,8 +225,11 @@ pub struct PendingFetch {
     pub fallbacks: Vec<String>,
     /// Optional shared drop batch ID for packing multiple fetched items tidily at `target`.
     pub batch: Option<u64>,
-    /// True after an HTML response already yielded `og:image` / `twitter:image` candidates (prevents loops).
+    /// True after an HTML response already yielded `og:image` / page image candidates (prevents loops).
     pub og_tried: bool,
+    /// True when this download (or its follow-up page-scrape downloads) must use `PUREREF_FETCH_PREFIX`
+    /// so shells enforce `fetch_public_url` across redirects.
+    pub public_only: bool,
     /// Bitmap or thumbnail the payload already had, placed if every URL fails.
     pub local_fallback: Option<crate::drop::FetchFallback>,
     /// Board open when the fetch was requested. A reply for another board cannot reference the blob it
@@ -672,7 +675,8 @@ pub fn seek(core: &mut Core, id: &str, time: f64) -> Vec<Effect> {
     let is_gif = core.board.as_ref().and_then(|b| b.get(id)).is_some_and(|it| it.kind == Kind::Gif);
     let pb = core.media.playback.entry(id.to_owned()).or_default();
     let limit = if is_gif && pb.duration > 0.0 { (pb.duration - 1.0).max(0.0) } else { pb.duration };
-    pb.time = if pb.duration > 0.0 { time.clamp(0.0, limit) } else { time.max(0.0) };
+    let target = if is_gif { time.round() } else { time };
+    pb.time = if pb.duration > 0.0 { target.clamp(0.0, limit) } else { target.max(0.0) };
     vec![pb.seek_effect(id, pb.time), Effect::View]
 }
 
@@ -935,6 +939,7 @@ fn try_fallback_fetch(core: &mut Core, mut pending: PendingFetch) -> Option<Vec<
             pending.fallbacks,
             pending.batch,
             pending.og_tried,
+            pending.public_only,
             pending.local_fallback,
         ) {
             return Some(fx);
@@ -942,6 +947,75 @@ fn try_fallback_fetch(core: &mut Core, mut pending: PendingFetch) -> Option<Vec<
         return None;
     }
     None
+}
+
+/// Whether newly placed media items should use nearest-neighbour sampling (`defaultImageSampling == "nearest"`).
+pub(crate) fn default_nearest_sampling(core: &Core) -> bool {
+    core.settings.get("defaultImageSampling") == Some(&settings::Value::Text("nearest".into()))
+}
+
+/// Whether newly dropped/fetched media items should be selected (`selectNewImages`, default `true`).
+pub(crate) fn select_new_images(core: &Core) -> bool {
+    core.settings.get("selectNewImages") != Some(&settings::Value::Bool(false))
+}
+
+/// Whether newly dropped/fetched multi-image batches should pack automatically (`packNewImages`, default `true`).
+pub(crate) fn pack_new_images(core: &Core) -> bool {
+    core.settings.get("packNewImages") != Some(&settings::Value::Bool(false))
+}
+
+/// Configured packing order for new images (`packNewBy`: `"optimal" | "name" | "path" | "order"`).
+pub(crate) fn pack_new_by(core: &Core) -> &str {
+    match core.settings.get("packNewBy") {
+        Some(settings::Value::Text(mode)) => mode.as_str(),
+        _ => "optimal",
+    }
+}
+
+/// Pack newly added nodes according to `packNewImages` and `packNewBy`, or center each at `target`.
+pub(crate) fn pack_or_center_new_nodes(core: &Core, items: &mut [Node], target: [f64; 2], gap: f64) {
+    if items.is_empty() {
+        return;
+    }
+    if !pack_new_images(core) || items.len() == 1 {
+        for item in items {
+            item.x = target[0] - item.width / 2.0;
+            item.y = target[1] - item.height / 2.0;
+        }
+        return;
+    }
+    let layout = match pack_new_by(core) {
+        "name" => Some(crate::arrange::Layout::Name),
+        "path" => Some(crate::arrange::Layout::Path),
+        "order" => Some(crate::arrange::Layout::Order),
+        _ => None,
+    };
+    if let Some(mode) = layout {
+        let refs: Vec<&Node> = items.iter().collect();
+        let packed = crate::arrange::apply(&refs, mode, None, 1);
+        if packed.len() == items.len() {
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for node in &packed {
+                let b = crate::arrange::bounds(node);
+                min_x = min_x.min(b[0]);
+                min_y = min_y.min(b[1]);
+                max_x = max_x.max(b[0] + b[2]);
+                max_y = max_y.max(b[1] + b[3]);
+            }
+            let dx = target[0] - (min_x + max_x) / 2.0;
+            let dy = target[1] - (min_y + max_y) / 2.0;
+            for (slot, mut node) in items.iter_mut().zip(packed) {
+                node.x += dx;
+                node.y += dy;
+                *slot = node;
+            }
+            return;
+        }
+    }
+    crate::arrange::pack_centered(items, target, gap);
 }
 
 fn place_fetched_node(
@@ -977,11 +1051,17 @@ fn place_fetched_node(
             group.item_ids.push(node.id.clone());
         }
         let anchor = group.target;
-        to_put = existing;
-        to_put.push(node);
-        let gap = f64::from(crate::theme::ARRANGE_GAP) / core.camera.zoom.max(1e-6);
-        crate::arrange::pack_centered(&mut to_put, anchor, gap);
-        selection = to_put.iter().map(|n| n.id.clone()).collect();
+        if pack_new_images(core) {
+            to_put = existing;
+            to_put.push(node);
+            let gap = f64::from(crate::theme::ARRANGE_GAP) / core.camera.zoom.max(1e-6);
+            pack_or_center_new_nodes(core, &mut to_put, anchor, gap);
+            selection = to_put.iter().map(|n| n.id.clone()).collect();
+        } else {
+            node.x = anchor[0] - node.width / 2.0;
+            node.y = anchor[1] - node.height / 2.0;
+            to_put.push(node);
+        }
     } else {
         let scale = placement_scale(core, &[native_media_size(core, &node)]);
         scale_media_node(core, &mut node, scale);
@@ -989,27 +1069,77 @@ fn place_fetched_node(
         node.y = center[1] - node.height / 2.0;
         to_put.push(node);
     }
+    let select = select_new_images(core);
     let Some(board) = core.board.as_mut() else { return Vec::new() };
     match board.commit(Command::Put { items: to_put }) {
         Ok(change) => {
             core.library.dirty = true;
-            core.selection = selection;
-            vec![
+            let mut effects = vec![
                 Effect::Items { changed: change.changed, deleted: change.deleted },
-                Effect::Selection,
-                Effect::View,
-            ]
+            ];
+            if select {
+                core.selection = selection;
+                effects.push(Effect::Selection);
+            }
+            effects.push(Effect::View);
+            effects
         }
         Err(err) => vec![Effect::Error(err.to_string()), Effect::View],
     }
 }
 
-/// Validate a direct `http://` or `https://` media URL and ask the shell to fetch it via [`Effect::Fetch`].
+/// Validate a direct public `http://` or `https://` media URL and ask the shell to fetch it via
+/// [`Effect::Fetch`]. Like every URL fetch it is public-only ([`PUBLIC_FETCH_PREFIX`]): a link that
+/// merely looks like an image may still serve HTML that is scraped and followed.
 pub fn request_url(core: &mut Core, raw_url: &str, kind: Kind) -> Result<Vec<Effect>, String> {
-    let valid = validate_http_url(raw_url)?;
+    let valid = validate_public_http_url(raw_url)?;
     let mut expanded = crate::drop::expand_high_res_urls(&valid);
     let primary = if expanded.is_empty() { valid } else { expanded.remove(0) };
     request_url_with_options(core, &primary, kind, None, expanded, None)
+}
+
+/// Validate a public `http://` or `https://` page URL and ask the shell to fetch it via
+/// [`Effect::Fetch`] using [`PUBLIC_FETCH_PREFIX`] so desktop enforces `fetch_public_url`.
+pub fn request_page_url(core: &mut Core, raw_url: &str, kind: Kind) -> Result<Vec<Effect>, String> {
+    let valid = validate_public_http_url(raw_url)?;
+    let mut expanded = crate::drop::expand_high_res_urls(&valid);
+    let primary = if expanded.is_empty() { valid } else { expanded.remove(0) };
+    request_url_inner(core, &primary, kind, None, expanded, None, false, true, None)
+}
+
+/// Fetch multiple selected image URLs discovered from a page, each prefixed with
+/// [`PUREREF_FETCH_PREFIX`] so desktop enforces `fetch_public_url` on every redirect hop.
+pub fn request_page_batch(core: &mut Core, urls: Vec<String>, target: Option<[f64; 2]>) -> Vec<Effect> {
+    if sync::read_only(core) {
+        return vec![Effect::Error(tr("You have view access to this board.").into_owned())];
+    }
+    if core.board.is_none() {
+        return vec![Effect::Error(tr("Open a board before adding media.").into_owned())];
+    }
+    let valid: Vec<String> = urls
+        .into_iter()
+        .filter_map(|u| validate_public_http_url(&u).ok())
+        .collect();
+    if valid.is_empty() {
+        return Vec::new();
+    }
+    let anchor = target.unwrap_or_else(|| core.camera.to_world(core.viewport_center()));
+    let batch_id = if valid.len() > 1 {
+        Some(begin_drop_batch(core, anchor, Vec::new()))
+    } else {
+        None
+    };
+    let mut effects = Vec::new();
+    for url in valid {
+        let mut chain = crate::drop::expand_high_res_urls(&url);
+        let primary = if chain.is_empty() { url } else { chain.remove(0) };
+        let hint = crate::drop::hint_kind_for_url(&primary);
+        match request_url_inner(core, &primary, hint, Some(anchor), chain, batch_id, true, true, None) {
+            Ok(fx) => effects.extend(fx),
+            Err(err) => effects.push(Effect::Error(err)),
+        }
+    }
+    effects
 }
 
 /// Validate a direct `http://` or `https://` media URL with optional drop point, fallbacks, and batch.
@@ -1021,7 +1151,7 @@ pub(crate) fn request_url_with_options(
     fallbacks: Vec<String>,
     batch: Option<u64>,
 ) -> Result<Vec<Effect>, String> {
-    request_url_inner(core, raw_url, kind, target, fallbacks, batch, false, None)
+    request_url_inner(core, raw_url, kind, target, fallbacks, batch, false, true, None)
 }
 
 /// Like [`request_url_with_options`], keeping thumbnail bytes to place when every URL fails.
@@ -1034,9 +1164,10 @@ pub(crate) fn request_url_with_fallback(
     batch: Option<u64>,
     local_fallback: Option<crate::drop::FetchFallback>,
 ) -> Result<Vec<Effect>, String> {
-    request_url_inner(core, raw_url, kind, target, fallbacks, batch, false, local_fallback)
+    request_url_inner(core, raw_url, kind, target, fallbacks, batch, false, true, local_fallback)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn request_url_inner(
     core: &mut Core,
     raw_url: &str,
@@ -1045,9 +1176,14 @@ fn request_url_inner(
     fallbacks: Vec<String>,
     batch: Option<u64>,
     og_tried: bool,
+    public_only: bool,
     local_fallback: Option<crate::drop::FetchFallback>,
 ) -> Result<Vec<Effect>, String> {
-    let url = validate_http_url(raw_url)?;
+    let url = if public_only {
+        validate_public_http_url(raw_url)?
+    } else {
+        validate_http_url(raw_url)?
+    };
     if sync::read_only(core) {
         return Err(tr("You have view access to this board.").into_owned());
     }
@@ -1055,7 +1191,11 @@ fn request_url_inner(
         return Err(tr("Open a board before adding media.").into_owned());
     }
     core.media.next_fetch = core.media.next_fetch.wrapping_add(1).max(1);
-    let purpose = format!("media-url:{}", core.media.next_fetch);
+    let purpose = if public_only {
+        format!("{PUBLIC_FETCH_PREFIX}{}", core.media.next_fetch)
+    } else {
+        format!("media-url:{}", core.media.next_fetch)
+    };
     core.media.pending_fetches.insert(
         purpose.clone(),
         PendingFetch {
@@ -1065,6 +1205,7 @@ fn request_url_inner(
             fallbacks,
             batch,
             og_tried,
+            public_only,
             local_fallback,
             board: core.board_id.clone(),
             exacts: Vec::new(),
@@ -1087,6 +1228,16 @@ pub const PUREREF_FETCH_MAX_BYTES: u64 = 128 * 1024 * 1024;
 /// every resolved address, capped at [`PUREREF_FETCH_MAX_BYTES`]. A `:{w}x{h}` suffix names the
 /// pixel size PureRef recorded (see [`pureref_fetch_expectation`]).
 pub const PUREREF_FETCH_PREFIX: &str = "media-url:pureref:";
+/// `Effect::Fetch` purpose prefix of every other URL download (dropped/pasted links, Add Media URL,
+/// page scrapes). The URL may be a page in disguise that is scraped and followed, so shells fetch it
+/// like [`PUREREF_FETCH_PREFIX`] (public hosts only, re-checked at every redirect hop) but keep any
+/// supported media up to their normal size cap.
+pub const PUBLIC_FETCH_PREFIX: &str = "media-url:public:";
+
+/// Whether a fetch purpose must use the shell's public-only fetcher (see [`PUBLIC_FETCH_PREFIX`]).
+pub fn is_public_fetch(purpose: &str) -> bool {
+    purpose.starts_with(PUBLIC_FETCH_PREFIX) || purpose.starts_with(PUREREF_FETCH_PREFIX)
+}
 
 /// What a PureRef clipboard download must be before a shell stores it: `None` for any other
 /// fetch, `Some(None)` for an image of any size, `Some(Some((w, h)))` for an image of that size.
@@ -1268,6 +1419,7 @@ pub(crate) fn apply_pureref_clipboard(
                         name: g.name.clone(),
                         parent: g.parent_id.and_then(|pid| group_map.get(&pid).cloned()),
                         fill: None,
+                        ..Default::default()
                     },
                 );
             }
@@ -1389,6 +1541,7 @@ fn pump_pureref_batches(core: &mut Core) -> Vec<Effect> {
                     fallbacks: Vec::new(),
                     batch: None,
                     og_tried: true,
+                    public_only: true,
                     local_fallback: None,
                     board: core.board_id.clone(),
                     exacts,
@@ -1888,6 +2041,7 @@ fn place_asset_media(
         asset.dhash,
         matches!(kind, Kind::Image | Kind::Gif),
     );
+    let nearest = default_nearest_sampling(core);
     let board = core.board.as_mut().unwrap();
     let mut node = library::item(&board.new_id(), kind, 0.0, 0.0);
     node.width = asset.width;
@@ -1895,6 +2049,7 @@ fn place_asset_media(
     node.name = label.to_owned();
     node.asset = Some(asset.id);
     node.url = Some(url.to_owned());
+    node.nearest = nearest;
     node.z = board.items().iter().map(|n| n.z).fold(0.0f64, f64::max) + 1.0;
     let mut fx = place_fetched_node(core, node, target, batch);
     crate::dedup::warn_if_duplicate(core, existing_dup, &mut fx);
@@ -1940,13 +2095,35 @@ pub(crate) fn finish_fetch_with_limit(
     let (mime, _, _) = library::probe_media(&bytes).unwrap_or_else(|| ("application/octet-stream".into(), 0., 0.));
     let is_media = library::is_supported_media_mime(&mime);
     if !is_media && !sync::read_only(core) && core.board.is_some() {
-        if !pending.og_tried && looks_like_html(&bytes) {
-            let head = &bytes[..bytes.len().min(512 * 1024)];
+        // Only a public-only fetch may be scraped: its HTML can never come from a private host.
+        if !pending.og_tried && pending.public_only && looks_like_html(&bytes) {
+            let head = &bytes[..bytes.len().min(2 * 1024 * 1024)];
             let html = String::from_utf8_lossy(head);
-            let og_urls = crate::drop::extract_og_images(&html, Some(&pending.url));
-            if !og_urls.is_empty() {
+            let page_urls = crate::drop::extract_page_images(&html, &pending.url);
+            if page_urls.len() > 1 {
+                let batch = pending.batch;
+                let done = core.media.pending_fetches.is_empty() && is_fetching_busy(core);
+                if done { core.media.busy = None; }
+                let from_picker = core.sync.import_media.fetching.as_deref() == Some(purpose);
+                if from_picker {
+                    core.sync.import_media.fetching = None;
+                }
+                prune_finished_batch(core, batch);
+                let mut fx = crate::panels::import_media::open_page_images(
+                    core,
+                    &pending.url,
+                    page_urls,
+                    pending.target,
+                    !from_picker,
+                );
+                if done {
+                    fx.extend(resume_update(core));
+                }
+                return fx;
+            }
+            if !page_urls.is_empty() {
                 let mut next = Vec::new();
-                for og in og_urls {
+                for og in page_urls {
                     for candidate in crate::drop::expand_high_res_urls(&og) {
                         if candidate != pending.url && !next.contains(&candidate) {
                             next.push(candidate);
@@ -1960,6 +2137,7 @@ pub(crate) fn finish_fetch_with_limit(
                 }
                 pending.fallbacks = next;
                 pending.og_tried = true;
+                pending.public_only = true;
             }
         }
         if !pending.fallbacks.is_empty()
@@ -2615,6 +2793,26 @@ mod tests {
     }
 
     #[test]
+    fn every_url_fetch_is_public_only_and_only_public_pages_are_scraped() {
+        let (mut core, _, _) = setup();
+        library::create(&mut core, "Public only", "");
+        // Image-looking links, dropped/pasted links and typed links all refuse private hosts up front.
+        for bad in ["http://127.0.0.1/a.png", "http://localhost/gallery", "http://10.0.0.2/a.jpg", "http://169.254.169.254/latest", "http://[fe80::1]/a.png"] {
+            assert!(request_url(&mut core, bad, Kind::Image).is_err(), "{bad}");
+            assert!(request_url_with_fallback(&mut core, bad, Kind::Image, None, Vec::new(), None, None).is_err(), "{bad}");
+        }
+        // A public one goes to the shell's public-only fetcher (re-checked at every redirect hop).
+        let purpose = fetch_purpose(&request_url(&mut core, "https://example.com/shot.png", Kind::Image).unwrap());
+        assert!(is_public_fetch(&purpose) && !purpose.starts_with(PUREREF_FETCH_PREFIX), "{purpose}");
+        // A reply to a fetch that was not public-only is never scraped, so a redirect to a private page
+        // can not be followed by an automatic request.
+        let html = br#"<html><img src="https://attacker.example/exfil?a=1"></html>"#.to_vec();
+        core.media.pending_fetches.get_mut(&purpose).unwrap().public_only = false;
+        let fx = finish_fetch(&mut core, &purpose, "page", html);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Fetch { .. })), "{fx:?}");
+    }
+
+    #[test]
     fn media_url_rejects_non_http_and_big() {
         let (mut core, _, _) = setup();
         library::create(&mut core, "Media test", "");
@@ -2962,4 +3160,205 @@ impl Core {
         out.sort_by(|a, b| a.rect[1].total_cmp(&b.rect[1]).then(a.rect[0].total_cmp(&b.rect[0])));
         out
     }
+}
+
+// ---- v2 entry points (`v2-media-url`; docs/plans/2026-12-02-v2.md §2.1, #34) ----
+
+/// Default frame step for video items when the decoder does not report frame rate (30 fps).
+const VIDEO_FRAME_STEP: f64 = 1.0 / 30.0;
+
+fn target_playable_id(core: &Core) -> Option<String> {
+    let board = core.board.as_ref()?;
+    if let [single] = core.selection.as_slice()
+        && let Some(item) = board.get(single)
+        && matches!(item.kind, Kind::Gif | Kind::Video)
+    {
+        return Some(item.id.clone());
+    }
+    if let Some(found) = core.selection.iter().find_map(|id| {
+        board
+            .get(id)
+            .filter(|it| matches!(it.kind, Kind::Gif | Kind::Video))
+            .map(|it| it.id.clone())
+    }) {
+        return Some(found);
+    }
+    core.media
+        .active
+        .as_deref()
+        .and_then(|id| board.get(id))
+        .filter(|it| matches!(it.kind, Kind::Gif | Kind::Video))
+        .map(|it| it.id.clone())
+}
+
+/// `PrevFrame` / `NextFrame`: step the selected (or active) GIF, animated WebP, or video by `delta` frames.
+pub fn step_frame(core: &mut Core, delta: i32) -> Vec<Effect> {
+    let Some(id) = target_playable_id(core) else {
+        return Vec::new();
+    };
+    step_frame_id(core, &id, delta)
+}
+
+/// Step a specific GIF, animated WebP, or video item by `delta` frames, pausing playback and wrapping at ends.
+pub(crate) fn step_frame_id(core: &mut Core, id: &str, delta: i32) -> Vec<Effect> {
+    let (kind, asset_duration) = {
+        let Some(item) = core.board.as_ref().and_then(|b| b.get(id)) else {
+            return Vec::new();
+        };
+        if !matches!(item.kind, Kind::Gif | Kind::Video) {
+            return Vec::new();
+        }
+        let dur = item
+            .asset
+            .as_deref()
+            .and_then(|hash| core.library.assets.get(hash))
+            .and_then(|asset| asset.duration);
+        (item.kind, dur)
+    };
+    let pb = core.media.playback.entry(id.to_owned()).or_insert_with(|| Playback {
+        muted: kind != Kind::Video,
+        ..Playback::default()
+    });
+    if pb.duration <= 0.0 && let Some(dur) = asset_duration {
+        pb.duration = dur;
+    }
+    pb.playing = false;
+    match kind {
+        Kind::Gif => {
+            if pb.duration >= 1.0 {
+                let total = pb.duration.round().max(1.0) as i64;
+                let cur = (pb.time.floor() as i64).clamp(0, total - 1);
+                let next = (cur + i64::from(delta)).rem_euclid(total);
+                pb.time = next as f64;
+            } else {
+                pb.time = (pb.time + f64::from(delta)).max(0.0);
+            }
+        }
+        Kind::Video => {
+            let step = f64::from(delta) * VIDEO_FRAME_STEP;
+            if pb.duration > 0.0 {
+                let next = pb.time + step;
+                pb.time = if next < 0.0 {
+                    (pb.duration + next).rem_euclid(pb.duration)
+                } else if next >= pb.duration {
+                    0.0
+                } else {
+                    next
+                };
+            } else {
+                pb.time = (pb.time + step).max(0.0);
+            }
+        }
+        _ => {}
+    }
+    vec![pb.seek_effect(id, pb.time), Effect::View]
+}
+
+/// `CopyFrame`: ask the shell for the current frame (`Effect::ExtractMediaFrame`).
+pub fn copy_frame(core: &mut Core) -> Vec<Effect> {
+    let Some(id) = target_playable_id(core) else {
+        return Vec::new();
+    };
+    copy_frame_id(core, &id)
+}
+
+pub(crate) fn copy_frame_id(core: &mut Core, id: &str) -> Vec<Effect> {
+    if !core.caps.allows(crate::action::Action::CopyFrame) {
+        return Vec::new();
+    }
+    extract_frame_id(core, id, false)
+}
+
+pub(crate) fn extract_frame_id(core: &mut Core, id: &str, drag_out: bool) -> Vec<Effect> {
+    if drag_out && (!core.caps.edit || sync::read_only(core)) {
+        return vec![Effect::Error(tr("You have view access to this board.").into_owned())];
+    }
+    let Some(item) = core.board.as_ref().and_then(|b| b.get(id)) else {
+        return Vec::new();
+    };
+    if !matches!(item.kind, Kind::Gif | Kind::Video) || item.asset.is_none() {
+        return Vec::new();
+    }
+    vec![Effect::ExtractMediaFrame { id: id.to_owned(), drag_out }]
+}
+
+fn frame_item_name(source_name: &str) -> String {
+    let trimmed = source_name.trim();
+    if trimmed.is_empty() {
+        return "frame.png".into();
+    }
+    let stem = match trimmed.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => trimmed,
+    };
+    format!("{stem}-frame.png")
+}
+
+/// `Event::FramePng`: the shell extracted a frame; copy it to clipboard or place it as a static PNG item.
+pub fn on_frame_png(core: &mut Core, id: String, bytes: Vec<u8>, drag_out: bool) -> Vec<Effect> {
+    if !drag_out {
+        if !core.caps.allows(crate::action::Action::CopyFrame) {
+            return Vec::new();
+        }
+        if bytes.is_empty() || library::probe_media(&bytes).is_none() {
+            return vec![Effect::Error(tr("Couldn't extract frame.").into_owned())];
+        }
+        return vec![Effect::CopyImage { bytes, mime: "image/png".into(), text: String::new() }];
+    }
+    if !core.caps.edit || sync::read_only(core) {
+        return vec![Effect::Error(tr("You have view access to this board.").into_owned())];
+    }
+    if core.board.is_none() {
+        return Vec::new();
+    }
+    if let Err(msg) = library::validate_media_bytes(core, &bytes) {
+        return vec![Effect::Error(msg)];
+    }
+    let source = core.board.as_ref().and_then(|b| b.get(&id).cloned());
+    let name = source.as_ref().map_or_else(|| "frame.png".into(), |s| frame_item_name(&s.name));
+    let asset = match library::store_blob(core, &name, &bytes) {
+        Ok(asset) => asset,
+        Err(err) => return vec![Effect::Error(err.to_string())],
+    };
+    if let Err(err) = library::flush_assets(core) {
+        return vec![Effect::Error(err.to_string())];
+    }
+    let nearest = default_nearest_sampling(core);
+    let paste_target = core.paste_at.take();
+    let fallback_center = core.camera.to_world(core.viewport_center());
+    let gap = f64::from(crate::theme::ARRANGE_GAP) / core.camera.zoom.max(1e-6);
+    let mut node = {
+        let board = core.board.as_mut().unwrap();
+        let mut node = library::item(&board.new_id(), Kind::Image, 0.0, 0.0);
+        node.width = asset.width;
+        node.height = asset.height;
+        node.name = name;
+        node.asset = Some(asset.id);
+        node.nearest = nearest;
+        node.z = board.items().iter().map(|n| n.z).fold(0.0f64, f64::max) + 1.0;
+        node
+    };
+    if let Some(pt) = paste_target {
+        node.x = pt[0] - node.width / 2.0;
+        node.y = pt[1] - node.height / 2.0;
+    } else if let Some(src) = source {
+        node.x = src.x + src.width + gap;
+        node.y = src.y;
+    } else {
+        node.x = fallback_center[0] - node.width / 2.0;
+        node.y = fallback_center[1] - node.height / 2.0;
+    }
+    let new_id = node.id.clone();
+    let select = select_new_images(core);
+    let mut effects = core.commit_board(Command::Put { items: vec![node] });
+    if select && !effects.iter().any(|e| matches!(e, Effect::Error(_))) {
+        core.selection = vec![new_id];
+        if !effects.contains(&Effect::Selection) {
+            effects.push(Effect::Selection);
+        }
+    }
+    if !effects.contains(&Effect::View) {
+        effects.push(Effect::View);
+    }
+    effects
 }

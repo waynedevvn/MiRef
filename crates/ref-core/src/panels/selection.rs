@@ -685,15 +685,11 @@ fn build_bar(core: &Core) -> Option<Node> {
     let comments_open = core.dialog == Some(crate::ui::Panel::Comments);
     let props_open = core.dialog == Some(crate::ui::Panel::Properties);
     let read_only = crate::sync::read_only(core);
-    if is_media(item.kind) {
+    if can_attach_link(item.kind) {
         children.push(attach_link_control(core, item, read_only));
-        if core.caps.allows(Action::OpenComments) {
-            children.push(icon_button("sel:comments", "comment.svg", &tr("Comments"), comments_open, false));
-        }
-    } else if item.kind == Kind::Table {
-        if core.caps.allows(Action::OpenComments) {
-            children.push(icon_button("sel:comments", "comment.svg", &tr("Comments"), comments_open, false));
-        }
+    }
+    if (is_media(item.kind) || item.kind == Kind::Table) && core.caps.allows(Action::OpenComments) {
+        children.push(icon_button("sel:comments", "comment.svg", &tr("Comments"), comments_open, false));
     }
     if core.popover.as_deref() == Some(crate::group_fill::POPOVER)
         && let Some(group) = core.fill_picker_group()
@@ -736,7 +732,7 @@ pub fn handle_key(core: &mut Core, id: &str, chord: &keys::Chord, text: String) 
         let Some(item) = core.board.as_ref().and_then(|b| b.get(selected_id)).cloned() else {
             return Vec::new();
         };
-        if !is_media(item.kind) || item.locked || crate::sync::read_only(core) {
+        if !can_attach_link(item.kind) || item.locked || crate::sync::read_only(core) {
             return Vec::new();
         }
         core.setting_drafts.insert(LINK_DRAFT_KEY.into(), text.clone());
@@ -816,6 +812,9 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     }
     if id == "sel:ungroup" && matches!(value, Value::Click) {
         return core.dispatch(Event::Run(Action::Ungroup), &core.ui_state(false, false));
+    }
+    if id == "sel:group-lock" && matches!(value, Value::Click) {
+        return core.dispatch(Event::Run(Action::ToggleGroupLock), &core.ui_state(false, false));
     }
     if matches!(id, "sel:arrange:popover" | "sel:arrange:trigger") && matches!(value, Value::Click) {
         return toggle_popover(core, "sel:arrange:popover");
@@ -932,7 +931,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             crate::media::open(core, &item_id)
         }
         ("sel:attach-link:popover" | "sel:attach-link:trigger" | "sel:attach-link", Value::Click)
-            if is_media(item.kind) =>
+            if can_attach_link(item.kind) =>
         {
             if core.popover.as_deref() == Some(LINK_POPOVER_ID) {
                 core.popover = None;
@@ -950,16 +949,16 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
                 }
             }
         }
-        ("sel:attach-link:close", Value::Click) if is_media(item.kind) => {
+        ("sel:attach-link:close", Value::Click) if can_attach_link(item.kind) => {
             core.setting_drafts.remove(LINK_DRAFT_KEY);
             core.setting_errors.remove(LINK_ERR_KEY);
             if close_popover(core) { vec![Effect::View] } else { Vec::new() }
         }
-        ("sel:attach-link:open", Value::Click) if is_media(item.kind) => {
+        ("sel:attach-link:open", Value::Click) if can_attach_link(item.kind) => {
             core.setting_drafts.remove(LINK_DRAFT_KEY);
             core.setting_errors.remove(LINK_ERR_KEY);
             let closed = close_popover(core);
-            let mut effects = crate::media::open_source_url(core);
+            let mut effects = crate::text::open_item_link(core, &item);
             if closed {
                 push_view(&mut effects);
             }
@@ -1017,6 +1016,33 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         }
         ("sel:bullets", Value::Click) if is_text(item.kind) => {
             apply_edit(core, item_id, Edit::Bullets)
+        }
+        ("sel:checklist", Value::Click) if is_text(item.kind) => {
+            apply_edit(core, item_id, Edit::Checklist)
+        }
+        ("sel:auto-size", Value::Click) if matches!(item.kind, Kind::Text | Kind::Note) => {
+            crate::text::note_action(core, Action::ToggleNoteAutoSize)
+        }
+        ("sel:note-style", Value::Click) if matches!(item.kind, Kind::Text | Kind::Note) => {
+            crate::text::note_action(core, Action::ToggleNoteStyle)
+        }
+        ("sel:copy-format", Value::Click) if is_text(item.kind) => {
+            crate::text::note_action(core, Action::CopyTextFormatting)
+        }
+        ("sel:paste-format", Value::Click) if is_text(item.kind) => {
+            crate::text::note_action(core, Action::PasteTextFormatting)
+        }
+        ("sel:line-height", Value::Text(raw)) if is_text(item.kind) => {
+            let Some(lh) = parse_line_height(&raw) else { return Vec::new() };
+            apply_edit(core, item_id, Edit::LineHeight(lh))
+        }
+        ("sel:para-top", Value::Text(raw)) if is_text(item.kind) => {
+            let Some(px) = parse_px(&raw) else { return Vec::new() };
+            apply_edit(core, item_id, Edit::ParaSpacing { top: Some(px), bottom: None })
+        }
+        ("sel:para-bottom", Value::Text(raw)) if is_text(item.kind) => {
+            let Some(px) = parse_px(&raw) else { return Vec::new() };
+            apply_edit(core, item_id, Edit::ParaSpacing { top: None, bottom: Some(px) })
         }
         ("sel:align", Value::Click) if is_text(item.kind) => {
             let s = edit::summarize_range(&item, core.text_range.clone());
@@ -1181,12 +1207,12 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         ("sel:flip-v", Value::Click) if is_media(item.kind) => {
             run_more(core, &item, Action::FlipVertical)
         }
-        ("sel:attach-link:url", Value::Text(raw)) if is_media(item.kind) && !crate::sync::read_only(core) => {
+        ("sel:attach-link:url", Value::Text(raw)) if can_attach_link(item.kind) && !crate::sync::read_only(core) => {
             core.setting_drafts.insert(LINK_DRAFT_KEY.into(), raw);
             core.setting_errors.remove(LINK_ERR_KEY);
             vec![Effect::View]
         }
-        ("sel:attach-link:save", Value::Click) if is_media(item.kind) && !crate::sync::read_only(core) => {
+        ("sel:attach-link:save", Value::Click) if can_attach_link(item.kind) && !crate::sync::read_only(core) => {
             let raw = core
                 .setting_drafts
                 .get(LINK_DRAFT_KEY)
@@ -1194,10 +1220,10 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
                 .unwrap_or_else(|| item.url.clone().unwrap_or_default());
             save_attach_link(core, &item, &raw)
         }
-        ("sel:attach-link", Value::Text(raw)) if is_media(item.kind) && !crate::sync::read_only(core) => {
+        ("sel:attach-link", Value::Text(raw)) if can_attach_link(item.kind) && !crate::sync::read_only(core) => {
             save_attach_link(core, &item, &raw)
         }
-        ("sel:attach-link:clear", Value::Click) if is_media(item.kind) && !crate::sync::read_only(core) => {
+        ("sel:attach-link:clear", Value::Click) if can_attach_link(item.kind) && !crate::sync::read_only(core) => {
             save_attach_link(core, &item, "")
         }
         ("sel:wrap-frame", Value::Click) if is_media(item.kind) && !crate::sync::read_only(core) => {
@@ -1340,6 +1366,154 @@ fn text_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
             ),
         ];
     }
+
+    let para = edit::summarize_para(item);
+    let line_height_val = if para.line_height > 0. {
+        format!("{:.2}", para.line_height).trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        "1".into()
+    };
+    let top_val = format!("{}", para.top.round());
+    let bottom_val = format!("{}", para.bottom.round());
+    let all_checklist = !item.text.trim().is_empty()
+        && item.text.split('\n').all(|l| l.trim().is_empty() || l.starts_with("☐ ") || l.starts_with("☑ "));
+    let mut typo_children = vec![
+        Node::leaf(
+            "sel:typography:title",
+            Widget::Text { text: tr("Typography").into_owned(), tone: Tone::Normal },
+        ),
+        Node::leaf(
+            "sel:typography:align",
+            Widget::Segmented {
+                label: tr("Alignment").into_owned(),
+                options: align_choices(),
+                value: summary.align.min(3).to_string(),
+                show_label: true,
+            },
+        ),
+        Node::with(
+            "sel:typography:spacing",
+            Widget::Row { gap: 6. },
+            vec![
+                Node::leaf("sel:line-height", Widget::Field {
+                    label: tr("Line height").into_owned(),
+                    value: line_height_val,
+                    placeholder: "1.0".into(),
+                    max_len: 12,
+                    error: String::new(),
+                    disabled: locked,
+                }),
+                Node::leaf("sel:para-top", Widget::Field {
+                    label: tr("Space before").into_owned(),
+                    value: top_val,
+                    placeholder: "0".into(),
+                    max_len: 12,
+                    error: String::new(),
+                    disabled: locked,
+                }),
+                Node::leaf("sel:para-bottom", Widget::Field {
+                    label: tr("Space after").into_owned(),
+                    value: bottom_val,
+                    placeholder: "0".into(),
+                    max_len: 12,
+                    error: String::new(),
+                    disabled: locked,
+                }),
+            ],
+        ),
+        Node::with(
+            "sel:typography:actions",
+            Widget::Row { gap: 6. },
+            vec![
+                Node::leaf(
+                    "sel:strike",
+                    Widget::Button {
+                        label: tr("Strike").into_owned(),
+                        icon: Some("text-strike.svg".into()),
+                        shortcut: None,
+                        selected: summary.strike,
+                        disabled: locked,
+                        danger: false,
+                        swatch: None,
+                    },
+                ),
+                Node::leaf(
+                    "sel:reset-style",
+                    Widget::Button {
+                        label: tr("Reset style").into_owned(),
+                        icon: None,
+                        shortcut: None,
+                        selected: false,
+                        disabled: locked,
+                        danger: false,
+                        swatch: None,
+                    },
+                ),
+            ],
+        ),
+        Node::with(
+            "sel:typography:format-copy",
+            Widget::Row { gap: 6. },
+            vec![
+                Node::leaf(
+                    "sel:copy-format",
+                    Widget::Button {
+                        label: tr("Copy style").into_owned(),
+                        icon: None,
+                        shortcut: core.shortcut_display(Action::CopyTextFormatting),
+                        selected: false,
+                        disabled: false,
+                        danger: false,
+                        swatch: None,
+                    },
+                ),
+                Node::leaf(
+                    "sel:paste-format",
+                    Widget::Button {
+                        label: tr("Paste style").into_owned(),
+                        icon: None,
+                        shortcut: core.shortcut_display(Action::PasteTextFormatting),
+                        selected: false,
+                        disabled: locked,
+                        danger: false,
+                        swatch: None,
+                    },
+                ),
+            ],
+        ),
+    ];
+    if matches!(item.kind, Kind::Text | Kind::Note) {
+        typo_children.push(Node::with(
+            "sel:typography:note-actions",
+            Widget::Row { gap: 6. },
+            vec![
+                Node::leaf(
+                    "sel:auto-size",
+                    Widget::Button {
+                        label: tr("Auto-size").into_owned(),
+                        icon: None,
+                        shortcut: core.shortcut_display(Action::ToggleNoteAutoSize),
+                        selected: item.text_box.is_none(),
+                        disabled: locked,
+                        danger: false,
+                        swatch: None,
+                    },
+                ),
+                Node::leaf(
+                    "sel:note-style",
+                    Widget::Button {
+                        label: tr("Compact").into_owned(),
+                        icon: None,
+                        shortcut: core.shortcut_display(Action::ToggleNoteStyle),
+                        selected: item.compact,
+                        disabled: locked,
+                        danger: false,
+                        swatch: None,
+                    },
+                ),
+            ],
+        ));
+    }
     let typo_id = "sel:typography:popover";
     let typo_open = !locked && core.popover.as_deref() == Some(typo_id);
     let typography = Node::with(
@@ -1357,51 +1531,7 @@ fn text_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
         vec![Node::with(
             "sel:typography:panel",
             Widget::Stack { gap: 8. },
-            vec![
-                Node::leaf(
-                    "sel:typography:title",
-                    Widget::Text { text: tr("Typography").into_owned(), tone: Tone::Normal },
-                ),
-                Node::leaf(
-                    "sel:typography:align",
-                    Widget::Segmented {
-                        label: tr("Alignment").into_owned(),
-                        options: align_choices(),
-                        value: summary.align.min(3).to_string(),
-                        show_label: true,
-                    },
-                ),
-                Node::with(
-                    "sel:typography:actions",
-                    Widget::Row { gap: 6. },
-                    vec![
-                        Node::leaf(
-                            "sel:strike",
-                            Widget::Button {
-                                label: tr("Strike").into_owned(),
-                                icon: Some("text-strike.svg".into()),
-                                shortcut: None,
-                                selected: summary.strike,
-                                disabled: locked,
-                                danger: false,
-                                swatch: None,
-                            },
-                        ),
-                        Node::leaf(
-                            "sel:reset-style",
-                            Widget::Button {
-                                label: tr("Reset style").into_owned(),
-                                icon: None,
-                                shortcut: None,
-                                selected: false,
-                                disabled: locked,
-                                danger: false,
-                                swatch: None,
-                            },
-                        ),
-                    ],
-                ),
-            ],
+            typo_children,
         )],
     );
 
@@ -1425,6 +1555,7 @@ fn text_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
         icon_button("sel:strike-btn", "text-strike.svg", &tr("Strikethrough"), summary.strike, locked),
         highlight,
         icon_button("sel:bullets", "text-list.svg", &tr("Bullet list"), false, locked),
+        icon_button("sel:checklist", "check.svg", &tr("Checklist"), all_checklist, locked),
         icon_button("sel:align", align_icon(summary.align), &align_label(summary.align), false, locked),
         typography,
     ]
@@ -2834,7 +2965,7 @@ fn line_popover_control(
 /// list arrives once the background scan finishes), plus `current` when it is neither (the board
 /// keeps a family another machine had).
 pub fn font_family_choices(current: &str) -> Vec<Choice> {
-    let bundled = ["Plus Jakarta Sans", "Open Sans"];
+    let bundled = ["Plus Jakarta Sans", "Open Sans", "IBM Plex Mono"];
     let installed = ref_text::installed_families();
     let mut names: Vec<&str> = bundled.to_vec();
     if let Some(list) = installed.as_deref() {
@@ -3271,7 +3402,7 @@ pub(crate) fn handle_group_fill(core: &mut Core, id: &str, value: Value) -> Vec<
 }
 
 fn attach_link_control(core: &Core, item: &BoardNode, read_only: bool) -> Node {
-    let has_url = item.url.as_deref().is_some_and(|u| crate::media::validate_http_url(u).is_ok());
+    let has_url = item.url.as_deref().is_some_and(|u| crate::text::validate_link_target(u).is_ok());
     let open = core.popover.as_deref() == Some(LINK_POPOVER_ID);
     let editable = !item.locked && !read_only;
     let link_tip = if has_url { tr("Source link") } else { tr("Attach link") };
@@ -3365,7 +3496,7 @@ pub(crate) fn save_attach_link(core: &mut Core, item: &BoardNode, raw: &str) -> 
         push_view(&mut effects);
         return effects;
     }
-    match crate::media::validate_http_url(trimmed) {
+    match crate::text::validate_link_target(trimmed) {
         Ok(valid) => {
             core.setting_drafts.remove(LINK_DRAFT_KEY);
             core.setting_errors.remove(LINK_ERR_KEY);
@@ -3890,6 +4021,32 @@ fn handle_multi_markup(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         ("sel:strike" | "sel:strike-btn", Value::Click) => {
             let Some(item) = first_text else { return Vec::new() };
             apply_edits(core, ids, Edit::Strike(!edit::summarize_text(item).strike))
+        }
+        ("sel:bullets", Value::Click) if first_text.is_some() => apply_edits(core, ids, Edit::Bullets),
+        ("sel:checklist", Value::Click) if first_text.is_some() => apply_edits(core, ids, Edit::Checklist),
+        ("sel:auto-size", Value::Click) if first_text.is_some() => {
+            crate::text::note_action(core, Action::ToggleNoteAutoSize)
+        }
+        ("sel:note-style", Value::Click) if first_text.is_some() => {
+            crate::text::note_action(core, Action::ToggleNoteStyle)
+        }
+        ("sel:copy-format", Value::Click) if first_text.is_some() => {
+            crate::text::note_action(core, Action::CopyTextFormatting)
+        }
+        ("sel:paste-format", Value::Click) if first_text.is_some() => {
+            crate::text::note_action(core, Action::PasteTextFormatting)
+        }
+        ("sel:line-height", Value::Text(raw)) if first_text.is_some() => {
+            let Some(lh) = parse_line_height(&raw) else { return Vec::new() };
+            apply_edits(core, ids, Edit::LineHeight(lh))
+        }
+        ("sel:para-top", Value::Text(raw)) if first_text.is_some() => {
+            let Some(px) = parse_px(&raw) else { return Vec::new() };
+            apply_edits(core, ids, Edit::ParaSpacing { top: Some(px), bottom: None })
+        }
+        ("sel:para-bottom", Value::Text(raw)) if first_text.is_some() => {
+            let Some(px) = parse_px(&raw) else { return Vec::new() };
+            apply_edits(core, ids, Edit::ParaSpacing { top: None, bottom: Some(px) })
         }
         ("sel:align", Value::Click) => {
             let Some(item) = first_text else { return Vec::new() };
@@ -4440,6 +4597,25 @@ fn is_media(kind: Kind) -> bool {
     matches!(kind, Kind::Image | Kind::Gif | Kind::Video | Kind::Embed)
 }
 
+fn can_attach_link(kind: Kind) -> bool {
+    is_media(kind) || matches!(kind, Kind::Text | Kind::Note)
+}
+
+fn parse_line_height(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    let val = if let Some(pct) = trimmed.strip_suffix('%') {
+        pct.trim().parse::<f64>().ok()? / 100.
+    } else {
+        trimmed.trim_end_matches(['x', 'X']).trim().parse::<f64>().ok()?
+    };
+    (val.is_finite() && val >= 0.).then_some(val)
+}
+
+fn parse_px(raw: &str) -> Option<f64> {
+    let val = raw.trim().trim_end_matches("px").trim().parse::<f64>().ok()?;
+    (val.is_finite() && val >= 0.).then_some(val)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4505,7 +4681,7 @@ mod tests {
         for i in 1..4 {
             let previous = board.get(&format!("item-{}", i-1)).unwrap();
             let next = board.get(&format!("item-{i}")).unwrap();
-            assert!(((next.x - previous.x - previous.width) - f64::from(crate::theme::ARRANGE_GAP)).abs() < 1e-9);
+            assert!(((next.x - previous.x - previous.width) - 10.).abs() < 1e-9);
             assert_eq!(next.y, previous.y);
         }
         assert_eq!(core.selection_gaps().len(), 3);
@@ -5477,7 +5653,8 @@ mod tests {
         // Non-canvas_first (web) leaves text selection toolbar unchanged.
         core.set_capabilities(crate::Capabilities::all());
         let web_tree = core.panel(Panel::Selection).unwrap();
-        assert!(web_tree.find("sel:note-style").is_none());
+        assert!(web_tree.find("sel:more:sub:note-style").is_none());
+        assert!(!web_tree.children.iter().any(|n| n.id == "sel:note-style"));
         assert!(web_tree.find("sel:typography:popover").is_some());
         assert!(web_tree.find("sel:highlight:popover").is_some());
         assert!(matches!(web_tree.find("sel:font-size").unwrap().widget, Widget::Stepper { .. }));
@@ -6595,6 +6772,81 @@ mod tests {
     }
 
     #[test]
+    fn note_links_formatting_checklist_and_group_lock_controls() {
+        let mut note = make_item(Tool::Note, "note");
+        note.kind = Kind::Note;
+        note.text = "Check item".into();
+        let mut target = make_item(Tool::Note, "target");
+        target.kind = Kind::Note;
+        target.text = "Plain".into();
+        let g1 = make_item(Tool::Rectangle, "g1");
+        let g2 = make_item(Tool::Rectangle, "g2");
+
+        let mut core = core_with(note.clone());
+        core.dispatch(
+            Event::Open(Board::from_items("Board", vec![note, target, g1, g2], 1).unwrap()),
+            &Default::default(),
+        );
+        core.selection = vec!["note".into()];
+
+        // Note attach-link enables LINK_POPOVER_ID on notes and validates HTTP(S) + local/.pur links.
+        assert!(crate::text::validate_link_target("../refs/palette.pur").is_ok());
+        assert!(crate::text::validate_link_target("file:///tmp/notes.txt").is_ok());
+        send(&mut core, "sel:attach-link:trigger", Value::Click);
+        assert_eq!(core.popover_id(), Some(LINK_POPOVER_ID));
+        send(&mut core, "sel:attach-link:url", Value::Text("https://example.com/ref".into()));
+        send(&mut core, "sel:attach-link:save", Value::Click);
+        assert_eq!(core.popover_id(), None);
+        assert_eq!(core.board().unwrap().get("note").unwrap().url.as_deref(), Some("https://example.com/ref"));
+        let effects = send(&mut core, "sel:attach-link:open", Value::Click);
+        assert!(effects.iter().any(|e| matches!(e, Effect::OpenUrl(u) if u == "https://example.com/ref")));
+
+        // Checklist, line spacing, auto-size, compact note style, and copy/paste formatting.
+        send(&mut core, "sel:checklist", Value::Click);
+        assert_eq!(core.board().unwrap().get("note").unwrap().text, "☐ Check item");
+        send(&mut core, "sel:line-height", Value::Text("1.6x".into()));
+        send(&mut core, "sel:para-top", Value::Text("6".into()));
+        send(&mut core, "sel:para-bottom", Value::Text("10".into()));
+        let n_tf = core.board().unwrap().get("note").unwrap().text_format.as_ref().unwrap();
+        assert_eq!(n_tf.paras[0].line_height, 1.6);
+        assert_eq!(n_tf.paras[0].top, 6.);
+        assert_eq!(n_tf.paras[0].bottom, 10.);
+
+        let was_auto = core.board().unwrap().get("note").unwrap().text_box.is_none();
+        send(&mut core, "sel:auto-size", Value::Click);
+        assert_eq!(core.board().unwrap().get("note").unwrap().text_box.is_none(), !was_auto);
+        send(&mut core, "sel:note-style", Value::Click);
+        assert!(core.board().unwrap().get("note").unwrap().compact);
+
+        send(&mut core, "sel:copy-format", Value::Click);
+        core.selection = vec!["target".into()];
+        send(&mut core, "sel:paste-format", Value::Click);
+        let t_tf = core.board().unwrap().get("target").unwrap().text_format.as_ref().unwrap();
+        assert_eq!(t_tf.paras[0].line_height, 1.6);
+        assert_eq!(t_tf.paras[0].top, 6.);
+
+        // Group bar exposes sel:group-lock and toggles Group.locked on click.
+        core.selection = vec!["g1".into(), "g2".into()];
+        send(&mut core, "sel:group", Value::Click);
+        let gid = core.board().unwrap().get("g1").unwrap().group.clone().unwrap();
+        assert!(!core.board().unwrap().groups().get(&gid).unwrap().locked);
+        let tree = core.panel(Panel::Selection).unwrap();
+        assert!(matches!(
+            tree.find("sel:group-lock").unwrap().widget,
+            Widget::IconButton { selected: false, .. }
+        ));
+        send(&mut core, "sel:group-lock", Value::Click);
+        assert!(core.board().unwrap().groups().get(&gid).unwrap().locked);
+        let tree = core.panel(Panel::Selection).unwrap();
+        assert!(matches!(
+            tree.find("sel:group-lock").unwrap().widget,
+            Widget::IconButton { selected: true, .. }
+        ));
+        send(&mut core, "sel:group-lock", Value::Click);
+        assert!(!core.board().unwrap().groups().get(&gid).unwrap().locked);
+    }
+
+    #[test]
     fn multi_selection_box_matches_visible_union_on_9682_pur_and_agrees_with_bounds_consumers() {
         if !std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/9682.pur")).exists() { eprintln!("skipped: private fixture fixtures/9682.pur is not in this checkout"); return; }
         let pur_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/9682.pur");
@@ -6831,6 +7083,22 @@ fn multi_controls(core: &Core) -> Node {
         if has_group {
             children.push(icon_button("sel:ungroup", "ungroup.svg", &tr("Ungroup selection"), false, read_only));
         }
+    }
+    let outer_group_locked = if same_group {
+        core.board.as_ref().and_then(|board| {
+            let gid = items.first().and_then(|n| board.item_outermost_group(n))?;
+            board.groups().get(gid).map(|g| g.locked)
+        })
+    } else {
+        None
+    };
+    if let Some(gl) = outer_group_locked.or(group_locked) {
+        let tip = core.shortcut_tooltip(
+            if gl { "Unlock group" } else { "Lock group" },
+            Action::ToggleGroupLock,
+        );
+        let icon = if gl { "unlock.svg" } else { "lock.svg" };
+        children.push(icon_button("sel:group-lock", icon, &tip, gl, read_only));
     }
     if detach_offered(core) {
         children.push(detach_ink_button(read_only || core.editing_text));

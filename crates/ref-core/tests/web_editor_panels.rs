@@ -44,7 +44,7 @@ impl Device for FixedDevice {
 }
 
 /// Spec 6.2 `EDITOR_PANELS`: panels supported by the web editor shell.
-const EDITOR_PANELS: [Panel; 21] = [
+const EDITOR_PANELS: [Panel; 24] = [
     Panel::TopBar,
     Panel::Dock,
     Panel::Selection,
@@ -66,10 +66,13 @@ const EDITOR_PANELS: [Panel; 21] = [
     Panel::Empty,
     Panel::Overlay,
     Panel::Palette,
+    Panel::ManageImages,
+    Panel::ExportImages,
+    Panel::HelpOverlay,
 ];
 
 /// Spec 6.2 panels excluded from step 2.
-const DISALLOWED_PANELS: [Panel; 9] = [
+const DISALLOWED_PANELS: [Panel; 12] = [
     Panel::Library,
     Panel::Versions,
     Panel::Lan,
@@ -79,6 +82,9 @@ const DISALLOWED_PANELS: [Panel; 9] = [
     Panel::Comments,
     Panel::ItemComments,
     Panel::Table,
+    Panel::ExportScene,
+    Panel::LogViewer,
+    Panel::UnsavedPrompt,
 ];
 
 fn editor_core() -> Core {

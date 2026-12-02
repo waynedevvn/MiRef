@@ -12,12 +12,14 @@ pub fn decode_platform(raw: &str) -> Platform {
     }
 }
 
-/// Decode DOM `PointerEvent.button` (`0` = primary, `1` = middle, `2` = secondary, `3+` = aux).
+/// Decode DOM `PointerEvent.button` (`0` = primary, `1` = middle, `2` = secondary, `3` = back,
+/// `4` = forward, others = aux).
 pub fn decode_button(button: i32) -> Button {
     match button {
         0 => Button::Left,
         1 => Button::Middle,
         2 => Button::Right,
+        4 => Button::Aux2,
         _ => Button::Aux,
     }
 }

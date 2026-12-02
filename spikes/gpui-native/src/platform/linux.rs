@@ -13,11 +13,12 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, Raw
 use ref_core::drop::RawImage;
 use ref_core::i18n::tr;
 use ref_core::update::{self, VerifiedRelease};
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Once};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Once};
 
 pub type CanvasSurface = ref_canvas::linux::Surface;
 
@@ -32,6 +33,20 @@ const LINUX_UPDATE_DISABLED_MSG: &str =
 static WARN_HOTKEY: Once = Once::new();
 static WARN_FLAGS: Once = Once::new();
 static WARN_ROTATE_CURSOR: Once = Once::new();
+static WAYLAND_LEVEL_NOTICED: AtomicBool = AtomicBool::new(false);
+static PENDING_NOTICE: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
+static X11_ABOVE_FOLLOWS: LazyLock<Mutex<HashMap<u32, (u64, bool)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static X11_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static MAXIMIZE_OVER_TASKBAR: std::cell::RefCell<HashSet<gpui_kit::WindowId>> =
+        std::cell::RefCell::default();
+}
+
+const WAYLAND_LEVEL_NOTICE: &str = ref_core::i18n::tr_key(
+    "Wayland does not allow apps to change window stacking (Always on top/bottom). Use an X11 session or your compositor's window rules.",
+);
 
 /// No-op RAII drag guard on Linux: GPUI's `ExternalPaths` drag-and-drop already delivers external
 /// file drops on both Wayland and X11.
@@ -183,6 +198,49 @@ pub fn attach_canvas(window: &Window) -> Result<CanvasSurface, String> {
 
 pub fn sync_canvas_bounds(_window: &Window) {}
 
+pub fn unregister_window(window: &Window) {
+    let id = window.window_handle().window_id();
+    MAXIMIZE_OVER_TASKBAR.with(|set| {
+        set.borrow_mut().remove(&id);
+    });
+    if let Some(xid) = x11_window_id(window)
+        && let Ok(mut follows) = X11_ABOVE_FOLLOWS.lock()
+    {
+        follows.remove(&xid);
+    }
+}
+
+pub fn set_rounded_corners(_window: &Window, _rounded: bool) {}
+
+pub fn set_maximize_over_taskbar(window: &Window, over_taskbar: bool) {
+    let id = window.window_handle().window_id();
+    MAXIMIZE_OVER_TASKBAR.with(|set| {
+        let mut set = set.borrow_mut();
+        if over_taskbar {
+            set.insert(id);
+        } else {
+            set.remove(&id);
+        }
+    });
+}
+
+pub fn set_resize_border_width(_window: &Window, _width_px: u32) {}
+
+pub fn focus_window(window: &Window) {
+    if let Some(xid) = x11_window_id(window) {
+        let _ = x11_activate_window(xid);
+    }
+    window.activate_window();
+}
+
+pub fn take_platform_notice() -> Option<String> {
+    PENDING_NOTICE.lock().ok().and_then(|mut slot| slot.take())
+}
+
+pub fn sync_pur_assoc(_file_assoc: bool, _thumbnails: bool) -> std::result::Result<(), String> {
+    Ok(())
+}
+
 pub fn set_window_buttons(_window: &Window, _hidden: bool) {}
 
 pub fn window_minimized(_window: &Window) -> bool {
@@ -190,11 +248,17 @@ pub fn window_minimized(_window: &Window) -> bool {
 }
 
 pub fn window_is_maximized(window: &Window) -> bool {
-    window.is_maximized()
+    window.is_maximized() || window.is_fullscreen()
 }
 
 pub fn toggle_maximize_window(window: &Window, _cx: &mut gpui_kit::App) {
     if window.is_fullscreen() {
+        window.toggle_fullscreen();
+        return;
+    }
+    let id = window.window_handle().window_id();
+    let over_taskbar = MAXIMIZE_OVER_TASKBAR.with(|set| set.borrow().contains(&id));
+    if over_taskbar {
         window.toggle_fullscreen();
     } else {
         window.zoom_window();
@@ -232,18 +296,249 @@ pub fn set_window_frame(window: &Window, rect: [f32; 4], cx: &mut gpui_kit::App)
     });
 }
 
+fn x11_window_id(window: &Window) -> Option<u32> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Xcb(h) => Some(h.window.get()),
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok(),
+        _ => None,
+    }
+}
+
+fn is_wayland_window(window: &Window) -> bool {
+    HasWindowHandle::window_handle(window)
+        .map(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)))
+        .unwrap_or_else(|_| is_wayland_session())
+}
+
+fn emit_wayland_level_notice_once() {
+    if !WAYLAND_LEVEL_NOTICED.swap(true, Ordering::Relaxed) {
+        let msg = tr(WAYLAND_LEVEL_NOTICE).into_owned();
+        eprintln!("miref: {msg}");
+        if let Ok(mut slot) = PENDING_NOTICE.lock() {
+            *slot = Some(msg);
+        }
+    }
+}
+
+struct X11Atoms {
+    net_wm_state: x11rb::protocol::xproto::Atom,
+    state_above: x11rb::protocol::xproto::Atom,
+    state_below: x11rb::protocol::xproto::Atom,
+    active_window: x11rb::protocol::xproto::Atom,
+    client_list: x11rb::protocol::xproto::Atom,
+    wm_name: x11rb::protocol::xproto::Atom,
+    net_wm_name: x11rb::protocol::xproto::Atom,
+    wm_pid: x11rb::protocol::xproto::Atom,
+    window_type: x11rb::protocol::xproto::Atom,
+    window_type_normal: x11rb::protocol::xproto::Atom,
+}
+
+impl X11Atoms {
+    fn intern(conn: &impl x11rb::protocol::xproto::ConnectionExt) -> Option<Self> {
+        let atom = |name: &[u8]| conn.intern_atom(false, name).ok()?.reply().ok().map(|r| r.atom);
+        Some(Self {
+            net_wm_state: atom(b"_NET_WM_STATE")?,
+            state_above: atom(b"_NET_WM_STATE_ABOVE")?,
+            state_below: atom(b"_NET_WM_STATE_BELOW")?,
+            active_window: atom(b"_NET_ACTIVE_WINDOW")?,
+            client_list: atom(b"_NET_CLIENT_LIST")?,
+            wm_name: atom(b"WM_NAME")?,
+            net_wm_name: atom(b"_NET_WM_NAME")?,
+            wm_pid: atom(b"_NET_WM_PID")?,
+            window_type: atom(b"_NET_WM_WINDOW_TYPE")?,
+            window_type_normal: atom(b"_NET_WM_WINDOW_TYPE_NORMAL")?,
+        })
+    }
+}
+
+fn x11_send_state_message(
+    conn: &(impl x11rb::connection::Connection + x11rb::protocol::xproto::ConnectionExt),
+    root: x11rb::protocol::xproto::Window,
+    xid: u32,
+    net_wm_state: x11rb::protocol::xproto::Atom,
+    data: [u32; 5],
+) -> Option<()> {
+    use x11rb::protocol::xproto::{ClientMessageEvent, EventMask};
+    let event = ClientMessageEvent::new(32, xid, net_wm_state, data);
+    conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        event,
+    )
+    .ok()?;
+    conn.flush().ok()?;
+    Some(())
+}
+
+fn x11_activate_window(xid: u32) -> Option<()> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt as _, EventMask};
+    let (conn, screen_num) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots[screen_num].root;
+    let active_atom = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
+    let event = ClientMessageEvent::new(
+        32,
+        xid,
+        active_atom,
+        [super::x11_ewmh::NET_WM_SOURCE_APPLICATION, 0, 0, 0, 0],
+    );
+    conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        event,
+    )
+    .ok()?;
+    conn.flush().ok()?;
+    Some(())
+}
+
+fn x11_active_window(
+    conn: &impl x11rb::protocol::xproto::ConnectionExt,
+    root: x11rb::protocol::xproto::Window,
+    atom_active: x11rb::protocol::xproto::Atom,
+) -> u32 {
+    use x11rb::protocol::xproto::AtomEnum;
+    conn.get_property(false, root, atom_active, AtomEnum::WINDOW, 0, 1)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32()?.next())
+        .unwrap_or(0)
+}
+
+fn ensure_x11_active_watcher() {
+    if X11_WATCHER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("miref-x11-levels".into()).spawn(|| {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::Event as XEvent;
+        use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask};
+        let Ok((conn, screen_num)) = x11rb::connect(None) else {
+            X11_WATCHER_STARTED.store(false, Ordering::Release);
+            return;
+        };
+        let root = conn.setup().roots[screen_num].root;
+        let Some(atoms) = X11Atoms::intern(&conn) else {
+            X11_WATCHER_STARTED.store(false, Ordering::Release);
+            return;
+        };
+        if conn
+            .change_window_attributes(
+                root,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            )
+            .ok()
+            .and_then(|c| c.check().ok())
+            .is_none()
+        {
+            X11_WATCHER_STARTED.store(false, Ordering::Release);
+            return;
+        }
+        loop {
+            match conn.wait_for_event() {
+                Ok(XEvent::PropertyNotify(ev)) if ev.atom == atoms.active_window => {
+                    let active = x11_active_window(&conn, root, atoms.active_window);
+                    let mut updates = Vec::new();
+                    if let Ok(mut follows) = X11_ABOVE_FOLLOWS.lock() {
+                        let own_xids: Vec<u32> = follows.keys().copied().collect();
+                        for (&xid, (target, currently_above)) in follows.iter_mut() {
+                            let next = super::x11_ewmh::above_app_should_float(
+                                *target,
+                                active,
+                                &own_xids,
+                                *currently_above,
+                            );
+                            if next != *currently_above {
+                                *currently_above = next;
+                                updates.push((xid, next));
+                            }
+                        }
+                    }
+                    for (xid, float) in updates {
+                        let action = if float {
+                            super::x11_ewmh::NET_WM_STATE_ADD
+                        } else {
+                            super::x11_ewmh::NET_WM_STATE_REMOVE
+                        };
+                        let _ = x11_send_state_message(
+                            &conn,
+                            root,
+                            xid,
+                            atoms.net_wm_state,
+                            [action, atoms.state_above, 0, super::x11_ewmh::NET_WM_SOURCE_APPLICATION, 0],
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    X11_WATCHER_STARTED.store(false, Ordering::Release);
+                    break;
+                }
+            }
+        }
+    });
+    if spawned.is_err() {
+        X11_WATCHER_STARTED.store(false, Ordering::Release);
+    }
+}
+
+fn x11_apply_window_level(xid: u32, level: ref_core::modes::WindowLevel) -> Option<()> {
+    use x11rb::connection::Connection as _;
+    let (conn, screen_num) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots[screen_num].root;
+    let atoms = X11Atoms::intern(&conn)?;
+    for msg in super::x11_ewmh::plan_level_messages(level, atoms.state_above, atoms.state_below) {
+        let _ = x11_send_state_message(&conn, root, xid, atoms.net_wm_state, msg.0);
+    }
+    match level {
+        ref_core::modes::WindowLevel::AboveApp(target) => {
+            let active = x11_active_window(&conn, root, atoms.active_window);
+            let float = {
+                let mut follows = X11_ABOVE_FOLLOWS.lock().ok()?;
+                let own_xids: Vec<u32> = follows.keys().copied().chain(std::iter::once(xid)).collect();
+                let next = super::x11_ewmh::above_app_should_float(target, active, &own_xids, false);
+                follows.insert(xid, (target, next));
+                next
+            };
+            let action = if float {
+                super::x11_ewmh::NET_WM_STATE_ADD
+            } else {
+                super::x11_ewmh::NET_WM_STATE_REMOVE
+            };
+            let _ = x11_send_state_message(
+                &conn,
+                root,
+                xid,
+                atoms.net_wm_state,
+                [action, atoms.state_above, 0, super::x11_ewmh::NET_WM_SOURCE_APPLICATION, 0],
+            );
+            ensure_x11_active_watcher();
+        }
+        _ => {
+            if let Ok(mut follows) = X11_ABOVE_FOLLOWS.lock() {
+                follows.remove(&xid);
+            }
+        }
+    }
+    Some(())
+}
+
 pub fn set_window_flags(
-    _window: &Window,
+    window: &Window,
     level: ref_core::modes::WindowLevel,
     transparent: bool,
     click_through: bool,
     opacity: f64,
 ) {
-    if level != ref_core::modes::WindowLevel::Normal
-        || transparent
-        || click_through
-        || (opacity - 1.0).abs() > f64::EPSILON
-    {
+    if let Some(xid) = x11_window_id(window) {
+        let _ = x11_apply_window_level(xid, level);
+    } else if is_wayland_window(window) && level != ref_core::modes::WindowLevel::Normal {
+        emit_wayland_level_notice_once();
+    }
+    if transparent || click_through || (opacity - 1.0).abs() > f64::EPSILON {
         WARN_FLAGS.call_once(|| {
             eprintln!("miref: window overlay/transparency flags are not yet supported on Linux");
         });
@@ -251,7 +546,59 @@ pub fn set_window_flags(
 }
 
 pub fn list_app_windows() -> Vec<ref_core::modes::AppWindow> {
-    Vec::new()
+    if is_wayland_session() {
+        return Vec::new();
+    }
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+        return Vec::new();
+    };
+    let root = conn.setup().roots[screen_num].root;
+    let Some(atoms) = X11Atoms::intern(&conn) else {
+        return Vec::new();
+    };
+    let Ok(list_cookie) = conn.get_property(false, root, atoms.client_list, AtomEnum::WINDOW, 0, 1024) else {
+        return Vec::new();
+    };
+    let Ok(list_reply) = list_cookie.reply() else {
+        return Vec::new();
+    };
+    let Some(xids) = list_reply.value32() else {
+        return Vec::new();
+    };
+    let own_pid = std::process::id();
+    let mut raw = Vec::new();
+    for xid in xids {
+        let pid = conn
+            .get_property(false, xid, atoms.wm_pid, AtomEnum::CARDINAL, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32()?.next());
+        let types: Vec<u32> = conn
+            .get_property(false, xid, atoms.window_type, AtomEnum::ATOM, 0, 8)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|it| it.collect()))
+            .unwrap_or_default();
+        let normal_type = types.is_empty() || types.contains(&atoms.window_type_normal);
+        let title = conn
+            .get_property(false, xid, atoms.net_wm_name, AtomEnum::ANY, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .filter(|r| !r.value.is_empty())
+            .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+            .or_else(|| {
+                conn.get_property(false, xid, atoms.wm_name, AtomEnum::ANY, 0, 256)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .filter(|r| !r.value.is_empty())
+                    .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+            })
+            .unwrap_or_default();
+        raw.push(super::x11_ewmh::RawX11Window { xid, pid, normal_type, title });
+    }
+    super::x11_ewmh::filter_x11_windows(raw, own_pid)
 }
 
 pub fn set_overlay_interactive_rects(_window: &Window, _rects: Vec<super::InteractiveRect>) {}
@@ -523,9 +870,151 @@ pub fn write_clipboard_png(png: Vec<u8>, _cx: &mut Context<crate::Studio>) {
     });
 }
 
+/// Put staged file paths on the Linux clipboard as `text/uri-list` (`#113`).
+pub fn write_clipboard_file_paths(paths: &[PathBuf]) -> std::result::Result<(), String> {
+    if paths.is_empty() {
+        return Err("No file paths to copy".into());
+    }
+    let mut uri_list = String::new();
+    for path in paths {
+        uri_list.push_str(&path_to_file_uri(path));
+        uri_list.push_str("\r\n");
+    }
+    let bytes = uri_list.into_bytes();
+    let wayland = is_wayland_session();
+    let ok = if wayland {
+        pipe_to_command("wl-copy", &["--type", "text/uri-list"], &bytes)
+            || pipe_to_command("xclip", &["-selection", "clipboard", "-t", "text/uri-list", "-i"], &bytes)
+    } else {
+        pipe_to_command("xclip", &["-selection", "clipboard", "-t", "text/uri-list", "-i"], &bytes)
+            || pipe_to_command("wl-copy", &["--type", "text/uri-list"], &bytes)
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("Could not copy file list to clipboard (install wl-clipboard or xclip)".into())
+    }
+}
+
+/// Query the live window top-left origin in global logical coordinates (including fullscreen).
+pub fn content_screen_origin(window: &Window) -> Option<[f64; 2]> {
+    if let Some(xid) = x11_window_id(window)
+        && let Some([px, py]) = x11_window_root_origin(xid)
+    {
+        let scale = f64::from(window.scale_factor()).max(1.0);
+        return Some([f64::from(px) / scale, f64::from(py) / scale]);
+    }
+    let bounds = match window.window_bounds() {
+        gpui_kit::WindowBounds::Windowed(b)
+        | gpui_kit::WindowBounds::Maximized(b)
+        | gpui_kit::WindowBounds::Fullscreen(b) => b,
+    };
+    let (x, y) = (f64::from(f32::from(bounds.origin.x)), f64::from(f32::from(bounds.origin.y)));
+    if x.is_finite() && y.is_finite() { Some([x, y]) } else { None }
+}
+
+fn x11_window_root_origin(xid: u32) -> Option<[i32; 2]> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let (conn, screen_num) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots[screen_num].root;
+    let reply = conn.translate_coordinates(xid, root, 0, 0).ok()?.reply().ok()?;
+    Some([i32::from(reply.dst_x), i32::from(reply.dst_y)])
+}
+
+/// Sample one 1×1 screen pixel at window-local logical coordinates on Linux X11 (`#43`).
+pub fn sample_screen_pixel_for_window(
+    window: &Window,
+    local_logical: [f64; 2],
+) -> super::ScreenPixelSample {
+    if is_wayland_session() {
+        return super::ScreenPixelSample::Unavailable;
+    }
+    let Some(xid) = x11_window_id(window) else {
+        return super::ScreenPixelSample::Unavailable;
+    };
+    let Some([ox, oy]) = x11_window_root_origin(xid) else {
+        return super::ScreenPixelSample::Unavailable;
+    };
+    let scale = f64::from(window.scale_factor()).max(1.0);
+    let Some([px, py]) = super::window_local_to_screen_point([f64::from(ox), f64::from(oy)], local_logical, scale) else {
+        return super::ScreenPixelSample::Unavailable;
+    };
+    sample_screen_pixel([px, py])
+}
+
+/// Sample one 1×1 screen pixel on Linux X11 via `x11rb` `get_image` (`#43`).
+/// Wayland forbids unprompted screen reads outside the app, returning `Unavailable`.
+pub fn sample_screen_pixel(global_logical: [f64; 2]) -> super::ScreenPixelSample {
+    if is_wayland_session() {
+        return super::ScreenPixelSample::Unavailable;
+    }
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
+    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+        return super::ScreenPixelSample::Unavailable;
+    };
+    let screen = &conn.setup().roots[screen_num];
+    let Some(visual) = screen
+        .allowed_depths
+        .iter()
+        .flat_map(|d| d.visuals.iter())
+        .find(|v| v.visual_id == screen.root_visual)
+    else {
+        return super::ScreenPixelSample::Unavailable;
+    };
+    let x = global_logical[0].round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+    let y = global_logical[1].round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+    let Ok(cookie) = conn.get_image(ImageFormat::Z_PIXMAP, screen.root, x, y, 1, 1, u32::MAX) else {
+        return super::ScreenPixelSample::Unavailable;
+    };
+    let Ok(reply) = cookie.reply() else {
+        return super::ScreenPixelSample::Unavailable;
+    };
+    match super::x11_ewmh::decode_zpixmap_pixel(
+        &reply.data,
+        visual.red_mask,
+        visual.green_mask,
+        visual.blue_mask,
+    ) {
+        Some(rgba) => super::ScreenPixelSample::Color(rgba),
+        None => super::ScreenPixelSample::Unavailable,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Interactive screen region capture (XDG Screenshot portal)
 // ---------------------------------------------------------------------------
+
+pub fn hide_for_overlay(window: &Window) -> bool {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let Some(xid) = x11_window_id(window) else { return false };
+    let Ok((conn, _)) = x11rb::connect(None) else { return false };
+    if conn.unmap_window(xid).is_ok() {
+        let _ = conn.flush();
+        true
+    } else {
+        false
+    }
+}
+
+pub fn restore_from_overlay(window: &Window, was_hidden: bool) {
+    if !was_hidden {
+        return;
+    }
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    if let Some(xid) = x11_window_id(window)
+        && let Ok((conn, _)) = x11rb::connect(None)
+    {
+        let _ = conn.map_window(xid);
+        let _ = conn.flush();
+        // Round-trip sync so the X server processes MapWindow before EWMH _NET_WM_STATE messages.
+        let _ = conn.get_input_focus().ok().and_then(|c| c.reply().ok());
+        let _ = x11_activate_window(xid);
+    }
+}
 
 pub fn hide_for_capture(_window: &Window) -> bool {
     false

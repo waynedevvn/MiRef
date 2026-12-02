@@ -48,14 +48,26 @@ pub fn is_modifier_key(key: &str) -> bool {
     )
 }
 
+/// Lowercase a key name; letters of any script (`Ж`, `Ä`, `Đ`) fold with Unicode rules (`#162`).
 fn canonical_key(raw: &str) -> String {
-    match raw.to_ascii_lowercase().as_str() {
+    match raw.to_lowercase().as_str() {
         "del" => "delete".into(),
         "esc" => "escape".into(),
         "return" => "enter".into(),
         " " => "space".into(),
         other => other.into(),
     }
+}
+
+/// Whether `key` is a single letter of any script (`a`, `ж`, `ö`, `ư`), so it can bind a shortcut.
+pub fn is_letter_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    chars.next().is_some_and(char::is_alphabetic) && chars.next().is_none()
+}
+
+/// Normalize a live chord from a shell: Unicode-lowercase the key and fold aliases (`Esc`, `Return`, `Ж`).
+pub fn normalize_chord(chord: &Chord) -> Chord {
+    Chord { key: canonical_key(&chord.key), ..chord.clone() }
 }
 
 fn parse_parts(spec: &str) -> Option<SpecParts> {
@@ -192,13 +204,19 @@ fn matches(action: Action, expected: &Chord, chord: &Chord) -> bool {
         && (tool_any_shift || shifted_symbol(expected) || expected.shift == chord.shift)
 }
 
-/// Chords an open text/note editor keeps for itself (PureRef formatting, link, align, macOS Ctrl+H).
-fn text_editor_owns(chord: &Chord) -> bool {
+/// Chords an open text/note editor keeps for itself (PureRef formatting, link, align, macOS Ctrl+H,
+/// font size `⇧⌘.`/`⇧⌘,`, next/previous font `⌥⌘.`/`⌥⌘,`, indent `⌘⇥`/`⇧⌘⇥`, paste plain `⇧⌘V`; `#75,77,79`).
+pub fn text_editor_owns(chord: &Chord) -> bool {
     let primary = chord.cmd || chord.ctrl;
-    let plain_fmt = !chord.alt && !chord.shift && primary && matches!(chord.key.as_str(), "b" | "i" | "u" | "h" | "k");
-    let strike = chord.alt && chord.shift && !chord.cmd && !chord.ctrl && chord.key == "s";
-    let align = !chord.alt && chord.shift && primary && matches!(chord.key.as_str(), "l" | "e" | "r" | "j");
-    plain_fmt || strike || align
+    let key = chord.key.as_str();
+    let plain_fmt = !chord.alt && !chord.shift && primary && matches!(key, "b" | "i" | "u" | "h" | "k");
+    let strike = chord.alt && chord.shift && !chord.cmd && !chord.ctrl && key == "s";
+    let align = !chord.alt && chord.shift && primary && matches!(key, "l" | "e" | "r" | "j");
+    // Shift turns `.`/`,` into `>`/`<` on most layouts and macOS Option into `≥`/`≤`, so every spelling counts.
+    let size_or_font = primary && (chord.shift != chord.alt) && matches!(key, "." | "," | ">" | "<" | "≥" | "≤");
+    let indent = primary && !chord.alt && key == "tab";
+    let paste_plain = primary && chord.shift && !chord.alt && key == "v";
+    plain_fmt || strike || align || size_or_font || indent || paste_plain
 }
 
 /// Whether `chord` is the primary submit chord (`⌘Enter` / `Ctrl+Enter`) for text and comment composers.
@@ -256,6 +274,7 @@ pub fn matches_action(
     platform: Platform,
     overrides: &BTreeMap<String, Vec<String>>,
 ) -> bool {
+    let chord = &normalize_chord(chord);
     effective_specs(action, overrides).iter().any(|spec| {
         parse_for(spec, platform).is_some_and(|expected| matches(action, &expected, chord))
     })
@@ -281,6 +300,7 @@ pub fn resolve_for_with(
     platform: Platform,
     overrides: &BTreeMap<String, Vec<String>>,
 ) -> Option<Action> {
+    let chord = &normalize_chord(chord);
     if state.editing_text && (!(chord.cmd || chord.ctrl || chord.alt || chord.key == "escape") || text_editor_owns(chord)) {
         return None;
     }
@@ -510,6 +530,11 @@ fn format_key_name(key: &str, has_mods: bool, platform: Platform) -> String {
         "arrowright" | "right" => "→".into(),
         "arrowup" | "up" => "↑".into(),
         "arrowdown" | "down" => "↓".into(),
+        // Unicode uppercase for letters of any script, unless it grows (`ß` → `SS`).
+        _ if is_letter_key(key) => {
+            let upper = key.to_uppercase();
+            if upper.chars().count() == 1 { upper } else { key.into() }
+        }
         _ => key.to_ascii_uppercase(),
     }
 }
@@ -641,6 +666,7 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
                 ShortcutEntry { label: "Overlay mode (assets only)", keys: &[K("⌘Y")] },
                 ShortcutEntry { label: "Slideshow", keys: &[K("⌥S")] },
                 ShortcutEntry { label: "Toggle grid", keys: &[K("G")] },
+                ShortcutEntry { label: "Grid: none / dots / lines", keys: &[K("Menu")] },
                 ShortcutEntry { label: "Layers & pages", keys: &[K("⌘J")] },
                 ShortcutEntry { label: crate::i18n::tr_key("Show minimap"), keys: &[K("M")] },
                 ShortcutEntry { label: "Canvas grayscale", keys: &[K("⌥⌘G")] },
@@ -689,6 +715,7 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
                 ShortcutEntry { label: tr_key("Undo / redo"), keys: &[K("⌘Z"), S("/"), K("⇧⌘Z")] },
                 ShortcutEntry { label: tr_key("Cut / copy / paste"), keys: &[K("⌘X"), K("⌘C"), K("⌘V")] },
                 ShortcutEntry { label: tr_key("Duplicate / select all"), keys: &[K("⌘D"), S("/"), K("⌘A")] },
+                ShortcutEntry { label: "Rename…", keys: &[K("F2")] },
                 ShortcutEntry { label: tr_key("Group / ungroup"), keys: &[K("⌘G"), S("/"), K("⇧⌘G")] },
                 ShortcutEntry { label: "Parent items", keys: &[K("P")] },
                 ShortcutEntry { label: "Send to front / back", keys: &[K("↑"), S("/"), K("↓")] },
@@ -751,6 +778,10 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
                 ShortcutEntry { label: "Bold / italic / underline", keys: &[K("⌘B"), K("⌘I"), K("⌘U")] },
                 ShortcutEntry { label: "Strikethrough / insert link", keys: &[K("⌥⇧S"), S("/"), K("⌘K")] },
                 ShortcutEntry { label: "Align left / centre / right / justify", keys: &[K("⇧⌘L"), K("E"), K("R"), K("J")] },
+                ShortcutEntry { label: "Font size up / down", keys: &[K("⇧⌘."), S("/"), K("⇧⌘,")] },
+                ShortcutEntry { label: "Next / previous font", keys: &[K("⌥⌘."), S("/"), K("⌥⌘,")] },
+                ShortcutEntry { label: "Indent / outdent", keys: &[K("⌘⇥"), S("/"), K("⇧⌘⇥")] },
+                ShortcutEntry { label: "Paste without formatting", keys: &[K("⇧⌘V")] },
                 ShortcutEntry { label: tr_key("Open media player"), keys: &[K("Double-click")] },
                 ShortcutEntry { label: tr_key("Delete selected"), keys: &[K("⌫")] },
             ],
@@ -795,6 +826,7 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
                 ShortcutEntry { label: "Overlay mode (assets only)", keys: &[K("Ctrl+Y")] },
                 ShortcutEntry { label: "Slideshow", keys: &[K("Alt+S")] },
                 ShortcutEntry { label: "Toggle grid", keys: &[K("G")] },
+                ShortcutEntry { label: "Grid: none / dots / lines", keys: &[K("Menu")] },
                 ShortcutEntry { label: "Layers & pages", keys: &[K("Ctrl+J")] },
                 ShortcutEntry { label: crate::i18n::tr_key("Show minimap"), keys: &[K("M")] },
                 ShortcutEntry { label: "Canvas grayscale", keys: &[K("Ctrl+Alt+G")] },
@@ -841,6 +873,7 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
                 ShortcutEntry { label: tr_key("Undo / redo"), keys: &[K("Ctrl+Z"), S("/"), K("Ctrl+Shift+Z")] },
                 ShortcutEntry { label: tr_key("Cut / copy / paste"), keys: &[K("Ctrl+X"), K("Ctrl+C"), K("Ctrl+V")] },
                 ShortcutEntry { label: tr_key("Duplicate / select all"), keys: &[K("Ctrl+D"), S("/"), K("Ctrl+A")] },
+                ShortcutEntry { label: "Rename…", keys: &[K("F2")] },
                 ShortcutEntry { label: tr_key("Group / ungroup"), keys: &[K("Ctrl+G"), S("/"), K("Ctrl+Shift+G")] },
                 ShortcutEntry { label: "Parent items", keys: &[K("P")] },
                 ShortcutEntry { label: "Send to front / back", keys: &[K("↑"), S("/"), K("↓")] },
@@ -903,6 +936,10 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
                 ShortcutEntry { label: "Bold / italic / underline", keys: &[K("Ctrl+B"), K("Ctrl+I"), K("Ctrl+U")] },
                 ShortcutEntry { label: "Strikethrough / insert link", keys: &[K("Alt+Shift+S"), S("/"), K("Ctrl+K")] },
                 ShortcutEntry { label: "Align left / centre / right / justify", keys: &[K("Ctrl+Shift+L"), K("E"), K("R"), K("J")] },
+                ShortcutEntry { label: "Font size up / down", keys: &[K("Ctrl+Shift+."), S("/"), K("Ctrl+Shift+,")] },
+                ShortcutEntry { label: "Next / previous font", keys: &[K("Ctrl+Alt+."), S("/"), K("Ctrl+Alt+,")] },
+                ShortcutEntry { label: "Indent / outdent", keys: &[K("Ctrl+Tab"), S("/"), K("Ctrl+Shift+Tab")] },
+                ShortcutEntry { label: "Paste without formatting", keys: &[K("Ctrl+Shift+V")] },
                 ShortcutEntry { label: tr_key("Open media player"), keys: &[K("Double-click")] },
                 ShortcutEntry { label: tr_key("Delete selected"), keys: &[K("Del")] },
             ],
@@ -1476,6 +1513,16 @@ mod tests {
         let editing = State { editing_text: true, has_selection: true, has_items: true, ..State::default() };
         for platform in [Platform::Mac, Platform::Windows] {
             for spec in [
+                "shift+mod+.",
+                "shift+mod+,",
+                "shift+mod+>",
+                "alt+mod+.",
+                "alt+mod+,",
+                "alt+mod+≥",
+                "alt+mod+≤",
+                "mod+tab",
+                "shift+mod+tab",
+                "shift+mod+v",
                 "mod+b",
                 "mod+i",
                 "mod+u",
@@ -1507,5 +1554,25 @@ mod tests {
                 assert_eq!(resolve_for(&chord, &canvas, platform), Some(expected), "{spec} on {platform:?}");
             }
         }
+    }
+
+    #[test]
+    fn unicode_letter_keys_bind_and_resolve() {
+        let state = State { has_selection: true, has_items: true, ..State::default() };
+        // Cyrillic, German, Vietnamese letters: specs normalize to lowercase, live chords fold case.
+        for (spec, live, mac_label) in [("mod+Ж", "Ж", "⌘Ж"), ("alt+ö", "Ö", "⌥Ö"), ("shift+mod+đ", "Đ", "⇧⌘Đ"), ("ư", "ư", "Ư")] {
+            let norm = normalize_spec(spec).unwrap();
+            assert_eq!(norm, spec.to_lowercase(), "{spec}");
+            assert_eq!(display_for(&norm, Platform::Mac), mac_label);
+            let overrides: BTreeMap<String, Vec<String>> = [("new-board".to_string(), vec![norm.clone()])].into();
+            let mut chord = parse_for(&norm, Platform::Mac).unwrap();
+            chord.key = live.into();
+            assert_eq!(resolve_for_with(&chord, &state, Platform::Mac, &overrides), Some(Action::NewBoard), "{spec}");
+            assert_eq!(chord_to_spec(&chord, Platform::Mac).as_deref(), Some(norm.as_str()));
+            assert!(matches_action(Action::NewBoard, &chord, Platform::Mac, &overrides));
+        }
+        assert!(is_letter_key("ж") && is_letter_key("ß") && !is_letter_key("1") && !is_letter_key("ab"));
+        assert_eq!(display_for("ß", Platform::Mac), "ß", "no multi-letter uppercase");
+        assert_eq!(import_json(r#"{"new-board":["mod+Я"]}"#).unwrap().overrides["new-board"], vec!["mod+я".to_string()]);
     }
 }

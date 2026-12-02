@@ -58,6 +58,50 @@ pub(crate) struct Row {
     pub label: String,
     pub shortcut: Option<String>,
     pub enabled: bool,
+    /// Matched character ranges of `label` (`start..end` in chars) to highlight.
+    pub highlight: Vec<(usize, usize)>,
+}
+
+/// Most recent palette commands kept in the `recentCommands` setting.
+const RECENT_MAX: usize = 8;
+
+/// Action ids from the `recentCommands` setting, most recent first (unknown ids dropped).
+pub(crate) fn recent(core: &Core) -> Vec<Action> {
+    let Some(crate::settings::Value::Text(json)) = core.settings.get("recentCommands") else { return Vec::new() };
+    serde_json::from_str::<Vec<String>>(json)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|id| action::from_id(id))
+        .collect()
+}
+
+/// Move `action` to the front of `recentCommands` and persist it.
+fn remember(core: &mut Core, action: Action) -> Vec<Effect> {
+    let mut ids: Vec<String> = recent(core).into_iter().filter(|a| *a != action).map(|a| a.id().to_owned()).collect();
+    ids.insert(0, action.id().to_owned());
+    ids.truncate(RECENT_MAX);
+    let json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into());
+    match crate::settings::save_key(&*core.store, &mut core.settings, "recentCommands", crate::settings::Value::Text(json)) {
+        Ok(()) => Vec::new(),
+        Err(error) => vec![Effect::Error(error.to_string())],
+    }
+}
+
+/// Typing a printable character while the context menu is open closes it and opens the palette
+/// seeded with that text (`#55`). `None` when the key is not such a character.
+pub(crate) fn type_from_context_menu(core: &mut Core, chord: &Chord) -> Option<Vec<Effect>> {
+    if !core.popover.as_deref().is_some_and(|p| p.starts_with("ctx:")) || chord.cmd || chord.ctrl || chord.alt {
+        return None;
+    }
+    let mut chars = chord.key.chars();
+    let ch = chars.next().filter(|c| !c.is_control() && !c.is_whitespace())?;
+    if chars.next().is_some() || !core.caps.allows(Action::CommandPalette) {
+        return None;
+    }
+    let text: String = if chord.shift { ch.to_uppercase().collect() } else { ch.to_string() };
+    let effects = open(core, Mode::Commands);
+    core.palette.query = text;
+    Some(effects)
 }
 
 /// PureRef words that find an action whose MiRef label is different ("Equal width").
@@ -98,9 +142,11 @@ pub(crate) fn rows(core: &Core) -> Vec<Row> {
                     continue;
                 }
                 let Some(score) = crate::fuzzy::score(query, &haystack(&spec)) else { continue };
+                let label = tr_str(spec.label).into_owned();
                 scored.push((score, order, Row {
                     target: Target::Action(spec.action),
-                    label: tr_str(spec.label).into_owned(),
+                    highlight: highlight(query, &label),
+                    label,
                     shortcut: core.shortcut_display(spec.action),
                     enabled: action::enabled_for(spec.action, &state, core.caps),
                 }));
@@ -109,16 +155,39 @@ pub(crate) fn rows(core: &Core) -> Vec<Row> {
         Mode::AppWindows(list) => {
             for (order, w) in list.iter().enumerate() {
                 let Some(score) = crate::fuzzy::score(query, &w.label) else { continue };
-                scored.push((score, order, Row { target: Target::Window(w.id), label: w.label.clone(), shortcut: None, enabled: true }));
+                scored.push((score, order, Row {
+                    target: Target::Window(w.id),
+                    highlight: highlight(query, &w.label),
+                    label: w.label.clone(),
+                    shortcut: None,
+                    enabled: true,
+                }));
             }
         }
     }
     if query.trim().is_empty() {
-        scored.sort_by_key(|(_, order, row)| (!row.enabled, *order));
+        // Recently run commands first (most recent on top), then enabled rows in catalogue order.
+        let recent = recent(core);
+        let rank = |row: &Row| match row.target {
+            Target::Action(a) => recent.iter().position(|r| *r == a).unwrap_or(usize::MAX),
+            Target::Window(_) => usize::MAX,
+        };
+        scored.sort_by_key(|(_, order, row)| (rank(row), !row.enabled, *order));
     } else {
         scored.sort_by_key(|(score, order, _)| (-score, *order));
     }
     scored.into_iter().map(|(_, _, row)| row).collect()
+}
+
+/// Highlight spans of the visible label; empty when only the keywords or the English name matched.
+fn highlight(query: &str, label: &str) -> Vec<(usize, usize)> {
+    crate::fuzzy::matches(query, label).map(|(_, spans)| spans).unwrap_or_default()
+}
+
+/// Highlight spans (`start..end` chars of the label) for each visible palette row, in row order;
+/// shells draw `palette:row:<i>` labels with these ranges emphasised.
+pub fn highlights(core: &Core) -> Vec<Vec<(usize, usize)>> {
+    rows(core).into_iter().map(|row| row.highlight).collect()
 }
 
 fn row_id(i: usize) -> String {
@@ -155,7 +224,7 @@ pub fn build(core: &Core) -> Option<Node> {
         .iter()
         .enumerate()
         .map(|(i, row)| {
-            Node::leaf(
+            let mut node = Node::leaf(
                 row_id(i),
                 Widget::Button {
                     label: row.label.clone(),
@@ -166,7 +235,9 @@ pub fn build(core: &Core) -> Option<Node> {
                     danger: false,
                     swatch: None,
                 },
-            )
+            );
+            node.highlight = row.highlight.clone();
+            node
         })
         .collect();
     let body = if items.is_empty() {
@@ -185,7 +256,10 @@ fn run_row(core: &mut Core, index: usize) -> Vec<Effect> {
     }
     let mut effects = close(core);
     match row.target {
-        Target::Action(action) => effects.extend(core.run_action(action)),
+        Target::Action(action) => {
+            effects.extend(remember(core, action));
+            effects.extend(core.run_action(action));
+        }
         Target::Window(id) => effects.extend(crate::modes::set_level(core, WindowLevel::AboveApp(id))),
     }
     effects
@@ -270,6 +344,18 @@ mod tests {
     }
 
     #[test]
+    fn row_nodes_carry_the_highlight_spans() {
+        let mut core = open_cmds();
+        typed(&mut core, "norm");
+        let tree = build(&core).unwrap();
+        let spans = highlights(&core);
+        assert!(!spans.is_empty() && spans.iter().any(|s| !s.is_empty()));
+        for (i, span) in spans.iter().enumerate() {
+            assert_eq!(&tree.find(&row_id(i)).unwrap().highlight, span);
+        }
+    }
+
+    #[test]
     fn keywords_find_labelled_rows_and_sorting() {
         let mut core = open_cmds();
         typed(&mut core, "norm");
@@ -335,4 +421,59 @@ mod tests {
         assert_eq!(core.modes.level, WindowLevel::AboveApp(9));
         assert_eq!(core.dialog, None);
     }
+
+    #[test]
+    fn rows_carry_label_highlight_spans() {
+        let mut core = open_cmds();
+        typed(&mut core, "sel all");
+        let row = rows(&core).into_iter().next().unwrap();
+        assert_eq!(row.label, "Select all");
+        assert_eq!(row.highlight, vec![(0, 3), (7, 10)]);
+        assert_eq!(highlights(&core)[0], row.highlight);
+        typed(&mut core, "norm");
+        let eq = rows(&core).into_iter().find(|r| r.label == "Equal width").unwrap();
+        assert!(eq.highlight.is_empty(), "keyword-only match highlights nothing");
+    }
+
+    #[test]
+    fn recent_commands_lead_the_empty_query() {
+        let mut core = open_cmds();
+        for q in ["select all", "fit all"] {
+            open(&mut core, Mode::Commands);
+            typed(&mut core, q);
+            key(&mut core, "enter");
+        }
+        assert_eq!(recent(&core)[..2], [Action::FitAll, Action::SelectAll]);
+        open(&mut core, Mode::Commands);
+        let top: Vec<_> = rows(&core).into_iter().take(2).map(|r| r.target).collect();
+        assert_eq!(top, vec![Target::Action(Action::FitAll), Target::Action(Action::SelectAll)]);
+        typed(&mut core, "select all");
+        assert_eq!(rows(&core)[0].target, Target::Action(Action::SelectAll), "a query ranks by score");
+    }
+
+    #[test]
+    fn typing_in_context_menu_opens_seeded_palette() {
+        let mut core = open_cmds();
+        close(&mut core);
+        let state = core.ui_state(false, false);
+        core.popover = Some("ctx:canvas:10,10".into());
+        core.dispatch(Event::Key(keys::parse("shift+f").unwrap()), &state);
+        assert_eq!(core.dialog, Some(Panel::Palette));
+        assert_eq!((core.palette.query.as_str(), core.popover.as_ref()), ("F", None));
+        // Modifier chords and named keys keep their normal meaning.
+        close(&mut core);
+        core.popover = Some("ctx:canvas:10,10".into());
+        core.dispatch(Event::Key(keys::parse("escape").unwrap()), &state);
+        assert_ne!(core.dialog, Some(Panel::Palette));
+        // Non-Latin letters seed it too; without a context menu letters stay canvas keys.
+        core.popover = Some("ctx:item:1,1".into());
+        let mut ch = keys::parse("a").unwrap();
+        ch.key = "ж".into();
+        core.dispatch(Event::Key(ch.clone()), &state);
+        assert_eq!(core.palette.query, "ж");
+        close(&mut core);
+        core.dispatch(Event::Key(ch), &state);
+        assert_ne!(core.dialog, Some(Panel::Palette));
+    }
 }
+

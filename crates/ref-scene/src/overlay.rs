@@ -568,6 +568,8 @@ pub fn overlay_with(
         });
     }
 
+    push_window_state(&mut parts, core, viewport, &resolve);
+
     Overlay {
         cursor,
         selection_box,
@@ -576,6 +578,94 @@ pub fn overlay_with(
         context_menu_at,
         parts,
     }
+}
+
+/// The window states PureRef reports: always on top / bottom, click-through, locked window.
+pub(crate) fn window_states(modes: &ref_core::modes::State) -> Vec<&'static str> {
+    use ref_core::modes::WindowLevel;
+    let mut out = Vec::new();
+    match modes.effective_level() {
+        WindowLevel::Top | WindowLevel::AboveApp(_) => out.push("Always on top"),
+        WindowLevel::Bottom => out.push("Always on bottom"),
+        WindowLevel::Normal => {}
+    }
+    if modes.effective_click_through() {
+        out.push("Click-through");
+    }
+    if modes.window_locked {
+        out.push("Window locked");
+    }
+    out
+}
+
+fn setting_on(core: &Core, key: &str, default: bool) -> bool {
+    match core.settings().get(key) {
+        Some(ref_core::settings::Value::Bool(on)) => *on,
+        _ => default,
+    }
+}
+
+/// `windowStatePopup` (#127): a pill naming the current window state at the top centre (its key
+/// changes with the state, so the shell shows it afresh and may fade it); `sceneStatusIcon` (#136):
+/// one compact glyph per active state in the chosen viewport corner.
+fn push_window_state(parts: &mut Vec<Part>, core: &Core, viewport: Option<[f32; 2]>, resolve: &dyn Fn(u32) -> String) {
+    let states = window_states(core.modes());
+    let Some([vw, vh]) = viewport else { return };
+    if states.is_empty() || core.modes().overlay || core.modes().slideshow.is_some() {
+        return;
+    }
+    if setting_on(core, "windowStatePopup", true) {
+        let text = states.join(" · ");
+        parts.push(Part::Label {
+            key: format!("window-state:{text}"),
+            at: [vw / 2., theme::SPACE_14],
+            anchor: LabelAnchor::TopCenter,
+            style: LabelStyle::QuietPill,
+            text,
+            secondary: None,
+            bg: Some(resolve(theme::DRAG_PILL_BG)),
+            border: Some(resolve(theme::LINE_SOFT)),
+            color: Some(resolve(theme::MUTED)),
+            dot: None,
+            opacity: theme::QUIET_PILL_OPACITY,
+        });
+    }
+    let corner = match core.settings().get("sceneStatusIcon") {
+        Some(ref_core::settings::Value::Text(v)) => v.as_str(),
+        _ => "bottomRight",
+    };
+    let glyphs: String = states
+        .iter()
+        .map(|s| match *s {
+            "Always on top" => '⤒',
+            "Always on bottom" => '⤓',
+            "Click-through" => '◌',
+            _ => '🔒',
+        })
+        .collect();
+    let inset = theme::SPACE_14;
+    // A `TopRight` anchor does not exist: estimate the glyph run's width from its count.
+    let width = glyphs.chars().count() as f32 * 14. + 12.;
+    let (at, anchor) = match corner {
+        "off" => return,
+        "bottomLeft" => ([inset, vh - inset], LabelAnchor::BottomLeft),
+        "topLeft" => ([inset, inset], LabelAnchor::TopLeft),
+        "topRight" => ([vw - inset - width, inset], LabelAnchor::TopLeft),
+        _ => ([vw - inset, vh - inset], LabelAnchor::BottomRight),
+    };
+    parts.push(Part::Label {
+        key: "scene-status".into(),
+        at,
+        anchor,
+        style: LabelStyle::Badge,
+        text: glyphs,
+        secondary: Some(states.join(", ")),
+        bg: Some(resolve(theme::DRAG_PILL_BG)),
+        border: Some(resolve(theme::LINE_SOFT)),
+        color: Some(resolve(theme::MUTED)),
+        dot: None,
+        opacity: theme::QUIET_PILL_OPACITY,
+    });
 }
 
 fn push_crop_overlay(parts: &mut Vec<Part>, core: &Core, item: &Item, resolve: &dyn Fn(u32) -> String) {

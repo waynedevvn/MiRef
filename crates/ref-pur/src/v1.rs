@@ -3,7 +3,6 @@
 //! GraphicsImageItem / GraphicsTextItem records, folder string, then a table
 //! coupling item ids to image byte ranges.
 
-#[cfg(test)]
 use crate::geom::put_qstring;
 use crate::geom::{Aff, Placement, f64_at, png_len, qstring, slice, u32_at, u64_at};
 use crate::{PurBoard, PurImage, PurText};
@@ -344,21 +343,17 @@ pub fn read(d: &[u8]) -> Result<PurBoard> {
 
 // ---------------------------------------------------------------- writer
 
-#[cfg(test)]
 fn put_f64(o: &mut Vec<u8>, v: f64) {
     o.extend_from_slice(&v.to_be_bytes());
 }
-#[cfg(test)]
 fn put_u32(o: &mut Vec<u8>, v: u32) {
     o.extend_from_slice(&v.to_be_bytes());
 }
-#[cfg(test)]
 fn put_matrix(o: &mut Vec<u8>, a: &Aff) {
     for v in [a.a, a.b, 0.0, a.c, a.d, 0.0] {
         put_f64(o, v);
     }
 }
-#[cfg(test)]
 fn put_color(o: &mut Vec<u8>, c: [u8; 4]) {
     o.push(1); // RGB
     for v in [c[3], c[0], c[1], c[2]] {
@@ -367,7 +362,6 @@ fn put_color(o: &mut Vec<u8>, c: [u8; 4]) {
 }
 
 /// PNG bytes for an image (re-encoded when not PNG or when grayscale is baked).
-#[cfg(test)]
 fn png_for(i: &PurImage) -> Result<(Vec<u8>, u32, u32)> {
     // An upright PNG goes as is; one with an `eXIf` turn is re-encoded upright, since 1.x
     // ignores EXIF and would show it sideways.
@@ -388,7 +382,6 @@ fn png_for(i: &PurImage) -> Result<(Vec<u8>, u32, u32)> {
     Ok((out, img.width(), img.height()))
 }
 
-#[cfg(test)]
 pub fn write(board: &PurBoard) -> Result<Vec<u8>> {
     // unique PNGs, each with the placements that use it
     struct Stored {
@@ -564,4 +557,54 @@ pub fn write(board: &PurBoard) -> Result<Vec<u8>> {
     put_qstring(&mut h, &sum);
     o[40..108].copy_from_slice(&h);
     Ok(o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upright_color_png_passes_through_untouched() {
+        let mut png = Vec::new();
+        image::RgbImage::from_pixel(5, 3, image::Rgb([200, 10, 90]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let img = PurImage {
+            source_id: None,
+            bytes: png.clone(),
+            ext: "png".into(),
+            name: "p".into(),
+            x: 0.0,
+            y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation: 0.0,
+            crop: None,
+            z: 0.0,
+            grayscale: false,
+            placed: true,
+            source: String::new(),
+            origin: String::new(),
+            source_path: String::new(),
+            opacity: 1.0,
+            locked: false,
+            comment: None,
+            playback_state: 0,
+            playback_frame: 0,
+            playback_speed: 1.0,
+            smooth: true,
+        };
+        assert_eq!(png_for(&img).unwrap().0, png);
+        let board = PurBoard {
+            version: String::new(),
+            images: vec![img],
+            texts: vec![],
+            groups: vec![],
+            drawings: vec![],
+            scene: Default::default(),
+            warnings: vec![],
+        };
+        let file = crate::write_v1_bytes(&board).unwrap();
+        assert!(file.windows(png.len()).any(|w| w == png.as_slice()), "original PNG bytes in the file");
+    }
 }

@@ -158,6 +158,18 @@ pub enum Edit {
     Align(u8),
     /// Toggle bullet prefixes.
     Bullets,
+    /// Toggle checklist prefixes (`"☐ "` / `"☑ "`).
+    Checklist,
+    /// Switch between comfortable (`false`) and compact (`true`) note padding.
+    Compact(bool),
+    /// Switch between auto-sized (`true`) and manual-wrap (`false`) note bounds.
+    AutoSize(bool),
+    /// Set paragraph line-height factor (`0.0` = natural, otherwise `0.5..=4.0`).
+    LineHeight(f64),
+    /// Set paragraph top and/or bottom spacing (`0.0..=512.0`).
+    ParaSpacing { top: Option<f64>, bottom: Option<f64> },
+    /// Adjust paragraph indentation by `delta` (clamped `0.0..=400.0`) over `para_range` (or all paragraphs).
+    Indent { delta: f64, para_range: Option<(usize, usize)> },
     /// Set a text run bold state.
     Bold(bool),
     /// Set a text run italic state.
@@ -306,6 +318,7 @@ pub fn is_compatible(item: &Node, edit: &Edit) -> bool {
         | Edit::FontFamily(_)
         | Edit::Align(_)
         | Edit::Bullets
+        | Edit::Checklist
         | Edit::Bold(_)
         | Edit::Italic(_)
         | Edit::Underline(_)
@@ -315,6 +328,10 @@ pub fn is_compatible(item: &Node, edit: &Edit) -> bool {
             item.kind,
             Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse | Kind::Chip | Kind::Table
         ),
+        Edit::Compact(_) | Edit::AutoSize(_) => matches!(item.kind, Kind::Text | Kind::Note),
+        Edit::LineHeight(_) | Edit::ParaSpacing { .. } | Edit::Indent { .. } => {
+            matches!(item.kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse)
+        }
         Edit::Name(_) | Edit::Link(_) | Edit::FreeRatio(_) | Edit::Grayscale(_) | Edit::Locked(_) => true,
         Edit::ImageAdjust(_) => matches!(item.kind, Kind::Image | Kind::Gif | Kind::Video),
         Edit::NoteStyle(_) => matches!(item.kind, Kind::Note | Kind::Text),
@@ -334,6 +351,12 @@ pub fn apply(item: &mut Node, edit: &Edit) {
         Edit::BoxFill(fill) => set_box_fill(item, fill.clone()),
         Edit::Align(align) => set_align(item, *align),
         Edit::Bullets => toggle_bullets(item),
+        Edit::Checklist => toggle_checklist(item),
+        Edit::Compact(compact) => set_compact(item, *compact),
+        Edit::AutoSize(auto) => set_auto_size(item, *auto),
+        Edit::LineHeight(line_height) => set_line_height(item, *line_height),
+        Edit::ParaSpacing { top, bottom } => set_para_spacing(item, *top, *bottom),
+        Edit::Indent { delta, para_range } => adjust_indent(item, *delta, *para_range),
         Edit::Bold(value) => map_runs(item, |run| {
             run.bold = *value;
             run.weight = if *value { 700 } else { 400 };
@@ -359,26 +382,7 @@ pub fn apply(item: &mut Node, edit: &Edit) {
                 padding: pad,
             });
         }
-        Edit::NoteStyle(compact) => {
-            item.compact = *compact;
-            let pad = text::style_padding(*compact);
-            let format = ensure_format(item);
-            format.padding = pad;
-            let (from_align, to_align) = if *compact { (1, 0) } else { (0, 1) };
-            if format.paras.is_empty() {
-                format.paras.push(TextPara {
-                    align: to_align,
-                    top: 0.,
-                    bottom: 0.,
-                    indent: 0.,
-                    line_height: 0.,
-                });
-            } else if format.paras.iter().all(|para| para.align == from_align) {
-                for para in &mut format.paras {
-                    para.align = to_align;
-                }
-            }
-        }
+        Edit::NoteStyle(compact) => set_compact(item, *compact),
         Edit::Color(target, color) => apply_color_target(item, *target, color.clone()),
         Edit::SyncTableSize => sync_table_size(item),
         Edit::Name(name) => {
@@ -701,22 +705,45 @@ pub fn set_box_fill(item: &mut Node, fill: String) {
     item.fill = fill;
 }
 
-/// Set paragraph alignment for every text line.
-pub fn set_align(item: &mut Node, align: u8) {
+/// Summarize the first paragraph's spacing/indent/alignment properties.
+pub fn summarize_para(item: &Node) -> TextPara {
+    item.text_format
+        .as_ref()
+        .and_then(|format| format.paras.first())
+        .cloned()
+        .unwrap_or(TextPara { align: 0, top: 0., bottom: 0., indent: 0., line_height: 0. })
+}
+
+pub(crate) fn ensure_paras(item: &mut Node) -> &mut TextFormat {
     let count = item.text.split('\n').count().max(1);
     let format = ensure_format(item);
-    for para in &mut format.paras {
-        para.align = align;
-    }
     let template = format.paras.first().cloned().unwrap_or(TextPara {
-        align,
+        align: 0,
         top: 0.,
         bottom: 0.,
         indent: 0.,
         line_height: 0.,
     });
     while format.paras.len() < count {
-        format.paras.push(TextPara { align, ..template.clone() });
+        format.paras.push(template.clone());
+    }
+    format
+}
+
+/// Set paragraph alignment for every text line.
+pub fn set_align(item: &mut Node, align: u8) {
+    let format = ensure_paras(item);
+    for para in &mut format.paras {
+        para.align = align;
+    }
+}
+
+fn replace_text_preserving_runs(item: &mut Node, next: String) {
+    if next != item.text {
+        if let Some(format) = item.text_format.take() {
+            item.text_format = Some(text::retext(format, &item.text, &next));
+        }
+        item.text = next;
     }
 }
 
@@ -732,16 +759,120 @@ pub fn toggle_bullets(item: &mut Node) {
             } else if all_bulleted {
                 line.strip_prefix("• ").unwrap_or(line).to_owned()
             } else {
-                format!("• {line}")
+                let body = line.strip_prefix("☐ ").or_else(|| line.strip_prefix("☑ ")).unwrap_or(line);
+                format!("• {body}")
             }
         })
         .collect::<Vec<_>>()
         .join("\n");
-    if next != item.text {
-        if let Some(format) = item.text_format.take() {
-            item.text_format = Some(text::retext(format, &item.text, &next));
+    replace_text_preserving_runs(item, next);
+}
+
+/// Toggle `"☐ "` / `"☑ "` checklist prefixes and preserve text formatting spans.
+pub fn toggle_checklist(item: &mut Node) {
+    let lines: Vec<&str> = item.text.split('\n').collect();
+    let has_content = lines.iter().any(|line| !line.trim().is_empty());
+    let all_checklist = has_content
+        && lines.iter().all(|line| {
+            line.trim().is_empty() || line.starts_with("☐ ") || line.starts_with("☑ ")
+        });
+    let next = if !has_content && lines.len() == 1 {
+        "☐ ".to_owned()
+    } else {
+        lines
+            .iter()
+            .map(|line| {
+                if line.trim().is_empty() {
+                    (*line).to_owned()
+                } else if all_checklist {
+                    line.strip_prefix("☐ ")
+                        .or_else(|| line.strip_prefix("☑ "))
+                        .unwrap_or(line)
+                        .to_owned()
+                } else if line.starts_with("☐ ") || line.starts_with("☑ ") {
+                    (*line).to_owned()
+                } else {
+                    let body = line.strip_prefix("• ").unwrap_or(line);
+                    format!("☐ {body}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    replace_text_preserving_runs(item, next);
+}
+
+/// Switch a note between comfortable (`false`, 16px, centred) and compact (`true`, 4px, left) style.
+pub fn set_compact(item: &mut Node, compact: bool) {
+    if !matches!(item.kind, Kind::Text | Kind::Note) {
+        return;
+    }
+    item.compact = compact;
+    let pad = text::style_padding(compact);
+    let format = ensure_format(item);
+    format.padding = pad;
+    let (from_align, to_align) = if compact { (1, 0) } else { (0, 1) };
+    if format.paras.is_empty() {
+        format.paras.push(TextPara {
+            align: to_align,
+            top: 0.,
+            bottom: 0.,
+            indent: 0.,
+            line_height: 0.,
+        });
+    } else if format.paras.iter().all(|para| para.align == from_align) {
+        for para in &mut format.paras {
+            para.align = to_align;
         }
-        item.text = next;
+    }
+}
+
+/// Switch a note between auto-size (`text_box = None`) and fixed-width wrap.
+pub fn set_auto_size(item: &mut Node, auto: bool) {
+    if !matches!(item.kind, Kind::Text | Kind::Note) {
+        return;
+    }
+    if auto {
+        item.text_box = None;
+    } else if item.text_box.is_none() {
+        let scale = if item.text_scale.is_finite() && item.text_scale > 0. { item.text_scale } else { 1. };
+        item.text_box = Some([(item.width / scale).max(1.), (item.height / scale).max(1.)]);
+    }
+}
+
+/// Set paragraph line-height factor (`0.0` = natural, otherwise `0.5..=4.0`).
+pub fn set_line_height(item: &mut Node, line_height: f64) {
+    if !line_height.is_finite() {
+        return;
+    }
+    let clamped = if line_height <= 0. { 0. } else { ((line_height * 100.).round() / 100.).clamp(0.5, 4.0) };
+    for para in &mut ensure_paras(item).paras {
+        para.line_height = clamped;
+    }
+}
+
+/// Set paragraph top and/or bottom spacing (`0.0..=512.0`).
+pub fn set_para_spacing(item: &mut Node, top: Option<f64>, bottom: Option<f64>) {
+    for para in &mut ensure_paras(item).paras {
+        if let Some(t) = top && t.is_finite() {
+            para.top = ((t * 100.).round() / 100.).clamp(0., 512.);
+        }
+        if let Some(b) = bottom && b.is_finite() {
+            para.bottom = ((b * 100.).round() / 100.).clamp(0., 512.);
+        }
+    }
+}
+
+/// Adjust paragraph indentation by `delta` (`0.0..=400.0`) over `para_range` (or all paragraphs).
+pub fn adjust_indent(item: &mut Node, delta: f64, para_range: Option<(usize, usize)>) {
+    if !delta.is_finite() {
+        return;
+    }
+    let fmt = ensure_paras(item);
+    let (lo, hi) = para_range.unwrap_or((0, fmt.paras.len()));
+    let hi = hi.min(fmt.paras.len());
+    for para in fmt.paras.iter_mut().take(hi).skip(lo) {
+        para.indent = (para.indent + delta).clamp(0., 400.);
     }
 }
 
@@ -955,6 +1086,40 @@ mod tests {
         let mut text = sample(Kind::Text);
         apply(&mut text, &Edit::ImageAdjust(Some(ImageAdjust { exposure: 0.5, ..Default::default() })));
         assert!(text.adjust.is_none(), "only media items take colour adjustments");
+    }
+
+    #[test]
+    fn checklist_compact_autosize_spacing_and_indent_edits_update_note() {
+        let mut note = sample(Kind::Note);
+        note.text = "Alpha\n\nBeta".into();
+        apply(&mut note, &Edit::Checklist);
+        assert_eq!(note.text, "☐ Alpha\n\n☐ Beta");
+        // Preserves checked lines when adding missing boxes and removes all boxes when toggled off.
+        note.text = "☑ Alpha\n\n☐ Beta".into();
+        apply(&mut note, &Edit::Checklist);
+        assert_eq!(note.text, "Alpha\n\nBeta");
+
+        apply(&mut note, &Edit::Compact(true));
+        assert!(note.compact);
+        assert_eq!(note.text_format.as_ref().unwrap().padding, [4., 4.]);
+        apply(&mut note, &Edit::Compact(false));
+        assert!(!note.compact);
+        assert_eq!(note.text_format.as_ref().unwrap().padding, [16., 16.]);
+
+        apply(&mut note, &Edit::AutoSize(false));
+        assert!(note.text_box.is_some());
+        apply(&mut note, &Edit::AutoSize(true));
+        assert!(note.text_box.is_none());
+
+        apply(&mut note, &Edit::LineHeight(1.6));
+        apply(&mut note, &Edit::ParaSpacing { top: Some(8.), bottom: Some(12.) });
+        apply(&mut note, &Edit::Indent { delta: 40., para_range: Some((0, 1)) });
+        let paras = &note.text_format.as_ref().unwrap().paras;
+        assert_eq!(paras.len(), 3);
+        assert_eq!((paras[0].line_height, paras[0].top, paras[0].bottom, paras[0].indent), (1.6, 8., 12., 40.));
+        assert_eq!(paras[2].indent, 0.);
+        apply(&mut note, &Edit::Indent { delta: -80., para_range: Some((0, 1)) });
+        assert_eq!(note.text_format.as_ref().unwrap().paras[0].indent, 0.);
     }
 }
 

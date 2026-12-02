@@ -701,6 +701,10 @@ fn render_node(
         Widget::Grid { min_width } => render_grid(studio, node, *min_width, ctx, window, cx),
         Widget::Group { title } => render_group(studio, node, title, ctx, window, cx),
         Widget::Dialog { title } => render_dialog(studio, node, title, ctx, window, cx),
+        Widget::Text { text, tone } if node.id == "shortcuts:subtitle" => {
+            let notes = global_hotkey_notes(cx);
+            div().flex().flex_col().child(render_text(&node.id, text, *tone, None, ctx)).child(notes).into_any_element()
+        }
         Widget::Text { text, tone } => render_text(&node.id, text, *tone, None, ctx),
         Widget::TextStyled { text, tone, style } => render_text(&node.id, text, *tone, Some(*style), ctx),
         Widget::Button { label, icon, shortcut, selected, disabled, danger, swatch } => {
@@ -718,6 +722,7 @@ fn render_node(
                     *selected,
                     *disabled,
                     *danger,
+                    &node.highlight,
                     node.checked,
                     ctx,
                     cx,
@@ -5864,6 +5869,55 @@ fn render_action_button(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A row label with `highlight` char ranges (palette fuzzy-match spans) emphasised; plain text when empty.
+fn highlighted_label(label: &str, highlight: &[(usize, usize)]) -> AnyElement {
+    if highlight.is_empty() {
+        return label.to_owned().into_any_element();
+    }
+    let byte_at: Vec<usize> = label.char_indices().map(|(i, _)| i).chain(std::iter::once(label.len())).collect();
+    let style = HighlightStyle { color: Some(col(theme::ACCENT).into()), font_weight: Some(FontWeight::BOLD), ..Default::default() };
+    let spans: Vec<(std::ops::Range<usize>, HighlightStyle)> = highlight
+        .iter()
+        .filter_map(|&(start, end)| {
+            let (start, end) = (*byte_at.get(start)?, *byte_at.get(end.min(byte_at.len() - 1))?);
+            (start < end).then(|| (start..end, style))
+        })
+        .collect();
+    StyledText::new(label.to_owned()).with_highlights(spans).into_any_element()
+}
+
+/// Global-hotkey registration failures and, on macOS without Accessibility trust, the grant button.
+fn global_hotkey_notes(cx: &mut Context<Studio>) -> AnyElement {
+    let failures = crate::global_hotkeys::failures();
+    let needs_grant = cfg!(target_os = "macos") && !failures.is_empty() && !crate::global_hotkeys::accessibility_trusted(false);
+    if failures.is_empty() {
+        return div().into_any_element();
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(theme::SPACE_2))
+        .mt(px(theme::SPACE_4))
+        .children(failures.into_iter().map(|(chord, reason)| {
+            style_text(div(), theme::TYPE_CAPTION)
+                .text_color(col(theme::DANGER))
+                .child(format!("{chord}: {reason}"))
+        }))
+        .when(needs_grant, |d| {
+            d.child(
+                style_text(div(), theme::TYPE_CAPTION_STRONG)
+                    .id("shortcuts-grant-accessibility")
+                    .cursor_pointer()
+                    .text_color(col(theme::ACCENT))
+                    .on_click(cx.listener(|_, _, _, _| {
+                        crate::global_hotkeys::accessibility_trusted(true);
+                    }))
+                    .child(ref_core::i18n::tr("Grant Accessibility…").into_owned()),
+            )
+        })
+        .into_any_element()
+}
+
 fn render_button(
     id: &str,
     label: &str,
@@ -5873,6 +5927,7 @@ fn render_button(
     selected: bool,
     disabled: bool,
     danger: bool,
+    highlight: &[(usize, usize)],
     checked: Option<bool>,
     ctx: RenderCtx,
     cx: &mut Context<Studio>,
@@ -6015,7 +6070,7 @@ fn render_button(
                 .overflow_hidden()
                 .text_ellipsis()
                 .whitespace_nowrap()
-                .child(label.to_owned()),
+                .child(highlighted_label(label, highlight)),
         );
         if let Some(sc) = shortcut
             && !sc.is_empty()

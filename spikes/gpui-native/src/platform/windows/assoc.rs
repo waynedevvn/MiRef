@@ -2,17 +2,18 @@
 //! registration (`HKCU\Software\Classes`). Explorer file and link activations are handed to the
 //! running instance by [`super::activation`]'s SID/config-root scoped named pipe; the registry
 //! entries registered here are what starts that secondary process in the first place.
+use super::super::win_helpers::{
+    PROGID_BOARD, RegOp, THUMB_CLSID, THUMB_SHELLEX_IID, plan_pur_assoc_ops,
+    should_write_unowned_reg_value,
+};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
-    RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
 use windows_core::PCWSTR;
 
-const PROGID_BOARD: &str = "MiRef.Board";
-const THUMB_SHELLEX_IID: &str = "{e357fccd-a995-4576-b01f-234630154e96}";
-/// Must match `CLSID_STR` in `crates/miref-thumbs-win/src/lib.rs`.
-const THUMB_CLSID: &str = "{B7D9E3A4-4C81-4E2F-9A63-5D1F82C4E710}";
 const THUMB_DLL_NAME: &str = "miref_thumbs_win.dll";
 
 /// Register `.mir` associations, the `miref://` URL protocol and the Explorer thumbnail provider
@@ -89,6 +90,175 @@ fn register_current_exe() -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Apply the Settings ▸ System `.pur` file association (`#170`) and Explorer `.pur` thumbnail
+/// handler (`#171`) toggles under `HKCU\Software\Classes`. Never overwrites or removes another
+/// app's `.pur` handler when toggling off.
+pub fn sync_pur_assoc(file_assoc: bool, thumbnails: bool) -> std::io::Result<()> {
+    let exe_path = std::env::current_exe()?;
+    let exe_raw = exe_path.to_string_lossy();
+    let exe = exe_raw.strip_prefix(r"\\?\").unwrap_or(&exe_raw);
+    if exe.is_empty() || exe.contains('"') {
+        return Err(std::io::Error::other("exe path cannot be quoted for the shell"));
+    }
+    let dll = exe_path
+        .parent()
+        .map(|p| p.join(THUMB_DLL_NAME))
+        .filter(|p| p.is_file())
+        .map(|p| {
+            let s = p.to_string_lossy();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+        });
+
+    let mut changed = false;
+    if file_assoc {
+        let icon = format!("\"{exe}\",0");
+        let cmd = format!("\"{exe}\" \"%1\"");
+        put_sz(r"Software\Classes\MiRef.Board", "", "MiRef Board", &mut changed)?;
+        put_sz(r"Software\Classes\MiRef.Board\DefaultIcon", "", &icon, &mut changed)?;
+        put_sz(r"Software\Classes\MiRef.Board\shell\open\command", "", &cmd, &mut changed)?;
+    }
+
+    for op in plan_pur_assoc_ops(file_assoc, thumbnails, dll.as_deref()) {
+        match op {
+            RegOp::SetSz { subkey, name, value } => put_sz(&subkey, &name, &value, &mut changed)?,
+            RegOp::SetSzIfUnowned { subkey, name, value } => {
+                put_sz_if_unowned(&subkey, &name, &value, &mut changed)?;
+            }
+            RegOp::DeleteValueIfEquals { subkey, name, expected } => {
+                delete_value_if_equals(&subkey, &name, &expected, &mut changed)?;
+            }
+            RegOp::DeleteKeyIfDefaultEquals { subkey, expected } => {
+                delete_key_if_default_equals(&subkey, &expected, &mut changed);
+            }
+        }
+    }
+
+    if changed {
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        }
+    }
+    Ok(())
+}
+
+fn read_existing_sz(root: HKEY, subkey: &str, name: &str) -> Option<String> {
+    let subkey_w = wide(subkey);
+    let mut hkey = HKEY::default();
+    let opened = unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+    };
+    if opened.is_err() {
+        return None;
+    }
+    let name_w = wide(name);
+    let name_ptr = if name.is_empty() { PCWSTR::null() } else { PCWSTR(name_w.as_ptr()) };
+    let val = read_sz(hkey, name_ptr);
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    val
+}
+
+/// Write `value` under `HKCU\<subkey>` only when neither `HKCU` nor `HKEY_CLASSES_ROOT` already
+/// holds a different application's value (so another app such as PureRef is never overwritten).
+fn put_sz_if_unowned(
+    subkey: &str,
+    name: &str,
+    value: &str,
+    changed: &mut bool,
+) -> std::io::Result<()> {
+    let hkcu_existing = read_existing_sz(HKEY_CURRENT_USER, subkey, name);
+    if !should_write_unowned_reg_value(hkcu_existing.as_deref(), value) {
+        return Ok(());
+    }
+    if let Some(classes_rel) = subkey
+        .strip_prefix(r"Software\Classes\")
+        .or_else(|| subkey.strip_prefix(r"SOFTWARE\Classes\"))
+    {
+        let hkcr_existing = read_existing_sz(HKEY_CLASSES_ROOT, classes_rel, name);
+        if !should_write_unowned_reg_value(hkcr_existing.as_deref(), value) {
+            return Ok(());
+        }
+    }
+    put_sz(subkey, name, value, changed)
+}
+
+fn delete_value_if_equals(
+    subkey: &str,
+    name: &str,
+    expected: &str,
+    changed: &mut bool,
+) -> std::io::Result<()> {
+    let subkey_w = wide(subkey);
+    let mut hkey = HKEY::default();
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if opened.is_err() {
+        return Ok(());
+    }
+    struct KeyGuard(HKEY);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+    let _guard = KeyGuard(hkey);
+
+    let name_w = wide(name);
+    let name_ptr = if name.is_empty() { PCWSTR::null() } else { PCWSTR(name_w.as_ptr()) };
+    let matches = read_sz(hkey, name_ptr).is_some_and(|v| v.eq_ignore_ascii_case(expected));
+    if matches {
+        let status = unsafe { RegDeleteValueW(hkey, name_ptr) };
+        if status.is_err() {
+            return Err(std::io::Error::from_raw_os_error(status.0 as i32));
+        }
+        *changed = true;
+    }
+    Ok(())
+}
+
+fn delete_key_if_default_equals(subkey: &str, expected: &str, changed: &mut bool) {
+    let subkey_w = wide(subkey);
+    let mut hkey = HKEY::default();
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+    };
+    if opened.is_err() {
+        return;
+    }
+    let matches = read_sz(hkey, PCWSTR::null()).is_some_and(|v| v.eq_ignore_ascii_case(expected));
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if matches {
+        unsafe {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr()));
+        }
+        *changed = true;
+    }
 }
 
 /// Register the `miref://` URL protocol so Explorer link activations reach the warm handoff.

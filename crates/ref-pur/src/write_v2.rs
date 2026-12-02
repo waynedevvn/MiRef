@@ -23,6 +23,12 @@ CREATE TABLE items_groups (id INTEGER PRIMARY KEY,background_color TEXT,lock_mod
 /// and Qt cell encoding. World-space note metrics are converted back to local
 /// metrics before applying the original item scale.
 pub fn write(board: &PurBoard) -> Result<Vec<u8>> {
+    write_with_thumbnail(board, None)
+}
+
+/// Like [`write`], with an optional JPEG/PNG thumbnail stored in `metadata.thumbnail` and in
+/// the container header (`None` writes an empty header thumbnail).
+pub fn write_with_thumbnail(board: &PurBoard, thumbnail: Option<&[u8]>) -> Result<Vec<u8>> {
     let empty = PurBoard {
         version: String::new(),
         images: vec![],
@@ -34,7 +40,7 @@ pub fn write(board: &PurBoard) -> Result<Vec<u8>> {
     };
     // Every item is written by `patch::write` (formats, upright geometry, shared resources), so
     // one code path decides what PureRef reads.
-    crate::patch::write(&empty_document()?, &empty, board)
+    crate::patch::write_with_thumbnail(&empty_document()?, &empty, board, thumbnail)
 }
 
 /// An empty PureRef 2.1.3 document: schema, metadata and an empty scene rect.
@@ -53,7 +59,7 @@ fn empty_document() -> Result<Vec<u8>> {
     )?;
     db.execute_batch("VACUUM")?;
     drop(db);
-    wrap(&std::fs::read(&temp.0).context("read PureRef SQLite database")?)
+    wrap(&std::fs::read(&temp.0).context("read PureRef SQLite database")?, None)
 }
 
 // rusqlite's serialize feature is not enabled in this workspace. A private,
@@ -92,15 +98,17 @@ impl Drop for TempDb {
     }
 }
 
-pub(crate) fn wrap(db: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn wrap(db: &[u8], thumbnail: Option<&[u8]>) -> Result<Vec<u8>> {
+    let thumb = thumbnail.unwrap_or(&[]);
     let mut prefix = vec![];
     put_qstring(&mut prefix, "2.1");
     prefix.extend_from_slice(&0u32.to_be_bytes());
     prefix.extend_from_slice(&(db.len() as u64).to_be_bytes());
     put_qstring(&mut prefix, "2.1.3");
-    let h = prefix.len() + 68 + 4; // QString(32 hex chars) + empty QByteArray
+    let h = prefix.len() + 68 + 4 + thumb.len(); // QString(32 hex chars) + QByteArray
     ensure!(h <= db.len(), "PureRef header larger than database");
-    let mut tail = vec![0; 4];
+    let mut tail = (thumb.len() as u32).to_be_bytes().to_vec();
+    tail.extend_from_slice(thumb);
     tail.extend_from_slice(&db[h..]);
     tail.extend_from_slice(&db[..h]);
     put_qstring(&mut prefix, &format!("{:x}", md5::compute(&tail)));
@@ -198,7 +206,16 @@ fn run_css(r: &PurRun, k: f64) -> String {
         argb(r.highlight.unwrap_or([0; 4]))
     )
 }
+/// Qt rich HTML of a note. Notes with checklist lines (`☐ `/`☑ `) go through `html::to_html` so the
+/// checklist round-trips as a list; every other note keeps the exact paragraph writer.
 pub(crate) fn note_html(note: &PurText, k: f64) -> String {
+    if note.text.lines().any(|line| line.starts_with("☐ ") || line.starts_with("☑ ")) {
+        crate::html::to_html(note, k)
+    } else {
+        note_html_plain(note, k)
+    }
+}
+fn note_html_plain(note: &PurText, k: f64) -> String {
     let fallback = PurRun {
         size: note.size,
         color: note.color,
@@ -529,6 +546,18 @@ mod tests {
             .unwrap();
         assert_eq!(html.matches("<p style=").count(), 4);
         assert_eq!(html.matches("-qt-paragraph-type:empty;").count(), 2);
+    }
+
+    #[test]
+    fn checklist_notes_are_written_as_html_lists() {
+        let mut input = board();
+        input.texts.push(PurText { text: "☐ todo\n☑ done".into(), runs: vec![], paras: vec![], ..rich_note() });
+        let temp = database(&write(&input).unwrap());
+        let db = Connection::open(&temp.0).unwrap();
+        let html: String = db.query_row("SELECT text FROM items_notes", [], |r| r.get(0)).unwrap();
+        assert!(html.contains("<ul"), "{html}");
+        let back = crate::read_bytes(&write(&input).unwrap()).unwrap();
+        assert_eq!(back.texts[0].text, "☐ todo\n☑ done");
     }
 
     #[test]

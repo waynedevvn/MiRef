@@ -13,6 +13,12 @@ pub const VERSION: u32 = 2;
 const BULK_ITEMS: usize = 1000;
 const GROUPS: &str = "studio:groups";
 const GROUP_FILLS: &str = "studio:groupFills";
+/// Side map `group_id -> "true"` for locked groups; `GroupRecord` stays frozen for released readers.
+const GROUP_LOCKS: &str = "studio:groupLocks";
+/// Side map `child_id -> parent_id` for item parenting; `parentId` never enters `studio:item:<id>`.
+const PARENTS: &str = "studio:parents";
+/// Undo depth used until `Editor::set_undo_limit` is called.
+pub const DEFAULT_UNDO_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -345,6 +351,10 @@ pub struct Node {
     /// Non-destructive colour adjustments of an image; `None`/identity is omitted from the document.
     #[serde(default, skip_serializing_if = "is_none_or_identity_adjust")]
     pub adjust: Option<ImageAdjust>,
+    /// Parent item (PureRef item parenting). Kept in clipboard/transfer/`.mir` JSON, but stored in the
+    /// `studio:parents` side map, never in the item's own Loro map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 fn is_false(b: &bool) -> bool { !*b }
 /// Fields newer than Beta 7 that are left out of the doc while unset, so items that don't use them
@@ -369,6 +379,7 @@ fn node_keys() -> &'static HashSet<String> {
         node.crop_mask = Some(vec![[0., 0.], [1., 0.], [1., 1.]]);
         node.ink = Some(Ink::default());
         node.adjust = Some(ImageAdjust { exposure: 0.5, ..Default::default() });
+        node.parent_id = Some("p".into());
         node.table_style = Some(TableStyle {
             header: "#ffffff".into(),
             band1: "#ffffff".into(),
@@ -464,6 +475,9 @@ pub struct Group {
     pub parent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<String>,
+    /// Stored in the `studio:groupLocks` side map.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
 }
 
 /// The record read by released builds. Keep its serialized keys frozen.
@@ -482,6 +496,7 @@ impl GroupRecord {
             name: self.name,
             parent: self.parent,
             fill,
+            locked: false,
         }
     }
 }
@@ -598,6 +613,9 @@ fn valid_id(id: &str) -> bool {
 }
 fn validate(n: &Node) -> Result<()> {
     ensure!(valid_id(&n.id), "Invalid item ID");
+    if let Some(parent) = &n.parent_id {
+        ensure!(valid_id(parent) && *parent != n.id, "Invalid parent item");
+    }
     ensure!(
         [
             n.x,
@@ -805,12 +823,29 @@ fn validate(n: &Node) -> Result<()> {
         ensure!(valid_id(a), "Invalid asset ID");
     }
     if let Some(url) = &n.url {
-        ensure!(
-            url.len() < 8192 && (url.starts_with("https://") || url.starts_with("http://")),
-            "Only HTTP(S) media URLs are allowed"
-        );
+        let web = url.starts_with("https://") || url.starts_with("http://");
+        // A note link may also open a `.pur`/`.mir` file: `file://` or a local path. Media stays HTTP(S)-only.
+        let note_link = n.kind == Kind::Note && valid_note_file_link(url);
+        ensure!(url.len() < 8192 && (web || note_link), "Only HTTP(S) media URLs are allowed");
     }
     Ok(())
+}
+
+/// `file://` URLs, `.pur`/`.mir` paths and local absolute paths are valid note links.
+fn valid_note_file_link(url: &str) -> bool {
+    if url.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    let path = lower.strip_prefix("file://").unwrap_or(&lower);
+    let local = url.starts_with("file://")
+        || url.starts_with('/')
+        || url.starts_with("~/")
+        || url.starts_with("./")
+        || url.starts_with("../")
+        || url.as_bytes().get(1..3) == Some(b":\\".as_slice())
+        || url.as_bytes().get(1..3) == Some(b":/".as_slice());
+    local || path.ends_with(".pur") || path.ends_with(".mir")
 }
 
 fn validate_group(id: &str, group: &Group) -> Result<()> {
@@ -844,6 +879,11 @@ fn read_group_fill(map: &LoroMap, id: &str) -> Option<String> {
     serde_json::from_str::<String>(&raw)
         .ok()
         .filter(|fill| valid_group_fill(fill) && visible_group_fill(fill))
+}
+
+/// A lock entry counts only when it is the string `"true"`; anything else reads as unlocked.
+fn read_group_lock(map: &LoroMap, id: &str) -> bool {
+    matches!(map.get(id), Some(ValueOrContainer::Value(LoroValue::String(raw))) if raw.as_str() == "true")
 }
 
 fn validate_source(source: &Source) -> Result<()> {
@@ -893,12 +933,91 @@ impl Editor {
         Self::wrap(doc)
     }
     fn item(&self, id: &str) -> Result<Node> {
-        Self::parse_item(
+        let mut item = Self::parse_item(
             self.doc
                 .get_map(format!("studio:item:{id}"))
                 .get_deep_value()
                 .to_json_value(),
-        )
+        )?;
+        item.parent_id = self.parent_of(id);
+        Ok(item)
+    }
+    /// Listed items whose stored parent is one of `parents`.
+    fn children_of(&self, parents: &[String]) -> Vec<String> {
+        let map = self.doc.get_map(PARENTS).get_deep_value().to_json_value();
+        let Some(map) = map.as_object() else { return vec![] };
+        let mut out: Vec<String> = map
+            .iter()
+            .filter(|(id, value)| {
+                value.as_str().is_some_and(|p| parents.iter().any(|d| d == p))
+                    && !parents.iter().any(|d| d == *id)
+                    && self.item_listed(id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        out.sort();
+        out
+    }
+    /// The stored parent of `id` before cycle breaking: invalid, self or orphan entries are `None`.
+    fn raw_parent_of(&self, id: &str) -> Option<String> {
+        let ValueOrContainer::Value(LoroValue::String(raw)) = self.doc.get_map(PARENTS).get(id)? else {
+            return None;
+        };
+        let parent = raw.to_string();
+        (valid_id(&parent) && parent != id && self.item_listed(&parent)).then_some(parent)
+    }
+    /// The parent of `id` as the view reads it. Peer-merged cycles are broken deterministically
+    /// (the smallest id of the cycle loses its parent) so the hierarchy is always a forest.
+    fn parent_of(&self, id: &str) -> Option<String> {
+        let parent = self.raw_parent_of(id)?;
+        let mut path = vec![id.to_owned()];
+        let mut cur = parent.clone();
+        while let Some(next) = self.raw_parent_of(&cur) {
+            if let Some(at) = path.iter().position(|p| *p == cur) {
+                // `cur` is on a cycle; `id` is only a member when the cycle starts at `id`.
+                let cycle = &path[at..];
+                let root = cycle.iter().min()?;
+                return if at == 0 && root == id { None } else { Some(parent) };
+            }
+            path.push(cur);
+            cur = next;
+            if path.len() > 100_001 {
+                return None;
+            }
+        }
+        Some(parent)
+    }
+    /// Whether giving `id` the parent `parent` would close a loop in the stored hierarchy.
+    pub(crate) fn parent_would_cycle(&self, id: &str, parent: &str) -> bool {
+        let mut cur = parent.to_owned();
+        for _ in 0..=100_001 {
+            if cur == id {
+                return true;
+            }
+            match self.raw_parent_of(&cur) {
+                Some(next) => cur = next,
+                None => return false,
+            }
+        }
+        true
+    }
+    /// Rejects incoming items whose parent chain (incoming parents override stored ones) loops.
+    fn check_parent_cycles(&self, items: &[Node]) -> Result<()> {
+        let incoming: std::collections::HashMap<&str, Option<&str>> =
+            items.iter().map(|n| (n.id.as_str(), n.parent_id.as_deref())).collect();
+        for item in items {
+            let mut seen = HashSet::from([item.id.clone()]);
+            let mut cur = item.parent_id.clone();
+            while let Some(parent) = cur {
+                ensure!(seen.insert(parent.clone()), "Cycle in item hierarchy");
+                ensure!(seen.len() <= 100_001, "Item hierarchy too deep");
+                cur = match incoming.get(parent.as_str()) {
+                    Some(next) => next.map(str::to_owned),
+                    None => self.parent_of(&parent),
+                };
+            }
+        }
+        Ok(())
     }
     fn parse_item(value: Value) -> Result<Node> {
         let fields: serde_json::Map<String, Value> = value
@@ -926,7 +1045,8 @@ impl Editor {
     }
     fn group(&self, id: &str) -> Result<Group> {
         let record: GroupRecord = read(&self.doc.get_map(GROUPS), id)?;
-        let group = record.with_fill(read_group_fill(&self.doc.get_map(GROUP_FILLS), id));
+        let mut group = record.with_fill(read_group_fill(&self.doc.get_map(GROUP_FILLS), id));
+        group.locked = read_group_lock(&self.doc.get_map(GROUP_LOCKS), id);
         validate_group(id, &group)?;
         Ok(group)
     }
@@ -937,11 +1057,13 @@ impl Editor {
         });
         ensure!(entries.len() <= 100_000, "Board contains too many groups");
         let fills = self.doc.get_map(GROUP_FILLS);
+        let locks = self.doc.get_map(GROUP_LOCKS);
         let mut groups = BTreeMap::new();
         for (id, v) in entries {
             let text = v.as_str().ok_or_else(|| anyhow::anyhow!("Invalid group"))?;
             let record: GroupRecord = serde_json::from_str(text)?;
-            let group = record.with_fill(read_group_fill(&fills, &id));
+            let mut group = record.with_fill(read_group_fill(&fills, &id));
+            group.locked = read_group_lock(&locks, &id);
             validate_group(&id, &group)?;
             groups.insert(id, group);
         }
@@ -983,7 +1105,10 @@ impl Editor {
     /// Write validated items, creating genuinely new ones as a single stamped history entry.
     fn put_items(&mut self, items: Vec<Node>, adding: bool) -> Result<()> {
         for item in items {
-            let fields = serde_json::to_value(&item)?;
+            let mut fields = serde_json::to_value(&item)?;
+            // Released readers reject unknown item keys: the parent lives in `studio:parents`.
+            fields.as_object_mut().unwrap().remove("parentId");
+            self.set_parent(&item.id, item.parent_id.as_deref())?;
             if adding && self.add_new_item(&item.id, fields.as_object().unwrap())? {
                 continue;
             }
@@ -1052,13 +1177,19 @@ impl Editor {
     pub fn end_undo_group(&mut self) {
         self.history.close();
     }
+    /// Sets how many undo steps are kept (clamped to `10..=2000`), dropping the oldest at once.
+    pub fn set_undo_limit(&mut self, max_steps: usize) {
+        self.history.set_limit(max_steps.clamp(10, 2000));
+    }
     pub fn execute_delta(&mut self, command: Command) -> Result<Delta> {
         let full = matches!(&command, Command::Undo | Command::Redo);
-        let ids = match &command {
+        let mut ids = match &command {
             Command::Put { items } | Command::PutBundle { items, .. } => {
                 items.iter().map(|n| n.id.clone()).collect()
             }
             Command::Patch { ids, .. } => ids.clone(),
+            // Surviving children of a deleted parent read as unparented afterwards.
+            Command::Delete { ids } => self.children_of(ids),
             _ => vec![],
         };
         let deleted = match &command {
@@ -1113,6 +1244,7 @@ impl Editor {
                 for item in items {
                     validate(item)?;
                 }
+                self.check_parent_cycles(items)?;
                 put = items.clone();
             }
             Command::PutBundle { items, groups } => {
@@ -1135,6 +1267,7 @@ impl Editor {
                         );
                     }
                 }
+                self.check_parent_cycles(items)?;
                 let added = items.iter().filter(|item| !self.item_listed(&item.id)).count();
                 ensure!(
                     self.item_count() + added <= 100_000,
@@ -1155,6 +1288,7 @@ impl Editor {
                     validate(&node)?;
                     put.push(node);
                 }
+                self.check_parent_cycles(&put)?;
             }
             Command::Delete { ids } => {
                 ensure!(ids.iter().all(|id| valid_id(id)), "Invalid item ID");
@@ -1365,6 +1499,46 @@ mod wasm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn with_parent(id: &str, parent: Option<&str>) -> Node {
+        let mut n = node(id);
+        n.parent_id = parent.map(str::to_owned);
+        n
+    }
+    fn parent_in_view(editor: &Editor, id: &str) -> Option<String> {
+        editor.view().unwrap().items.into_iter().find(|n| n.id == id).unwrap().parent_id
+    }
+
+    #[test]
+    fn deleting_a_parent_refreshes_its_children_and_peer_cycles_are_broken() {
+        let mut editor = Editor::new("b1", "Board").unwrap();
+        editor
+            .execute(Command::Put { items: vec![node("p"), with_parent("c", Some("p"))] })
+            .unwrap();
+        let delta = editor.execute_delta(Command::Delete { ids: vec!["p".into()] }).unwrap();
+        let child = delta.items.iter().find(|n| n.id == "c").expect("child in delta");
+        assert_eq!(child.parent_id, None);
+
+        // Two peers reparent A -> B and B -> A concurrently: the view is still a forest.
+        editor.execute(Command::Put { items: vec![node("a"), node("b")] }).unwrap();
+        editor.doc.get_map(PARENTS).insert("a", "b").unwrap();
+        editor.doc.get_map(PARENTS).insert("b", "a").unwrap();
+        assert_eq!(parent_in_view(&editor, "a"), None, "smallest id of the cycle is the root");
+        assert_eq!(parent_in_view(&editor, "b").as_deref(), Some("a"));
+        editor.execute(patch("a", "x", serde_json::json!(5.0))).unwrap();
+    }
+
+    #[test]
+    fn undo_never_writes_a_parent_cycle_or_unparents_a_kept_item() {
+        let mut editor = Editor::new("b1", "Board").unwrap();
+        editor.execute(Command::Put { items: vec![node("a"), node("b")] }).unwrap();
+        editor.execute(Command::Put { items: vec![with_parent("a", Some("b"))] }).unwrap();
+        editor.execute(Command::Put { items: vec![with_parent("a", None)] }).unwrap();
+        // A peer parents b under a; undoing "unparent a" would now close a loop.
+        editor.doc.get_map(PARENTS).insert("b", "a").unwrap();
+        editor.execute(Command::Undo).unwrap();
+        assert!(editor.doc.get_map(PARENTS).get("a").is_none());
+        assert_eq!(parent_in_view(&editor, "a"), None);
+    }
     fn node(id: &str) -> Node {
         serde_json::from_value(serde_json::json!({"id":id,"kind":"rectangle","x":0,"y":0,"width":100,"height":80,"rotation":0,"opacity":1,"z":0,"locked":false,"name":"Shape","fill":"#ffffff","stroke":"#000000","strokeWidth":2,"text":"","fontSize":24,"points":[],"asset":null,"url":null,"comment":""})).unwrap()
     }
@@ -1847,6 +2021,23 @@ mod tests {
         assert!(e.execute(Command::Put { items: vec![n] }).is_err());
     }
     #[test]
+    fn note_links_accept_files_but_media_stays_http() {
+        let mut e = Editor::new("test", "Board").unwrap();
+        for (kind, url, ok) in [
+            (Kind::Note, "file:///Users/a/board.pur", true),
+            (Kind::Note, "/Users/a/board.mir", true),
+            (Kind::Note, "https://example.com", true),
+            (Kind::Note, "javascript:alert(1)", false),
+            (Kind::Video, "file:///Users/a/clip.mp4", false),
+            (Kind::Video, "/Users/a/board.pur", false),
+        ] {
+            let mut n = node("n");
+            n.kind = kind;
+            n.url = Some(url.into());
+            assert_eq!(e.execute(Command::Put { items: vec![n] }).is_ok(), ok, "{url}");
+        }
+    }
+    #[test]
     fn snapshot_undo_and_media() {
         let mut e = Editor::new("test", "Board").unwrap();
         let mut n = node("video");
@@ -1989,6 +2180,7 @@ mod tests {
             name: "Header".into(),
             parent: Some("g-root".into()),
             fill: Some("#abc12380".into()),
+            ..Default::default()
         });
         let delta = a.execute_delta(Command::PutGroups { groups: groups.clone() }).unwrap();
         assert_eq!(delta.groups, groups);
@@ -2270,6 +2462,7 @@ mod tests {
                     name: "Nested".to_string(),
                     parent: Some("g1".to_string()),
                     fill: Some("#123456".into()),
+                    ..Default::default()
                 },
             ),
         ])

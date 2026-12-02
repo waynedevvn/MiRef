@@ -189,6 +189,7 @@ fn command_symbol(id: &str) -> Option<&'static str> {
         "menu:images:manage" => "photo.on.rectangle",
         "menu:images:relink" => "link",
         "menu:edit:copy-image" => "photo",
+        "menu:edit:copy-file" => "doc.on.doc",
         "menu:mode:transparent" => "cursorarrow.slash",
         "menu:canvas:pack-optimize" => "arrow.clockwise",
         "menu:window:maximize" => "arrow.up.left.and.arrow.down.right",
@@ -196,6 +197,7 @@ fn command_symbol(id: &str) -> Option<&'static str> {
         "menu:window:resize" => "viewfinder",
         "menu:window:lock" => "lock",
         "menu:window:new" => "macwindow",
+        "menu:obj:parent" => "arrow.turn.down.right",
         "menu:grid:none" | "menu:grid:lines" | "menu:grid:dots" | "menu:eq:average" => "circle",
         "menu:file:versions" => "clock.arrow.circlepath",
         "menu:file:lan" => "network",
@@ -281,6 +283,13 @@ fn command_symbol(id: &str) -> Option<&'static str> {
         "menu:export:media" |
         "menu:export:png" |
         "menu:export:pur" |
+        "menu:export:pur-legacy" |
+        "menu:help:log" |
+        "menu:help:overlay" |
+        "menu:obj:group-lock" |
+        "menu:obj:rename" |
+        "menu:export:images" |
+        "menu:export:scene" |
         "menu:export:selection" |
         "menu:export:sep" |
         "menu:export:svg" |
@@ -638,6 +647,7 @@ mod tests {
                 collect(&menu.items, &mut ids);
             }
         }
+        assert!(ids.iter().any(|id| id == "menu:insert:page"), "open-board item listed: {ids:?}");
         assert!(ids.iter().any(|id| id == "menu:file:open"), "open-board item listed: {ids:?}");
         for id in ["menu:file:import-page", "menu:file:settings", "menu:help:updates", "menu:help:about", "menu:recent:open:dynamic"] {
             assert!(command_symbol(id).is_some(), "missing symbol for {id}");

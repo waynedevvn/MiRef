@@ -128,6 +128,61 @@ pub(crate) struct BoardSession {
     pub(crate) tabs_chrome_enabled: bool,
     /// The session reached [`Self::close_final`]; its board has been released exactly once.
     closed: bool,
+    /// The external PureRef file this board was opened from (`#106`, `#107`). Periodic save and the unsaved
+    /// prompt write it back; library boards (`None`) already autosave and ignore `Effect::SaveExternalPur`.
+    pub(crate) external_pur_path: Option<PathBuf>,
+    /// External `.pur` path queued for an in-flight open/import; promoted on `BoardChanged`, dropped on cancel.
+    pending_external_pur: Option<PathBuf>,
+}
+
+/// One external `.pur` write: the bytes are built on the UI thread, written off-thread by [`PurSaveJob::write`].
+/// Serialized per target path and ordered by monotonic `seq` so concurrent periodic and close saves
+/// never race on `.bak` and an older snapshot never overwrites a newer one on disk.
+#[derive(Debug)]
+pub(crate) struct PurSaveJob {
+    pub(crate) path: PathBuf,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) mark: Option<String>,
+    seq: u64,
+}
+
+fn next_pur_save_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn pur_path_lock(path: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<u64>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<u64>>>>> = OnceLock::new();
+    let key = match (path.parent().and_then(|p| p.canonicalize().ok()), path.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => path.to_path_buf(),
+    };
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(0))).clone()
+}
+
+impl PurSaveJob {
+    /// Atomic replace (`.miref-save-*` sibling, `sync_all`, `.bak`, rename): a failed write keeps the old file.
+    /// Serializes writes per path and skips stale snapshots superseded by a newer completed write.
+    pub(crate) fn write(&self) -> Result<(), String> {
+        let lock = pur_path_lock(&self.path);
+        let mut last_written = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.seq > 0 && self.seq <= *last_written {
+            return Ok(());
+        }
+        ref_pur::write_atomic(&self.path, &self.bytes).map_err(|e| {
+            ref_core::i18n::trf("Could not save {name}: {error}", &[
+                ("name", &self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+                ("error", &format!("{e:#}")),
+            ])
+        })?;
+        if self.seq > *last_written {
+            *last_written = self.seq;
+        }
+        Ok(())
+    }
 }
 
 impl BoardSession {
@@ -157,7 +212,70 @@ impl BoardSession {
             send_timer: false,
             tabs_chrome_enabled: false,
             closed: false,
+            external_pur_path: None,
+            pending_external_pur: None,
         }
+    }
+
+    /// Record (or clear) the external `.pur` file this board was opened from.
+    pub(crate) fn set_external_pur(&mut self, path: Option<PathBuf>) {
+        let is_pur = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pur"));
+        self.external_pur_path = path.filter(is_pur);
+    }
+
+    /// Queue an external `.pur` origin before dispatching an open/import; promoted on board change.
+    pub(crate) fn begin_external_pur_open(&mut self, path: Option<PathBuf>) {
+        let is_pur = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pur"));
+        self.pending_external_pur = path.filter(is_pur);
+    }
+
+    /// Apply any queued external `.pur` origin when a new board becomes active (clearing it for non-`.pur` opens).
+    pub(crate) fn commit_board_change_external_pur(&mut self) {
+        self.external_pur_path = self.pending_external_pur.take();
+    }
+
+    /// Drop a queued external `.pur` origin when an async import fails or is cancelled, keeping the old board's path.
+    pub(crate) fn cancel_external_pur_open(&mut self) {
+        self.pending_external_pur = None;
+    }
+
+    /// `Effect::SaveExternalPur`: the `.pur` bytes to write for an external file, or `None` for a library
+    /// board (ignored) or when the export fails (the error is pushed to the toast stack, the old file stays).
+    pub(crate) fn external_pur_save_job(&mut self) -> Option<PurSaveJob> {
+        let path = self.external_pur_path.clone()?;
+        let effects = ref_core::library::export_pur(&mut self.core);
+        let mut bytes = None;
+        for effect in effects {
+            match effect {
+                Effect::SaveFile { bytes: b, .. } => bytes = Some(b),
+                Effect::Error(message) => {
+                    crate::log_sink::write(&format!("error: {message}"));
+                    self.core.push_error(message, "");
+                    return None;
+                }
+                // Simplification notices were already shown once by the periodic save warning.
+                _ => {}
+            }
+        }
+        let mark = ref_core::library::scene_save_mark(&self.core);
+        Some(PurSaveJob { path, bytes: bytes?, mark, seq: next_pur_save_seq() })
+    }
+
+    /// The periodic `.pur` save tick (`periodicSave`, `#106`); only external `.pur` boards take part.
+    pub(crate) fn periodic_save_tick(&mut self, now_ms: u64) -> Vec<Effect> {
+        if self.external_pur_path.is_none() {
+            return Vec::new();
+        }
+        ref_core::library::tick_periodic_save(&mut self.core, now_ms)
+    }
+
+    #[allow(dead_code)] // Called from main.rs glue (v2-desktop-cli-ini-log Summary).
+    /// Ask before closing (`#107`): external `.pur` scenes go through `Event::CloseRequested`, whose
+    /// effects come back (`Some(vec![])` = close now). `None` = no prompt applies (library boards autosave).
+    pub(crate) fn close_request(&mut self) -> Option<Vec<Effect>> {
+        self.external_pur_path.as_ref()?;
+        let state = self.core.ui_state(false, false);
+        Some(self.core.dispatch(Event::CloseRequested, &state))
     }
 
     /// Identity of this session for status, delivery and `.lock` ownership.
@@ -953,5 +1071,72 @@ mod tests {
             store.read(&format!("boards/{board_id}/.lock")).is_none(),
             "local lock is still released on quit"
         );
+    }
+
+    #[test]
+    fn external_pur_boards_save_atomically_and_ask_before_closing_while_library_boards_do_not() {
+        let (mut session, _store, _) = edited_session();
+        assert!(session.external_pur_save_job().is_none(), "library boards ignore SaveExternalPur");
+        assert!(session.close_request().is_none(), "library boards close without a prompt");
+        assert!(session.periodic_save_tick(u64::MAX).is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Scene.pur");
+        std::fs::write(&path, b"old scene").unwrap();
+        session.set_external_pur(Some(dir.path().join("notes.txt")));
+        assert!(session.external_pur_path.is_none(), "only .pur files are written back");
+        session.set_external_pur(Some(path.clone()));
+        let job = session.external_pur_save_job().expect("the open board exports as .pur");
+        job.write().unwrap();
+        let saved = ref_pur::read(&path).expect("a readable .pur replaced the old file");
+        assert_eq!(saved.texts.len(), 1);
+        assert_eq!(std::fs::read(dir.path().join("Scene.pur.bak")).unwrap(), b"old scene");
+        let leftovers = std::fs::read_dir(dir.path()).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".miref-")).count();
+        assert_eq!(leftovers, 0, "no temp file stays behind");
+
+        let bad = PurSaveJob {
+            path: dir.path().join("missing-dir/x.pur"),
+            bytes: job.bytes.clone(),
+            mark: None,
+            seq: next_pur_save_seq(),
+        };
+        assert!(bad.write().is_err());
+        let effects = session.close_request().expect("external scenes go through CloseRequested");
+        assert!(!effects.is_empty(), "an edited scene asks first: {effects:?}");
+
+        // Queued external `.pur` open promotes on board change, survives a cancelled import, and clears on library switch.
+        let other = dir.path().join("Other.pur");
+        session.begin_external_pur_open(Some(other.clone()));
+        session.cancel_external_pur_open();
+        assert_eq!(session.external_pur_path.as_ref(), Some(&path), "cancel keeps previous external .pur");
+        session.begin_external_pur_open(Some(other.clone()));
+        session.commit_board_change_external_pur();
+        assert_eq!(session.external_pur_path.as_ref(), Some(&other));
+        assert_eq!(session.external_pur_save_job().unwrap().path, other);
+        session.commit_board_change_external_pur();
+        assert!(session.external_pur_path.is_none(), "switching to a non-.pur board clears external_pur_path");
+    }
+
+    #[test]
+    fn pur_save_job_skips_stale_write_after_newer_save_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Race.pur");
+        let older = PurSaveJob {
+            path: path.clone(),
+            bytes: b"older-snapshot".to_vec(),
+            mark: Some("1:1".into()),
+            seq: next_pur_save_seq(),
+        };
+        let newer = PurSaveJob {
+            path: path.clone(),
+            bytes: b"newer-snapshot".to_vec(),
+            mark: Some("1:2".into()),
+            seq: next_pur_save_seq(),
+        };
+        // Newer write finishes first; older write arriving afterwards must NOT clobber newer bytes.
+        newer.write().unwrap();
+        older.write().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer-snapshot");
     }
 }

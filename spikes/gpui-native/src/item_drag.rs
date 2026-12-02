@@ -3969,11 +3969,19 @@ mod tests {
                     swatch: None,
                 },
                 children: Vec::new(),
+                highlight: Vec::new(),
                 anchor: None,
                 checked: None,
             });
         }
-        let tree = Node { id: "ctx:item".into(), widget: Widget::Menu, children, anchor: None, checked: None };
+        let tree = Node {
+            id: "ctx:item".into(),
+            widget: Widget::Menu,
+            children,
+            highlight: Vec::new(),
+            anchor: None,
+            checked: None,
+        };
         let window_size = [1280.0, 720.0];
         let min_top = theme::SPACE_12 + theme::TITLEBAR_H;
         let width = 220.0;

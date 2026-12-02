@@ -90,7 +90,55 @@ fn item_local_transformed(item: &Item, local: [f64; 2]) -> [f64; 2] {
     item_corner(item, [x, y])
 }
 
+/// Draw-order lift for selected media under `bringSelectedToFront` (below the live ink layer).
+const FRONT_Z: f64 = 1e12;
+
+fn setting_bool(core: &Core, key: &str, default: bool) -> bool {
+    match core.settings().get(key) {
+        Some(ref_core::settings::Value::Bool(on)) => *on,
+        _ => default,
+    }
+}
+
+fn setting_int(core: &Core, key: &str, default: i64) -> i64 {
+    match core.settings().get(key) {
+        Some(ref_core::settings::Value::Int(n)) => *n,
+        _ => default,
+    }
+}
+
+fn setting_text<'a>(core: &'a Core, key: &str) -> Option<&'a str> {
+    match core.settings().get(key) {
+        Some(ref_core::settings::Value::Text(v)) => Some(v.as_str()),
+        _ => None,
+    }
+}
+
+fn is_media(item: &Item) -> bool {
+    matches!(item.kind, Kind::Image | Kind::Gif | Kind::Video)
+}
+
+/// `bringSelectedToFront` (#143): selected unlocked media draw above everything, without any board write.
+fn draws_in_front(core: &Core, item: &Item) -> bool {
+    is_media(item) && !item.locked && setting_bool(core, "bringSelectedToFront", false) && core.selection().contains(&item.id)
+}
+
+/// The selected unlocked media lifted to the front, in selection order.
+fn front_ids(core: &Core) -> Vec<String> {
+    let Some(board) = core.board() else { return Vec::new() };
+    core.selection().iter().filter(|id| board.get(id).is_some_and(|item| draws_in_front(core, item))).cloned().collect()
+}
+
+/// Resolve an item for drawing: render overrides, connector geometry, on-screen size, front lift.
 fn resolve_item<'a>(core: &'a Core, item: &'a Item, zoom: f64) -> std::borrow::Cow<'a, Item> {
+    let mut out = resolve_item_inner(core, item, zoom);
+    if draws_in_front(core, &out) {
+        out.to_mut().z += FRONT_Z;
+    }
+    out
+}
+
+fn resolve_item_inner<'a>(core: &'a Core, item: &'a Item, zoom: f64) -> std::borrow::Cow<'a, Item> {
     let item = core.render_item(item);
     if item.kind == Kind::Connector && (item.start_binding.is_some() || item.end_binding.is_some()) {
         let from = item
@@ -165,6 +213,10 @@ pub struct SceneBuilder {
     fill_slots: Cell<usize>,
     drop_highlight_on: Cell<bool>,
     content_hashes: RefCell<HashMap<String, (usize, [u64; 2])>>,
+    /// Items the last frame lifted to the front (`bringSelectedToFront`); re-placed when that changes.
+    front: RefCell<Vec<String>>,
+    /// Media whose blob is missing, drawn as placeholder cards (#32); refreshed on full sends.
+    missing: RefCell<HashMap<String, String>>,
 }
 
 impl Default for SceneBuilder {
@@ -197,6 +249,8 @@ impl SceneBuilder {
             fill_slots: Cell::new(0),
             drop_highlight_on: Cell::new(false),
             content_hashes: RefCell::new(HashMap::new()),
+            front: RefCell::new(Vec::new()),
+            missing: RefCell::new(HashMap::new()),
         }
     }
     /// Enable or disable transform-only item updates in [`Self::items`].
@@ -362,6 +416,7 @@ impl SceneBuilder {
             }
         }
         self.group_fills(f, &core.group_fills());
+        self.replace_front(core, f, cam.zoom);
         self.drop_highlight(f, core.drop_highlight());
         // The overlay window has no backdrop at all (13-overlay-mode).
         let sheet = self.work(core).filter(|_| !core.modes().overlay && core.modes().slideshow.is_none()).and_then(|e| {
@@ -394,7 +449,15 @@ impl SceneBuilder {
         let handle_fill = theme::resolve_color_with(theme::WELL_BG, style.light_ui, &accent_pal);
         let multi_fill = theme::resolve_color_with(theme::MULTI_FILL, style.light_ui, &accent_pal);
         let marquee_fill = theme::resolve_color_with(theme::ACCENT_SOFT, style.light_ui, &accent_pal);
-        let metrics = core.handle_metrics();
+        // Gizmo settings (#140): hide the handles, size them, fade them while another drag runs.
+        let gizmo_on = setting_bool(core, "gizmoEnabled", true);
+        let base = core.handle_metrics();
+        let metrics = HandleMetrics { drawn_size: base.drawn_size * gizmo_scale(core), ..base };
+        let faded = setting_bool(core, "gizmoFadeInactive", true) && core.gesture_active();
+        let (handle_fill, handle_edge) = if faded { (fade(handle_fill), fade(accent)) } else { (handle_fill, accent) };
+        // `imageBorders` (#142): a thin frame around every image or only the selected ones.
+        let border = theme::resolve_color_with(theme::MUTED, style.light_ui, &accent_pal);
+        let border_paths = image_border_paths(core, &cam);
         // An item's open comment card shows its highlight ring instead of the selection frame (21-comments),
         // and the inline table editor carries its own gold edge (20-table).
         let show_selection = !frame_covered(core) && !core.cropping() && core.modes().slideshow.is_none();
@@ -495,9 +558,9 @@ impl SceneBuilder {
             let h = metrics.drawn_size;
             draws.push(Draw { shape: Shape::Round(r, theme::R_CHIP), fill: multi_fill, stroke: accent, width: theme::MULTI_STROKE });
             // Only handles that work: none when locked, read-only or too small (`select::resize_handles`).
-            for [hx, hy] in handles {
+            for [hx, hy] in handles.into_iter().filter(|_| gizmo_on) {
                 draws.push(Draw { shape: Shape::Round([hx-h/2., hy-h/2., h, h], theme::R_XS),
-                    fill: handle_fill, stroke: accent, width: theme::MULTI_STROKE });
+                    fill: handle_fill, stroke: handle_edge, width: theme::MULTI_STROKE });
             }
         } else if let Some(r) = core.multi_selection_box() {
             draws.push(Draw { shape: Shape::Round(r, theme::R_CHIP), fill: multi_fill, stroke: accent, width: theme::MULTI_STROKE });
@@ -509,6 +572,9 @@ impl SceneBuilder {
                 stroke: accent,
                 width: 2.5,
             });
+        }
+        for path in &border_paths {
+            draws.push(Draw { shape: Shape::Path(path), fill: 0, stroke: border, width: 1. });
         }
         let mut path_idx = 0;
         for item in item_outlines {
@@ -524,19 +590,19 @@ impl SceneBuilder {
                 path_idx += 1;
             }
         }
-        if let Some(ov) = transform_ov {
+        if let Some(ov) = transform_ov.filter(|_| gizmo_on) {
             if single_is_connector {
                 let r = (metrics.drawn_size * 0.5).max(4.5);
                 for pt in &ov.handles {
                     draws.push(Draw {
                         shape: Shape::Ellipse([pt[0] as f32, pt[1] as f32, r, r]),
                         fill: handle_fill,
-                        stroke: accent,
+                        stroke: handle_edge,
                         width: 2.0,
                     });
                 }
             } else {
-                push_selection_handles(&mut draws, ov, rot_stem.as_ref().map(|s| s.as_slice()), param_handle, metrics, handle_fill, accent);
+                push_selection_handles(&mut draws, ov, rot_stem.as_ref().map(|s| s.as_slice()), param_handle, metrics, handle_fill, handle_edge);
             }
         }
         if let Some(m) = self.marquee {
@@ -669,12 +735,17 @@ impl SceneBuilder {
         let mut hashes = self.content_hashes.borrow_mut();
         hashes.clear();
         let zoom = core.shown_camera().zoom;
+        // The web viewer streams blobs outside the core's store, so only a native build can tell missing media.
+        if cfg!(not(target_arch = "wasm32")) {
+            *self.missing.borrow_mut() = ref_core::library::missing_media(core).into_iter().map(|m| (m.hash, m.name)).collect();
+        }
+        *self.front.borrow_mut() = front_ids(core);
         for (index, item) in items.iter().enumerate() {
             let item = &*resolve_item(core, item, zoom);
             let hide = hidden_text(&item.id);
             let cropping = core.cropping() && core.selection().contains(&item.id);
-            board::place(&mut f, index, item, core.modes().shows(item) && !hidden_editing_table(core, item), cropping);
-            board::content(&mut f, index, item, hide, cropping, style);
+            let visible = core.modes().shows(item) && !hidden_editing_table(core, item);
+            self.draw_item(&mut f, index, item, visible, hide, cropping, style, true);
             if self.light_moves {
                 let fp = content_fingerprint(item, hide, cropping, style);
                 hashes.insert(item.id.clone(), (index, fp));
@@ -683,6 +754,24 @@ impl SceneBuilder {
         drop(hashes);
         self.rendered_ids = ids;
         Some(f.finish())
+    }
+    /// Place one item's node and draw its content (or its missing-media card); returns the content hash.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_item(&self, f: &mut Frame, index: usize, item: &Item, visible: bool, hide: bool, cropping: bool, style: ref_core::CanvasStyle, content: bool) {
+        let missing = self.missing.borrow();
+        let name = item.asset.as_deref().filter(|_| is_media(item)).and_then(|hash| missing.get(hash));
+        if let Some(name) = name {
+            let card = Item { asset: None, ..item.clone() };
+            board::place(f, index, &card, visible, false);
+            if content {
+                board::missing_card(f, index, &card, name);
+            }
+            return;
+        }
+        board::place(f, index, item, visible, cropping);
+        if content {
+            board::content(f, index, item, hide, cropping, style);
+        }
     }
     /// The listed items plus the view parts (desktop `send_items`).
     pub fn items(&mut self, core: &Core, ids: &[String]) -> Vec<u8> {
@@ -697,16 +786,15 @@ impl SceneBuilder {
                     let item = &*resolve_item(core, item, zoom);
                     let hide = hidden_text(id);
                     let cropping = core.cropping() && core.selection().contains(id);
-                    board::place(&mut f, index, item, core.modes().shows(item) && !hidden_editing_table(core, item), cropping);
-                    if let Some(hashes) = hashes.as_deref_mut() {
-                        let fp = content_fingerprint(item, hide, cropping, style);
-                        if hashes.get(id) != Some(&(index, fp)) {
-                            board::content(&mut f, index, item, hide, cropping, style);
-                            hashes.insert(id.clone(), (index, fp));
+                    let visible = core.modes().shows(item) && !hidden_editing_table(core, item);
+                    let content = match hashes.as_deref_mut() {
+                        Some(hashes) => {
+                            let fp = content_fingerprint(item, hide, cropping, style);
+                            hashes.insert(id.clone(), (index, fp)) != Some((index, fp))
                         }
-                    } else {
-                        board::content(&mut f, index, item, hide, cropping, style);
-                    }
+                        None => true,
+                    };
+                    self.draw_item(&mut f, index, item, visible, hide, cropping, style, content);
                 }
             }
         }
@@ -723,6 +811,56 @@ impl SceneBuilder {
 }
 
 /// Append resize handles, an explicit rotate handle + stem, and an optional parametric shape handle dot to `draws`.
+/// `gizmoHandleSize` relative to its default of 10 px.
+fn gizmo_scale(core: &Core) -> f32 {
+    setting_int(core, "gizmoHandleSize", 10).clamp(4, 24) as f32 / 10.
+}
+
+/// The colour at 40 % of its alpha (inactive gizmo handles).
+fn fade(rgba: u32) -> u32 {
+    (rgba & 0xffff_ff00) | ((rgba & 0xff) * 2 / 5)
+}
+
+/// Screen outlines for `imageBorders`: `"all"` media, `"selected"` media, or none.
+fn image_border_paths(core: &Core, cam: &Camera) -> Vec<Vec<[f64; 2]>> {
+    let mode = setting_text(core, "imageBorders").unwrap_or("off");
+    let Some(board) = core.board().filter(|_| mode == "all" || mode == "selected") else { return Vec::new() };
+    board
+        .items()
+        .into_iter()
+        .filter(|i| is_media(i) && core.modes().shows(i) && (mode == "all" || core.selection().contains(&i.id)))
+        .map(|i| {
+            let i = resolve_item(core, i, cam.zoom);
+            let [tl, tr, br, bl] = [[0., 0.], [i.width, 0.], [i.width, i.height], [0., i.height]].map(|p| cam.to_screen(item_corner(&i, p)));
+            vec![tl, tr, br, bl, tl]
+        })
+        .collect()
+}
+
+impl SceneBuilder {
+    /// Re-place the items whose `bringSelectedToFront` lift changed since the last frame.
+    fn replace_front(&self, core: &Core, f: &mut Frame, zoom: f64) {
+        let now = front_ids(core);
+        let changed: Vec<String> = {
+            let before = self.front.borrow();
+            before.iter().filter(|id| !now.contains(id)).chain(now.iter().filter(|id| !before.contains(id))).cloned().collect()
+        };
+        if let Some(board) = core.board() {
+            for id in &changed {
+                if let (Some(index), Some(item)) = (board.index_of(id), board.get(id)) {
+                    let mut item = resolve_item(core, item, zoom);
+                    if item.asset.as_ref().is_some_and(|hash| self.missing.borrow().contains_key(hash)) {
+                        item.to_mut().asset = None;
+                    }
+                    let cropping = core.cropping() && core.selection().contains(id);
+                    board::place(f, index, &item, core.modes().shows(&item) && !hidden_editing_table(core, &item), cropping);
+                }
+            }
+        }
+        *self.front.borrow_mut() = now;
+    }
+}
+
 pub(crate) fn push_selection_handles<'a>(
     draws: &mut Vec<Draw<'a>>,
     ov: &SelectionOverlay,
@@ -1108,7 +1246,7 @@ mod tests {
         };
         let open = |core: &mut Core, fill: Option<&str>| {
             let mut board = Board::from_items("Fill", vec![member("a", 100., 3.), member("b", 300., 5.)], 1).unwrap();
-            let group = Group { name: String::new(), parent: None, fill: fill.map(str::to_owned) };
+            let group = Group { name: String::new(), parent: None, fill: fill.map(str::to_owned), ..Default::default() };
             board.commit(Command::PutGroups { groups: [("g".to_owned(), group)].into() }).unwrap();
             core.dispatch(Event::Open(board), &Default::default());
         };

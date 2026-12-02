@@ -9,7 +9,18 @@ const COLOR_SORT_BUSY: &str = tr_key("Sorting by colour…");
 
 /// Spacing between arranged items in board units, independent of camera zoom.
 fn arrange_gap() -> f64 {
-    f64::from(crate::theme::ARRANGE_GAP)
+    DEFAULT_ALIGNMENT_PADDING
+}
+
+/// `alignmentPadding` default, in board units.
+const DEFAULT_ALIGNMENT_PADDING: f64 = 10.;
+
+/// Spacing between arranged items from the `alignmentPadding` setting (`#58`).
+fn gap_of(core: &Core) -> f64 {
+    match core.settings.get("alignmentPadding") {
+        Some(crate::settings::Value::Int(n)) => (*n).max(0) as f64,
+        _ => DEFAULT_ALIGNMENT_PADDING,
+    }
 }
 
 /// Active arrangement geometry remembered across sort commands.
@@ -48,6 +59,8 @@ pub(crate) struct State {
     /// Colour job started for the minimap; at most one at a time.
     minimap_job: Option<u64>,
     job_seq: u64,
+    /// Last repeatable sort: layout, its forward item order, and whether it ran reversed (`#59`).
+    last_sort: Option<(Layout, Vec<String>, bool)>,
 }
 
 impl State {
@@ -176,6 +189,34 @@ pub fn bounds(node: &Node) -> [f64; 4] {
     let w = (node.width * c).abs() + (node.height * s).abs();
     let h = (node.width * s).abs() + (node.height * c).abs();
     [node.x + (node.width - w) / 2., node.y + (node.height - h) / 2., w, h]
+}
+
+/// Selected ids with every selected group (a parent item with children) replaced by its
+/// descendants, so Slideshow and Pack act on the members (`#87`). Containers keep their own box
+/// out of the result only when they have children; childless items stay.
+pub(crate) fn expand_groups(items: &[&Node], selection: &[String]) -> Vec<String> {
+    let has_children = |id: &str| items.iter().any(|n| n.parent_id.as_deref() == Some(id));
+    // Only a frame or page stands for its children alone; any other parent (an image with a caption
+    // note or drawn strokes) is content itself and is kept before its children.
+    let is_content = |id: &str| items.iter().any(|n| n.id == id && !container(n));
+    let mut out: Vec<String> = Vec::new();
+    let mut stack: Vec<String> = selection.iter().rev().cloned().collect();
+    let mut guard = 0usize;
+    while let Some(id) = stack.pop() {
+        guard += 1;
+        if guard > items.len().saturating_mul(4) + selection.len() + 8 { break; }
+        if has_children(&id) {
+            if is_content(&id) && !out.contains(&id) {
+                out.push(id.clone());
+            }
+            let mut kids: Vec<&&Node> = items.iter().filter(|n| n.parent_id.as_deref() == Some(id.as_str())).collect();
+            kids.sort_by(|a, b| a.z.total_cmp(&b.z).then_with(|| a.id.cmp(&b.id)));
+            for kid in kids.into_iter().rev() { stack.push(kid.id.clone()); }
+        } else if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 fn container(node: &Node) -> bool { matches!(node.kind, Kind::Frame | Kind::Page) }
@@ -396,7 +437,7 @@ fn commit_ordered(core: &mut Core, nodes: &[Node], order: &[usize], mode: Arrang
     let sizes: Vec<_> = boxes.iter().map(|b| [b[2], b[3]]).collect();
     let x = boxes.iter().map(|b| b[0]).fold(f64::INFINITY, f64::min);
     let y = boxes.iter().map(|b| b[1]).fold(f64::INFINITY, f64::min);
-    let gap = arrange_gap();
+    let gap = gap_of(core);
     let positions = layout_ordered(&sizes, order, mode, gap);
     let mut updated: Vec<Node> = nodes
         .iter()
@@ -570,6 +611,9 @@ pub fn run(core: &mut Core, layout: Layout) -> Vec<Effect> {
         return normalize(core, layout);
     }
     let _ = cancel_pending(core);
+    if !matches!(layout, Layout::Name | Layout::Path | Layout::Addition | Layout::Order) {
+        core.arrange.last_sort = None;
+    }
     match layout {
         Layout::Grid => {
             core.arrange.mode = ArrangeMode::Grid;
@@ -690,12 +734,26 @@ pub fn run(core: &mut Core, layout: Layout) -> Vec<Effect> {
             }
             _ => {}
         }
+        if matches!(layout, Layout::Name | Layout::Path | Layout::Addition | Layout::Order) {
+            // Sorting by the same key twice in a row flips the order (`#59`).
+            let forward: Vec<String> = order.iter().map(|&i| nodes[i].id.clone()).collect();
+            let reversed = match &core.arrange.last_sort {
+                Some((l, ids, rev)) if *l == layout && *ids == forward => !*rev,
+                _ => false,
+            };
+            if reversed { order.reverse(); }
+            core.arrange.last_sort = Some((layout, forward, reversed));
+        } else {
+            core.arrange.last_sort = None;
+        }
         return commit_ordered(core, &nodes, &order, mode);
     }
+    let gap = gap_of(core);
     let Some(board) = &mut core.board else { return Vec::new() };
     let seed = 1;
     let all: Vec<_> = board.items().into_iter().filter(|n| core.modes.shows(n)).collect();
-    let selected: Vec<_> = core.selection.iter().filter_map(|id| board.get(id)).filter(|n| core.modes.shows(n)).collect();
+    let selection_ids = if layout == Layout::Pack { expand_groups(&all, &core.selection) } else { core.selection.clone() };
+    let selected: Vec<_> = selection_ids.iter().filter_map(|id| board.get(id)).filter(|n| core.modes.shows(n)).collect();
     let selected_len = selected.len();
     let unlocked_selected = selected.iter().filter(|n| !n.locked && !container(n) && n.kind != Kind::Connector).count();
     let mut no_frames = false;
@@ -708,7 +766,7 @@ pub fn run(core: &mut Core, layout: Layout) -> Vec<Effect> {
         no_frames = frames.is_empty();
         for frame in frames {
             let kids = all.iter().copied().filter(|n| contains(frame, n)).collect::<Vec<_>>();
-            for node in apply_spaced(&kids, layout, Some(frame), seed, arrange_gap()) {
+            for node in apply_spaced(&kids, layout, Some(frame), seed, gap) {
                 if let Some(slot) = updated.iter_mut().find(|n: &&mut Node| n.id == node.id) {
                     *slot = node;
                 } else { updated.push(node); }
@@ -720,7 +778,7 @@ pub fn run(core: &mut Core, layout: Layout) -> Vec<Effect> {
         } else if layout.fallback() {
             all.iter().copied().filter(|n| !all.iter().any(|f| container(f) && contains(f, n))).collect()
         } else { Vec::new() };
-        updated = apply_spaced(&pool, layout, None, seed, arrange_gap());
+        updated = apply_spaced(&pool, layout, None, seed, gap);
     }
     updated.retain(|node| board.get(&node.id) != Some(node));
     if updated.is_empty() {
@@ -2021,7 +2079,7 @@ fn commit_fit(core: &mut Core, nodes: &[Node], order: Option<&[usize]>, has_sele
     if nodes.len() < 2 { return Vec::new(); }
     let boxes: Vec<_> = nodes.iter().map(bounds).collect();
     let aspect = fit_target_aspect(Some(core), &boxes, has_selection);
-    let gap = arrange_gap();
+    let gap = gap_of(core);
     let refs: Vec<&Node> = nodes.iter().collect();
     let arranged = fit_nodes(&refs, &boxes, order, gap, aspect);
     let Some(board) = &core.board else { return Vec::new() };
@@ -2506,7 +2564,7 @@ fn commit_justify(core: &mut Core, nodes: &[Node], order: Option<&[usize]>) -> V
     let x = boxes.iter().map(|b| b[0]).fold(f64::INFINITY, f64::min);
     let y = boxes.iter().map(|b| b[1]).fold(f64::INFINITY, f64::min);
     let aspect = fit_area(core).map_or(16. / 9., |a| a[2] / a[3]);
-    let gap = arrange_gap();
+    let gap = gap_of(core);
     let placed = justify(&sizes, order, gap, aspect);
     let arranged: Vec<Node> = nodes.iter().enumerate().map(|(i, n)| {
         let (pos, factor) = placed[i];
@@ -3561,6 +3619,49 @@ mod tests {
         let state = core.ui_state(false, false);
         core.dispatch(Event::Run(Action::Undo), &state);
         assert_eq!(order_by_x(&core, &["a", "b", "c"]), before_shuffle);
+    }
+
+    #[test]
+    fn same_sort_twice_reverses_and_padding_sets_gap() {
+        let mut core = Core::new(Box::new(MemStore::default()), 1);
+        let items = vec![
+            make_node("a", Kind::Rectangle, 100., 50., 3., "charlie", "#ff0000", None),
+            make_node("b", Kind::Rectangle, 250., 50., 1., "alpha", "#00ff00", None),
+            make_node("c", Kind::Rectangle, 400., 50., 2., "bravo", "#0000ff", None),
+        ];
+        core.dispatch(Event::Open(Board::from_items("Board", items, 1).unwrap()), &Default::default());
+        core.arrange.mode = ArrangeMode::Row;
+        core.selection = vec!["a".into(), "b".into(), "c".into()];
+        core.settings.set("alignmentPadding", crate::settings::Value::Int(40)).unwrap();
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Run(Action::Arrange(Layout::Name)), &state);
+        assert_eq!(order_by_x(&core, &["a", "b", "c"]), vec!["b", "c", "a"]);
+        let board = core.board().unwrap();
+        let (b, c) = (board.get("b").unwrap(), board.get("c").unwrap());
+        assert!((c.x - b.x - b.width - 40.).abs() < 1e-9, "gap follows alignmentPadding");
+        core.dispatch(Event::Run(Action::Arrange(Layout::Name)), &state);
+        assert_eq!(order_by_x(&core, &["a", "b", "c"]), vec!["a", "c", "b"], "second identical sort reverses");
+        core.dispatch(Event::Run(Action::Arrange(Layout::Name)), &state);
+        assert_eq!(order_by_x(&core, &["a", "b", "c"]), vec!["b", "c", "a"], "third flips back");
+    }
+
+    #[test]
+    fn expand_groups_replaces_parent_with_members() {
+        let mut g = make_node("g", Kind::Rectangle, 0., 0., 1., "g", "#000000", None);
+        (g.kind, g.parent_id) = (Kind::Frame, None);
+        let mut k1 = make_node("k1", Kind::Rectangle, 0., 0., 2., "k1", "#000000", None);
+        k1.parent_id = Some("g".into());
+        let mut k2 = make_node("k2", Kind::Rectangle, 0., 0., 3., "k2", "#000000", None);
+        k2.parent_id = Some("g".into());
+        let lone = make_node("x", Kind::Rectangle, 0., 0., 4., "x", "#000000", None);
+        let all = [&g, &k1, &k2, &lone];
+        assert_eq!(expand_groups(&all, &["g".into(), "x".into()]), vec!["k1", "k2", "x"]);
+        assert_eq!(expand_groups(&all, &["k2".into()]), vec!["k2"]);
+        // An image with an attached caption note stays the content.
+        let img = make_node("img", Kind::Image, 0., 0., 5., "img", "#000000", None);
+        let mut note = make_node("note", Kind::Note, 0., 0., 6., "note", "#000000", None);
+        note.parent_id = Some("img".into());
+        assert_eq!(expand_groups(&[&img, &note], &["img".into()]), vec!["img", "note"]);
     }
 
     fn typed_node(id: &str, kind: &str, x: f64, y: f64, w: f64, h: f64, z: f64) -> Node {

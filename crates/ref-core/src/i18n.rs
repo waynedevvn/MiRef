@@ -1,7 +1,8 @@
 //! Interface language catalog, runtime lookup, and OS locale resolution.
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 /// Supported interface languages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -26,14 +27,17 @@ pub enum Lang {
     Fr = 7,
     /// Brazilian Portuguese (Português (Brasil)).
     PtBr = 8,
+    /// Traditional Chinese (繁體中文).
+    ZhTw = 9,
 }
 
 impl Lang {
     /// All non-English catalog languages, in settings display order.
-    pub const ALL_NON_EN: [Lang; 8] = [
+    pub const ALL_NON_EN: [Lang; 9] = [
         Lang::Vi,
         Lang::Ja,
         Lang::ZhCn,
+        Lang::ZhTw,
         Lang::Ko,
         Lang::Es,
         Lang::De,
@@ -53,6 +57,7 @@ impl Lang {
             Self::De => "de",
             Self::Fr => "fr",
             Self::PtBr => "pt-BR",
+            Self::ZhTw => "zh-TW",
         }
     }
 
@@ -68,6 +73,7 @@ impl Lang {
             "de" => Some(Self::De),
             "fr" => Some(Self::Fr),
             "pt-BR" => Some(Self::PtBr),
+            "zh-TW" => Some(Self::ZhTw),
             _ => None,
         }
     }
@@ -75,12 +81,19 @@ impl Lang {
     /// Match an OS BCP-47 / POSIX locale tag (e.g. `"vi-VN"`, `"zh_Hans_CN"`, `"pt-BR"`) to a supported language.
     pub fn from_locale(tag: &str) -> Option<Self> {
         let norm = tag.trim().replace('_', "-").to_ascii_lowercase();
-        let primary = norm.split('-').next()?;
+        let mut parts = norm.split('-');
+        let primary = parts.next()?;
         match primary {
             "en" => Some(Self::En),
             "vi" => Some(Self::Vi),
             "ja" => Some(Self::Ja),
-            "zh" => Some(Self::ZhCn),
+            "zh" => {
+                // Traditional script or a Traditional-using region (before the generic `zh`).
+                let rest: Vec<&str> = parts.collect();
+                let trad = rest.contains(&"hant")
+                    || (!rest.contains(&"hans") && rest.iter().any(|p| matches!(*p, "tw" | "hk" | "mo")));
+                Some(if trad { Self::ZhTw } else { Self::ZhCn })
+            }
             "ko" => Some(Self::Ko),
             "es" => Some(Self::Es),
             "de" => Some(Self::De),
@@ -101,6 +114,7 @@ impl Lang {
             6 => Self::De,
             7 => Self::Fr,
             8 => Self::PtBr,
+            9 => Self::ZhTw,
             _ => Self::En,
         }
     }
@@ -173,7 +187,7 @@ pub fn set_lang(lang: Lang) {
 }
 
 #[cfg(not(all(target_arch = "wasm32", feature = "external-locales")))]
-const RAW_CATALOGS: [&str; 8] = [
+const RAW_CATALOGS: [&str; 9] = [
     include_str!("../locales/vi.json"),
     include_str!("../locales/ja.json"),
     include_str!("../locales/zh-CN.json"),
@@ -182,10 +196,11 @@ const RAW_CATALOGS: [&str; 8] = [
     include_str!("../locales/de.json"),
     include_str!("../locales/fr.json"),
     include_str!("../locales/pt-BR.json"),
+    include_str!("../locales/zh-TW.json"),
 ];
 
 #[cfg(all(target_arch = "wasm32", feature = "external-locales"))]
-static RAW_CATALOGS: [OnceLock<String>; 8] = [const { OnceLock::new() }; 8];
+static RAW_CATALOGS: [OnceLock<String>; 9] = [const { OnceLock::new() }; 9];
 
 /// Supply a locale catalog before starting the web core. Catalogs are parsed on first use.
 #[cfg(all(target_arch = "wasm32", feature = "external-locales"))]
@@ -195,7 +210,8 @@ pub fn install_catalog(code: &str, json: String) {
     }
 }
 
-static CATALOGS: [OnceLock<HashMap<String, String>>; 8] = [
+static CATALOGS: [OnceLock<HashMap<String, String>>; 9] = [
+    OnceLock::new(),
     OnceLock::new(),
     OnceLock::new(),
     OnceLock::new(),
@@ -217,6 +233,72 @@ fn catalog(lang: Lang) -> Option<&'static HashMap<String, String>> {
     }))
 }
 
+/// Maximum size of a drop-in language pack accepted by [`register_pack`] (2 MiB).
+pub const MAX_PACK_BYTES: usize = 2 * 1024 * 1024;
+
+type Pack = HashMap<String, String>;
+
+/// Drop-in packs per [`Lang`] (indexed like [`Lang::catalog_index`]); they override the built-in catalog key by key.
+static PACKS: RwLock<[Option<&'static Pack>; 9]> = RwLock::new([None; 9]);
+static ANY_PACK: AtomicBool = AtomicBool::new(false);
+
+fn pack_lookup(lang: Lang, key: &str) -> Option<&'static str> {
+    if !ANY_PACK.load(Ordering::Relaxed) {
+        return None;
+    }
+    let pack = (*PACKS.read().ok()?)[lang.catalog_index()?]?;
+    pack.get(key).map(String::as_str).filter(|v| !v.is_empty())
+}
+
+/// Parse a pack: a JSON object of English source string → translation. Non-string and empty values are ignored.
+fn parse_pack(json: &str) -> Option<Pack> {
+    if json.len() > MAX_PACK_BYTES {
+        return None;
+    }
+    let serde_json::Value::Object(obj) = serde_json::from_str(json).ok()? else { return None };
+    Some(
+        obj.into_iter()
+            .filter_map(|(k, v)| match v {
+                serde_json::Value::String(s) if !s.trim().is_empty() => Some((k, s)),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+/// Register a drop-in language pack (`lang/<code>.json`) so it overrides the built-in catalog of the language
+/// `code` names. Returns that language, or `None` when `code` is not a safe locale code
+/// ([`valid_locale_code`]), the JSON is not an object or is over [`MAX_PACK_BYTES`], or the code names no
+/// language MiRef ships (packs only refine shipped languages). Registering the same language again replaces
+/// its earlier pack.
+pub fn register_pack(code: &str, json: &str) -> Option<Lang> {
+    if !valid_locale_code(code) {
+        return None;
+    }
+    let lang = Lang::from_setting(code).or_else(|| Lang::from_locale(code))?;
+    let idx = lang.catalog_index()?;
+    let pack: &'static Pack = Box::leak(Box::new(parse_pack(json)?));
+    PACKS.write().ok()?[idx] = Some(pack);
+    ANY_PACK.store(true, Ordering::Relaxed);
+    Some(lang)
+}
+
+/// Pretty JSON `{ "<English>": "<English>", … }` of every translatable string (sorted), for translators to copy
+/// to `lang/<code>.json` and translate. Keys come from the shipped catalogs, which the test suite keeps equal
+/// to the strings in the source.
+pub fn english_template_json() -> String {
+    let mut keys = std::collections::BTreeSet::new();
+    for lang in Lang::ALL_NON_EN {
+        if let Some(map) = catalog(lang) {
+            keys.extend(map.keys().map(String::as_str));
+        }
+    }
+    let template: std::collections::BTreeMap<&str, &str> = keys.into_iter().map(|k| (k, k)).collect();
+    let mut out = serde_json::to_string_pretty(&template).unwrap_or_else(|_| "{}".to_owned());
+    out.push('\n');
+    out
+}
+
 /// Mark an English string literal stored in a `const` or `static` table as a translation source key.
 pub const fn tr_key(key: &'static str) -> &'static str {
     key
@@ -224,6 +306,9 @@ pub const fn tr_key(key: &'static str) -> &'static str {
 
 /// Look up an English source string in the active language catalog, falling back to English.
 pub fn tr(key: &'static str) -> Cow<'static, str> {
+    if let Some(val) = pack_lookup(lang(), key) {
+        return Cow::Borrowed(val);
+    }
     if let Some(map) = catalog(lang())
         && let Some(val) = map.get(key)
         && !val.is_empty()
@@ -235,6 +320,9 @@ pub fn tr(key: &'static str) -> Cow<'static, str> {
 
 /// Look up a runtime string (such as a persisted canonical label) in the active language catalog.
 pub fn tr_str(key: &str) -> Cow<'_, str> {
+    if let Some(val) = pack_lookup(lang(), key) {
+        return Cow::Borrowed(val);
+    }
     if let Some(map) = catalog(lang())
         && let Some(val) = map.get(key)
         && !val.is_empty()
@@ -275,6 +363,16 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn locale_codes_reject_paths() {
+        for ok in ["en", "vi", "zh-CN", "pt-BR", "sr-Latn-RS"] {
+            assert!(valid_locale_code(ok), "{ok}");
+        }
+        for bad in ["", "e", "english", "../en", "en/x", "en-", "en-a", "en_US", "zh-CN.json"] {
+            assert!(!valid_locale_code(bad), "{bad}");
+        }
+    }
 
     fn extract_placeholders(s: &str) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
@@ -567,6 +665,14 @@ mod tests {
         assert_eq!(resolve("system", &["vi-VN".into(), "en-US".into()]), Lang::Vi);
         assert_eq!(resolve("system", &["zh_Hans_CN".into()]), Lang::ZhCn);
         assert_eq!(resolve("system", &["pt-BR".into()]), Lang::PtBr);
+        for tag in ["zh-Hant", "zh_TW", "zh-HK", "zh-MO", "zh-Hant-CN", "zh_Hant_TW"] {
+            assert_eq!(Lang::from_locale(tag), Some(Lang::ZhTw), "{tag}");
+        }
+        for tag in ["zh", "zh-CN", "zh-Hans-HK", "zh_SG"] {
+            assert_eq!(Lang::from_locale(tag), Some(Lang::ZhCn), "{tag}");
+        }
+        assert_eq!(resolve("zh-TW", &["vi-VN".into()]), Lang::ZhTw);
+        assert_eq!(Lang::ZhTw.code(), "zh-TW");
         assert_eq!(resolve("system", &["xx-YY".into()]), Lang::En);
         assert_eq!(resolve("ja", &["vi-VN".into()]), Lang::Ja);
     }
@@ -586,6 +692,19 @@ mod tests {
             scan_source_keys(&content, &mut source_keys);
         }
         source_keys
+    }
+
+    #[test]
+    fn template_lists_every_source_key_and_packs_parse_safely() {
+        let template: BTreeMap<String, String> = serde_json::from_str(&english_template_json()).unwrap();
+        let source_keys = collect_all_source_keys();
+        assert_eq!(template.keys().cloned().collect::<BTreeSet<_>>(), source_keys);
+        assert!(template.iter().all(|(k, v)| k == v));
+
+        let pack = parse_pack(r#"{"Apply": "Go", "Name": "", "Path": 3}"#).unwrap();
+        assert_eq!(pack.len(), 1);
+        assert!(parse_pack("[1]").is_none() && parse_pack("nope").is_none());
+        assert!(parse_pack(&format!(r#"{{"a": "{}"}}"#, "x".repeat(MAX_PACK_BYTES))).is_none());
     }
 
     #[test]
@@ -622,3 +741,15 @@ mod tests {
         assert!(errors.is_empty(), "catalog consistency failures:\n{}", errors.join("\n"));
     }
 }
+
+// ---- v2 entry points (stubs from `v2-contracts`; docs/plans/2026-12-02-v2.md §2.1). The owning Wave 2/3 task fills them in. ----
+
+/// Whether `code` is a safe `lang/<code>.json` locale code: `^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$`.
+pub fn valid_locale_code(code: &str) -> bool {
+    let mut parts = code.split('-');
+    let lang = parts.next().unwrap_or("");
+    (2..=3).contains(&lang.len())
+        && lang.bytes().all(|b| b.is_ascii_alphabetic())
+        && parts.all(|p| (2..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+

@@ -23,10 +23,56 @@ use gpui_kit::{
 use ref_core::i18n::{tr, trf};
 use ref_core::library::MAX_FILE_BYTES;
 use ref_core::{Device as _, Event, OpenDisposition, OpenIntent, OpenSource, theme};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{Arc, Mutex, OnceLock, atomic::AtomicBool};
 use std::time::Duration;
+
+/// Maximum number of recent `.pur` file origins kept in the content-hash side-table.
+const MAX_PUR_ORIGINS: usize = 64;
+
+/// Thread-safe side-table mapping a `.pur` file's blake3 hash to its on-disk path so every open path
+/// (drag-and-drop, `import_paths`, `pur_page` "New board", picker, CLI/warm activation) preserves the
+/// external `.pur` origin without expanding `ref_core::OpenSource`.
+static PUR_ORIGINS: OnceLock<Mutex<VecDeque<([u8; 32], PathBuf)>>> = OnceLock::new();
+
+fn is_pur_path(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pur"))
+}
+
+/// Record the on-disk path of a `.pur` file whose bytes were just read. Non-`.pur` paths are ignored.
+pub(crate) fn remember_pur_origin(path: &Path, bytes: &[u8]) {
+    if !is_pur_path(path) {
+        return;
+    }
+    let hash = *blake3::hash(bytes).as_bytes();
+    let table = PUR_ORIGINS.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_PUR_ORIGINS)));
+    let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|(h, _)| *h != hash);
+    if guard.len() >= MAX_PUR_ORIGINS {
+        guard.pop_front();
+    }
+    guard.push_back((hash, path.to_path_buf()));
+}
+
+/// Look up the on-disk path previously recorded for a `.pur` payload by content hash.
+pub(crate) fn lookup_pur_origin(bytes: &[u8]) -> Option<PathBuf> {
+    let hash = *blake3::hash(bytes).as_bytes();
+    let table = PUR_ORIGINS.get()?;
+    let guard = table.lock().unwrap_or_else(|e| e.into_inner());
+    guard.iter().rev().find(|(h, _)| *h == hash).map(|(_, p)| p.clone())
+}
+
+/// Resolve the external `.pur` origin for `source`: explicit path when `.pur`, else side-table lookup
+/// for `OpenSource::BoardFile`, and `None` for every non-`.pur` source (library boards, links, `.mir`).
+pub(crate) fn resolve_origin_path(source: &OpenSource, explicit: Option<PathBuf>) -> Option<PathBuf> {
+    let OpenSource::BoardFile { bytes, .. } = source else {
+        return None;
+    };
+    explicit
+        .filter(|p| is_pur_path(p))
+        .or_else(|| lookup_pur_origin(bytes))
+}
 
 /// Delay between hydrating background restored tabs on idle ticks.
 const IDLE_HYDRATE_INTERVAL: Duration = Duration::from_millis(250);
@@ -416,6 +462,133 @@ pub(crate) fn validate_open_source(
 // ---------------------------------------------------------------------------
 
 /// Registry-level plan produced for one open request before executing `Core`.
+/// Policy for `openFilesIn` (`#135`): which window receives newly opened board files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OpenFilesIn {
+    /// Open in the currently focused window (reusing empty Home or adding a tab).
+    #[default]
+    CurrentWindow,
+    /// Open in a newly created window.
+    NewWindow,
+    /// Open in a window that already hosts a scene/board (falling back to current window).
+    SceneWindow,
+}
+
+impl OpenFilesIn {
+    pub(crate) fn from_setting(raw: Option<&str>) -> Self {
+        match raw {
+            Some("newWindow") => Self::NewWindow,
+            Some("sceneWindow") => Self::SceneWindow,
+            _ => Self::CurrentWindow,
+        }
+    }
+}
+
+/// Pure routing decision returned by [`choose_target_window`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TargetWindowChoice {
+    Existing(WindowId),
+    NewWindow { origin: Option<WindowId> },
+}
+
+fn window_has_scene<H>(ws: &Workspace<H>, id: WindowId) -> bool {
+    ws.window(id)
+        .is_some_and(|w| w.tabs().iter().any(|t| !t.slot().is_home()))
+}
+
+/// Choose which desktop window should receive a newly opened file under `openFilesIn` (`#135`).
+pub(crate) fn choose_target_window<H>(
+    policy: OpenFilesIn,
+    workspace: &Workspace<H>,
+    focused: Option<WindowId>,
+) -> TargetWindowChoice {
+    let current = focused
+        .filter(|id| workspace.window(*id).is_some())
+        .or_else(|| workspace.focused_window())
+        .or_else(|| workspace.windows().first().map(|w| w.id()));
+    match policy {
+        OpenFilesIn::CurrentWindow => match current {
+            Some(id) => TargetWindowChoice::Existing(id),
+            None => TargetWindowChoice::NewWindow { origin: None },
+        },
+        OpenFilesIn::NewWindow => TargetWindowChoice::NewWindow { origin: current },
+        OpenFilesIn::SceneWindow => {
+            if let Some(id) = current.filter(|&id| window_has_scene(workspace, id)) {
+                return TargetWindowChoice::Existing(id);
+            }
+            if let Some(win) = workspace
+                .windows()
+                .iter()
+                .find(|w| w.tabs().iter().any(|t| !t.slot().is_home()))
+            {
+                return TargetWindowChoice::Existing(win.id());
+            }
+            match current {
+                Some(id) => TargetWindowChoice::Existing(id),
+                None => TargetWindowChoice::NewWindow { origin: None },
+            }
+        }
+    }
+}
+
+/// Whether startup should auto-open the most recent scene (`autoOpenLastScene` + `Ctrl` bypass, `#108`).
+pub(crate) const fn should_auto_open_last_scene(
+    setting_enabled: bool,
+    ctrl_bypass: bool,
+    has_cold_targets: bool,
+    restored_workspace: bool,
+) -> bool {
+    setting_enabled && !ctrl_bypass && !has_cold_targets && !restored_workspace
+}
+
+/// Resolve the most recently opened board id from `<library_root>/studio-sync.json` for `autoOpenLastScene`.
+///
+/// Returns `Ok(None)` when no recent board is recorded, `Ok(Some(id))` when the newest recent board
+/// exists and passes local access checks, or `Err(reason)` when the newest recent scene is missing,
+/// unreadable, or inaccessible (caller logs a warning and lands cleanly on Home).
+pub(crate) fn resolve_last_scene_board(
+    library_root: &Path,
+    node_id: &str,
+) -> Result<Option<String>, String> {
+    let raw = match std::fs::read(library_root.join("studio-sync.json")) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("could not read recent scenes: {err}")),
+    };
+    let json: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|err| format!("corrupt recent scenes list: {err}"))?;
+    let Some(entries) = json.get("recent").and_then(|v| v.as_array()) else {
+        return Ok(None);
+    };
+    let newest = entries
+        .iter()
+        .filter_map(|entry| {
+            let id = entry.get("id")?.as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let opened = entry.get("opened").and_then(|v| v.as_u64()).unwrap_or(0);
+            Some((id.to_owned(), opened))
+        })
+        .max_by_key(|(_, opened)| *opened);
+    let Some((id, _)) = newest else {
+        return Ok(None);
+    };
+    if !restore::valid_board_id(&id) {
+        return Err(format!("last scene '{id}' has an invalid board id"));
+    }
+    let doc_path = library_root.join("boards").join(&id).join("doc.loro");
+    if !doc_path.is_file() {
+        return Err(format!("last scene '{id}' is missing on disk"));
+    }
+    match restore::check_local_access(library_root, &id, node_id) {
+        LocalAccessCheck::Allowed => Ok(Some(id)),
+        LocalAccessCheck::PendingJoin | LocalAccessCheck::Revoked => {
+            Err(format!("last scene '{id}' is not locally accessible"))
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OpenPlan {
     /// Board or source is already open (live, lazy, or opening) in `existing`.
@@ -1242,13 +1415,14 @@ pub(crate) fn persist_clean_quit_manifest(cx: &mut App) {
 }
 
 /// Run normal (non-harness) startup: disarm `workspace.json`, restore clean-quit windows and tabs
-/// (hydrating each window's active tab immediately and scheduling background lazy hydration), fall
-/// back to one Home window if none survive, and attach cold-start CLI/URL opens to the focused
-/// window.
+/// (hydrating each window's active tab immediately and scheduling background lazy hydration),
+/// apply `autoOpenLastScene` when enabled (skipped when `ctrl_bypass` is true), fall back to one
+/// Home window if none survive, and attach cold-start CLI/URL opens in order.
 pub(crate) fn startup_restore_or_open(
     cli_targets: Vec<ExternalTarget>,
     cold_urls: Vec<String>,
     live_stats: bool,
+    ctrl_bypass: bool,
     cx: &mut App,
 ) {
     let (config_root, library_root_lock, _, _) = window_host::DesktopWorkspace::roots(cx);
@@ -1264,6 +1438,10 @@ pub(crate) fn startup_restore_or_open(
         now_ms,
         &node_id,
     ) {
+        Ok(StartupLoad::Restore(_)) if ctrl_bypass => {
+            crate::log_sink::write("info: Ctrl held at launch — skipping session restore");
+            None
+        }
         Ok(StartupLoad::Restore(manifest)) => Some(manifest),
         Ok(_) => None,
         Err(err) => {
@@ -1272,34 +1450,46 @@ pub(crate) fn startup_restore_or_open(
         }
     };
 
+    let mut cold_targets = cli_targets;
+    cold_targets.extend(parse_url_targets(&cold_urls));
+    let open_policy = OpenFilesIn::from_setting(
+        crate::store::setting_text(&config_root, "openFilesIn").as_deref(),
+    );
+
     let wanted = [theme::WINDOW_DEFAULT_W, theme::WINDOW_DEFAULT_H];
     let displays = restored_manifest
         .as_ref()
         .map(|_| restore_displays(cx))
         .unwrap_or_default();
-    let focus_win = open_startup_windows(
-        restored_manifest,
-        cx,
-        |saved, focus, cx| {
-            let (bounds, display_id) = match saved.bounds {
-                Some(bounds) => match reachable_restore_bounds(bounds, &displays) {
-                    Some((bounds, display_id)) => (bounds, Some(display_id)),
-                    None => platform::clamp_window_bounds(saved_to_window_rect(bounds), wanted, cx),
-                },
-                None => platform::load_window_bounds(&config_root, wanted, cx),
-            };
-            let id = window_host::open_window(None, bounds, display_id, focus, live_stats, cx).ok()?;
-            restore_window_tabs(id, saved, &library_root, &canon_lib, cx).then_some(id)
-        },
-        |cx| {
-            let (bounds, display_id) = platform::load_window_bounds(&config_root, wanted, cx);
-            if let Err(err) = window_host::open_window(
-                Some((Source::Library, None, false)), bounds, display_id, live_stats, live_stats, cx,
-            ) {
-                eprintln!("miref: could not open library window: {err}");
-            }
-        },
-    );
+    let defer_home_for_new_window =
+        restored_manifest.is_none() && !cold_targets.is_empty() && open_policy == OpenFilesIn::NewWindow;
+    let focus_win = if defer_home_for_new_window {
+        None
+    } else {
+        open_startup_windows(
+            restored_manifest,
+            cx,
+            |saved, focus, cx| {
+                let (bounds, display_id) = match saved.bounds {
+                    Some(bounds) => match reachable_restore_bounds(bounds, &displays) {
+                        Some((bounds, display_id)) => (bounds, Some(display_id)),
+                        None => platform::clamp_window_bounds(saved_to_window_rect(bounds), wanted, cx),
+                    },
+                    None => platform::load_window_bounds(&config_root, wanted, cx),
+                };
+                let id = window_host::open_window(None, bounds, display_id, focus, live_stats, cx).ok()?;
+                restore_window_tabs(id, saved, &library_root, &canon_lib, cx).then_some(id)
+            },
+            |cx| {
+                let (bounds, display_id) = platform::load_window_bounds(&config_root, wanted, cx);
+                if let Err(err) = window_host::open_window(
+                    Some((Source::Library, None, false)), bounds, display_id, live_stats, live_stats, cx,
+                ) {
+                    eprintln!("miref: could not open library window: {err}");
+                }
+            },
+        )
+    };
     if let Some(focus_win) = focus_win {
         cx.global_mut::<window_host::DesktopWorkspace>()
             .tabs
@@ -1315,11 +1505,43 @@ pub(crate) fn startup_restore_or_open(
         }
     }
 
-    // Attach cold-start CLI arguments and OS URL opens to the focused window in exact order.
-    let mut cold_targets = cli_targets;
-    cold_targets.extend(parse_url_targets(&cold_urls));
+    // Attach cold-start CLI arguments and OS URL opens in exact order.
     if !cold_targets.is_empty() {
         route_external_targets(cold_targets, cx);
+        // Ensure at least one window exists if every cold target failed validation.
+        if cx.global::<window_host::DesktopWorkspace>().tabs.is_empty() {
+            let (bounds, display_id) = platform::load_window_bounds(&config_root, wanted, cx);
+            let _ = window_host::open_window(
+                Some((Source::Library, None, false)), bounds, display_id, live_stats, live_stats, cx,
+            );
+        }
+    } else {
+        let auto_open = crate::store::setting_bool(&config_root, "autoOpenLastScene").unwrap_or(false);
+        if should_auto_open_last_scene(auto_open, ctrl_bypass, false, focus_win.is_some()) {
+            match resolve_last_scene_board(&library_root, &node_id) {
+                Ok(Some(board_id)) => {
+                    let target_window = ensure_target_window(cx);
+                    if let Some(win) = target_window {
+                        route_single_intent(
+                            None,
+                            Some(win),
+                            OpenIntent {
+                                source: OpenSource::Board(board_id),
+                                disposition: OpenDisposition::Default,
+                            },
+                            None,
+                            true,
+                            cx,
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(warn) => {
+                    crate::log_sink::write(&format!("warn: autoOpenLastScene: {warn}"));
+                    eprintln!("miref: auto-open last scene skipped: {warn}");
+                }
+            }
+        }
     }
 
     start_idle_hydration(cx);
@@ -1548,6 +1770,10 @@ fn hydrate_tab_now(win_id: WindowId, tab: TabId, for_active: bool, cx: &mut App)
 
 /// Focus a tab location across windows, hydrating immediately if lazy.
 pub(crate) fn focus_location(location: TabLocation, cx: &mut App) {
+    focus_location_with_activate(location, true, cx);
+}
+
+fn focus_location_with_activate(location: TabLocation, activate_window: bool, cx: &mut App) {
     let Some(current) = cx
         .try_global::<window_host::DesktopWorkspace>()
         .and_then(|ws| ws.tabs.locate(location.tab))
@@ -1556,11 +1782,13 @@ pub(crate) fn focus_location(location: TabLocation, cx: &mut App) {
     };
     let _ = hydrate_tab_if_lazy(current.window, current.tab, cx);
     window_host::activate(current.window, current.tab, cx);
-    cx.global_mut::<window_host::DesktopWorkspace>()
-        .tabs
-        .focus(current.window);
-    if let Some(handle) = window_host::DesktopWorkspace::owner(current.tab, cx) {
-        let _ = handle.update(cx, |_, window, _| window.activate_window());
+    if activate_window {
+        cx.global_mut::<window_host::DesktopWorkspace>()
+            .tabs
+            .focus(current.window);
+        if let Some(handle) = window_host::DesktopWorkspace::owner(current.tab, cx) {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        }
     }
 }
 
@@ -1644,8 +1872,39 @@ fn window_handle_for(win_id: WindowId, cx: &App) -> Option<gpui_kit::AnyWindowHa
 
 /// Route one or more [`OpenIntent`]s emitted by `invoking_tab` in exact emission order.
 pub(crate) fn route_open_intents(invoking_tab: TabId, intents: Vec<OpenIntent>, cx: &mut App) {
+    route_open_intents_with_focus(invoking_tab, intents, true, cx);
+}
+
+/// Route [`OpenIntent`]s while honouring `activate_window` (false for external drops when `focusOnDrop = false`).
+pub(crate) fn route_open_intents_with_focus(
+    invoking_tab: TabId,
+    intents: Vec<OpenIntent>,
+    activate_window: bool,
+    cx: &mut App,
+) {
     for intent in intents {
-        route_single_intent(Some(invoking_tab), None, intent, cx);
+        route_single_intent(Some(invoking_tab), None, intent, None, activate_window, cx);
+    }
+}
+
+fn resolve_target_window_for_policy(
+    policy: OpenFilesIn,
+    focused: Option<WindowId>,
+    cx: &mut App,
+) -> Option<WindowId> {
+    let choice = {
+        let ws = cx.try_global::<window_host::DesktopWorkspace>()?;
+        let focused = focused.or_else(|| window_host::DesktopWorkspace::focused_window(cx));
+        choose_target_window(policy, &ws.tabs, focused)
+    };
+    match choice {
+        TargetWindowChoice::Existing(id) => Some(id),
+        TargetWindowChoice::NewWindow { origin } => {
+            let live_stats = cx.try_global::<OpenRouter>().is_some_and(|r| r.live_stats);
+            window_host::open_new_window_for_routing(origin, live_stats, cx)
+                .ok()
+                .or_else(|| ensure_target_window(cx))
+        }
     }
 }
 
@@ -1653,19 +1912,20 @@ fn route_single_intent(
     invoking_tab: Option<TabId>,
     explicit_window: Option<WindowId>,
     intent: OpenIntent,
+    origin_path: Option<PathBuf>,
+    activate_window: bool,
     cx: &mut App,
 ) {
-    let target_window = explicit_window
-        .or_else(|| {
-            invoking_tab.and_then(|tab| {
-                cx.try_global::<window_host::DesktopWorkspace>()?
-                    .tabs
-                    .locate(tab)
-                    .map(|loc| loc.window)
-            })
-        })
+    let invoking_window = invoking_tab.and_then(|tab| {
+        cx.try_global::<window_host::DesktopWorkspace>()?
+            .tabs
+            .locate(tab)
+            .map(|loc| loc.window)
+    });
+    let fallback_window = explicit_window
+        .or(invoking_window)
         .or_else(|| ensure_target_window(cx));
-    let Some(target_window) = target_window else {
+    let Some(fallback_window) = fallback_window else {
         return;
     };
 
@@ -1677,18 +1937,45 @@ fn route_single_intent(
     let validated = match validate_open_source(&library_root, &node_id, &intent.source, seq) {
         Ok(v) => v,
         Err(err) => {
-            push_error_on_tab(invoking_tab, Some(target_window), err, cx);
+            push_error_on_tab(invoking_tab, Some(fallback_window), err, cx);
             return;
         }
     };
+    let is_board_file = matches!(intent.source, OpenSource::BoardFile { .. });
     let effective_source = validated.rewritten_source.unwrap_or(intent.source);
+    let resolved_origin = resolve_origin_path(&effective_source, origin_path);
+
+    let already_open = cx
+        .try_global::<window_host::DesktopWorkspace>()
+        .is_some_and(|ws| match &validated.key {
+            OpenKey::Board(board) => ws.tabs.tab_for_board(board).is_some(),
+            OpenKey::Source(_) => ws.tabs.reservation_for_key(&validated.key).is_some(),
+        });
+    let mut effective_invoking = invoking_tab;
+    let target_window = if explicit_window.is_none() && is_board_file && !already_open {
+        let policy = OpenFilesIn::from_setting(
+            crate::store::setting_text(&config_root, "openFilesIn").as_deref(),
+        );
+        if policy == OpenFilesIn::CurrentWindow {
+            fallback_window
+        } else if let Some(chosen) = resolve_target_window_for_policy(policy, invoking_window, cx) {
+            if Some(chosen) != invoking_window {
+                effective_invoking = None;
+            }
+            chosen
+        } else {
+            fallback_window
+        }
+    } else {
+        fallback_window
+    };
 
     let plan = {
         let ws = cx.global_mut::<window_host::DesktopWorkspace>();
         plan_open(
             &mut ws.tabs,
             target_window,
-            invoking_tab,
+            effective_invoking,
             validated.key,
             intent.disposition,
             validated.title,
@@ -1702,10 +1989,12 @@ fn route_single_intent(
     execute_plan(
         plan,
         effective_source,
+        resolved_origin,
         validated.resolved_board,
         validated.board_exists_locally,
-        invoking_tab,
+        effective_invoking,
         target_window,
+        activate_window,
         cx,
     );
 }
@@ -1713,10 +2002,12 @@ fn route_single_intent(
 fn execute_plan(
     plan: OpenPlan,
     source: OpenSource,
+    origin_path: Option<PathBuf>,
     resolved_board: Option<String>,
     board_exists_locally: bool,
     invoking_tab: Option<TabId>,
     target_window: WindowId,
+    activate_window: bool,
     cx: &mut App,
 ) {
     match plan {
@@ -1724,17 +2015,17 @@ fn execute_plan(
             if route_link {
                 route_link_onto_existing(existing, source, resolved_board, return_on_reject, cx);
             } else {
-                focus_location(existing, cx);
+                focus_location_with_activate(existing, activate_window, cx);
             }
         }
         OpenPlan::ReuseHome { tab, reservation } => {
-            execute_reuse_home(tab, reservation, source, invoking_tab, target_window, cx);
+            execute_reuse_home(tab, reservation, source, origin_path, invoking_tab, target_window, activate_window, cx);
         }
         OpenPlan::StageReplace { tab, reservation } => {
-            execute_stage_replace(tab, reservation, source, resolved_board, board_exists_locally, cx);
+            execute_stage_replace(tab, reservation, source, origin_path, resolved_board, board_exists_locally, activate_window, cx);
         }
         OpenPlan::NewTab { location, reservation } => {
-            execute_new_tab(location, reservation, source, resolved_board, invoking_tab, cx);
+            execute_new_tab(location, reservation, source, origin_path, resolved_board, invoking_tab, activate_window, cx);
         }
     }
 }
@@ -1865,8 +2156,10 @@ fn execute_reuse_home(
     home_tab: TabId,
     reservation: Reservation,
     source: OpenSource,
+    origin_path: Option<PathBuf>,
     invoking_tab: Option<TabId>,
     target_window: WindowId,
+    activate_window: bool,
     cx: &mut App,
 ) {
     // Release the `ReplaceTab` reservation right before dispatching on the Home `Studio` itself,
@@ -1893,9 +2186,12 @@ fn execute_reuse_home(
     };
     let _ = handle.update(cx, |_, window, cx| {
         view.update(cx, |studio, cx| {
+            studio.begin_external_pur_open(origin_path);
             let _ = studio.dispatch_event(Event::ExecuteOpen(source), window, cx);
         });
-        window.activate_window();
+        if activate_window {
+            window.activate_window();
+        }
     });
     let _ = (invoking_tab, target_window);
 }
@@ -1904,8 +2200,10 @@ fn execute_stage_replace(
     target_tab: TabId,
     reservation: Reservation,
     source: OpenSource,
+    origin_path: Option<PathBuf>,
     resolved_board: Option<String>,
     board_exists_locally: bool,
+    activate_window: bool,
     cx: &mut App,
 ) {
     let Some(loc) = cx
@@ -1959,6 +2257,7 @@ fn execute_stage_replace(
             .cancel(reservation);
         let _ = handle.update(cx, |_, window, cx| {
             current_view.update(cx, |studio, cx| {
+                studio.begin_external_pur_open(origin_path);
                 let _ = studio.dispatch_event(Event::ExecuteOpen(source), window, cx);
             });
         });
@@ -1973,6 +2272,7 @@ fn execute_stage_replace(
         apply_cached_auth(&candidate, cx);
         let outcome = candidate.update(cx, |studio, cx| {
             studio.sync_theme(cx);
+            studio.begin_external_pur_open(origin_path);
             studio.dispatch_open_source(source, window, cx)
         });
         (candidate, outcome)
@@ -2009,7 +2309,7 @@ fn execute_stage_replace(
         }
         CommitOutcome::RaceRolledBack { existing } => {
             candidate.update(cx, |studio, cx| studio.flush_before_quit_with_cx(cx));
-            focus_location(existing, cx);
+            focus_location_with_activate(existing, activate_window, cx);
         }
         CommitOutcome::Aborted => {
             candidate.update(cx, |studio, cx| studio.flush_before_quit_with_cx(cx));
@@ -2021,8 +2321,10 @@ fn execute_new_tab(
     location: TabLocation,
     reservation: Reservation,
     source: OpenSource,
+    origin_path: Option<PathBuf>,
     resolved_board: Option<String>,
     invoking_tab: Option<TabId>,
+    activate_window: bool,
     cx: &mut App,
 ) {
     let Some(handle) = window_handle_for(location.window, cx) else {
@@ -2040,6 +2342,7 @@ fn execute_new_tab(
         apply_cached_auth(&view, cx);
         let outcome = view.update(cx, |studio, cx| {
             studio.sync_theme(cx);
+            studio.begin_external_pur_open(origin_path);
             studio.dispatch_open_source(source, window, cx)
         });
         (view, outcome)
@@ -2071,13 +2374,15 @@ fn execute_new_tab(
     match outcome {
         CommitOutcome::Settled { location, .. } => {
             window_host::activate(location.window, location.tab, cx);
-            if let Some(handle) = window_host::DesktopWorkspace::owner(location.tab, cx) {
+            if activate_window
+                && let Some(handle) = window_host::DesktopWorkspace::owner(location.tab, cx)
+            {
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
             }
         }
         CommitOutcome::RaceRolledBack { existing } => {
             view.update(cx, |studio, cx| studio.flush_before_quit_with_cx(cx));
-            focus_location(existing, cx);
+            focus_location_with_activate(existing, activate_window, cx);
         }
         CommitOutcome::Aborted => {
             view.update(cx, |studio, cx| studio.flush_before_quit_with_cx(cx));
@@ -2116,19 +2421,19 @@ pub(crate) fn activate_running_instance(cx: &mut App) -> Option<WindowId> {
     Some(window)
 }
 
-/// Route a batch of [`ExternalTarget`]s onto the focused window (creating one if needed),
+/// Route a batch of [`ExternalTarget`]s according to `openFilesIn` (`#135`),
 /// reserving every tab slot synchronously in exact input order before async file reads run.
 pub(crate) fn route_external_targets(targets: Vec<ExternalTarget>, cx: &mut App) {
     if targets.is_empty() {
         return;
     }
-    let Some(target_window) = ensure_target_window(cx) else {
-        return;
-    };
     let (config_root, library_root_lock, _, _) = window_host::DesktopWorkspace::roots(cx);
     let library_root = library_root_lock.read().unwrap().clone();
     let canon_lib = canonical_library_root(&library_root);
     let (_, _, _, node_id) = device_snapshot(&config_root);
+    let policy = OpenFilesIn::from_setting(
+        crate::store::setting_text(&config_root, "openFilesIn").as_deref(),
+    );
 
     enum PreparedExternal {
         Ready {
@@ -2159,7 +2464,7 @@ pub(crate) fn route_external_targets(targets: Vec<ExternalTarget>, cx: &mut App)
                         source: v.rewritten_source.unwrap_or(src),
                         resolved_board: v.resolved_board,
                     }),
-                    Err(err) => push_error_on_tab(None, Some(target_window), err, cx),
+                    Err(err) => push_error_on_tab(None, window_host::DesktopWorkspace::focused_window(cx), err, cx),
                 }
             }
             ExternalTarget::Link(link) => {
@@ -2173,7 +2478,7 @@ pub(crate) fn route_external_targets(targets: Vec<ExternalTarget>, cx: &mut App)
                         source: src,
                         resolved_board: v.resolved_board,
                     }),
-                    Err(err) => push_error_on_tab(None, Some(target_window), err, cx),
+                    Err(err) => push_error_on_tab(None, window_host::DesktopWorkspace::focused_window(cx), err, cx),
                 }
             }
             ExternalTarget::File(path) => {
@@ -2203,6 +2508,22 @@ pub(crate) fn route_external_targets(targets: Vec<ExternalTarget>, cx: &mut App)
         })
         .collect();
 
+    // Avoid spawning an empty new window when every target in the batch is already open.
+    let all_existing = cx.try_global::<window_host::DesktopWorkspace>().is_some_and(|ws| {
+        batch_keys.iter().all(|(key, _, _)| match key {
+            OpenKey::Board(board) => ws.tabs.tab_for_board(board).is_some(),
+            OpenKey::Source(_) => ws.tabs.reservation_for_key(key).is_some(),
+        })
+    });
+    let target_window = if all_existing {
+        ensure_target_window(cx)
+    } else {
+        resolve_target_window_for_policy(policy, None, cx)
+    };
+    let Some(target_window) = target_window else {
+        return;
+    };
+
     let plans = {
         let ws = cx.global_mut::<window_host::DesktopWorkspace>();
         match plan_external_batch(&mut ws.tabs, target_window, &batch_keys) {
@@ -2215,7 +2536,7 @@ pub(crate) fn route_external_targets(targets: Vec<ExternalTarget>, cx: &mut App)
         match item {
             PreparedExternal::Ready { source, resolved_board, .. } => {
                 let exists_locally = matches!(source, OpenSource::Board(_));
-                execute_plan(plan, source, resolved_board, exists_locally, None, target_window, cx);
+                execute_plan(plan, source, None, resolved_board, exists_locally, None, target_window, true, cx);
             }
             PreparedExternal::AsyncFile { path, .. } => {
                 spawn_external_file_open(
@@ -2253,6 +2574,7 @@ fn spawn_external_file_open(
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_owned();
+    let origin_path = is_pur_path(&path).then(|| path.clone());
 
     cx.spawn(async move |cx| {
         let read_result: Result<Vec<u8>, String> = cx
@@ -2283,6 +2605,9 @@ fn spawn_external_file_open(
                     return;
                 }
             };
+            if let Some(ref origin) = origin_path {
+                remember_pur_origin(origin, &bytes);
+            }
             let source = OpenSource::BoardFile { name, bytes };
             let (config_root, library_root_lock, _, _) = window_host::DesktopWorkspace::roots(cx);
             let library_root = library_root_lock.read().unwrap().clone();
@@ -2316,9 +2641,9 @@ fn spawn_external_file_open(
                 return;
             }
             if let Some(home_tab) = reuse_home {
-                execute_reuse_home(home_tab, reservation, source, None, target_window, cx);
+                execute_reuse_home(home_tab, reservation, source, origin_path, None, target_window, true, cx);
             } else if let Some(loc) = new_location {
-                execute_new_tab(loc, reservation, source, validated.resolved_board, None, cx);
+                execute_new_tab(loc, reservation, source, origin_path, validated.resolved_board, None, true, cx);
             }
         });
     })
@@ -2347,6 +2672,7 @@ pub(crate) fn pick_board_file(
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_owned();
+        let origin_path = is_pur_path(&path).then(|| path.clone());
         let read_result: Result<Vec<u8>, String> = cx
             .background_executor()
             .spawn(async move {
@@ -2365,12 +2691,18 @@ pub(crate) fn pick_board_file(
 
         cx.update(|cx| match read_result {
             Ok(bytes) => {
-                route_open_intents(
-                    invoking_tab,
-                    vec![OpenIntent {
+                if let Some(ref origin) = origin_path {
+                    remember_pur_origin(origin, &bytes);
+                }
+                route_single_intent(
+                    Some(invoking_tab),
+                    None,
+                    OpenIntent {
                         source: OpenSource::BoardFile { name, bytes },
                         disposition,
-                    }],
+                    },
+                    origin_path,
+                    true,
                     cx,
                 );
             }
@@ -3191,5 +3523,113 @@ mod tests {
                 ExternalTarget::Link("https://miref.e18.us/b/board_99".into()),
             ]
         );
+    }
+
+    #[test]
+    fn pur_origin_side_table_and_resolution_preserve_pur_paths_only() {
+        let pur_path = PathBuf::from("/tmp/unique-origin-study.PUR");
+        let mir_path = PathBuf::from("/tmp/unique-origin-board.mir");
+        let pur_bytes = b"synthetic-pur-payload-for-origin-test".to_vec();
+        let mir_bytes = b"synthetic-mir-payload-for-origin-test".to_vec();
+
+        remember_pur_origin(&mir_path, &mir_bytes);
+        assert_eq!(lookup_pur_origin(&mir_bytes), None, ".mir files never register as external .pur");
+
+        remember_pur_origin(&pur_path, &pur_bytes);
+        assert_eq!(lookup_pur_origin(&pur_bytes), Some(pur_path.clone()));
+
+        let pur_source = OpenSource::BoardFile { name: "unique-origin-study.PUR".into(), bytes: pur_bytes };
+        assert_eq!(resolve_origin_path(&pur_source, None), Some(pur_path.clone()), "drop/intent recovers path from side-table");
+        let explicit = PathBuf::from("/tmp/picked-study.pur");
+        assert_eq!(resolve_origin_path(&pur_source, Some(explicit.clone())), Some(explicit), "explicit picker/CLI path wins");
+        assert_eq!(resolve_origin_path(&pur_source, Some(mir_path)), Some(pur_path), "non-.pur explicit falls back to side-table");
+
+        let lib_source = OpenSource::Board("b_123".into());
+        assert_eq!(resolve_origin_path(&lib_source, Some(PathBuf::from("/tmp/x.pur"))), None, "library board clears external .pur");
+    }
+
+    #[test]
+    fn open_files_in_routes_current_new_and_scene_windows() {
+        assert_eq!(OpenFilesIn::from_setting(Some("currentWindow")), OpenFilesIn::CurrentWindow);
+        assert_eq!(OpenFilesIn::from_setting(Some("newWindow")), OpenFilesIn::NewWindow);
+        assert_eq!(OpenFilesIn::from_setting(Some("sceneWindow")), OpenFilesIn::SceneWindow);
+        assert_eq!(OpenFilesIn::from_setting(None), OpenFilesIn::CurrentWindow);
+
+        let mut ws: Workspace<&'static str> = Workspace::new();
+        let dir = tempfile::tempdir().unwrap();
+        let scene_win = ws.create_window();
+        let _scene_tab = ws
+            .add_tab(
+                scene_win,
+                TabSlot::Lazy {
+                    board: BoardKey::new(dir.path(), "b_scene"),
+                    title: Some("Scene".into()),
+                },
+            )
+            .unwrap();
+        let home_win = ws.create_window();
+        let _home_tab = ws.add_tab(home_win, TabSlot::Home).unwrap();
+        ws.focus(home_win);
+
+        // CurrentWindow targets the focused window even when it only has Home.
+        assert_eq!(
+            choose_target_window(OpenFilesIn::CurrentWindow, &ws, Some(home_win)),
+            TargetWindowChoice::Existing(home_win),
+        );
+
+        // NewWindow always asks for a new window staggered from the focused window.
+        assert_eq!(
+            choose_target_window(OpenFilesIn::NewWindow, &ws, Some(home_win)),
+            TargetWindowChoice::NewWindow { origin: Some(home_win) },
+        );
+
+        // SceneWindow skips the focused Home-only window and picks the window holding a board.
+        assert_eq!(
+            choose_target_window(OpenFilesIn::SceneWindow, &ws, Some(home_win)),
+            TargetWindowChoice::Existing(scene_win),
+        );
+
+        // When the focused window itself has a scene, SceneWindow prefers it.
+        assert_eq!(
+            choose_target_window(OpenFilesIn::SceneWindow, &ws, Some(scene_win)),
+            TargetWindowChoice::Existing(scene_win),
+        );
+
+        // When no window has a scene yet, SceneWindow falls back to the focused Home window.
+        let mut home_only: Workspace<&'static str> = Workspace::new();
+        let hw = home_only.create_window();
+        home_only.add_tab(hw, TabSlot::Home).unwrap();
+        assert_eq!(
+            choose_target_window(OpenFilesIn::SceneWindow, &home_only, Some(hw)),
+            TargetWindowChoice::Existing(hw),
+        );
+    }
+
+    #[test]
+    fn auto_open_last_scene_and_ctrl_bypass() {
+        // Ctrl held at launch suppresses auto-open; cold targets or an already-restored workspace do too.
+        assert!(should_auto_open_last_scene(true, false, false, false));
+        assert!(!should_auto_open_last_scene(false, false, false, false));
+        assert!(!should_auto_open_last_scene(true, true, false, false));
+        assert!(!should_auto_open_last_scene(true, false, true, false));
+        assert!(!should_auto_open_last_scene(true, false, false, true));
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(resolve_last_scene_board(root, "node1"), Ok(None));
+
+        make_real_board(root, "older", "Older");
+        make_real_board(root, "newest", "Newest");
+        std::fs::write(
+            root.join("studio-sync.json"),
+            r#"{"recent":[{"id":"older","title":"Older","opened":100,"pinned":true},{"id":"newest","title":"Newest","opened":200,"pinned":false}]}"#,
+        )
+        .unwrap();
+        // Picks the most recently opened board regardless of pinned order.
+        assert_eq!(resolve_last_scene_board(root, "node1"), Ok(Some("newest".into())));
+
+        // Missing/unreadable newest scene returns Err so startup logs a warning and lands on Home.
+        std::fs::remove_file(root.join("boards/newest/doc.loro")).unwrap();
+        assert!(resolve_last_scene_board(root, "node1").is_err());
     }
 }

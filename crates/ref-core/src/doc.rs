@@ -83,6 +83,8 @@ pub struct Board {
     preview_rev: u64,
     /// Group records changed since the last [`Board::take_groups_changed`] (a fill-only edit has no item change).
     groups_changed: bool,
+    /// Whether an outer undo group was started via [`Board::begin_group`].
+    in_undo_group: bool,
 }
 
 fn index_by_id(items: &[Node]) -> HashMap<String, usize> {
@@ -121,6 +123,7 @@ impl Board {
             commit_rev: 0,
             preview_rev: 0,
             groups_changed: false,
+            in_undo_group: false,
         })
     }
 
@@ -152,6 +155,7 @@ impl Board {
             commit_rev: 0,
             preview_rev: 0,
             groups_changed: false,
+            in_undo_group: false,
         })
     }
 
@@ -306,8 +310,17 @@ impl Board {
         id
     }
 
-    /// Replace the transient preview layer without touching editor history.
-    pub fn preview(&mut self, nodes: Vec<Node>) {
+    /// Replace the transient preview layer without touching editor history, propagating parent
+    /// transform deltas to unselected descendants.
+    pub fn preview(&mut self, mut nodes: Vec<Node>) {
+        if !nodes.is_empty() {
+            let committed_refs: Vec<&Node> = self.committed.iter().collect();
+            append_descendant_transforms_with(
+                &committed_refs,
+                |id| self.committed_index.get(id).and_then(|&i| self.committed.get(i)),
+                &mut nodes,
+            );
+        }
         self.preview = nodes.into_iter().map(|item| (item.id.clone(), item)).collect();
         self.rev = self.rev.wrapping_add(1);
         self.preview_rev = self.preview_rev.wrapping_add(1);
@@ -346,8 +359,66 @@ impl Board {
         self.preview.keys().cloned().collect()
     }
 
-    /// Execute a command, refresh committed items, and clear previews.
-    pub fn commit(&mut self, command: Command) -> Result<Change> {
+    /// Execute a command, propagating parent transforms, promoting orphaned children, and
+    /// pruning groups that became empty in the same undo step, then refresh committed state.
+    pub fn commit(&mut self, mut command: Command) -> Result<Change> {
+        if let Command::Put { items } = &mut command {
+            let committed_refs: Vec<&Node> = self.committed.iter().collect();
+            append_descendant_transforms_with(
+                &committed_refs,
+                |id| self.committed_index.get(id).and_then(|&i| self.committed.get(i)),
+                items,
+            );
+        }
+
+        let promoted = self.promoted_children_for(&command);
+        let empty_groups = self.newly_emptied_groups_for(&command, &promoted);
+
+        let mut steps = Vec::with_capacity(3);
+        if !promoted.is_empty() {
+            steps.push(Command::Put { items: promoted });
+        }
+        steps.push(command);
+        if !empty_groups.is_empty() {
+            steps.push(Command::DeleteGroups { ids: empty_groups });
+        }
+
+        let need_group = steps.len() > 1 && !self.in_undo_group;
+        if need_group {
+            self.editor.begin_undo_group().map_err(|error| anyhow!(error))?;
+        }
+        let mut merged_changed: Vec<String> = Vec::new();
+        let mut merged_deleted: Vec<String> = Vec::new();
+        for step in steps {
+            match self.apply_one_command(step) {
+                Ok(change) => {
+                    for id in change.changed {
+                        if !merged_changed.contains(&id) {
+                            merged_changed.push(id);
+                        }
+                    }
+                    for id in change.deleted {
+                        if !merged_deleted.contains(&id) {
+                            merged_deleted.push(id);
+                        }
+                    }
+                }
+                Err(error) => {
+                    if need_group {
+                        self.editor.end_undo_group();
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if need_group {
+            self.editor.end_undo_group();
+        }
+        merged_changed.retain(|id| !merged_deleted.contains(id));
+        Ok(Change { changed: merged_changed, deleted: merged_deleted })
+    }
+
+    fn apply_one_command(&mut self, command: Command) -> Result<Change> {
         let delta = self.editor.execute_delta(command)?;
         self.can_undo = delta.undo;
         self.can_redo = delta.redo;
@@ -412,6 +483,131 @@ impl Board {
         Ok(Change { changed, deleted: delta.deleted })
     }
 
+    /// Children whose parent is being deleted get promoted to their nearest surviving ancestor.
+    fn promoted_children_for(&self, command: &Command) -> Vec<Node> {
+        let Command::Delete { ids } = command else { return Vec::new() };
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let deleted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut out = Vec::new();
+        for item in &self.committed {
+            if deleted.contains(item.id.as_str()) {
+                continue;
+            }
+            let Some(direct_parent) = item.parent_id.as_deref() else { continue };
+            if !deleted.contains(direct_parent) {
+                continue;
+            }
+            let mut cur = self.committed(direct_parent).and_then(|p| p.parent_id.as_deref());
+            let mut seen = HashSet::from([item.id.as_str(), direct_parent]);
+            while let Some(pid) = cur {
+                if !deleted.contains(pid) {
+                    break;
+                }
+                if !seen.insert(pid) {
+                    cur = None;
+                    break;
+                }
+                cur = self.committed(pid).and_then(|p| p.parent_id.as_deref());
+            }
+            let mut next = item.clone();
+            next.parent_id = cur.map(str::to_owned);
+            out.push(next);
+        }
+        out
+    }
+
+    /// Groups that had at least one item or child group before `command`, and zero after.
+    fn newly_emptied_groups_for(&self, command: &Command, promoted: &[Node]) -> Vec<String> {
+        match command {
+            Command::Delete { .. }
+            | Command::Put { .. }
+            | Command::PutBundle { .. }
+            | Command::PutGroups { .. }
+            | Command::DeleteGroups { .. } => {}
+            _ => return Vec::new(),
+        }
+        let mut had_member: HashSet<&str> = HashSet::new();
+        for item in &self.committed {
+            if let Some(g) = item.group.as_deref() {
+                had_member.insert(g);
+            }
+        }
+        for group in self.groups.values() {
+            if let Some(p) = group.parent.as_deref() {
+                had_member.insert(p);
+            }
+        }
+        if had_member.is_empty() {
+            return Vec::new();
+        }
+        let mut sim_groups: BTreeMap<&str, Option<&str>> = self
+            .groups
+            .iter()
+            .map(|(id, g)| (id.as_str(), g.parent.as_deref()))
+            .collect();
+        let mut sim_item_groups: HashMap<&str, Option<&str>> = self
+            .committed
+            .iter()
+            .map(|item| (item.id.as_str(), item.group.as_deref()))
+            .collect();
+        for item in promoted {
+            sim_item_groups.insert(item.id.as_str(), item.group.as_deref());
+        }
+        match command {
+            Command::Delete { ids } => {
+                for id in ids {
+                    sim_item_groups.remove(id.as_str());
+                }
+            }
+            Command::Put { items } => {
+                for item in items {
+                    sim_item_groups.insert(item.id.as_str(), item.group.as_deref());
+                }
+            }
+            Command::PutBundle { items, groups } => {
+                for item in items {
+                    sim_item_groups.insert(item.id.as_str(), item.group.as_deref());
+                }
+                for (id, g) in groups {
+                    sim_groups.insert(id.as_str(), g.parent.as_deref());
+                }
+            }
+            Command::PutGroups { groups } => {
+                for (id, g) in groups {
+                    sim_groups.insert(id.as_str(), g.parent.as_deref());
+                }
+            }
+            Command::DeleteGroups { ids } => {
+                for id in ids {
+                    sim_groups.remove(id.as_str());
+                }
+            }
+            _ => {}
+        }
+        let item_groups: HashSet<&str> = sim_item_groups.values().flatten().copied().collect();
+        let mut removed: Vec<String> = Vec::new();
+        loop {
+            let child_parents: HashSet<&str> = sim_groups.values().flatten().copied().collect();
+            let newly_empty: Vec<&str> = sim_groups
+                .keys()
+                .copied()
+                .filter(|gid| {
+                    had_member.contains(gid) && !item_groups.contains(gid) && !child_parents.contains(gid)
+                })
+                .collect();
+            if newly_empty.is_empty() {
+                break;
+            }
+            for gid in newly_empty {
+                sim_groups.remove(gid);
+                removed.push(gid.to_owned());
+            }
+        }
+        removed
+    }
+
     /// Return whether an undo step is available.
     pub fn can_undo(&self) -> bool {
         self.can_undo
@@ -424,12 +620,20 @@ impl Board {
 
     /// Start merging the following commits into one undo step.
     pub fn begin_group(&mut self) -> Result<()> {
-        self.editor.begin_undo_group().map_err(|error| anyhow!(error))
+        self.editor.begin_undo_group().map_err(|error| anyhow!(error))?;
+        self.in_undo_group = true;
+        Ok(())
     }
 
     /// Stop merging commits into the open undo step.
     pub fn end_group(&mut self) {
+        self.in_undo_group = false;
         self.editor.end_undo_group();
+    }
+
+    /// Configure the maximum number of undo steps retained by this board (`10..=2000`).
+    pub fn set_undo_limit(&mut self, max_steps: usize) {
+        self.editor.set_undo_limit(max_steps);
     }
 
     /// Encode the committed document version for a sync hello.
@@ -493,6 +697,132 @@ impl Board {
         }
         out
     }
+}
+
+/// Whether `candidate` is `ancestor` or a descendant of `ancestor` via `parent_id`.
+pub(crate) fn is_item_descendant(board: &Board, candidate: &str, ancestor: &str) -> bool {
+    let mut cur = Some(candidate);
+    let mut seen = HashSet::new();
+    while let Some(id) = cur {
+        if id == ancestor {
+            return true;
+        }
+        if !seen.insert(id) {
+            break;
+        }
+        cur = board.get(id).and_then(|n| n.parent_id.as_deref());
+    }
+    false
+}
+
+/// Append transformed descendants for any parent in `updated` whose geometry changed, skipping
+/// descendants already present in `updated` (so selecting both parent and child never double-applies).
+pub(crate) fn append_descendant_transforms(board: &Board, updated: &mut Vec<Node>) {
+    let items = board.items();
+    append_descendant_transforms_with(&items, |id| board.get(id), updated);
+}
+
+fn append_descendant_transforms_with<'a>(
+    items: &[&'a Node],
+    lookup_old: impl Fn(&str) -> Option<&'a Node>,
+    updated: &mut Vec<Node>,
+) {
+    if updated.is_empty() {
+        return;
+    }
+    let mut already: HashSet<String> = updated.iter().map(|n| n.id.clone()).collect();
+    let mut children_of: HashMap<&str, Vec<&Node>> = HashMap::new();
+    for item in items {
+        if let Some(pid) = item.parent_id.as_deref() {
+            children_of.entry(pid).or_default().push(*item);
+        }
+    }
+    if children_of.is_empty() {
+        return;
+    }
+    let direct_count = updated.len();
+    for idx in 0..direct_count {
+        let new_p = updated[idx].clone();
+        let Some(old_p) = lookup_old(&new_p.id) else { continue };
+        if old_p.kind == ref_editor::Kind::Connector
+            || old_p.crop != new_p.crop
+            || old_p.text != new_p.text
+            || !geometry_changed(old_p, &new_p)
+        {
+            continue;
+        }
+        let mut queue: Vec<&str> = vec![new_p.id.as_str()];
+        let mut visited: HashSet<&str> = HashSet::from([new_p.id.as_str()]);
+        while let Some(pid) = queue.pop() {
+            let Some(kids) = children_of.get(pid) else { continue };
+            for kid in kids {
+                if !visited.insert(kid.id.as_str()) {
+                    continue;
+                }
+                if already.contains(&kid.id) {
+                    continue;
+                }
+                if kid.kind == ref_editor::Kind::Connector
+                    && (kid.start_binding.is_some() || kid.end_binding.is_some())
+                {
+                    queue.push(kid.id.as_str());
+                    continue;
+                }
+                already.insert(kid.id.clone());
+                updated.push(transform_descendant(kid, old_p, &new_p));
+                queue.push(kid.id.as_str());
+            }
+        }
+    }
+}
+
+fn geometry_changed(a: &Node, b: &Node) -> bool {
+    (a.x - b.x).abs() > 1e-9
+        || (a.y - b.y).abs() > 1e-9
+        || (a.width - b.width).abs() > 1e-9
+        || (a.height - b.height).abs() > 1e-9
+        || (a.rotation - b.rotation).abs() > 1e-9
+        || a.flip_x != b.flip_x
+        || a.flip_y != b.flip_y
+}
+
+fn transform_descendant(child: &Node, old_p: &Node, new_p: &Node) -> Node {
+    let oc = [old_p.x + old_p.width / 2.0, old_p.y + old_p.height / 2.0];
+    let nc = [new_p.x + new_p.width / 2.0, new_p.y + new_p.height / 2.0];
+    let mut next = child.clone();
+    let mut eff_rot = old_p.rotation;
+    if old_p.flip_x != new_p.flip_x {
+        next = crate::transform::flip_about(&next, oc, true);
+        eff_rot = crate::transform::normalize_rotation(-eff_rot);
+    }
+    if old_p.flip_y != new_p.flip_y {
+        next = crate::transform::flip_about(&next, oc, false);
+        eff_rot = crate::transform::normalize_rotation(-eff_rot);
+    }
+    let d_rot = crate::transform::normalize_rotation(new_p.rotation - eff_rot);
+    if d_rot.abs() > 1e-9 {
+        next = crate::transform::rotate_about(&next, oc, d_rot);
+        next.rotation = crate::transform::normalize_rotation(next.rotation);
+    }
+    let sx = if old_p.width > 1e-9 { new_p.width / old_p.width } else { 1.0 };
+    let sy = if old_p.height > 1e-9 { new_p.height / old_p.height } else { 1.0 };
+    if (sx - 1.0).abs() > 1e-9 || (sy - 1.0).abs() > 1e-9 {
+        let cc = [next.x + next.width / 2.0, next.y + next.height / 2.0];
+        let (dx, dy) = (cc[0] - oc[0], cc[1] - oc[1]);
+        let (sin, cos) = new_p.rotation.to_radians().sin_cos();
+        let lx = dx * cos + dy * sin;
+        let ly = -dx * sin + dy * cos;
+        let (slx, sly) = (lx * sx, ly * sy);
+        let new_dx = slx * cos - sly * sin;
+        let new_dy = slx * sin + sly * cos;
+        let s = if (sx - sy).abs() < 1e-6 { sx } else { (sx * sy).sqrt() };
+        crate::ops::transfer::scale_node_geometry(&mut next, s);
+        next.x = oc[0] + new_dx - next.width / 2.0;
+        next.y = oc[1] + new_dy - next.height / 2.0;
+    }
+    next.x += nc[0] - oc[0];
+    next.y += nc[1] - oc[1];
+    next
 }
 
 /// The version a Loro update or snapshot ends at, read from its header without importing it.
@@ -569,15 +899,15 @@ mod tests {
     #[test]
     fn outermost_group_id_handles_nesting_and_cycles() {
         let mut groups = BTreeMap::new();
-        groups.insert("root".into(), Group { name: "Root".into(), parent: None, fill: None });
-        groups.insert("mid".into(), Group { name: "Mid".into(), parent: Some("root".into()), fill: None });
-        groups.insert("leaf".into(), Group { name: "Leaf".into(), parent: Some("mid".into()), fill: None });
-        groups.insert("self".into(), Group { name: "Self".into(), parent: Some("self".into()), fill: None });
-        groups.insert("c1".into(), Group { name: "C1".into(), parent: Some("c2".into()), fill: None });
-        groups.insert("c2".into(), Group { name: "C2".into(), parent: Some("c1".into()), fill: None });
-        groups.insert("t1".into(), Group { name: "T1".into(), parent: Some("t2".into()), fill: None });
-        groups.insert("t2".into(), Group { name: "T2".into(), parent: Some("t3".into()), fill: None });
-        groups.insert("t3".into(), Group { name: "T3".into(), parent: Some("t1".into()), fill: None });
+        groups.insert("root".into(), Group { name: "Root".into(), parent: None, fill: None, ..Default::default() });
+        groups.insert("mid".into(), Group { name: "Mid".into(), parent: Some("root".into()), fill: None, ..Default::default() });
+        groups.insert("leaf".into(), Group { name: "Leaf".into(), parent: Some("mid".into()), fill: None, ..Default::default() });
+        groups.insert("self".into(), Group { name: "Self".into(), parent: Some("self".into()), fill: None, ..Default::default() });
+        groups.insert("c1".into(), Group { name: "C1".into(), parent: Some("c2".into()), fill: None, ..Default::default() });
+        groups.insert("c2".into(), Group { name: "C2".into(), parent: Some("c1".into()), fill: None, ..Default::default() });
+        groups.insert("t1".into(), Group { name: "T1".into(), parent: Some("t2".into()), fill: None, ..Default::default() });
+        groups.insert("t2".into(), Group { name: "T2".into(), parent: Some("t3".into()), fill: None, ..Default::default() });
+        groups.insert("t3".into(), Group { name: "T3".into(), parent: Some("t1".into()), fill: None, ..Default::default() });
 
         assert_eq!(outermost_group_id(&groups, "missing"), "missing");
         assert_eq!(outermost_group_id(&groups, "root"), "root");
@@ -615,5 +945,91 @@ mod tests {
         board.commit(Command::Undo).unwrap();
         assert_eq!(board.index_of("c"), Some(1));
         assert_eq!(board.index_of("a"), Some(2));
+    }
+
+    #[test]
+    fn empty_groups_gc_across_delete_and_reparent_and_restore_on_undo() {
+        let mut a = item("a", 0., 0.);
+        a.group = Some("g-inner".into());
+        let mut b = item("b", 120., 0.);
+        b.group = Some("g-outer".into());
+        let mut board = Board::from_items("GC", vec![a, b], 1).unwrap();
+        board
+            .commit(Command::PutGroups {
+                groups: BTreeMap::from([
+                    ("g-outer".into(), Group { name: "Outer".into(), ..Default::default() }),
+                    ("g-inner".into(), Group { name: "Inner".into(), parent: Some("g-outer".into()), ..Default::default() }),
+                ]),
+            })
+            .unwrap();
+        assert_eq!(board.groups().len(), 2);
+
+        // Moving `a` out of `g-inner` prunes `g-inner` automatically, while `g-outer` still holds `b`.
+        let mut a_out = board.get("a").unwrap().clone();
+        a_out.group = None;
+        board.commit(Command::Put { items: vec![a_out] }).unwrap();
+        assert!(!board.groups().contains_key("g-inner"));
+        assert!(board.groups().contains_key("g-outer"));
+
+        // Undo restores `g-inner` and `a.group` atomically.
+        board.commit(Command::Undo).unwrap();
+        assert!(board.groups().contains_key("g-inner"));
+        assert_eq!(board.get("a").unwrap().group.as_deref(), Some("g-inner"));
+
+        // Deleting both items cascades upward and deletes both `g-inner` and `g-outer` in one undo step.
+        board.commit(Command::Delete { ids: vec!["a".into(), "b".into()] }).unwrap();
+        assert!(board.groups().is_empty());
+
+        board.commit(Command::Undo).unwrap();
+        assert_eq!(board.groups().len(), 2);
+        assert_eq!(board.get("a").unwrap().group.as_deref(), Some("g-inner"));
+        assert_eq!(board.get("b").unwrap().group.as_deref(), Some("g-outer"));
+    }
+
+    #[test]
+    fn delete_promotes_children_and_parent_transforms_propagate_once() {
+        let gp = item("gp", 0., 0.);
+        let mut p = item("p", 100., 100.);
+        p.parent_id = Some("gp".into());
+        let mut c = item("c", 120., 110.);
+        c.parent_id = Some("p".into());
+        let mut board = Board::from_items("Tree", vec![gp, p, c], 1).unwrap();
+
+        // Moving `p` moves `c` along without double-applying when `p` is moved alone or with `c`.
+        let mut p_moved = board.get("p").unwrap().clone();
+        p_moved.x += 50.;
+        p_moved.y -= 20.;
+        board.commit(Command::Put { items: vec![p_moved] }).unwrap();
+        assert_eq!((board.get("c").unwrap().x, board.get("c").unwrap().y), (170., 90.));
+
+        let mut p_both = board.get("p").unwrap().clone();
+        let mut c_both = board.get("c").unwrap().clone();
+        p_both.x += 10.;
+        c_both.x += 10.;
+        board.commit(Command::Put { items: vec![p_both, c_both] }).unwrap();
+        assert_eq!(board.get("c").unwrap().x, 180.);
+
+        // Deleting `p` promotes `c` to `gp`, and Undo restores `p` + `c.parent_id`.
+        board.commit(Command::Delete { ids: vec!["p".into()] }).unwrap();
+        assert_eq!(board.get("c").unwrap().parent_id.as_deref(), Some("gp"));
+        board.commit(Command::Undo).unwrap();
+        assert_eq!(board.get("c").unwrap().parent_id.as_deref(), Some("p"));
+    }
+
+    #[test]
+    fn set_undo_limit_caps_history_depth() {
+        let mut board = Board::from_items("Undo", vec![item("a", 0., 0.)], 1).unwrap();
+        board.set_undo_limit(10);
+        for step in 1..=15 {
+            let mut a = board.get("a").unwrap().clone();
+            a.x = step as f64 * 10.;
+            board.commit(Command::Put { items: vec![a] }).unwrap();
+        }
+        let mut undone = 0;
+        while board.can_undo() {
+            board.commit(Command::Undo).unwrap();
+            undone += 1;
+        }
+        assert_eq!(undone, 10);
     }
 }

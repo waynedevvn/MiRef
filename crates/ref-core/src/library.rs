@@ -884,7 +884,9 @@ fn note_recent(core: &Core, id: &str, title: &str) -> Result<()> {
     let old = recent.iter().find(|r| r.id == id).cloned().unwrap_or_default();
     recent.retain(|r| r.id != id);
     recent.insert(0, Recent { id: id.into(), title: title.into(), opened: core.device.now_ms() / 1000, ..old });
-    while recent.len() > 12 {
+    // Home lists up to 12 recents; `recentFilesCount` (#109) may ask for more (up to 30).
+    let keep = recent_files_count(core).max(12);
+    while recent.iter().filter(|r| !r.pinned).count() > keep {
         let Some(index) = recent.iter().rposition(|r| !r.pinned) else { break };
         recent.remove(index);
     }
@@ -2656,6 +2658,21 @@ pub(crate) fn on_folder_picked(core: &mut Core, purpose: &str, path: String) -> 
     if purpose == "export-images" {
         return crate::export::on_export_folder(core, path);
     }
+    if purpose == crate::panels::export_dialog::IMAGES_FOLDER_PURPOSE || purpose == crate::panels::manage_images::EXPORT_FOLDER_PURPOSE {
+        let folder = path.trim().to_owned();
+        if folder.is_empty() {
+            return Vec::new();
+        }
+        let opts = if purpose == crate::panels::manage_images::EXPORT_FOLDER_PURPOSE {
+            crate::panels::manage_images::export_options(core)
+        } else {
+            crate::panels::export_dialog::images_options(core)
+        };
+        return crate::export::export_images_to(core, folder, &opts);
+    }
+    if purpose == RELINK_FOLDER_PURPOSE {
+        return relink_folder(core, path.trim());
+    }
     if purpose != "library-folder" || core.library.folder_busy {
         return Vec::new();
     }
@@ -2813,6 +2830,9 @@ pub fn file(core: &mut Core, purpose: &str, name: &str, bytes: Vec<u8>) -> Vec<E
     }
     if purpose == "recovery-key" {
         return crate::access::recover_file(core, bytes);
+    }
+    if purpose == "import-settings" {
+        return crate::panels::settings::import_file(core, bytes);
     }
     if purpose == "import-shortcuts" {
         return crate::panels::shortcuts::import_file(core, bytes);
@@ -3044,11 +3064,28 @@ fn template_items(template: &str) -> Result<Vec<Node>> {
 #[cfg(feature = "cpu-export")]
 pub fn export_pur(core: &mut Core) -> Vec<Effect> {
     let Some(board) = core.board.as_ref() else { return vec![Effect::Error(tr("No board is open.").into_owned())] };
-    export_contents(core, board, core.board_id.as_deref())
+    export_contents(core, board, core.board_id.as_deref(), false)
 }
 
 #[cfg(not(feature = "cpu-export"))]
 pub fn export_pur(_core: &mut Core) -> Vec<Effect> { Vec::new() }
+
+/// `ExportPurLegacy` (`#112`): a PureRef 1.x copy of the open board. 1.x stores PNG only, so non-PNG,
+/// grayscale and EXIF-turned images are re-encoded in that copy; a notice says how many (the board's
+/// originals never change).
+#[cfg(feature = "cpu-export")]
+pub fn export_pur_legacy(core: &mut Core) -> Vec<Effect> {
+    let Some(board) = core.board.as_ref() else { return vec![Effect::Error(tr("No board is open.").into_owned())] };
+    export_contents(core, board, core.board_id.as_deref(), true)
+}
+
+#[cfg(not(feature = "cpu-export"))]
+pub fn export_pur_legacy(_core: &mut Core) -> Vec<Effect> { Vec::new() }
+
+/// Whether PureRef 1.x needs `bytes` re-encoded as an upright PNG (mirrors `ref_pur` `v1::png_for`).
+pub fn legacy_converts(bytes: &[u8], grayscale: bool) -> bool {
+    grayscale || ref_pur::probe::probe(bytes).is_none_or(|p| p.mime != "image/png" || p.orientation != 1)
+}
 
 /// Export a library row without replacing the current document or selection.
 #[cfg(feature = "cpu-export")]
@@ -3060,7 +3097,7 @@ pub fn export_board(core: &mut Core, id: &str) -> Vec<Effect> {
         Board::from_snapshot(&bytes, core.seed)
     })();
     match result {
-        Ok(board) => export_contents(core, &board, Some(id)),
+        Ok(board) => export_contents(core, &board, Some(id), false),
         Err(error) => vec![Effect::Error(error.to_string())],
     }
 }
@@ -3069,8 +3106,10 @@ pub fn export_board(core: &mut Core, id: &str) -> Vec<Effect> {
 pub fn export_board(_core: &mut Core, _id: &str) -> Vec<Effect> { Vec::new() }
 
 #[cfg(feature = "cpu-export")]
-fn export_contents(core: &Core, board: &Board, board_id: Option<&str>) -> Vec<Effect> {
+fn export_contents(core: &Core, board: &Board, board_id: Option<&str>, legacy: bool) -> Vec<Effect> {
     let result = (|| -> Result<Vec<Effect>> {
+    // Images the PureRef 1.x copy re-encodes as PNG.
+    let mut converted = 0usize;
     let mut images = Vec::new();
     let mut texts = Vec::new();
     let mut warnings = Vec::new();
@@ -3099,6 +3138,7 @@ fn export_contents(core: &Core, board: &Board, board_id: Option<&str>) -> Vec<Ef
                     warnings.push(format!("{}: missing local blob", if node.name.is_empty() { asset_id } else { &node.name }));
                     continue;
                 };
+                converted += usize::from(legacy && legacy_converts(&bytes, node.grayscale));
                 // PureRef 2.x gets the original file whenever Qt/PureRef loads its format; SVG,
                 // QOI and other formats become an upright PNG raster (a simplification).
                 let Some((bytes, ext, rasterized)) = pur_payload(bytes) else {
@@ -3369,7 +3409,18 @@ fn export_contents(core: &Core, board: &Board, board_id: Option<&str>) -> Vec<Ef
         warnings: warnings.clone(),
     };
 
-    let (bytes, modern) = write_pur(&pur_board, &groups)?;
+    let (bytes, modern) = if legacy {
+        (ref_pur::write_v1_bytes(&pur_board)?, false)
+    } else {
+        // `generateSceneThumbnails` (#155): only the open board's blobs are reachable for the render.
+        #[cfg(not(target_arch = "wasm32"))]
+        let thumbnail = (board_id == core.board_id.as_deref())
+            .then(|| crate::export::scene_thumbnail_png(core, &board.items().into_iter().cloned().collect::<Vec<_>>()))
+            .flatten();
+        #[cfg(target_arch = "wasm32")]
+        let thumbnail: Option<Vec<u8>> = None;
+        write_pur(&pur_board, &groups, thumbnail.as_deref())?
+    };
     simplified |= rich_text && !modern;
     let name = crate::export::safe_title(board.title(), 100);
     let mut effects = vec![Effect::SaveFile { name: format!("{name}.pur"), bytes }];
@@ -3387,6 +3438,17 @@ fn export_contents(core: &Core, board: &Board, board_id: Option<&str>) -> Vec<Ef
         trf("Exported as {format}.", &[("format", format)])
     };
     effects.push(Effect::Notice(notice));
+    if converted > 0 {
+        let count = converted.to_string();
+        effects.push(Effect::Notice(if converted == 1 {
+            tr("1 image was converted to PNG in the PureRef 1.x copy. The original on this board is unchanged.").into_owned()
+        } else {
+            trf(
+                "{count} images were converted to PNG in the PureRef 1.x copy. The originals on this board are unchanged.",
+                &[("count", &count)],
+            )
+        }));
+    }
     Ok(effects)
     })();
     result.unwrap_or_else(|e| vec![Effect::Error(e.to_string())])
@@ -3429,14 +3491,14 @@ fn pur_payload(bytes: Vec<u8>) -> Option<(Vec<u8>, &'static str, bool)> {
 /// Write a PureRef 2.1 file with groups where SQLite is available, else PureRef 1.x.
 /// Returns the bytes and whether they are PureRef 2.
 #[cfg(feature = "cpu-export")]
-fn write_pur(board: &PurBoard, groups: &[ref_pur::PurGroupSpec]) -> Result<(Vec<u8>, bool)> {
+fn write_pur(board: &PurBoard, groups: &[ref_pur::PurGroupSpec], thumbnail: Option<&[u8]>) -> Result<(Vec<u8>, bool)> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        return Ok((ref_pur::write_v2_bytes(board, groups)?, true));
+        return Ok((ref_pur::write_v2_bytes_with_thumbnail(board, groups, thumbnail)?, true));
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = groups;
+        let _ = (groups, thumbnail);
         Ok((pur_stream::write(board)?, false))
     }
 }
@@ -5207,6 +5269,7 @@ pub(crate) mod tests {
         }));
         let groups = cases.iter().map(|&(id, name, parent, fill, _, _)| (id.into(), ref_editor::Group {
             name: name.into(), parent: parent.map(str::to_owned), fill: Some(fill.into()),
+            ..Default::default()
         })).collect();
         successful(core.commit_board(Command::PutGroups { groups }));
         assert_eq!(core.board().unwrap().groups()["g-clear"].fill, None);
@@ -6465,5 +6528,545 @@ pub(crate) mod tests {
         assert_eq!((out == png, w, h), (true, 3, 2), "an upright PNG goes as is");
         let (out, w, h) = pur_stream::png_for(&image(turned.clone())).unwrap();
         assert_eq!((out == turned, w, h), (false, 2, 3), "an eXIf turn is baked in for 1.x");
+    }
+}
+
+// ---- v2 entry points (stubs from `v2-contracts`; docs/plans/2026-12-02-v2.md §2.1). The owning Wave 2/3 task fills them in. ----
+
+// ---- v2: recents count, periodic `.pur` save, Manage images operations and folder relink ----
+// docs/plans/2026-12-02-v2.md §2.2 (#31, #32, #106, #107, #109).
+
+/// `recentFilesCount` (#109): how many unpinned recent boards are kept.
+pub fn recent_files_count(core: &Core) -> usize {
+    crate::export::setting_int(core, "recentFilesCount", 5).clamp(0, 30) as usize
+}
+
+/// Recent boards for recent-file menus: pinned ones, then the newest `recentFilesCount` unpinned ones.
+pub fn recent_files(core: &Core) -> Vec<Recent> {
+    let count = recent_files_count(core);
+    let mut unpinned = 0usize;
+    recents(core)
+        .into_iter()
+        .filter(|r| r.pinned || {
+            unpinned += 1;
+            unpinned <= count
+        })
+        .collect()
+}
+
+/// Draft key: wall-clock ms of the last periodic save check.
+const PERIODIC_LAST_KEY: &str = ":periodicSave:last";
+/// Draft key: set once the periodic-save lossy warning was shown.
+const PERIODIC_WARNED_KEY: &str = ":periodicSave:warned";
+/// Draft key: `instance:commit_rev` of the board when the scene was last saved (or its changes discarded).
+const SCENE_SAVED_KEY: &str = ":scene:saved";
+/// Draft key: the scene mark a pending periodic save started writing; committed on `Event::ExternalPurSaved(None)`.
+pub(crate) const PERIODIC_SAVING_KEY: &str = ":scene:periodicSaving";
+
+fn scene_mark(board: &Board) -> String {
+    format!("{}:{}", board.revision().0, board.commit_rev())
+}
+
+/// Whether the open scene has local edits since it was opened or last saved externally.
+pub fn scene_dirty(core: &Core) -> bool {
+    let Some(board) = core.board.as_ref() else { return false };
+    match core.setting_drafts.get(SCENE_SAVED_KEY) {
+        Some(mark) if mark.split(':').next() == Some(&board.revision().0.to_string()) => *mark != scene_mark(board),
+        _ => board.commit_rev() > 0,
+    }
+}
+
+/// Record the open scene as saved (after `Effect::SaveExternalPur` or "Don't save").
+pub fn mark_scene_saved(core: &mut Core) {
+    if let Some(mark) = core.board.as_ref().map(scene_mark) {
+        core.setting_drafts.insert(SCENE_SAVED_KEY.into(), mark);
+    }
+}
+
+/// The open scene's current save mark, for [`mark_scene_saved_at`] once a save written now completes.
+pub fn scene_save_mark(core: &Core) -> Option<String> {
+    core.board.as_ref().map(scene_mark)
+}
+
+fn parse_scene_mark(mark: &str) -> Option<(u64, u64)> {
+    let (inst, rev) = mark.split_once(':')?;
+    Some((inst.parse().ok()?, rev.parse().ok()?))
+}
+
+/// Whether a completed write at `saved` covers a pending target mark (same board instance and
+/// equal or newer commit revision).
+pub(crate) fn mark_covers(saved: &str, target: &str) -> bool {
+    match (parse_scene_mark(saved), parse_scene_mark(target)) {
+        (Some((s_inst, s_rev)), Some((t_inst, t_rev))) => s_inst == t_inst && s_rev >= t_rev,
+        _ => saved == target,
+    }
+}
+
+/// Record the scene as saved at `mark` (taken when the save started, so later edits stay unsaved).
+/// Ignored when `mark` belongs to another board or is older than an already-recorded save mark.
+pub(crate) fn mark_scene_saved_at(core: &mut Core, mark: String) {
+    let same_board = core.board.as_ref().is_some_and(|b| mark.split(':').next() == Some(&b.revision().0.to_string()));
+    if !same_board {
+        return;
+    }
+    if let Some(prev) = core.setting_drafts.get(SCENE_SAVED_KEY)
+        && mark_covers(prev, &mark)
+    {
+        return;
+    }
+    core.setting_drafts.insert(SCENE_SAVED_KEY.into(), mark);
+}
+
+/// Items a PureRef `.pur` cannot hold exactly (they are simplified when the scene is saved as `.pur`).
+pub fn pur_lossy_items(core: &Core) -> usize {
+    let Some(board) = core.board.as_ref() else { return 0 };
+    board
+        .items()
+        .into_iter()
+        .filter(|n| {
+            matches!(n.kind, Kind::Table | Kind::Connector | Kind::Rectangle | Kind::Ellipse | Kind::Sticker)
+                || n.crop_shape != ref_editor::CropShape::Rect
+                || n.adjust.is_some_and(|a| !a.is_identity())
+        })
+        .count()
+}
+
+/// Periodic `.pur` save tick (`periodicSave` / `periodicSaveMinutes`, #106). Every interval with local edits it
+/// asks the shell for `Effect::SaveExternalPur`; the desktop shell writes only sessions backed by an external
+/// `.pur` (library boards already autosave) and ignores the effect otherwise. Before the first save of a scene
+/// with items `.pur` simplifies it warns once.
+pub fn tick_periodic_save(core: &mut Core, now_ms: u64) -> Vec<Effect> {
+    if core.board.is_none() || !crate::export::setting_bool(core, "periodicSave", false) {
+        return Vec::new();
+    }
+    let interval = crate::export::setting_int(core, "periodicSaveMinutes", 10).clamp(1, 120) as u64 * 60_000;
+    let Some(last) = core.setting_drafts.get(PERIODIC_LAST_KEY).and_then(|v| v.parse::<u64>().ok()) else {
+        core.setting_drafts.insert(PERIODIC_LAST_KEY.into(), now_ms.to_string());
+        return Vec::new();
+    };
+    if now_ms < last.saturating_add(interval) {
+        return Vec::new();
+    }
+    core.setting_drafts.insert(PERIODIC_LAST_KEY.into(), now_ms.to_string());
+    if !scene_dirty(core) {
+        return Vec::new();
+    }
+    let mut effects = Vec::new();
+    if pur_lossy_items(core) > 0 && !core.setting_drafts.contains_key(PERIODIC_WARNED_KEY) {
+        core.setting_drafts.insert(PERIODIC_WARNED_KEY.into(), "1".into());
+        effects.push(Effect::Notice(
+            tr("Periodic save writes a PureRef file: tables, connectors, shapes, stickers, shaped crops and colour adjustments are simplified in it.")
+                .into_owned(),
+        ));
+    }
+    if let Some(mark) = scene_save_mark(core) {
+        core.setting_drafts.insert(PERIODIC_SAVING_KEY.into(), mark);
+    }
+    effects.push(Effect::SaveExternalPur);
+    effects
+}
+
+/// A user-confirmed Manage images change (#31). Each replaces the image's blob with a new one and keeps the
+/// item's world geometry; the old blob stays in history until Clean up unused media.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ManageOp {
+    /// Scale images whose longest side exceeds this many pixels down to it.
+    Resize(u32),
+    /// Re-encode images in another format.
+    Convert(crate::export::FileFormat),
+    /// Keep only the cropped pixels and drop the crop.
+    DiscardCrop,
+}
+
+/// What a [`ManageOp`] would change: the updated items and their new blobs, plus the byte totals.
+#[derive(Clone, Debug, Default)]
+pub struct ManagePlan {
+    /// Updated items with their new blob `(name, bytes)`.
+    pub changes: Vec<(Node, String, Vec<u8>)>,
+    /// Bytes of the affected originals (each blob once).
+    pub old_bytes: u64,
+    /// Bytes of the new blobs (each once).
+    pub new_bytes: u64,
+}
+
+/// File name `name` with its extension replaced by `ext`.
+fn with_ext(name: &str, ext: &str) -> String {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    format!("{}.{ext}", if stem.trim().is_empty() { "image" } else { stem })
+}
+
+/// Compute a Manage images change for the image items `ids` without touching the board.
+#[cfg(feature = "cpu-export")]
+pub fn plan_manage(core: &Core, op: ManageOp, ids: &[String]) -> Result<ManagePlan> {
+    use crate::export::{FileFormat, decode_upright_rgba, encode_as};
+    let board = core.board.as_ref().context(tr("No board is open."))?;
+    let mut plan = ManagePlan::default();
+    let mut done: BTreeMap<(String, Vec<u64>), (String, Vec<u8>)> = BTreeMap::new();
+    let mut counted_old = std::collections::BTreeSet::new();
+    let mut counted_new = std::collections::BTreeSet::new();
+    for id in ids {
+        let Some(node) = board.get(id).filter(|n| n.kind == Kind::Image) else { continue };
+        let Some(hash) = node.asset.clone() else { continue };
+        let asset = core.library.assets.get(&hash);
+        if asset.is_some_and(|a| a.animated) {
+            continue;
+        }
+        let crop = node.crop.filter(|c| *c != [0.0, 0.0, 1.0, 1.0]);
+        if op == ManageOp::DiscardCrop && crop.is_none() {
+            continue;
+        }
+        let key = (hash.clone(), if op == ManageOp::DiscardCrop { crop.unwrap_or_default().map(f64::to_bits).to_vec() } else { Vec::new() });
+        if !done.contains_key(&key) {
+            let Some(bytes) = blob(core, &hash) else { continue };
+            let mime = sniff_mime_and_dims(&bytes).0;
+            let same = match mime.as_str() {
+                "image/png" => FileFormat::Png,
+                "image/jpeg" => FileFormat::Jpg,
+                "image/bmp" => FileFormat::Bmp,
+                _ => FileFormat::Png,
+            };
+            let name = asset.map(|a| a.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| node.name.clone());
+            let out = match op {
+                ManageOp::Convert(format) => {
+                    if format == FileFormat::Original || format.mime() == Some(mime.as_str()) {
+                        continue;
+                    }
+                    Some((with_ext(&name, format.ext().unwrap_or("png")), encode_as(&decode_upright_rgba(&bytes)?, format)?))
+                }
+                ManageOp::Resize(max) => {
+                    let image = decode_upright_rgba(&bytes)?;
+                    let longest = image.width().max(image.height());
+                    if max == 0 || longest <= max {
+                        continue;
+                    }
+                    let f = f64::from(max) / f64::from(longest);
+                    let w = ((f64::from(image.width()) * f).round() as u32).max(1);
+                    let h = ((f64::from(image.height()) * f).round() as u32).max(1);
+                    let small = image::imageops::resize(&image, w, h, image::imageops::FilterType::Lanczos3);
+                    Some((with_ext(&name, same.ext().unwrap_or("png")), encode_as(&small, same)?))
+                }
+                ManageOp::DiscardCrop => {
+                    let c = crop.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+                    let image = decode_upright_rgba(&bytes)?;
+                    let (iw, ih) = (f64::from(image.width()), f64::from(image.height()));
+                    let x = (c[0] * iw).round().clamp(0.0, iw - 1.0) as u32;
+                    let y = (c[1] * ih).round().clamp(0.0, ih - 1.0) as u32;
+                    let w = ((c[2] * iw).round() as u32).clamp(1, image.width() - x);
+                    let h = ((c[3] * ih).round() as u32).clamp(1, image.height() - y);
+                    let part = image::imageops::crop_imm(&image, x, y, w, h).to_image();
+                    Some((with_ext(&name, same.ext().unwrap_or("png")), encode_as(&part, same)?))
+                }
+            };
+            let Some(out) = out else { continue };
+            if counted_old.insert(hash.clone()) {
+                plan.old_bytes += bytes.len() as u64;
+            }
+            done.insert(key.clone(), out);
+        }
+        let (name, bytes) = done[&key].clone();
+        if counted_new.insert(key) {
+            plan.new_bytes += bytes.len() as u64;
+        }
+        let mut updated = node.clone();
+        if op == ManageOp::DiscardCrop {
+            // `width`/`height` already are the visible crop's world size: the bounds stay identical.
+            updated.crop = None;
+        }
+        plan.changes.push((updated, name, bytes));
+    }
+    Ok(plan)
+}
+
+/// Apply a Manage images change in one undo step.
+#[cfg(feature = "cpu-export")]
+pub fn apply_manage(core: &mut Core, op: ManageOp, ids: &[String]) -> Vec<Effect> {
+    let result = (|| -> Result<Vec<Effect>> {
+        ensure!(!crate::sync::read_only(core), "{}", tr("You have view access to this board."));
+        let plan = plan_manage(core, op, ids)?;
+        if plan.changes.is_empty() {
+            return Ok(vec![Effect::Notice(tr("No images need this change.").into_owned()), Effect::View]);
+        }
+        let mut items = Vec::with_capacity(plan.changes.len());
+        for (mut node, name, bytes) in plan.changes {
+            let asset = store_blob(core, &name, &bytes)?;
+            node.asset = Some(asset.id);
+            items.push(node);
+        }
+        let count = items.len();
+        let mut effects = core.commit_board(Command::Put { items });
+        effects.push(Effect::Notice(trf(
+            "Updated {count} images ({before} → {after}).",
+            &[("count", &count.to_string()), ("before", &format_bytes(plan.old_bytes)), ("after", &format_bytes(plan.new_bytes))],
+        )));
+        if !effects.contains(&Effect::View) {
+            effects.push(Effect::View);
+        }
+        Ok(effects)
+    })();
+    result.unwrap_or_else(|e| vec![Effect::Error(e.to_string()), Effect::View])
+}
+
+/// `Effect::PickFolder` purpose of Relink missing images from a folder (#32).
+pub const RELINK_FOLDER_PURPOSE: &str = "relink-folder";
+
+/// Relink from a folder where the platform has a folder picker, else one file at a time.
+pub fn start_relink_folder(core: &mut Core) -> Vec<Effect> {
+    if !core.caps.folder_picker {
+        return relink_missing(core);
+    }
+    if core.board.is_none() {
+        return Vec::new();
+    }
+    if missing_media(core).is_empty() {
+        return vec![Effect::Notice(tr("No missing media files.").into_owned()), Effect::View];
+    }
+    vec![Effect::PickFolder { purpose: RELINK_FOLDER_PURPOSE.into() }]
+}
+
+/// Most folder entries a relink scan visits, and how deep it goes.
+#[cfg(not(target_arch = "wasm32"))]
+const RELINK_SCAN_LIMIT: usize = 20_000;
+#[cfg(not(target_arch = "wasm32"))]
+const RELINK_SCAN_DEPTH: usize = 4;
+
+/// Files under `folder` (bounded walk, no symlinked folders) whose lowercase file name is in `wanted`.
+#[cfg(not(target_arch = "wasm32"))]
+fn scan_folder(folder: &std::path::Path, wanted: &std::collections::BTreeSet<String>) -> BTreeMap<String, Vec<std::path::PathBuf>> {
+    let mut found: BTreeMap<String, Vec<std::path::PathBuf>> = BTreeMap::new();
+    let mut queue = std::collections::VecDeque::from([(folder.to_path_buf(), 0usize)]);
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > RELINK_SCAN_LIMIT {
+                return found;
+            }
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_dir() {
+                if depth < RELINK_SCAN_DEPTH {
+                    queue.push_back((path, depth + 1));
+                }
+            } else if kind.is_file() {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                if wanted.contains(&name) {
+                    found.entry(name).or_default().push(path);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Relink every missing image found by file name under `folder`; a file whose BLAKE3 equals the lost blob
+/// wins over other files of the same name. Each relink keeps the picked file's original bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn relink_folder(core: &mut Core, folder: &str) -> Vec<Effect> {
+    if folder.is_empty() || core.board.is_none() {
+        return Vec::new();
+    }
+    let missing = missing_media(core);
+    if missing.is_empty() {
+        return vec![Effect::Notice(tr("No missing media files.").into_owned()), Effect::View];
+    }
+    let base = |name: &str| name.rsplit(['/', '\\']).next().unwrap_or(name).trim().to_lowercase();
+    let wanted = missing.iter().map(|m| base(&m.name)).filter(|n| !n.is_empty()).collect();
+    let found = scan_folder(std::path::Path::new(folder), &wanted);
+    let mut effects = Vec::new();
+    let mut relinked = 0usize;
+    for lost in &missing {
+        let Some(paths) = found.get(&base(&lost.name)) else { continue };
+        let mut best: Option<Vec<u8>> = None;
+        for path in paths {
+            let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= core.media_limits.max_file_bytes);
+            let Some(bytes) = small.then(|| std::fs::read(path).ok()).flatten() else { continue };
+            let exact = blake3::hash(&bytes).to_hex().as_str() == lost.hash;
+            if exact || best.is_none() {
+                best = Some(bytes);
+            }
+            if exact {
+                break;
+            }
+        }
+        let Some(bytes) = best else { continue };
+        let result = relink_file(core, &lost.hash, &lost.name, bytes);
+        if result.iter().any(|e| matches!(e, Effect::Error(_))) {
+            effects.extend(result.into_iter().filter(|e| matches!(e, Effect::Error(_))));
+            continue;
+        }
+        relinked += 1;
+        effects.extend(result.into_iter().filter(|e| !matches!(e, Effect::Notice(_) | Effect::View)));
+    }
+    effects.push(Effect::Notice(trf(
+        "Relinked {count} of {total} missing media files.",
+        &[("count", &relinked.to_string()), ("total", &missing.len().to_string())],
+    )));
+    effects.push(Effect::View);
+    effects
+}
+
+/// Browsers cannot read folders: relink goes one picked file at a time there.
+#[cfg(target_arch = "wasm32")]
+pub fn relink_folder(_core: &mut Core, _folder: &str) -> Vec<Effect> {
+    Vec::new()
+}
+
+#[cfg(all(test, feature = "cpu-export"))]
+mod v2_tests {
+    use super::*;
+    use super::tests::{setup, successful};
+    use crate::export::FileFormat;
+
+    fn png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    fn with_image(bytes: Vec<u8>) -> (Core, super::tests::Memory, String) {
+        let (mut core, store, _) = setup();
+        successful(create(&mut core, "Manage", ""));
+        successful(file(&mut core, "add-media", "photo.png", bytes));
+        let id = core.selection[0].clone();
+        (core, store, id)
+    }
+
+    #[test]
+    fn discard_crop_keeps_world_bounds_in_one_undo_step() {
+        let (mut core, _, id) = with_image(png(20, 10, [9, 9, 9, 255]));
+        let mut node = core.board().unwrap().get(&id).unwrap().clone();
+        node.crop = Some([0.5, 0.0, 0.5, 1.0]);
+        node.width /= 2.0;
+        successful(core.commit_board(Command::Put { items: vec![node.clone()] }));
+        let old_hash = node.asset.clone().unwrap();
+
+        let plan = plan_manage(&core, ManageOp::DiscardCrop, &[id.clone()]).unwrap();
+        assert_eq!(plan.changes.len(), 1);
+        successful(apply_manage(&mut core, ManageOp::DiscardCrop, &[id.clone()]));
+        let after = core.board().unwrap().get(&id).unwrap().clone();
+        assert_eq!((after.crop, after.x, after.y, after.width, after.height), (None, node.x, node.y, node.width, node.height));
+        let new_hash = after.asset.clone().unwrap();
+        assert_ne!(new_hash, old_hash);
+        let (mime, w, h) = sniff_mime_and_dims(&blob(&core, &new_hash).unwrap());
+        assert_eq!((mime.as_str(), w, h), ("image/png", 10.0, 10.0));
+
+        let state = core.ui_state(false, false);
+        core.dispatch(crate::Event::Run(crate::action::Action::Undo), &state);
+        let undone = core.board().unwrap().get(&id).unwrap().clone();
+        assert_eq!((undone.asset, undone.crop), (Some(old_hash), node.crop), "one undo restores blob and crop");
+    }
+
+    #[test]
+    fn resize_and_convert_only_touch_images_that_need_it() {
+        let (mut core, _, id) = with_image(png(40, 20, [200, 0, 0, 255]));
+        assert!(plan_manage(&core, ManageOp::Resize(64), &[id.clone()]).unwrap().changes.is_empty(), "already small enough");
+        assert!(plan_manage(&core, ManageOp::Convert(FileFormat::Png), &[id.clone()]).unwrap().changes.is_empty(), "already PNG");
+
+        successful(apply_manage(&mut core, ManageOp::Resize(10), &[id.clone()]));
+        let hash = core.board().unwrap().get(&id).unwrap().asset.clone().unwrap();
+        assert_eq!(sniff_mime_and_dims(&blob(&core, &hash).unwrap()), ("image/png".into(), 10.0, 5.0));
+
+        let plan = plan_manage(&core, ManageOp::Convert(FileFormat::Jpg), &[id.clone()]).unwrap();
+        assert_eq!(plan.changes[0].1, "photo.jpg");
+        assert_eq!(sniff_mime_and_dims(&plan.changes[0].2).0, "image/jpeg");
+    }
+
+    #[test]
+    fn relink_folder_finds_files_by_name_and_prefers_the_exact_hash() {
+        let original = png(6, 6, [1, 2, 3, 255]);
+        let (mut core, store, id) = with_image(original.clone());
+        let hash = core.board().unwrap().get(&id).unwrap().asset.clone().unwrap();
+        crate::Store::remove(&store, &blob_path(core.board_id.as_deref(), &hash).unwrap()).unwrap();
+        assert_eq!(missing_media(&core).len(), 1);
+
+        let dir = std::env::temp_dir().join(format!("miref-relink-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("a/PHOTO.png"), png(3, 3, [0, 0, 0, 255])).unwrap();
+        std::fs::write(dir.join("a/b/photo.png"), &original).unwrap();
+        let effects = relink_folder(&mut core, dir.to_str().unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(effects.iter().any(|e| matches!(e, Effect::Notice(m) if m == "Relinked 1 of 1 missing media files.")), "{effects:?}");
+        assert!(missing_media(&core).is_empty());
+        assert_eq!(core.board().unwrap().get(&id).unwrap().asset.as_deref(), Some(hash.as_str()), "the exact file wins");
+    }
+
+    #[test]
+    fn periodic_save_fires_after_the_interval_only_with_edits_and_warns_once() {
+        let (mut core, _, id) = with_image(png(4, 4, [5, 5, 5, 255]));
+        mark_scene_saved(&mut core);
+        assert!(tick_periodic_save(&mut core, 0).is_empty(), "off by default");
+        core.settings.set("periodicSave", crate::settings::Value::Bool(true)).unwrap();
+        core.settings.set("periodicSaveMinutes", crate::settings::Value::Int(1)).unwrap();
+        assert!(tick_periodic_save(&mut core, 1_000).is_empty(), "the first tick starts the clock");
+        assert!(tick_periodic_save(&mut core, 61_000).is_empty(), "no edits, no save");
+
+        let mut node = core.board().unwrap().get(&id).unwrap().clone();
+        node.crop_shape = ref_editor::CropShape::Ellipse;
+        successful(core.commit_board(Command::Put { items: vec![node] }));
+        assert!(tick_periodic_save(&mut core, 90_000).is_empty(), "inside the interval");
+        let effects = tick_periodic_save(&mut core, 121_000);
+        assert!(matches!(effects.as_slice(), [Effect::Notice(_), Effect::SaveExternalPur]), "{effects:?}");
+        assert!(scene_dirty(&core), "stays dirty until the write finishes on disk");
+
+        // A failed periodic write reports the error, leaves the scene dirty, and retries on the next interval.
+        let failed = crate::panels::unsaved_prompt::on_saved(&mut core, None, Some("disk full".into()));
+        assert!(matches!(failed.as_slice(), [Effect::Error(_), Effect::View]), "{failed:?}");
+        assert!(scene_dirty(&core), "failed write must keep the scene dirty");
+        assert_eq!(tick_periodic_save(&mut core, 181_000), vec![Effect::SaveExternalPur], "retries and warns only once");
+        assert!(scene_dirty(&core), "still dirty before retry completes");
+
+        // A successful periodic write clears dirty without emitting CloseTab.
+        let mark = scene_save_mark(&core);
+        let ok = crate::panels::unsaved_prompt::on_saved(&mut core, mark, None);
+        assert_eq!(ok, vec![Effect::View]);
+        assert!(!scene_dirty(&core), "clean only after successful write");
+        assert!(tick_periodic_save(&mut core, 241_000).is_empty(), "no further edits, no save");
+
+        let node = core.board().unwrap().get(&id).unwrap().clone();
+        successful(core.commit_board(Command::Put { items: vec![Node { x: node.x + 1.0, ..node }] }));
+        assert_eq!(tick_periodic_save(&mut core, 301_000), vec![Effect::SaveExternalPur], "new edit saves again");
+        let mark2 = scene_save_mark(&core);
+        assert_eq!(crate::panels::unsaved_prompt::on_saved(&mut core, mark2, None), vec![Effect::View]);
+        assert!(!scene_dirty(&core));
+    }
+
+    #[test]
+    fn recent_files_count_bounds_unpinned_recents() {
+        let (mut core, _, _) = setup();
+        core.settings.set("recentFilesCount", crate::settings::Value::Int(2)).unwrap();
+        for title in ["A", "B", "C"] {
+            successful(create(&mut core, title, ""));
+        }
+        assert_eq!(recent_files(&core).iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["C", "B"]);
+        assert_eq!(recents(&core).len(), 3, "the stored list still feeds Home");
+    }
+
+    #[test]
+    fn legacy_pur_copy_warns_about_png_conversion() {
+        assert!(!legacy_converts(&png(2, 2, [0, 0, 0, 255]), false));
+        assert!(legacy_converts(&png(2, 2, [0, 0, 0, 255]), true), "grayscale is baked in");
+        let (mut core, _, _) = with_image(png(4, 4, [5, 5, 5, 255]));
+        let jpeg = crate::export::encode_as(&image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255])), FileFormat::Jpg).unwrap();
+        successful(file(&mut core, "add-media", "photo.jpg", jpeg));
+        let effects = export_pur_legacy(&mut core);
+        let Some(Effect::SaveFile { name, bytes }) = effects.first() else { panic!("{effects:?}") };
+        assert_eq!(name, "Manage.pur");
+        assert!(ref_pur::read_bytes(bytes).is_ok_and(|b| b.images.len() == 2));
+        assert!(effects.iter().any(|e| matches!(e, Effect::Notice(m) if m.starts_with("1 image was converted to PNG"))), "{effects:?}");
+    }
+
+    #[test]
+    fn pur_export_embeds_a_scene_thumbnail_unless_turned_off() {
+        let (mut core, _, _) = with_image(png(16, 8, [200, 40, 40, 255]));
+        let bytes = |core: &mut Core| match export_pur(core).into_iter().next() {
+            Some(Effect::SaveFile { bytes, .. }) => bytes,
+            other => panic!("{other:?}"),
+        };
+        let with = bytes(&mut core);
+        assert!(ref_pur::extract_thumbnail_bytes(&with).is_some_and(|t| image::load_from_memory(&t).is_ok()));
+        core.settings.set("generateSceneThumbnails", crate::settings::Value::Bool(false)).unwrap();
+        assert!(ref_pur::extract_thumbnail_bytes(&bytes(&mut core)).is_none());
     }
 }
