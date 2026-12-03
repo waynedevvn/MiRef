@@ -3580,23 +3580,36 @@ impl Studio {
         // Per-image overlay child windows (`#101`): open on enter (1..=32 selected media items),
         // fall back to single-board overlay above 32 with a notice, commit one undo step on exit.
         let now_overlay = self.core.modes().overlay;
-        if !was_overlay && now_overlay && presented {
+        let overlay_transition = if !was_overlay && now_overlay && presented {
             let origin = platform::content_screen_origin(window).unwrap_or([0.0, 0.0]);
-            let plan = match self.core.board() {
-                Some(board) => {
-                    let items = board.items();
-                    overlay_windows::plan_overlay_windows(
-                        self.overlay_per_image_enabled(),
-                        &items,
-                        &selected_before,
-                        self.core.camera(),
-                        origin,
-                        self.core.modes().opacity,
-                    )
-                }
-                None => overlay_windows::OverlayPlan::SingleBoard { capped_count: None },
-            };
-            match plan {
+            let items = self.core.board().map(|b| b.items()).unwrap_or_default();
+            overlay_windows::overlay_transition(
+                was_overlay,
+                now_overlay,
+                presented,
+                self.overlay_per_image_enabled(),
+                &items,
+                &selected_before,
+                self.core.camera(),
+                origin,
+                self.core.modes().opacity,
+            )
+        } else {
+            overlay_windows::overlay_transition(
+                was_overlay,
+                now_overlay,
+                presented,
+                false,
+                &[],
+                &[],
+                self.core.camera(),
+                [0.0, 0.0],
+                self.core.modes().opacity,
+            )
+        };
+        match overlay_transition {
+            overlay_windows::OverlayTransition::None => {}
+            overlay_windows::OverlayTransition::Enter(plan) => match plan {
                 overlay_windows::OverlayPlan::SingleBoard { capped_count: Some(count) } => {
                     self.core.push_notice(
                         ref_core::i18n::tr("Overlay mode"),
@@ -3640,36 +3653,40 @@ impl Studio {
                         }
                     }
                 }
-            }
-        } else if was_overlay && !now_overlay {
-            let commits = overlay_windows::close_and_collect_edits(self.tab, cx);
-            if std::mem::take(&mut self.overlay_parent_hidden) {
-                platform::restore_from_overlay(window, true);
-                if presented {
-                    // Re-apply window level/flags after remapping so X11 _NET_WM_STATE is restored.
-                    self.apply_window_policy(window);
-                }
-                self.focus.focus(window, cx);
-            }
-            if !commits.is_empty() {
-                let commit_effects = overlay_windows::commit_edits(&mut self.core, &commits);
-                log_sink::record_effects(&commit_effects);
-                for effect in commit_effects {
-                    match effect {
-                        Effect::Net(out) => self.services.run_net(out),
-                        Effect::Error(msg) => {
-                            self.last_dispatch_error = Some(msg);
-                        }
-                        Effect::Items { .. } => {
-                            self.scene.forget_extent();
-                        }
-                        _ => {}
+            },
+            overlay_windows::OverlayTransition::Exit => {
+                let had_session = overlay_windows::has_session(self.tab);
+                let commits = overlay_windows::close_and_collect_edits(self.tab, cx);
+                if std::mem::take(&mut self.overlay_parent_hidden) {
+                    platform::restore_from_overlay(window, true);
+                    if presented {
+                        // Re-apply window level/flags after remapping so X11 _NET_WM_STATE is restored.
+                        self.apply_window_policy(window);
                     }
+                    self.focus.focus(window, cx);
+                } else if had_session && presented {
+                    self.focus.focus(window, cx);
                 }
-                self.send_edits(cx);
-                title_changed = true;
-                need_all = true;
-                need_view = true;
+                if !commits.is_empty() {
+                    let commit_effects = overlay_windows::commit_edits(&mut self.core, &commits);
+                    log_sink::record_effects(&commit_effects);
+                    for effect in commit_effects {
+                        match effect {
+                            Effect::Net(out) => self.services.run_net(out),
+                            Effect::Error(msg) => {
+                                self.last_dispatch_error = Some(msg);
+                            }
+                            Effect::Items { .. } => {
+                                self.scene.forget_extent();
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.send_edits(cx);
+                    title_changed = true;
+                    need_all = true;
+                    need_view = true;
+                }
             }
         }
         self.refresh_favicon(window, cx);

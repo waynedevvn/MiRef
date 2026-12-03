@@ -56,6 +56,91 @@ pub(crate) enum OverlayPlan {
     PerItem(Vec<OverlayItemSpec>),
 }
 
+/// High-level per-image overlay session transition derived from `was_overlay -> now_overlay`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum OverlayTransition {
+    /// Overlay state did not cross an enter/exit boundary (or parent window is not presented).
+    None,
+    /// Overlay just activated on a presented board window.
+    Enter(OverlayPlan),
+    /// Overlay just deactivated; close any per-image child windows, restore parent, and commit edits.
+    Exit,
+}
+
+/// Compute the pure per-image overlay transition after a `Core::dispatch` step.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn overlay_transition(
+    was_overlay: bool,
+    now_overlay: bool,
+    presented: bool,
+    per_image_enabled: bool,
+    items: &[&Node],
+    selected_before: &[String],
+    camera: Camera,
+    window_origin: [f64; 2],
+    opacity: f64,
+) -> OverlayTransition {
+    if !was_overlay && now_overlay && presented {
+        OverlayTransition::Enter(plan_overlay_windows(
+            per_image_enabled,
+            items,
+            selected_before,
+            camera,
+            window_origin,
+            opacity,
+        ))
+    } else if was_overlay && !now_overlay {
+        OverlayTransition::Exit
+    } else {
+        OverlayTransition::None
+    }
+}
+
+/// Idempotent event dispatched by a per-image overlay child window to leave overlay mode.
+///
+/// Uses `Panel::Overlay`'s `"overlay:exit"` command rather than toggling `Action::OverlayMode`,
+/// so duplicate exit triggers can never bounce overlay back on as a single-board overlay.
+pub(crate) fn overlay_exit_event() -> Event {
+    Event::Ui(ui::Panel::Overlay, "overlay:exit".into(), ui::Value::Click)
+}
+
+/// How a per-image overlay child window handles a key-down event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverlayChildKeyAction {
+    /// Ignore and allow normal propagation.
+    Ignore,
+    /// Stop propagation without dispatching another exit (e.g. key repeat while held).
+    ConsumeOnly,
+    /// Stop propagation and dispatch [`overlay_exit_event`] to the owning board tab.
+    ExitOverlay,
+}
+
+/// Classify a keystroke delivered to a per-image overlay child window.
+///
+/// Matches `Escape`, `Cmd+Y`, and `Ctrl+Y`. Every matching keystroke (including key repeat) must
+/// stop propagation so macOS AppKit does not fall through from `performKeyEquivalent:` to the
+/// `View -> Overlay mode` menu item and toggle single-board overlay back on.
+pub(crate) fn classify_child_key(
+    key: &str,
+    platform: bool,
+    control: bool,
+    alt: bool,
+    shift: bool,
+    is_held: bool,
+) -> OverlayChildKeyAction {
+    let is_escape = key == "escape" && !platform && !control && !alt;
+    let is_overlay_chord =
+        key.eq_ignore_ascii_case("y") && (platform || control) && !alt && !shift;
+    if !is_escape && !is_overlay_chord {
+        return OverlayChildKeyAction::Ignore;
+    }
+    if is_held {
+        OverlayChildKeyAction::ConsumeOnly
+    } else {
+        OverlayChildKeyAction::ExitOverlay
+    }
+}
+
 /// Mutable live state of one per-image overlay child window while overlay is active.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct OverlayItemState {
@@ -386,16 +471,29 @@ impl Render for OverlayChildView {
             .bg(transparent_black())
             .cursor_grab()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                let key = event.keystroke.key.as_str();
-                let is_exit = key == "escape"
-                    || (key.eq_ignore_ascii_case("y")
-                        && (event.keystroke.modifiers.platform || event.keystroke.modifiers.control));
-                if is_exit && let Some(owner) = this.owner {
-                    cx.defer(move |cx| {
-                        if let Some(win) = cx.global::<window_host::DesktopWorkspace>().tabs.active_owner(owner) {
-                            window_host::deliver_to_active_tab(win, Event::Run(Action::OverlayMode), cx);
+                let mods = event.keystroke.modifiers;
+                match classify_child_key(
+                    event.keystroke.key.as_str(),
+                    mods.platform,
+                    mods.control,
+                    mods.alt,
+                    mods.shift,
+                    event.is_held,
+                ) {
+                    OverlayChildKeyAction::Ignore => {}
+                    OverlayChildKeyAction::ConsumeOnly => {
+                        cx.stop_propagation();
+                    }
+                    OverlayChildKeyAction::ExitOverlay => {
+                        cx.stop_propagation();
+                        if let Some(owner) = this.owner {
+                            cx.defer(move |cx| {
+                                if let Some(win) = cx.global::<window_host::DesktopWorkspace>().tabs.active_owner(owner) {
+                                    window_host::deliver_to_active_tab(win, overlay_exit_event(), cx);
+                                }
+                            });
                         }
-                    });
+                    }
                 }
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, window, cx| {
@@ -496,9 +594,9 @@ fn spawn_child_window(
     cx.open_window(options, move |window, cx| {
         platform::set_window_flags(window, level, true, click_through, opacity);
         let focus = cx.focus_handle();
-        if focus_initial {
-            focus.focus(window, cx);
-        }
+        // Arm GPUI focus inside every child window (OS window activation is still controlled by
+        // `WindowOptions.focus` / `focus_first_child`) so any focused child handles exit keys.
+        focus.focus(window, cx);
         cx.new(|_| OverlayChildView {
             owner,
             index,
@@ -860,6 +958,163 @@ mod tests {
                     "hiding parent without focusing child 0 drops exit keys ({click_through}, {has_global_hotkey})"
                 );
             }
+        }
+    }
+
+    #[std::prelude::v1::test]
+    fn overlay_per_item_single_exit_restores_mode_and_level() {
+        // Key classification: Cmd+Y, Ctrl+Y, and Escape exit (and stop propagation); held repeats
+        // still consume without re-dispatching; unrelated chords propagate normally.
+        let key_cases = [
+            ("y", true, false, false, false, false, OverlayChildKeyAction::ExitOverlay),
+            ("Y", true, false, false, false, false, OverlayChildKeyAction::ExitOverlay),
+            ("y", false, true, false, false, false, OverlayChildKeyAction::ExitOverlay),
+            ("escape", false, false, false, false, false, OverlayChildKeyAction::ExitOverlay),
+            ("y", true, false, false, false, true, OverlayChildKeyAction::ConsumeOnly),
+            ("y", false, true, false, false, true, OverlayChildKeyAction::ConsumeOnly),
+            ("escape", false, false, false, false, true, OverlayChildKeyAction::ConsumeOnly),
+            ("y", false, false, false, false, false, OverlayChildKeyAction::Ignore),
+            ("y", true, false, false, true, false, OverlayChildKeyAction::Ignore),
+            ("y", true, false, true, false, false, OverlayChildKeyAction::Ignore),
+            ("escape", true, false, false, false, false, OverlayChildKeyAction::Ignore),
+            ("a", false, false, false, false, false, OverlayChildKeyAction::Ignore),
+        ];
+        for (key, platform, control, alt, shift, is_held, expected) in key_cases {
+            assert_eq!(
+                classify_child_key(key, platform, control, alt, shift, is_held),
+                expected,
+                "key={key} platform={platform} control={control} alt={alt} shift={shift} is_held={is_held}"
+            );
+        }
+
+        // Pure enter/exit state machine for a selected group of 3 images (<= 32): one Cmd+Y,
+        // Ctrl+Y, or Escape from a child window leaves overlay == false, removes the overlay HUD,
+        // restores the prior WindowLevel, and commits edits in a single undo step.
+        let cases = [
+            (WindowLevel::Normal, "y", true, false),
+            (WindowLevel::Normal, "y", false, true),
+            (WindowLevel::Normal, "escape", false, false),
+            (WindowLevel::Top, "y", true, false),
+            (WindowLevel::Top, "escape", false, false),
+        ];
+        for (prior_level, exit_key, platform, control) in cases {
+            let mut core = Core::new(Box::new(NullStore), 1);
+            let mut a = make_image("a", 10.0, 20.0, 200.0, 100.0);
+            let mut b = make_image("b", 240.0, 20.0, 160.0, 100.0);
+            let mut c = make_image("c", 420.0, 20.0, 140.0, 100.0);
+            a.group = Some("grp-1".into());
+            b.group = Some("grp-1".into());
+            c.group = Some("grp-1".into());
+            core.dispatch(
+                Event::Open(Board::from_items("OverlayExitTest", vec![a, b, c], 1).unwrap()),
+                &Default::default(),
+            );
+            core.dispatch(Event::Viewport([0.0, 0.0, 1440.0, 900.0]), &Default::default());
+
+            if prior_level == WindowLevel::Top {
+                let s = core.ui_state(false, false);
+                core.dispatch(Event::Run(Action::AlwaysOnTop), &s);
+            }
+            assert!(!core.modes().overlay);
+            assert_eq!(core.modes().effective_level(), prior_level);
+
+            // Enter overlay with the 3-image group selected -> PerItem(3).
+            core.restore_selection(vec!["a".into(), "b".into(), "c".into()]);
+            let was_overlay = core.modes().overlay;
+            let selected_before = core.selection().to_vec();
+            let s = core.ui_state(false, false);
+            let enter_effects = core.dispatch(Event::Run(Action::OverlayMode), &s);
+            assert!(core.modes().overlay);
+            assert!(enter_effects.iter().any(|e| matches!(
+                e,
+                Effect::Window { level: WindowLevel::Top, transparent: true, .. }
+            )));
+
+            let cam = core.camera();
+            let specs = {
+                let items = core.board().unwrap().items();
+                match overlay_transition(
+                    was_overlay,
+                    core.modes().overlay,
+                    true,
+                    true,
+                    &items,
+                    &selected_before,
+                    cam,
+                    [0.0, 0.0],
+                    core.modes().opacity,
+                ) {
+                    OverlayTransition::Enter(OverlayPlan::PerItem(specs)) => specs,
+                    other => panic!("expected Enter(PerItem), got {other:?}"),
+                }
+            };
+            assert_eq!(specs.len(), 3, "all 3 group members open as child windows");
+
+            // Simulate dragging child 0 during per-image overlay.
+            let mut states: Vec<OverlayItemState> = specs.into_iter().map(OverlayItemState::new).collect();
+            apply_drag_delta(&mut states[0], [20.0, 10.0], cam);
+            let commits = collect_commits(&states);
+            assert_eq!(commits.len(), 1);
+
+            // Single exit keystroke from a child window.
+            assert_eq!(
+                classify_child_key(exit_key, platform, control, false, false, false),
+                OverlayChildKeyAction::ExitOverlay
+            );
+            let was_overlay = core.modes().overlay;
+            let s = core.ui_state(false, false);
+            let exit_effects = core.dispatch(overlay_exit_event(), &s);
+            assert_eq!(
+                overlay_transition(
+                    was_overlay,
+                    core.modes().overlay,
+                    true,
+                    true,
+                    &[],
+                    &[],
+                    cam,
+                    [0.0, 0.0],
+                    core.modes().opacity,
+                ),
+                OverlayTransition::Exit
+            );
+            assert!(
+                !core.modes().overlay,
+                "single {exit_key} exit must leave overlay == false"
+            );
+            assert_eq!(
+                core.modes().effective_level(),
+                prior_level,
+                "prior window level must be restored"
+            );
+            assert!(
+                exit_effects.iter().any(|e| matches!(
+                    e,
+                    Effect::Window { level, transparent: false, click_through: false, .. }
+                        if *level == prior_level
+                )),
+                "exit must emit Window effect restoring {prior_level:?}: {exit_effects:?}"
+            );
+            assert!(
+                core.panel(ui::Panel::Overlay).is_none(),
+                "overlay HUD must be gone after exit"
+            );
+
+            // Committing child edits applies them in a single undo step without re-enabling overlay.
+            let _ = commit_edits(&mut core, &commits);
+            assert!(!core.modes().overlay);
+            assert!((core.board().unwrap().get("a").unwrap().x - (10.0 + 20.0 / cam.zoom)).abs() < 1e-2);
+            let s = core.ui_state(false, false);
+            core.dispatch(Event::Run(Action::Undo), &s);
+            assert!((core.board().unwrap().get("a").unwrap().x - 10.0).abs() < 1e-2);
+
+            // Idempotency: a duplicate exit event must be a no-op and never bounce overlay back on.
+            let s = core.ui_state(false, false);
+            let dup_effects = core.dispatch(overlay_exit_event(), &s);
+            assert!(dup_effects.is_empty(), "duplicate exit must be a no-op: {dup_effects:?}");
+            assert!(!core.modes().overlay);
+            assert_eq!(core.modes().effective_level(), prior_level);
+            assert!(core.panel(ui::Panel::Overlay).is_none());
         }
     }
 }
