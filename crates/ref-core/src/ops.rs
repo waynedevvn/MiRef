@@ -4,6 +4,10 @@ use crate::edit::{self, Edit};
 use ref_editor::{Command, Group, Kind, Node};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+/// Prefix of the MiRef items payload: the private clipboard flavour's value, and (for clipboard
+/// contents written before that flavour existed) the plain text other apps used to paste as JSON.
+pub const CLIPBOARD_ITEMS_PREFIX: &str = "miref-items:v2:";
+
 /// Cross-board copy: selection snapshots and zoom-ratio placement for the target board.
 pub mod transfer;
 
@@ -371,6 +375,59 @@ mod tests {
         assert!(items[0].z < items[1].z);
         assert_eq!((items[0].id.as_str(), items[1].id.as_str()), ("c", "a"));
     }
+
+    #[test]
+    fn clipboard_plain_text_is_only_the_text_of_text_items() {
+        let payload = |items: serde_json::Value| format!("{CLIPBOARD_ITEMS_PREFIX}{items}");
+        let cases = [
+            (
+                payload(serde_json::json!({"items": [{"kind": "note", "text": "  Buy milk  "}]})),
+                Some("Buy milk"),
+            ),
+            (
+                payload(serde_json::json!({"items": [
+                    {"kind": "text", "text": "One"}, {"kind": "note", "text": "Two"}
+                ]})),
+                Some("One\n\nTwo"),
+            ),
+            (
+                payload(serde_json::json!({"items": [{"kind": "image", "text": ""}]})),
+                None,
+            ),
+            (
+                payload(serde_json::json!({"items": [
+                    {"kind": "note", "text": "One"}, {"kind": "image", "text": ""}
+                ]})),
+                None,
+            ),
+            (
+                payload(serde_json::json!({"items": [{"kind": "note", "text": "   "}]})),
+                None,
+            ),
+            (
+                payload(serde_json::json!({
+                    "items": [{"kind": "note", "text": "Grouped"}],
+                    "groups": {"g1": {"name": "Group"}}
+                })),
+                None,
+            ),
+            (
+                payload(serde_json::json!({
+                    "items": [{"kind": "note", "text": "Ungrouped"}],
+                    "groups": {}
+                })),
+                Some("Ungrouped"),
+            ),
+            ("A pasted thought".to_owned(), None),
+            ("miref-items:v2:not json".to_owned(), None),
+            ("miref-items:v2:{\"items\":[]}".to_owned(), None),
+        ];
+        for (payload, expected) in cases {
+            assert_eq!(clipboard_plain_text(&payload).as_deref(), expected, "{payload}");
+        }
+        // The older bare item array reads too.
+        assert_eq!(clipboard_plain_text("miref-items:v2:[{\"kind\":\"note\",\"text\":\"Hi\"}]"), Some("Hi".to_owned()));
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -398,6 +455,36 @@ fn parse_clipboard_payload(payload: &str) -> Result<ClipboardBundle, serde_json:
     }
 }
 
+/// Human-readable text for a MiRef items payload when every copied item is a note or a text box:
+/// what other apps should paste instead of the JSON. `None` for images, groups, mixed selections,
+/// empty text, or anything that is not an items payload.
+pub fn clipboard_plain_text(payload: &str) -> Option<String> {
+    let json = payload.trim_start().strip_prefix(CLIPBOARD_ITEMS_PREFIX)?;
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let items = match &value {
+        serde_json::Value::Object(map) => {
+            if map.get("groups").and_then(|g| g.as_object()).is_some_and(|g| !g.is_empty()) {
+                return None;
+            }
+            map.get("items")?.as_array()?
+        }
+        serde_json::Value::Array(items) => items,
+        _ => return None,
+    };
+    let mut texts = Vec::with_capacity(items.len());
+    for item in items {
+        if !matches!(item.get("kind")?.as_str()?, "note" | "text") {
+            return None;
+        }
+        let text = item.get("text")?.as_str()?.trim();
+        if text.is_empty() {
+            return None;
+        }
+        texts.push(text.to_owned());
+    }
+    (!texts.is_empty()).then(|| texts.join("\n\n"))
+}
+
 /// Paste clipboard text: MiRef items copied from a board, a URL, or plain text as a text item.
 pub fn paste(core: &mut crate::Core, text: &str) -> Vec<crate::Effect> {
     // A pasted invite link joins the board instead of becoming a link card.
@@ -418,9 +505,9 @@ pub fn paste(core: &mut crate::Core, text: &str) -> Vec<crate::Effect> {
         return vec![crate::Effect::View];
     }
     let target = at_cursor.unwrap_or_else(|| core.camera.to_world(core.viewport_center()));
-    let payload = text.strip_prefix("miref-items:v2:").unwrap_or(text);
+    let payload = text.strip_prefix(CLIPBOARD_ITEMS_PREFIX).unwrap_or(text);
     let parsed = parse_clipboard_payload(payload);
-    let (items, copied_groups, copied_assets, source_board, copied) = if text.starts_with("miref-items:v2:") || parsed.is_ok() {
+    let (items, copied_groups, copied_assets, source_board, copied) = if text.starts_with(CLIPBOARD_ITEMS_PREFIX) || parsed.is_ok() {
         match parsed {
             Ok(bundle) if !bundle.items.is_empty() && bundle.items.len() <= 10_000 => {
                 (bundle.items, bundle.groups, bundle.assets, bundle.source_board, true)
@@ -604,7 +691,7 @@ pub fn copy(core: &mut crate::Core, cut: bool) -> Vec<crate::Effect> {
     }
     let bundle = ClipboardBundle { items, groups, assets, source_board: core.board_id.clone() };
     let json = match serde_json::to_string(&bundle) {
-        Ok(json) => format!("miref-items:v2:{json}"),
+        Ok(json) => format!("{CLIPBOARD_ITEMS_PREFIX}{json}"),
         Err(error) => return vec![crate::Effect::Error(error.to_string())],
     };
     // A cut deletes the items before shells run, so only a copy can render the selection PNG.
@@ -627,6 +714,9 @@ pub fn group(core: &mut crate::Core, ungroup: bool) -> Vec<crate::Effect> {
     let new_fill = core.new_group_fill();
     let default_locked = core.settings().get("groupsLockedByDefault")
         == Some(&crate::settings::Value::Bool(true));
+    // A selection that is exactly one group (a drilled-in nested child group included) ungroups that
+    // group one level, never the outermost group that contains it.
+    let selected_group = core.selected_group_members().map(|(group, _)| group.to_owned());
     let Some(board) = &mut core.board else { return Vec::new() };
     let selection = selected(board, &core.selection);
     if ungroup {
@@ -653,10 +743,21 @@ pub fn group(core: &mut crate::Core, ungroup: bool) -> Vec<crate::Effect> {
             }
             return effects;
         }
-        let roots: BTreeSet<String> = selection
+        let mut roots: BTreeSet<String> = selection
             .iter()
             .filter(|item| !item.locked)
             .filter_map(|item| board.item_outermost_group(item).map(str::to_owned))
+            .collect();
+        if !roots.is_empty()
+            && let Some(group) = selected_group
+        {
+            roots = BTreeSet::from([group]);
+        }
+        // Where each peeled group's members go: the peeled group's own parent, so a child group's
+        // items and child groups land one level up instead of at the top.
+        let peel_parent: BTreeMap<String, Option<String>> = roots
+            .iter()
+            .map(|root| (root.clone(), board.groups().get(root).and_then(|g| g.parent.clone())))
             .collect();
         let ungrouped_parented: Vec<Node> = selection
             .iter()
@@ -670,16 +771,16 @@ pub fn group(core: &mut crate::Core, ungroup: bool) -> Vec<crate::Effect> {
         let mut delete_groups: Vec<String> = Vec::new();
         let mut put_items: Vec<Node> = Vec::new();
         for (gid, g) in board.groups() {
-            if g.parent.as_deref().is_some_and(|p| roots.contains(p)) {
+            if let Some(peeled) = g.parent.as_deref().filter(|p| roots.contains(*p)) {
                 let mut promoted = g.clone();
-                promoted.parent = None;
+                promoted.parent = peel_parent.get(peeled).cloned().flatten();
                 put_groups.insert(gid.clone(), promoted);
             }
         }
         for item in board.items() {
-            if !item.locked && item.group.as_deref().is_some_and(|g| roots.contains(g)) {
+            if let Some(peeled) = item.group.as_deref().filter(|g| !item.locked && roots.contains(*g)) {
                 let mut next = item.clone();
-                next.group = None;
+                next.group = peel_parent.get(peeled).cloned().flatten();
                 put_items.push(next);
             }
         }
@@ -863,7 +964,7 @@ pub fn step_order(board: &Board, ids: &[String], forward: bool) -> Option<Comman
 #[cfg(test)]
 mod g1_tests {
     use super::*;
-    use crate::{Core, Effect, Event, action::Action, library};
+    use crate::{Core, Effect, Event, action::Action, group_fill::PAD, library};
     use crate::arrange::{self, Layout};
 
     fn setup() -> Core {
@@ -1063,15 +1164,18 @@ mod g1_tests {
         for coarse in [false, true] {
             core.selection.clear();
             core.set_coarse_pointer(coarse);
-            let (inside, outside) = if coarse {
-                ([20., 15.], [-80., 23.])
-            } else {
-                ([10., 2.], [10., -80.])
-            };
+            // The outermost group's filled background covers the nested child's padded rect too, so
+            // "outside" must be beyond that background: two PADs left of the members (x = 0).
             let sibling_b = [110., 85.];
-            let sibling_b_far = [140., 85.];
+            let (inside, outside) = if coarse {
+                ([20., 15.], [-2. * PAD - 20., 23.])
+            } else {
+                ([10., 2.], [-2. * PAD - 20., 23.])
+            };
             // A member click selects that member; the group's empty space selects the outermost group.
-            let gap = [200., 50.];
+            // Empty space of the outermost group clear of the child's own background (its right edge is
+            // at 150 + PAD) and of n2 (x 300..380, y 140..170).
+            let gap = [200. + PAD, 100.];
             for (at, clicks, expected) in [
                 (inside, 1, &["n0"][..]),
                 (gap, 1, &["n0", "n1", "n2"][..]),
@@ -1114,7 +1218,7 @@ mod g1_tests {
             // On desktop, pressing the group's 8px corner handle with clicks=2 resizes instead of editing.
             if !coarse {
                 core.selection.clear();
-                let corner = [2., 2.];
+                let corner = [-2. * PAD, -2. * PAD];
                 let state = core.ui_state(false, false);
                 let first = crate::gesture::Pointer { at: corner, clicks: 1, ..click };
                 core.dispatch(Event::PointerDown(first), &state);
@@ -1123,7 +1227,8 @@ mod g1_tests {
                 let second = crate::gesture::Pointer { at: corner, clicks: 2, ..click };
                 let fx = core.dispatch(Event::PointerDown(second), &state);
                 assert!(!fx.iter().any(|e| matches!(e, Effect::BeginEdit(_))), "corner handle should resize, not edit");
-                let dragged = crate::gesture::Pointer { at: [-18., -8.], clicks: 2, ..click };
+                // Drag the background corner outward: the members' frame sits PAD inside it.
+                let dragged = crate::gesture::Pointer { at: [corner[0] - 22., corner[1] - 22.], clicks: 2, ..click };
                 core.dispatch(Event::PointerMove(dragged), &state);
                 core.dispatch(Event::PointerUp(dragged), &state);
                 assert!(core.board().unwrap().get("n0").unwrap().width > 40.);
@@ -1678,10 +1783,13 @@ pub fn toggle_group_lock(core: &mut crate::Core) -> Vec<crate::Effect> {
     }
     let Some(board) = core.board.as_ref() else { return Vec::new() };
     let mut group_ids: BTreeSet<String> = BTreeSet::new();
-    if let Some(gid) = crate::panels::layers::selected_group_id(core)
-        && board.groups().contains_key(gid)
-    {
-        group_ids.insert(gid.to_owned());
+    // The hierarchy's group, else the selected group itself (a nested child locks the child, not its root).
+    let selected_group = crate::panels::layers::selected_group_id(core)
+        .map(str::to_owned)
+        .or_else(|| core.selected_group_members().map(|(group, _)| group.to_owned()))
+        .filter(|gid| board.groups().contains_key(gid));
+    if let Some(gid) = selected_group {
+        group_ids.insert(gid);
     } else {
         let mut all_selected_in_one_outer = None;
         if core.selection.len() >= 2

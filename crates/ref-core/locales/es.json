@@ -976,8 +976,8 @@
   "Remove items dragged out of a group": "Quitar elementos arrastrados fuera de un grupo",
   "Dropping a loose item onto a group's frame adds it to that group.": "Un elemento suelto que se suelta sobre el marco de un grupo se añade a él.",
   "Dragging a member so its centre leaves the group's frame removes it from the group.": "Un miembro cuyo centro sale del marco del grupo se quita del grupo.",
-  "Pin toolbars": "Fijar barras de herramientas",
-  "Keep the toolbars visible instead of revealing them at the window edge.": "Mantén las barras de herramientas visibles en lugar de mostrarlas en el borde de la ventana.",
+  "Pin UI": "Fijar interfaz",
+  "Keep toolbars, title bar, and panels visible instead of auto-hiding.": "Mantén visibles las barras de herramientas, la barra de título y los paneles en lugar de ocultarlos automáticamente.",
   "Zoom into group": "Acercar al grupo",
   "Show news from MiRef": "Mostrar noticias de MiRef",
   "Show {name}": "Mostrar {name}",
@@ -1490,7 +1490,6 @@
   "Restore all defaults…": "Restaurar todos los valores predeterminados…",
   "Restore defaults": "Restaurar valores predeterminados",
   "Rewrites {count} images: {before} → {after}. Their world size stays the same; the old files stay in history until Clean up unused media.": "Reescribe {count} imágenes: {before} → {after}. Su tamaño en la escena no cambia; los archivos antiguos permanecen en el historial hasta que limpies los medios sin usar.",
-  "Rounded window corners": "Esquinas de ventana redondeadas",
   "Save changes to this scene?": "¿Guardar los cambios de esta escena?",
   "Save every (minutes)": "Guardar cada (minutos)",
   "Save periodically": "Guardar periódicamente",
@@ -1545,7 +1544,6 @@
   "When and how scenes are saved.": "Cuándo y cómo se guardan las escenas.",
   "When closing an unsaved scene": "Al cerrar una escena sin guardar",
   "Width (px)": "Ancho (px)",
-  "Window border": "Borde de la ventana",
   "Window modes, chrome and gestures.": "Modos de ventana, marco y gestos.",
   "Window move threshold": "Umbral de movimiento de la ventana",
   "Window opacity": "Opacidad de la ventana",
@@ -1562,5 +1560,8 @@
   "Optimize: JPG quality": "Optimizar: calidad JPG",
   "Keep": "Mantener",
   "JPG": "JPG",
-  "PNG": "PNG"
+  "PNG": "PNG",
+  "Window style": "Estilo de ventana",
+  "Rounded": "Redondeado",
+  "Square (PureRef)": "Cuadrado (PureRef)"
 }

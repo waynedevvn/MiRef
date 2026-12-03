@@ -709,4 +709,49 @@ describe('attachMediaIn (batching, refusal before reading, worker errors, picker
     expect(pasted.files).toEqual([]);
     media.destroy();
   });
+
+  it('pasting from the private MiRef clipboard type wins over human text and preview PNG', async () => {
+    const app = createMockApp();
+    const win = new FakeEventTarget();
+    const { doc } = makeFakeDoc();
+    const payload = 'miref-items:v2:{"items":[{"kind":"note","text":"Buy milk"}]}';
+    const privateType = 'web application/x-miref+json';
+    const fakeClipboard = {
+      read: async () => [
+        {
+          types: [privateType, 'text/plain', 'image/png'],
+          getType: async (type: string) => {
+            if (type === privateType) return new Blob([payload], { type: 'application/x-miref+json' });
+            if (type === 'text/plain') return new Blob(['Buy milk'], { type });
+            return new Blob([tinyPng], { type });
+          },
+        } as unknown as ClipboardItem,
+      ],
+      readText: async () => '',
+    };
+    const pool = createMediaWorkerPool({
+      localDeps: {
+        prepareMedia: () => ({ hash: 'f-hash', mime: 'image/png', width: 4, height: 2, dhash: 42n }),
+        writeBlob: async () => tinyPng.byteLength,
+      },
+    });
+    const media = attachMediaIn({
+      app,
+      surface: makeFakeSurface(),
+      board: () => 'b1',
+      pool,
+      fetchFn: (async () => { throw new Error('no fetch expected'); }) as unknown as typeof fetch,
+      clipboard: fakeClipboard,
+      win: win as unknown as Window,
+      doc,
+    });
+
+    media.handleEffect({ kind: 'readClipboard' });
+    await vi.waitFor(() => expect(app.records.filter((r) => r.method === 'drop').length).toBe(1));
+    const drop = app.records.find((r) => r.method === 'drop')!.args[0] as DropPayload;
+    expect(drop.fromPaste).toBe(true);
+    expect(drop.text).toBe(payload);
+    expect(drop.files).toEqual([]);
+    media.destroy();
+  });
 });

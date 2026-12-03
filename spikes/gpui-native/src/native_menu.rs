@@ -36,9 +36,14 @@ pub(crate) fn register_global_actions(cx: &mut App) {
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    cx.on_action(|_: &Minimize, cx| with_active_window(cx, gpui_kit::Window::minimize_window));
+    cx.on_action(|_: &Minimize, cx| with_active_window(cx, |window| crate::platform::minimize_window(window)));
     cx.on_action(|_: &Zoom, cx| with_active_window(cx, gpui_kit::Window::zoom_window));
-    cx.on_action(|_: &ToggleFullScreen, cx| with_active_window(cx, gpui_kit::Window::toggle_fullscreen));
+    cx.on_action(|_: &ToggleFullScreen, cx| {
+        with_active_window(cx, |window| {
+            window.toggle_fullscreen();
+            crate::platform::sync_canvas_bounds(window);
+        });
+    });
     cx.on_action(|cmd: &MenuCommand, cx| {
         let id = cmd.id.clone();
         cx.defer(move |cx| crate::window_host::dispatch_focused_menu(&id, cx));

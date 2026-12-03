@@ -436,8 +436,7 @@ impl AppCore {
         }
     }
 
-    /// Skip view animations (OS reduced-motion preference). If an animation is running, clears it
-    /// immediately and schedules a redraw of the settled view.
+    /// Skip animations when the OS prefers reduced motion.
     pub fn set_reduced_motion(&mut self, on: bool) {
         if self.core.set_reduced_motion(on) {
             self.view_anim = false;
@@ -446,6 +445,11 @@ impl AppCore {
             }
             self.host.wake();
         }
+    }
+
+    /// Declare whether the host has a hover-capable pointer (`false` on hoverless touch tablets/phones).
+    pub fn set_hover_capable(&mut self, hover: bool) {
+        self.core.set_hover_capable(hover);
     }
 
     /// Dev/e2e-only local editable board fixture (two ungrouped images) so browser tests for local
@@ -1144,6 +1148,11 @@ impl AppCore {
     /// Whether the `sharpText` setting (field-rendered canvas text) is on.
     pub fn sharp_text(&self) -> bool {
         self.core.sharp_text()
+    }
+
+    /// Whether UI chrome stays pinned open (`uiPinned` setting, always true on compact layouts).
+    pub fn chrome_pinned(&self) -> bool {
+        self.core.chrome_pinned()
     }
 
     /// Accessible names the shell's widgets need but no panel node carries (close and dismiss buttons, stepper
@@ -2370,6 +2379,14 @@ mod wasm_api {
             }
         }
 
+        /// Declare whether the host has a hover-capable pointer.
+        #[wasm_bindgen(js_name = setHoverCapable)]
+        pub fn set_hover_capable(&self, hover: bool) {
+            if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                inner.set_hover_capable(hover);
+            }
+        }
+
         /// Dev/e2e-only local editable board fixture (compiled out of release builds).
         #[cfg(feature = "dev-links")]
         #[wasm_bindgen(js_name = openLocalFixture)]
@@ -2555,6 +2572,11 @@ mod wasm_api {
         #[wasm_bindgen(js_name = sharpText)]
         pub fn sharp_text(&self) -> bool {
             self.inner.try_borrow().map(|inner| inner.sharp_text()).unwrap_or(false)
+        }
+
+        #[wasm_bindgen(js_name = chromePinned)]
+        pub fn chrome_pinned(&self) -> bool {
+            self.inner.try_borrow().map(|inner| inner.chrome_pinned()).unwrap_or(true)
         }
 
         #[wasm_bindgen(js_name = glyphFrame)]
@@ -4607,5 +4629,17 @@ mod tests {
         app.file_failed(&fetch_purpose, "network");
         let panel = app.panel_json("importMedia").unwrap_or_default();
         assert!(panel.contains("CORS"), "{panel}");
+
+        // 7. Pin UI toggle in topBar updates chrome_pinned() and hoverless touch stays pinned.
+        assert!(app.chrome_pinned());
+        app.ui("topBar", "topbar:pin", UiValue::Click);
+        assert!(!app.chrome_pinned());
+        app.set_hover_capable(false);
+        assert!(app.chrome_pinned());
+        assert!(!app.panel_json("topBar").unwrap_or_default().contains("topbar:pin"));
+        app.set_hover_capable(true);
+        assert!(!app.chrome_pinned());
+        app.ui("topBar", "topbar:pin", UiValue::Click);
+        assert!(app.chrome_pinned());
     }
 }

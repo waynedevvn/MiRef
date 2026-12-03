@@ -38,6 +38,8 @@ export interface App {
   ): void;
   /** Skip view animations (the OS reduced-motion preference); optional so older builds and mocks work. */
   setReducedMotion?(on: boolean): void;
+  /** Declare whether the host has a hover-capable pointer; optional so older builds and mocks work. */
+  setHoverCapable?(hover: boolean): void;
   /** Dev/e2e-only local editable board fixture (absent from release builds). */
   openLocalFixture?(boardId: string, hashes: string[]): void;
   tick(nowMs: number): void;
@@ -60,6 +62,8 @@ export interface App {
              spacing: number, scale: number, color?: number, devicePpem?: number): TextRaster | null;
   /** Whether the `sharpText` setting (distance-field canvas text) is on. */
   sharpText(): boolean;
+  /** Whether UI chrome stays pinned visible (default true). */
+  chromePinned?(): boolean;
   /** Start of a frame: glyph generation budget (ms) and the atlas page count (2 on phones, 4 on desktop). */
   glyphFrame(budgetMs: number, softPages?: number): void;
   /** Six vertices per glyph with x, y, u, v, em and premultiplied RGBA. Device ppem selects a bitmap strike. */

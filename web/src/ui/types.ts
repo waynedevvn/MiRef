@@ -240,6 +240,15 @@ export interface PopoverWidget {
   open: boolean;
 }
 
+export function isPopoverWidget(widget: Widget): widget is PopoverWidget {
+  return (
+    widget.type === 'popover' &&
+    typeof widget.open === 'boolean' &&
+    typeof widget.trigger === 'object' &&
+    widget.trigger !== null
+  );
+}
+
 export interface MenuWidget {
   type: 'menu';
 }

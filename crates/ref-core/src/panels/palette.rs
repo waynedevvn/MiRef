@@ -118,7 +118,7 @@ fn keywords(action: Action) -> &'static str {
         "toggle-grayscale" | "canvas-grayscale" => "greyscale gray grey black white",
         "actual-size" | "raw-size" => "100% original",
         "fit-all" => "zoom all",
-        "pin-toolbars" => "toolbars hide show titlebar chrome canvas only",
+        "pin-toolbars" => "pin ui toolbars hide show titlebar panels chrome canvas only",
         "draw-mode.pen" | "draw-mode.sketch" => "draw ink paint",
         _ => "",
     }
@@ -138,7 +138,9 @@ pub(crate) fn rows(core: &Core) -> Vec<Row> {
             state.popover_open = false;
             state.editing_text = false;
             for (order, spec) in action::specs_for(core.caps).into_iter().enumerate() {
-                if matches!(spec.action, Action::ClosePopover | Action::CommandPalette) {
+                if matches!(spec.action, Action::ClosePopover | Action::CommandPalette)
+                    || (spec.action == Action::PinToolbars && !core.can_auto_hide_chrome())
+                {
                     continue;
                 }
                 let Some(score) = crate::fuzzy::score(query, &haystack(&spec)) else { continue };

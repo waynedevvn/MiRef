@@ -380,6 +380,138 @@ thread_local! {
         const { std::cell::Cell::new(ExternalDragHooks::empty()) };
     static WINDOW_CLOSED_HOOK: std::cell::Cell<(Option<WindowClosedHookFn>, *mut c_void)> =
         const { std::cell::Cell::new((None, std::ptr::null_mut())) };
+    static STYLE_RECONCILE_HOOK: std::cell::Cell<Option<StyleReconcileHookFn>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Callback invoked on the AppKit main thread after a borderless window left fullscreen or was
+/// deminiaturized, so the host can rebuild the chrome from its *current* window style. It receives
+/// the window and the GPUI view (the `NSView` subclass implementing `keyDown:` and
+/// `NSTextInputClient`), because the plain `contentView` container cannot become first responder.
+pub type StyleReconcileHookFn = extern "C" fn(*mut AnyObject, *mut AnyObject);
+
+/// Install or clear the hook run after a temporary style mask (applied around native fullscreen /
+/// miniaturize of a borderless window) is no longer needed. With a hook installed the stale saved
+/// mask is discarded and the host decides the final mask; without one it is restored verbatim.
+///
+/// # Safety
+///
+/// Must be called on the AppKit main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_macos_set_style_reconcile_hook(hook: Option<StyleReconcileHookFn>) {
+    STYLE_RECONCILE_HOOK.with(|slot| slot.set(hook));
+}
+
+/// Finish a temporary-mask transition: let the host reconcile, or restore `saved_mask` verbatim.
+/// The hook runs even when no temporary mask was recorded, because a window style switched while
+/// the window was fullscreen or miniaturized has to be reconciled on exit either way.
+unsafe fn finish_temporary_style(
+    window: *mut AnyObject,
+    view: *mut AnyObject,
+    saved_mask: Option<NSWindowStyleMask>,
+) {
+    unsafe {
+        if let Some(hook) = STYLE_RECONCILE_HOOK.with(std::cell::Cell::get) {
+            hook(window, view);
+            return;
+        }
+        if let Some(saved_mask) = saved_mask {
+            let _: () = msg_send![window, setStyleMask: saved_mask];
+            let _: () = msg_send![window, setHasShadow: Bool::NO];
+        }
+        let _: () = msg_send![window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
+        restore_first_responder(window, view);
+    }
+}
+
+/// Make the GPUI view (`view`) the window's first responder again.
+///
+/// `setStyleMask:` tears down and rebuilds the theme frame, which resigns key/window-focus state:
+/// the view that owns `keyDown:`, `performKeyEquivalent:` and `NSTextInputClient` stops receiving
+/// input (every keypress alerts) until the canvas is clicked. The plain `contentView` container
+/// cannot take over (it returns `NO` from `acceptsFirstResponder`), so the GPUI view itself has to
+/// be restored.
+///
+/// # Safety
+///
+/// `view` must be null or a live `NSView` in `window`'s hierarchy, on the AppKit main thread.
+unsafe fn restore_first_responder(window: *mut AnyObject, view: *mut AnyObject) {
+    unsafe {
+        if window.is_null() || view.is_null() {
+            return;
+        }
+        let _: Bool = msg_send![window, makeFirstResponder: view];
+    }
+}
+
+/// Apply `mask` while preserving the window's key/main status and the GPUI view's first-responder
+/// status.
+///
+/// Every `setStyleMask:` on a GPUI window goes through here (zoom, lock, titled temporary mask):
+/// AppKit resigns key status and the canvas focus on each style change, and restoring the old mask
+/// right after does not bring them back.
+///
+/// # Safety
+///
+/// Main thread; `window` is a live `NSWindow` and `view` its live GPUI view (or null).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_macos_set_style_mask_keeping_focus(
+    window: *mut AnyObject,
+    view: *mut AnyObject,
+    mask: usize,
+) {
+    unsafe {
+        if window.is_null() {
+            return;
+        }
+        let was_key: Bool = msg_send![window, isKeyWindow];
+        let was_main: Bool = msg_send![window, isMainWindow];
+        let _: () = msg_send![window, setStyleMask: mask];
+        if was_key == Bool::YES {
+            let _: () = msg_send![window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
+        }
+        if was_main == Bool::YES {
+            let _: () = msg_send![window, makeMainWindow];
+        }
+        restore_first_responder(window, view);
+    }
+}
+
+/// `miniaturize:` that also works for a borderless window (temporary Titled mask, restored by the
+/// deminiaturize reconcile). Must run on the main thread with the state lock released.
+unsafe fn miniaturize_window(state: &Arc<Mutex<MacWindowState>>, window: *mut AnyObject) {
+    unsafe {
+        let mask = (&*window.cast::<NSWindow>()).styleMask();
+        if !mask.contains(NSWindowStyleMask::Miniaturizable) || !mask.contains(NSWindowStyleMask::Titled) {
+            state.lock().pre_miniaturize_style_mask.get_or_insert(mask);
+            let temp = mask
+                | NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Miniaturizable
+                | NSWindowStyleMask::FullSizeContentView;
+            let _: () = msg_send![window, setStyleMask: temp];
+        }
+        let _: () = msg_send![window, miniaturize: ptr::null_mut::<AnyObject>()];
+    }
+}
+
+/// Run `f` with `window` temporarily Titled (+ FullSizeContentView so the content view does not
+/// move): AppKit's `zoom:` / `miniaturize:` are no-ops on a borderless window. Both mask changes
+/// keep the window key and the GPUI view (`view`) as first responder.
+unsafe fn with_titled_mask(window: *mut AnyObject, view: *mut AnyObject, f: impl FnOnce()) {
+    unsafe {
+        let mask = (&*window.cast::<NSWindow>()).styleMask();
+        if mask.contains(NSWindowStyleMask::Titled) || mask.contains(NSWindowStyleMask::FullScreen) {
+            f();
+            return;
+        }
+        let temp = mask
+            | NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::FullSizeContentView;
+        gpui_macos_set_style_mask_keeping_focus(window, view, temp.0);
+        f();
+        gpui_macos_set_style_mask_keeping_focus(window, view, mask.0);
+    }
 }
 
 /// Callback invoked on the AppKit main thread when a GPUI window's `close` method runs.
@@ -783,6 +915,10 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
             window_will_enter_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
         );
         decl.add_method(
+            sel!(windowDidFailToEnterFullScreen:),
+            window_did_fail_to_enter_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
+        );
+        decl.add_method(
             sel!(windowWillExitFullScreen:),
             window_will_exit_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
         );
@@ -793,6 +929,10 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
         decl.add_method(
             sel!(windowDidExitFullScreen:),
             window_did_exit_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
+        );
+        decl.add_method(
+            sel!(windowDidDeminiaturize:),
+            window_did_deminiaturize as extern "C" fn(_, Sel, *mut AnyObject),
         );
         decl.add_method(
             sel!(windowDidMove:),
@@ -968,21 +1108,28 @@ unsafe fn apply_simple_fullscreen_plan(
         match plan {
             SimpleFullscreenPlan::Exit(saved) => {
                 pop_simple_fullscreen_presentation_options();
-                let _: () = msg_send![native_window, setStyleMask: saved.style_mask];
+                gpui_macos_set_style_mask_keeping_focus(
+                    native_window,
+                    native_view,
+                    saved.style_mask.0,
+                );
                 let _: () = msg_send![native_window, setFrame: saved.frame, display: Bool::YES];
             }
             SimpleFullscreenPlan::Enter { screen_frame } => {
                 push_simple_fullscreen_presentation_options();
-                let _: () = msg_send![native_window, setStyleMask: NSWindowStyleMask::Borderless];
+                gpui_macos_set_style_mask_keeping_focus(
+                    native_window,
+                    native_view,
+                    NSWindowStyleMask::Borderless.0,
+                );
                 let _: () = msg_send![native_window, setFrame: screen_frame, display: Bool::YES];
             }
         }
 
-        // Changing the style mask makes AppKit resign the window's key status and
-        // first responder, so keyboard input stops reaching the editor. Re-make the
-        // window key and restore the GPUI view as first responder.
+        // Leaving/entering simple fullscreen always re-keys the window (AppKit may not think it was
+        // key mid-transition) and hands focus back to the GPUI view.
         let _: () = msg_send![native_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
-        let _: Bool = msg_send![native_window, makeFirstResponder: native_view];
+        restore_first_responder(native_window, native_view);
     }
 }
 
@@ -1040,6 +1187,8 @@ pub(crate) struct MacWindowState {
     restore_bounds: Bounds<Pixels>,
     is_exiting_fullscreen: bool,
     simple_fullscreen_state: Option<SimpleFullscreenState>,
+    pre_fullscreen_borderless_style_mask: Option<NSWindowStyleMask>,
+    pre_miniaturize_style_mask: Option<NSWindowStyleMask>,
     move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
     merge_all_windows_callback: Option<Box<dyn FnMut()>>,
     select_next_tab_callback: Option<Box<dyn FnMut()>>,
@@ -1558,6 +1707,8 @@ impl MacWindow {
                 restore_bounds: bounds,
                 is_exiting_fullscreen: false,
                 simple_fullscreen_state: None,
+                pre_fullscreen_borderless_style_mask: None,
+                pre_miniaturize_style_mask: None,
                 move_tab_to_new_window_callback: None,
                 merge_all_windows_callback: None,
                 select_next_tab_callback: None,
@@ -2367,32 +2518,62 @@ impl PlatformWindow for MacWindow {
     }
 
     fn minimize(&self) {
-        let window = self.0.lock().native_window;
-        unsafe {
-            let _: () = msg_send![window, miniaturize: ptr::null_mut::<AnyObject>()];
-        }
+        // Never hold the state lock across `setStyleMask:` / `miniaturize:`: both synchronously
+        // post resize / occlusion notifications that lock it on this thread. Run on the main-thread
+        // executor so a caller inside an input handler is not re-entered either.
+        let state = self.0.clone();
+        let (window, closed, foreground_executor) = {
+            let this = self.0.lock();
+            (this.native_window, this.closed.clone(), this.foreground_executor.clone())
+        };
+        foreground_executor
+            .spawn(async move {
+                if_window_not_closed(closed, || unsafe { miniaturize_window(&state, window) })
+            })
+            .detach();
     }
 
     fn zoom(&self) {
         let this = self.0.lock();
         let window = this.native_window;
+        let view = this.native_view.as_ptr();
         let closed = this.closed.clone();
         this.foreground_executor
             .spawn(async move {
                 if_window_not_closed(closed, || unsafe {
-                    let _: () = msg_send![window, zoom: ptr::null_mut::<AnyObject>()];
+                    with_titled_mask(window, view, || {
+                        let _: () = msg_send![window, zoom: ptr::null_mut::<AnyObject>()];
+                    });
                 })
             })
             .detach();
     }
 
     fn toggle_fullscreen(&self) {
-        let this = self.0.lock();
-        let window = this.native_window;
-        let closed = this.closed.clone();
-        this.foreground_executor
+        let state = self.0.clone();
+        let (window, closed, foreground_executor) = {
+            let this = self.0.lock();
+            (
+                this.native_window,
+                this.closed.clone(),
+                this.foreground_executor.clone(),
+            )
+        };
+        foreground_executor
             .spawn(async move {
                 if_window_not_closed(closed, || unsafe {
+                    let mask = (&*window.cast::<NSWindow>()).styleMask();
+                    if !mask.contains(NSWindowStyleMask::FullScreen)
+                        && !mask.contains(NSWindowStyleMask::Titled)
+                    {
+                        state.lock().pre_fullscreen_borderless_style_mask.get_or_insert(mask);
+                        let temp = mask
+                            | NSWindowStyleMask::Titled
+                            | NSWindowStyleMask::Closable
+                            | NSWindowStyleMask::Miniaturizable
+                            | NSWindowStyleMask::FullSizeContentView;
+                        let _: () = msg_send![window, setStyleMask: temp];
+                    }
                     let _: () = msg_send![window, toggleFullScreen: ptr::null_mut::<AnyObject>()];
                 })
             })
@@ -2596,11 +2777,13 @@ impl PlatformWindow for MacWindow {
     }
 
     fn titlebar_double_click(&self, is_resizable: bool, is_minimizable: bool) {
+        let state = self.0.clone();
         let this = self.0.lock();
         if this.simple_fullscreen_state.is_some() {
             return;
         }
         let window = this.native_window;
+        let view = this.native_view.as_ptr();
         let closed = this.closed.clone();
         this.foreground_executor
             .spawn(async move {
@@ -2629,12 +2812,15 @@ impl PlatformWindow for MacWindow {
                             }
                             "Minimize" => {
                                 if is_minimizable {
-                                    let _: () = msg_send![window, miniaturize: ptr::null_mut::<AnyObject>()];
+                                    // Borderless-aware miniaturize.
+                                    miniaturize_window(&state, window);
                                 }
                             }
                             "Maximize" => {
                                 if is_resizable {
-                                    let _: () = msg_send![window, zoom: ptr::null_mut::<AnyObject>()];
+                                    with_titled_mask(window, view, || {
+                                        let _: () = msg_send![window, zoom: ptr::null_mut::<AnyObject>()];
+                                    });
                                 }
                             }
                             "Fill" => {
@@ -2644,15 +2830,21 @@ impl PlatformWindow for MacWindow {
                                     let responds_to_zoom_fill: Bool =
                                         msg_send![window, respondsToSelector: sel!(_zoomFill:)];
                                     if responds_to_zoom_fill == Bool::YES {
-                                        let _: () = msg_send![window, _zoomFill: ptr::null_mut::<AnyObject>()];
+                                        with_titled_mask(window, view, || {
+                                            let _: () = msg_send![window, _zoomFill: ptr::null_mut::<AnyObject>()];
+                                        });
                                     } else {
+                                        with_titled_mask(window, view, || {
                                         let _: () = msg_send![window, zoom: ptr::null_mut::<AnyObject>()];
+                                    });
                                     }
                                 }
                             }
                             _ => {
                                 if is_resizable {
-                                    let _: () = msg_send![window, zoom: ptr::null_mut::<AnyObject>()];
+                                    with_titled_mask(window, view, || {
+                                        let _: () = msg_send![window, zoom: ptr::null_mut::<AnyObject>()];
+                                    });
                                 }
                             }
                         }
@@ -3546,16 +3738,61 @@ extern "C" fn window_did_fail_to_exit_fullscreen(this: &AnyObject, _: Sel, _: *m
     lock.restore_traffic_light();
 }
 
+extern "C" fn window_did_fail_to_enter_fullscreen(
+    this: &AnyObject,
+    _: Sel,
+    _: *mut AnyObject,
+) {
+    let window_state = unsafe { get_window_state(this) };
+    let mut lock = window_state.as_ref().lock();
+    let saved_mask = lock.pre_fullscreen_borderless_style_mask.take();
+    let native_window = lock.native_window;
+    let native_view = lock.native_view.as_ptr();
+    drop(lock);
+    // Reconcile even without a temporary mask: the window style may have been switched while the
+    // fullscreen transition was in flight.
+    unsafe { finish_temporary_style(native_window, native_view, saved_mask) };
+}
+
 extern "C" fn window_did_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     // SAFETY: This method is registered only on GPUI window classes, which initialize
     // WINDOW_STATE_IVAR with an Arc<Mutex<MacWindowState>> during window creation.
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.is_exiting_fullscreen = false;
+    let saved_mask = lock.pre_fullscreen_borderless_style_mask.take();
+    let native_window = lock.native_window;
+    let native_view = lock.native_view.as_ptr();
     // Moving the buttons during the transition captures their fullscreen frames.
     // Keep using the native windowed frames when restoring them on the next entry.
     lock.traffic_light_frames = lock.pre_fullscreen_traffic_light_frames.take();
-    lock.move_traffic_light();
+    drop(lock);
+    // Always reconcile: a rounded window has no temporary mask, but its titlebar chrome is reset by
+    // fullscreen entry, and a style switched mid-fullscreen has to be applied now (`Rounded ->
+    // Square` must drop the titled chrome, `Square -> Rounded` must restore it).
+    unsafe { finish_temporary_style(native_window, native_view, saved_mask) };
+    // `Square -> Rounded` leaves a titled window with native traffic lights at AppKit's unshifted
+    // position; a reconciled borderless square window has no titlebar to lay them out in.
+    let mut lock = window_state.as_ref().lock();
+    if lock
+        .native_window()
+        .styleMask()
+        .contains(NSWindowStyleMask::Titled)
+    {
+        lock.move_traffic_light();
+    }
+}
+
+extern "C" fn window_did_deminiaturize(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    let window_state = unsafe { get_window_state(this) };
+    let mut lock = window_state.as_ref().lock();
+    let saved_mask = lock.pre_miniaturize_style_mask.take();
+    let native_window = lock.native_window;
+    let native_view = lock.native_view.as_ptr();
+    drop(lock);
+    // Always reconcile (see `window_did_exit_fullscreen`); a rounded window keeps its mask but still
+    // needs the GPUI view back as first responder.
+    unsafe { finish_temporary_style(native_window, native_view, saved_mask) };
 }
 
 pub(crate) fn is_macos_version_at_least(version: NSOperatingSystemVersion) -> bool {

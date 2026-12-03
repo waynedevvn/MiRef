@@ -1,6 +1,6 @@
 // Final QA (feat/markup): (1) board-open flicker: a fresh viewer opens a board with notes and images and a screenshot
 // is taken back to back for the first seconds (frames saved to MIREF_QA_FRAMES, analysed by the configured flicker-analysis tool);
-// (2) Cmd/Ctrl+C on an image writes text/plain AND image/png in ONE clipboard item (clipboard.write spied, permissions granted).
+// (2) Cmd/Ctrl+C on an image writes image/png plus the private MiRef type in ONE clipboard item, never text/plain (clipboard.write spied, permissions granted).
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Page } from '@playwright/test';
@@ -81,7 +81,7 @@ test('board open does not blink: frames every ~50 ms for 4 s', async ({ page, br
   await ctx.close();
 });
 
-test('copy of an image writes text/plain and image/png in one clipboard item', async ({ page, context, browserName, editHost, baseURL }) => {
+test('copy of an image writes image/png and the private MiRef type, not text/plain', async ({ page, context, browserName, editHost, baseURL }) => {
   test.skip(browserName !== 'chromium', 'real clipboard permissions are Chromium-only');
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.addInitScript(() => {
@@ -106,5 +106,6 @@ test('copy of an image writes text/plain and image/png in one clipboard item', a
   await page.keyboard.press('Control+c');
   await expect.poll(() => page.evaluate(() => (window as unknown as { __clipWrites: string[][] }).__clipWrites.length), { timeout: 10000 }).toBeGreaterThan(0);
   const types = await page.evaluate(() => (window as unknown as { __clipWrites: string[][] }).__clipWrites[0]);
-  expect(types).toEqual(expect.arrayContaining(['text/plain', 'image/png']));
+  expect(types).toEqual(expect.arrayContaining(['image/png', 'web application/x-miref+json']));
+  expect(types).not.toContain('text/plain');
 });

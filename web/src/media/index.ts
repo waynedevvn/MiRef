@@ -14,6 +14,7 @@ import type {
 } from './types';
 import { createMediaWorkerPool } from './workerPool';
 import { isQuotaError } from '../platform/worker';
+import { MIREF_CLIPBOARD_TYPE } from '../app/clipboard';
 
 export * from './types';
 export * from './media.worker';
@@ -114,7 +115,7 @@ export function extractDropData(dt: DataTransfer | null | undefined): ExtractedT
   };
   const urls = parseUriList(safeGet('text/uri-list'));
   const htmlRaw = safeGet('text/html');
-  const textRaw = safeGet('text/plain');
+  const textRaw = safeGet(MIREF_CLIPBOARD_TYPE) || safeGet('application/x-miref+json') || safeGet('text/plain');
   return {
     files,
     urls,
@@ -126,6 +127,12 @@ export function extractDropData(dt: DataTransfer | null | undefined): ExtractedT
 /** MiRef's own rich clipboard text: the items payload wins over its preview image. */
 export function isMirefItemsText(text: string | null | undefined): boolean {
   return !!text && text.trimStart().startsWith('miref-items:v2:');
+}
+
+function readMirefClipboardText(item: ClipboardItem): Promise<string | null> {
+  const type = item.types.find((candidate) =>
+    candidate === MIREF_CLIPBOARD_TYPE || candidate === 'application/x-miref+json');
+  return type ? item.getType(type).then((blob) => blob.text()).catch(() => null) : Promise.resolve(null);
 }
 
 function hasTransferContent(dt: DataTransfer | null | undefined): boolean {
@@ -472,7 +479,9 @@ export function attachMediaIn(options: MediaInOptions): MediaInController {
         for (const item of items) {
           // Read the text flavour first: a MiRef copy is ONE item with the items payload and a preview PNG.
           let itemText: string | null = null;
-          if (item.types.includes('text/plain')) {
+          const privateText = await readMirefClipboardText(item);
+          if (privateText) itemText = privateText;
+          if (!itemText && item.types.includes('text/plain')) {
             const blob = await item.getType('text/plain');
             const v = await blob.text();
             if (v.length > 0) itemText = v;

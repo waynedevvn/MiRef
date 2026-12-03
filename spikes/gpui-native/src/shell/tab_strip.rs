@@ -165,58 +165,7 @@ pub(crate) struct State {
     pub(crate) drag_start: Option<[f32; 2]>,
 }
 
-/// PureRef `titleBarVisibility` modes (`#117`) for when the top tab strip and traffic lights reveal.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum TitleBarVisibility {
-    /// Always visible unless a hiding mode (focus, overlay, slideshow) is active.
-    #[default]
-    Always,
-    /// Hidden until the pointer hovers the top window edge, toolbars are pinned, or held by a menu/drag.
-    Hover,
-    /// Hidden while idle; reveals whenever the cursor moves in the window (or hovered/pinned/held).
-    CursorMove,
-    /// Always hidden.
-    Never,
-}
-
-impl TitleBarVisibility {
-    /// Parse the `titleBarVisibility` setting value, defaulting to [`Self::Always`].
-    pub(crate) fn from_setting(raw: Option<&str>) -> Self {
-        match raw {
-            Some("hover") => Self::Hover,
-            Some("cursorMove") => Self::CursorMove,
-            Some("always") => Self::Always,
-            Some("never") => Self::Never,
-            _ => Self::Hover,
-        }
-    }
-}
-
-/// Pure inputs to [`titlebar_shown`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct TitleBarInputs {
-    pub hides_chrome: bool,
-    pub canvas_first: bool,
-    pub pinned: bool,
-    pub edge_hovered: bool,
-    pub cursor_active: bool,
-    pub held: bool,
-}
-
-/// Whether the title bar (tab strip, top actions, native window buttons) should be revealed.
-pub(crate) const fn titlebar_shown(mode: TitleBarVisibility, i: TitleBarInputs) -> bool {
-    if i.hides_chrome {
-        return false;
-    }
-    match mode {
-        TitleBarVisibility::Always => true,
-        TitleBarVisibility::Hover => !i.canvas_first || i.pinned || i.edge_hovered || i.held,
-        TitleBarVisibility::CursorMove => {
-            !i.canvas_first || i.pinned || i.edge_hovered || i.cursor_active || i.held
-        }
-        TitleBarVisibility::Never => false,
-    }
-}
+pub(crate) use ref_core::modes::{TitleBarInputs, TitleBarVisibility, titlebar_shown};
 
 /// Interaction and surface policy for the titlebar tab strip (`#52, #121, #129, #131, #134`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1772,11 +1721,13 @@ mod tests {
         assert_eq!(TitleBarVisibility::from_setting(Some("hover")), TitleBarVisibility::Hover);
         assert_eq!(TitleBarVisibility::from_setting(Some("cursorMove")), TitleBarVisibility::CursorMove);
         assert_eq!(TitleBarVisibility::from_setting(Some("never")), TitleBarVisibility::Never);
-        assert_eq!(TitleBarVisibility::from_setting(None), TitleBarVisibility::Hover, "canvas-first default");
+        assert_eq!(TitleBarVisibility::default(), TitleBarVisibility::Hover, "canvas-first default");
 
-        // Always: visible at rest, suppressed only by hides_chrome (focus/overlay/slideshow).
-        assert!(titlebar_shown(TitleBarVisibility::Always, base));
-        assert!(!titlebar_shown(TitleBarVisibility::Always, TitleBarInputs { hides_chrome: true, ..base }));
+        // Always: visible while pinned, auto-hides when UI is unpinned, suppressed by hides_chrome.
+        assert!(titlebar_shown(TitleBarVisibility::Always, TitleBarInputs { pinned: true, ..base }));
+        assert!(!titlebar_shown(TitleBarVisibility::Always, base));
+        assert!(titlebar_shown(TitleBarVisibility::Always, TitleBarInputs { edge_hovered: true, ..base }));
+        assert!(!titlebar_shown(TitleBarVisibility::Always, TitleBarInputs { hides_chrome: true, pinned: true, ..base }));
 
         // Hover: hidden at rest and on plain cursor movement; reveals on top-edge hover, pin, or held.
         assert!(!titlebar_shown(TitleBarVisibility::Hover, base));

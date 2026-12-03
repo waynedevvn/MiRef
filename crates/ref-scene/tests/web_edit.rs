@@ -708,3 +708,68 @@ fn group_selection_zoom_draws_only_the_group_outline_and_handles() {
         assert_eq!(draw.geometry, Geometry::RoundRect(bounds, 2.));
     }
 }
+
+#[test]
+fn gizmo_handles_stay_solid_on_a_press_and_fade_only_during_a_transform_drag() {
+    use ref_canvas::protocol::Content;
+    use ref_core::tool::{Tool, place};
+    use ref_scene::board::SELECTION;
+
+    let mut core = Core::new(Box::new(MemStore::default()), 1);
+    core.set_capabilities(Capabilities::web_editor());
+    let mut item = place(Tool::Rectangle, [300., 250.], 1., 0).unwrap();
+    item.id = "a".into();
+    let board = ref_core::doc::Board::from_items("Fade", vec![item], 1).unwrap();
+    core.dispatch(Event::Open(board), &Default::default());
+    core.dispatch(Event::Viewport([0., 0., SIZE[0] as f64, SIZE[1] as f64]), &Default::default());
+    let handle_fills = |core: &Core| -> Vec<u32> {
+        let mut scene = SceneBuilder::new(SIZE, 2.);
+        let decoded = protocol::decode(&scene.view(core)).expect("valid view frame");
+        decoded
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Content(SELECTION, Content::Graphics(draws)) => Some(
+                    draws
+                        .iter()
+                        .filter(|d| matches!(d.geometry, protocol::Geometry::RoundRect(..)) && d.fill != 0)
+                        .map(|d| d.fill)
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+
+    let item = core.board().unwrap().get("a").unwrap().clone();
+    let centre = core.camera().to_screen([item.x + item.width / 2., item.y + item.height / 2.]);
+    let (down, up) = (ptr(centre), ptr(centre));
+    core.dispatch(Event::PointerDown(down.clone()), &core.ui_state(false, false));
+    core.dispatch(Event::PointerUp(up), &core.ui_state(false, false));
+    let solid = handle_fills(&core);
+    assert_eq!(solid.len(), 8, "a selected item draws its 8 solid handles");
+
+    // Holding the item arms a move but has not dragged yet: the handles stay solid.
+    core.dispatch(Event::PointerDown(down.clone()), &core.ui_state(false, false));
+    assert!(!core.transform_dragging(), "a plain press is not a transform drag");
+    assert_eq!(handle_fills(&core), solid, "no fade on a press without movement");
+    let moved = ptr([centre[0] + 20., centre[1]]);
+    core.dispatch(Event::PointerMove(moved.clone()), &core.ui_state(false, false));
+    assert!(core.transform_dragging());
+    assert_ne!(handle_fills(&core), solid, "a real move drag fades the handles");
+    core.dispatch(Event::PointerUp(moved), &core.ui_state(false, false));
+    assert!(!core.transform_dragging() && handle_fills(&core) == solid, "solid again after release");
+
+    // A resize handle drag fades them too, only once the pointer moves.
+    let item = core.board().unwrap().get("a").unwrap().clone();
+    let corner = core.camera().to_screen([item.x + item.width, item.y + item.height]);
+    core.dispatch(Event::PointerDown(ptr(corner)), &core.ui_state(false, false));
+    assert!(!core.transform_dragging(), "a press on a handle is not a drag yet");
+    assert_eq!(handle_fills(&core), solid);
+    let pulled = ptr([corner[0] + 30., corner[1] + 30.]);
+    core.dispatch(Event::PointerMove(pulled.clone()), &core.ui_state(false, false));
+    assert!(core.transform_dragging());
+    assert_ne!(handle_fills(&core), solid, "a real resize drag fades the handles");
+    core.dispatch(Event::PointerUp(pulled), &core.ui_state(false, false));
+    assert!(!core.transform_dragging());
+}

@@ -162,6 +162,9 @@ pub fn build(core: &Core) -> Option<Node> {
             false,
         ));
     }
+    if core.can_auto_hide_chrome() && caps.allows(Action::PinToolbars) {
+        right_children.push(icon_btn("topbar:pin", "pin.svg", &tr("Pin UI"), core.chrome_pinned(), false));
+    }
     if caps.allows(Action::Share) {
         right_children.push(Node::leaf("topbar:sep-share", Widget::Divider));
         let live = core.board_id.as_deref().is_some_and(|id| core.sync.sessions.contains_key(id));
@@ -376,6 +379,9 @@ fn build_compact(core: &Core, board: &crate::doc::Board) -> Node {
     if caps.allows(Action::OpenLibrary) {
         rows.push(item("topbar:boards", "boards-grid.svg", &tr("Your boards"), false));
     }
+    if core.can_auto_hide_chrome() && caps.allows(Action::PinToolbars) {
+        rows.push(item("topbar:pin", "pin.svg", &tr("Pin UI"), core.chrome_pinned()));
+    }
     let trigger = icon_btn("topbar:more:trigger", "more.svg", &tr("More"), false, false);
     right_children.push(Node::with(
         MORE_MENU,
@@ -443,6 +449,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         ("topbar:versions", Value::Click) => run(core, Action::VersionHistory),
         ("topbar:comments" | "topbar:comments:unread", Value::Click) => run(core, Action::BoardComments),
         ("topbar:layers", Value::Click) => run(core, Action::ToggleLayers),
+        ("topbar:pin", Value::Click) => run(core, Action::PinToolbars),
         ("topbar:share" | "topbar:share:live", Value::Click) => run(core, Action::Share),
         _ => Vec::new(),
     }
@@ -797,10 +804,10 @@ mod tests {
         assert_eq!(right, ["topbar:more"], "the right island is just the overflow menu");
         let more: Vec<String> = core.panel(Panel::TopBar).unwrap().find("topbar:more:list").unwrap()
             .children.iter().map(|row| row.id.clone()).collect();
-        for id in ["topbar:share", "topbar:boards", "topbar:layers"] {
+        for id in ["topbar:share", "topbar:boards", "topbar:layers", "topbar:pin"] {
             assert!(core.panel(Panel::TopBar).unwrap().find(id).is_some(), "More keeps {id} reachable");
         }
-        assert_eq!(more.len(), 7, "Share, comments, layers, versions, focus, overlay, boards: {more:?}");
+        assert_eq!(more.len(), 8, "Share, comments, layers, versions, focus, overlay, boards, pin: {more:?}");
 
         // More opens on a narrow desktop row exactly like it does on a phone.
         let state = core.ui_state(false, false);
@@ -1085,5 +1092,24 @@ mod tests {
         assert!(build(&core).unwrap().find("topbar:brand").is_some());
         core.set_capabilities(core.capabilities().with_canvas_first());
         assert!(build(&core).unwrap().find("topbar:brand").is_none());
+    }
+
+    #[test]
+    fn pin_button_sits_in_topbar_toggles_ui_pinned_and_skips_compact() {
+        let mut core = core_with_board();
+        let pin = build(&core).unwrap().find("topbar:pin").expect("topbar:pin present").widget.clone();
+        assert!(matches!(pin, Widget::IconButton { icon, selected: true, disabled: false, .. } if icon == "pin.svg"));
+
+        core.dispatch(Event::Ui(Panel::TopBar, "topbar:pin".into(), Value::Click), &Default::default());
+        assert!(!core.chrome_pinned());
+        let pin = build(&core).unwrap().find("topbar:pin").unwrap().widget.clone();
+        assert!(matches!(pin, Widget::IconButton { selected: false, .. }));
+
+        core.set_compact_layout(true);
+        assert!(build(&core).unwrap().find("topbar:pin").is_none(), "compact phone topbar stays unchanged");
+        assert!(core.panel(Panel::MainMenu).is_none_or(|m| m.find("menu:view:pin-toolbars").is_none()));
+        core.set_compact_layout(false);
+        core.set_hover_capable(false);
+        assert!(build(&core).unwrap().find("topbar:pin").is_none(), "hoverless touch hides topbar:pin");
     }
 }

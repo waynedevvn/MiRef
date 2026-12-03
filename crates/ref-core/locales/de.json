@@ -976,8 +976,8 @@
   "Remove items dragged out of a group": "Aus einer Gruppe gezogene Elemente entfernen",
   "Dropping a loose item onto a group's frame adds it to that group.": "Ein auf den Rahmen einer Gruppe gezogenes freies Element wird der Gruppe hinzugefügt.",
   "Dragging a member so its centre leaves the group's frame removes it from the group.": "Ein Mitglied, dessen Mitte den Rahmen der Gruppe verlässt, wird aus der Gruppe entfernt.",
-  "Pin toolbars": "Symbolleisten fixieren",
-  "Keep the toolbars visible instead of revealing them at the window edge.": "Symbolleisten dauerhaft anzeigen, statt sie am Fensterrand einzublenden.",
+  "Pin UI": "UI fixieren",
+  "Keep toolbars, title bar, and panels visible instead of auto-hiding.": "Symbolleisten, Titelleiste und Panels sichtbar halten, statt sie automatisch auszublenden.",
   "Zoom into group": "In Gruppe zoomen",
   "Show news from MiRef": "Neuigkeiten von MiRef anzeigen",
   "Show {name}": "{name} anzeigen",
@@ -1490,7 +1490,6 @@
   "Restore all defaults…": "Alle Standardwerte wiederherstellen…",
   "Restore defaults": "Standardwerte wiederherstellen",
   "Rewrites {count} images: {before} → {after}. Their world size stays the same; the old files stay in history until Clean up unused media.": "Schreibt {count} Bilder neu: {before} → {after}. Ihre Größe in der Szene bleibt gleich; die alten Dateien bleiben im Verlauf, bis du nicht verwendete Medien bereinigst.",
-  "Rounded window corners": "Abgerundete Fensterecken",
   "Save changes to this scene?": "Änderungen an dieser Szene speichern?",
   "Save every (minutes)": "Speichern alle (Minuten)",
   "Save periodically": "Periodisch speichern",
@@ -1545,7 +1544,6 @@
   "When and how scenes are saved.": "Wann und wie Szenen gespeichert werden.",
   "When closing an unsaved scene": "Beim Schließen einer ungespeicherten Szene",
   "Width (px)": "Breite (px)",
-  "Window border": "Fensterrahmen",
   "Window modes, chrome and gestures.": "Fenstermodi, Rahmen und Gesten.",
   "Window move threshold": "Schwelle für Fensterverschiebung",
   "Window opacity": "Fenster-Deckkraft",
@@ -1562,5 +1560,8 @@
   "Optimize: JPG quality": "Optimieren: JPG-Qualität",
   "Keep": "Beibehalten",
   "JPG": "JPG",
-  "PNG": "PNG"
+  "PNG": "PNG",
+  "Window style": "Fensterstil",
+  "Rounded": "Abgerundet",
+  "Square (PureRef)": "Eckig (PureRef)"
 }

@@ -2,7 +2,7 @@
   import { flushSync, onMount } from 'svelte';
   import type { App, ShellEffect } from '../api';
   import type { InputController } from '../input';
-  import type { UiNode, UiValue } from './types';
+  import { isPopoverWidget, type UiNode, type UiValue } from './types';
   import {
     parsePanelAnchors,
     setUiContext,
@@ -34,6 +34,13 @@
   /** Popovers centred on their trigger instead of left-aligned (the dock palettes). */
   const CENTERED_POPOVERS = DOCK_PALETTE_POPOVERS;
   const DOCK_SHARED_ROW_MIN_W = 1024;
+  const EDGE_TRIGGER = 14;
+  const EDGE_LEAVE_MS = 180;
+  const TOP_CHROME_ZONE = 88;
+  const BOTTOM_CHROME_ZONE = 88;
+  const BOTTOM_STACKED_ZONE = 140;
+  const LEFT_PANEL_ZONE = 306;
+  const RIGHT_PANEL_ZONE = 328;
   const MENU_MARGIN = 12;
   const POPOVER_MARGIN = 8;
   const POPOVER_GAP = 6;
@@ -53,6 +60,7 @@
     iconBase = './icons/',
     revision = 0,
     textEditing = false,
+    chromePinned,
   }: {
     app: App;
     /** Input controller (E12): routes `ui` and `uiKey` through its synchronous `afterInput` effect dispatcher. */
@@ -66,6 +74,8 @@
     revision?: number;
     /** Whether a board item's text is currently being edited in the text sink (hides phone chrome). */
     textEditing?: boolean;
+    /** Optional override for whether UI chrome stays pinned visible (tests/harnesses). */
+    chromePinned?: boolean;
   } = $props();
 
   let rootEl = $state<HTMLDivElement | null>(null);
@@ -91,6 +101,14 @@
       ? window.matchMedia('(pointer: coarse)').matches
       : false,
   );
+  let anyHover = $state(
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? (() => {
+          const mq = window.matchMedia('(any-hover: hover)');
+          return mq.media === 'not all' ? true : mq.matches;
+        })()
+      : true,
+  );
   let localRev = $state(0);
   let hintedNames: string[] | null = null;
   const cachedRaw = new Map<string, string>();
@@ -99,6 +117,7 @@
   let inputOverride = $state<UiInputBridge | null | undefined>(undefined);
   let anchorsOverride = $state<PanelAnchors | null | undefined>(undefined);
   let textEditingOverride = $state<boolean | undefined>(undefined);
+  let chromePinnedOverride = $state<boolean | undefined>(undefined);
 
   let selectionSize = $state<[number, number]>([420, 40]);
   let contextMenuSize = $state<[number, number]>([242, 260]);
@@ -111,7 +130,25 @@
     activeLeft: null,
   });
 
+  type EdgeName = 'top' | 'bottom' | 'left' | 'right';
+  let edgeTop = $state(false);
+  let edgeBottom = $state(false);
+  let edgeLeft = $state(false);
+  let edgeRight = $state(false);
+  let leftPanelHold = $state(false);
+  let rightPanelHold = $state(false);
+  let edgeHideGen = 0;
+  let edgeHideTimer: number | null = null;
+  let edgeWant: [boolean, boolean, boolean, boolean] = [false, false, false, false];
+  let focusEdge = $state<EdgeName | null>(null);
+  let listEdge = $state<EdgeName | null>(null);
+  // A click leaves focus on its control (Chromium focuses buttons); that must not hold chrome open, or closing a
+  // select/popover with Escape keeps a mouse-opened edge revealed. Keyboard and `focusUi` focus still hold it, and
+  // so does a clicked text field or slider, which the user keeps using after the pointer leaves the edge.
+  let focusViaPointer = false;
+
   const isTouch = $derived(touch ?? coarsePointer);
+  const hoverCapable = $derived(!isTouch || anyHover);
   // Same rule as miref-web `compact_layout`, which switches the core to its compact phone panels.
   const isPhone = $derived(
     layoutWidth < PHONE_MAX_WIDTH ||
@@ -139,15 +176,53 @@
     textEditingOverride = editing;
   }
 
+  export function setChromePinned(pinned: boolean | undefined): void {
+    chromePinnedOverride = pinned;
+  }
+
+  function slotEdgeFor(el: Element | null): EdgeName | null {
+    if (!el) return null;
+    if (el.closest('.miref-slot-topbar-left, .miref-slot-topbar-right, .miref-slot-topbar-following')) return 'top';
+    if (el.closest('.miref-slot-layers')) return 'left';
+    if (el.closest('.miref-slot-properties')) return 'right';
+    if (el.closest('.miref-slot-dock, .miref-slot-pages, .miref-slot-bottom-right, .miref-slot-player')) return 'bottom';
+    return null;
+  }
+
+  function edgeForFocusId(id: string): EdgeName | null {
+    if (id.startsWith('topbar:')) return 'top';
+    if (id.startsWith('layers:')) return 'left';
+    if (id.startsWith('properties:') || id.startsWith('comments:')) return 'right';
+    if (
+      id.startsWith('dock:') ||
+      id.startsWith('pages:') ||
+      id.startsWith('camera:') ||
+      id.startsWith('player:') ||
+      id.startsWith('minimap:')
+    ) {
+      return 'bottom';
+    }
+    return null;
+  }
+
   /** Apply a `focusUi` effect (`id` or `null` to return focus to the canvas), flushing pending panel DOM first. */
   export function focusUi(id: string | null): boolean {
     if (!rootEl) return false;
     if (id !== null) {
+      const targetEdge = edgeForFocusId(id);
+      // `focusUi` is an app-driven reveal, not a click: its focus holds the owning edge like keyboard focus does.
+      focusViaPointer = false;
       flushSync(() => {
+        if (targetEdge) focusEdge = targetEdge;
         localRev += 1;
       });
     }
-    return focusUiNode(rootEl, id);
+    const ok = focusUiNode(rootEl, id);
+    if (!ok || id === null) {
+      const active = rootEl.ownerDocument.activeElement;
+      focusEdge = active instanceof Element && rootEl.contains(active) ? slotEdgeFor(active) : null;
+    }
+    return ok;
   }
 
   /** Run `focusUi` effects inside a drained batch against the mounted panel tree. */
@@ -453,8 +528,10 @@
       repositionPopovers();
     };
     const mq = typeof window.matchMedia === 'function' ? window.matchMedia('(pointer: coarse)') : null;
+    const mqHover = typeof window.matchMedia === 'function' ? window.matchMedia('(any-hover: hover)') : null;
     const updateCoarse = () => {
       coarsePointer = mq ? mq.matches : false;
+      anyHover = mqHover && mqHover.media !== 'not all' ? mqHover.matches : true;
     };
     updateViewport();
     updateCoarse();
@@ -469,11 +546,123 @@
       const top = phoneOverlay;
       if (top) closePhoneOverlay(top);
     };
+    const scheduleEdgeLeave = () => {
+      edgeHideGen += 1;
+      const generation = edgeHideGen;
+      if (edgeHideTimer !== null) window.clearTimeout(edgeHideTimer);
+      edgeHideTimer = window.setTimeout(() => {
+        edgeHideTimer = null;
+        if (edgeHideGen === generation) {
+          edgeTop = edgeWant[0];
+          edgeBottom = edgeWant[1];
+          edgeLeft = edgeWant[2];
+          edgeRight = edgeWant[3];
+        }
+      }, EDGE_LEAVE_MS);
+    };
+    const onPointerMove = (e: PointerEvent) => {
+      if (isPhone || !hoverCapable || e.pointerType === 'touch') return;
+      const x = e.clientX - vvOffsetLeft;
+      const y = e.clientY - vvOffsetTop;
+      const w = viewportWidth;
+      const h = viewportHeight;
+      if (w <= 0 || h <= 0) return;
+      const target = e.target instanceof Element ? e.target : null;
+      const pinned = effectiveChromePinned;
+      const topZone = (edgeTop || pinned ? TOP_CHROME_ZONE : EDGE_TRIGGER) + safeInsets.top;
+      const bottomZone = (edgeBottom || pinned ? (dockStacked ? BOTTOM_STACKED_ZONE : BOTTOM_CHROME_ZONE) : EDGE_TRIGGER) + safeInsets.bottom;
+      const leftZone = layers ? (edgeLeft || pinned ? LEFT_PANEL_ZONE : EDGE_TRIGGER) + safeInsets.left : 0;
+      const rightZone = properties ? (edgeRight || pinned ? RIGHT_PANEL_ZONE : EDGE_TRIGGER) + safeInsets.right : 0;
+      let top = y <= topZone || Boolean(target?.closest('.miref-slot-topbar-left, .miref-slot-topbar-right, .miref-slot-topbar-following'));
+      let bottom = y >= h - bottomZone || Boolean(target?.closest('.miref-slot-dock, .miref-slot-pages, .miref-slot-bottom-right, .miref-slot-player'));
+      let left = leftZone > 0 && (x <= leftZone || Boolean(target?.closest('.miref-slot-layers')));
+      let right = rightZone > 0 && (x >= w - rightZone || Boolean(target?.closest('.miref-slot-properties')));
+      if ((e.buttons & 0b11111) !== 0 && !target?.closest('.miref-panels')) {
+        top &&= edgeTop;
+        bottom &&= edgeBottom;
+        left &&= edgeLeft;
+        right &&= edgeRight;
+      }
+      if (leftPanelHold && left) leftPanelHold = false;
+      if (rightPanelHold && right) rightPanelHold = false;
+      edgeWant = [top, bottom, left, right];
+      if (top || bottom || left || right) {
+        edgeHideGen += 1;
+        if (edgeHideTimer !== null) {
+          window.clearTimeout(edgeHideTimer);
+          edgeHideTimer = null;
+        }
+        edgeTop ||= top;
+        edgeBottom ||= bottom;
+        edgeLeft ||= left;
+        edgeRight ||= right;
+      }
+      if ((edgeTop && !top) || (edgeBottom && !bottom) || (edgeLeft && !left) || (edgeRight && !right)) {
+        scheduleEdgeLeave();
+      }
+    };
+    const onPointerDownCapture = (e: PointerEvent) => {
+      focusViaPointer = true;
+      if (isPhone || !hoverCapable || e.pointerType !== 'touch' || effectiveChromePinned) return;
+      const target = e.target instanceof Element ? e.target : null;
+      if (target?.closest('.miref-panels')) return;
+      const x = e.clientX - vvOffsetLeft;
+      const y = e.clientY - vvOffsetTop;
+      const w = viewportWidth;
+      const h = viewportHeight;
+      if (w <= 0 || h <= 0) return;
+      const top = y <= EDGE_TRIGGER + safeInsets.top;
+      const bottom = y >= h - EDGE_TRIGGER - safeInsets.bottom;
+      const left = layers !== null && x <= EDGE_TRIGGER + safeInsets.left;
+      const right = properties !== null && x >= w - EDGE_TRIGGER - safeInsets.right;
+      if (top || bottom || left || right) {
+        edgeTop ||= top;
+        edgeBottom ||= bottom;
+        edgeLeft ||= left;
+        edgeRight ||= right;
+      } else {
+        edgeTop = false;
+        edgeBottom = false;
+        edgeLeft = false;
+        edgeRight = false;
+      }
+    };
+    const onPointerLeave = () => {
+      if (isPhone || !hoverCapable) return;
+      edgeWant = [false, false, false, false];
+      if (edgeTop || edgeBottom || edgeLeft || edgeRight) scheduleEdgeLeave();
+    };
+    const updateFocusEdge = () => {
+      const active = rootEl?.ownerDocument.activeElement;
+      if (!(active instanceof Element) || !rootEl?.contains(active)) {
+        focusEdge = null;
+        return;
+      }
+      const inUse = !focusViaPointer || active.matches('textarea, input, [contenteditable="true"]');
+      focusEdge = inUse ? slotEdgeFor(active) : null;
+    };
+    const updateListEdge = () => {
+      const openList = rootEl?.querySelector('.miref-select-list, .miref-stepper-list') ?? null;
+      listEdge = slotEdgeFor(openList);
+    };
+    const onFocusOut = () => queueMicrotask(updateFocusEdge);
+    const onKeyDownCapture = () => {
+      focusViaPointer = false;
+    };
     window.addEventListener('popstate', onPopState);
     window.addEventListener('resize', updateViewport);
+    window.addEventListener('pointermove', onPointerMove, true);
+    window.addEventListener('pointerdown', onPointerDownCapture, true);
+    rootEl?.ownerDocument.addEventListener('mouseleave', onPointerLeave);
+    rootEl?.addEventListener('focusin', updateFocusEdge);
+    rootEl?.addEventListener('focusout', onFocusOut);
+    window.addEventListener('keydown', onKeyDownCapture, true);
     window.visualViewport?.addEventListener('resize', updateViewport);
     window.visualViewport?.addEventListener('scroll', updateViewport);
     mq?.addEventListener?.('change', updateCoarse);
+    if (mqHover && mqHover.media !== 'not all') {
+      mqHover.addEventListener?.('change', updateCoarse);
+    }
 
     let mo: MutationObserver | null = null;
     const onScrollCapture = (event: Event) => {
@@ -487,17 +676,26 @@
         mo = new MutationObserver(() => {
           measureSafeInsets();
           repositionPopovers();
+          updateListEdge();
         });
         mo.observe(rootEl, { childList: true, subtree: true });
       }
     }
 
     return () => {
+      if (edgeHideTimer !== null) window.clearTimeout(edgeHideTimer);
       window.removeEventListener('popstate', onPopState);
       window.removeEventListener('resize', updateViewport);
+      window.removeEventListener('pointermove', onPointerMove, true);
+      window.removeEventListener('pointerdown', onPointerDownCapture, true);
+      rootEl?.ownerDocument.removeEventListener('mouseleave', onPointerLeave);
+      rootEl?.removeEventListener('focusin', updateFocusEdge);
+      rootEl?.removeEventListener('focusout', onFocusOut);
+      window.removeEventListener('keydown', onKeyDownCapture, true);
       window.visualViewport?.removeEventListener('resize', updateViewport);
       window.visualViewport?.removeEventListener('scroll', updateViewport);
       mq?.removeEventListener?.('change', updateCoarse);
+      mqHover?.removeEventListener?.('change', updateCoarse);
       rootEl?.removeEventListener('scroll', onScrollCapture, true);
       mo?.disconnect();
     };
@@ -570,6 +768,85 @@
       document.querySelector('[data-panel="palette"] .miref-btn.is-selected')?.scrollIntoView({ block: 'nearest' });
     });
   });
+
+  function hasOpenPopover(node: UiNode | null): boolean {
+    if (!node) return false;
+    if (isPopoverWidget(node.widget)) {
+      if (node.widget.open) return true;
+      if (hasOpenPopover(node.widget.trigger)) return true;
+    }
+    return node.children.some((c) => hasOpenPopover(c));
+  }
+
+  let lastHoverSent: boolean | null = null;
+  $effect(() => {
+    const next = hoverCapable;
+    if (lastHoverSent !== next) {
+      lastHoverSent = next;
+      app.setHoverCapable?.(next);
+      localRev += 1;
+    }
+  });
+
+  const effectiveChromePinned = $derived.by(() => {
+    void revision;
+    void localRev;
+    if (isPhone || !hoverCapable) return true;
+    return chromePinnedOverride ?? chromePinned ?? app.chromePinned?.() ?? true;
+  });
+
+  let prevEffectivePinned = true;
+  let prevHasLayers = false;
+  let prevHasProperties = false;
+  $effect(() => {
+    const pinnedNow = effectiveChromePinned;
+    const layersNow = Boolean(layers && !isPhone);
+    const propsNow = Boolean(properties && !isPhone);
+    if (pinnedNow || (prevEffectivePinned && !pinnedNow)) {
+      leftPanelHold = false;
+      rightPanelHold = false;
+    } else {
+      if (!prevHasLayers && layersNow) leftPanelHold = true;
+      else if (!layersNow) leftPanelHold = false;
+      if (!prevHasProperties && propsNow) rightPanelHold = true;
+      else if (!propsNow) rightPanelHold = false;
+    }
+    prevEffectivePinned = pinnedNow;
+    prevHasLayers = layersNow;
+    prevHasProperties = propsNow;
+  });
+
+  const hasMenu = $derived(Boolean(mainMenu || contextMenu));
+  const topRevealed = $derived(
+    effectiveChromePinned || edgeTop || hasMenu || focusEdge === 'top' || listEdge === 'top' || hasOpenPopover(topBar),
+  );
+  const bottomRevealed = $derived(
+    effectiveChromePinned ||
+      edgeBottom ||
+      hasMenu ||
+      focusEdge === 'bottom' ||
+      listEdge === 'bottom' ||
+      hasOpenPopover(dock) ||
+      hasOpenPopover(pages),
+  );
+  const leftRevealed = $derived(
+    effectiveChromePinned ||
+      edgeLeft ||
+      leftPanelHold ||
+      hasMenu ||
+      focusEdge === 'left' ||
+      listEdge === 'left' ||
+      hasOpenPopover(layers),
+  );
+  const rightRevealed = $derived(
+    effectiveChromePinned ||
+      edgeRight ||
+      rightPanelHold ||
+      hasMenu ||
+      focusEdge === 'right' ||
+      listEdge === 'right' ||
+      hasOpenPopover(properties),
+  );
 
   const dockStacked = $derived(!isPhone && dock !== null && (viewportWidth < DOCK_SHARED_ROW_MIN_W || isTouch));
 
@@ -911,6 +1188,11 @@
   data-dock-stacked={dockStacked ? 'true' : 'false'}
   data-has-properties={properties && !isPhone ? 'true' : 'false'}
   data-has-layers={layers && !isPhone ? 'true' : 'false'}
+  data-chrome-pinned={effectiveChromePinned ? 'true' : 'false'}
+  data-edge-top={topRevealed ? 'true' : 'false'}
+  data-edge-bottom={bottomRevealed ? 'true' : 'false'}
+  data-edge-left={leftRevealed ? 'true' : 'false'}
+  data-edge-right={rightRevealed ? 'true' : 'false'}
   style:--vv-top={`${vvOffsetTop}px`}
   style:--vv-left={`${vvOffsetLeft}px`}
   style:--vv-w={hasVisualViewport ? `${viewportWidth}px` : undefined}

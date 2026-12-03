@@ -91,6 +91,21 @@ test('selection toolbar groups two images and dragging a group side handle deliv
   await expect(bar('sel:ungroup'), 'the two images form one group').toBeVisible();
   await expect(bar('sel:group')).toHaveCount(0);
 
+  // The group frame is its PAD-padded background (a world constant), so its side handles can sit
+  // outside the fitted view when the fixture's members are fit almost edge to edge. Zoom out until
+  // the whole drawn box is reachable; then its right edge really is the group's side handle.
+  const view = page.viewportSize()!;
+  for (let step = 0; step < 12; step++) {
+    const b = (await settled(page, () => selectionBox(page), 'group box in view'))!;
+    if (b.x >= 0 && b.y >= 0 && b.x + b.w <= view.width && b.y + b.h <= view.height) break;
+    await page.getByRole('button', { name: 'Zoom out' }).click();
+  }
+  // Resting frames at the zoomed camera: the delivered scale is measured against these.
+  const rested = await settled(
+    page,
+    async () => ({ a: await drawnImage(page, hashA), b: await drawnImage(page, hashB) }),
+    'both images at rest at the zoomed camera',
+  );
   const box = (await settled(page, () => selectionBox(page), 'group box at rest'))!;
   const from = { x: box.x + box.w, y: box.y + box.h / 2 };
   await page.mouse.move(from.x, from.y);
@@ -104,10 +119,10 @@ test('selection toolbar groups two images and dragging a group side handle deliv
     async () => ({ a: await drawnImage(page, hashA), b: await drawnImage(page, hashB) }),
     'scaled group rendered frame settles',
   );
-  const scaleA = after.a.w / a0.w;
-  const scaleB = after.b.w / b0.w;
+  const scaleA = after.a.w / rested.a.w;
+  const scaleB = after.b.w / rested.b.w;
   expect(scaleA).toBeGreaterThan(1.1);
   expect(Math.abs(scaleA - scaleB)).toBeLessThan(0.02);
-  expect(after.a.w / after.a.h).toBeCloseTo(a0.w / a0.h, 2);
-  expect(after.b.w / after.b.h).toBeCloseTo(b0.w / b0.h, 2);
+  expect(after.a.w / after.a.h).toBeCloseTo(rested.a.w / rested.a.h, 2);
+  expect(after.b.w / after.b.h).toBeCloseTo(rested.b.w / rested.b.h, 2);
 });

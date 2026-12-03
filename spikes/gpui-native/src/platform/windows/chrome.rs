@@ -18,7 +18,11 @@ fn caption_glyph(path: &'static str, group: &'static str, hover_ink: u32) -> Svg
 
 /// Render the top-right Windows 11 caption buttons, or `None` when window chrome is hidden
 /// (overlay mode, focus mode, slideshow).
-pub fn render_window_controls(window: &Window, hidden: bool) -> Option<AnyElement> {
+pub fn render_window_controls(
+    window: &Window,
+    hidden: bool,
+    _explicit_locked: bool,
+) -> Option<AnyElement> {
     if hidden {
         return None;
     }

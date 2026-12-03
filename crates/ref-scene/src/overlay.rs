@@ -650,7 +650,7 @@ fn push_window_state(parts: &mut Vec<Part>, core: &Core, viewport: Option<[f32; 
         "off" => return,
         "bottomLeft" => ([inset, vh - inset], LabelAnchor::BottomLeft),
         "topLeft" => ([inset, inset], LabelAnchor::TopLeft),
-        "topRight" => ([vw - inset - width, inset], LabelAnchor::TopLeft),
+        "topRight" => ([vw - inset - width - core.win_caption_clear_w(), inset], LabelAnchor::TopLeft),
         _ => ([vw - inset, vh - inset], LabelAnchor::BottomRight),
     };
     parts.push(Part::Label {
@@ -811,5 +811,49 @@ fn css_color(rgba: u32) -> String {
     } else {
         let alpha = (a as f64 / 255.0 * 1000.0).round() / 1000.0;
         format!("rgba({r}, {g}, {b}, {alpha})")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ref_core::{Event, Platform, Store, action::Action, settings::Value};
+
+    #[derive(Default)]
+    struct EmptyStore;
+    impl Store for EmptyStore {
+        fn read(&self, _: &str) -> Option<Vec<u8>> { None }
+        fn write(&self, _: &str, _: &[u8]) -> std::io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn scene_status_top_right_clears_windows_caption_buttons() {
+        let mut core = Core::new(Box::new(EmptyStore), 1);
+        core.set_capabilities(ref_core::Capabilities::all());
+        let board = ref_core::doc::Board::from_items("Test", Vec::new(), 1).expect("board");
+        let _ = core.dispatch(Event::Open(board), &Default::default());
+        let _ = core.dispatch(Event::Viewport([0., 0., 1280., 800.]), &Default::default());
+        let _ = core.dispatch(
+            Event::Set("sceneStatusIcon".into(), Value::Text("topRight".into())),
+            &Default::default(),
+        );
+        let _ = core.dispatch(Event::Run(Action::AlwaysOnTop), &Default::default());
+
+        let status_x = |c: &Core| {
+            overlay_with(c, Some([1280., 800.]), None, false)
+                .parts
+                .into_iter()
+                .find_map(|p| match p {
+                    Part::Label { key, at, .. } if key == "scene-status" => Some(at[0]),
+                    _ => None,
+                })
+                .expect("scene-status label")
+        };
+
+        core.set_platform(Platform::Mac);
+        let mac_x = status_x(&core);
+        core.set_platform(Platform::Windows);
+        let win_x = status_x(&core);
+        assert_eq!(mac_x - win_x, theme::win_caption_clear_w(Platform::Windows));
     }
 }

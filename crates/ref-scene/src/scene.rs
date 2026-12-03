@@ -453,7 +453,7 @@ impl SceneBuilder {
         let gizmo_on = setting_bool(core, "gizmoEnabled", true);
         let base = core.handle_metrics();
         let metrics = HandleMetrics { drawn_size: base.drawn_size * gizmo_scale(core), ..base };
-        let faded = setting_bool(core, "gizmoFadeInactive", true) && core.gesture_active();
+        let faded = setting_bool(core, "gizmoFadeInactive", true) && core.transform_dragging();
         let (handle_fill, handle_edge) = if faded { (fade(handle_fill), fade(accent)) } else { (handle_fill, accent) };
         // `imageBorders` (#142): a thin frame around every image or only the selected ones.
         let border = theme::resolve_color_with(theme::MUTED, style.light_ui, &accent_pal);
@@ -475,7 +475,15 @@ impl SceneBuilder {
                         .iter()
                         .filter_map(|id| board.get(id))
                         .filter(|item| core.modes().shows(item))
-                        .map(|item| resolve_item(core, item, cam.zoom))
+                        .map(|item| {
+                            // A member of a locked group is one unit: no handles, rotate zones or inline
+                            // param handle until the group is entered (`gesture::locked_scope`).
+                            let mut resolved = resolve_item(core, item, cam.zoom);
+                            if core.item_group_locked(item) {
+                                resolved.to_mut().locked = true;
+                            }
+                            resolved
+                        })
                         .collect()
                 })
                 .unwrap_or_default()
@@ -1258,13 +1266,19 @@ mod tests {
         let entry = &canvas.nodes[&board::GROUP_FILL];
         assert!(entry.node.visible);
         assert_eq!(entry.node.z, 3f64.next_down());
-        assert_eq!((entry.node.transform.0[4], entry.node.transform.0[5]), (36., 36.));
+        let pad = ref_core::group_fill::PAD;
+        assert_eq!((entry.node.transform.0[4], entry.node.transform.0[5]), (100. - pad, 100. - pad));
         let Content::Graphics(draws) = &entry.content else { panic!("expected graphics") };
+        let radius = ref_core::group_fill::GROUP_RADIUS;
         assert!(matches!(draws.as_slice(),
-            [d] if d.fill == 0x3366_99ff && d.geometry == Geometry::RoundRect([0., 0., 428., 208.], 42.)));
+            [d] if d.fill == 0x3366_99ff
+                && d.geometry == Geometry::RoundRect(
+                    [0., 0., (300. + 2. * pad) as f32, (80. + 2. * pad) as f32],
+                    radius as f32,
+                )));
         // The sheet covers the padding.
         let [x0, y0, ..] = builder.work(&core).unwrap();
-        assert_eq!((x0, y0), (36., 36.));
+        assert_eq!((x0, y0), (100. - pad, 100. - pad));
         // Without a fill the slot is hidden by the next view frame.
         open(&mut core, None);
         canvas.apply(decode(&builder.view(&core)).unwrap()).unwrap();

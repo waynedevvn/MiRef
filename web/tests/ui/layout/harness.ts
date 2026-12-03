@@ -12,6 +12,7 @@ interface MountConfig {
   effects?: ShellEffect[][];
   touch?: boolean;
   textEditing?: boolean;
+  chromePinned?: boolean;
   useInput?: boolean;
   useOnEffects?: boolean;
   uiKeyHandled?: boolean;
@@ -22,6 +23,7 @@ interface MountedHost {
   setInput(controller: Pick<InputController, 'ui' | 'uiKey'> | null): void;
   setAnchors(next: PanelAnchors | null): void;
   setTextEditing(editing: boolean): void;
+  setChromePinned(pinned: boolean | undefined): void;
   focusUi(id: string | null): boolean;
   applyEffects(effects: ShellEffect[]): void;
 }
@@ -167,6 +169,7 @@ const api = {
       app,
       touch: cfg.touch,
       textEditing: cfg.textEditing ?? false,
+      chromePinned: cfg.chromePinned,
     };
     if (useInput && input) {
       hostProps.input = input;
@@ -192,8 +195,14 @@ const api = {
   setTextEditing(editing: boolean) {
     mounted?.setTextEditing(editing);
   },
+  setChromePinned(pinned?: boolean) {
+    mounted?.setChromePinned(pinned);
+  },
   pushEffects(batch: ShellEffect[]) {
     mock?.pushEffects(batch);
+  },
+  applyEffects(batch: ShellEffect[]) {
+    mounted?.applyEffects(batch);
   },
   emitEffectsOnNextUi(batch: ShellEffect[]) {
     nextUiEffects = batch.slice();

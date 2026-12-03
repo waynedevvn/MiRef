@@ -17,7 +17,9 @@ interface LayoutHarness {
   mount(cfg: Record<string, unknown>): void;
   setAnchors(next: Record<string, unknown> | null): void;
   setTextEditing(editing: boolean): void;
+  setChromePinned(pinned?: boolean): void;
   pushEffects(batch: unknown[]): void;
+  applyEffects(batch: unknown[]): void;
   emitEffectsOnNextUi(batch: unknown[]): void;
   emitEffectsOnNextUiKey(batch: unknown[]): void;
   getRecords(): Array<{ method: string; args: unknown[] }>;
@@ -411,6 +413,105 @@ describe('E11 PanelHost anchors, synchronous effects, uiKey, focusUi & keepTextF
     await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))); // next frame
     expect(await countChrome()).toEqual({ topBar: 1, pages: 1, camera: 1, selection: 0, dock: 1 });
 
+    await page.setViewportSize({ width: 1280, height: 800 });
+  });
+
+  it('pins chrome by default, auto-hides on edge hover/drag/focus/select/minimap when unpinned, and keeps phone pinned', async () => {
+    const propsWithSelect = loadFixture('editor-properties') as { children: unknown[] };
+    propsWithSelect.children.push({
+      id: 'properties:mode',
+      widget: {
+        type: 'select',
+        label: 'Mode',
+        value: 'a',
+        options: [
+          { value: 'a', label: 'Alpha', icon: null },
+          { value: 'b', label: 'Beta', icon: null },
+        ],
+      },
+      children: [],
+    });
+    const panels = {
+      topBar: loadFixture('editor-topBar'),
+      dock: loadFixture('editor-dock'),
+      layers: loadFixture('editor-layers'),
+      properties: propsWithSelect,
+      minimap: loadFixture('minimap'),
+      camera: loadFixture('editor-camera'),
+    };
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.evaluate((p) => {
+      const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+      api.mount({ panels: p, touch: false, chromePinned: true });
+    }, panels);
+
+    const hostAttr = (name: string) => page.locator('.miref-panels').getAttribute(name);
+    const slotStyle = (sel: string, prop: 'visibility' | 'pointerEvents' | 'marginRight' | 'transitionDuration') =>
+      page.locator(sel).evaluate((el, p) => getComputedStyle(el)[p], prop);
+
+    await expect.poll(() => hostAttr('data-chrome-pinned')).toBe('true');
+    await expect.poll(() => slotStyle('.miref-panel-minimap', 'marginRight')).toBe('314px');
+
+    // Unpin: slots hide, pointer-events disable, and minimap reclaims its right margin.
+    await page.evaluate(() => {
+      (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest.setChromePinned(false);
+    });
+    await expect.poll(() => hostAttr('data-chrome-pinned')).toBe('false');
+    await expect.poll(() => hostAttr('data-edge-top')).toBe('false');
+    await expect.poll(() => hostAttr('data-edge-right')).toBe('false');
+    await expect.poll(() => slotStyle('.miref-slot-topbar-right', 'visibility')).toBe('hidden');
+    await expect.poll(() => slotStyle('.miref-slot-topbar-right', 'pointerEvents')).toBe('none');
+    await expect.poll(() => slotStyle('.miref-panel-minimap', 'marginRight')).toBe('0px');
+
+    // Reduced motion overrides the hidden-state transition delay cleanly.
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await expect.poll(() => slotStyle('.miref-slot-topbar-right', 'transitionDuration')).toBe('0s');
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+
+    // Canvas drag near edge (buttons pressed outside panels) does not pop chrome open.
+    await page.evaluate(() => {
+      window.dispatchEvent(new PointerEvent('pointermove', { clientX: 600, clientY: 4, buttons: 1, pointerType: 'mouse' }));
+    });
+    expect(await hostAttr('data-edge-top')).toBe('false');
+
+    // Edge hover reveals top bar; leaving hides it after EDGE_LEAVE_MS.
+    await page.mouse.move(600, 4);
+    await expect.poll(() => hostAttr('data-edge-top')).toBe('true');
+    await expect.poll(() => slotStyle('.miref-slot-topbar-right', 'visibility')).toBe('visible');
+    await page.mouse.move(640, 400);
+    await expect.poll(() => hostAttr('data-edge-top')).toBe('false');
+
+    // Open Select list holds properties edge open even after pointer moves to center.
+    await page.mouse.move(1276, 300);
+    await expect.poll(() => hostAttr('data-edge-right')).toBe('true');
+    await page.locator('.miref-slot-properties .miref-select-trigger').first().click();
+    await page.mouse.move(640, 400);
+    await expect.poll(() => page.locator('.miref-slot-properties .miref-select-list').count()).toBe(1);
+    await expect.poll(() => hostAttr('data-edge-right')).toBe('true');
+    await page.keyboard.press('Escape');
+    await expect.poll(() => hostAttr('data-edge-right')).toBe('false');
+
+    // Effect::focusUi reveals the owning edge before focusing.
+    await page.evaluate(() => {
+      (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest.applyEffects([
+        { kind: 'focusUi', id: 'layers:search' },
+      ]);
+    });
+    await expect.poll(() => hostAttr('data-edge-left')).toBe('true');
+
+    // Phone viewport keeps chrome pinned even when chromePinned=false.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate((p) => {
+      const api = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+      api.mount({ panels: p, touch: true, chromePinned: false });
+    }, {
+      topBar: loadFixture('phone-topBar'),
+      pages: loadFixture('phone-pages'),
+      camera: loadFixture('phone-camera'),
+      dock: loadFixture('phone-dock'),
+    });
+    await expect.poll(() => hostAttr('data-phone')).toBe('true');
+    await expect.poll(() => hostAttr('data-chrome-pinned')).toBe('true');
     await page.setViewportSize({ width: 1280, height: 800 });
   });
 });

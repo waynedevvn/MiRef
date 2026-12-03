@@ -239,12 +239,23 @@ struct Studio {
     buttons_hidden: bool,
     /// Last tab-strip visibility applied to `BoardSession::viewport_area`.
     strip_viewport_active: bool,
-    /// Pointer is at (or held inside) the top / bottom window edge: reveals that edge's chrome.
+    /// Last `window.is_fullscreen()` observed, so exiting fullscreen always syncs chrome styles.
+    fullscreen: bool,
+    /// Pointer is at (or held inside) the top / bottom / left / right window edge: reveals that edge's chrome.
     edge_top: bool,
     edge_bottom: bool,
-    /// Opacity of the top / bottom edge chrome (150 ms fade; unmounted when fully hidden).
+    edge_left: bool,
+    edge_right: bool,
+    /// Temporary hold keeping an edge side panel revealed when opened or focused while UI is unpinned.
+    left_panel_hold: bool,
+    right_panel_hold: bool,
+    /// Last hovered-edge flags `[top, bottom, left, right]` evaluated by `track_edges`.
+    edge_want: [bool; 4],
+    /// Opacity of the edge chrome (150 ms fade; unmounted when fully hidden).
     fade_top: Cell<EdgeFade>,
     fade_bottom: Cell<EdgeFade>,
+    fade_left: Cell<EdgeFade>,
+    fade_right: Cell<EdgeFade>,
     /// Pending hide of an edge after the pointer left it (~180 ms), by generation.
     edge_hide_gen: u64,
     /// Cursor moved recently inside the window (`titleBarVisibility = "cursorMove"`, `#117`).
@@ -672,10 +683,18 @@ impl Studio {
             dpr: 2.,
             buttons_hidden: false,
             strip_viewport_active,
+            fullscreen: false,
             edge_top: false,
             edge_bottom: false,
+            edge_left: false,
+            edge_right: false,
+            left_panel_hold: false,
+            right_panel_hold: false,
+            edge_want: [false; 4],
             fade_top: Cell::new(EdgeFade::new()),
             fade_bottom: Cell::new(EdgeFade::new()),
+            fade_left: Cell::new(EdgeFade::new()),
+            fade_right: Cell::new(EdgeFade::new()),
             edge_hide_gen: 0,
             cursor_moved_reveal: false,
             cursor_hide_gen: 0,
@@ -783,14 +802,19 @@ impl Studio {
         self.drop_enabled = Some(drop_enabled);
         self.stage_claim = Some(stage_claim);
         self.canvas_visible = visible;
+        self.fullscreen = window.is_fullscreen();
+        // Another tab may have changed window-wide chrome settings (`appOpacity`, `uiPinned`, `titleBarVisibility`).
+        self.core.reload_app_opacity();
+        self.core.reload_chrome_settings();
         self.focus = cx.focus_handle();
         let hide_buttons = self.hides_window_buttons();
         self.buttons_hidden = hide_buttons;
         platform::set_window_buttons(window, hide_buttons);
+        // Each tab keeps its own in-memory settings: take the window-wide platform settings
+        // (`windowStyle`, ...) from the shared file so a stale tab cannot flip the OS window back.
+        self.core.reload_platform_window_settings();
         self.apply_platform_window_settings(window);
         self.show_platform_notice();
-        // Another tab may have changed the window-wide app opacity since this tab last mounted.
-        self.core.reload_app_opacity();
         self.apply_window_policy(window);
         self.sync_stage(self.core.modes().slideshow.is_some(), window);
         platform::sync_canvas_bounds(window);
@@ -806,6 +830,24 @@ impl Studio {
     fn hides_window_buttons(&self) -> bool {
         let m = self.core.modes();
         m.overlay || m.focus || m.slideshow.is_some() || !self.titlebar_revealed()
+    }
+
+    /// Whether the Windows caption controls (minimise / maximise / close) must be hidden.
+    ///
+    /// They follow only the chrome-hiding modes, **not** the hover reveal. A borderless window has no
+    /// OS caption, so these app-drawn buttons are the only mouse way to minimise, restore or close
+    /// it; tying them to `titleBarVisibility = "hover"` (the default since Beta 36) left the window
+    /// with no visible minimise button whenever the title bar was hidden. The top-right island
+    /// already reserves `win_caption_clear_w()` for them.
+    pub(crate) fn hides_caption_controls(&self, window: &Window) -> bool {
+        let m = self.core.modes();
+        hide_caption_controls(
+            m.overlay,
+            m.focus,
+            m.slideshow.is_some(),
+            window.is_fullscreen(),
+            m.effective_click_through(),
+        )
     }
 
     pub(crate) fn titlebar_visibility(&self) -> shell::tab_strip::TitleBarVisibility {
@@ -834,8 +876,7 @@ impl Studio {
     }
 
     pub(crate) fn window_border_enabled(&self) -> bool {
-        self.core.settings().get("windowBorder")
-            != Some(&ref_core::settings::Value::Bool(false))
+        !ref_core::settings::WindowStyle::from_lookup(|key| self.core.settings().get(key)).is_square()
     }
 
     pub(crate) fn overlay_per_image_enabled(&self) -> bool {
@@ -845,33 +886,85 @@ impl Studio {
 
     /// Reconcile native window lock with manual `LockWindow` and `lockWindowMaximized` (`#129`).
     pub(crate) fn sync_window_lock(&self, window: &Window) {
-        let locked = window_host::effective_window_locked(
-            self.core.modes().window_locked,
+        let explicit_locked = self.core.modes().window_locked;
+        let move_locked = window_host::effective_window_locked(
+            explicit_locked,
             platform::window_is_maximized(window),
             self.lock_window_maximized(),
         );
-        platform::set_window_locked(window, locked);
+        platform::set_window_lock(window, platform::WindowLock { move_locked, explicit_locked });
     }
 
-    /// Whether the top chrome (titlebar, tab strip, window buttons, top bar) is shown. Single place
-    /// for the rule so `titleBarVisibility` (`#117`) and hidden-chrome stay unified.
+    fn top_held(&self) -> bool {
+        self.native_drag_active
+            || self.title_rename
+            || self.core.menu_open()
+            || self.core.context_menu_open()
+            || self.core.popover_id().is_some_and(|p| p.starts_with("topbar:"))
+            || self.shell_ui.open_local_popovers.values().any(|p| *p == ref_core::ui::Panel::TopBar)
+            || self.shell_ui.pending_focus.as_deref().is_some_and(|id| id.starts_with("topbar:"))
+    }
+
+    /// Whether the titlebar/tab strip/window buttons should be revealed. Single place for the rule so
+    /// `titleBarVisibility` (`#117`) and hidden-chrome stay unified.
     pub(crate) fn titlebar_revealed(&self) -> bool {
+        let mode = self.titlebar_visibility();
+        if mode == shell::tab_strip::TitleBarVisibility::Never {
+            return false;
+        }
         let shown = shell::tab_strip::titlebar_shown(
-            self.titlebar_visibility(),
+            mode,
             shell::tab_strip::TitleBarInputs {
                 hides_chrome: self.core.modes().hides_chrome(),
                 canvas_first: self.core.capabilities().canvas_first,
                 pinned: self.core.chrome_pinned(),
                 edge_hovered: self.edge_top,
                 cursor_active: self.cursor_moved_reveal,
-                held: self.native_drag_active || self.core.menu_open() || self.core.context_menu_open(),
+                held: self.top_held(),
             },
         );
         EdgeFade::step(&self.fade_top, shown)
     }
 
-    /// Whether the bottom chrome (dock, pages, camera, minimap) is shown.
+    /// Whether `Panel::TopBar` islands are shown: tracks the titlebar when present, and falls back to
+    /// `uiPinned`/hover reveal under `TitleBarVisibility::Never` so `topbar:pin`, Share and Comments stay reachable.
+    pub(crate) fn topbar_revealed(&self, window: &Window, cx: &App) -> bool {
+        let mode = self.titlebar_visibility();
+        if mode != shell::tab_strip::TitleBarVisibility::Never {
+            return self.titlebar_revealed();
+        }
+        let held = self.top_held() || self.panel_input_focused(ref_core::ui::Panel::TopBar, window, cx);
+        let shown = edge_chrome_shown(
+            &EdgeChrome {
+                hides_chrome: self.core.modes().hides_chrome(),
+                canvas_first: self.core.capabilities().canvas_first,
+                pinned: self.core.chrome_pinned(),
+                edge: self.edge_top,
+            },
+            held,
+        );
+        EdgeFade::step(&self.fade_top, shown)
+    }
+
+    /// Whether the bottom chrome (dock, pages, camera, minimap, player) is shown.
     pub(crate) fn bottom_revealed(&self) -> bool {
+        let is_bottom_panel = |p: ref_core::ui::Panel| {
+            matches!(
+                p,
+                ref_core::ui::Panel::Dock
+                    | ref_core::ui::Panel::Pages
+                    | ref_core::ui::Panel::Camera
+                    | ref_core::ui::Panel::Player
+            )
+        };
+        let held = self.core.menu_open()
+            || self.core.context_menu_open()
+            || self.core.popover_id().is_some_and(|p| {
+                p.starts_with("dock:") || p.starts_with("pages:") || p.starts_with("camera:") || p.starts_with("player:")
+            })
+            || self.shell_ui.open_local_popovers.values().any(|p| is_bottom_panel(*p))
+            || self.shell_ui.dragging_minimap.is_some()
+            || self.shell_ui.dragging_slider.as_ref().is_some_and(|d| is_bottom_panel(d.panel));
         let shown = edge_chrome_shown(
             &EdgeChrome {
                 hides_chrome: self.core.modes().hides_chrome(),
@@ -879,35 +972,176 @@ impl Studio {
                 pinned: self.core.chrome_pinned(),
                 edge: self.edge_bottom,
             },
-            self.core.menu_open() || self.core.context_menu_open(),
+            held,
         );
         EdgeFade::step(&self.fade_bottom, shown)
     }
 
-    /// Current opacity of the top / bottom edge chrome.
+    fn panel_input_focused(&self, panel: ref_core::ui::Panel, window: &Window, cx: &App) -> bool {
+        self.ui_input_meta.iter().any(|(key, meta)| {
+            meta.panel == panel
+                && self.ui_inputs.get(key).is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
+        })
+    }
+
+    /// Whether the docked left side panel (Layers) is shown.
+    pub(crate) fn left_panel_revealed(&self, window: &Window, cx: &App) -> bool {
+        let held = self.left_panel_hold
+            || self.core.menu_open()
+            || self.core.context_menu_open()
+            || self.core.popover_id().is_some_and(|p| p.starts_with("layers:"))
+            || self.shell_ui.open_local_popovers.values().any(|p| *p == ref_core::ui::Panel::Layers)
+            || self.shell_ui.dragging_color.as_ref().is_some_and(|d| d.panel == ref_core::ui::Panel::Layers)
+            || self.shell_ui.dragging_slider.as_ref().is_some_and(|d| d.panel == ref_core::ui::Panel::Layers)
+            || self.shell_ui.pending_focus.as_deref().is_some_and(|id| id.starts_with("layers:"))
+            || self.panel_input_focused(ref_core::ui::Panel::Layers, window, cx);
+        let shown = edge_chrome_shown(
+            &EdgeChrome {
+                hides_chrome: self.core.modes().hides_chrome(),
+                canvas_first: self.core.capabilities().canvas_first,
+                pinned: self.core.chrome_pinned(),
+                edge: self.edge_left,
+            },
+            held,
+        );
+        EdgeFade::step(&self.fade_left, shown)
+    }
+
+    /// Whether the docked right side panel (Properties / Comments) is shown.
+    pub(crate) fn right_panel_revealed(&self, window: &Window, cx: &App) -> bool {
+        let is_right_panel = |p: ref_core::ui::Panel| {
+            matches!(p, ref_core::ui::Panel::Properties | ref_core::ui::Panel::Comments)
+        };
+        let held = self.right_panel_hold
+            || self.core.menu_open()
+            || self.core.context_menu_open()
+            || self.core.popover_id().is_some_and(|p| p.starts_with("properties:") || p.starts_with("comments:"))
+            || self.shell_ui.open_local_popovers.values().any(|p| is_right_panel(*p))
+            || self.panel_input_focused(ref_core::ui::Panel::Properties, window, cx)
+            || self.panel_input_focused(ref_core::ui::Panel::Comments, window, cx)
+            || self.shell_ui.dragging_color.as_ref().is_some_and(|d| is_right_panel(d.panel))
+            || self.shell_ui.dragging_slider.as_ref().is_some_and(|d| is_right_panel(d.panel))
+            || self
+                .shell_ui
+                .pending_focus
+                .as_deref()
+                .is_some_and(|id| id.starts_with("properties:") || id.starts_with("comments:"));
+        let shown = edge_chrome_shown(
+            &EdgeChrome {
+                hides_chrome: self.core.modes().hides_chrome(),
+                canvas_first: self.core.capabilities().canvas_first,
+                pinned: self.core.chrome_pinned(),
+                edge: self.edge_right,
+            },
+            held,
+        );
+        EdgeFade::step(&self.fade_right, shown)
+    }
+
+    /// Current opacity of each edge's chrome.
     pub(crate) fn top_alpha(&self) -> f32 { self.fade_top.get().alpha(Instant::now()) }
     pub(crate) fn bottom_alpha(&self) -> f32 { self.fade_bottom.get().alpha(Instant::now()) }
+    pub(crate) fn left_alpha(&self) -> f32 { self.fade_left.get().alpha(Instant::now()) }
+    pub(crate) fn right_alpha(&self) -> f32 { self.fade_right.get().alpha(Instant::now()) }
 
     /// Whether an edge fade is still running (the view must keep redrawing).
     pub(crate) fn edge_fading(&self) -> bool {
         let now = Instant::now();
-        self.fade_top.get().animating(now) || self.fade_bottom.get().animating(now)
+        self.fade_top.get().animating(now)
+            || self.fade_bottom.get().animating(now)
+            || self.fade_left.get().animating(now)
+            || self.fade_right.get().animating(now)
     }
 
-    /// Track the pointer against the top/bottom edge triggers (with a leave delay).
-    fn track_edges(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let h = self.size[1];
-        if h <= 0. || !self.core.capabilities().canvas_first {
+    fn schedule_edge_leave(&mut self, cx: &mut Context<Self>) {
+        self.edge_hide_gen += 1;
+        let generation = self.edge_hide_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(EDGE_LEAVE_MS)).await;
+            let _ = this.update(cx, |studio, cx| {
+                if studio.edge_hide_gen == generation {
+                    studio.edge_top = studio.edge_want[0];
+                    studio.edge_bottom = studio.edge_want[1];
+                    studio.edge_left = studio.edge_want[2];
+                    studio.edge_right = studio.edge_want[3];
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Clear edge hover intent and schedule edge hide when the pointer leaves or the window deactivates.
+    pub(crate) fn clear_edge_hover(&mut self, cx: &mut Context<Self>) {
+        self.edge_want = [false; 4];
+        if self.edge_top || self.edge_bottom || self.edge_left || self.edge_right {
+            self.schedule_edge_leave(cx);
+        }
+        if self.cursor_moved_reveal {
+            self.cursor_hide_gen += 1;
+            self.cursor_moved_reveal = false;
+            cx.notify();
+        }
+    }
+
+    /// Track the pointer against the window edge triggers (with a leave delay).
+    fn track_edges(&mut self, x: f32, y: f32, pressed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let [w, h] = self.size;
+        if w <= 0. || h <= 0. || !self.core.capabilities().canvas_first {
             return;
         }
-        let top_zone = if self.edge_top { theme::TITLEBAR_H * 2. + 24. } else { EDGE_TRIGGER };
-        let bottom_zone = if self.edge_bottom { theme::DOCK_ISLAND_H + 48. } else { EDGE_TRIGGER };
-        let (top, bottom) = (y <= top_zone, y >= h - bottom_zone);
-        if top || bottom {
+        let pinned = self.core.chrome_pinned();
+        let top_zone = if self.edge_top || pinned { theme::TITLEBAR_H * 2. + 24. } else { EDGE_TRIGGER };
+        let bottom_zone = if self.edge_bottom || pinned {
+            if self.core.panel(ref_core::ui::Panel::Player).is_some() {
+                ref_core::theme::PLAYER_BAR_ZONE_H
+            } else {
+                theme::DOCK_ISLAND_H + 48.
+            }
+        } else {
+            EDGE_TRIGGER
+        };
+        let left_zone = match self.left_panel_width() {
+            Some(pw) => if self.edge_left || pinned { pw + 24. } else { EDGE_TRIGGER },
+            None => 0.,
+        };
+        let right_zone = match self.right_panel_width() {
+            Some(pw) => if self.edge_right || pinned { pw + 24. } else { EDGE_TRIGGER },
+            None => 0.,
+        };
+        let mut top = y <= top_zone;
+        let mut bottom = y >= h - bottom_zone;
+        let mut left = left_zone > 0. && x <= left_zone;
+        let mut right = right_zone > 0. && x >= w - right_zone;
+        let ui_drag = self.shell_ui.dragging_slider.is_some()
+            || self.shell_ui.dragging_color.is_some()
+            || self.shell_ui.dragging_minimap.is_some()
+            || self.shell_ui.dragging_table_resize.is_some()
+            || self.shell_ui.dragging_bar.is_some();
+        if !ui_drag && (self.core.gesture_active() || self.shell_ui.right_drag_pan || self.shell_ui.locked_left_pan || pressed) {
+            top &= self.edge_top;
+            bottom &= self.edge_bottom;
+            left &= self.edge_left;
+            right &= self.edge_right;
+        }
+        if self.left_panel_hold && left {
+            self.left_panel_hold = false;
+        }
+        if self.right_panel_hold && right {
+            self.right_panel_hold = false;
+        }
+        self.edge_want = [top, bottom, left, right];
+        let revealed_new = (top && !self.edge_top)
+            || (bottom && !self.edge_bottom)
+            || (left && !self.edge_left)
+            || (right && !self.edge_right);
+        if top || bottom || left || right {
             self.edge_hide_gen += 1;
-            if (top && !self.edge_top) || (bottom && !self.edge_bottom) {
-                self.edge_top |= top;
-                self.edge_bottom |= bottom;
+            self.edge_top |= top;
+            self.edge_bottom |= bottom;
+            self.edge_left |= left;
+            self.edge_right |= right;
+            if revealed_new {
                 // The tab strip (painted by the window host before this view) reads the traffic-light
                 // clearance, so update it and the native buttons now rather than at the next render.
                 let hide_buttons = self.hides_window_buttons();
@@ -917,20 +1151,12 @@ impl Studio {
                 cx.notify();
             }
         }
-        if (self.edge_top && !top) || (self.edge_bottom && !bottom) {
-            self.edge_hide_gen += 1;
-            let generation = self.edge_hide_gen;
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_millis(EDGE_LEAVE_MS)).await;
-                let _ = this.update(cx, |studio, cx| {
-                    if studio.edge_hide_gen == generation {
-                        studio.edge_top = false;
-                        studio.edge_bottom = false;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+        if (self.edge_top && !top)
+            || (self.edge_bottom && !bottom)
+            || (self.edge_left && !left)
+            || (self.edge_right && !right)
+        {
+            self.schedule_edge_leave(cx);
         }
         // `titleBarVisibility = "cursorMove"` (#117): reveal on any cursor motion and hide after idle.
         if self.titlebar_visibility() == shell::tab_strip::TitleBarVisibility::CursorMove {
@@ -964,7 +1190,7 @@ impl Studio {
     /// Apply the per-window platform settings (`#119`, `#130`, `#133`, `#128`) at mount and on change.
     fn apply_platform_window_settings(&self, window: &Window) {
         let s = PlatformWindowSettings::from_lookup(|key| self.core.settings().get(key));
-        platform::set_rounded_corners(window, s.rounded_corners);
+        platform::set_rounded_corners(window, !s.window_style.is_square());
         platform::set_maximize_over_taskbar(window, s.maximize_over_taskbar);
         platform::set_resize_border_width(window, s.resize_border_width);
         platform::set_focus_on_drop(window, s.focus_on_drop);
@@ -1102,6 +1328,7 @@ impl Studio {
 
     fn set_canvas_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.canvas_visible = visible;
+        self.fullscreen = window.is_fullscreen();
         self.hide_token = self.hide_token.wrapping_add(1);
         if visible {
             if self.canvas_suspended {
@@ -3085,6 +3312,8 @@ impl Studio {
             ref_core::theme::current_preset(&self.core),
         );
         let app_opacity_before = ref_core::theme::app_opacity(&self.core);
+        let chrome_before = (self.core.chrome_pinned(), self.titlebar_visibility());
+        let dialog_before = self.core.active_dialog();
         let was_overlay = self.core.modes().overlay;
         let selected_before: Vec<String> = self.core.selection().to_vec();
         let editing_table_before = self.core.editing_table().map(str::to_owned);
@@ -3108,6 +3337,20 @@ impl Studio {
             platform::focus_on_drop(window),
         );
         let effects = self.core.dispatch(event, &state);
+        let core = &self.session.core;
+        self.shell_ui.open_local_popovers.retain(|_, p| core.panel(*p).is_some());
+        let dialog_after = self.core.active_dialog();
+        let pinned_after = self.core.chrome_pinned();
+        if pinned_after || (chrome_before.0 && !pinned_after) {
+            self.left_panel_hold = false;
+            self.right_panel_hold = false;
+        } else if dialog_after != dialog_before {
+            self.left_panel_hold = dialog_after == Some(ref_core::ui::Panel::Layers);
+            self.right_panel_hold = matches!(
+                dialog_after,
+                Some(ref_core::ui::Panel::Properties | ref_core::ui::Panel::Comments)
+            );
+        }
         DesktopWorkspace::catalog_changed(self.tab, cx);
         if let Some(auth) = shared_auth {
             open_routing::note_shared_auth(auth.clone(), cx);
@@ -3193,7 +3436,7 @@ impl Studio {
                 }
                 Effect::Perform(Action::Minimize) => {
                     if presented {
-                        window.minimize_window();
+                        platform::minimize_window(window);
                     }
                 }
                 Effect::Perform(Action::LockWindow) => {
@@ -3297,7 +3540,7 @@ impl Studio {
                 }
                 Effect::CopyRich { text, render } => {
                     // Desktop rasterizes with the same GPU path as Export selection as PNG; a failed
-                    // render falls back to the text payload inside the same clipboard item.
+                    // render falls back to the private items payload.
                     let frame = render
                         .as_ref()
                         .and_then(|request| self.png_frame(request.rect, request.scale, &request.items, true));
@@ -3355,6 +3598,8 @@ impl Studio {
                     if presented {
                         self.apply_window_policy(window);
                         self.apply_platform_window_settings(window);
+                        let tab = self.tab;
+                        cx.defer(move |cx| window_host::broadcast_platform_window_settings(tab, cx));
                         self.show_platform_notice();
                         let hide_buttons = self.hides_window_buttons();
                         self.buttons_hidden = hide_buttons;
@@ -3365,6 +3610,10 @@ impl Studio {
                             let tab = self.tab;
                             let alpha = app_opacity_now as f64 / 100.;
                             cx.defer(move |cx| window_host::broadcast_app_opacity(tab, alpha, cx));
+                        }
+                        if (self.core.chrome_pinned(), self.titlebar_visibility()) != chrome_before {
+                            let tab = self.tab;
+                            cx.defer(move |cx| window_host::broadcast_chrome_settings(tab, cx));
                         }
                     }
                     need_view = true;
@@ -3541,6 +3790,13 @@ impl Studio {
             if let Some(target) = pending_focus {
                 match target {
                     Some(id) => {
+                        if !self.core.chrome_pinned() {
+                            if id.starts_with("layers:") {
+                                self.left_panel_hold = true;
+                            } else if id.starts_with("properties:") || id.starts_with("comments:") {
+                                self.right_panel_hold = true;
+                            }
+                        }
                         if let Some(input) = self.ui_inputs.get(&id).cloned() {
                             self.shell_ui.pending_focus = None;
                             input.update(cx, |s, cx| s.focus(window, cx));
@@ -3875,17 +4131,17 @@ fn canvas_bounds(window: &Window) -> CanvasBounds {
 }
 
 /// Set once the first healthy frame was reported to the update helper (once per process).
-/// Pointer distance from the window's top/bottom edge that reveals that edge's chrome.
-const EDGE_TRIGGER: f32 = 14.;
+/// Pointer distance from the window's edge that reveals that edge's chrome.
+const EDGE_TRIGGER: f32 = ref_core::theme::CHROME_EDGE_TRIGGER;
 /// Delay before revealed chrome hides after the pointer leaves it.
-const EDGE_LEAVE_MS: u64 = 180;
+const EDGE_LEAVE_MS: u64 = ref_core::theme::CHROME_EDGE_LEAVE_MS;
 /// Idle delay before the titlebar hides under `titleBarVisibility = "cursorMove"` (`#117`).
 const CURSOR_MOVE_HIDE_MS: u64 = 1500;
 
 /// Per-window platform settings read from the core settings (`#119`, `#130`, `#133`, `#128`).
 #[derive(Debug, PartialEq, Eq)]
 struct PlatformWindowSettings {
-    rounded_corners: bool,
+    window_style: ref_core::settings::WindowStyle,
     maximize_over_taskbar: bool,
     resize_border_width: u32,
     focus_on_drop: bool,
@@ -3903,7 +4159,7 @@ impl PlatformWindowSettings {
             _ => 10,
         };
         Self {
-            rounded_corners: flag("roundedWindowCorners", true),
+            window_style: ref_core::settings::WindowStyle::from_lookup(&get),
             maximize_over_taskbar: flag("maximizeOverTaskbar", false),
             resize_border_width: platform::clamp_resize_border_width(width),
             focus_on_drop: flag("focusOnDrop", true),
@@ -3944,6 +4200,17 @@ const fn pur_assoc_request(windows: bool, file_assoc: bool, thumbnails: bool) ->
     if windows { Some((file_assoc, thumbnails)) } else { None }
 }
 
+/// Whether the Windows caption controls (`Minimize`/`Maximize`/`Close`) must be hidden.
+const fn hide_caption_controls(
+    overlay: bool,
+    focus: bool,
+    slideshow: bool,
+    fullscreen: bool,
+    click_through: bool,
+) -> bool {
+    overlay || focus || slideshow || fullscreen || click_through
+}
+
 /// Whether the 1 px window border should be painted (`windowBorder`, `#118`).
 const fn show_window_border(
     canvas_first: bool,
@@ -3979,23 +4246,10 @@ fn launch_ctrl_held() -> bool {
     }
 }
 
-/// Inputs of the edge-reveal rule for one window edge.
-struct EdgeChrome {
-    hides_chrome: bool,
-    canvas_first: bool,
-    pinned: bool,
-    /// The pointer is at (or held inside) this edge.
-    edge: bool,
-}
-
-/// Chrome of one edge is shown unless a hiding mode is on; without canvas-first it is always shown,
-/// otherwise when pinned, hovered, or held open by a drag or menu.
-fn edge_chrome_shown(c: &EdgeChrome, held: bool) -> bool {
-    !c.hides_chrome && (!c.canvas_first || c.pinned || c.edge || held)
-}
+use ref_core::modes::{EdgeChrome, edge_chrome_shown};
 
 /// Duration of the edge chrome fade.
-const EDGE_FADE_MS: f32 = 150.;
+const EDGE_FADE_MS: f32 = ref_core::theme::CHROME_EDGE_FADE_MS as f32;
 
 /// Opacity animation of one edge's chrome: linear 150 ms toward shown (1) or hidden (0), instant under
 /// reduced motion. The first state seen is taken as is (no fade at launch).
@@ -4086,8 +4340,18 @@ impl Render for Studio {
         }
         let (size, dpr) = ([bounds.width as f32, bounds.height as f32], bounds.dpr as f32);
         let strip_now = self.session.strip_visible();
-        if size != self.size || dpr != self.dpr || strip_now != self.strip_viewport_active {
-            (self.size, self.dpr, self.strip_viewport_active) = (size, dpr, strip_now);
+        let fullscreen = window.is_fullscreen();
+        if size != self.size
+            || dpr != self.dpr
+            || strip_now != self.strip_viewport_active
+            || fullscreen != self.fullscreen
+        {
+            let size_changed = size != self.size;
+            (self.size, self.dpr, self.strip_viewport_active, self.fullscreen) =
+                (size, dpr, strip_now, fullscreen);
+            if size_changed {
+                self.apply_platform_window_settings(window);
+            }
             self.sync_window_lock(window);
             platform::sync_canvas_bounds(window);
             platform::log_window_dpi(window, "viewport");
@@ -4317,7 +4581,7 @@ impl Render for Studio {
                             return;
                         }
                         let _ = move_studio.update(cx, |this, cx| {
-                            this.track_edges(f32::from(e.position.y), window, cx);
+                            this.track_edges(f32::from(e.position.x), f32::from(e.position.y), e.pressed_button.is_some(), window, cx);
                             #[cfg(target_os = "macos")]
                             if this.right_grab_step(e.pressed_button == Some(MouseButton::Right), window, cx) {
                                 cx.stop_propagation();
@@ -4527,7 +4791,7 @@ impl Render for Studio {
         let window_controls = if self.bare || shell::tab_strip::visible(self) {
             None
         } else {
-            platform::render_window_controls(window, hide_buttons)
+            platform::render_window_controls(window, self.hides_caption_controls(window), self.core.modes().window_locked)
         };
         let item_drag_overlay = item_drag::render_overlay(self, cx);
         let glass_active = is_glass_preset() && !self.core.modes().overlay;
@@ -5013,26 +5277,30 @@ mod tests {
 
     #[std::prelude::v1::test]
     fn platform_window_settings_defaults_and_overrides() {
-        use ref_core::settings::Value;
+        use ref_core::settings::{Value, WindowStyle};
         let none = PlatformWindowSettings::from_lookup(|_| None);
         assert_eq!(
             none,
             PlatformWindowSettings {
-                rounded_corners: true,
+                window_style: WindowStyle::Rounded,
                 maximize_over_taskbar: false,
                 resize_border_width: 10,
                 focus_on_drop: true,
             }
         );
         let map = std::collections::HashMap::from([
-            ("roundedWindowCorners", Value::Bool(false)),
+            ("windowStyle", Value::Text("square".into())),
             ("maximizeOverTaskbar", Value::Bool(true)),
             ("resizeBorderWidth", Value::Int(16)),
             ("focusOnDrop", Value::Bool(false)),
         ]);
         let set = PlatformWindowSettings::from_lookup(|k| map.get(k));
-        assert!(!set.rounded_corners && set.maximize_over_taskbar && !set.focus_on_drop);
+        assert_eq!(set.window_style, WindowStyle::Square);
+        assert!(set.maximize_over_taskbar && !set.focus_on_drop);
         assert_eq!(set.resize_border_width, platform::clamp_resize_border_width(16));
+
+        let legacy = std::collections::HashMap::from([("roundedWindowCorners", Value::Bool(false))]);
+        assert_eq!(PlatformWindowSettings::from_lookup(|k| legacy.get(k)).window_style, WindowStyle::Square);
     }
 
     #[std::prelude::v1::test]
@@ -5073,6 +5341,20 @@ mod tests {
         assert!(!show_window_border(true, true, false, true, false, false));
         assert!(!show_window_border(true, true, false, false, true, false));
         assert!(!show_window_border(true, true, false, false, false, true));
+    }
+
+    #[std::prelude::v1::test]
+    fn windows_caption_controls_hide_for_modes_fullscreen_and_click_through() {
+        assert!(!hide_caption_controls(false, false, false, false, false));
+        for case in [
+            (true, false, false, false, false),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (false, false, false, true, false),
+            (false, false, false, false, true),
+        ] {
+            assert!(hide_caption_controls(case.0, case.1, case.2, case.3, case.4));
+        }
     }
 
     #[std::prelude::v1::test]

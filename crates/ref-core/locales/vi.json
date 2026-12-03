@@ -976,8 +976,8 @@
   "Remove items dragged out of a group": "Gỡ mục kéo ra khỏi nhóm",
   "Dropping a loose item onto a group's frame adds it to that group.": "Mục rời thả lên khung của nhóm sẽ được thêm vào nhóm đó.",
   "Dragging a member so its centre leaves the group's frame removes it from the group.": "Thành viên có tâm kéo ra ngoài khung nhóm sẽ bị gỡ khỏi nhóm.",
-  "Pin toolbars": "Ghim thanh công cụ",
-  "Keep the toolbars visible instead of revealing them at the window edge.": "Luôn hiện thanh công cụ thay vì chỉ hiện khi rê chuột ra mép cửa sổ.",
+  "Pin UI": "Ghim giao diện",
+  "Keep toolbars, title bar, and panels visible instead of auto-hiding.": "Luôn hiện thanh công cụ, thanh tiêu đề và các bảng thay vì tự động ẩn.",
   "Zoom into group": "Phóng vào nhóm",
   "Show news from MiRef": "Hiển thị tin tức từ MiRef",
   "Show {name}": "Hiện {name}",
@@ -1490,7 +1490,6 @@
   "Restore all defaults…": "Khôi phục toàn bộ mặc định…",
   "Restore defaults": "Khôi phục mặc định",
   "Rewrites {count} images: {before} → {after}. Their world size stays the same; the old files stay in history until Clean up unused media.": "Ghi lại {count} ảnh: {before} → {after}. Kích thước trong cảnh giữ nguyên; tệp cũ vẫn nằm trong lịch sử cho đến khi Dọn phương tiện không dùng.",
-  "Rounded window corners": "Bo góc cửa sổ",
   "Save changes to this scene?": "Lưu thay đổi của cảnh này?",
   "Save every (minutes)": "Lưu mỗi (phút)",
   "Save periodically": "Lưu định kỳ",
@@ -1545,7 +1544,6 @@
   "When and how scenes are saved.": "Khi nào và cách lưu cảnh.",
   "When closing an unsaved scene": "Khi đóng một cảnh chưa lưu",
   "Width (px)": "Chiều rộng (px)",
-  "Window border": "Viền cửa sổ",
   "Window modes, chrome and gestures.": "Chế độ cửa sổ, khung và cử chỉ.",
   "Window move threshold": "Ngưỡng di chuyển cửa sổ",
   "Window opacity": "Độ mờ cửa sổ",
@@ -1562,5 +1560,8 @@
   "Optimize: JPG quality": "Tối ưu: chất lượng JPG",
   "Keep": "Giữ nguyên",
   "JPG": "JPG",
-  "PNG": "PNG"
+  "PNG": "PNG",
+  "Window style": "Kiểu cửa sổ",
+  "Rounded": "Bo góc",
+  "Square (PureRef)": "Vuông (PureRef)"
 }

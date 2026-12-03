@@ -156,7 +156,6 @@ impl Capabilities {
     pub const fn allows(self, action: Action) -> bool {
         match action {
             // Canvas-first desktop chrome
-            Action::PinToolbars => self.canvas_first,
             Action::RenameBoard => self.canvas_first && self.edit,
 
             // Library
@@ -313,6 +312,7 @@ impl Capabilities {
             | Action::FlipView
             | Action::LockCamera
             | Action::ToggleMinimap
+            | Action::PinToolbars
             | Action::ReleaseImageCache
             | Action::FitSelection
             | Action::FocusImage

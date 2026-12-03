@@ -844,8 +844,8 @@ fn view_items(core: &Core, state: &action::State, active_sub: Option<&str>) -> V
         rows.push(item("menu:view:comments", &tr("Board comments"), Some("comment.svg"), sc(core, Action::BoardComments).as_deref(), core.dialog == Some(crate::ui::Panel::Comments), false, false));
     }
     rows.push(check_item("menu:view:minimap", &tr("Show minimap"), sc(core, Action::ToggleMinimap).as_deref(), crate::modes::setting(core, "minimap"), false));
-    if caps.allows(Action::PinToolbars) {
-        rows.push(check_item("menu:view:pin-toolbars", &tr("Pin toolbars"), sc(core, Action::PinToolbars).as_deref(), crate::modes::setting(core, "pinToolbars"), false));
+    if caps.allows(Action::PinToolbars) && core.can_auto_hide_chrome() {
+        rows.push(check_item("menu:view:pin-toolbars", &tr("Pin UI"), sc(core, Action::PinToolbars).as_deref(), crate::modes::setting(core, "uiPinned"), false));
     }
     rows.push(check_item("menu:view:focus", &tr("Focus mode"), sc(core, Action::FocusMode).as_deref(), core.modes.focus, false));
     if caps.allows(Action::OverlayMode) {

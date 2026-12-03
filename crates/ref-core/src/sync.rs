@@ -5947,11 +5947,15 @@ pub(crate) mod tests {
 
         // 3. A2: multi_selection_box, selection_anchor, and group_selection_overlay follow remote preview geometry.
         m.me.selection = vec!["r1".into(), "r2".into()];
-        let orig_multi = m.me.multi_selection_box().unwrap();
-        let orig_anchor = crate::panels::selection::selection_anchor(&m.me).unwrap().0;
         let st = m.me.ui_state(false, false);
         m.me.dispatch(crate::Event::Run(crate::action::Action::Group), &st);
         let orig_ov = m.me.group_selection_overlay().unwrap();
+        // The group's box is its padded background (the rect its outline and handles sit on).
+        let orig_multi = m.me.multi_selection_box().unwrap();
+        for i in 0..4 {
+            assert!((f64::from(orig_multi[i]) - orig_ov.screen_box[i]).abs() < 0.5, "group box is the handle frame: {orig_multi:?} vs {:?}", orig_ov.screen_box);
+        }
+        let orig_anchor = crate::panels::selection::selection_anchor(&m.me).unwrap().0;
         on_net(&mut m.me, net::In::Presence {
             board: "board-1".into(),
             node: m.ed.clone(),

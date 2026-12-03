@@ -54,7 +54,7 @@ fn description_for(key: &str) -> Option<Cow<'static, str>> {
         "canvasGray" => Some(tr("Compare values without the distraction of color.")),
         "viewFilter" => Some(tr("Apply a view-only colour or value check to the whole canvas.")),
         "canvasLocked" => Some(tr("Keep this view while reviewing your board.")),
-        "pinToolbars" => Some(tr("Keep the toolbars visible instead of revealing them at the window edge.")),
+        "uiPinned" => Some(tr("Keep toolbars, title bar, and panels visible instead of auto-hiding.")),
         "dragIntoGroups" => Some(tr("Dropping a loose item onto a group's frame adds it to that group.")),
         "dragOutOfGroups" => Some(tr("Dragging a member so its centre leaves the group's frame removes it from the group.")),
         "autoOptimizeImages" => Some(tr("Imported images are resized or converted when they are added. The original file is not kept in the board.")),
@@ -341,7 +341,7 @@ fn setting_visible(core: &Core, key: &str) -> bool {
         // Stored by their own editors (Shortcuts dialog, colour roles), never as a plain row.
         "mouseBindings" | "globalShortcuts" | "themeOverrides" => false,
         "showComments" => caps.comments,
-        "pinToolbars" => core.canvas_first(),
+        "uiPinned" => core.can_auto_hide_chrome(),
         "libraryFolder" => caps.library,
         "syncConnection" | "syncRelayUrl" => caps.lan,
         "autoOptimizeMaxSize" | "autoOptimizeFormat" | "autoOptimizeJpgQuality" => {
@@ -353,7 +353,7 @@ fn setting_visible(core: &Core, key: &str) -> bool {
         "performanceMode" | "cpuAllocationPct" | "tempFolder" | "generateSceneThumbnails" | "useScreenColorProfile"
         | "periodicSave" | "periodicSaveMinutes" | "unsavedSceneBehavior" | "autoOpenLastScene" | "recentFilesCount"
         | "showRecentOnStart" | "doubleClickEmptyToOpen" | "associatePurFiles" | "explorerPurThumbnails" => caps.library,
-        "titleBarVisibility" | "windowBorder" | "roundedWindowCorners" | "defaultWindowMode" | "focusOnDrop"
+        "titleBarVisibility" | "windowStyle" | "defaultWindowMode" | "focusOnDrop"
         | "lockWindowMaximized" | "maximizeOverTaskbar" | "doubleClickTitleMaximize" | "disableClickThroughOnActivate"
         | "resizeBorderWidth" | "moveWindowThreshold" | "openFilesIn" | "trackpadGestures" | "overlayPerImageWindow" => {
             caps.windows

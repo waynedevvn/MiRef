@@ -12,7 +12,7 @@ use std::rc::Rc;
 /// Per-field synchronization metadata kept alongside `Studio::ui_inputs`.
 pub(crate) struct InputMeta {
     _sub: Subscription,
-    panel: Panel,
+    pub(crate) panel: Panel,
     node_id: String,
     commit_on_blur: bool,
     last_core_value: String,
@@ -1208,6 +1208,23 @@ fn render_color_well_popover(
     build_color_popover(color_node, pop_trigger, ctx, cx)
 }
 
+fn track_local_popover(
+    studio: &gpui_kit::WeakEntity<Studio>,
+    key: &str,
+    panel: Panel,
+    open: bool,
+    cx: &mut gpui_kit::App,
+) {
+    let _ = studio.update(cx, |this, cx| {
+        if open {
+            this.shell_ui.open_local_popovers.insert(key.to_owned(), panel);
+        } else {
+            this.shell_ui.open_local_popovers.remove(key);
+        }
+        cx.notify();
+    });
+}
+
 fn build_color_popover(
     color_node: &Node,
     pop_trigger: PopTrigger,
@@ -1218,11 +1235,14 @@ fn build_color_popover(
         return Empty.into_any_element();
     };
     let studio = cx.entity().downgrade();
+    let studio_open = studio.clone();
     let panel = ctx.panel;
     let node_id = color_node.id.clone();
     let fallback = color_node.clone();
     let heading = label.clone();
-    Popover::new(SharedString::from(format!("ui-color-well-{}", color_node.id)))
+    let pop_key = format!("ui-color-well-{}", color_node.id);
+    let pop_key_track = pop_key.clone();
+    Popover::new(SharedString::from(pop_key))
         .p_0()
         .anchor(Anchor::TopRight)
         .offset(px(theme::SPACE_6))
@@ -1231,6 +1251,9 @@ fn build_color_popover(
         .border_color(col(theme::LINE_STRONG))
         .rounded(px(theme::R_MD))
         .shadow(shadows_with_spec(&theme::SHADOW_POPOVER))
+        .on_open_change(move |next_open, _, cx| {
+            track_local_popover(&studio_open, &pop_key_track, panel, *next_open, cx);
+        })
         .trigger(pop_trigger)
         .content(move |pop_state, window, cx| {
             let pop_focus = pop_state.focus_handle(cx);
@@ -7796,10 +7819,13 @@ fn render_stepper_list(
     cx: &mut Context<Studio>,
 ) -> AnyElement {
     let studio_weak = cx.entity().downgrade();
+    let studio_open = studio_weak.clone();
     let event_id = id.to_owned();
     let choices = options.to_vec();
     let current = value.to_owned();
-    Popover::new(SharedString::from(format!("ui-stepper-pop-{id}")))
+    let pop_key = format!("ui-stepper-pop-{id}");
+    let pop_key_track = pop_key.clone();
+    Popover::new(SharedString::from(pop_key))
         .anchor(Anchor::TopCenter)
         .appearance(false)
         .offset(px(theme::SPACE_5))
@@ -7808,6 +7834,9 @@ fn render_stepper_list(
         .border_color(col(if in_toolbar { theme::TOOLBAR_LINE } else { theme::LINE_STRONG }))
         .rounded(px(theme::MENU_R))
         .shadow(shadows(&theme::SHADOW_POPOVER))
+        .on_open_change(move |next_open, _, cx| {
+            track_local_popover(&studio_open, &pop_key_track, panel, *next_open, cx);
+        })
         .trigger(StepperValueTrigger {
             id: SharedString::from(format!("ui-stepper-val-{id}")).into(),
             value: value.to_owned().into(),
@@ -8026,8 +8055,11 @@ fn render_combo(
         scroll.scroll_to_item(current_index, ScrollStrategy::Top);
     }
     let close_state = open_state.clone();
+    let studio_open = studio_weak.clone();
+    let pop_key = format!("ui-combo-pop-{id}");
+    let pop_key_track = pop_key.clone();
     let list_w = field_w + chevron_w;
-    Popover::new(SharedString::from(format!("ui-combo-pop-{id}")))
+    Popover::new(SharedString::from(pop_key))
         .anchor(Anchor::TopLeft)
         .appearance(false)
         .offset(px(theme::SPACE_2))
@@ -8038,7 +8070,10 @@ fn render_combo(
         .border_color(col(theme::TOOLBAR_LINE))
         .rounded(px(theme::MENU_R))
         .shadow(shadows(&theme::SHADOW_POPOVER))
-        .on_open_change(move |next, _, cx| close_state.update(cx, |open, _| *open = *next))
+        .on_open_change(move |next, _, cx| {
+            close_state.update(cx, |open, _| *open = *next);
+            track_local_popover(&studio_open, &pop_key_track, panel, *next, cx);
+        })
         .trigger(trigger)
         .content(move |_, window, _| {
             let rows_h = shown.len() as f32 * theme::CTL_SM;
@@ -9014,7 +9049,10 @@ fn render_select(
     let list_fg = if ctx.in_toolbar { theme::TOOLBAR_INK } else { theme::INK };
     let row_hover_bg = if ctx.in_toolbar { theme::TOOLBAR_CTL_HOVER_BG } else { theme::ISLAND_HOVER };
     let row_hover_fg = if ctx.in_toolbar { theme::TOOLBAR_INK } else { theme::INK_STRONG };
-    let picker = Popover::new(SharedString::from(format!("ui-select-pop-{id}")))
+    let pop_key = format!("ui-select-pop-{id}");
+    let pop_key_track = pop_key.clone();
+    let studio_open = studio_weak.clone();
+    let picker = Popover::new(SharedString::from(pop_key))
         .default_open(initial_open)
         .anchor(anchor)
         .appearance(false)
@@ -9025,6 +9063,7 @@ fn render_select(
         .rounded(px(theme::MENU_R))
         .shadow(shadows(&theme::SHADOW_POPOVER))
         .on_open_change(move |next_open, window, cx| {
+            track_local_popover(&studio_open, &pop_key_track, panel, *next_open, cx);
             if *next_open && is_font {
                 scroll_on_open.scroll_to_item(current_index, ScrollStrategy::Center);
             }

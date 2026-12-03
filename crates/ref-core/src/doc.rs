@@ -23,34 +23,97 @@ pub(crate) fn outermost_group_id<'a>(groups: &'a BTreeMap<String, Group>, group_
     cur
 }
 
-/// Resolve a selection of one outermost group, with all visible members selected.
+/// The group IDs from `group_id` up to its outermost ancestor (cycle-safe).
+pub(crate) fn group_chain<'a>(groups: &'a BTreeMap<String, Group>, group_id: &'a str) -> Vec<&'a str> {
+    let mut chain = vec![group_id];
+    let mut at = group_id;
+    while let Some(parent) = groups.get(at).and_then(|g| g.parent.as_deref()) {
+        if chain.contains(&parent) || chain.len() > 64 {
+            break;
+        }
+        chain.push(parent);
+        at = parent;
+    }
+    chain
+}
+
+/// Whether `item_group` is `gid` itself or one of its descendants in the group hierarchy (cycle-safe).
+pub(crate) fn in_group_subtree(groups: &BTreeMap<String, Group>, item_group: &str, gid: &str) -> bool {
+    let mut cur = item_group;
+    let mut steps = 0;
+    while cur != gid {
+        let Some(parent) = groups.get(cur).and_then(|g| g.parent.as_deref()) else {
+            return false;
+        };
+        if parent == cur || steps > 64 {
+            return false;
+        }
+        steps += 1;
+        cur = parent;
+    }
+    true
+}
+
+/// The groups to try, deepest first, for a selection whose first member's group heads `chain` (cycle-safe).
+///
+/// A CRDT merge can make two groups each other's parent. Every group in that cycle then holds the
+/// others' items, so the first chain entry would win by selection order: the cycle itself resolves at
+/// its lowest ID, which matches `group_fill::layout_parents`. A group hanging below the cycle is not
+/// part of it, so the tail `chain[..closes]` is walked first: a child group under an ancestor cycle
+/// still resolves to itself.
+fn group_walk<'a>(groups: &BTreeMap<String, Group>, chain: &[&'a str]) -> Vec<&'a str> {
+    let Some(&last) = chain.last() else { return Vec::new() };
+    let closes = groups
+        .get(last)
+        .and_then(|g| g.parent.as_deref())
+        .and_then(|parent| chain.iter().position(|id| *id == parent));
+    match closes {
+        Some(at) => {
+            let mut walk = chain[..at].to_vec();
+            walk.extend(chain[at..].iter().copied().min());
+            walk
+        }
+        None => chain.to_vec(),
+    }
+}
+
+/// Resolve a selection of one group, with all visible members selected, as `(group_id, visible_members)`.
+///
+/// The deepest matching group wins, so selecting a nested child group's members resolves to the child
+/// (not the outermost group that contains it); a selection of the whole outer group still resolves to it.
 ///
 /// Requires `selection.len() >= 2` so a single-item selection (including drilling into a member or
 /// a 2-member group with one hidden member, consistent with `Move`) transforms as an individual item.
 pub(crate) fn selected_group<'a>(
-    groups: &BTreeMap<String, Group>,
+    groups: &'a BTreeMap<String, Group>,
     visible: &[&'a Node],
-    unshown: &[&Node],
+    unshown: &[&'a Node],
     selection: &[String],
-) -> Option<Vec<&'a Node>> {
+) -> Option<(&'a str, Vec<&'a Node>)> {
     if selection.len() < 2 {
         return None;
     }
     let first = visible.iter().chain(unshown).find(|item| item.id == selection[0])?;
-    let root = outermost_group_id(groups, first.group.as_deref()?);
-    let in_group = |item: &&Node| {
-        item.group.as_deref().is_some_and(|id| outermost_group_id(groups, id) == root)
-    };
-    let members: Vec<_> = visible.iter().copied().filter(in_group).collect();
-    let ids: HashSet<_> = selection.iter().collect();
-    if members.is_empty() || !members.iter().all(|item| ids.contains(&item.id)) {
-        return None;
+    let ids: HashSet<&str> = selection.iter().map(String::as_str).collect();
+    // Ascend from the first selected item: the first group whose members are exactly the selection is
+    // the deepest match, so a child group is preferred over the outermost group that contains it.
+    let chain = group_chain(groups, first.group.as_deref()?);
+    for gid in group_walk(groups, &chain) {
+        let in_group = |item: &&Node| {
+            item.group.as_deref().is_some_and(|id| in_group_subtree(groups, id, gid))
+        };
+        let members: Vec<&'a Node> = visible.iter().copied().filter(in_group).collect();
+        if members.is_empty() || !members.iter().all(|item| ids.contains(item.id.as_str())) {
+            continue;
+        }
+        let selected_unshown = unshown.iter().copied().filter(in_group)
+            .filter(|item| ids.contains(item.id.as_str()))
+            .count();
+        if members.len() + selected_unshown == selection.len() {
+            return Some((gid, members));
+        }
     }
-    let selected_unshown = unshown.iter().copied()
-        .filter(in_group)
-        .filter(|item| ids.contains(&item.id))
-        .count();
-    (members.len() + selected_unshown == selection.len()).then_some(members)
+    None
 }
 
 /// The item IDs affected by a committed editor command.
@@ -874,6 +937,43 @@ mod tests {
     }
 
     #[test]
+    fn a_merged_parent_cycle_resolves_to_its_lowest_group_in_any_selection_order() {
+        let mut a = item("a-item", 0., 0.);
+        a.group = Some("b-group".into());
+        let mut b = item("b-item", 200., 0.);
+        b.group = Some("a-group".into());
+        let items = vec![a, b];
+        let visible: Vec<&Node> = items.iter().collect();
+        let groups: std::collections::BTreeMap<String, Group> = [
+            ("a-group".to_owned(), Group { parent: Some("b-group".into()), ..Default::default() }),
+            ("b-group".to_owned(), Group { parent: Some("a-group".into()), ..Default::default() }),
+        ]
+        .into_iter()
+        .collect();
+        let resolve = |order: [&str; 2]| {
+            selected_group(&groups, &visible, &[], &[order[0].to_owned(), order[1].to_owned()])
+                .map(|(group, _)| group.to_owned())
+        };
+        // A cycle makes each group hold both items, so the order must not pick the winner.
+        assert_eq!(resolve(["b-item", "a-item"]).as_deref(), Some("a-group"));
+        assert_eq!(resolve(["a-item", "b-item"]).as_deref(), Some("a-group"));
+
+        // A child group hanging below the cycle is not part of it and resolves to itself.
+        let mut c1 = item("c1", 0., 0.);
+        c1.group = Some("c-group".into());
+        let mut c2 = item("c2", 200., 0.);
+        c2.group = Some("c-group".into());
+        let mut groups = groups.clone();
+        groups.insert("c-group".to_owned(), Group { parent: Some("b-group".into()), ..Default::default() });
+        let visible: Vec<&Node> = vec![&c1, &c2];
+        let selection = vec!["c1".to_owned(), "c2".to_owned()];
+        assert_eq!(
+            selected_group(&groups, &visible, &[], &selection).map(|(group, _)| group.to_owned()).as_deref(),
+            Some("c-group"),
+        );
+    }
+
+    #[test]
     fn new_ids_are_unique() {
         let mut a = Board::from_items("A", vec![], 1).unwrap();
         let mut b = Board::from_items("B", vec![], 2).unwrap();
@@ -918,6 +1018,30 @@ mod tests {
         assert_eq!(outermost_group_id(&groups, "c2"), "c1");
         assert_eq!(outermost_group_id(&groups, "t1"), "t1");
         assert_eq!(outermost_group_id(&groups, "t3"), "t1");
+    }
+
+    #[test]
+    fn selected_group_prefers_the_deepest_matching_nested_group() {
+        let mut groups = BTreeMap::new();
+        groups.insert("a".into(), Group { name: "A".into(), parent: None, fill: None, ..Default::default() });
+        groups.insert("b".into(), Group { name: "B".into(), parent: Some("a".into()), fill: None, ..Default::default() });
+        groups.insert("c".into(), Group { name: "C".into(), parent: Some("b".into()), fill: None, ..Default::default() });
+        let mut a = [item("a1", 0., 0.), item("a2", 10., 0.)];
+        let mut b = [item("b1", 100., 0.), item("b2", 110., 0.)];
+        let mut c = [item("c1", 200., 0.), item("c2", 210., 0.)];
+        for it in &mut a { it.group = Some("a".into()); }
+        for it in &mut b { it.group = Some("b".into()); }
+        for it in &mut c { it.group = Some("c".into()); }
+        let visible: Vec<&Node> = a.iter().chain(&b).chain(&c).collect();
+        let ids = |nodes: &[&str]| nodes.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let resolve = |sel: &[&str]| selected_group(&groups, &visible, &[], &ids(sel)).map(|(gid, _)| gid);
+
+        assert_eq!(resolve(&["a1", "a2", "b1", "b2", "c1", "c2"]), Some("a"), "whole outer group");
+        assert_eq!(resolve(&["b1", "b2", "c1", "c2"]), Some("b"), "nested child group");
+        assert_eq!(resolve(&["c1", "c2"]), Some("c"), "deepest nested group");
+        assert_eq!(resolve(&["b1", "c1"]), None, "partial members of no group");
+        assert_eq!(resolve(&["a1", "b1"]), None, "crossing nesting levels is not a group");
+        assert_eq!(resolve(&["c1"]), None, "a single member is not a group");
     }
 
     #[test]

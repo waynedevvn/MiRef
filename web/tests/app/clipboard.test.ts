@@ -2,7 +2,8 @@
 import { describe, expect, it } from 'vitest';
 import type { ImageOutput } from '../../src/api';
 import {
-  copyOutput, downloadOutputs, writeRichClipboard, type ClipboardItemClass, type OutputSources,
+  copyOutput, downloadOutputs, writeRichClipboard, clipboardPlainText, MIREF_CLIPBOARD_TYPE,
+  type ClipboardItemClass, type OutputSources,
 } from '../../src/app/clipboard';
 import { editRgba, IDENTITY_EDIT } from '../../src/canvas/edit-output';
 
@@ -35,25 +36,45 @@ describe('writeRichClipboard', () => {
     expect(await writeRichClipboard(payload, png, { clipboard: c.clipboard, ClipboardItem: c.Item })).toBe('rich');
     expect(c.writes).toHaveLength(1);
     expect(c.texts).toEqual([]);
-    expect(Object.keys(c.entries[0])).toEqual(['text/plain', 'image/png']);
-    expect(await c.entries[0]['text/plain'].text()).toBe(payload);
+    expect(Object.keys(c.entries[0])).toEqual([MIREF_CLIPBOARD_TYPE, 'image/png']);
+    expect(await c.entries[0][MIREF_CLIPBOARD_TYPE].text()).toBe(payload);
     expect(new Uint8Array(await c.entries[0]['image/png'].arrayBuffer())).toEqual(png);
   });
 
-  it('falls back to the text payload when the browser refuses image writes', async () => {
+  it('never leaks raw MiRef JSON to writeText when the browser refuses image writes', async () => {
     const c = harness({ writeThrows: true });
-    expect(await writeRichClipboard(payload, png, { clipboard: c.clipboard, ClipboardItem: c.Item })).toBe('text');
+    expect(await writeRichClipboard(payload, png, { clipboard: c.clipboard, ClipboardItem: c.Item })).toBe('none');
     expect(c.writes).toEqual([]);
-    expect(c.texts).toEqual([payload]);
+    expect(c.texts).toEqual([]);
+
+    // Text-only note selections fall back to their human-readable text, not JSON.
+    const note = 'miref-items:v2:{"items":[{"kind":"note","text":"Buy milk"}]}';
+    expect(await writeRichClipboard(note, png, { clipboard: c.clipboard, ClipboardItem: c.Item })).toBe('text');
+    expect(c.texts).toEqual(['Buy milk']);
   });
 
-  it('uses writeText when ClipboardItem or clipboard.write is missing', async () => {
+  it('uses writeText only for human-readable text when ClipboardItem or clipboard.write is missing', async () => {
     const noItem = harness();
-    expect(await writeRichClipboard(payload, png, { clipboard: noItem.clipboard })).toBe('text');
+    expect(await writeRichClipboard(payload, png, { clipboard: noItem.clipboard })).toBe('none');
     const noWrite = harness({ write: false });
-    expect(await writeRichClipboard(payload, png, { clipboard: noWrite.clipboard, ClipboardItem: noWrite.Item })).toBe('text');
-    expect(noItem.texts).toEqual([payload]);
-    expect(noWrite.texts).toEqual([payload]);
+    expect(await writeRichClipboard(payload, png, { clipboard: noWrite.clipboard, ClipboardItem: noWrite.Item })).toBe('none');
+    expect(noItem.texts).toEqual([]);
+    expect(noWrite.texts).toEqual([]);
+
+    const note = 'miref-items:v2:{"items":[{"kind":"note","text":"Buy milk"}]}';
+    expect(await writeRichClipboard(note, png, { clipboard: noItem.clipboard })).toBe('text');
+    expect(noItem.texts).toEqual(['Buy milk']);
+  });
+
+  it('writes private MiRef payload without PNG on cut and skips custom type when unsupported', async () => {
+    const c = harness();
+    expect(await writeRichClipboard(payload, null, { clipboard: c.clipboard, ClipboardItem: c.Item })).toBe('rich');
+    expect(Object.keys(c.entries[0])).toEqual([MIREF_CLIPBOARD_TYPE]);
+
+    const safari = promiseHarness([]);
+    expect(await writeRichClipboard(payload, png, safari.deps)).toBe('rich');
+    expect(Object.keys(safari.entries[0])).toEqual(['image/png']);
+    expect(safari.texts).toEqual([]);
   });
 
   it('copies an image-only selection as a single PNG flavour', async () => {
@@ -71,8 +92,17 @@ describe('writeRichClipboard', () => {
     const c = harness();
     const rendered = new Blob([png], { type: 'image/png' });
     expect(await writeRichClipboard(payload, rendered, { clipboard: c.clipboard, ClipboardItem: c.Item })).toBe('rich');
-    expect(Object.keys(c.entries[0])).toEqual(['text/plain', 'image/png']);
+    expect(Object.keys(c.entries[0])).toEqual([MIREF_CLIPBOARD_TYPE, 'image/png']);
     expect(c.entries[0]['image/png']).toBe(rendered);
+  });
+
+  it('only exposes human-readable text for ungrouped text-only board selections', () => {
+    const note = 'miref-items:v2:{"items":[{"kind":"note","text":"Buy milk"}]}';
+    const groupedNote = 'miref-items:v2:{"items":[{"kind":"note","text":"Buy milk"}],"groups":{"g1":{"name":"G"}}}';
+    expect(clipboardPlainText(note)).toBe('Buy milk');
+    expect(clipboardPlainText(groupedNote)).toBeNull();
+    expect(clipboardPlainText(payload)).toBeNull();
+    expect(clipboardPlainText('miref-items:v2:{"items":[{"kind":"image","text":""}]}')).toBeNull();
   });
 });
 
@@ -122,10 +152,10 @@ function sources(stored: Record<string, Uint8Array>, local = true) {
 
 describe('copyOutput', () => {
   it('puts the exact original next to a PNG rendition only when ClipboardItem.supports accepts its type', async () => {
-    const yes = promiseHarness(['web image/webp']);
+    const yes = promiseHarness([MIREF_CLIPBOARD_TYPE, 'web image/webp']);
     const s = sources({ h1: webp });
     expect(await copyOutput(payload, item(), null, s.src, yes.deps)).toBe('rich');
-    expect(Object.keys(yes.entries[0])).toEqual(['text/plain', 'web image/webp', 'image/png']);
+    expect(Object.keys(yes.entries[0])).toEqual([MIREF_CLIPBOARD_TYPE, 'web image/webp', 'image/png']);
     expect(new Uint8Array(await (await yes.entries[0]['web image/webp']).arrayBuffer())).toEqual(webp);
     expect(await (await yes.entries[0]['image/png']).text()).toBe('compat');
 
@@ -157,12 +187,12 @@ describe('copyOutput', () => {
     expect(s.log).toEqual(['read:h1', 'edit:h1']);
   });
 
-  it('Cmd/Ctrl+C of an original that is not stored here writes the payload now, with the render, never fetching', async () => {
-    const c = promiseHarness();
+  it('Cmd/Ctrl+C of an original that is not stored here writes the private payload now, with the render, never fetching', async () => {
+    const c = promiseHarness([MIREF_CLIPBOARD_TYPE]);
     const s = sources({}, false);
     const fallback = { rect: [0, 0, 10, 10] as [number, number, number, number], scale: 1, nodeIds: [1] };
     expect(await copyOutput(payload, item(), fallback, s.src, c.deps)).toBe('rich');
-    expect(Object.keys(c.entries[0])).toEqual(['text/plain', 'image/png']);
+    expect(Object.keys(c.entries[0])).toEqual([MIREF_CLIPBOARD_TYPE, 'image/png']);
     expect(await (await c.entries[0]['image/png']).text()).toBe('render');
     expect(s.log).toEqual(['render']);
   });

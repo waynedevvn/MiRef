@@ -1,4 +1,6 @@
 //! Pure item resizing ported from Studio's `resizeItem` and resize drag math.
+use std::collections::BTreeMap;
+
 use crate::select::Handle;
 use ref_editor::{Kind, Node};
 
@@ -468,6 +470,173 @@ pub(crate) fn resize_for_with_pivot(
     next.x += cx - nx;
     next.y += cy - ny;
     next
+}
+
+/// One member's drawn extent and the padding between it and the group background's edge.
+///
+/// `pad` is [`crate::group_fill::PAD`] times the number of non-ink nesting levels the member's bounds
+/// are rolled through (see `group_fill::group_geometry`). A group background is the union of its
+/// members' extents, each grown by its own `pad`, so the padding stays constant while the members scale.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GroupExtent {
+    /// World `[x0, y0, x1, y1]` of the item as drawn (stroke, speech tail and page heading included).
+    pub extent: [f64; 4],
+    /// [`crate::group_fill::PAD`] times the nesting levels between this member and the background edge.
+    pub pad: f64,
+}
+
+/// The drawn extents of `root`'s visible members, with one PAD per non-ink group they sit below.
+///
+/// An attached ink group (`attach::PREFIX`) rolls into its parent raw (`group_fill::group_geometry`),
+/// so it adds no level.
+pub(crate) fn group_extents<'a>(
+    groups: &BTreeMap<String, ref_editor::Group>,
+    root: &str,
+    members: impl IntoIterator<Item = &'a Node>,
+) -> Vec<GroupExtent> {
+    let pad = crate::group_fill::PAD;
+    members
+        .into_iter()
+        .filter_map(|item| {
+            let chain = crate::doc::group_chain(groups, item.group.as_deref()?);
+            let at = chain.iter().position(|id| *id == root).unwrap_or(chain.len());
+            let levels = chain[..at].iter().filter(|id| !id.starts_with(crate::attach::PREFIX)).count();
+            Some(GroupExtent { extent: crate::camera::item_extent(item), pad: pad * (levels + 1) as f64 })
+        })
+        .collect()
+}
+
+/// One background side's part in a side-handle drag: the anchored member edge and, per nesting pad,
+/// the furthest and nearest member edges in a coordinate mirrored so the members grow outward.
+struct AxisTerms {
+    u0: f64,
+    /// `(pad, furthest edge, nearest edge)` per distinct nesting level.
+    levels: Vec<(f64, f64, f64)>,
+    /// Background span along this axis right now.
+    span: f64,
+    /// `+1` for the right/bottom handle, `-1` for the left/top one.
+    outward: f64,
+}
+
+impl AxisTerms {
+    fn new(extents: &[GroupExtent], axis: usize, outward: f64, member_frame: &Node) -> Option<Self> {
+        let anchored = match axis {
+            0 if outward > 0. => member_frame.x,
+            0 => member_frame.x + member_frame.width,
+            1 if outward > 0. => member_frame.y,
+            _ => member_frame.y + member_frame.height,
+        };
+        let u0 = outward * anchored;
+        let mut levels: Vec<(f64, f64, f64)> = Vec::new();
+        for item in extents {
+            let e = item.extent;
+            let (near, far) = match (axis, outward > 0.) {
+                (0, true) => (e[0], e[2]),
+                (0, false) => (-e[2], -e[0]),
+                (_, true) => (e[1], e[3]),
+                (_, false) => (-e[3], -e[1]),
+            };
+            match levels.iter_mut().find(|(pad, _, _)| *pad == item.pad) {
+                Some((_, f, n)) => {
+                    *f = f.max(far);
+                    *n = n.min(near);
+                }
+                None => levels.push((item.pad, far, near)),
+            }
+        }
+        if levels.is_empty() {
+            return None;
+        }
+        let far = |(pad, edge, _): &(f64, f64, f64)| edge + pad;
+        let near = |(pad, _, edge): &(f64, f64, f64)| edge - pad;
+        let span = levels.iter().map(far).fold(f64::NEG_INFINITY, f64::max)
+            - levels.iter().map(near).fold(f64::INFINITY, f64::min);
+        Some(Self { u0, levels, span, outward })
+    }
+
+    /// The background edge at the anchor at `scale`, before the pinning translation.
+    fn near(&self, scale: f64) -> f64 {
+        self.levels
+            .iter()
+            .map(|(pad, _, edge)| self.u0 + (edge - self.u0) * scale - pad)
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// The scale that grows the background span by `outward * delta`.
+    ///
+    /// Every padded extent is affine in the scale, so the span is the max of
+    /// `(far - near) * scale + pad + pad` over the level pairs: convex and increasing, and its value at
+    /// scale 0 is `2 * pad` of the deepest level (the backgrounds of the collapsed members). A pair's
+    /// own crossing is at or past the real scale (the span is at least that pair's line), so the
+    /// smallest crossing is the scale where the span equals the wanted value exactly. Below the
+    /// padding floor no scale exists: the background cannot shrink past its nested padding.
+    fn solve(&self, delta: f64) -> Option<f64> {
+        let want = self.span + self.outward * delta;
+        let floor = 2. * self.levels.iter().map(|(pad, _, _)| *pad).fold(f64::NEG_INFINITY, f64::max);
+        if want <= floor {
+            return None;
+        }
+        let mut best = f64::INFINITY;
+        for (outer, far, _) in &self.levels {
+            for (inner, _, near) in &self.levels {
+                let slope = far - near;
+                if slope <= 1e-9 {
+                    continue;
+                }
+                let scale = (want - outer - inner) / slope;
+                if scale.is_finite() && scale > 0. && scale < best {
+                    best = scale;
+                }
+            }
+        }
+        best.is_finite().then_some(best)
+    }
+
+    /// The world translation along this axis that keeps the anchored background edge where it was.
+    fn shift(&self, scale: f64) -> f64 {
+        self.outward * (self.near(1.) - self.near(scale))
+    }
+}
+
+/// Resize a filled group from its background: a side handle solves the scale on the background's own
+/// piecewise-linear extent (the members' drawn bounds plus one PAD per nesting level of the real group
+/// tree), so the dragged edge lands on the pointer while the anchored edge keeps its padding; corner and
+/// pivot drags keep the uniform projection of the members' frame (one pointer cannot pin two background
+/// edges at once).
+pub(crate) fn resize_filled_group_with_pivot(
+    member_frame: &Node,
+    members: &[Node],
+    extents: &[GroupExtent],
+    handle: Handle,
+    from: [f64; 2],
+    to: [f64; 2],
+    zoom: f64,
+    pivot: Pivot,
+) -> Vec<Node> {
+    if pivot != Pivot::Handle || !(member_frame.width > 0. && member_frame.height > 0.) || extents.is_empty() {
+        return resize_group_with_pivot(member_frame, members, handle, from, to, zoom, pivot);
+    }
+    let (horiz, vert) = handle_axes(handle);
+    let (axis, outward) = match (horiz, vert) {
+        (_, 0.) => (0, horiz),
+        (0., v) => (1, v),
+        _ => return resize_group_with_pivot(member_frame, members, handle, from, to, zoom, pivot),
+    };
+    let Some(terms) = AxisTerms::new(extents, axis, outward, member_frame) else {
+        return resize_group_with_pivot(member_frame, members, handle, from, to, zoom, pivot);
+    };
+    let Some(scale) = terms.solve(to[axis] - from[axis]) else {
+        return resize_group_with_pivot(member_frame, members, handle, from, to, zoom, pivot);
+    };
+    let range = group_scale_range(member_frame, members, zoom);
+    let scale = clamp(scale, range);
+    if (scale - 1.).abs() < 1e-12 {
+        return members.to_vec();
+    }
+    let shift = terms.shift(scale);
+    let anchor = anchored(member_frame, member_frame.width * scale, member_frame.height * scale, horiz, vert);
+    let anchor = if axis == 0 { [anchor[0] + shift, anchor[1]] } else { [anchor[0], anchor[1] + shift] };
+    apply_group_scale(member_frame, members, scale, anchor, zoom)
 }
 
 /// Scale a group or multi-selection with `pivot`: the anchored handle rule, about the frame's

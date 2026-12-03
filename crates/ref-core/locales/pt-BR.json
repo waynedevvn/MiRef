@@ -976,8 +976,8 @@
   "Remove items dragged out of a group": "Remover itens arrastados para fora de um grupo",
   "Dropping a loose item onto a group's frame adds it to that group.": "Um item solto largado na moldura de um grupo é adicionado a ele.",
   "Dragging a member so its centre leaves the group's frame removes it from the group.": "Um membro cujo centro sai da moldura do grupo é removido do grupo.",
-  "Pin toolbars": "Fixar barras de ferramentas",
-  "Keep the toolbars visible instead of revealing them at the window edge.": "Mantém as barras de ferramentas visíveis em vez de mostrá-las na borda da janela.",
+  "Pin UI": "Fixar interface",
+  "Keep toolbars, title bar, and panels visible instead of auto-hiding.": "Mantém as barras de ferramentas, a barra de título e os painéis visíveis em vez de ocultá-los automaticamente.",
   "Zoom into group": "Ampliar no grupo",
   "Show news from MiRef": "Mostrar novidades do MiRef",
   "Show {name}": "Mostrar {name}",
@@ -1490,7 +1490,6 @@
   "Restore all defaults…": "Restaurar todos os padrões…",
   "Restore defaults": "Restaurar padrões",
   "Rewrites {count} images: {before} → {after}. Their world size stays the same; the old files stay in history until Clean up unused media.": "Reescreve {count} imagens: {before} → {after}. O tamanho delas na cena não muda; os arquivos antigos ficam no histórico até você limpar as mídias não usadas.",
-  "Rounded window corners": "Cantos arredondados da janela",
   "Save changes to this scene?": "Salvar as alterações desta cena?",
   "Save every (minutes)": "Salvar a cada (minutos)",
   "Save periodically": "Salvar periodicamente",
@@ -1545,7 +1544,6 @@
   "When and how scenes are saved.": "Quando e como as cenas são salvas.",
   "When closing an unsaved scene": "Ao fechar uma cena não salva",
   "Width (px)": "Largura (px)",
-  "Window border": "Borda da janela",
   "Window modes, chrome and gestures.": "Modos de janela, moldura e gestos.",
   "Window move threshold": "Limite de movimento da janela",
   "Window opacity": "Opacidade da janela",
@@ -1562,5 +1560,8 @@
   "Optimize: JPG quality": "Otimizar: qualidade JPG",
   "Keep": "Manter",
   "JPG": "JPG",
-  "PNG": "PNG"
+  "PNG": "PNG",
+  "Window style": "Estilo da janela",
+  "Rounded": "Arredondado",
+  "Square (PureRef)": "Quadrado (PureRef)"
 }

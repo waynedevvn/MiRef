@@ -584,8 +584,12 @@ pub fn log_window_dpi(window: &Window, reason: &str) {
 }
 
 /// Render custom platform window caption controls (Windows 11 minimise/maximise/close; `None` on macOS).
-pub fn render_window_controls(window: &Window, hidden: bool) -> Option<gpui_kit::AnyElement> {
-    imp::render_window_controls(window, hidden)
+pub fn render_window_controls(
+    window: &Window,
+    hidden: bool,
+    explicit_locked: bool,
+) -> Option<gpui_kit::AnyElement> {
+    imp::render_window_controls(window, hidden, explicit_locked)
 }
 
 /// Load persisted window bounds and target display, or center at `default_size`.
@@ -781,9 +785,10 @@ pub fn sync_canvas_bounds(window: &Window) {
     imp::sync_canvas_bounds(window);
 }
 
-/// Toggle OS rounded window corners (`#119`: `roundedWindowCorners` setting).
-/// On Windows 11 uses `DWMWA_WINDOW_CORNER_PREFERENCE` (`DWMWCP_ROUND` / `DWMWCP_DONOTROUND`);
-/// on macOS adjusts the window frame/canvas corner radius without disturbing traffic lights.
+/// Toggle OS rounded window corners and PureRef-style square borderless chrome (`#119`: `windowStyle` setting).
+/// On Windows 11 uses `DWMWA_WINDOW_CORNER_PREFERENCE` (`DWMWCP_ROUND` / `DWMWCP_DONOTROUND`) and
+/// `DWMWA_BORDER_COLOR` (`DWMWA_COLOR_DEFAULT` / `DWMWA_COLOR_NONE`); on macOS switches between
+/// titled rounded chrome with shadow and a borderless resizable square window without shadow.
 #[allow(dead_code)]
 pub fn set_rounded_corners(window: &Window, rounded: bool) {
     imp::set_rounded_corners(window, rounded);
@@ -805,6 +810,15 @@ pub fn window_minimized(window: &Window) -> bool {
 /// Whether the window is currently maximized (zoomed on macOS, maximized on Windows/Linux).
 pub fn window_is_maximized(window: &Window) -> bool {
     imp::window_is_maximized(window)
+}
+
+/// Minimize the window to the taskbar/dock.
+///
+/// Windows re-asserts the minimize style first: `ShowWindow(SW_MINIMIZE)` is a no-op (and `IsIconic`
+/// stays false) for a window without `WS_MINIMIZEBOX`, which a failed fullscreen-style restore can
+/// leave behind.
+pub fn minimize_window(window: &Window) {
+    imp::minimize_window(window)
 }
 
 /// Toggle the window between maximized and restored bounds (no-op while the window is locked).
@@ -869,6 +883,190 @@ pub fn hit_test_resize_border(rect: [i32; 4], pt: [i32; 2], border_px: i32) -> O
         (_, _, _, true) => Some(ResizeEdge::Bottom),
         _ => None,
     }
+}
+
+/// A `WM_NCHITTEST` outcome, translated to platform-neutral terms so the resize/caption rules can be
+/// tested off Windows.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitTest {
+    Client,
+    Caption,
+    Minimize,
+    Maximize,
+    Close,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    /// Any other non-client code (menu, border, transparent, ...) — left untouched.
+    Other,
+}
+
+impl HitTest {
+    /// Whether this is one of the eight sizing-border results.
+    #[allow(dead_code)]
+    pub const fn is_resize(self) -> bool {
+        matches!(
+            self,
+            Self::Left
+                | Self::Right
+                | Self::Top
+                | Self::Bottom
+                | Self::TopLeft
+                | Self::TopRight
+                | Self::BottomLeft
+                | Self::BottomRight
+        )
+    }
+
+    /// Whether this is one of the three caption buttons.
+    #[allow(dead_code)]
+    pub const fn is_caption_button(self) -> bool {
+        matches!(self, Self::Minimize | Self::Maximize | Self::Close)
+    }
+}
+
+#[allow(dead_code)]
+impl From<ResizeEdge> for HitTest {
+    fn from(edge: ResizeEdge) -> Self {
+        match edge {
+            ResizeEdge::Left => Self::Left,
+            ResizeEdge::Right => Self::Right,
+            ResizeEdge::Top => Self::Top,
+            ResizeEdge::Bottom => Self::Bottom,
+            ResizeEdge::TopLeft => Self::TopLeft,
+            ResizeEdge::TopRight => Self::TopRight,
+            ResizeEdge::BottomLeft => Self::BottomLeft,
+            ResizeEdge::BottomRight => Self::BottomRight,
+        }
+    }
+}
+
+/// Window movement/resize lock state, separating `lockWindowMaximized` from explicit `LockWindow`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowLock {
+    /// Blocks moving, border resizing and maximizing (`explicit_locked || (maximized && lockWindowMaximized)`).
+    pub move_locked: bool,
+    /// User explicitly enabled `Action::LockWindow` (`#129`), which also blocks restore from maximized.
+    pub explicit_locked: bool,
+}
+
+impl WindowLock {
+    /// Whether movement and edge resizing are blocked.
+    pub const fn is_locked(self) -> bool {
+        self.move_locked || self.explicit_locked
+    }
+}
+
+/// Win32 `WM_SYSCOMMAND` constants (`winuser.h`), kept target-independent for unit testing.
+#[allow(dead_code)]
+pub const SC_CMD_SIZE: usize = 0xF000;
+#[allow(dead_code)]
+pub const SC_CMD_MOVE: usize = 0xF010;
+#[allow(dead_code)]
+pub const SC_CMD_MAXIMIZE: usize = 0xF030;
+#[allow(dead_code)]
+pub const SC_CMD_RESTORE: usize = 0xF120;
+
+/// Whether `WM_SYSCOMMAND` (`wparam & 0xFFF0`) must be suppressed (`return 0`) for `lock`.
+///
+/// - `SC_MOVE` / `SC_SIZE` / `SC_MAXIMIZE` are always blocked while locked.
+/// - `SC_RESTORE` from minimized (`iconic`) stays allowed so a locked window is never stuck in the
+///   taskbar. Restoring a maximized (`zoomed`) window stays allowed under `lockWindowMaximized`
+///   (`Win+Down` / System Menu -> Restore), and is blocked under explicit `Action::LockWindow`.
+#[allow(dead_code)]
+pub const fn block_syscommand(cmd: usize, lock: WindowLock, iconic: bool, zoomed: bool) -> bool {
+    if !lock.is_locked() {
+        return false;
+    }
+    if cmd == SC_CMD_MOVE || cmd == SC_CMD_SIZE || cmd == SC_CMD_MAXIMIZE {
+        return true;
+    }
+    if cmd == SC_CMD_RESTORE {
+        return !iconic && (lock.explicit_locked || !zoomed);
+    }
+    false
+}
+
+/// Resolve a frameless window's `WM_NCHITTEST` result.
+///
+/// - A locked window reports `Client` for the caption drag, maximize and every sizing border, so
+///   dragging neither moves nor resizes it (`Lock window`); Minimize and Close stay reachable.
+///   Under `lockWindowMaximized` (without explicit `LockWindow`), restoring an already-maximized
+///   window via its Restore caption button stays reachable.
+/// - Otherwise caption buttons (`Minimize`/`Maximize`/`Close`) win: they sit inside the resize band
+///   of the top-right corner, and Windows only sends the NC press (and therefore only runs
+///   minimise/maximise/close) when the hit test says so.
+/// - A maximized window keeps the native result (it cannot be resized; Windows handles un-maximise).
+/// - Otherwise the configured `border_px` band wins. **A native sizing-border hit is never turned
+///   into `Client`**: when the configured band is thinner than the frame Windows itself reports
+///   (e.g. `resizeBorderWidth = 2`), doing so made the outer edge dead — neither resize nor client —
+///   and the window could not be resized at all.
+#[allow(dead_code)]
+pub fn resolve_hit_test(
+    native: HitTest,
+    lock: WindowLock,
+    maximized: bool,
+    rect: [i32; 4],
+    pt: [i32; 2],
+    border_px: i32,
+) -> HitTest {
+    if lock.is_locked() {
+        return match native {
+            HitTest::Maximize if maximized && !lock.explicit_locked => HitTest::Maximize,
+            HitTest::Caption | HitTest::Maximize => HitTest::Client,
+            native if native.is_resize() => HitTest::Client,
+            native => native,
+        };
+    }
+    if native.is_caption_button() {
+        return native;
+    }
+    if maximized {
+        return native;
+    }
+    match hit_test_resize_border(rect, pt, border_px) {
+        Some(edge) => HitTest::from(edge),
+        None => native,
+    }
+}
+
+/// `WS_*` window-style bits needed for a frameless top-level window to be resizable and minimizable.
+/// The values are the stable Win32 ABI constants (`winuser.h`).
+#[allow(dead_code)]
+pub const WS_STYLE_SYSMENU: u32 = 0x0008_0000;
+#[allow(dead_code)]
+pub const WS_STYLE_THICKFRAME: u32 = 0x0004_0000;
+#[allow(dead_code)]
+pub const WS_STYLE_MINIMIZEBOX: u32 = 0x0002_0000;
+#[allow(dead_code)]
+pub const WS_STYLE_MAXIMIZEBOX: u32 = 0x0001_0000;
+#[allow(dead_code)]
+pub const WS_STYLE_POPUP: u32 = 0x8000_0000;
+#[allow(dead_code)]
+pub const WS_EX_STYLE_TOOLWINDOW: u32 = 0x0000_0080;
+
+/// Window styles a frameless, movable top-level window needs for mouse resize and minimize.
+///
+/// Windows cannot resize a window without `WS_THICKFRAME` and cannot minimize one without
+/// `WS_MINIMIZEBOX` (`ShowWindow(SW_MINIMIZE)` and `IsIconic` both stay put). Both are normally set
+/// when gpui creates the window; a fullscreen round trip strips them and a failed restore would
+/// leave the window permanently unresizable and unminimizable, so the shell re-asserts them before
+/// it installs the hit-test border and before it minimizes. Returns the corrected style, or `None`
+/// when the window is not a normal top-level window (popups/tool windows such as per-image overlays
+/// must keep their borderless style) or already has every bit.
+#[allow(dead_code)]
+pub fn chrome_style_bits(style: u32, ex_style: u32) -> Option<u32> {
+    if style & WS_STYLE_POPUP != 0 || ex_style & WS_EX_STYLE_TOOLWINDOW != 0 {
+        return None;
+    }
+    let wanted = WS_STYLE_SYSMENU | WS_STYLE_THICKFRAME | WS_STYLE_MINIMIZEBOX | WS_STYLE_MAXIMIZEBOX;
+    (style & wanted != wanted).then_some(style | wanted)
 }
 
 thread_local! {
@@ -963,11 +1161,20 @@ pub fn sync_pur_assoc(file_assoc: bool, thumbnails: bool) -> Result<(), String> 
 
 /// Lock or unlock native window movement and border resizing for `window`.
 pub fn set_window_locked(window: &Window, locked: bool) {
+    set_window_lock(window, WindowLock { move_locked: locked, explicit_locked: false });
+}
+
+/// Apply split window lock (`move_locked` vs explicit `LockWindow`) for `window`.
+pub fn set_window_lock(window: &Window, lock: WindowLock) {
+    let locked = lock.is_locked();
     let id = window.window_handle().window_id();
     LOCKED_WINDOWS.with(|set| {
         let mut set = set.borrow_mut();
         if locked { set.insert(id) } else { set.remove(&id) }
     });
+    #[cfg(target_os = "windows")]
+    imp::set_window_lock(window, lock);
+    #[cfg(not(target_os = "windows"))]
     imp::set_window_locked(window, locked);
 }
 
@@ -1113,6 +1320,92 @@ pub fn read_clipboard() -> SyncSnapshot {
     imp::read_clipboard()
 }
 
+/// Pass the private flavour through the core's existing items-paste path, skipping its preview.
+pub(crate) fn clipboard_items_text(payload: String) -> Option<String> {
+    payload.trim_start().starts_with(ref_core::ops::CLIPBOARD_ITEMS_PREFIX).then_some(payload)
+}
+
+/// Flavour plan for a rich clipboard write (`Effect::CopyRich`: board items, groups, notes, cuts,
+/// or PNG-only `CopyAsImage`). The MiRef payload stays in the private flavour only; plain text is
+/// emitted only for ungrouped note/text selections, never as JSON.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RichClipboardPlan<'a> {
+    pub items: Option<&'a str>,
+    pub plain_text: Option<String>,
+    pub png: Option<&'a [u8]>,
+}
+
+impl RichClipboardPlan<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_none() && self.plain_text.is_none() && self.png.is_none()
+    }
+}
+
+pub(crate) fn plan_rich_clipboard<'a>(text: &'a str, png: Option<&'a [u8]>) -> RichClipboardPlan<'a> {
+    let items = (!text.is_empty()).then_some(text);
+    let plain_text = items.and_then(ref_core::ops::clipboard_plain_text);
+    RichClipboardPlan { items, plain_text, png: png.filter(|b| !b.is_empty()) }
+}
+
+/// Flavour plan for a single-image clipboard write (`Effect::CopyImage`). The MiRef payload goes
+/// into the private flavour only (never plain text); non-PNG originals keep exact bytes plus an
+/// optional PNG rendition.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ImageClipboardPlan<'a> {
+    pub items: Option<&'a str>,
+    pub exact: Option<(&'a str, &'a [u8])>,
+    pub png: Option<&'a [u8]>,
+}
+
+impl ImageClipboardPlan<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_none() && self.exact.is_none() && self.png.is_none()
+    }
+}
+
+pub(crate) fn plan_image_clipboard<'a>(
+    text: &'a str,
+    mime: &'a str,
+    bytes: &'a [u8],
+    compat: Option<&'a [u8]>,
+) -> ImageClipboardPlan<'a> {
+    let items = (!text.is_empty()).then_some(text);
+    let (exact, png) = if mime == "image/png" {
+        (None, (!bytes.is_empty()).then_some(bytes))
+    } else {
+        ((!bytes.is_empty()).then_some((mime, bytes)), compat.filter(|b| !b.is_empty()))
+    };
+    ImageClipboardPlan { items, exact, png }
+}
+
+/// Hash-keyed companion record so single-MIME Linux clipboard tools (`wl-copy`/`xclip`) can put
+/// the image on the OS clipboard for other apps while MiRef still restores the real items on paste.
+#[allow(dead_code)]
+pub(crate) fn encode_clipboard_companion(image_bytes: &[u8], payload: &str) -> Option<Vec<u8>> {
+    if image_bytes.is_empty() || !payload.trim_start().starts_with(ref_core::ops::CLIPBOARD_ITEMS_PREFIX) {
+        return None;
+    }
+    let hex = blake3::hash(image_bytes).to_hex();
+    let mut out = Vec::with_capacity(hex.len() + 1 + payload.len());
+    out.extend_from_slice(hex.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(payload.as_bytes());
+    Some(out)
+}
+
+#[allow(dead_code)]
+pub(crate) fn match_clipboard_companion(record: &[u8], image_bytes: &[u8]) -> Option<String> {
+    if image_bytes.is_empty() {
+        return None;
+    }
+    let text = std::str::from_utf8(record).ok()?;
+    let (hash, payload) = text.split_once('\n')?;
+    if hash != blake3::hash(image_bytes).to_hex().as_str() {
+        return None;
+    }
+    clipboard_items_text(payload.to_owned())
+}
+
 /// Bumped by every clipboard write MiRef makes: a slow rendition only lands when nothing newer was copied.
 static CLIPBOARD_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1145,7 +1438,7 @@ pub fn write_clipboard_text(text: String, cx: &mut Context<crate::Studio>) {
 }
 
 /// Put one encoded image (`mime`) on the clipboard as ONE item: its exact flavor, a PNG/bitmap rendition next to
-/// non-PNG bytes (`compat`), and the MiRef payload when `text` is set (Linux keeps the text, as for rich copies).
+/// non-PNG bytes (`compat`), and the private MiRef payload when `text` is set (never plain text).
 pub fn write_clipboard_image(
     text: String, mime: String, bytes: Vec<u8>, compat: Option<Vec<u8>>, cx: &mut Context<crate::Studio>,
 ) {
@@ -1153,7 +1446,7 @@ pub fn write_clipboard_image(
     imp::write_clipboard_image(text, mime, bytes, compat, cx);
 }
 
-/// Put text and a PNG render on the clipboard as ONE item (macOS and Windows); Linux keeps the text.
+/// Put the private MiRef payload and an optional PNG render on the clipboard.
 pub fn write_clipboard_rich(text: String, png: Option<Vec<u8>>, cx: &mut Context<crate::Studio>) {
     note_clipboard_write();
     imp::write_clipboard_rich(text, png, cx);
@@ -1415,10 +1708,16 @@ pub(crate) mod win_helpers {
     /// Must match `CLSID_STR` in `crates/miref-thumbs-win/src/lib.rs`.
     pub const THUMB_CLSID: &str = "{B7D9E3A4-4C81-4E2F-9A63-5D1F82C4E710}";
 
-    /// Map `roundedWindowCorners` (`#119`) to Win32 `DWM_WINDOW_CORNER_PREFERENCE`.
+    /// Map `windowStyle` (`rounded` vs `square`) to Win32 `DWM_WINDOW_CORNER_PREFERENCE`.
     /// `2` = `DWMWCP_ROUND`, `1` = `DWMWCP_DONOTROUND`.
     pub const fn dwm_corner_preference(rounded: bool) -> i32 {
         if rounded { 2 } else { 1 }
+    }
+
+    /// Map `windowStyle` (`rounded` vs `square`) to Win32 `DWMWA_BORDER_COLOR`.
+    /// `0xFFFF_FFFF` = `DWMWA_COLOR_DEFAULT`, `0xFFFF_FFFE` = `DWMWA_COLOR_NONE`.
+    pub const fn dwm_border_color(rounded: bool) -> u32 {
+        if rounded { 0xFFFF_FFFF } else { 0xFFFF_FFFE }
     }
 
     /// Compute `WM_GETMINMAXINFO` `(ptMaxPosition, ptMaxSize)` for a monitor `[l, t, r, b]` and
@@ -2419,11 +2718,15 @@ mod tests {
 
     #[test]
     fn windows_dwm_corners_minmax_bgra_and_resize_border_hit_test() {
-        use super::win_helpers::{dwm_corner_preference, maximize_minmax_rect, unpack_bgra_pixel};
+        use super::win_helpers::{
+            dwm_border_color, dwm_corner_preference, maximize_minmax_rect, unpack_bgra_pixel,
+        };
         use super::{ResizeEdge, clamp_resize_border_width, hit_test_resize_border};
 
         assert_eq!(dwm_corner_preference(true), 2);
         assert_eq!(dwm_corner_preference(false), 1);
+        assert_eq!(dwm_border_color(true), 0xFFFF_FFFF);
+        assert_eq!(dwm_border_color(false), 0xFFFF_FFFE);
         assert_eq!(unpack_bgra_pixel([10, 20, 30, 0]), [30, 20, 10, 255]);
 
         // Taskbar at bottom (40 px) on a secondary monitor starting at x = 1920.
@@ -2447,6 +2750,81 @@ mod tests {
         assert_eq!(hit_test_resize_border(rect, [300, 345], 10), Some(ResizeEdge::Bottom));
         assert_eq!(hit_test_resize_border(rect, [300, 200], 10), None);
         assert_eq!(hit_test_resize_border(rect, [99, 200], 10), None);
+    }
+
+    #[test]
+    fn windows_nchittest_resolution_keeps_caption_and_native_resize_hits() {
+        use super::{
+            HitTest, SC_CMD_MAXIMIZE, SC_CMD_MOVE, SC_CMD_RESTORE, SC_CMD_SIZE, WindowLock,
+            block_syscommand, chrome_style_bits, resolve_hit_test, WS_EX_STYLE_TOOLWINDOW,
+            WS_STYLE_MAXIMIZEBOX, WS_STYLE_MINIMIZEBOX, WS_STYLE_POPUP, WS_STYLE_SYSMENU,
+            WS_STYLE_THICKFRAME,
+        };
+
+        let unlocked = WindowLock::default();
+        let max_lock = WindowLock { move_locked: true, explicit_locked: false };
+        let explicit_lock = WindowLock { move_locked: true, explicit_locked: true };
+        let rect = [100, 50, 500, 350];
+        // The caption buttons sit inside the top-right resize band: they must win, otherwise a
+        // click on Minimise starts a resize and Windows never sees the NC press.
+        assert_eq!(resolve_hit_test(HitTest::Minimize, unlocked, false, rect, [495, 55], 10), HitTest::Minimize);
+        assert_eq!(resolve_hit_test(HitTest::Maximize, unlocked, false, rect, [470, 55], 10), HitTest::Maximize);
+        assert_eq!(resolve_hit_test(HitTest::Close, unlocked, false, rect, [498, 52], 10), HitTest::Close);
+
+        // The configured band extends the native border on every edge and corner.
+        assert_eq!(resolve_hit_test(HitTest::Client, unlocked, false, rect, [102, 200], 10), HitTest::Left);
+        assert_eq!(resolve_hit_test(HitTest::Caption, unlocked, false, rect, [300, 54], 10), HitTest::Top);
+        assert_eq!(resolve_hit_test(HitTest::Client, unlocked, false, rect, [498, 349], 10), HitTest::BottomRight);
+        assert_eq!(resolve_hit_test(HitTest::Client, unlocked, false, rect, [300, 200], 10), HitTest::Client);
+
+        // Regression: a native sizing-border hit outside a thinner configured band stays a resize
+        // hit. Turning it into Client made the frame band dead (no resize, no client input).
+        assert_eq!(resolve_hit_test(HitTest::Left, unlocked, false, rect, [104, 200], 2), HitTest::Left);
+        assert_eq!(resolve_hit_test(HitTest::Bottom, unlocked, false, rect, [300, 346], 2), HitTest::Bottom);
+
+        // A locked window neither moves nor resizes; minimise and close stay reachable.
+        assert_eq!(resolve_hit_test(HitTest::Caption, explicit_lock, false, rect, [300, 54], 10), HitTest::Client);
+        assert_eq!(resolve_hit_test(HitTest::Left, explicit_lock, false, rect, [102, 200], 10), HitTest::Client);
+        assert_eq!(resolve_hit_test(HitTest::Minimize, explicit_lock, true, rect, [495, 55], 10), HitTest::Minimize);
+        assert_eq!(resolve_hit_test(HitTest::Maximize, explicit_lock, false, rect, [470, 55], 10), HitTest::Client);
+        assert_eq!(
+            resolve_hit_test(HitTest::Maximize, max_lock, true, rect, [470, 55], 10),
+            HitTest::Maximize,
+            "restore stays possible under lockWindowMaximized"
+        );
+        assert_eq!(
+            resolve_hit_test(HitTest::Maximize, explicit_lock, true, rect, [470, 55], 10),
+            HitTest::Client,
+            "explicit LockWindow blocks restore on a maximized window"
+        );
+        assert_eq!(resolve_hit_test(HitTest::Close, explicit_lock, false, rect, [498, 52], 10), HitTest::Close);
+        // Maximized: no resize band (Windows owns restore), native result kept.
+        assert_eq!(resolve_hit_test(HitTest::Client, unlocked, true, rect, [102, 200], 10), HitTest::Client);
+
+        // WM_SYSCOMMAND: lockWindowMaximized allows zoomed SC_RESTORE; explicit LockWindow blocks it.
+        assert!(!block_syscommand(SC_CMD_MOVE, unlocked, false, false));
+        assert!(block_syscommand(SC_CMD_MOVE, max_lock, false, true));
+        assert!(block_syscommand(SC_CMD_SIZE, explicit_lock, false, false));
+        assert!(block_syscommand(SC_CMD_MAXIMIZE, explicit_lock, false, false));
+        assert!(!block_syscommand(SC_CMD_RESTORE, max_lock, false, true));
+        assert!(block_syscommand(SC_CMD_RESTORE, explicit_lock, false, true));
+        assert!(block_syscommand(SC_CMD_RESTORE, explicit_lock, false, false));
+        assert!(!block_syscommand(SC_CMD_RESTORE, explicit_lock, true, true));
+
+        // Frameless windows keep their styles; fullscreen/restore failures are repaired.
+        let wanted = WS_STYLE_SYSMENU | WS_STYLE_THICKFRAME | WS_STYLE_MINIMIZEBOX | WS_STYLE_MAXIMIZEBOX;
+        assert_eq!(chrome_style_bits(wanted, 0), None, "already complete");
+        assert_eq!(chrome_style_bits(WS_STYLE_SYSMENU, 0), Some(wanted));
+        assert_eq!(
+            chrome_style_bits(WS_STYLE_SYSMENU | WS_STYLE_POPUP, 0),
+            None,
+            "popups (per-image overlay) stay borderless"
+        );
+        assert_eq!(
+            chrome_style_bits(WS_STYLE_SYSMENU, WS_EX_STYLE_TOOLWINDOW),
+            None,
+            "tool windows stay borderless"
+        );
     }
 
     #[test]
@@ -2499,5 +2877,70 @@ mod tests {
         // 24-bit TrueColor BGRX pixel (R=0x12, G=0x34, B=0x56).
         let px = 0x0012_3456u32.to_ne_bytes();
         assert_eq!(decode_zpixmap_pixel(&px, 0x00FF_0000, 0x0000_FF00, 0x0000_00FF), Some([0x12, 0x34, 0x56, 255]));
+    }
+
+    #[test]
+    fn clipboard_flavour_plans_keep_miref_payload_private() {
+        let img_payload = "miref-items:v2:{\"items\":[{\"kind\":\"image\",\"text\":\"\"}]}";
+        let group_payload =
+            "miref-items:v2:{\"items\":[{\"kind\":\"note\",\"text\":\"Hi\"}],\"groups\":{\"g1\":{\"name\":\"G\"}}}";
+        let note_payload = "miref-items:v2:{\"items\":[{\"kind\":\"note\",\"text\":\"  Buy milk  \"}]}";
+        let png = b"\x89PNG\r\n\x1a\npng";
+        let jpg = b"\xff\xd8\xffjpg";
+
+        // Rich copy: images and groups NEVER emit plain text; ungrouped notes emit human-readable text.
+        assert_eq!(
+            super::plan_rich_clipboard(img_payload, Some(png)),
+            super::RichClipboardPlan { items: Some(img_payload), plain_text: None, png: Some(png) }
+        );
+        assert_eq!(
+            super::plan_rich_clipboard(group_payload, Some(png)),
+            super::RichClipboardPlan { items: Some(group_payload), plain_text: None, png: Some(png) }
+        );
+        assert_eq!(
+            super::plan_rich_clipboard(note_payload, Some(png)),
+            super::RichClipboardPlan {
+                items: Some(note_payload),
+                plain_text: Some("Buy milk".to_owned()),
+                png: Some(png),
+            }
+        );
+        // Cut (no PNG render): private items only, no plain text for images.
+        assert_eq!(
+            super::plan_rich_clipboard(img_payload, None),
+            super::RichClipboardPlan { items: Some(img_payload), plain_text: None, png: None }
+        );
+        // CopyAsImage (no items payload): PNG only.
+        assert_eq!(
+            super::plan_rich_clipboard("", Some(png)),
+            super::RichClipboardPlan { items: None, plain_text: None, png: Some(png) }
+        );
+        assert!(super::plan_rich_clipboard("", None).is_empty());
+
+        // Single image copy: private items + exact bytes / PNG rendition, never plain text.
+        assert_eq!(
+            super::plan_image_clipboard(img_payload, "image/png", png, None),
+            super::ImageClipboardPlan { items: Some(img_payload), exact: None, png: Some(png) }
+        );
+        assert_eq!(
+            super::plan_image_clipboard(img_payload, "image/jpeg", jpg, Some(png)),
+            super::ImageClipboardPlan {
+                items: Some(img_payload),
+                exact: Some(("image/jpeg", jpg)),
+                png: Some(png),
+            }
+        );
+        assert_eq!(
+            super::plan_image_clipboard("", "image/jpeg", jpg, None),
+            super::ImageClipboardPlan { items: None, exact: Some(("image/jpeg", jpg)), png: None }
+        );
+
+        // Private flavour validation & Linux companion image-hash matching.
+        assert_eq!(super::clipboard_items_text(format!("  {img_payload}")).as_deref(), Some(format!("  {img_payload}").as_str()));
+        assert_eq!(super::clipboard_items_text("#ff00aa".to_owned()), None);
+        let rec = super::encode_clipboard_companion(png, img_payload).expect("companion");
+        assert_eq!(super::match_clipboard_companion(&rec, png).as_deref(), Some(img_payload));
+        assert_eq!(super::match_clipboard_companion(&rec, jpg), None);
+        assert_eq!(super::encode_clipboard_companion(png, "plain text"), None);
     }
 }

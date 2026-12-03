@@ -600,9 +600,7 @@ fn toolbar_gap(core: &Core) -> f32 {
 /// colour, lock, zoom to group, ungroup and a More menu with the two drag-into/out-of-group checkboxes. Shown only when a whole
 /// group (not one member) is selected; an image's attached ink group is not a user group.
 fn group_bar(core: &Core) -> Option<Node> {
-    let board = core.board.as_ref()?;
-    let members = core.selected_group_members()?;
-    let root = board.item_outermost_group(members[0])?;
+    let (root, members) = core.selected_group_members()?;
     if root.starts_with(crate::attach::PREFIX) {
         return None;
     }
@@ -7264,6 +7262,12 @@ impl Core {
         if !self.caps.edit || self.waiting_for_access() || self.selection.len() < 2 { return None; }
         if self.board.is_none() { return None; }
         let cam = self.shown_camera();
+        // A selected group is drawn with its padded background frame when it has a fill: the outline,
+        // the handles and the toolbar anchor must all sit on that rect, so the box the user sees and
+        // drags (the group side handle) is also the rect the press hit-tests.
+        if let Some(frame) = self.selected_group_frame(cam.zoom) {
+            return Some(cam.rect_to_screen([frame.x, frame.y, frame.width, frame.height]).map(|v| v as f32));
+        }
         if let Some(frame) = self.multi_scale_frame(cam.zoom) {
             return Some(cam.rect_to_screen([frame.x, frame.y, frame.width, frame.height]).map(|v| v as f32));
         }

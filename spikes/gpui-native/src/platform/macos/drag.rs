@@ -479,7 +479,7 @@ fn url_preview_label(url: &str) -> Option<String> {
     (!clean.is_empty()).then_some(clean)
 }
 
-unsafe fn extract_pasteboard_sync(pasteboard: *mut AnyObject) -> SyncSnapshot {
+pub(super) unsafe fn extract_pasteboard_sync(pasteboard: *mut AnyObject) -> SyncSnapshot {
     let mut items = Vec::new();
     let pb_items: *mut NSArray<AnyObject> = unsafe { msg_send![pasteboard, pasteboardItems] };
     if let Some(pb_items) = unsafe { pb_items.as_ref() } {
@@ -558,7 +558,13 @@ unsafe fn extract_pasteboard_sync(pasteboard: *mut AnyObject) -> SyncSnapshot {
     SyncSnapshot { items }
 }
 
-unsafe fn extract_pasteboard_item(obj: *mut AnyObject) -> SyncItem {
+pub(super) unsafe fn extract_pasteboard_item(obj: *mut AnyObject) -> SyncItem {
+    if let Some(text) = unsafe { read_data_from_object(obj, super::MIREF_ITEMS_UTI) }
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(super::super::clipboard_items_text)
+    {
+        return SyncItem { text: Some(text), ..Default::default() };
+    }
     let mut out = SyncItem::default();
 
     // 1. Local file URL.

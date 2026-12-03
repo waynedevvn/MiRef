@@ -662,6 +662,7 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
             title: tr_key("Modes & panels"),
             entries: &[
                 ShortcutEntry { label: tr_key("Command palette"), keys: &[K("⇧⌘P"), S("/"), K("F3")] },
+                ShortcutEntry { label: tr_key("Pin UI"), keys: &[K("⌘\\")] },
                 ShortcutEntry { label: "Focus mode", keys: &[K("Tab")] },
                 ShortcutEntry { label: "Overlay mode (assets only)", keys: &[K("⌘Y")] },
                 ShortcutEntry { label: "Slideshow", keys: &[K("⌥S")] },
@@ -821,6 +822,7 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
             title: tr_key("Modes & panels"),
             entries: &[
                 ShortcutEntry { label: tr_key("Command palette"), keys: &[K("Ctrl+Shift+P"), S("/"), K("F3")] },
+                ShortcutEntry { label: tr_key("Pin UI"), keys: &[K("Ctrl+\\")] },
                 ShortcutEntry { label: "Focus mode", keys: &[K("Tab")] },
                 ShortcutEntry { label: tr_key("Next tab"), keys: &[K("Ctrl+Tab"), S("/"), K("Ctrl+PgDn")] },
                 ShortcutEntry { label: tr_key("Previous tab"), keys: &[K("Ctrl+Shift+Tab"), S("/"), K("Ctrl+PgUp")] },

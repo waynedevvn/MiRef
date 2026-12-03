@@ -68,18 +68,12 @@ pub(crate) fn begin_rename_selection(core: &mut Core) -> Vec<Effect> {
         }
         id.clone()
     } else if core.selection.len() >= 2 {
-        let same_outer = board
-            .get(&core.selection[0])
-            .and_then(|first| board.item_outermost_group(first))
-            .filter(|root| {
-                board.groups().contains_key(*root)
-                    && core
-                        .selection
-                        .iter()
-                        .filter_map(|id| board.get(id))
-                        .all(|n| board.item_outermost_group(n) == Some(*root))
-            });
-        if let Some(gid) = same_outer {
+        // The selected group itself, which for a nested selection is the child group, not its outermost one.
+        let selected_group = core
+            .selected_group_members()
+            .map(|(group, _)| group.to_owned())
+            .filter(|group| board.groups().contains_key(group));
+        if let Some(gid) = selected_group {
             format!("group:{gid}")
         } else {
             core.selection[0].clone()

@@ -15,7 +15,8 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{MainThreadMarker, MainThreadOnly, class, define_class, msg_send};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSView, NSWindow, NSWindowOrderingMode,
+    NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventType, NSView, NSWindow,
+    NSWindowOrderingMode,
 };
 use objc2_foundation::{NSArray, NSData, NSPoint, NSRect, NSSize, NSString, NSURL};
 use objc2_quartz_core::CAMetalLayer;
@@ -39,8 +40,17 @@ pub const UPDATE_PLATFORM: &str = update::PLATFORM_MACOS;
 
 const STATE_FILE: &str = "window.json";
 const MAX_WINDOW_DIM: f32 = 16384.0;
+const NS_WINDOW_STYLE_MASK_BORDERLESS: usize = 0;
+const NS_WINDOW_STYLE_MASK_TITLED: usize = 1 << 0;
+const NS_WINDOW_STYLE_MASK_CLOSABLE: usize = 1 << 1;
+const NS_WINDOW_STYLE_MASK_MINIATURIZABLE: usize = 1 << 2;
 const NS_WINDOW_STYLE_MASK_RESIZABLE: usize = 1 << 3;
 const NS_WINDOW_STYLE_MASK_FULL_SCREEN: usize = 1 << 14;
+const NS_WINDOW_STYLE_MASK_FULL_SIZE_CONTENT_VIEW: usize = 1 << 15;
+const DEFAULT_TITLED_STYLE_MASK: usize = NS_WINDOW_STYLE_MASK_TITLED
+    | NS_WINDOW_STYLE_MASK_CLOSABLE
+    | NS_WINDOW_STYLE_MASK_MINIATURIZABLE
+    | NS_WINDOW_STYLE_MASK_FULL_SIZE_CONTENT_VIEW;
 
 // ---------------------------------------------------------------------------
 // Canvas host & window chrome
@@ -49,6 +59,14 @@ const NS_WINDOW_STYLE_MASK_FULL_SCREEN: usize = 1 << 14;
 unsafe extern "C" {
     fn gpui_macos_set_custom_cursor(cursor: *mut AnyObject);
     fn gpui_macos_set_custom_cursor_for_window(window: *mut AnyObject, cursor: *mut AnyObject);
+    fn gpui_macos_set_style_reconcile_hook(
+        hook: Option<extern "C" fn(*mut AnyObject, *mut AnyObject)>,
+    );
+    fn gpui_macos_set_style_mask_keeping_focus(
+        window: *mut AnyObject,
+        view: *mut AnyObject,
+        mask: usize,
+    );
     fn gpui_macos_set_window_closed_hook(
         hook: Option<extern "C" fn(*mut AnyObject, *mut std::ffi::c_void)>,
         ctx: *mut std::ffi::c_void,
@@ -220,8 +238,27 @@ fn unregister_window_key(key: usize, live_window: Option<Retained<NSWindow>>) {
     MAXIMIZE_OWN_SPACE.with(|set| {
         set.borrow_mut().remove(&key);
     });
-    SAVED_THEME_CORNERS.with(|map| {
+    SAVED_STYLE_MASK.with(|map| {
         map.borrow_mut().remove(&key);
+    });
+    SQUARE_WINDOWS.with(|set| {
+        set.borrow_mut().remove(&key);
+    });
+    RESIZE_BORDER_PX.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
+    EDGE_RESIZE.with(|cell| {
+        let mut mgr = cell.borrow_mut();
+        if mgr.active.as_ref().is_some_and(|a| a.window_key == key) {
+            mgr.active = None;
+        }
+        if mgr.cursor_window_key == Some(key) {
+            mgr.cursor_window_key = None;
+        }
+    });
+    sync_edge_resize_monitor();
+    TRANSPARENT_WINDOWS.with(|set| {
+        set.borrow_mut().remove(&key);
     });
     LAST_RESTORED_BOUNDS.with(|cache| {
         cache.borrow_mut().remove(&key);
@@ -253,6 +290,7 @@ pub fn init_process() {
     // static `extern "C"` callback and carries no context.
     unsafe {
         gpui_macos_set_window_closed_hook(Some(on_gpui_window_closed), std::ptr::null_mut());
+        gpui_macos_set_style_reconcile_hook(Some(on_gpui_window_style_reconcile));
     }
 }
 
@@ -271,9 +309,88 @@ extern "C" fn on_gpui_window_closed(window: *mut AnyObject, _ctx: *mut std::ffi:
 /// No-op on macOS: diagnostic DPI logging is Windows-only.
 pub fn log_window_dpi(_window: &Window, _reason: &str) {}
 
-/// macOS uses native traffic lights rather than custom caption buttons.
-pub fn render_window_controls(_window: &Window, _hidden: bool) -> Option<gpui_kit::AnyElement> {
-    None
+/// macOS uses native traffic lights in rounded mode, and subtle hover-revealed traffic lights
+/// in square borderless mode (where `NSWindowStyleMaskTitled` is absent).
+pub fn render_window_controls(
+    window: &Window,
+    hidden: bool,
+    explicit_locked: bool,
+) -> Option<gpui_kit::AnyElement> {
+    if hidden || window.is_fullscreen() || !is_square_window(window) {
+        return None;
+    }
+    use gpui_kit::{InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div, px, rgba};
+    let active = window.is_window_active();
+    let dot = |id: &'static str, color: u32, inactive: u32| {
+        let fill = if active { color } else { inactive };
+        div()
+            .id(id)
+            .w(px(12.0))
+            .h(px(12.0))
+            .rounded_full()
+            .bg(rgba(fill))
+            .border_1()
+            .border_color(rgba(0x00000028))
+            .hover(|s| s.opacity(0.85))
+    };
+    let close_btn = dot("mac-square-close", 0xff5f57ff, 0x555555ff).on_mouse_down(
+        MouseButton::Left,
+        |_e, window, cx| {
+            // `windowShouldClose:` re-enters GPUI (`on_window_should_close` borrows the app and the
+            // window), so it must not run inside this input handler where both are borrowed:
+            // run it from a foreground task, outside the `AppCell` borrow.
+            let handle = Window::window_handle(window);
+            let weak = ns_window_from_window(window).map(|w| Weak::from_retained(&w));
+            cx.spawn(async move |cx| {
+                let should = match weak {
+                    Some(weak) => {
+                        let Some(win) = weak.load() else { return };
+                        let ok: Bool = unsafe { msg_send![&*win, windowShouldClose: &*win] };
+                        ok.as_bool()
+                    }
+                    None => true,
+                };
+                if should {
+                    let _ = cx.update(|cx| {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    });
+                }
+            })
+            .detach();
+        },
+    );
+    let min_btn = dot("mac-square-min", 0xfebc2eff, 0x555555ff).on_mouse_down(
+        MouseButton::Left,
+        |_e, window, _cx| {
+            window.minimize_window();
+        },
+    );
+    let zoom_btn = dot("mac-square-zoom", 0x28c840ff, 0x555555ff).on_mouse_down(
+        MouseButton::Left,
+        move |_e, window, cx| {
+            // Same as `Action::MaximizeWindow` / title-bar double-click: only an explicit lock
+            // blocks maximize; the maximized-only lock is released so a zoomed window restores.
+            if !explicit_locked && super::window_locked(window) {
+                set_window_locked(window, false);
+            }
+            super::toggle_maximize_window(window, cx);
+        },
+    );
+    Some(
+        div()
+            .id("mac-square-traffic-lights")
+            .absolute()
+            .left(px(crate::shell::tab_strip::LIGHTS_X))
+            .top(px(crate::shell::tab_strip::LIGHTS_Y))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .occlude()
+            .child(close_btn)
+            .child(min_btn)
+            .child(zoom_btn)
+            .into_any_element(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -319,10 +436,22 @@ thread_local! {
     /// Windows configured to maximize in their own macOS Space (`maximizeOverTaskbar`, `#130`).
     static MAXIMIZE_OWN_SPACE: std::cell::RefCell<std::collections::HashSet<usize>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
-    /// Original `(cornerRadius, masksToBounds)` of each window's `NSThemeFrame` layer saved before
-    /// clearing rounding (`roundedWindowCorners = false`) so toggling `false -> true` restores it.
-    static SAVED_THEME_CORNERS: std::cell::RefCell<HashMap<usize, (f64, bool)>> =
+    /// Original non-fullscreen base `styleMask` (without `Resizable`) saved before switching to
+    /// borderless square mode so toggling back to rounded restores the exact AppKit mask.
+    static SAVED_STYLE_MASK: std::cell::RefCell<HashMap<usize, usize>> =
         std::cell::RefCell::new(HashMap::new());
+    /// Windows currently styled as square/borderless (`windowStyle == "square"`).
+    static SQUARE_WINDOWS: std::cell::RefCell<std::collections::HashSet<usize>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+    /// Per-window logical resize border widths for square borderless edge dragging (`#133`).
+    static RESIZE_BORDER_PX: std::cell::RefCell<HashMap<usize, u32>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// Active edge-resize monitor and drag state for borderless square windows.
+    static EDGE_RESIZE: std::cell::RefCell<EdgeResizeManager> =
+        std::cell::RefCell::new(EdgeResizeManager::default());
+    /// Windows currently marked transparent by `set_window_flags` (overlay mode).
+    static TRANSPARENT_WINDOWS: std::cell::RefCell<std::collections::HashSet<usize>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 fn remember_restored_bounds(
@@ -799,6 +928,11 @@ pub fn window_is_maximized(window: &Window) -> bool {
     }) || window.is_maximized()
 }
 
+/// macOS/Linux minimize through the platform window (`SW_MINIMIZE` style repair is Windows-only).
+pub fn minimize_window(window: &Window) {
+    window.minimize_window();
+}
+
 /// The green Zoom button on a borderless-style window can leave `isZoomed` false; the window still fills
 /// its screen's work area, which is what the square corners and the missing border follow.
 fn zoom_fills_work_area(ns_window: &NSWindow) -> bool {
@@ -856,51 +990,150 @@ pub fn content_screen_origin(window: &Window) -> Option<[f64; 2]> {
     unsafe { ns_view_screen_origin(&content, &ns_window, primary_h) }
 }
 
-/// Whether macOS `set_rounded_corners` should clear `NSThemeFrame`'s layer corner radius.
-/// When `rounded == true` or in native fullscreen, `content_layer` and `CAMetalLayer` stay
-/// unmasked (`cornerRadius = 0.0`, `masksToBounds = NO`) so AppKit's native `NSThemeFrame`
-/// provides system continuous corners in windowed mode and un-rounded edges in fullscreen.
-pub(crate) const fn macos_clear_theme_frame_rounding(rounded: bool, is_fullscreen: bool) -> bool {
-    !rounded && !is_fullscreen
+fn is_square_window(window: &Window) -> bool {
+    ns_window_key(window)
+        .is_some_and(|key| SQUARE_WINDOWS.with(|set| set.borrow().contains(&key)))
 }
 
-/// Toggle rounded corners on macOS (`#119`) without changing `styleMask` or disturbing traffic lights.
-/// Never applies a circular clip to `content_layer` or `CAMetalLayer`, preserving AppKit's native
-/// continuous window corners in windowed mode and unclipped corners in native fullscreen.
+/// Compute the target `NSWindow.styleMask` for `windowStyle` (`square` vs `rounded`), lock state,
+/// and fullscreen state. Fullscreen windows keep their current mask untouched.
+pub(crate) fn macos_target_style_mask(
+    current_mask: usize,
+    saved_titled_base: Option<usize>,
+    square: bool,
+    locked: bool,
+    is_fullscreen: bool,
+) -> usize {
+    if is_fullscreen {
+        return current_mask;
+    }
+    if square {
+        if locked {
+            NS_WINDOW_STYLE_MASK_BORDERLESS
+        } else {
+            NS_WINDOW_STYLE_MASK_RESIZABLE
+        }
+    } else {
+        let base = saved_titled_base.unwrap_or(DEFAULT_TITLED_STYLE_MASK)
+            & !NS_WINDOW_STYLE_MASK_RESIZABLE
+            & !NS_WINDOW_STYLE_MASK_FULL_SCREEN;
+        if locked {
+            base
+        } else {
+            base | NS_WINDOW_STYLE_MASK_RESIZABLE
+        }
+    }
+}
+
+/// Whether an `NSWindow` should show its system drop shadow (never in overlay or square mode).
+pub(crate) const fn macos_has_shadow(transparent: bool, square: bool) -> bool {
+    !transparent && !square
+}
+
+/// Switch between titled rounded chrome (`rounded == true`) and PureRef-style borderless square
+/// chrome without shadow (`rounded == false`) at runtime on macOS.
+///
+/// Removing `NSWindowStyleMaskTitled` eliminates the macOS 26 system corner mask and glass outline;
+/// `GPUIWindow` overrides `canBecomeKeyWindow` / `canBecomeMainWindow` so key focus stays intact.
 pub fn set_rounded_corners(window: &Window, rounded: bool) {
-    let Some(content) = ns_view_from_window(window) else { return };
-    let Some(ns_window) = content.window() else { return };
+    let Some(view) = ns_view_from_window(window) else { return };
+    let Some(ns_window) = view.window() else { return };
     let key = Retained::as_ptr(&ns_window) as usize;
-    let style_mask: usize = unsafe { msg_send![&*ns_window, styleMask] };
-    let is_fullscreen = window.is_fullscreen() || (style_mask & NS_WINDOW_STYLE_MASK_FULL_SCREEN) != 0;
-    let clear_theme = macos_clear_theme_frame_rounding(rounded, is_fullscreen);
-    // SAFETY: main thread, live AppKit views & CALayers.
-    unsafe {
-        if let Some(theme_frame) = content.superview() {
-            let layer: *mut AnyObject = msg_send![&*theme_frame, layer];
-            if !layer.is_null() {
-                if clear_theme {
-                    SAVED_THEME_CORNERS.with(|map| {
-                        map.borrow_mut().entry(key).or_insert_with(|| {
-                            let radius: f64 = msg_send![layer, cornerRadius];
-                            let masks: Bool = msg_send![layer, masksToBounds];
-                            (radius, masks.as_bool())
-                        });
-                    });
-                    let _: () = msg_send![layer, setCornerRadius: 0.0f64];
-                    let _: () = msg_send![layer, setMasksToBounds: Bool::NO];
-                } else if rounded && !is_fullscreen {
-                    let saved = SAVED_THEME_CORNERS.with(|map| map.borrow_mut().remove(&key));
-                    if let Some((radius, masks)) = saved {
-                        let _: () = msg_send![layer, setCornerRadius: radius];
-                        let _: () = msg_send![layer, setMasksToBounds: Bool::new(masks)];
-                    }
+    let square = !rounded;
+    SQUARE_WINDOWS.with(|set| {
+        let mut set = set.borrow_mut();
+        if square {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+    });
+    let hint = window.is_fullscreen() || window.is_simple_fullscreen();
+    reconcile_window_style(&ns_window, &view, hint);
+}
+
+/// Whether a reconcile pass must re-assert the titled chrome: a transparent titlebar with a hidden
+/// title for a rounded (non-square) window outside fullscreen and miniaturize. A temporary Titled
+/// mask (zoom, fullscreen, minimize) resets both, and AppKit does not restore them on exit.
+pub(crate) const fn macos_syncs_titled_chrome(
+    square: bool,
+    is_fullscreen: bool,
+    miniaturized: bool,
+) -> bool {
+    !square && !is_fullscreen && !miniaturized
+}
+
+/// Re-apply the style mask, shadow and resize monitor that the registries (`SQUARE_WINDOWS`,
+/// `LOCKED_WINDOWS`, `TRANSPARENT_WINDOWS`) call for. Idempotent. Fullscreen and miniaturized
+/// windows keep their (temporary) mask; `gpui_macos_set_style_reconcile_hook` re-runs this once the
+/// transition ends, so a style switch made mid-transition is never lost to a stale saved mask.
+///
+/// `view` is the GPUI view (the `NSView` subclass that implements `keyDown:` and
+/// `NSTextInputClient`), never the plain `contentView` container: `setStyleMask:` resigns the first
+/// responder and only the GPUI view can take it back.
+fn reconcile_window_style(ns_window: &NSWindow, view: &NSView, fullscreen_hint: bool) {
+    let key = ns_window as *const NSWindow as usize;
+    let square = SQUARE_WINDOWS.with(|set| set.borrow().contains(&key));
+    let current_mask: usize = unsafe { msg_send![ns_window, styleMask] };
+    let is_fullscreen = fullscreen_hint || (current_mask & NS_WINDOW_STYLE_MASK_FULL_SCREEN) != 0;
+    let miniaturized: Bool = unsafe { msg_send![ns_window, isMiniaturized] };
+    let miniaturized = miniaturized.as_bool();
+    let locked = LOCKED_WINDOWS.with(|set| set.borrow().contains(&key));
+    if !is_fullscreen && !miniaturized {
+        if square && (current_mask & NS_WINDOW_STYLE_MASK_TITLED) != 0 {
+            let base = current_mask & !NS_WINDOW_STYLE_MASK_RESIZABLE & !NS_WINDOW_STYLE_MASK_FULL_SCREEN;
+            SAVED_STYLE_MASK.with(|map| {
+                map.borrow_mut().entry(key).or_insert(base);
+            });
+        }
+        let saved_base = if square {
+            None
+        } else {
+            SAVED_STYLE_MASK.with(|map| map.borrow_mut().remove(&key))
+        };
+        let next_mask = macos_target_style_mask(current_mask, saved_base, square, locked, false);
+        if next_mask != current_mask {
+            // SAFETY: main thread, live `NSWindow` and `NSView`. `setStyleMask:` resigns key-window
+            // status and the first responder, so it goes through the shared helper that restores
+            // the key window and the GPUI view.
+            unsafe {
+                let prev_frame = ns_window.frame();
+                gpui_macos_set_style_mask_keeping_focus(
+                    ns_window as *const NSWindow as *mut AnyObject,
+                    view as *const NSView as *mut AnyObject,
+                    next_mask,
+                );
+                let new_frame = ns_window.frame();
+                if (new_frame.origin.x - prev_frame.origin.x).abs() > 0.5
+                    || (new_frame.origin.y - prev_frame.origin.y).abs() > 0.5
+                    || (new_frame.size.width - prev_frame.size.width).abs() > 0.5
+                    || (new_frame.size.height - prev_frame.size.height).abs() > 0.5
+                {
+                    ns_window.setFrame_display_animate(prev_frame, true, false);
                 }
             }
         }
-        // Always leave content_layer and CAMetalLayer unmasked so fullscreen is never clipped
-        // and native NSThemeFrame continuous rounding works cleanly in windowed mode.
-        let content_layer: *mut AnyObject = msg_send![&*content, layer];
+        // SAFETY: main thread, live `NSWindow`. Lock state applies to both chromes.
+        unsafe {
+            let _: () = msg_send![ns_window, setMovable: Bool::new(!locked)];
+        }
+        // Adding or removing `NSWindowStyleMaskTitled` resets the titlebar transparency/visibility,
+        // and a fullscreen-entry temporary Titled mask can leave the final mask unchanged, so the
+        // rounded chrome is re-asserted on every reconcile instead of only when the mask changed.
+        if macos_syncs_titled_chrome(square, is_fullscreen, miniaturized) {
+            // SAFETY: main thread, live `NSWindow`.
+            unsafe {
+                let _: () = msg_send![ns_window, setTitlebarAppearsTransparent: Bool::YES];
+                let _: () = msg_send![ns_window, setTitleVisibility: 1isize];
+            }
+        }
+    }
+    let transparent = TRANSPARENT_WINDOWS.with(|set| set.borrow().contains(&key));
+    ns_window.setHasShadow(macos_has_shadow(transparent, square));
+    sync_edge_resize_monitor();
+    // Leave content_layer and CAMetalLayer unmasked so fullscreen and square mode have zero corner clip.
+    unsafe {
+        let content_layer: *mut AnyObject = msg_send![view, layer];
         if !content_layer.is_null() {
             let _: () = msg_send![content_layer, setCornerRadius: 0.0f64];
             let _: () = msg_send![content_layer, setMasksToBounds: Bool::NO];
@@ -911,7 +1144,41 @@ pub fn set_rounded_corners(window: &Window, rounded: bool) {
                 let _: () = msg_send![&*entry.layer, setMasksToBounds: Bool::NO];
             }
         });
-        let _: () = msg_send![&*ns_window, invalidateShadow];
+        let _: () = msg_send![ns_window, invalidateShadow];
+    }
+}
+
+/// Called by `gpui-fast-macos` after fullscreen exit / failed fullscreen entry / deminiaturize
+/// instead of restoring a stale pre-transition mask: re-derive the chrome from the current
+/// window-style state and hand keyboard focus back to `native_view`.
+extern "C" fn on_gpui_window_style_reconcile(
+    window: *mut AnyObject,
+    native_view: *mut AnyObject,
+) {
+    if window.is_null() {
+        return;
+    }
+    // SAFETY: AppKit main thread; `window` is a live GPUI `NSWindow` and `native_view` its live GPUI
+    // view for the callback's duration.
+    unsafe {
+        let ns_window: &NSWindow = &*(window as *const NSWindow);
+        let view: Option<Retained<NSView>> = if native_view.is_null() {
+            // Only a host passing no view can reach this; the container cannot hold focus, but the
+            // chrome still has to be reconciled.
+            msg_send![ns_window, contentView]
+        } else {
+            Retained::retain(native_view.cast::<NSView>())
+        };
+        let Some(view) = view else { return };
+        // A deminiaturized / fullscreen-exiting window can reach this callback before AppKit has
+        // re-keyed it (`isKeyWindow` is still false), so make the window key explicitly instead of
+        // trusting the pre-transition state.
+        let _: () = msg_send![ns_window, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
+        reconcile_window_style(ns_window, &view, false);
+        // The reconcile may have changed the mask again (`Rounded -> Square` on exit): restore the
+        // first responder afterwards. It must be the GPUI view — `contentView` returns NO from
+        // `acceptsFirstResponder`, which is what broke keyboard/IME here.
+        let _: Bool = msg_send![ns_window, makeFirstResponder: Retained::as_ptr(&view)];
     }
 }
 
@@ -942,8 +1209,281 @@ pub fn set_maximize_over_taskbar(window: &Window, own_space: bool) {
     }
 }
 
-/// Store the logical resize border width (`#133`); macOS AppKit handles native window edge hit-testing.
-pub fn set_resize_border_width(_window: &Window, _width_px: u32) {}
+/// Store the logical resize border width (`#133`) for borderless square edge dragging.
+pub fn set_resize_border_width(window: &Window, width_px: u32) {
+    let Some(key) = ns_window_key(window) else { return };
+    RESIZE_BORDER_PX.with(|map| {
+        map.borrow_mut().insert(key, width_px);
+    });
+}
+
+#[derive(Clone)]
+struct ActiveEdgeResize {
+    window_key: usize,
+    window: Weak<NSWindow>,
+    edge: super::ResizeEdge,
+    start_mouse: NSPoint,
+    start_frame: [f64; 4],
+    min_size: [f64; 2],
+}
+
+#[derive(Default)]
+struct EdgeResizeManager {
+    monitor: Option<Retained<AnyObject>>,
+    active: Option<ActiveEdgeResize>,
+    cursor_window_key: Option<usize>,
+}
+
+/// Hit-test a local top-left logical point inside a square borderless window of `size = [w, h]`.
+/// Caps the top edge band at 6 pt so the hover-revealed tab strip (`TAB_TOP = 6`) and traffic
+/// lights (`LIGHTS_Y = 13.5`) remain directly clickable.
+pub(crate) fn hit_test_square_resize_edge(
+    size: [i32; 2],
+    pt: [i32; 2],
+    border_px: i32,
+) -> Option<super::ResizeEdge> {
+    let [w, h] = size;
+    let [x, y] = pt;
+    if border_px <= 0 || w <= 0 || h <= 0 || x < 0 || x >= w || y < 0 || y >= h {
+        return None;
+    }
+    let b = border_px.min(w / 2).min(h / 2).max(1);
+    let top_b = b.min(6);
+    // Keep the hover-revealed traffic lights (left edge `LIGHTS_X`) clickable at any border width.
+    let side_b = b.min(crate::shell::tab_strip::LIGHTS_X as i32);
+    let on_left = x < side_b;
+    let on_right = x >= w - b;
+    let on_top = y < top_b;
+    let on_bottom = y >= h - b;
+    match (on_left, on_right, on_top, on_bottom) {
+        (true, _, true, _) => Some(super::ResizeEdge::TopLeft),
+        (_, true, true, _) => Some(super::ResizeEdge::TopRight),
+        (true, _, _, true) => Some(super::ResizeEdge::BottomLeft),
+        (_, true, _, true) => Some(super::ResizeEdge::BottomRight),
+        (true, _, _, _) => Some(super::ResizeEdge::Left),
+        (_, true, _, _) => Some(super::ResizeEdge::Right),
+        (_, _, true, _) => Some(super::ResizeEdge::Top),
+        (_, _, _, true) => Some(super::ResizeEdge::Bottom),
+        _ => None,
+    }
+}
+
+/// Compute the updated AppKit `[x, y, w, h]` window frame (bottom-left origin) when dragging
+/// `edge` by `(dx, dy)` in AppKit screen points from `start`, clamped to `min_size`.
+pub(crate) fn resize_appkit_frame_for_edge(
+    start: [f64; 4],
+    edge: super::ResizeEdge,
+    dx: f64,
+    dy: f64,
+    min_size: [f64; 2],
+) -> [f64; 4] {
+    let [mut x, mut y, mut w, mut h] = start;
+    let min_w = min_size[0].max(1.0);
+    let min_h = min_size[1].max(1.0);
+    let right = x + w;
+    let top = y + h;
+    use super::ResizeEdge as E;
+    if matches!(edge, E::Left | E::TopLeft | E::BottomLeft) {
+        let next_w = (w - dx).max(min_w);
+        x = right - next_w;
+        w = next_w;
+    }
+    if matches!(edge, E::Right | E::TopRight | E::BottomRight) {
+        w = (w + dx).max(min_w);
+    }
+    if matches!(edge, E::Top | E::TopLeft | E::TopRight) {
+        h = (h + dy).max(min_h);
+    }
+    if matches!(edge, E::Bottom | E::BottomLeft | E::BottomRight) {
+        let next_h = (h - dy).max(min_h);
+        y = top - next_h;
+        h = next_h;
+    }
+    [x, y, w, h]
+}
+
+unsafe fn resize_cursor_for_edge(edge: super::ResizeEdge) -> *mut AnyObject {
+    use super::ResizeEdge as E;
+    unsafe {
+        match edge {
+            E::Left | E::Right => msg_send![class!(NSCursor), resizeLeftRightCursor],
+            E::Top | E::Bottom => msg_send![class!(NSCursor), resizeUpDownCursor],
+            E::TopLeft | E::BottomRight => {
+                msg_send![class!(NSCursor), _windowResizeNorthWestSouthEastCursor]
+            }
+            E::TopRight | E::BottomLeft => {
+                msg_send![class!(NSCursor), _windowResizeNorthEastSouthWestCursor]
+            }
+        }
+    }
+}
+
+fn clear_owned_edge_cursor(expected_key: Option<usize>) {
+    let prev = EDGE_RESIZE.with(|cell| {
+        let mut mgr = cell.borrow_mut();
+        // The cursor moved on (another window, or off an edge): release whichever window owns it.
+        let _ = expected_key;
+        mgr.cursor_window_key.take()
+    });
+    if let Some(key) = prev {
+        unsafe {
+            gpui_macos_set_custom_cursor_for_window(key as *mut AnyObject, std::ptr::null_mut());
+            let arrow: *mut AnyObject = msg_send![class!(NSCursor), arrowCursor];
+            if !arrow.is_null() {
+                let _: () = msg_send![arrow, set];
+            }
+        }
+    }
+}
+
+fn sync_edge_resize_monitor() {
+    let any_square = SQUARE_WINDOWS.with(|s| !s.borrow().is_empty());
+    if any_square {
+        let need_install = EDGE_RESIZE.with(|cell| cell.borrow().monitor.is_none());
+        if need_install {
+            let block = RcBlock::new(|event_ptr: std::ptr::NonNull<NSEvent>| -> *mut NSEvent {
+                let event = unsafe { event_ptr.as_ref() };
+                if handle_edge_resize_event(event) {
+                    std::ptr::null_mut()
+                } else {
+                    event_ptr.as_ptr()
+                }
+            });
+            let mask = NSEventMask::MouseMoved
+                | NSEventMask::LeftMouseDown
+                | NSEventMask::LeftMouseDragged
+                | NSEventMask::LeftMouseUp
+                | NSEventMask::MouseExited;
+            let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
+            EDGE_RESIZE.with(|cell| {
+                let mut mgr = cell.borrow_mut();
+                if mgr.monitor.is_none() {
+                    mgr.monitor = monitor;
+                } else if let Some(m) = monitor {
+                    unsafe { NSEvent::removeMonitor(&m) };
+                }
+            });
+        }
+    } else {
+        let removed = EDGE_RESIZE.with(|cell| {
+            let mut mgr = cell.borrow_mut();
+            mgr.active = None;
+            mgr.monitor.take()
+        });
+        clear_owned_edge_cursor(None);
+        if let Some(m) = removed {
+            unsafe { NSEvent::removeMonitor(&m) };
+        }
+    }
+}
+
+fn handle_edge_resize_event(event: &NSEvent) -> bool {
+    let kind = event.r#type();
+    if kind == NSEventType::LeftMouseDragged {
+        let active = EDGE_RESIZE.with(|cell| cell.borrow().active.clone());
+        if let Some(drag) = active {
+            if let Some(win) = drag.window.load() {
+                let cur = NSEvent::mouseLocation();
+                let next = resize_appkit_frame_for_edge(
+                    drag.start_frame,
+                    drag.edge,
+                    cur.x - drag.start_mouse.x,
+                    cur.y - drag.start_mouse.y,
+                    drag.min_size,
+                );
+                let rect = NSRect::new(
+                    NSPoint::new(next[0], next[1]),
+                    NSSize::new(next[2], next[3]),
+                );
+                win.setFrame_display_animate(rect, true, false);
+            }
+            return true;
+        }
+        return false;
+    }
+    if kind == NSEventType::LeftMouseUp {
+        let had = EDGE_RESIZE.with(|cell| cell.borrow_mut().active.take().is_some());
+        if had {
+            clear_owned_edge_cursor(None);
+            return true;
+        }
+        return false;
+    }
+    if kind == NSEventType::MouseExited {
+        // Leaving the window without a final mouse-moved would leave the resize cursor stuck.
+        clear_owned_edge_cursor(None);
+        return false;
+    }
+    if kind != NSEventType::MouseMoved && kind != NSEventType::LeftMouseDown {
+        return false;
+    }
+    let Some(ns_window) = (unsafe {
+        let w: Option<Retained<NSWindow>> = msg_send![event, window];
+        w
+    }) else {
+        clear_owned_edge_cursor(None);
+        return false;
+    };
+    let key = Retained::as_ptr(&ns_window) as usize;
+    let is_square = SQUARE_WINDOWS.with(|s| s.borrow().contains(&key));
+    if !is_square {
+        clear_owned_edge_cursor(Some(key));
+        return false;
+    }
+    let locked = LOCKED_WINDOWS.with(|s| s.borrow().contains(&key));
+    let click_through = CLICK_THROUGH.with(|c| {
+        c.borrow().windows.get(&key).is_some_and(|s| s.active)
+    });
+    let style_mask: usize = unsafe { msg_send![&*ns_window, styleMask] };
+    let fullscreen = (style_mask & NS_WINDOW_STYLE_MASK_FULL_SCREEN) != 0;
+    // A zoomed window may be edge-resized unless it is locked (`lockWindowMaximized` off).
+    if locked || click_through || fullscreen {
+        clear_owned_edge_cursor(Some(key));
+        return false;
+    }
+    let frame = ns_window.frame();
+    let screen_pt = NSEvent::mouseLocation();
+    let lx = (screen_pt.x - frame.origin.x).round() as i32;
+    let ly = ((frame.origin.y + frame.size.height) - screen_pt.y).round() as i32;
+    let border_px = RESIZE_BORDER_PX.with(|map| {
+        map.borrow().get(&key).copied().unwrap_or(super::DEFAULT_RESIZE_BORDER_WIDTH)
+    }) as i32;
+    let Some(edge) = hit_test_square_resize_edge(
+        [frame.size.width.round() as i32, frame.size.height.round() as i32],
+        [lx, ly],
+        border_px,
+    ) else {
+        clear_owned_edge_cursor(Some(key));
+        return false;
+    };
+    unsafe {
+        let cursor = resize_cursor_for_edge(edge);
+        if !cursor.is_null() {
+            gpui_macos_set_custom_cursor_for_window(key as *mut AnyObject, cursor);
+            let _: () = msg_send![cursor, set];
+            EDGE_RESIZE.with(|cell| {
+                cell.borrow_mut().cursor_window_key = Some(key);
+            });
+        }
+    }
+    if kind == NSEventType::LeftMouseDown {
+        let min_sz: NSSize = unsafe { msg_send![&*ns_window, contentMinSize] };
+        let min_w = min_sz.width.max(f64::from(theme::WINDOW_MIN_W));
+        let min_h = min_sz.height.max(f64::from(theme::WINDOW_MIN_H));
+        EDGE_RESIZE.with(|cell| {
+            cell.borrow_mut().active = Some(ActiveEdgeResize {
+                window_key: key,
+                window: Weak::from_retained(&ns_window),
+                edge,
+                start_mouse: screen_pt,
+                start_frame: [frame.origin.x, frame.origin.y, frame.size.width, frame.size.height],
+                min_size: [min_w, min_h],
+            });
+        });
+        return true;
+    }
+    false
+}
 
 /// Activate MiRef and bring `window` to key focus (`focusOnDrop`, `#128`).
 pub fn focus_window(window: &Window) {
@@ -981,13 +1521,27 @@ pub fn set_window_locked(window: &Window, locked: bool) {
     unsafe {
         let _: () = msg_send![&*ns_window, setMovable: Bool::new(!locked)];
         let mask: usize = msg_send![&*ns_window, styleMask];
+        let miniaturized: Bool = msg_send![&*ns_window, isMiniaturized];
+        if (mask & NS_WINDOW_STYLE_MASK_FULL_SCREEN) != 0 || miniaturized.as_bool() {
+            // The transition-end reconcile re-applies the lock from `LOCKED_WINDOWS`.
+            return;
+        }
         let next = if locked {
             mask & !NS_WINDOW_STYLE_MASK_RESIZABLE
         } else {
             mask | NS_WINDOW_STYLE_MASK_RESIZABLE
         };
         if next != mask {
-            let _: () = msg_send![&*ns_window, setStyleMask: next];
+            // `setStyleMask:` resigns key status and the first responder; the shared helper keeps
+            // the window key and the GPUI view receiving keyboard/IME input.
+            let view = ns_view_from_window(window)
+                .map(|v| Retained::as_ptr(&v) as *mut AnyObject)
+                .unwrap_or(std::ptr::null_mut());
+            gpui_macos_set_style_mask_keeping_focus(
+                Retained::as_ptr(&ns_window) as *mut AnyObject,
+                view,
+                next,
+            );
         }
     }
 }
@@ -1015,18 +1569,29 @@ pub fn toggle_maximize_window(window: &Window, cx: &mut gpui_kit::App) {
         return;
     }
     let weak = Weak::from_retained(&ns_window);
+    // The GPUI view is retained by the window's content view, so it outlives this deferred block as
+    // long as `weak` still loads.
+    let view = ns_view_from_window(window)
+        .map(|v| Retained::as_ptr(&v) as *mut AnyObject)
+        .unwrap_or(std::ptr::null_mut());
     cx.defer(move |_| {
         let Some(win) = weak.load() else { return };
         unsafe {
             let mask: usize = msg_send![&*win, styleMask];
-            let need_restore = (mask & NS_WINDOW_STYLE_MASK_RESIZABLE) == 0;
-            if need_restore {
-                let _: () = msg_send![&*win, setStyleMask: mask | NS_WINDOW_STYLE_MASK_RESIZABLE];
+            // `zoom:` is a no-op without Titled + Resizable; borderless square windows get both
+            // temporarily and the original mask back right after. Each `setStyleMask:` keeps the
+            // window key and the GPUI view as first responder.
+            let temp = mask
+                | NS_WINDOW_STYLE_MASK_RESIZABLE
+                | NS_WINDOW_STYLE_MASK_TITLED
+                | NS_WINDOW_STYLE_MASK_FULL_SIZE_CONTENT_VIEW;
+            let win_ptr = Retained::as_ptr(&win) as *mut AnyObject;
+            if temp != mask {
+                gpui_macos_set_style_mask_keeping_focus(win_ptr, view, temp);
             }
             let _: () = msg_send![&*win, zoom: std::ptr::null_mut::<AnyObject>()];
-            if need_restore {
-                let cur: usize = msg_send![&*win, styleMask];
-                let _: () = msg_send![&*win, setStyleMask: cur & !NS_WINDOW_STYLE_MASK_RESIZABLE];
+            if temp != mask {
+                gpui_macos_set_style_mask_keeping_focus(win_ptr, view, mask);
             }
         }
     });
@@ -1089,6 +1654,9 @@ pub fn set_window_buttons(window: &Window, hidden: bool) {
     // SAFETY: gpui's handle is its live content view, and this runs on the main thread.
     let content = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
     let Some(ns_window) = content.window() else { return };
+    if is_square_window(window) {
+        return;
+    }
     use objc2_app_kit::NSWindowButton as B;
     let buttons = [B::CloseButton, B::MiniaturizeButton, B::ZoomButton].map(|b| ns_window.standardWindowButton(b));
     // Never toggle `hidden`: AppKit re-lays the titlebar after an unhide (and after our frame change),
@@ -1171,12 +1739,21 @@ pub fn set_window_flags(
     let content = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
     let Some(ns_window) = content.window() else { return };
     let key = Retained::as_ptr(&ns_window) as usize;
+    TRANSPARENT_WINDOWS.with(|set| {
+        let mut set = set.borrow_mut();
+        if transparent {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+    });
+    let square = SQUARE_WINDOWS.with(|set| set.borrow().contains(&key));
     levels::apply(&ns_window, key, level);
     ns_window.setOpaque(!transparent);
     let clear = objc2_app_kit::NSColor::clearColor();
     let normal = objc2_app_kit::NSColor::windowBackgroundColor();
     ns_window.setBackgroundColor(Some(if transparent { &clear } else { &normal }));
-    ns_window.setHasShadow(!transparent);
+    ns_window.setHasShadow(macos_has_shadow(transparent, square));
     ns_window.setAlphaValue(if opacity.is_finite() { opacity.clamp(0.05, 1.) } else { 1. });
     LAYERS.with(|l| {
         if let Some(entry) = l.borrow().get(&key) {
@@ -1742,30 +2319,51 @@ pub fn write_clipboard_text(text: String, cx: &mut gpui_kit::Context<crate::Stud
     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
 }
 
-/// Write `public.utf8-plain-text` and `public.png` into ONE NSPasteboard item.
-///
-/// `gpui`'s own writer keeps only the string when an item has several entries, so this talks to AppKit
-/// directly; `clearContents` then two typed writes is how one pasteboard item carries both flavours.
+const MIREF_ITEMS_UTI: &str = "com.miref.items";
+
+unsafe fn build_rich_pasteboard_item(plan: &super::RichClipboardPlan<'_>) -> Retained<AnyObject> {
+    unsafe {
+        let item: Retained<AnyObject> = msg_send![class!(NSPasteboardItem), new];
+        if let Some(items) = plan.items {
+            let value = NSData::with_bytes(items.as_bytes());
+            let kind = NSString::from_str(MIREF_ITEMS_UTI);
+            let _: Bool = msg_send![&*item, setData: &*value, forType: &*kind];
+        }
+        if let Some(plain) = &plan.plain_text {
+            let value = NSString::from_str(plain);
+            let kind = NSString::from_str("public.utf8-plain-text");
+            let _: Bool = msg_send![&*item, setString: &*value, forType: &*kind];
+        }
+        if let Some(png) = plan.png {
+            let value = NSData::with_bytes(png);
+            let kind = NSString::from_str("public.png");
+            let _: Bool = msg_send![&*item, setData: &*value, forType: &*kind];
+        }
+        item
+    }
+}
+
+unsafe fn write_rich_to_pasteboard(pasteboard: *mut AnyObject, plan: &super::RichClipboardPlan<'_>) {
+    if pasteboard.is_null() || plan.is_empty() {
+        return;
+    }
+    unsafe {
+        let _: isize = msg_send![pasteboard, clearContents];
+        let item = build_rich_pasteboard_item(plan);
+        let array = NSArray::from_retained_slice(&[item]);
+        let _: Bool = msg_send![pasteboard, writeObjects: &*array];
+    }
+}
+
+/// Write the private MiRef payload and optional `public.png` into one pasteboard item.
 pub fn write_clipboard_rich(text: String, png: Option<Vec<u8>>, _cx: &mut gpui_kit::Context<crate::Studio>) {
-    if text.is_empty() && png.is_none() {
+    let plan = super::plan_rich_clipboard(&text, png.as_deref());
+    if plan.is_empty() {
         return;
     }
     unsafe {
         let pasteboard: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
-        if pasteboard.is_null() {
-            return;
-        }
-        let _: isize = msg_send![pasteboard, clearContents];
-        if !text.is_empty() {
-            let value = NSString::from_str(&text);
-            let kind = NSString::from_str("public.utf8-plain-text");
-            let _: Bool = msg_send![pasteboard, setString: &*value, forType: &*kind];
-        }
-        if let Some(png) = png {
-            let value = NSData::with_bytes(&png);
-            let kind = NSString::from_str("public.png");
-            let _: Bool = msg_send![pasteboard, setData: &*value, forType: &*kind];
-        }
+        write_rich_to_pasteboard(pasteboard, &plan);
     }
 }
 
@@ -1785,38 +2383,53 @@ fn image_uti(mime: &str) -> Option<&'static str> {
     })
 }
 
-/// Write ONE pasteboard item: the payload text, the exact encoded image under its UTI, and a `public.png`
+unsafe fn build_image_pasteboard_item(plan: &super::ImageClipboardPlan<'_>) -> Retained<AnyObject> {
+    unsafe {
+        let item: Retained<AnyObject> = msg_send![class!(NSPasteboardItem), new];
+        let set = |kind: &str, data: &NSData| {
+            let kind = NSString::from_str(kind);
+            let _: Bool = msg_send![&*item, setData: data, forType: &*kind];
+        };
+        if let Some(items) = plan.items {
+            set(MIREF_ITEMS_UTI, &NSData::with_bytes(items.as_bytes()));
+        }
+        if let Some((mime, bytes)) = plan.exact
+            && let Some(uti) = image_uti(mime)
+        {
+            set(uti, &NSData::with_bytes(bytes));
+        }
+        if let Some(png) = plan.png {
+            set("public.png", &NSData::with_bytes(png));
+        }
+        item
+    }
+}
+
+unsafe fn write_image_to_pasteboard(pasteboard: *mut AnyObject, plan: &super::ImageClipboardPlan<'_>) {
+    if pasteboard.is_null() || plan.is_empty() {
+        return;
+    }
+    unsafe {
+        let _: isize = msg_send![pasteboard, clearContents];
+        let item = build_image_pasteboard_item(plan);
+        let array = NSArray::from_retained_slice(&[item]);
+        let _: Bool = msg_send![pasteboard, writeObjects: &*array];
+    }
+}
+
+/// Write ONE pasteboard item: the private payload, the exact encoded image under its UTI, and a `public.png`
 /// rendition next to non-PNG bytes (`compat`, decoded off the UI thread by `platform::compat_png`, which uses
 /// ImageIO for what Rust cannot decode). Nothing is decoded here: this runs on the UI thread.
 pub fn write_clipboard_image(
     text: String, mime: String, bytes: Vec<u8>, compat: Option<Vec<u8>>, _cx: &mut gpui_kit::Context<crate::Studio>,
 ) {
+    let plan = super::plan_image_clipboard(&text, &mime, &bytes, compat.as_deref());
+    if plan.is_empty() {
+        return;
+    }
     unsafe {
         let pasteboard: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
-        if pasteboard.is_null() {
-            return;
-        }
-        let _: isize = msg_send![pasteboard, clearContents];
-        if !text.is_empty() {
-            let value = NSString::from_str(&text);
-            let kind = NSString::from_str("public.utf8-plain-text");
-            let _: Bool = msg_send![pasteboard, setString: &*value, forType: &*kind];
-        }
-        let set = |kind: &str, data: &NSData| {
-            let kind = NSString::from_str(kind);
-            let _: Bool = msg_send![pasteboard, setData: data, forType: &*kind];
-        };
-        if mime == "image/png" {
-            set("public.png", &NSData::with_bytes(&bytes));
-            return;
-        }
-        let exact = NSData::with_bytes(&bytes);
-        if let Some(uti) = image_uti(&mime) {
-            set(uti, &exact);
-        }
-        if let Some(png) = compat {
-            set("public.png", &NSData::with_bytes(&png));
-        }
+        write_image_to_pasteboard(pasteboard, &plan);
     }
 }
 
@@ -3091,11 +3704,44 @@ mod tests {
     }
 
     #[test]
-    fn macos_rounded_corners_never_clips_fullscreen_or_overrides_native_rounding() {
-        assert!(!macos_clear_theme_frame_rounding(true, false), "windowed rounded=true leaves NSThemeFrame native");
-        assert!(!macos_clear_theme_frame_rounding(true, true), "fullscreen rounded=true must not mask");
-        assert!(!macos_clear_theme_frame_rounding(false, true), "fullscreen rounded=false must not touch theme frame");
-        assert!(macos_clear_theme_frame_rounding(false, false), "windowed rounded=false clears theme frame rounding");
+    fn macos_window_style_mask_and_shadow_respect_fullscreen_and_lock() {
+        let titled = DEFAULT_TITLED_STYLE_MASK | NS_WINDOW_STYLE_MASK_RESIZABLE;
+        assert_eq!(macos_target_style_mask(titled, None, true, false, false), NS_WINDOW_STYLE_MASK_RESIZABLE);
+        assert_eq!(macos_target_style_mask(titled, None, true, true, false), NS_WINDOW_STYLE_MASK_BORDERLESS);
+        assert_eq!(
+            macos_target_style_mask(NS_WINDOW_STYLE_MASK_RESIZABLE, Some(DEFAULT_TITLED_STYLE_MASK), false, false, false),
+            titled
+        );
+        assert_eq!(
+            macos_target_style_mask(NS_WINDOW_STYLE_MASK_BORDERLESS, Some(DEFAULT_TITLED_STYLE_MASK), false, true, false),
+            DEFAULT_TITLED_STYLE_MASK
+        );
+        let fullscreen_mask = titled | NS_WINDOW_STYLE_MASK_FULL_SCREEN;
+        assert_eq!(macos_target_style_mask(fullscreen_mask, None, true, false, true), fullscreen_mask);
+
+        assert!(macos_has_shadow(false, false));
+        assert!(!macos_has_shadow(true, false));
+        assert!(!macos_has_shadow(false, true));
+        assert!(!macos_has_shadow(true, true));
+
+        use super::super::ResizeEdge as E;
+        assert_eq!(hit_test_square_resize_edge([800, 600], [3, 300], 10), Some(E::Left));
+        assert_eq!(hit_test_square_resize_edge([800, 600], [795, 595], 10), Some(E::BottomRight));
+        // Top edge caps at 6 pt so tab strip / traffic lights remain clickable.
+        assert_eq!(hit_test_square_resize_edge([800, 600], [200, 4], 10), Some(E::Top));
+        assert_eq!(hit_test_square_resize_edge([800, 600], [200, 8], 10), None);
+        // A wide border never covers the Close dot (starts at x = LIGHTS_X = 13, y 13.5..25.5).
+        assert_eq!(hit_test_square_resize_edge([800, 600], [14, 20], 24), None);
+        assert_eq!(hit_test_square_resize_edge([800, 600], [12, 300], 24), Some(E::Left));
+
+        let start = [100.0, 200.0, 800.0, 600.0];
+        let min = [720.0, 480.0];
+        // Dragging Left edge right past min width clamps at 720 and keeps right edge at 900.
+        assert_eq!(resize_appkit_frame_for_edge(start, E::Left, 200.0, 0.0, min), [180.0, 200.0, 720.0, 600.0]);
+        // Dragging Bottom edge down (-50 in AppKit +y up) grows height to 650 and anchors top at 800.
+        assert_eq!(resize_appkit_frame_for_edge(start, E::Bottom, 0.0, -50.0, min), [100.0, 150.0, 800.0, 650.0]);
+        // Dragging TopRight corner outward (+30, +40) grows width and height while anchoring (100, 200).
+        assert_eq!(resize_appkit_frame_for_edge(start, E::TopRight, 30.0, 40.0, min), [100.0, 200.0, 830.0, 640.0]);
     }
 
     #[test]
@@ -3178,6 +3824,205 @@ mod tests {
             offset_slot.write(NSPoint::new(10.0, 20.0));
             // Screen rect: x = 110, y_bottom = 220, h = 550 => top = 770 => global y = 900 - 770 = 130.
             assert_eq!(ns_view_screen_origin(&view, &win, primary_h), Some([110.0, 130.0]));
+        }
+    }
+
+    #[test]
+    fn macos_style_reconcile_reasserts_titled_chrome_only_outside_transitions() {
+        // Rounded window resting in windowed mode: titlebar stays transparent, title hidden.
+        assert!(macos_syncs_titled_chrome(false, false, false));
+        // Square windows have no titled chrome to restore and no title to hide.
+        assert!(!macos_syncs_titled_chrome(true, false, false));
+        // A transition keeps its temporary Titled mask; the end-of-transition reconcile re-runs this.
+        assert!(!macos_syncs_titled_chrome(false, true, false));
+        assert!(!macos_syncs_titled_chrome(false, false, true));
+        assert!(!macos_syncs_titled_chrome(false, true, true));
+    }
+
+    #[test]
+    fn macos_style_reconcile_refocuses_gpui_view_not_content_view() {
+        use objc2::runtime::{AnyClass, ClassBuilder, Sel};
+        use objc2::sel;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static FOCUSED: AtomicUsize = AtomicUsize::new(0);
+        static CONTENT_VIEW: AtomicUsize = AtomicUsize::new(0);
+
+        extern "C" fn mock_no(_this: &AnyObject, _cmd: Sel) -> Bool {
+            Bool::NO
+        }
+        extern "C" fn mock_resizable(_this: &AnyObject, _cmd: Sel) -> usize {
+            NS_WINDOW_STYLE_MASK_RESIZABLE
+        }
+        extern "C" fn mock_frame(_this: &AnyObject, _cmd: Sel) -> NSRect {
+            NSRect::new(NSPoint::new(0., 0.), NSSize::new(800., 600.))
+        }
+        extern "C" fn mock_void(_this: &AnyObject, _cmd: Sel) {}
+        extern "C" fn mock_void_flag(_this: &AnyObject, _cmd: Sel, _flag: Bool) {}
+        extern "C" fn mock_void_mask(_this: &AnyObject, _cmd: Sel, _mask: usize) {}
+        extern "C" fn mock_void_title_visibility(_this: &AnyObject, _cmd: Sel, _visibility: isize) {}
+        extern "C" fn mock_void_sender(_this: &AnyObject, _cmd: Sel, _sender: *mut AnyObject) {}
+        extern "C" fn mock_null_layer(_this: &AnyObject, _cmd: Sel) -> *mut AnyObject {
+            std::ptr::null_mut()
+        }
+        extern "C" fn mock_content_view(_this: &AnyObject, _cmd: Sel) -> *mut AnyObject {
+            CONTENT_VIEW.load(Ordering::Relaxed) as *mut AnyObject
+        }
+        extern "C" fn mock_make_first_responder(
+            _this: &AnyObject,
+            _cmd: Sel,
+            view: *mut AnyObject,
+        ) -> Bool {
+            FOCUSED.store(view as usize, Ordering::Relaxed);
+            Bool::YES
+        }
+
+        unsafe {
+            let cls = AnyClass::get(c"MiRefTestStyleReconcileObject").unwrap_or_else(|| {
+                let mut b =
+                    ClassBuilder::new(c"MiRefTestStyleReconcileObject", class!(NSObject)).unwrap();
+                b.add_method(sel!(isMiniaturized), mock_no as extern "C" fn(_, Sel) -> Bool);
+                b.add_method(sel!(isKeyWindow), mock_no as extern "C" fn(_, Sel) -> Bool);
+                b.add_method(sel!(isMainWindow), mock_no as extern "C" fn(_, Sel) -> Bool);
+                b.add_method(sel!(styleMask), mock_resizable as extern "C" fn(_, Sel) -> usize);
+                b.add_method(sel!(frame), mock_frame as extern "C" fn(_, Sel) -> NSRect);
+                b.add_method(
+                    sel!(contentView),
+                    mock_content_view as extern "C" fn(_, Sel) -> *mut AnyObject,
+                );
+                b.add_method(
+                    sel!(layer),
+                    mock_null_layer as extern "C" fn(_, Sel) -> *mut AnyObject,
+                );
+                b.add_method(
+                    sel!(makeFirstResponder:),
+                    mock_make_first_responder as extern "C" fn(_, Sel, *mut AnyObject) -> Bool,
+                );
+                b.add_method(
+                    sel!(makeKeyAndOrderFront:),
+                    mock_void_sender as extern "C" fn(_, Sel, *mut AnyObject),
+                );
+                b.add_method(sel!(makeMainWindow), mock_void as extern "C" fn(_, Sel));
+                b.add_method(sel!(setStyleMask:), mock_void_mask as extern "C" fn(_, Sel, usize));
+                b.add_method(sel!(setMovable:), mock_void_flag as extern "C" fn(_, Sel, Bool));
+                b.add_method(sel!(setHasShadow:), mock_void_flag as extern "C" fn(_, Sel, Bool));
+                b.add_method(
+                    sel!(setTitlebarAppearsTransparent:),
+                    mock_void_flag as extern "C" fn(_, Sel, Bool),
+                );
+                b.add_method(
+                    sel!(setTitleVisibility:),
+                    mock_void_title_visibility as extern "C" fn(_, Sel, isize),
+                );
+                b.add_method(sel!(invalidateShadow), mock_void as extern "C" fn(_, Sel));
+                b.register()
+            });
+
+            let window: Retained<AnyObject> = msg_send![cls, new];
+            let native_view: Retained<AnyObject> = msg_send![cls, new];
+            let content: Retained<AnyObject> = msg_send![cls, new];
+            CONTENT_VIEW.store(Retained::as_ptr(&content) as usize, Ordering::Relaxed);
+            FOCUSED.store(0, Ordering::Relaxed);
+
+            // Rounded window (not in `SQUARE_WINDOWS`) whose mask differs from the target, so the
+            // reconcile changes `styleMask` and has to hand focus back to the GPUI view.
+            on_gpui_window_style_reconcile(
+                Retained::as_ptr(&window) as *mut AnyObject,
+                Retained::as_ptr(&native_view) as *mut AnyObject,
+            );
+
+            assert_eq!(
+                FOCUSED.load(Ordering::Relaxed),
+                Retained::as_ptr(&native_view) as usize,
+                "reconcile must restore first responder to the GPUI view, not [ns_window contentView]"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_pasteboard_writes_private_uti_without_plain_text_for_images_and_roundtrips() {
+        unsafe fn obj_types(obj: *mut AnyObject) -> Vec<String> {
+            let arr: *mut NSArray<NSString> = unsafe { msg_send![obj, types] };
+            unsafe { arr.as_ref() }
+                .map(|a| a.iter().map(|s| s.to_string()).collect())
+                .unwrap_or_default()
+        }
+
+        unsafe {
+            let png = b"\x89PNG\r\n\x1a\nfake-png";
+            let jpg = b"\xff\xd8\xff\xe0fake-jpg";
+            let img_payload = "miref-items:v2:{\"items\":[{\"kind\":\"image\",\"text\":\"\"}]}";
+            let note_payload = "miref-items:v2:{\"items\":[{\"kind\":\"note\",\"text\":\"Hello\"}]}";
+            let plain_type = NSString::from_str("public.utf8-plain-text");
+
+            // 1. Rich copy of image/group: private UTI + public.png, NO public.utf8-plain-text.
+            let plan = super::super::plan_rich_clipboard(img_payload, Some(png));
+            let item = build_rich_pasteboard_item(&plan);
+            let ptr = Retained::as_ptr(&item).cast_mut();
+            let types = obj_types(ptr);
+            assert!(types.iter().any(|t| t == MIREF_ITEMS_UTI), "missing private UTI: {types:?}");
+            assert!(types.iter().any(|t| t == "public.png"), "missing PNG: {types:?}");
+            assert!(
+                !types.iter().any(|t| t == "public.utf8-plain-text" || t == "NSStringPboardType"),
+                "image copy must not expose plain text: {types:?}"
+            );
+            let read = drag::extract_pasteboard_item(ptr);
+            assert_eq!(read.text.as_deref(), Some(img_payload));
+            assert!(read.images.is_empty(), "private payload skips preview PNG");
+
+            // 2. Single-image exact copy (JPEG + compat PNG): private UTI + public.jpeg + public.png, NO plain text.
+            let img_plan = super::super::plan_image_clipboard(img_payload, "image/jpeg", jpg, Some(png));
+            let item = build_image_pasteboard_item(&img_plan);
+            let ptr = Retained::as_ptr(&item).cast_mut();
+            let types = obj_types(ptr);
+            assert!(types.iter().any(|t| t == MIREF_ITEMS_UTI), "{types:?}");
+            assert!(types.iter().any(|t| t == "public.jpeg"), "{types:?}");
+            assert!(types.iter().any(|t| t == "public.png"), "{types:?}");
+            assert!(!types.iter().any(|t| t == "public.utf8-plain-text"), "{types:?}");
+            let read = drag::extract_pasteboard_item(ptr);
+            assert_eq!(read.text.as_deref(), Some(img_payload));
+
+            // 3. Ungrouped note copy: private UTI + human-readable plain text ("Hello", NOT JSON) + public.png;
+            // reading back inside MiRef still recovers the real items payload, not "Hello".
+            let note_plan = super::super::plan_rich_clipboard(note_payload, Some(png));
+            let item = build_rich_pasteboard_item(&note_plan);
+            let ptr = Retained::as_ptr(&item).cast_mut();
+            let types = obj_types(ptr);
+            assert!(types.iter().any(|t| t == MIREF_ITEMS_UTI), "{types:?}");
+            assert!(types.iter().any(|t| t == "public.utf8-plain-text"), "{types:?}");
+            let plain_ns: *mut NSString = msg_send![&*item, stringForType: &*plain_type];
+            assert_eq!(plain_ns.as_ref().map(|s| s.to_string()).as_deref(), Some("Hello"));
+            let read = drag::extract_pasteboard_item(ptr);
+            assert_eq!(read.text.as_deref(), Some(note_payload));
+
+            // 4. Legacy clipboard with miref-items:v2: in public.utf8-plain-text still reads back.
+            let legacy_item: Retained<AnyObject> = msg_send![class!(NSPasteboardItem), new];
+            let legacy_val = NSString::from_str(img_payload);
+            let _: Bool = msg_send![&*legacy_item, setString: &*legacy_val, forType: &*plain_type];
+            let read = drag::extract_pasteboard_item(Retained::as_ptr(&legacy_item).cast_mut());
+            assert_eq!(read.text.as_deref(), Some(img_payload));
+
+            // 5. Genuine plain text stays plain text.
+            let text_item: Retained<AnyObject> = msg_send![class!(NSPasteboardItem), new];
+            let hex_val = NSString::from_str("#ff00aa");
+            let _: Bool = msg_send![&*text_item, setString: &*hex_val, forType: &*plain_type];
+            let read = drag::extract_pasteboard_item(Retained::as_ptr(&text_item).cast_mut());
+            assert_eq!(read.text.as_deref(), Some("#ff00aa"));
+
+            // 6. Full NSPasteboard round-trip when the pasteboard server is reachable (outside strict sandboxes).
+            let pb: *mut AnyObject = msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
+            if !pb.is_null() {
+                write_rich_to_pasteboard(pb, &plan);
+                let pb_types = obj_types(pb);
+                assert!(pb_types.iter().any(|t| t == MIREF_ITEMS_UTI), "{pb_types:?}");
+                assert!(pb_types.iter().any(|t| t == "public.png"), "{pb_types:?}");
+                assert!(!pb_types.iter().any(|t| t == "public.utf8-plain-text"), "{pb_types:?}");
+                let snap = drag::extract_pasteboard_sync(pb);
+                assert_eq!(snap.items.len(), 1);
+                assert_eq!(snap.items[0].text.as_deref(), Some(img_payload));
+                assert!(snap.items[0].images.is_empty());
+                let _: () = msg_send![pb, releaseGlobally];
+            }
         }
     }
 }

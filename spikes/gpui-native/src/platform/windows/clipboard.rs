@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Duration;
-use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
     SetClipboardData,
@@ -23,6 +23,7 @@ const CLIPBOARD_OPEN_ATTEMPTS: usize = 6;
 const CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(10);
 const MAX_PUREREF_BINARY_BYTES: usize = 16 * 1024 * 1024;
 
+static CF_MIREF_ITEMS: LazyLock<u32> = LazyLock::new(|| register_format(w!("MiRef Items")));
 pub(super) static CF_GIF: LazyLock<u32> = LazyLock::new(|| register_format(w!("GIF")));
 pub(super) static CF_IMAGE_GIF: LazyLock<u32> = LazyLock::new(|| register_format(w!("image/gif")));
 pub(super) static CF_IMAGE_WEBP: LazyLock<u32> = LazyLock::new(|| register_format(w!("image/webp")));
@@ -94,9 +95,9 @@ pub(super) fn registered_image_formats() -> [(u32, &'static str); 14] {
 struct ClipboardGuard;
 
 impl ClipboardGuard {
-    fn open() -> Option<Self> {
+    fn open(owner: Option<HWND>) -> Option<Self> {
         for attempt in 0..CLIPBOARD_OPEN_ATTEMPTS {
-            if unsafe { OpenClipboard(None) }.is_ok() {
+            if unsafe { OpenClipboard(owner) }.is_ok() {
                 return Some(Self);
             }
             if attempt + 1 < CLIPBOARD_OPEN_ATTEMPTS {
@@ -108,6 +109,16 @@ impl ClipboardGuard {
             std::io::Error::last_os_error()
         );
         None
+    }
+
+    fn open_for_write() -> Option<Self> {
+        let owner = super::fallback_owner_hwnd_raw().map(|raw| HWND(raw as *mut _));
+        let guard = Self::open(owner)?;
+        if let Err(err) = unsafe { EmptyClipboard() } {
+            eprintln!("miref: EmptyClipboard failed: {err}");
+            return None;
+        }
+        Some(guard)
     }
 }
 
@@ -178,13 +189,19 @@ pub fn read_clipboard() -> SyncSnapshot {
     // Promised `.url` shortcuts come back as URLs (or local paths) on the same item.
     let promised = super::drag::clipboard_promised_files();
 
-    let Some(_guard) = ClipboardGuard::open() else {
+    let Some(_guard) = ClipboardGuard::open(None) else {
         return if promised.promised_files.is_empty() && promised.urls.is_empty() && promised.local_paths.is_empty() {
             SyncSnapshot::default()
         } else {
             SyncSnapshot { items: vec![promised] }
         };
     };
+    if let Some(text) = read_clipboard_bytes(*CF_MIREF_ITEMS)
+        .and_then(|bytes| decode_utf8_nul(&bytes))
+        .and_then(super::super::clipboard_items_text)
+    {
+        return SyncSnapshot { items: vec![SyncItem { text: Some(text), ..Default::default() }] };
+    }
     let mut item = promised;
 
     // 1. Local files (CF_HDROP).
@@ -283,27 +300,26 @@ fn exact_formats(mime: &str) -> Vec<u32> {
     }
 }
 
-/// ONE clipboard item: the payload text, the exact encoded image under its registered formats, and the PNG
+/// ONE clipboard item: the private payload, the exact encoded image under its registered formats, and the PNG
 /// rendition (the bytes themselves for a PNG, else `compat`) as "PNG", CF_DIBV5 and CF_DIB.
 pub fn write_clipboard_image(text: &str, mime: &str, bytes: &[u8], compat: Option<&[u8]>) {
-    let png = if mime == "image/png" { Some(bytes) } else { compat };
-    let bitmaps = png.and_then(png_to_bitmaps);
-    let Some(_guard) = ClipboardGuard::open() else {
+    let plan = super::super::plan_image_clipboard(text, mime, bytes, compat);
+    if plan.is_empty() {
+        return;
+    }
+    let bitmaps = plan.png.and_then(png_to_bitmaps);
+    let Some(_guard) = ClipboardGuard::open_for_write() else {
         return;
     };
-    if let Err(err) = unsafe { EmptyClipboard() } {
-        eprintln!("miref: EmptyClipboard failed: {err}");
-        return;
+    if let Some(items) = plan.items {
+        set_clipboard_items(items);
     }
-    if !text.is_empty() {
-        set_clipboard_utf16(text);
-    }
-    if mime != "image/png" {
-        for format in exact_formats(mime) {
-            set_clipboard_bytes(format, bytes);
+    if let Some((exact_mime, exact_bytes)) = plan.exact {
+        for format in exact_formats(exact_mime) {
+            set_clipboard_bytes(format, exact_bytes);
         }
     }
-    if let Some(png) = png {
+    if let Some(png) = plan.png {
         set_clipboard_bytes(*CF_PNG, png);
     }
     if let Some((dibv5, dib)) = bitmaps {
@@ -388,23 +404,46 @@ fn png_to_bitmaps(png: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 }
 
 pub fn write_clipboard_text(text: &str) {
-    let Some(_guard) = ClipboardGuard::open() else {
+    let Some(_guard) = ClipboardGuard::open_for_write() else {
         return;
     };
-    if let Err(err) = unsafe { EmptyClipboard() } {
-        eprintln!("miref: EmptyClipboard failed: {err}");
-        return;
-    }
     set_clipboard_utf16(text);
 }
 
-/// Put text and a PNG (with its CF_DIBV5/CF_DIB bitmaps) into ONE clipboard item; an empty `text` writes the
-/// image alone, no PNG writes the text alone.
+/// Put the private payload and optional PNG (with its CF_DIBV5/CF_DIB bitmaps) on the clipboard.
 pub fn write_clipboard_rich(text: &str, png: Option<&[u8]>) {
-    match png {
-        Some(png) => write_clipboard_image(text, "image/png", png, None),
-        None => write_clipboard_text(text),
+    let plan = super::super::plan_rich_clipboard(text, png);
+    if plan.is_empty() {
+        return;
     }
+    let bitmaps = plan.png.and_then(png_to_bitmaps);
+    let Some(_guard) = ClipboardGuard::open_for_write() else {
+        return;
+    };
+    if let Some(items) = plan.items {
+        set_clipboard_items(items);
+    }
+    if let Some(plain) = &plan.plain_text {
+        set_clipboard_utf16(plain);
+    }
+    if let Some(png) = plan.png {
+        set_clipboard_bytes(*CF_PNG, png);
+    }
+    if let Some((dibv5, dib)) = bitmaps {
+        set_clipboard_bytes(CF_DIBV5.0 as u32, &dibv5);
+        set_clipboard_bytes(CF_DIB.0 as u32, &dib);
+    }
+}
+
+fn set_clipboard_items(text: &str) {
+    let format = *CF_MIREF_ITEMS;
+    if format == 0 {
+        return;
+    }
+    // A terminator separates the UTF-8 payload from any HGLOBAL allocation padding.
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(0);
+    set_clipboard_bytes(format, &bytes);
 }
 
 /// Write UTF-16 text into the already-open, emptied clipboard.

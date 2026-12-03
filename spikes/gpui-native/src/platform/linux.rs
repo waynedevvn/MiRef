@@ -78,7 +78,11 @@ pub fn init_process() {}
 pub fn log_window_dpi(_window: &Window, _reason: &str) {}
 
 /// Linux relies on native window manager / compositor chrome rather than custom caption buttons.
-pub fn render_window_controls(_window: &Window, _hidden: bool) -> Option<gpui_kit::AnyElement> {
+pub fn render_window_controls(
+    _window: &Window,
+    _hidden: bool,
+    _explicit_locked: bool,
+) -> Option<gpui_kit::AnyElement> {
     None
 }
 
@@ -249,6 +253,11 @@ pub fn window_minimized(_window: &Window) -> bool {
 
 pub fn window_is_maximized(window: &Window) -> bool {
     window.is_maximized() || window.is_fullscreen()
+}
+
+/// macOS/Linux minimize through the platform window (`SW_MINIMIZE` style repair is Windows-only).
+pub fn minimize_window(window: &Window) {
+    window.minimize_window();
 }
 
 pub fn toggle_maximize_window(window: &Window, _cx: &mut gpui_kit::App) {
@@ -640,6 +649,30 @@ const CLIP_IMAGE_MIMES: &[&str] = &[
     "image/jpeg",
     "image/tiff",
 ];
+const MIREF_CLIPBOARD_MIME: &str = "application/x-miref+json";
+
+fn clipboard_companion_path() -> PathBuf {
+    crate::store::temp_dir(&crate::store::FileStore::config_root()).join("miref-clipboard-items.txt")
+}
+
+fn write_clipboard_companion(image_bytes: Option<&[u8]>, items: Option<&str>) {
+    let path = clipboard_companion_path();
+    if let (Some(bytes), Some(payload)) = (image_bytes, items)
+        && let Some(record) = super::encode_clipboard_companion(bytes, payload)
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, record);
+    } else {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+fn read_clipboard_companion(image_bytes: &[u8]) -> Option<String> {
+    let record = std::fs::read(clipboard_companion_path()).ok()?;
+    super::match_clipboard_companion(&record, image_bytes)
+}
 
 fn run_clip_read(wayland: bool, args: &[&str]) -> Option<Vec<u8>> {
     let cmd = if wayland { "wl-paste" } else { "xclip" };
@@ -705,6 +738,14 @@ pub fn read_clipboard() -> SyncSnapshot {
     let has = |mime: &str| targets.iter().any(|t| t.eq_ignore_ascii_case(mime));
     let mut item = SyncItem::default();
 
+    if has(MIREF_CLIPBOARD_MIME)
+        && let Some(raw) = read_clip_mime(wayland, MIREF_CLIPBOARD_MIME)
+        && let Ok(text) = String::from_utf8(raw)
+        && let Some(text) = super::clipboard_items_text(text)
+    {
+        return SyncSnapshot { items: vec![SyncItem { text: Some(text), ..Default::default() }] };
+    }
+
     if has("text/uri-list")
         && let Some(raw) = read_clip_mime(wayland, "text/uri-list")
     {
@@ -732,6 +773,9 @@ pub fn read_clipboard() -> SyncSnapshot {
                 read_clip_mime_max(wayland, mime, image_cap)
             }
         {
+            if let Some(payload) = read_clipboard_companion(&bytes) {
+                return SyncSnapshot { items: vec![SyncItem { text: Some(payload), ..Default::default() }] };
+            }
             item.images.push(RawImage { uti: mime.to_owned(), bytes });
             break;
         }
@@ -815,42 +859,58 @@ fn pipe_to_command(program: &str, args: &[&str], data: &[u8]) -> bool {
     child.wait().is_ok_and(|s| s.success())
 }
 
-/// Put a PNG image on the system clipboard. GPUI's Linux backend currently writes text only,
-/// so we use `wl-copy --type image/png` on Wayland and `xclip -selection clipboard -t image/png` on X11.
-/// Linux clipboard tools copy one MIME type at a time: rich copy keeps the text, or the image alone.
+fn write_clipboard_mime_bytes(mime: String, bytes: Vec<u8>, thread_name: &str) {
+    let wayland = is_wayland_session();
+    let _ = std::thread::Builder::new().name(thread_name.into()).spawn(move || {
+        let ok = if wayland {
+            pipe_to_command("wl-copy", &["--type", &mime], &bytes)
+        } else {
+            pipe_to_command("xclip", &["-selection", "clipboard", "-t", &mime, "-i"], &bytes)
+        };
+        if !ok {
+            eprintln!("miref: could not copy {mime} to clipboard (install wl-clipboard or xclip)");
+        }
+    });
+}
+
+/// Put a PNG image or private MiRef payload on the system clipboard. Single-MIME Linux CLI tools
+/// (`wl-copy`/`xclip`) expose the PNG to other apps while a hash-keyed companion file lets MiRef
+/// restore the real items on paste (same window, another tab/window, or after restart).
 pub fn write_clipboard_rich(text: String, png: Option<Vec<u8>>, cx: &mut Context<crate::Studio>) {
-    if text.is_empty() {
+    let plan = super::plan_rich_clipboard(&text, png.as_deref());
+    if plan.is_empty() {
+        return;
+    }
+    if let Some(png_bytes) = plan.png {
+        write_clipboard_companion(Some(png_bytes), plan.items);
         if let Some(png) = png {
             write_clipboard_png(png, cx);
         }
-    } else {
-        write_clipboard_text(text, cx);
+    } else if let Some(items) = plan.items {
+        write_clipboard_companion(None, None);
+        write_clipboard_mime_bytes(MIREF_CLIPBOARD_MIME.into(), items.as_bytes().to_vec(), "miref-clip-items");
     }
 }
 
-/// One clipboard owner offers one type here: the payload text for `Cmd/Ctrl+C`, else the PNG (the rendition of
-/// a non-PNG original), else the exact bytes under their MIME.
+/// Put an image (PNG rendition or exact MIME) on the clipboard; never writes the MiRef JSON as plain text.
 pub fn write_clipboard_image(
     text: String, mime: String, bytes: Vec<u8>, compat: Option<Vec<u8>>, cx: &mut Context<crate::Studio>,
 ) {
-    if !text.is_empty() {
-        write_clipboard_text(text, cx);
-    } else if mime == "image/png" {
-        write_clipboard_png(bytes, cx);
-    } else if let Some(png) = compat {
-        write_clipboard_png(png, cx);
-    } else {
-        let wayland = is_wayland_session();
-        let _ = std::thread::Builder::new().name("miref-clip-image".into()).spawn(move || {
-            let ok = if wayland {
-                pipe_to_command("wl-copy", &["--type", &mime], &bytes)
-            } else {
-                pipe_to_command("xclip", &["-selection", "clipboard", "-t", &mime, "-i"], &bytes)
-            };
-            if !ok {
-                eprintln!("miref: could not copy {mime} to clipboard (install wl-clipboard or xclip)");
-            }
-        });
+    let plan = super::plan_image_clipboard(&text, &mime, &bytes, compat.as_deref());
+    if plan.is_empty() {
+        return;
+    }
+    if let Some(png_bytes) = plan.png {
+        write_clipboard_companion(Some(png_bytes), plan.items);
+        let owned_png = if mime == "image/png" { bytes } else { compat.unwrap_or_default() };
+        write_clipboard_png(owned_png, cx);
+    } else if let Some((exact_mime, exact_bytes)) = plan.exact {
+        let exact_mime = exact_mime.to_owned();
+        write_clipboard_companion(Some(exact_bytes), plan.items);
+        write_clipboard_mime_bytes(exact_mime, bytes, "miref-clip-image");
+    } else if let Some(items) = plan.items {
+        write_clipboard_companion(None, None);
+        write_clipboard_mime_bytes(MIREF_CLIPBOARD_MIME.into(), items.as_bytes().to_vec(), "miref-clip-items");
     }
 }
 

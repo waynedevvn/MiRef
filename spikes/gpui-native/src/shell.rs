@@ -139,6 +139,9 @@ pub struct ShellUi {
     pub(crate) minimap_cache: Option<(String, std::sync::Arc<ref_core::panels::minimap::Model>)>,
     /// Focus handle of the currently open colour popover so dragging blurs text inputs without breaking Escape.
     pub(crate) popover_focus: Option<FocusHandle>,
+    /// Local GPUI widget popovers (`ColorWell`, `Stepper`, `Combobox`, `Select`) currently open, keyed
+    /// by widget id -> owning panel, so auto-hide chrome stays revealed while interacting with them.
+    pub(crate) open_local_popovers: std::collections::HashMap<String, Panel>,
     /// Outer height the Adjust Color panel may use, keyed by popover id, so it never covers the selected image.
     pub(crate) popover_max_height: std::collections::HashMap<String, f32>,
     /// Scroll handle for the Layers & pages list so the selected row scrolls into view.
@@ -323,6 +326,27 @@ impl Studio {
         Some((el, width))
     }
 
+    pub(crate) fn left_panel_width(&self) -> Option<f32> {
+        self.core.panel(Panel::Layers).map(|_| LAYERS_W)
+    }
+
+    pub(crate) fn right_panel_width(&self) -> Option<f32> {
+        if self.core.panel(Panel::Properties).is_some() {
+            let multi = self.core.selection().len() > 1;
+            let text = self
+                .core
+                .selection()
+                .first()
+                .and_then(|id| self.core.board()?.get(id))
+                .is_some_and(board::is_text);
+            Some(if multi { PROP_MULTI_W } else if text { theme::TEXT_INSPECTOR_W } else { PROP_SINGLE_W })
+        } else if self.core.panel(Panel::Comments).is_some() {
+            Some(COMMENTS_W)
+        } else {
+            None
+        }
+    }
+
     /// Render the floating board islands, side/inline panels, mode HUDs and open menus.
     pub(super) fn shell(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.bare {
@@ -330,9 +354,15 @@ impl Studio {
         }
         let working = self.core.working();
         let receded = self.core.chrome_receded();
-        let (top_shown, bottom_shown) = (self.titlebar_revealed(), self.bottom_revealed());
+        let (titlebar_shown, top_shown, bottom_shown) = (
+            self.titlebar_revealed(),
+            self.topbar_revealed(window, cx),
+            self.bottom_revealed(),
+        );
+        let (left_shown, right_shown) = (self.left_panel_revealed(window, cx), self.right_panel_revealed(window, cx));
         // Edge chrome fades 150 ms in and out; fully hidden it is not mounted at all.
         let (top_alpha, bottom_alpha) = (self.top_alpha(), self.bottom_alpha());
+        let (left_alpha, right_alpha) = (self.left_alpha(), self.right_alpha());
         if self.edge_fading() {
             window.request_animation_frame();
         }
@@ -342,7 +372,7 @@ impl Studio {
         // or while the window is locked in place).
         // On Windows, `WindowControlArea::Drag` returns `HTCAPTION` from `WM_NCHITTEST` so native
         // Aero Snap, dragging, and double-click maximize work without consuming `WM_NCLBUTTONDBLCLK`.
-        if top_shown && !self.core.modes().overlay && !self.core.modes().window_locked {
+        if titlebar_shown && !self.core.modes().overlay && !self.core.modes().window_locked {
             let drag_strip = div()
                 .id("win-drag-strip")
                 .absolute()
@@ -468,20 +498,7 @@ impl Studio {
         } else {
             theme::SPACE_14
         };
-        let right_panel_w = if self.core.panel(Panel::Properties).is_some() {
-            let multi = self.core.selection().len() > 1;
-            let text = self
-                .core
-                .selection()
-                .first()
-                .and_then(|id| self.core.board()?.get(id))
-                .is_some_and(board::is_text);
-            Some(if multi { PROP_MULTI_W } else if text { theme::TEXT_INSPECTOR_W } else { PROP_SINGLE_W })
-        } else if self.core.panel(Panel::Comments).is_some() {
-            Some(COMMENTS_W)
-        } else {
-            None
-        };
+        let right_panel_w = right_shown.then(|| self.right_panel_width()).flatten();
         let minimap_el = self
             .core
             .panel(Panel::Minimap)
@@ -541,7 +558,7 @@ impl Studio {
         }
 
         // Floating media playback bar (23-media-player.html).
-        if let Some(player) = self.core.panel(Panel::Player) {
+        if let Some(player) = self.core.panel(Panel::Player).filter(|_| bottom_shown) {
             let rendered = ui_view::render(self, &player, Panel::Player, window, cx);
             let el = self.track_interactive_rect(rendered);
             out.push(
@@ -552,13 +569,14 @@ impl Studio {
                     .right_0()
                     .flex()
                     .justify_center()
+                    .when(bottom_alpha < 1., |d| d.opacity(bottom_alpha))
                     .child(el)
                     .into_any_element(),
             );
         }
 
         // Docked side panels: Layers (left), Properties (right), Comments (right).
-        out.extend(self.render_side_panels(window, cx));
+        out.extend(self.render_side_panels(left_shown, right_shown, left_alpha, right_alpha, window, cx));
 
         // Overlay HUD and Focus mode exit hint (12-focus-mode.html, 13-overlay-mode.html).
         if let Some(overlay) = self.core.panel(Panel::Overlay) {
@@ -831,6 +849,10 @@ impl Studio {
 
     fn render_side_panels(
         &mut self,
+        left_shown: bool,
+        right_shown: bool,
+        left_alpha: f32,
+        right_alpha: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -853,14 +875,17 @@ impl Studio {
         }
         let mut out = Vec::new();
         match chosen {
-            Some(Panel::Layers) if let Some(node) = layers => {
-                out.push(self.render_layers_panel(&node, window, cx));
+            Some(Panel::Layers) if left_shown && let Some(node) = layers => {
+                let el = self.render_layers_panel(&node, window, cx);
+                out.push(if left_alpha < 1. { div().opacity(left_alpha).child(el).into_any_element() } else { el });
             }
-            Some(Panel::Properties) if let Some(node) = props => {
-                out.push(self.render_properties_panel(&node, window, cx));
+            Some(Panel::Properties) if right_shown && let Some(node) = props => {
+                let el = self.render_properties_panel(&node, window, cx);
+                out.push(if right_alpha < 1. { div().opacity(right_alpha).child(el).into_any_element() } else { el });
             }
-            Some(Panel::Comments) if let Some(node) = comments => {
-                out.push(self.render_comments_panel(&node, Panel::Comments, window, cx));
+            Some(Panel::Comments) if right_shown && let Some(node) = comments => {
+                let el = self.render_comments_panel(&node, Panel::Comments, window, cx);
+                out.push(if right_alpha < 1. { div().opacity(right_alpha).child(el).into_any_element() } else { el });
             }
             _ => {}
         }
@@ -987,13 +1012,20 @@ impl Studio {
             .into_any_element()
     }
 
+    fn right_dock_top(&self, window: &Window) -> f32 {
+        let windows_caption_visible = self.core.win_caption_clear_w() > 0.0
+            && !self.bare
+            && !self.hides_caption_controls(window);
+        right_dock_top(tab_strip::offset(self), windows_caption_visible)
+    }
+
     fn render_properties_panel(
         &mut self,
         node: &UiNode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let side_top = SIDE_TOP + tab_strip::offset(self);
+        let side_top = self.right_dock_top(window);
         let multi = self.core.selection().len() > 1;
         let text = self.core.selection().first().and_then(|id| self.core.board()?.get(id)).is_some_and(board::is_text);
         let width = if multi { PROP_MULTI_W } else if text { theme::TEXT_INSPECTOR_W } else { PROP_SINGLE_W };
@@ -1134,7 +1166,7 @@ impl Studio {
         }
         panel_surface("comments-panel", COMMENTS_W)
             .absolute()
-            .top(px(side_top))
+            .top(px(self.right_dock_top(window)))
             .right_0()
             .bottom(px(SIDE_BOTTOM))
             .px(px(theme::SPACE_14))
@@ -1633,9 +1665,29 @@ impl Studio {
     }
 }
 
+/// Top inset for right-docked side panels: below the tab strip when shown, and never under
+/// the always-visible Windows caption buttons (`top: 0, right: 0`) when the strip is hidden.
+const fn right_dock_top(strip_offset: f32, windows_caption_visible: bool) -> f32 {
+    let base = SIDE_TOP + strip_offset;
+    if windows_caption_visible && base < theme::WIN_CAPTION_BTN_H {
+        theme::WIN_CAPTION_BTN_H
+    } else {
+        base
+    }
+}
+
 #[cfg(test)]
 mod strip_actions_tests {
-    use super::{strip_actions_width, UiNode, Widget};
+    use super::{right_dock_top, strip_actions_width, UiNode, Widget};
+    use ref_core::theme;
+
+    #[test]
+    fn right_dock_top_clears_always_visible_windows_caption_buttons() {
+        assert_eq!(right_dock_top(0.0, true), theme::WIN_CAPTION_BTN_H);
+        assert_eq!(right_dock_top(theme::TITLEBAR_H, true), theme::TITLEBAR_H);
+        assert_eq!(right_dock_top(0.0, false), 0.0);
+        assert_eq!(right_dock_top(theme::TITLEBAR_H, false), theme::TITLEBAR_H);
+    }
 
     #[test]
     fn strip_actions_are_found_by_id_when_the_left_island_is_absent() {

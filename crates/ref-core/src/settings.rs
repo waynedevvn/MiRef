@@ -409,14 +409,6 @@ pub fn specs() -> &'static [Spec] {
             default: Default::Bool(false),
         },
         Spec {
-            key: "pinToolbars",
-            label: tr_key("Pin toolbars"),
-            group: tr_key("Canvas"),
-            scope: Scope::User,
-            kind: Kind::Bool,
-            default: Default::Bool(false),
-        },
-        Spec {
             key: "dragIntoGroups",
             label: tr_key("Add items dropped into a group"),
             group: tr_key("Canvas"),
@@ -582,20 +574,20 @@ pub fn specs() -> &'static [Spec] {
             default: Default::Str("hover"),
         },
         Spec {
-            key: "windowBorder",
-            label: tr_key("Window border"),
+            key: "uiPinned",
+            label: tr_key("Pin UI"),
             group: tr_key("Appearance"),
             scope: Scope::User,
             kind: Kind::Bool,
             default: Default::Bool(true),
         },
         Spec {
-            key: "roundedWindowCorners",
-            label: tr_key("Rounded window corners"),
+            key: "windowStyle",
+            label: tr_key("Window style"),
             group: tr_key("Appearance"),
             scope: Scope::User,
-            kind: Kind::Bool,
-            default: Default::Bool(true),
+            kind: Kind::Choice(&[("rounded", tr_key("Rounded")), ("square", tr_key("Square (PureRef)"))]),
+            default: Default::Str("rounded"),
         },
         Spec {
             key: "periodicSave",
@@ -1046,6 +1038,51 @@ impl std::fmt::Display for SettingError {
 
 impl std::error::Error for SettingError {}
 
+/// Window appearance style (`windowStyle` setting).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowStyle {
+    /// Rounded OS window corners, system outline/shadow, and subtle 1 px MiRef border.
+    #[default]
+    Rounded,
+    /// Sharp 90° corners, no system outline, no 1 px MiRef border, and no drop shadow (PureRef-like).
+    Square,
+}
+
+impl WindowStyle {
+    /// Parse a `windowStyle` string setting (`"square"` vs `"rounded"`), defaulting to [`Self::Rounded`].
+    pub fn from_setting(raw: Option<&str>) -> Self {
+        match raw {
+            Some(v) if v.eq_ignore_ascii_case("square") => Self::Square,
+            _ => Self::Rounded,
+        }
+    }
+
+    /// Resolve the window style from a setting lookup, mapping legacy `roundedWindowCorners` and
+    /// `windowBorder` booleans when `windowStyle` is absent.
+    pub fn from_lookup<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> Self {
+        if let Some(Value::Text(raw)) = get("windowStyle") {
+            if raw.eq_ignore_ascii_case("square") {
+                return Self::Square;
+            }
+            if raw.eq_ignore_ascii_case("rounded") {
+                return Self::Rounded;
+            }
+        }
+        if matches!(get("roundedWindowCorners"), Some(Value::Bool(false)))
+            || matches!(get("windowBorder"), Some(Value::Bool(false)))
+        {
+            Self::Square
+        } else {
+            Self::Rounded
+        }
+    }
+
+    /// Whether this style uses square, borderless, shadowless PureRef-like framing.
+    pub const fn is_square(self) -> bool {
+        matches!(self, Self::Square)
+    }
+}
+
 /// Hidden marker (not a schema key) saved once the old "miref" navigation default moved to "pureref".
 const NAV_MIGRATED: &str = "navPresetMigrated";
 
@@ -1193,11 +1230,26 @@ impl Settings {
     pub fn from_json(text: &str) -> Self {
         let mut settings = Self::new();
         let mut has_view_filter = false;
+        let mut has_window_style = false;
+        let mut legacy_rounded: Option<bool> = None;
+        let mut legacy_border: Option<bool> = None;
         let mut nav_migrated = false;
         if let Ok(serde_json::Value::Object(values)) = serde_json::from_str(text) {
             for (key, raw) in values {
                 if key == NAV_MIGRATED {
                     nav_migrated = true;
+                    continue;
+                }
+                if key == "roundedWindowCorners" {
+                    if let serde_json::Value::Bool(v) = raw {
+                        legacy_rounded = Some(v);
+                    }
+                    continue;
+                }
+                if key == "windowBorder" {
+                    if let serde_json::Value::Bool(v) = raw {
+                        legacy_border = Some(v);
+                    }
                     continue;
                 }
                 if key == "shortcuts" {
@@ -1226,11 +1278,20 @@ impl Settings {
                     continue;
                 }
                 if let Ok(value) = serde_json::from_value(raw) {
-                    if settings.set(&key, value).is_ok() && key == "viewFilter" {
-                        has_view_filter = true;
+                    if settings.set(&key, value).is_ok() {
+                        if key == "viewFilter" {
+                            has_view_filter = true;
+                        } else if key == "windowStyle" {
+                            has_window_style = true;
+                        }
                     }
                 }
             }
+        }
+        // Map legacy `roundedWindowCorners` / `windowBorder` booleans into `windowStyle` when no
+        // explicit `windowStyle` is present: turning off either moves the user to Square (PureRef).
+        if !has_window_style && (legacy_rounded == Some(false) || legacy_border == Some(false)) {
+            let _ = settings.set("windowStyle", Value::Text("square".into()));
         }
         // One-time move off the old default "miref" preset (no Option-drag pan) to PureRef controls. The marker
         // is written with every save, so a user who picks "miref" again afterwards keeps it.
@@ -1573,5 +1634,38 @@ mod tests {
             Some(&Value::Text("/lib".into())),
             "the saving tab adopts the merged file as its new base"
         );
+    }
+
+    #[test]
+    fn window_style_defaults_migrates_legacy_keys_and_roundtrips() {
+        assert_eq!(Settings::new().get("windowStyle"), Some(&Value::Text("rounded".into())));
+        assert_eq!(Settings::new().get("roundedWindowCorners"), None);
+        assert_eq!(Settings::new().get("windowBorder"), None);
+
+        let cases = [
+            (r#"{}"#, "rounded", WindowStyle::Rounded),
+            (r#"{"roundedWindowCorners":true,"windowBorder":true}"#, "rounded", WindowStyle::Rounded),
+            (r#"{"roundedWindowCorners":false,"windowBorder":false}"#, "square", WindowStyle::Square),
+            (r#"{"roundedWindowCorners":false}"#, "square", WindowStyle::Square),
+            (r#"{"windowBorder":false}"#, "square", WindowStyle::Square),
+            (r#"{"windowStyle":"square"}"#, "square", WindowStyle::Square),
+            (r#"{"windowStyle":"rounded","roundedWindowCorners":false,"windowBorder":false}"#, "rounded", WindowStyle::Rounded),
+            (r#"{"windowStyle":"invalid","roundedWindowCorners":false}"#, "square", WindowStyle::Square),
+            (r#"{"windowStyle":"invalid"}"#, "rounded", WindowStyle::Rounded),
+        ];
+        for (json, expected_str, expected_enum) in cases {
+            let parsed = Settings::from_json(json);
+            assert_eq!(parsed.get("windowStyle"), Some(&Value::Text(expected_str.into())), "json={json}");
+            assert_eq!(WindowStyle::from_lookup(|k| parsed.get(k)), expected_enum, "json={json}");
+            let reparsed = Settings::from_json(&parsed.to_json());
+            assert_eq!(reparsed.get("windowStyle"), Some(&Value::Text(expected_str.into())), "roundtrip={json}");
+        }
+
+        let mut direct = std::collections::HashMap::new();
+        assert_eq!(WindowStyle::from_lookup(|k| direct.get(k)), WindowStyle::Rounded);
+        direct.insert("roundedWindowCorners", Value::Bool(false));
+        assert_eq!(WindowStyle::from_lookup(|k| direct.get(k)), WindowStyle::Square);
+        direct.insert("windowStyle", Value::Text("rounded".into()));
+        assert_eq!(WindowStyle::from_lookup(|k| direct.get(k)), WindowStyle::Rounded);
     }
 }

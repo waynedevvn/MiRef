@@ -822,6 +822,9 @@ struct SelectedGroupCache {
     overlay: bool,
     slide_id: Option<String>,
     selection: Vec<String>,
+    /// The fill picker's live preview: it changes whether the background (and so the frame) is drawn,
+    /// without touching the board revision.
+    fill_preview: Option<(String, Option<String>)>,
     group: Option<CachedGroup>,
 }
 
@@ -928,6 +931,8 @@ pub struct Core {
     pub(crate) coarse_pointer: bool,
     /// Phone layout hint: panels build their compact trees (`set_compact_layout`). Desktop never sets it.
     pub(crate) compact: bool,
+    /// Whether the hosting shell has a hover-capable pointer (`false` on hoverless touch tablets/phones).
+    pub(crate) hover_capable: bool,
     /// The shape the compact tool bar's Shapes slot shows (the last one picked there).
     pub(crate) last_shape: Tool,
     /// The reaction sticker the Sticker tool places next (the last one picked in the dock or the selection bar).
@@ -1076,6 +1081,7 @@ impl Core {
             text_state: text::State::default(),
             coarse_pointer: false,
             compact: false,
+            hover_capable: true,
             last_shape: Tool::Rectangle,
             sticker: sticker::DEFAULT,
             swallow_press: false,
@@ -1260,10 +1266,28 @@ impl Core {
         self.compact
     }
 
-    /// Whether the desktop shell should keep its toolbars visible: always on phone-compact layouts,
-    /// otherwise the `pinToolbars` setting. Only the canvas-first desktop shell reads this.
+    /// Currently open dialog/side panel, if any.
+    pub fn active_dialog(&self) -> Option<ui::Panel> {
+        self.dialog
+    }
+
+    /// Declare whether the host has a hover-capable pointer (`false` on hoverless touch tablets/phones).
+    pub fn set_hover_capable(&mut self, hover: bool) {
+        if self.hover_capable != hover {
+            self.hover_capable = hover;
+            self.invalidate_topbar();
+        }
+    }
+
+    /// Whether chrome auto-hiding (`uiPinned = false`) is reachable on this device and layout.
+    pub fn can_auto_hide_chrome(&self) -> bool {
+        !self.compact && self.hover_capable
+    }
+
+    /// Whether the shell should keep its UI chrome visible: always on compact/hoverless layouts,
+    /// otherwise the `uiPinned` setting (default `true`).
     pub fn chrome_pinned(&self) -> bool {
-        self.compact || modes::setting(self, "pinToolbars")
+        !self.can_auto_hide_chrome() || modes::setting(self, "uiPinned")
     }
 
     /// Whether canvas-first chrome is active (capability set by the desktop shell, never on phone).
@@ -1793,6 +1817,10 @@ impl Core {
                 vec![Effect::View]
             }
             "viewContrast" | "viewLineThreshold" => vec![Effect::View],
+            "uiPinned" => {
+                self.invalidate_topbar();
+                vec![Effect::View]
+            }
             // Settings edits and `settings.json` reloads reapply the window alpha immediately.
             "appOpacity" => vec![modes::window(self), Effect::View],
             "toolStyleDefaults" => {
@@ -2111,6 +2139,13 @@ impl Core {
         self.gesture.active() || (self.editing_text && self.text_state.is_dragging())
     }
 
+    /// Whether a real transform drag is running: a move, resize, rotate or crop whose pointer passed the
+    /// drag slop and produced a preview. A press or click that has not moved is not a drag, so the gizmo
+    /// handles stay solid while a group is merely held (`gizmoFadeInactive`).
+    pub fn transform_dragging(&self) -> bool {
+        self.gesture.transform_dragging()
+    }
+
     /// Whether a held-`S` colour probe gesture is running (the shell forwards drags outside the window to it).
     pub fn color_probe_active(&self) -> bool {
         self.gesture.is_color_probe()
@@ -2205,30 +2240,20 @@ impl Core {
         self.multi_frame_recomputes.get()
     }
 
-    fn selected_group_members(&self) -> Option<Vec<&ref_editor::Node>> {
+    /// The selected group as `(group_id, members)`; the deepest group whose members are exactly the
+    /// selection wins, so a nested child group resolves to itself rather than its outermost ancestor.
+    fn selected_group_members(&self) -> Option<(&str, Vec<&ref_editor::Node>)> {
         if self.selection.len() < 2 { return None; }
         let board = self.board.as_ref()?;
-        let root = board.item_outermost_group(board.get(&self.selection[0])?)?;
-        let ids: std::collections::HashSet<&str> = self.selection.iter().map(String::as_str).collect();
-        let mut members = Vec::with_capacity(self.selection.len());
-        let mut selected_in_group = 0usize;
-        let mut has_visible = false;
-        for item in board.items() {
-            if board.item_outermost_group(item) == Some(root) {
-                let in_sel = ids.contains(item.id.as_str());
-                if self.modes.shows(item) {
-                    if !in_sel {
-                        return None;
-                    }
-                    has_visible = true;
-                    selected_in_group += 1;
-                } else if in_sel {
-                    selected_in_group += 1;
-                }
-                members.push(item);
-            }
-        }
-        (has_visible && selected_in_group == self.selection.len()).then_some(members)
+        let items = board.items();
+        let shown: Vec<_> = items.iter().copied().filter(|item| self.modes.shows(item)).collect();
+        let unshown: Vec<_> = items.iter().copied().filter(|item| !self.modes.shows(item)).collect();
+        let (group, _) = crate::doc::selected_group(board.groups(), &shown, &unshown, &self.selection)?;
+        let members = items
+            .into_iter()
+            .filter(|item| item.group.as_deref().is_some_and(|g| crate::doc::in_group_subtree(board.groups(), g, group)))
+            .collect();
+        Some((group, members))
     }
 
     fn has_remote_previews(&self) -> bool {
@@ -2297,7 +2322,8 @@ impl Core {
                     if cached.board_rev == board_rev
                         && cached.overlay == overlay
                         && cached.slide_id.as_deref() == slide_id
-                        && cached.selection == self.selection =>
+                        && cached.selection == self.selection
+                        && cached.fill_preview == self.group_fill.preview =>
                 {
                     match &cached.group {
                         None => return None,
@@ -2322,6 +2348,7 @@ impl Core {
                 overlay,
                 slide_id: slide_id.map(str::to_owned),
                 selection: self.selection.clone(),
+                fill_preview: self.group_fill.preview.clone(),
                 group: group.clone(),
             });
         }
@@ -2329,18 +2356,21 @@ impl Core {
     }
 
     fn compute_cached_group(&self, zoom: f64) -> Option<CachedGroup> {
-        let members = self.selected_group_members()?;
+        let (group_id, members) = self.selected_group_members()?;
         self.group_frame_recomputes.set(self.group_frame_recomputes.get() + 1);
         let mut zoom_dependent = false;
-        // A locked Group record (Layers lock, bar button) locks the whole group like locked members.
-        let mut locked = self.board.as_ref().is_some_and(|board| {
-            members.first().and_then(|item| board.item_outermost_group(item)).is_some_and(|root| {
-                board.groups().get(root).is_some_and(|g| g.locked)
-            })
-        });
+        // A locked Group record locks the whole group like locked members, at any nesting depth and
+        // through every member (a locked child group inside the selection included); the entered
+        // group's locks are open, so drilling into a locked group gives it live handles again.
+        let entered = self.gesture.entered_group();
+        let groups = self.board.as_ref().map(|board| board.groups());
+        let mut locked = false;
         let mut visible = Vec::with_capacity(members.len());
         for item in &members {
             locked |= item.locked;
+            if let Some(groups) = groups {
+                locked |= crate::gesture::locked_scope(groups, item, entered).is_some();
+            }
             if self.modes.shows(item) {
                 zoom_dependent |= item.keep_screen_size
                     || (item.kind == Kind::Connector
@@ -2349,6 +2379,13 @@ impl Core {
             }
         }
         let mut frame = transform::group_frame(visible.iter().map(|item| item.as_ref()));
+        // A filled group draws its background PAD beyond the members; the selection outline and handles
+        // sit on that background so they match it, instead of a smaller rect inside the fill.
+        if self.fill_drawn(group_id)
+            && let Some([x, y, w, h]) = self.group_fill_rect(group_id)
+        {
+            (frame.x, frame.y, frame.width, frame.height) = (x, y, w, h);
+        }
         frame.locked |= locked;
         Some(CachedGroup { locked, zoom_dependent, frame_zoom: zoom, frame })
     }
@@ -2370,36 +2407,64 @@ impl Core {
             return cached.group.as_ref().map(|g| g.locked);
         }
         if self.has_remote_previews() {
-            let board = self.board.as_ref()?;
-            return self.selected_group_members().map(|members| {
-                members.iter().any(|item| item.locked)
-                    || members.first().and_then(|item| board.item_outermost_group(item)).is_some_and(|root| board.groups().get(root).is_some_and(|g| g.locked))
+            return self.selected_group_members().map(|(_, members)| {
+                let entered = self.gesture.entered_group();
+                let groups = self.board.as_ref().map(|board| board.groups());
+                members.iter().any(|item| {
+                    item.locked
+                        || groups.is_some_and(|groups| crate::gesture::locked_scope(groups, item, entered).is_some())
+                })
             });
         }
         self.cached_selected_group(false, self.shown_camera().zoom).map(|group| group.locked)
     }
 
-    /// Hidden members (Layers, overlay mode) of every outermost group whose shown members are all
-    /// selected: a transform of the selection carries them along and honours their locks.
+    /// Whether `item` is guarded by a locked group at any nesting depth that is not entered: such an
+    /// item is one unit with its group and gets no live handles, resize cursor or inline edit (the same
+    /// rule gestures apply, so what is drawn and what a press does never disagree).
+    pub fn item_group_locked(&self, item: &ref_editor::Node) -> bool {
+        self.board.as_ref().is_some_and(|board| {
+            crate::gesture::locked_scope(board.groups(), item, self.gesture.entered_group()).is_some()
+        })
+    }
+
+    /// Hidden members (Layers, overlay mode) of every group whose shown members are all selected: a
+    /// transform of the selection carries them along and honours their locks. The deepest such group of
+    /// each selected item wins, so a fully selected nested child group carries its own hidden members.
     fn unshown_selected_group_members<'b>(&self, board: &'b Board) -> Vec<&'b ref_editor::Node> {
         let ids: std::collections::HashSet<&str> = self.selection.iter().map(String::as_str).collect();
-        let mut roots: std::collections::HashSet<&str> = self.selection.iter()
-            .filter_map(|id| board.get(id))
-            .filter_map(|item| board.item_outermost_group(item))
-            .collect();
+        let groups = board.groups();
+        let items = board.items();
+        // A shown, unselected member blocks its group and every ancestor from carrying hidden members.
+        let mut blocked: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for item in items.iter().copied().filter(|item| {
+            self.modes.shows(item) && !ids.contains(item.id.as_str())
+        }) {
+            if let Some(group) = item.group.as_deref() {
+                blocked.extend(crate::doc::group_chain(groups, group));
+            }
+        }
+        let mut roots: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for item in items.iter().copied().filter(|item| ids.contains(item.id.as_str())) {
+            let Some(group) = item.group.as_deref() else { continue };
+            if let Some(root) = crate::doc::group_chain(groups, group)
+                .into_iter()
+                .find(|id| !blocked.contains(id))
+            {
+                roots.insert(root);
+            }
+        }
         if roots.is_empty() {
             return Vec::new();
         }
-        let items = board.items();
-        for item in &items {
-            if self.modes.shows(item) && !ids.contains(item.id.as_str())
-                && let Some(root) = board.item_outermost_group(item)
-            {
-                roots.remove(root);
-            }
-        }
-        items.into_iter()
-            .filter(|item| !self.modes.shows(item) && board.item_outermost_group(item).is_some_and(|root| roots.contains(root)))
+        items
+            .into_iter()
+            .filter(|item| {
+                !self.modes.shows(item)
+                    && item.group.as_deref().is_some_and(|g| {
+                        crate::doc::group_chain(groups, g).iter().any(|id| roots.contains(id))
+                    })
+            })
             .collect()
     }
 
@@ -2426,7 +2491,7 @@ impl Core {
         }
         let shown_refs: Vec<&ref_editor::Node> = shown.iter().map(|item| item.as_ref()).collect();
         let unshown = self.unshown_selected_group_members(board);
-        let (frame, _) = gesture::multi_scale(&shown_refs, &unshown)?;
+        let (frame, _) = gesture::multi_scale(&shown_refs, &unshown, board.groups(), self.gesture.entered_group())?;
         Some(CachedMultiScale { zoom_dependent, frame_zoom: zoom, frame })
     }
 
@@ -2539,15 +2604,52 @@ impl Core {
     /// in-memory settings, so a tab mounted after another tab changed the opacity must not reset
     /// the window to its stale value. Returns whether the in-memory value changed.
     pub fn reload_app_opacity(&mut self) -> bool {
+        self.reload_shared_settings(&["appOpacity"])
+    }
+
+    /// Re-read the per-window platform settings (`windowStyle`, `maximizeOverTaskbar`,
+    /// `resizeBorderWidth`, `focusOnDrop`) from the shared `settings.json`, for the same reason as
+    /// [`Self::reload_app_opacity`]: a tab mounted (or a window open) after another tab changed them
+    /// must not push its stale values onto the shared OS window. Returns whether any value changed.
+    pub fn reload_platform_window_settings(&mut self) -> bool {
+        self.reload_shared_settings(&["windowStyle", "maximizeOverTaskbar", "resizeBorderWidth", "focusOnDrop"])
+    }
+
+    fn reload_shared_settings(&mut self, keys: &[&str]) -> bool {
         let Some(text) = self.store.read("settings.json").and_then(|b| String::from_utf8(b).ok()) else {
             return false;
         };
-        let stored = settings::Settings::from_json(&text).get("appOpacity").cloned();
-        let Some(value @ settings::Value::Int(_)) = stored else { return false };
-        if self.settings.get("appOpacity") == Some(&value) {
-            return false;
+        let stored = settings::Settings::from_json(&text);
+        let mut changed = false;
+        for key in keys {
+            let Some(value) = stored.get(key).cloned() else { continue };
+            if self.settings.get(key) != Some(&value) && self.settings.set(key, value).is_ok() {
+                changed = true;
+            }
         }
-        self.settings.set("appOpacity", value).is_ok()
+        changed
+    }
+
+    /// Re-read window-wide UI chrome settings (`uiPinned`, `titleBarVisibility`) from `settings.json`
+    /// so switching tabs in one window never restores another tab's stale in-memory chrome state.
+    pub fn reload_chrome_settings(&mut self) -> bool {
+        let Some(text) = self.store.read("settings.json").and_then(|b| String::from_utf8(b).ok()) else {
+            return false;
+        };
+        let stored = settings::Settings::from_json(&text);
+        let mut changed = false;
+        for key in ["uiPinned", "titleBarVisibility"] {
+            if let Some(value) = stored.get(key).cloned()
+                && self.settings.get(key) != Some(&value)
+                && self.settings.set(key, value).is_ok()
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_topbar();
+        }
+        changed
     }
 
     /// Whether a press at `screen` lands on empty canvas: no shown item (locked ones included) and
@@ -2658,7 +2760,7 @@ impl Core {
         let Some(item) = board.get(selected_id) else {
             return CanvasCursor::Default;
         };
-        if item.locked || !self.modes.shows(item) {
+        if item.locked || !self.modes.shows(item) || self.item_group_locked(item) {
             return CanvasCursor::Default;
         }
         let item = self.resolve_rendered_item(item, cam.zoom);
@@ -5318,11 +5420,8 @@ impl Core {
                         return vec![Effect::BeginEdit(id.clone())];
                     }
                 }
-                if let Some(members) = self.selected_group_members()
-                    && let Some(board) = self.board.as_ref()
-                    && let Some(root) = board.item_outermost_group(members[0]).map(str::to_owned)
-                {
-                    return focus::toggle_group(self, &root).effects;
+                if let Some(group) = self.selected_group_members().map(|(group, _)| group.to_owned()) {
+                    return focus::toggle_group(self, &group).effects;
                 }
                 vec![Effect::Perform(action)]
             }
@@ -5402,7 +5501,7 @@ impl Core {
     }
 
     fn transform_selection(&mut self, action: Action) -> Vec<Effect> {
-        let Some(members) = self.selected_group_members() else {
+        let Some((_, members)) = self.selected_group_members() else {
             return match action {
                 Action::FlipHorizontal | Action::FlipVertical => {
                     self.transform_selected(|item| transform::flip(item, action == Action::FlipHorizontal))
@@ -7384,15 +7483,19 @@ mod tests {
         use select::CanvasCursor;
         let mut core = group_transform_board();
         let original: Vec<_> = core.board().unwrap().items().into_iter().cloned().collect();
+        // The group has a fill, so its background (members plus PAD) carries the handles.
+        let pad = crate::group_fill::PAD;
+        let corner = [400. + pad, 240. + pad];
+        let frame = [100. - pad, 100. - pad, 300. + 2. * pad, 140. + 2. * pad];
         for (from, to, cursor, expected) in [
             (
-                [400., 240.],
-                [700., 380.],
+                corner,
+                [corner[0] + 300., corner[1] + 140.],
                 CanvasCursor::Resize(45.),
                 [[100., 100., 200., 160., 0.], [500., 220., 200., 160., 180.]],
             ),
             (
-                [250., 86.],
+                [250., 100. - pad - 14.],
                 [334., 170.],
                 CanvasCursor::Rotate(0.),
                 [[230., 30., 100., 80., 90.], [170., 230., 100., 80., 270.]],
@@ -7400,7 +7503,7 @@ mod tests {
         ] {
             let overlay = core.group_selection_overlay().unwrap();
             assert_eq!(overlay.handles.len(), 8);
-            assert_eq!(overlay.screen_box, [100., 100., 300., 140.]);
+            assert_eq!(overlay.screen_box, frame);
             assert_eq!(core.canvas_cursor(Some(from), false), cursor);
             let state = core.ui_state(false, false);
             core.dispatch(Event::PointerDown(pointer(from)), &state);
@@ -7902,8 +8005,9 @@ mod tests {
         let mut core = group_transform_board();
         let selection = core.selection().to_vec();
         assert_eq!(core.ui_state(false, false).group_locked, Some(false));
+        let pad = crate::group_fill::PAD;
         let before = core.group_selection_overlay().unwrap();
-        assert_eq!(before.screen_box, [100., 100., 300., 140.]);
+        assert_eq!(before.screen_box, [100. - pad, 100. - pad, 300. + 2. * pad, 140. + 2. * pad]);
         assert_eq!(before.handles.len(), 8);
         assert_eq!(before.rotate_zones.len(), 8);
 
@@ -7924,7 +8028,7 @@ mod tests {
         let after = core.group_selection_overlay().unwrap();
         assert!(after.handles.is_empty());
         assert!(after.rotate_zones.is_empty());
-        assert_eq!(after.screen_box, [100., 100., 360., 220.]);
+        assert_eq!(after.screen_box, [100. - pad, 100. - pad, 360. + 2. * pad, 220. + 2. * pad]);
     }
 
     #[test]
@@ -8002,8 +8106,9 @@ mod tests {
         core.set_capabilities(Capabilities { canvas_first: true, ..Capabilities::all() });
         let orig_group: Vec<_> = core.board().unwrap().items().into_iter().cloned().collect();
         assert!(core.panel(ui::Panel::Selection).is_some());
-        assert_eq!(core.canvas_cursor(Some([414., 86.]), false), select::CanvasCursor::Rotate(45.0));
-        let start = [414., 86.];
+        let corner = [400. + crate::group_fill::PAD, 100. - crate::group_fill::PAD];
+        assert_eq!(core.canvas_cursor(Some([corner[0] + 14., corner[1] - 14.]), false), select::CanvasCursor::Rotate(45.0));
+        let start = [corner[0] + 14., corner[1] - 14.];
         let moved = rot_pt([250., 170.], start, 90.0);
         let st = core.ui_state(false, false);
         core.dispatch(Event::PointerDown(ptr_shift(start, false)), &st);
@@ -8055,7 +8160,8 @@ mod tests {
         hidden.hidden = true;
         core.commit_board(Command::Put { items: vec![hidden.clone()] });
 
-        drag(&mut core, &[[400., 240.], [700., 380.]]);
+        let pad = crate::group_fill::PAD;
+        drag(&mut core, &[[400. + pad, 240. + pad], [400. + pad + 300., 240. + pad + 140.]]);
         let scaled = core.board().unwrap().get("hidden").unwrap();
         assert_eq!((scaled.x, scaled.y, scaled.width, scaled.height), (900., 300., 400., 200.));
         run_markup_action(&mut core, Action::Undo);

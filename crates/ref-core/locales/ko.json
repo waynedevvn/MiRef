@@ -976,8 +976,8 @@
   "Remove items dragged out of a group": "그룹 밖으로 끌어낸 항목 제거",
   "Dropping a loose item onto a group's frame adds it to that group.": "그룹 프레임에 놓은 단독 항목은 그 그룹에 추가됩니다.",
   "Dragging a member so its centre leaves the group's frame removes it from the group.": "멤버의 중심이 그룹 프레임 밖으로 나가면 그룹에서 제거됩니다.",
-  "Pin toolbars": "도구 막대 고정",
-  "Keep the toolbars visible instead of revealing them at the window edge.": "창 가장자리에서만 표시하지 않고 도구 막대를 항상 표시합니다.",
+  "Pin UI": "UI 고정",
+  "Keep toolbars, title bar, and panels visible instead of auto-hiding.": "자동으로 숨기지 않고 도구 막대, 제목 표시줄 및 패널을 항상 표시합니다.",
   "Zoom into group": "그룹으로 확대",
   "Show news from MiRef": "MiRef 소식 표시",
   "Show {name}": "{name} 표시",
@@ -1490,7 +1490,6 @@
   "Restore all defaults…": "모든 기본값 복원…",
   "Restore defaults": "기본값 복원",
   "Rewrites {count} images: {before} → {after}. Their world size stays the same; the old files stay in history until Clean up unused media.": "이미지 {count}개를 다시 씁니다: {before} → {after}. 월드 크기는 그대로이며, 이전 파일은 사용하지 않는 미디어 정리 전까지 기록에 남습니다.",
-  "Rounded window corners": "둥근 윈도우 모서리",
   "Save changes to this scene?": "이 씬의 변경 사항을 저장할까요?",
   "Save every (minutes)": "저장 간격 (분)",
   "Save periodically": "주기적으로 저장",
@@ -1545,7 +1544,6 @@
   "When and how scenes are saved.": "씬을 저장하는 시점과 방법.",
   "When closing an unsaved scene": "저장하지 않은 씬을 닫을 때",
   "Width (px)": "너비 (px)",
-  "Window border": "윈도우 테두리",
   "Window modes, chrome and gestures.": "윈도우 모드, 크롬, 제스처.",
   "Window move threshold": "윈도우 이동 임계값",
   "Window opacity": "윈도우 불투명도",
@@ -1562,5 +1560,8 @@
   "Optimize: JPG quality": "최적화: JPG 품질",
   "Keep": "유지",
   "JPG": "JPG",
-  "PNG": "PNG"
+  "PNG": "PNG",
+  "Window style": "윈도우 스타일",
+  "Rounded": "둥근 모서리",
+  "Square (PureRef)": "직각 (PureRef)"
 }

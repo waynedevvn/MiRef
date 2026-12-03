@@ -763,6 +763,14 @@ pub const MINI_R: f32 = 3.;
 pub const CARD_MIN_H: f32 = 86.0;
 /// Version graph maximum list height (`300px`).
 pub const VERSION_LIST_MAX_H: f32 = 300.0;
+/// Width of the edge hover reveal strip in pixels (`14px`).
+pub const CHROME_EDGE_TRIGGER: f32 = 14.0;
+/// Delay before an unhovered chrome edge hides (`180ms`).
+pub const CHROME_EDGE_LEAVE_MS: u64 = 180;
+/// Opacity fade duration for auto-hiding chrome (`150ms`).
+pub const CHROME_EDGE_FADE_MS: u128 = 150;
+/// Height of the bottom edge reveal zone when the media player bar is open (`120px`).
+pub const PLAYER_BAR_ZONE_H: f32 = 120.0;
 /// Version graph row minimum height (`48px`).
 pub const VERSION_ROW_MIN_H: f32 = 48.0;
 /// Version graph rail width (`24px`).
@@ -2258,6 +2266,18 @@ mod appearance_tests {
         assert_eq!(saved(&store).get("appOpacity"), Some(&Value::Int(MIN_APP_OPACITY)));
         step_app_opacity(&mut core, true);
         assert_eq!(app_opacity(&core), 20);
+    }
+
+    #[test]
+    fn platform_window_settings_reload_from_the_shared_store_across_tabs() {
+        let (mut tab_a, store) = core();
+        let mut tab_b = Core::new(Box::new(store.clone()), 1);
+        let state = tab_a.ui_state(false, false);
+        tab_a.dispatch(Event::Set("windowStyle".into(), Value::Text("square".into())), &state);
+        assert_eq!(tab_b.settings().get("windowStyle"), Some(&Value::Text("rounded".into())), "tab B still holds the stale style");
+        assert!(tab_b.reload_platform_window_settings(), "tab B picks up tab A's style");
+        assert_eq!(tab_b.settings().get("windowStyle"), Some(&Value::Text("square".into())));
+        assert!(!tab_b.reload_platform_window_settings(), "unchanged values are a no-op");
     }
 
     #[test]

@@ -162,6 +162,7 @@ fn action_for_node(id: &str) -> Option<Action> {
         "topbar:focus" => Action::FocusMode,
         "topbar:slideshow" => Action::Slideshow,
         "topbar:versions" => Action::VersionHistory,
+        "topbar:pin" => Action::PinToolbars,
         "topbar:share" | "topbar:share:live" => Action::Share,
 
         // Dock

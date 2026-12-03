@@ -976,8 +976,8 @@
   "Remove items dragged out of a group": "移除拖出分组的项目",
   "Dropping a loose item onto a group's frame adds it to that group.": "将单独的项目拖放到分组的框内会将其加入该分组。",
   "Dragging a member so its centre leaves the group's frame removes it from the group.": "成员的中心移出分组框后会从分组中移除。",
-  "Pin toolbars": "固定工具栏",
-  "Keep the toolbars visible instead of revealing them at the window edge.": "始终显示工具栏，而不是仅在鼠标移到窗口边缘时显示。",
+  "Pin UI": "固定界面",
+  "Keep toolbars, title bar, and panels visible instead of auto-hiding.": "始终显示工具栏、标题栏和面板，而不是自动隐藏。",
   "Zoom into group": "缩放到群组",
   "Show news from MiRef": "显示来自 MiRef 的消息",
   "Show {name}": "显示 {name}",
@@ -1490,7 +1490,6 @@
   "Restore all defaults…": "恢复所有默认设置…",
   "Restore defaults": "恢复默认值",
   "Rewrites {count} images: {before} → {after}. Their world size stays the same; the old files stay in history until Clean up unused media.": "将重写 {count} 张图片：{before} → {after}。它们的场景尺寸保持不变；旧文件会保留在历史中，直到清理未使用的媒体。",
-  "Rounded window corners": "窗口圆角",
   "Save changes to this scene?": "保存对此场景的更改？",
   "Save every (minutes)": "保存间隔（分钟）",
   "Save periodically": "定期保存",
@@ -1545,7 +1544,6 @@
   "When and how scenes are saved.": "何时以及如何保存场景。",
   "When closing an unsaved scene": "关闭未保存的场景时",
   "Width (px)": "宽度 (px)",
-  "Window border": "窗口边框",
   "Window modes, chrome and gestures.": "窗口模式、外观和手势。",
   "Window move threshold": "窗口移动阈值",
   "Window opacity": "窗口不透明度",
@@ -1562,5 +1560,8 @@
   "Optimize: JPG quality": "优化：JPG 质量",
   "Keep": "保持不变",
   "JPG": "JPG",
-  "PNG": "PNG"
+  "PNG": "PNG",
+  "Window style": "窗口样式",
+  "Rounded": "圆角",
+  "Square (PureRef)": "直角 (PureRef)"
 }

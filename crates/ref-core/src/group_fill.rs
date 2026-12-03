@@ -9,13 +9,19 @@ use ref_editor::Node;
 
 use crate::Core;
 
-/// World units added around the members on every side. Measured on PureRef 2.1 at three zooms (fill width 432 / 826 /
-/// 1576 device px gave 6 / 14.5 / 29 px of margin, so the padding scales with zoom, like the corner radius) and against the owner's shot (15-16 px at zoom ~0.24): 64 world units.
-pub const PAD: f64 = 64.0;
-/// Corner radius in world units. PureRef scales a group's rounding with zoom exactly like the padding (about 4 / 10 /
-/// 18 device px at 0.52x / 1x / 1.9x, and 10 px at 0.2375 px per world unit in the owner's shot): about 42 world
-/// units, so no zoom term reaches the drawn geometry.
-pub const GROUP_RADIUS: f64 = 42.0;
+/// World units added around the members on every side, one PAD per nesting level: a group's background is the
+/// union of its direct members and each child group's padded rect, plus this PAD.
+///
+/// Measured on PureRef 2.1 against a nested group whose member images have known world sizes: both nesting levels
+/// leave 12-13 px at a zoom of about 0.077 px per world unit, i.e. ~162 world units. The padding is a constant
+/// world length per nesting level, independent of member size, group size and image resolution; earlier samples at
+/// three other zooms agree within 1 px.
+pub const PAD: f64 = 160.0;
+/// Corner radius in world units for a filled group's background. The same corrected zoom puts PureRef's group
+/// rounding (about 4 / 10 / 18 device px at 0.52x / 1x / 1.9x) at roughly 10 world units, and the shot's group
+/// frames read as sharp corners at 0.0771 px per world unit (10 units is 0.8 px there; the old 42 was 3.2 px).
+/// So no zoom term reaches the drawn geometry.
+pub const GROUP_RADIUS: f64 = 10.0;
 
 /// `zoom` snapped to eighth-octave steps (about 4.4 % apart), for corner radii that stay a constant number of
 /// screen pixels (PureRef text notes): the geometry only rebuilds a handful of times per zoom doubling.
@@ -118,13 +124,13 @@ impl Core {
         (visible == 1).then(|| root.to_owned())
     }
 
-    /// The outermost group the fill picker edits: the whole selected group, or the one-visible-member group
-    /// opened from its context menu.
+    /// The group the fill picker edits: the whole selected group (a nested child resolves to itself), or the
+    /// one-visible-member group opened from its context menu.
     pub(crate) fn fill_picker_group(&self) -> Option<String> {
-        let board = self.board.as_ref()?;
-        if self.selection.len() >= 2 {
-            let members = self.selected_group_members()?;
-            return board.item_outermost_group(members[0]).map(str::to_owned);
+        if self.selection.len() >= 2
+            && let Some((group, _)) = self.selected_group_members()
+        {
+            return Some(group.to_owned());
         }
         let root = self.single_member_group()?;
         (self.group_fill.menu_group.as_deref() == Some(root.as_str())).then_some(root)
@@ -135,7 +141,23 @@ impl Core {
         let Some(board) = self.board.as_ref() else { return true };
         !self.caps.edit
             || crate::sync::read_only(self)
-            || board.items().into_iter().any(|i| i.locked && board.item_outermost_group(i) == Some(group))
+            || board.items().into_iter().any(|i| {
+                i.locked && i.group.as_deref().is_some_and(|g| crate::doc::in_group_subtree(board.groups(), g, group))
+            })
+    }
+
+    /// Whether a background is painted for `group` right now (the preview, else the committed fill; a
+    /// fully transparent fill draws nothing).
+    pub(crate) fn fill_drawn(&self, group: &str) -> bool {
+        if self.waiting_for_access() || self.modes.slideshow.is_some() {
+            return false;
+        }
+        let Some(board) = self.board.as_ref() else { return false };
+        let stored = match &self.group_fill.preview {
+            Some((target, colour)) if target == group => colour.as_deref(),
+            _ => board.groups().get(group).and_then(|g| g.fill.as_deref()),
+        };
+        stored.and_then(parse).is_some()
     }
 
     /// The colour drawn for `group` right now: the preview, else the committed fill (`""` for none).
@@ -283,6 +305,47 @@ impl Core {
         if preview.is_none() && !groups.values().any(|g| g.fill.is_some()) {
             return Vec::new();
         }
+        let mut out = self.with_group_geometry(|geo| {
+            let mut out = Vec::new();
+            for g in geo {
+                let b = g.bounds;
+                let color = match preview {
+                    Some((target, colour)) if *target == g.group => colour.as_deref().and_then(parse),
+                    _ => groups.get(&g.group).and_then(|x| x.fill.as_deref()).and_then(parse),
+                };
+                let Some(color) = color else { continue };
+                out.push(FillRect {
+                    group: g.group.clone(),
+                    rect: [b[0] - PAD, b[1] - PAD, b[2] - b[0] + 2. * PAD, b[3] - b[1] + 2. * PAD],
+                    color,
+                    z: g.min_z.next_down(),
+                    depth: g.depth,
+                    radius: GROUP_RADIUS,
+                });
+            }
+            out
+        });
+        out.sort_by(|a, b| a.z.total_cmp(&b.z).then(a.depth.cmp(&b.depth)).then_with(|| a.group.cmp(&b.group)));
+        out
+    }
+
+    /// The world `[x, y, w, h]` a group's background covers: the padded union of its direct members and
+    /// each child group's own padded rect, plus this group's padding on every side. This is the rect the
+    /// fill is drawn in, so a selected filled group outlines and handles exactly this area.
+    pub(crate) fn group_fill_rect(&self, group: &str) -> Option<[f64; 4]> {
+        if self.waiting_for_access() || self.modes.slideshow.is_some() {
+            return None;
+        }
+        self.with_group_geometry(|geo| {
+            let b = geo.iter().find(|g| g.group == group)?.bounds;
+            Some([b[0] - PAD, b[1] - PAD, b[2] - b[0] + 2. * PAD, b[3] - b[1] + 2. * PAD])
+        })
+    }
+
+    /// The cached group geometry for the open board (board revision, zoom and overlay mode), rebuilt on
+    /// demand and borrowed in place: a live drag or colour preview reuses it without cloning.
+    fn with_group_geometry<R>(&self, f: impl FnOnce(&[Geo]) -> R) -> R {
+        let Some(board) = self.board.as_ref() else { return f(&[]) };
         let key: GeoKey = (board.revision(), self.camera.zoom.to_bits(), self.modes.overlay);
         let peer_preview = self.board_id.as_deref()
             .and_then(|id| self.sync.sessions.get(id))
@@ -291,26 +354,7 @@ impl Core {
         if peer_preview || cache.as_ref().is_none_or(|(k, _)| *k != key) {
             *cache = Some((key, self.group_geometry(board)));
         }
-        let geo = cache.as_ref().map(|(_, g)| g.as_slice()).unwrap_or_default();
-        let mut out = Vec::new();
-        for g in geo {
-            let b = g.bounds;
-            let color = match preview {
-                Some((target, colour)) if *target == g.group => colour.as_deref().and_then(parse),
-                _ => groups.get(&g.group).and_then(|x| x.fill.as_deref()).and_then(parse),
-            };
-            let Some(color) = color else { continue };
-            out.push(FillRect {
-                group: g.group.clone(),
-                rect: [b[0] - PAD, b[1] - PAD, b[2] - b[0] + 2. * PAD, b[3] - b[1] + 2. * PAD],
-                color,
-                z: g.min_z.next_down(),
-                depth: g.depth,
-                radius: GROUP_RADIUS,
-            });
-        }
-        out.sort_by(|a, b| a.z.total_cmp(&b.z).then(a.depth.cmp(&b.depth)).then_with(|| a.group.cmp(&b.group)));
-        out
+        f(cache.as_ref().map(|(_, g)| g.as_slice()).unwrap_or_default())
     }
 
     /// Scan every visible grouped item and roll bounds and minimum z up the layout parents.
@@ -363,9 +407,20 @@ impl Core {
             depths.insert(id.as_str(), *depth);
             if let Some(Some(parent)) = parents.get(id)
                 && let Some(child) = acc.get(id).copied()
-                && child.bounds.is_some()
+                && let Some(b) = child.bounds
             {
-                acc.entry(parent.clone()).or_insert(Acc::EMPTY).merge(child);
+                // A child group's background is PAD beyond its own members, so the parent encloses the
+                // child's padded rect. Padding therefore accumulates one PAD per nesting level. An image's
+                // attached ink group is not a background of its own: it already lies inside the image, so
+                // rolling it in raw keeps the parent's margin one PAD rather than two.
+                let bounds = if id.starts_with(crate::attach::PREFIX) {
+                    b
+                } else {
+                    [b[0] - PAD, b[1] - PAD, b[2] + PAD, b[3] + PAD]
+                };
+                acc.entry(parent.clone())
+                    .or_insert(Acc::EMPTY)
+                    .merge(Acc { bounds: Some(bounds), min_z: child.min_z });
             }
         }
         acc.into_iter()
@@ -399,8 +454,9 @@ impl Core {
 /// Members to select when a press at `world` lands on an exposed fill rather than an item.
 ///
 /// `hit` is the ordinary item hit at the same point. The fill wins when no item is drawn above it. Returns the
-/// visible members of the outermost group, or `None` when the fill is not a target (no member). A fully locked group is still returned: the press selects it
-/// and nothing moves.
+/// visible members of the outermost group (a press inside a selected group's child frame drills in through
+/// `gesture::frame_press_target`, which runs first), or `None` when the fill is not a target (no member). A fully
+/// locked group is still returned: the press selects it and nothing moves.
 pub(crate) fn fill_target(
     fills: &[FillRect],
     items: &[&Node],
@@ -408,10 +464,7 @@ pub(crate) fn fill_target(
     world: [f64; 2],
     hit: Option<&Node>,
 ) -> Option<Vec<String>> {
-    let fill = fills.iter().rev().find(|f| f.contains(world))?;
-    if hit.is_some_and(|item| item.z >= fill.z) {
-        return None;
-    }
+    let fill = exposed_fill_at(fills, world, hit.map(|item| item.z))?;
     let root = crate::doc::outermost_group_id(groups, &fill.group);
     let members: Vec<&&Node> = items
         .iter()
@@ -419,6 +472,27 @@ pub(crate) fn fill_target(
         .collect();
     // A fully locked group still consumes the press (it selects, nothing moves), so an item under it stays put.
     (!members.is_empty()).then(|| members.iter().map(|i| i.id.clone()).collect())
+}
+
+/// The topmost group background under `world` that no drawn item covers; `hit_z` is the draw depth of
+/// the item under the pointer. The single fill precedence rule shared by every press kind.
+pub(crate) fn exposed_fill_at(fills: &[FillRect], world: [f64; 2], hit_z: Option<f64>) -> Option<&FillRect> {
+    let fill = fills.iter().rev().find(|f| f.contains(world))?;
+    hit_z.is_none_or(|z| z < fill.z).then_some(fill)
+}
+
+/// Whether a group's frame outranks the exposed background `fill` under the same press.
+///
+/// A frame inside `fill`'s own group drills one level into it, so it wins however the members are
+/// stacked. Otherwise the frame is only the empty space between members: it wins when the group's
+/// lowest member is painted above the fill, i.e. the group (and so its own background) sits on top.
+pub(crate) fn frame_outranks_fill(
+    groups: &BTreeMap<String, ref_editor::Group>,
+    frame_group: &str,
+    frame_min_z: f64,
+    fill: &FillRect,
+) -> bool {
+    crate::doc::in_group_subtree(groups, frame_group, &fill.group) || frame_min_z > fill.z
 }
 
 /// Padded frame of each non-ink group's members that stay put, with the group's top z. Groups whose members all
@@ -684,11 +758,54 @@ mod tests {
     }
 
     #[test]
+    fn nested_child_group_is_selected_and_shown_as_a_group() {
+        // A ⊃ B, both filled: b1/b2 sit inside A, so the gap between them is B's empty fill.
+        let mut core = nested_groups();
+
+        // With the outer group selected, a click on B's exposed fill drills into B alone.
+        core.selection = vec!["a".into(), "b1".into(), "b2".into()];
+        click(&mut core, [425., 140.], 1);
+        assert_eq!(sorted(core.selection().to_vec()), ["b1", "b2"]);
+        // The child's whole background is the drill target, including the padding band outside its members.
+        core.selection = vec!["a".into(), "b1".into(), "b2".into()];
+        click(&mut core, [250., 140.], 1);
+        assert_eq!(sorted(core.selection().to_vec()), ["b1", "b2"]);
+        let (group, _) = core.selected_group_members().expect("nested group resolves");
+        assert_eq!(group, "B");
+
+        // It draws the child group's own background rect, handles and its own group bar.
+        let child_fill = core.group_fill_rect("B").expect("child fill rect");
+        let expect = core.camera().rect_to_screen(child_fill);
+        let overlay = core.group_selection_overlay().expect("group overlay");
+        assert_eq!(overlay.handles.len(), 8);
+        for (got, want) in overlay.screen_box.iter().zip(expect) {
+            assert!((got - want).abs() < 0.5, "{:?} != {expect:?}", overlay.screen_box);
+        }
+        let bar = core.panel(ui::Panel::Selection).expect("group bar");
+        assert!(bar.find("sel:color:group:trigger").is_some(), "fill picker targets the child group");
+
+        // Group-level actions resolve to the child group too: locking it leaves the outer group unlocked.
+        send(&mut core, Event::Run(crate::action::Action::ToggleGroupLock));
+        {
+            let board = core.board().unwrap();
+            assert!(board.groups()["B"].locked && !board.groups()["A"].locked);
+        }
+        send(&mut core, Event::Run(crate::action::Action::ToggleGroupLock));
+
+        // The outer group's own exposed fill still selects the outermost group, as before: inside A's
+        // frame, left of the child's padded frame and above its direct member.
+        click(&mut core, [120., 40.], 1);
+        assert_eq!(sorted(core.selection().to_vec()), ["a", "b1", "b2"]);
+        assert_eq!(core.fill_picker_group().as_deref(), Some("A"));
+    }
+
+    #[test]
     fn radius_is_world_constant_clamped_and_drives_the_hit_test() {
-        assert_eq!(PAD, 64.);
+        assert_eq!(PAD, 160.);
         let at = |rect: [f64; 4], radius: f64| FillRect { group: "g".into(), rect, color: 0, z: 0., depth: 0, radius };
         let big = at([0., 0., 1000., 1000.], GROUP_RADIUS);
-        assert!(!big.contains([3., 3.]) && big.contains([40., 40.]) && big.contains([500., 0.5]));
+        // A point inside the square corner but outside the rounded arc (radius 10): 2 * 8^2 > 10^2.
+        assert!(!big.contains([2., 2.]) && big.contains([4., 4.]) && big.contains([500., 0.5]));
         // A rectangle smaller than twice the radius clamps to half its side.
         let small = at([0., 0., 40., 40.], GROUP_RADIUS);
         assert!(!small.contains([2., 2.]) && small.contains([20., 20.]) && small.contains([20., 0.5]));
@@ -741,7 +858,8 @@ mod tests {
         // A loose item dragged over h: h is outlined, it joins on release.
         let (mut core, _, mv) = run(true, true, [850., 140.], [150., 640.]);
         let (hl, dim) = core.drop_highlight().expect("h receives it");
-        assert!(hl[1] > 500. && !dim, "{hl:?}");
+        let want = [100. - PAD, 600. - PAD, 350. + PAD, 680. + PAD];
+        assert!(!dim && hl.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{hl:?} != {want:?}");
         send(&mut core, Event::PointerUp(mv));
         assert_eq!(core.board().unwrap().get("x").unwrap().group.as_deref(), Some("h"));
 
@@ -815,8 +933,9 @@ mod tests {
         let f = &fills[0];
         assert_eq!(f.group, "g");
         assert_eq!(f.color, 0x3366_99ff);
-        // Member a spans 100..200 x 100..180; the 90° child (100x80 at 300,300) spans 310..390 x 290..390 once rotated.
-        assert_eq!(f.rect, [100. - PAD, 100. - PAD, 390. - 100. + 2. * PAD, 390. - 100. + 2. * PAD]);
+        // Member a spans 100..200 x 100..180; the 90° child (100x80 at 300,300) spans 310..390 x 290..390 once
+        // rotated and its own PAD is counted before g adds its own: the child's rect is 246..454 x 226..454.
+        assert_eq!(f.rect, [100. - PAD, 100. - PAD, (390. + PAD) - 100. + 2. * PAD, (390. + PAD) - 100. + 2. * PAD]);
         assert_eq!(f.z, 1f64.next_down());
     }
 
@@ -838,9 +957,10 @@ mod tests {
         let first = left.group_fills();
         assert_eq!(first.len(), 2);
         assert_eq!(first, left.group_fills());
-        // The lowest ID (a-group) loses its parent edge for layout, so it becomes the root and covers both.
+        // The lowest ID (a-group) loses its parent edge for layout, so it becomes the root and covers both,
+        // including b-group's padded rect (which adds one PAD on every side before a-group adds its own).
         let by = |id: &str| first.iter().find(|f| f.group == id).unwrap().clone();
-        assert_eq!(by("a-group").rect, [-PAD, -PAD, 600. + 2. * PAD, 80. + 2. * PAD]);
+        assert_eq!(by("a-group").rect, [-PAD, -2. * PAD, 600. + 3. * PAD, 80. + 4. * PAD]);
         assert_eq!(by("b-group").rect, [500. - PAD, -PAD, 100. + 2. * PAD, 80. + 2. * PAD]);
         assert_eq!((by("a-group").depth, by("b-group").depth), (0, 1));
         // Picking uses the same root: a press in the gap moves both members, and the picker edits the root.
@@ -1147,5 +1267,484 @@ mod tests {
         // An item outside any group, or a group of two visible members, gets no entry.
         core.selection = vec!["z".into()];
         assert!(core.single_member_group().is_none());
+    }
+
+    /// A ⊃ B: a is a direct member of A; b1/b2 sit in B. Both groups are filled.
+    fn nested_groups() -> Core {
+        let items = vec![
+            rect("a", Some("A"), 100., 100., 1.),
+            rect("b1", Some("B"), 300., 100., 2.),
+            rect("b2", Some("B"), 450., 100., 3.),
+        ];
+        let groups = [
+            ("A", group(None, Some("#ff0000"))),
+            ("B", group(Some("A"), Some("#0000ff"))),
+        ];
+        let mut core = core_with(items, &groups);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        core
+    }
+
+    #[test]
+    fn nested_group_backgrounds_enclose_each_child_padded_rect() {
+        let core = nested_groups();
+        let b = core.group_fill_rect("B").expect("child background");
+        assert_eq!(b, [300. - PAD, 100. - PAD, 250. + 2. * PAD, 80. + 2. * PAD]);
+        // A encloses B's already padded rect (not B's bare members) and adds its own PAD, so the
+        // padding accumulates one PAD per nesting level.
+        let a = core.group_fill_rect("A").expect("outer background");
+        let (x0, y0) = (100f64.min(b[0]) - PAD, 100f64.min(b[1]) - PAD);
+        let (x1, y1) = (200f64.max(b[0] + b[2]) + PAD, 180f64.max(b[1] + b[3]) + PAD);
+        assert_eq!(a, [x0, y0, x1 - x0, y1 - y0]);
+        assert!((a[0] + a[2] - (b[0] + b[2]) - PAD).abs() < 1e-9, "one PAD between the two backgrounds");
+        assert!((a[1] + a[3] - (b[1] + b[3]) - PAD).abs() < 1e-9, "one PAD below the child");
+    }
+
+    #[test]
+    fn selected_filled_group_outline_and_handles_follow_its_background_rect() {
+        let items = vec![rect("a", Some("g"), 100., 100., 1.), rect("b", Some("g"), 300., 100., 2.)];
+        let mut core = core_with(items.clone(), &[("g", group(None, Some("#ff0000")))]);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        core.selection = vec!["a".into(), "b".into()];
+        let fill = core.group_fill_rect("g").expect("filled background");
+        let overlay = core.group_selection_overlay().expect("group overlay");
+        let want = core.camera().rect_to_screen(fill);
+        for (got, want) in overlay.screen_box.iter().zip(want) {
+            assert!((got - want).abs() < 0.5, "{:?} != {want:?}", overlay.screen_box);
+        }
+        let nw = core.camera().to_screen([fill[0], fill[1]]);
+        assert!(overlay.handles.iter().any(|h| (h[0] - nw[0]).abs() < 0.5 && (h[1] - nw[1]).abs() < 0.5), "handles at the background corner");
+
+        // Without a fill (or a fully transparent one that draws nothing) the outline stays on the members' bounds.
+        for fill in [None, Some("#ff000000")] {
+            let mut plain = core_with(items.clone(), &[("g", group(None, fill))]);
+            plain.set_capabilities(crate::Capabilities::all().with_canvas_first());
+            plain.selection = vec!["a".into(), "b".into()];
+            let want = plain.camera().rect_to_screen([100., 100., 300., 80.]);
+            let overlay = plain.group_selection_overlay().expect("group overlay");
+            for (got, want) in overlay.screen_box.iter().zip(want) {
+                assert!((got - want).abs() < 0.5, "{fill:?}: {:?} != {want:?}", overlay.screen_box);
+            }
+        }
+    }
+
+    #[test]
+    fn selected_group_frame_edge_follows_its_background_rect() {
+        let items = vec![rect("a", Some("g"), 100., 100., 1.), rect("b", Some("g"), 300., 100., 2.)];
+        let mut core = core_with(items, &[("g", group(None, Some("#ff0000")))]);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        core.selection = vec!["a".into(), "b".into()];
+        let fill = core.group_fill_rect("g").unwrap();
+        // Four world units outside the drawn border, inside GROUP_FRAME_EDGE_TOL: the press keeps the group
+        // instead of starting a marquee that clears it. With the bare members' frame this misses by PAD.
+        click(&mut core, [fill[0] - 4., fill[1] + fill[3] / 2.], 1);
+        assert_eq!(sorted(core.selection().to_vec()), ["a", "b"]);
+    }
+
+    #[test]
+    fn resizing_a_filled_group_from_its_background_edge_keeps_the_padding() {
+        let items = vec![rect("a", Some("g"), 100., 100., 1.), rect("b", Some("g"), 300., 100., 2.)];
+        let mut core = core_with(items, &[("g", group(None, Some("#ff0000")))]);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        core.selection = vec!["a".into(), "b".into()];
+        let fill = core.group_fill_rect("g").unwrap();
+        let from = [fill[0] + fill[2], fill[1] + fill[3] / 2.];
+        let to = [from[0] + 50., from[1]];
+        let (down, mv) = (pointer(&core, from, 1), pointer(&core, to, 1));
+        send(&mut core, Event::PointerDown(down));
+        send(&mut core, Event::PointerMove(mv.clone()));
+        let dragged = core.group_fill_rect("g").unwrap();
+        assert!((dragged[0] + dragged[2] - (from[0] + 50.)).abs() < 1e-6, "{dragged:?} background edge follows the pointer");
+        send(&mut core, Event::PointerUp(mv));
+        let board = core.board().unwrap();
+        let members_right = board.get("a").unwrap().x + board.get("a").unwrap().width;
+        let members_right = members_right.max(board.get("b").unwrap().x + board.get("b").unwrap().width);
+        let after = core.group_fill_rect("g").unwrap();
+        assert!((members_right - 450.).abs() < 1e-6, "members end where the padded edge is dragged: {members_right}");
+        assert!((after[0] + after[2] - (members_right + PAD)).abs() < 1e-6, "background keeps its PAD: {after:?}");
+
+        // Nested: dragging the outer background's edge moves the members by the same delta and the outer
+        // background stays one PAD beyond the child's padded rect.
+        let mut core = nested_groups();
+        core.selection = vec!["a".into(), "b1".into(), "b2".into()];
+        let fill = core.group_fill_rect("A").unwrap();
+        let from = [fill[0] + fill[2], fill[1] + fill[3] / 2.];
+        let to = [from[0] + 50., from[1]];
+        let (down, mv) = (pointer(&core, from, 1), pointer(&core, to, 1));
+        send(&mut core, Event::PointerDown(down));
+        send(&mut core, Event::PointerMove(mv.clone()));
+        send(&mut core, Event::PointerUp(mv));
+        let b2 = core.board().unwrap().get("b2").unwrap();
+        let after = core.group_fill_rect("A").unwrap();
+        assert!((b2.x + b2.width - 600.).abs() < 1e-6, "child member follows the outer edge: {}", b2.x + b2.width);
+        assert!((after[0] + after[2] - (b2.x + b2.width + 2. * PAD)).abs() < 1e-6, "two PADs beyond the member: {after:?}");
+    }
+
+    #[test]
+    fn a_filled_group_side_scale_uses_the_group_tree_not_the_member_ink() {
+        // Two stroked rectangles (a 2-unit stroke paints one unit outside each box) in a flat filled
+        // group: the background edge is the ink bound plus one PAD, and dragging it inward follows the
+        // pointer. Reading that overhang as a nested child used to crush the group to a third of its
+        // width before snapping past.
+        let mut items = vec![rect("a", Some("g"), 100., 100., 1.), rect("b", Some("g"), 300., 100., 2.)];
+        for item in &mut items {
+            item.stroke = "#ff0000".into();
+            item.stroke_width = 2.;
+        }
+        let mut core = core_with(items, &[("g", group(None, Some("#ff0000")))]);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        core.selection = vec!["a".into(), "b".into()];
+        let fill = core.group_fill_rect("g").unwrap();
+        assert!((fill[0] + fill[2] - 561.).abs() < 1e-9, "ink plus one PAD on the right: {fill:?}");
+        let from = [fill[0] + fill[2], fill[1] + fill[3] / 2.];
+        let to = [from[0] - 100., from[1]];
+        let (down, mv) = (pointer(&core, from, 1), pointer(&core, to, 1));
+        send(&mut core, Event::PointerDown(down));
+        send(&mut core, Event::PointerMove(mv.clone()));
+        let dragged = core.group_fill_rect("g").unwrap();
+        assert!((dragged[0] + dragged[2] - to[0]).abs() < 1e-6, "the background edge follows the pointer inward: {dragged:?}");
+        assert!((dragged[0] - fill[0]).abs() < 1e-6, "the anchored edge keeps its padding: {dragged:?}");
+        assert!(dragged[2] > 0.6 * fill[2], "the group only shrank by the drag: {dragged:?}");
+        send(&mut core, Event::PointerUp(mv));
+
+        // A ⊃ B ⊃ C: a level-2 member sits three PADs inside A's background, and the staggered direct
+        // member of A decides the anchored side. The dragged edge still lands on the pointer.
+        let items = vec![
+            rect("a", Some("A"), 100., 100., 1.),
+            rect("b1", Some("B"), 300., 100., 2.),
+            rect("c1", Some("C"), 300., 300., 3.),
+        ];
+        let groups = [
+            ("A", group(None, Some("#ff0000"))),
+            ("B", group(Some("A"), None)),
+            ("C", group(Some("B"), None)),
+        ];
+        let mut core = core_with(items, &groups);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        core.selection = vec!["a".into(), "b1".into(), "c1".into()];
+        let fill = core.group_fill_rect("A").unwrap();
+        assert!((fill[0] + 180.).abs() < 1e-9 && (fill[0] + fill[2] - 880.).abs() < 1e-9, "three PADs around a level-2 member: {fill:?}");
+        let from = [fill[0] + fill[2], fill[1] + fill[3] / 2.];
+        let to = [from[0] - 50., from[1]];
+        let (down, mv) = (pointer(&core, from, 1), pointer(&core, to, 1));
+        send(&mut core, Event::PointerDown(down));
+        send(&mut core, Event::PointerMove(mv.clone()));
+        let dragged = core.group_fill_rect("A").unwrap();
+        assert!((dragged[0] + dragged[2] - to[0]).abs() < 1e-6, "one PAD per nesting level: {dragged:?}");
+        assert!((dragged[0] - fill[0]).abs() < 1e-6, "the anchored side keeps its three PADs: {dragged:?}");
+        send(&mut core, Event::PointerUp(mv));
+    }
+
+    #[test]
+    fn the_web_group_bar_scales_both_images_from_the_drawn_box_side_handle() {
+        // Web editor profile (`canvas_first` off), like the browser e2e: grouping two images from the
+        // selection toolbar makes one filled group, and the selection box drawn for it is the group's
+        // padded background. Dragging that box's right-edge handle 25 % outward must scale both images
+        // (group-scale.spec.ts).
+        let mut a = crate::library::item("a", Kind::Image, 100., 100.);
+        (a.width, a.height, a.z) = (320., 200., 1.);
+        let mut b = crate::library::item("b", Kind::Image, 480., 100.);
+        (b.width, b.height, b.z) = (260., 200., 2.);
+        let mut core = core_with(vec![a, b], &[]);
+        core.set_capabilities(crate::Capabilities::web_editor());
+        send(&mut core, Event::Viewport([0., 0., 1280., 800.]));
+        core.selection = vec!["a".into(), "b".into()];
+        send(&mut core, Event::Run(crate::action::Action::Group));
+        assert_eq!(core.selection(), &["a", "b"], "the two images stay selected as one group");
+
+        let cam = core.shown_camera();
+        let box_ = core.multi_selection_box().expect("drawn group box");
+        assert!(f64::from(box_[2]) > 900., "the drawn box is the padded background: {box_:?}");
+        let right = f64::from(box_[0] + box_[2]);
+        let mid = f64::from(box_[1] + box_[3] / 2.);
+        let from = cam.to_world([right, mid]);
+        let to = cam.to_world([right + f64::from(box_[2]) * 0.25, mid]);
+        drag(&mut core, from, to);
+
+        let board = core.board().unwrap();
+        let (after_a, after_b) = (board.get("a").unwrap(), board.get("b").unwrap());
+        let scale_a = after_a.width / 320.;
+        let scale_b = after_b.width / 260.;
+        assert!(scale_a > 1.1, "dragging the group's side handle scales the image: {scale_a}");
+        assert!((scale_a - scale_b).abs() < 0.02, "both images scale together: {scale_a} vs {scale_b}");
+        assert!((after_a.height / 200. - scale_a).abs() < 0.02, "the image keeps its aspect: {after_a:?}");
+        assert!((after_b.height / 200. - scale_b).abs() < 0.02, "the image keeps its aspect: {after_b:?}");
+    }
+
+    #[test]
+    fn a_locked_child_group_never_gets_live_handles() {
+        let mut core = nested_groups();
+        core.selection = vec!["b1".into(), "b2".into()];
+        send(&mut core, Event::Run(crate::action::Action::ToggleGroupLock));
+        assert!(core.board().unwrap().groups()["B"].locked);
+        // Selecting the outer group A (whose board order starts with the direct member) must not draw
+        // handles for the locked child group inside it.
+        core.selection = vec!["a".into(), "b1".into(), "b2".into()];
+        let overlay = core.group_selection_overlay().expect("group overlay");
+        assert!(overlay.handles.is_empty() && overlay.rotate_zones.is_empty(), "no live handles: {overlay:?}");
+        let fill = core.group_fill_rect("A").unwrap();
+        for corner in [[fill[0], fill[1]], [fill[0] + fill[2], fill[1] + fill[3]]] {
+            let cursor = core.canvas_cursor(Some(core.camera().to_screen(corner)), false);
+            assert_eq!(cursor, crate::select::CanvasCursor::Default, "no resize cursor at {corner:?}");
+        }
+        // A single member of the locked child group gets neither (the scene draws no handles for it).
+        let b1 = core.board().unwrap().get("b1").unwrap().clone();
+        assert!(core.item_group_locked(&b1));
+        core.selection = vec!["b1".into()];
+        let corner = core.camera().to_screen([b1.x + b1.width, b1.y]);
+        assert_eq!(core.canvas_cursor(Some(corner), false), crate::select::CanvasCursor::Default);
+
+        // Two members of different locked groups picked together stay locked too.
+        let items = vec![rect("x1", Some("X"), 100., 100., 1.), rect("y1", Some("Y"), 400., 100., 2.)];
+        let locked = |fill: Option<&str>| Group { locked: true, ..group(None, fill) };
+        let mut core = core_with(items, &[("X", locked(None)), ("Y", locked(None))]);
+        core.selection = vec!["x1".into(), "y1".into()];
+        assert!(core.multi_scale_frame(1.).is_some_and(|frame| frame.locked), "a multi-selection inside locked groups is locked");
+        assert!(core.multi_selection_overlay().is_none_or(|(_, handles)| handles.is_empty()));
+    }
+
+    #[test]
+    fn the_topmost_fill_wins_the_press_over_a_lower_groups_frame() {
+        // Low (z 1 and 4) has no fill; High (z 2 and 3) is filled and painted over Low's gap, so its
+        // fill is the topmost target even though Low's top member is above it.
+        let items = vec![
+            rect("l1", Some("Low"), 100., 100., 1.),
+            rect("l2", Some("Low"), 300., 100., 4.),
+            rect("h1", Some("High"), 300., 300., 2.),
+            rect("h2", Some("High"), 700., 300., 3.),
+        ];
+        let groups = [("Low", group(None, None)), ("High", group(None, Some("#336699")))];
+        let build = || {
+            let mut core = core_with(items.clone(), &groups);
+            core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+            core
+        };
+        // [250, 150] is Low's empty frame, over High's exposed fill and clear of every member.
+        let mut core = build();
+        core.selection.clear();
+        click(&mut core, [250., 150.], 1);
+        assert_eq!(sorted(core.selection().to_vec()), ["h1", "h2"], "the topmost fill takes the left click");
+
+        // Right-click keeps the same rule instead of holding on to the covering frame.
+        let mut core = build();
+        core.selection = vec!["l1".into(), "l2".into()];
+        let [sx, sy] = core.camera().to_screen([250., 150.]);
+        send(&mut core, Event::Ui(ui::Panel::ContextMenu, format!("ctx:open:{sx:.0},{sy:.0}"), ui::Value::Click));
+        assert_eq!(sorted(core.selection().to_vec()), ["h1", "h2"], "the fill's own menu opens");
+        assert!(core.popover.as_deref().is_some_and(|p| p.starts_with("ctx:item:")), "{:?}", core.popover);
+
+        // A touch long-press drags the fill's group too.
+        let mut core = build();
+        core.selection = vec!["l1".into(), "l2".into()];
+        core.set_coarse_pointer(true);
+        let p = pointer(&core, [250., 150.], 1);
+        send(&mut core, Event::PointerDown(p.clone()));
+        send(&mut core, Event::PointerHold(p));
+        assert_eq!(sorted(core.selection().to_vec()), ["h1", "h2"], "a hold selects the fill's group");
+        let mv = pointer(&core, [350., 150.], 1);
+        send(&mut core, Event::PointerMove(mv.clone()));
+        send(&mut core, Event::PointerUp(mv));
+        let board = core.board().unwrap();
+        assert!(board.get("h1").unwrap().x > 300., "and drags it: {}", board.get("h1").unwrap().x);
+        assert_eq!(board.get("l1").unwrap().x, 100., "the lower group stays put");
+    }
+
+    #[test]
+    fn a_staggered_child_member_keeps_the_dragged_background_edge_on_the_pointer() {
+        // A = {a, B(b1, b2)}: B's padded rect decides A's right edge, while a sticks out of B's own
+        // padding inside it. Scaling the members' bounds alone lands A's background short of the pointer.
+        let items = vec![
+            rect("a", Some("A"), 320., 100., 1.),
+            rect("b1", Some("B"), 100., 100., 2.),
+            rect("b2", Some("B"), 300., 100., 3.),
+        ];
+        let groups = [("A", group(None, Some("#ff0000"))), ("B", group(Some("A"), None))];
+        let mut core = core_with(items, &groups);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        core.selection = vec!["a".into(), "b1".into(), "b2".into()];
+        let fill = core.group_fill_rect("A").unwrap();
+        let from = [fill[0] + fill[2], fill[1] + fill[3] / 2.];
+        let to = [from[0] + 340., from[1]];
+        let (down, mv) = (pointer(&core, from, 1), pointer(&core, to, 1));
+        send(&mut core, Event::PointerDown(down));
+        send(&mut core, Event::PointerMove(mv.clone()));
+        let dragged = core.group_fill_rect("A").unwrap();
+        assert!((dragged[0] + dragged[2] - to[0]).abs() < 1e-6, "the background edge follows the pointer: {dragged:?}");
+        send(&mut core, Event::PointerUp(mv));
+        let after = core.group_fill_rect("A").unwrap();
+        assert!((after[0] + after[2] - to[0]).abs() < 1e-6, "and stays there on release: {after:?}");
+        assert!((after[0] - fill[0]).abs() < 1e-6, "the anchored edge keeps its pad");
+
+        // Shrinking: the direct member leads the right edge at the start, then the child's padding takes
+        // over as the group gets smaller; the dragged edge still lands on the pointer.
+        let items = vec![
+            rect("a", Some("A"), 500., 100., 1.),
+            rect("b1", Some("B"), 100., 100., 2.),
+            rect("b2", Some("B"), 300., 100., 3.),
+        ];
+        let groups = [("A", group(None, Some("#ff0000"))), ("B", group(Some("A"), None))];
+        let mut core = core_with(items, &groups);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        core.selection = vec!["a".into(), "b1".into(), "b2".into()];
+        let fill = core.group_fill_rect("A").unwrap();
+        assert!((fill[0] + fill[2] - 760.).abs() < 1e-9, "the direct member decides the right edge: {fill:?}");
+        let from = [fill[0] + fill[2], fill[1] + fill[3] / 2.];
+        let to = [from[0] - 250., from[1]];
+        let (down, mv) = (pointer(&core, from, 1), pointer(&core, to, 1));
+        send(&mut core, Event::PointerDown(down));
+        send(&mut core, Event::PointerMove(mv.clone()));
+        let dragged = core.group_fill_rect("A").unwrap();
+        assert!((dragged[0] + dragged[2] - to[0]).abs() < 1e-6, "the shrunken edge follows the pointer: {dragged:?}");
+        send(&mut core, Event::PointerUp(mv));
+        let after = core.group_fill_rect("A").unwrap();
+        assert!((after[0] - fill[0]).abs() < 1e-6, "and the anchored edge keeps its pad: {after:?}");
+    }
+
+    #[test]
+    fn a_fill_drawn_above_an_unrelated_groups_frame_takes_the_press() {
+        // Low (z 1..2) has no fill of its own; High (z 10..11) is filled and overlaps Low's interior.
+        let items = vec![
+            rect("l1", Some("Low"), 100., 100., 1.),
+            rect("l2", Some("Low"), 1400., 100., 2.),
+            rect("h1", Some("High"), 300., 300., 10.),
+            rect("h2", Some("High"), 700., 300., 11.),
+        ];
+        let groups = [("Low", group(None, None)), ("High", group(None, Some("#336699")))];
+        let mut core = core_with(items, &groups);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        core.selection = vec!["l1".into(), "l2".into()];
+        // Inside Low's frame, over High's exposed fill and clear of High's members.
+        click(&mut core, [550., 250.], 1);
+        assert_eq!(sorted(core.selection().to_vec()), ["h1", "h2"], "the visible fill wins over Low's frame");
+        // Dragging there moves High, not the group that was selected before.
+        drag(&mut core, [550., 250.], [650., 250.]);
+        let board = core.board().unwrap();
+        assert!(board.get("h1").unwrap().x > 300., "the press drags the filled group above");
+        assert_eq!(board.get("l1").unwrap().x, 100.);
+
+        // With nothing selected, a one-member filled group over Low's gap wins the same way (the frame
+        // search ignores single-member groups, the fill search does not).
+        let items = vec![
+            rect("l1", Some("Low"), 100., 100., 1.),
+            rect("l2", Some("Low"), 1400., 100., 2.),
+            rect("h1", Some("High"), 300., 300., 10.),
+        ];
+        let groups = [("Low", group(None, None)), ("High", group(None, Some("#336699")))];
+        let mut core = core_with(items, &groups);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        core.selection.clear();
+        click(&mut core, [350., 250.], 1);
+        assert_eq!(core.selection(), ["h1"], "the opaque single-member fill is on top");
+    }
+
+    #[test]
+    fn ungrouping_a_selected_child_group_peels_only_one_level() {
+        let mut core = nested_groups();
+        core.selection = vec!["b1".into(), "b2".into()];
+        send(&mut core, Event::Run(crate::action::Action::Ungroup));
+        let board = core.board().unwrap();
+        assert!(!board.groups().contains_key("B"), "the child group is gone");
+        let outer = &board.groups()["A"];
+        assert_eq!((outer.fill.as_deref(), outer.parent.as_deref()), (Some("#ff0000"), None), "the outer group survives");
+        let group_of = |id: &str| board.get(id).unwrap().group.clone();
+        assert_eq!(group_of("b1").as_deref(), Some("A"), "child members move up one level");
+        assert_eq!(group_of("b2").as_deref(), Some("A"));
+        assert_eq!(group_of("a").as_deref(), Some("A"), "an unselected sibling keeps its group");
+    }
+
+    #[test]
+    fn a_locked_child_group_is_one_unit_until_it_is_entered() {
+        let mut core = nested_groups();
+        core.selection = vec!["b1".into(), "b2".into()];
+        send(&mut core, Event::Run(crate::action::Action::ToggleGroupLock));
+        {
+            let board = core.board().unwrap();
+            assert!(board.groups()["B"].locked && !board.groups()["A"].locked);
+        }
+        let x = |core: &Core, id: &str| core.board().unwrap().get(id).unwrap().x;
+        let before = x(&core, "b1");
+        // A press on a member keeps the whole locked child group selected and moves nothing.
+        click(&mut core, [350., 140.], 1);
+        assert_eq!(sorted(core.selection().to_vec()), ["b1", "b2"]);
+        drag(&mut core, [350., 140.], [450., 240.]);
+        assert_eq!(x(&core, "b1"), before, "a locked child group's member never moves");
+        // Its background drags nothing either.
+        let fill = core.group_fill_rect("B").unwrap();
+        drag(&mut core, [fill[0] + 6., fill[1] + 6.], [fill[0] + 106., fill[1] + 6.]);
+        assert_eq!(x(&core, "b1"), before, "nor does its background");
+        // A double-click enters it; from then on its members drill and move individually.
+        click(&mut core, [350., 140.], 2);
+        assert_eq!(core.gesture.entered_group(), Some("B"));
+        drag(&mut core, [350., 140.], [450., 240.]);
+        assert!(x(&core, "b1") > before + 50., "inside the entered group the member moves: {}", x(&core, "b1"));
+    }
+
+    #[test]
+    fn a_fill_preview_repads_the_selected_group_frame() {
+        let items = vec![rect("a", Some("g"), 100., 100., 1.), rect("b", Some("g"), 300., 100., 2.)];
+        let mut core = core_with(items, &[("g", group(None, None))]);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        core.selection = vec!["a".into(), "b".into()];
+        let bare = core.group_selection_overlay().expect("group overlay").screen_box;
+        assert!((bare[0] - core.camera().to_screen([100., 100.])[0]).abs() < 0.5, "{bare:?} hugs the members");
+        // The picker preview draws the background without a board edit: the outlined frame must follow.
+        core.group_fill.preview = Some(("g".into(), Some("#ff0000".into())));
+        let padded = core.group_selection_overlay().expect("group overlay").screen_box;
+        let want = core.camera().rect_to_screen(core.group_fill_rect("g").unwrap());
+        for (got, want) in padded.iter().zip(want) {
+            assert!((got - want).abs() < 0.5, "{padded:?} != {want:?}");
+        }
+    }
+
+    #[test]
+    fn an_images_ink_group_does_not_double_pad_the_parent_fill() {
+        // img1's attached ink sticks out above and left of it; it is a member of "G" through its own
+        // ink group, which already sits inside the image, so G's background pads it only once.
+        let ink = crate::attach::group_id("img1");
+        let items = vec![
+            rect("img1", Some("G"), 100., 100., 1.),
+            rect("ink1", Some(ink.as_str()), 40., 40., 2.),
+            rect("img2", Some("G"), 300., 100., 3.),
+        ];
+        let groups = [("G", group(None, Some("#ff0000"))), (ink.as_str(), group(Some("G"), None))];
+        let core = core_with(items, &groups);
+        // Union of the stroke (40..140), img1 (100..200) and img2 (300..400), y 40..180, plus one PAD.
+        assert_eq!(core.group_fill_rect("G"), Some([40. - PAD, 40. - PAD, 360. + 2. * PAD, 140. + 2. * PAD]));
+    }
+
+    #[test]
+    fn context_and_hold_inside_a_selected_child_group_keep_it() {
+        let mut core = nested_groups();
+        core.selection = vec!["b1".into(), "b2".into()];
+        // B's exposed fill, which the outer group's own fill also covers.
+        let [sx, sy] = core.camera().to_screen([425., 140.]);
+        send(&mut core, Event::Ui(ui::Panel::ContextMenu, format!("ctx:open:{sx:.0},{sy:.0}"), ui::Value::Click));
+        assert_eq!(sorted(core.selection().to_vec()), ["b1", "b2"], "the child group keeps its selection");
+        assert!(core.panel(ui::Panel::ContextMenu).is_some(), "and gets its own menu");
+
+        // An unfilled child group's empty interior opens the item menu too, not the canvas one.
+        let items = vec![
+            rect("a", Some("A"), 100., 100., 1.),
+            rect("b1", Some("B"), 300., 100., 2.),
+            rect("b2", Some("B"), 450., 100., 3.),
+        ];
+        let groups = [("A", group(None, Some("#ff0000"))), ("B", group(Some("A"), None))];
+        let mut core = core_with(items, &groups);
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        core.selection = vec!["b1".into(), "b2".into()];
+        let [sx, sy] = core.camera().to_screen([425., 140.]);
+        send(&mut core, Event::Ui(ui::Panel::ContextMenu, format!("ctx:open:{sx:.0},{sy:.0}"), ui::Value::Click));
+        assert_eq!(sorted(core.selection().to_vec()), ["b1", "b2"]);
+        assert!(core.panel(ui::Panel::ContextMenu).unwrap().find("ctx:group-fill").is_none()
+            && core.popover.as_deref().is_some_and(|p| p.starts_with("ctx:item:")), "{:?}", core.popover);
+
+        // A touch long-press on the same point keeps the child group selected.
+        let mut core = nested_groups();
+        core.selection = vec!["b1".into(), "b2".into()];
+        core.set_coarse_pointer(true);
+        let p = pointer(&core, [425., 140.], 1);
+        send(&mut core, Event::PointerDown(p.clone()));
+        send(&mut core, Event::PointerHold(p));
+        assert_eq!(sorted(core.selection().to_vec()), ["b1", "b2"]);
     }
 }

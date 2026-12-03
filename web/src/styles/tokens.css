@@ -102,6 +102,7 @@
 
   --opacity-disabled: 0.42;
   --opacity-pressed: 0.85;
+  --chrome-fade-ms: 150ms;
 
   /* Line popover: a 72px stroke column plus the name, value and check gutters. */
   --line-popover-w: 260px;

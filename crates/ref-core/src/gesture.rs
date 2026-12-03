@@ -281,7 +281,12 @@ pub(crate) enum TapTarget {
 
 pub(crate) enum TransformTarget {
     Item(Node),
-    Group { frame: Node, members: Vec<Node> },
+    /// `member_frame`: `frame` is a filled group's background rect (members plus [`crate::group_fill::PAD`]
+    /// and nested padding) and this is the frame of the members that background was drawn from, so a resize
+    /// drag maps from one onto the other. `None` when `frame` is already the members' frame.
+    /// `extents`: the drawn extent of each visible member with its per-level padding, so a side handle
+    /// solves the background's own piecewise-linear extent (empty when no fill is drawn).
+    Group { frame: Node, members: Vec<Node>, member_frame: Option<Node>, extents: Vec<resize::GroupExtent> },
 }
 
 impl TransformTarget {
@@ -316,7 +321,16 @@ impl TransformTarget {
                 canvas_first,
                 editing_text,
             )],
-            Self::Group { frame, members } => resize::resize_group_with_pivot(frame, members, handle, start, end, zoom, pivot),
+            Self::Group { frame, members, member_frame, extents } => {
+                if let Some(member_frame) = member_frame {
+                    // The handles sit on the background; a side drag solves its own extent from the
+                    // members' drawn bounds and the real group tree, so the dragged edge lands on the
+                    // pointer with the padding (nested included) staying constant on both sides.
+                    resize::resize_filled_group_with_pivot(member_frame, members, extents, handle, start, end, zoom, pivot)
+                } else {
+                    resize::resize_group_with_pivot(frame, members, handle, start, end, zoom, pivot)
+                }
+            }
         }
     }
 
@@ -328,11 +342,11 @@ impl TransformTarget {
                 next.rotation = rotation;
                 vec![next]
             }
-            Self::Group { frame, members } if each => {
+            Self::Group { frame, members, .. } if each => {
                 let delta = rotation - frame.rotation;
                 members.iter().map(|item| transform::rotate_about(item, transform::center(item), delta)).collect()
             }
-            Self::Group { frame, members } => {
+            Self::Group { frame, members, .. } => {
                 let pivot = transform::center(frame);
                 members.iter().map(|item| transform::rotate_about(item, pivot, rotation)).collect()
             }
@@ -584,10 +598,10 @@ impl Gesture {
             let world = ctx.camera.to_world(p.at);
             // A selection that holds only locked items / bound connectors keeps the selection and does nothing:
             // no re-selection, no marquee, no pan.
-            if !ctx.selection.is_empty() && unlocked_originals(ctx.selection, ctx).is_empty() {
+            if !ctx.selection.is_empty() && unlocked_originals(ctx.selection, ctx, self.entered_group.as_deref()).is_empty() {
                 return Vec::new();
             }
-            let selected = unlocked_originals(ctx.selection, ctx);
+            let selected = unlocked_originals(ctx.selection, ctx, self.entered_group.as_deref());
             // With nothing selected, resolve the press like ⌘ rotate: an unlocked item (same hit as held `V`: a
             // locked item on top never hides the unlocked one below), else a group's exposed fill or empty interior.
             let (hit, fill_ids) = if selected.is_empty() {
@@ -609,9 +623,9 @@ impl Gesture {
                 let (originals, outcomes) = match (hit, fill_ids) {
                     (Some(item), _) => {
                         let (next_selection, outcomes) = select_for_press(item, false, ctx, self.entered_group.as_deref());
-                        (unlocked_originals(&next_selection, ctx), outcomes)
+                        (unlocked_originals(&next_selection, ctx, self.entered_group.as_deref()), outcomes)
                     }
-                    (None, Some(ids)) => (unlocked_originals(&ids, ctx), vec![Outcome::Select(ids)]),
+                    (None, Some(ids)) => (unlocked_originals(&ids, ctx, self.entered_group.as_deref()), vec![Outcome::Select(ids)]),
                     (None, None) => (selected, Vec::new()),
                 };
                 if originals.is_empty() || in_locked_group(&originals, ctx, self.entered_group.as_deref()) {
@@ -871,8 +885,24 @@ impl Gesture {
             select::hit_at(ctx.items, world, ctx.camera.zoom)
         }
         .map(|idx| ctx.items[idx]);
-        // An exposed group fill selects and moves its whole group; it is never an item hit.
-        let fill = fill_press_target(ctx, world, hit).or_else(|| frame_press_target(ctx, world, hit));
+        // An exposed group fill selects and moves its whole group; it is never an item hit. A group
+        // frame takes the press when its own members sit above that fill, so a press inside a child
+        // group's frame (fill drawn or not) drills one level deeper; a fill drawn above an unrelated
+        // group's frame wins instead, so an overlapping opaque group selects what the user sees.
+        let frame_pick = frame_press_target(ctx, world, hit);
+        let fill_pick = fill_press_target(ctx, world, hit);
+        let fill = match (frame_pick, fill_pick) {
+            // One rule for every press kind (`group_fill::frame_outranks_fill`): the frame wins a
+            // press over an exposed fill only when it drills into that fill's own group or when its
+            // lowest member is painted above the fill.
+            (Some((group, ids)), Some(fill_ids)) => {
+                let frame_wins = crate::group_fill::exposed_fill_at(ctx.group_fills, world, hit.map(|item| item.z))
+                    .is_none_or(|f| crate::group_fill::frame_outranks_fill(ctx.groups, &group, ids_min_z(&ids, ctx), f));
+                Some(if frame_wins { ids } else { fill_ids })
+            }
+            (Some((_, ids)), None) => Some(ids),
+            (None, fill) => fill,
+        };
         let hit = if fill.is_some() { None } else { hit };
         // Entered group (#38, #86): a click outside it leaves; a double-click on a locked group enters it.
         if p.button == Button::Left && !p.shift
@@ -881,10 +911,11 @@ impl Gesture {
         {
             self.entered_group = None;
         }
+        // A double-click enters the locked group that guards the item, a nested child group included:
+        // its members then drill and move individually until the user clicks outside it.
         if plain_left && p.clicks >= 2 && !p.shift
             && let Some(item) = hit
-            && let Some(group) = scoped_group(item, ctx, self.entered_group.as_deref())
-            && ctx.groups.get(group).is_some_and(|g| g.locked)
+            && let Some(group) = locked_scope_group(item, ctx, self.entered_group.as_deref())
         {
             self.entered_group = Some(group.to_owned());
             let ids = entered_ids(item, ctx, group);
@@ -926,7 +957,11 @@ impl Gesture {
             return vec![outcome];
         }
         if ctx.selection.len() == 1 {
-            if let Some(item) = ctx.items.iter().copied().find(|i| i.id == ctx.selection[0] && !i.locked) {
+            if let Some(item) = ctx.items.iter().copied().find(|i| {
+                i.id == ctx.selection[0]
+                    && !i.locked
+                    && locked_scope_group(i, ctx, self.entered_group.as_deref()).is_none()
+            }) {
                 if ctx.crop_mode {
                     if transform::crop_capable(item) {
                         if ctx.crop_shape != CropShape::Rect || item.crop_shape != CropShape::Rect {
@@ -1013,26 +1048,35 @@ impl Gesture {
             }
         }
         if !ctx.crop_mode && !ctx.editing_text
-            && let Some(members) = crate::doc::selected_group(
+            && let Some((group, members)) = crate::doc::selected_group(
                 ctx.groups, ctx.items, ctx.unshown_group_members, ctx.selection,
             )
         {
-            let mut frame = transform::group_frame(members.iter().copied());
+            let padded = ctx.group_fills.iter().any(|f| f.group == group);
+            let mut frame = group_frame_in(ctx, group, &members);
             frame.locked |= ctx.unshown_group_members.iter().any(|item| item.locked);
-            // A locked Group record locks the whole group like the core's frame: no (hidden) handles.
-            let owned: Vec<Node> = members.iter().take(1).map(|n| (*n).clone()).collect();
-            frame.locked |= in_locked_group(&owned, ctx, self.entered_group.as_deref());
+            // A locked Group record locks the whole group like the core's frame, at any depth: every
+            // member (and hidden member) is checked, so a locked child group inside the selection
+            // never gets live handles and a selected child of a locked parent never hides them.
+            frame.locked |= members.iter().copied().chain(ctx.unshown_group_members.iter().copied())
+                .any(|node| locked_scope_group(node, ctx, self.entered_group.as_deref()).is_some());
             let metrics = select::handle_metrics(ctx.coarse).with_hit_scale(ctx.handle_scale);
             let handle = (!frame.locked)
                 .then(|| select::handle_at_with_band(&frame, &ctx.camera, p.at, metrics, p.clicks < 2))
                 .flatten();
             let edge = (!frame.locked).then(|| select::rotate_zone_at_with(&frame, &ctx.camera, p.at, metrics)).flatten();
             if handle.is_some() || edge.is_some() {
+                // `frame` carries the background rect; this is the members' bounds inside it, and
+                // `extents` the drawn bounds plus one PAD per nesting level below this group.
+                let member_frame = padded.then(|| transform::group_frame(members.iter().copied()));
+                let extents = padded
+                    .then(|| resize::group_extents(ctx.groups, group, members.iter().copied()))
+                    .unwrap_or_default();
                 let members = members.into_iter()
                     .chain(ctx.unshown_group_members.iter().copied())
                     .cloned()
                     .collect();
-                let target = TransformTarget::Group { frame, members };
+                let target = TransformTarget::Group { frame, members, member_frame, extents };
                 self.state = match (handle, edge) {
                     (Some(handle), _) => State::Resize { target, handle, start: world, had_preview: false },
                     (None, Some(edge)) => rotate_state(target, edge, world, p.at),
@@ -1047,13 +1091,13 @@ impl Gesture {
         {
             let sel_ids: std::collections::HashSet<&str> = ctx.selection.iter().map(String::as_str).collect();
             let selected: Vec<&Node> = ctx.items.iter().copied().filter(|item| sel_ids.contains(item.id.as_str())).collect();
-            if let Some((frame, members)) = multi_scale(&selected, ctx.unshown_group_members) {
+            if let Some((frame, members)) = multi_scale(&selected, ctx.unshown_group_members, ctx.groups, self.entered_group.as_deref()) {
                 let metrics = select::handle_metrics(ctx.coarse).with_hit_scale(ctx.handle_scale);
                 let handle = select::handle_at_with_band(&frame, &ctx.camera, p.at, metrics, p.clicks < 2);
                 let edge = select::rotate_zone_at_with(&frame, &ctx.camera, p.at, metrics);
                 if handle.is_some() || edge.is_some() {
                     let members = members.into_iter().cloned().collect();
-                    let target = TransformTarget::Group { frame, members };
+                    let target = TransformTarget::Group { frame, members, member_frame: None, extents: Vec::new() };
                     self.state = match (handle, edge) {
                         (Some(handle), _) => State::Resize { target, handle, start: world, had_preview: false },
                         (None, Some(edge)) => rotate_state(target, edge, world, p.at),
@@ -1082,15 +1126,16 @@ impl Gesture {
             let same = same_set(ctx.selection, &ids);
             // Double-click on an exposed fill zooms to the group on release (a drag moves it instead).
             if p.clicks >= 2 && !p.shift && p.button == Button::Left
-                && let Some(root) = ctx.items.iter().find(|i| i.id == ids[0]).and_then(|i| i.group.as_deref())
-                    .map(|g| crate::doc::outermost_group_id(ctx.groups, g).to_owned())
+                && let Some(group) = crate::doc::selected_group(
+                    ctx.groups, ctx.items, ctx.unshown_group_members, &ids,
+                ).map(|(group, _)| group.to_owned())
             {
                 let any_unlocked = ctx.items.iter().any(|i| !i.locked && ids.contains(&i.id));
-                self.pending_focus = Some(PendingFocus::Group { root, members: any_unlocked.then(|| ids.clone()) });
+                self.pending_focus = Some(PendingFocus::Group { root: group, members: any_unlocked.then(|| ids.clone()) });
             }
             if ctx.coarse {
                 if same {
-                    let originals = unlocked_originals(&ids, ctx);
+                    let originals = unlocked_originals(&ids, ctx, self.entered_group.as_deref());
                     if !originals.is_empty() {
                         self.state = State::Move {
                             start: world,
@@ -1131,7 +1176,7 @@ impl Gesture {
                 outcomes.push(Outcome::Select(ids.clone()));
                 ids
             };
-            let originals = unlocked_originals(&next, ctx);
+            let originals = unlocked_originals(&next, ctx, self.entered_group.as_deref());
             if !originals.is_empty() {
                 self.state = State::Move {
                     start: world,
@@ -1156,7 +1201,7 @@ impl Gesture {
                     self.group_click = Some((item.id.clone(), p.at));
                 }
                 if !p.shift && ctx.selection.iter().any(|id| id == &item.id) {
-                    let originals = unlocked_originals(ctx.selection, ctx);
+                    let originals = unlocked_originals(ctx.selection, ctx, self.entered_group.as_deref());
                     if !originals.is_empty() {
                         self.state = State::Move {
                             start: world,
@@ -1234,7 +1279,7 @@ impl Gesture {
                 }
             }
             let (next_selection, mut outcomes) = select_for_press(item, p.shift && !p.space, ctx, self.entered_group.as_deref());
-            let originals = unlocked_originals(&next_selection, ctx);
+            let originals = unlocked_originals(&next_selection, ctx, self.entered_group.as_deref());
             if let Some(id) = focus {
                 if originals.is_empty() {
                     outcomes.push(Outcome::FocusToggle(id));
@@ -1328,7 +1373,7 @@ impl Gesture {
             None if same_set(ctx.selection, &ids) => (ids, Vec::new()),
             None => (ids.clone(), vec![Outcome::Select(ids)]),
         };
-        let originals: Vec<Node> = unlocked_originals(&next_selection, ctx)
+        let originals: Vec<Node> = unlocked_originals(&next_selection, ctx, self.entered_group.as_deref())
             .into_iter()
             .filter(|n| n.kind != Kind::Connector)
             .collect();
@@ -1342,7 +1387,14 @@ impl Gesture {
                     .into_iter()
                     .chain(ctx.unshown_group_members.iter().copied().cloned())
                     .collect();
-                TransformTarget::Group { frame: transform::group_frame(members.iter()), members }
+                let fill = crate::doc::selected_group(ctx.groups, ctx.items, ctx.unshown_group_members, ctx.selection)
+                    .and_then(|(group, _)| ctx.group_fills.iter().find(|f| f.group == group));
+                let mut frame = transform::group_frame(members.iter());
+                if let Some(fill) = fill {
+                    (frame.x, frame.y, frame.width, frame.height) = (fill.rect[0], fill.rect[1], fill.rect[2], fill.rect[3]);
+                }
+                let member_frame = fill.is_some().then(|| transform::group_frame(members.iter()));
+                TransformTarget::Group { frame, members, member_frame, extents: Vec::new() }
             }
         };
         self.state = rotate_state(target, RotateEdge::Right, world, p.at);
@@ -1878,12 +1930,18 @@ impl Gesture {
         self.group_click = None;
         let world = ctx.camera.to_world(p.at);
         let hit = select::hit_at(ctx.items, world, ctx.camera.zoom);
-        if let Some(ids) = fill_press_target(ctx, world, hit.map(|idx| ctx.items[idx])) {
+        if let Some(mut ids) = fill_press_target(ctx, world, hit.map(|idx| ctx.items[idx])) {
+            // A hold inside the selected group's own frame keeps that group when its frame outranks the
+            // fill under the pointer: an outer group's fill covering a selected nested child group must
+            // not reset the selection to the outer group, but a fill drawn above it still wins.
+            if selected_group_frame_holds(ctx, world, hit.map(|idx| ctx.items[idx])) {
+                ids = ctx.selection.to_vec();
+            }
             let mut outcomes = Vec::new();
             if !same_set(ctx.selection, &ids) {
                 outcomes.push(Outcome::Select(ids.clone()));
             }
-            let originals = unlocked_originals(&ids, ctx);
+            let originals = unlocked_originals(&ids, ctx, self.entered_group.as_deref());
             if !originals.is_empty() {
                 self.state = State::Move {
                     start: world,
@@ -1906,7 +1964,7 @@ impl Gesture {
                 outcomes.push(Outcome::Select(group_ids.clone()));
                 group_ids
             };
-            let originals = unlocked_originals(&next_selection, ctx);
+            let originals = unlocked_originals(&next_selection, ctx, self.entered_group.as_deref());
             self.state = State::Move {
                 start: world,
                 start_screen: p.at,
@@ -2032,6 +2090,22 @@ impl Gesture {
         matches!(self.state, State::Move { .. })
     }
 
+    /// Whether a real transform drag is running: the pointer passed the drag slop and a move, resize,
+    /// rotate, crop or modifier preview exists. A plain press that only armed the gesture is not a drag.
+    pub(crate) fn transform_dragging(&self) -> bool {
+        match &self.state {
+            State::Move { had_preview, .. }
+            | State::Resize { had_preview, .. }
+            | State::Rotate { had_preview, .. }
+            | State::Crop { had_preview, .. }
+            | State::CropPan { had_preview, .. }
+            | State::CropZoom { had_preview, .. }
+            | State::ModDrag { had_preview, .. }
+            | State::ParamHandle { had_preview, .. } => *had_preview,
+            _ => false,
+        }
+    }
+
     /// Whether a non-mutating copy-only item drag is armed (`read_only` board or locked selection).
     pub fn is_drag_copy_only(&self) -> bool {
         matches!(self.state, State::DragCopyOnly { .. })
@@ -2150,18 +2224,7 @@ impl Gesture {
 }
 
 /// Group ids from `group` up to its outermost ancestor (cycle-safe).
-pub(crate) fn group_chain<'a>(groups: &'a BTreeMap<String, Group>, group: &'a str) -> Vec<&'a str> {
-    let mut chain = vec![group];
-    let mut at = group;
-    while let Some(parent) = groups.get(at).and_then(|g| g.parent.as_deref()) {
-        if chain.contains(&parent) || chain.len() > 64 {
-            break;
-        }
-        chain.push(parent);
-        at = parent;
-    }
-    chain
-}
+pub(crate) use crate::doc::group_chain;
 
 /// The group a press on `item` acts on: the outermost one, or inside `entered` the one just below it.
 /// `None` when the item is ungrouped or is a direct child of `entered`.
@@ -2179,17 +2242,51 @@ fn inside_group(item: &Node, ctx: &Ctx, entered: &str) -> bool {
     item.group.as_deref().is_some_and(|g| group_chain(ctx.groups, g).contains(&entered))
 }
 
+/// The outermost locked group on `item`'s chain that still guards it, if any.
+fn locked_scope_group<'a>(item: &'a Node, ctx: &'a Ctx, entered: Option<&str>) -> Option<&'a str> {
+    locked_scope(ctx.groups, item, entered)
+}
+
+/// The outermost locked group on `item`'s chain that still guards it, if any (no `Ctx` needed, so the
+/// core's overlays and the scene builder apply the same rule as gestures).
+///
+/// Groups at or above the entered group are open (double-click drilled through them), so only groups
+/// below it lock; a locked child group inside an entered one still locks its members (`#90`).
+pub(crate) fn locked_scope<'a>(
+    groups: &'a BTreeMap<String, Group>,
+    item: &Node,
+    entered: Option<&str>,
+) -> Option<&'a str> {
+    let chain = group_chain(groups, item.group.as_deref()?);
+    let open = entered.filter(|e| chain.contains(e));
+    for id in chain.iter().rev() {
+        if open.is_some_and(|e| crate::doc::in_group_subtree(groups, e, id)) {
+            continue;
+        }
+        if let Some((key, group)) = groups.get_key_value(*id)
+            && group.locked
+        {
+            return Some(key.as_str());
+        }
+    }
+    None
+}
+
+/// Every item in `group`'s subtree, its child groups included.
+fn group_subtree_ids(ctx: &Ctx, group: &str) -> Vec<String> {
+    ctx.items
+        .iter()
+        .filter(|i| i.group.as_deref().is_some_and(|g| crate::doc::in_group_subtree(ctx.groups, g, group)))
+        .map(|i| i.id.clone())
+        .collect()
+}
+
 /// The ids a press on `item` selects while `entered` is open: the item itself when it is a direct
 /// child, else every item of the child group it belongs to.
 fn entered_ids(item: &Node, ctx: &Ctx, entered: &str) -> Vec<String> {
     match scoped_group(item, ctx, Some(entered)) {
         None => vec![item.id.clone()],
-        Some(child) => ctx
-            .items
-            .iter()
-            .filter(|i| i.group.as_deref().is_some_and(|g| group_chain(ctx.groups, g).contains(&child)))
-            .map(|i| i.id.clone())
-            .collect(),
+        Some(child) => group_subtree_ids(ctx, child),
     }
 }
 
@@ -2224,15 +2321,10 @@ fn join_groups(moved: &mut [Node], ctx: &Ctx) {
     }
 }
 
-/// Whether any of `nodes` belongs to a locked outermost group (`#84`) outside the entered group: such a
-/// group transforms only through a hierarchy selection (`#90`), never by canvas handles or drags.
+/// Whether any of `nodes` belongs to a locked group (`#84`) outside the entered group: such a group
+/// transforms only through a hierarchy selection (`#90`), never by canvas handles or drags.
 fn in_locked_group(nodes: &[Node], ctx: &Ctx, entered: Option<&str>) -> bool {
-    nodes.iter().any(|n| {
-        n.group.as_deref().is_some_and(|g| {
-            let root = crate::doc::outermost_group_id(ctx.groups, g);
-            ctx.groups.get(root).is_some_and(|group| group.locked) && !entered.is_some_and(|e| inside_group(n, ctx, e))
-        })
-    })
+    nodes.iter().any(|n| locked_scope_group(n, ctx, entered).is_some())
 }
 
 /// The selection after a continuous select (`add`) / deselect pass over `world`, when it changes.
@@ -3008,18 +3100,23 @@ fn screen_dist(a: [f64; 2], b: [f64; 2]) -> f64 {
 
 /// Frame and members an ungrouped multi-selection's handles scale: the resolved visible selected
 /// items (`selected`) plus the hidden members of wholly selected groups (`unshown`). Locks are
-/// computed from the full membership first (so a locked bound connector still blocks scaling), then
-/// any visible or hidden connector bound to an endpoint outside the moving set is left out so it
-/// follows its bindings instead of scaling. Returns `None` when fewer than two visible items are
-/// selected or no visible member can scale.
+/// computed from the full membership first (a locked group at any depth, and a locked bound connector,
+/// still blocks scaling), then any visible or hidden connector bound to an endpoint outside the
+/// moving set is left out so it follows its bindings instead of scaling. Returns `None` when fewer
+/// than two visible items are selected or no visible member can scale.
 pub(crate) fn multi_scale<'a>(
     selected: &[&'a Node],
     unshown: &[&'a Node],
+    groups: &BTreeMap<String, Group>,
+    entered: Option<&str>,
 ) -> Option<(Node, Vec<&'a Node>)> {
     if selected.len() < 2 {
         return None;
     }
-    let locked = selected.iter().chain(unshown.iter()).any(|item| item.locked);
+    let locked = selected
+        .iter()
+        .chain(unshown.iter())
+        .any(|item| item.locked || locked_scope(groups, item, entered).is_some());
     let moving_ids: std::collections::HashSet<&str> = selected
         .iter()
         .chain(unshown.iter())
@@ -3075,11 +3172,44 @@ pub(crate) fn fill_press_target(ctx: &Ctx, world: [f64; 2], hit: Option<&Node>) 
 
 /// The visible members of a group when a Select-tool press lands on its empty space (padding or a gap inside
 /// its frame, no member and no fill): PureRef selects and moves the whole group from there.
-fn frame_press_target(ctx: &Ctx, world: [f64; 2], hit: Option<&Node>) -> Option<Vec<String>> {
+fn frame_press_target(ctx: &Ctx, world: [f64; 2], hit: Option<&Node>) -> Option<(String, Vec<String>)> {
     if !ctx.canvas_first || hit.is_some() || ctx.tool != Tool::Select || ctx.read_only || ctx.crop_mode || ctx.editing_text {
         return None;
     }
-    group_frame_hit(ctx, world, None, [0., 0.], 0.).map(|(_, ids, _)| ids)
+    group_frame_hit(ctx, world, None, [0., 0.], 0.).map(|(group, ids, _)| (group, ids))
+}
+
+/// The lowest z of the items a press target resolves to: where the group's own background is drawn.
+fn ids_min_z(ids: &[String], ctx: &Ctx) -> f64 {
+    ids.iter()
+        .filter_map(|id| ctx.items.iter().find(|i| &i.id == id).map(|i| i.z))
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Whether `world` lies inside the frame of the group the selection exactly resolves to (a nested child
+/// group included) *and* that frame outranks any exposed fill under the press: such a press keeps that
+/// group, even when another group's fill covers the point.
+pub(crate) fn in_selected_group_frame(
+    groups: &BTreeMap<String, Group>,
+    items: &[&Node],
+    unshown: &[&Node],
+    selection: &[String],
+    fills: &[crate::group_fill::FillRect],
+    world: [f64; 2],
+    hit: Option<&Node>,
+) -> bool {
+    let Some((group, members)) = crate::doc::selected_group(groups, items, unshown, selection) else { return false };
+    if !point_in_frame(&group_frame_rect(group, &members, fills), world, 0.) {
+        return false;
+    }
+    let filled = crate::group_fill::exposed_fill_at(fills, world, hit.map(|item| item.z));
+    let Some(fill) = filled else { return true };
+    let min_z = members.iter().map(|item| item.z).fold(f64::INFINITY, f64::min);
+    crate::group_fill::frame_outranks_fill(groups, group, min_z, fill)
+}
+
+fn selected_group_frame_holds(ctx: &Ctx, world: [f64; 2], hit: Option<&Node>) -> bool {
+    in_selected_group_frame(ctx.groups, ctx.items, ctx.unshown_group_members, ctx.selection, ctx.group_fills, world, hit)
 }
 
 fn same_set(selection: &[String], ids: &[String]) -> bool {
@@ -3096,7 +3226,7 @@ fn point_in_frame(frame: &Node, world: [f64; 2], tol: f64) -> bool {
         && world[1] <= frame.y + frame.height + tol
 }
 
-fn group_members_by_root<'a>(ctx: &Ctx<'a>, root: &str) -> Vec<&'a Node> {
+fn group_members_of<'a>(ctx: &Ctx<'a>, group: &str) -> Vec<&'a Node> {
     ctx.items
         .iter()
         .copied()
@@ -3104,13 +3234,58 @@ fn group_members_by_root<'a>(ctx: &Ctx<'a>, root: &str) -> Vec<&'a Node> {
             !i.hidden
                 && i.group
                     .as_deref()
-                    .is_some_and(|g| crate::doc::outermost_group_id(ctx.groups, g) == root)
+                    .is_some_and(|g| crate::doc::in_group_subtree(ctx.groups, g, group))
         })
         .collect()
 }
 
+/// A group's transform frame: the background rect it draws when it has a fill, else its members' bounds.
+/// Hit testing, handles, rotation and the selection outline all use this one rect.
+pub(crate) fn group_frame_in(ctx: &Ctx, group: &str, members: &[&Node]) -> Node {
+    group_frame_rect(group, members, ctx.group_fills)
+}
+
+/// [`group_frame_in`] over explicit fills, for callers outside the gesture context.
+pub(crate) fn group_frame_rect(group: &str, members: &[&Node], fills: &[crate::group_fill::FillRect]) -> Node {
+    let mut frame = transform::group_frame(members.iter().copied());
+    if let Some(fill) = fills.iter().find(|f| f.group == group) {
+        (frame.x, frame.y, frame.width, frame.height) = (fill.rect[0], fill.rect[1], fill.rect[2], fill.rect[3]);
+    }
+    frame
+}
+
+/// The direct child group of `parent` whose members' frame contains `world`, picking the topmost group
+/// (highest max z, tie-break smallest frame area). A single-member group is not a group target: it is
+/// selected as its member instead.
+fn child_group_at<'a>(ctx: &Ctx<'a>, parent: &str, world: [f64; 2]) -> Option<(&'a str, Vec<&'a Node>)> {
+    let mut best: Option<(&str, Vec<&Node>, f64, f64)> = None;
+    for (gid, group) in ctx.groups {
+        if group.parent.as_deref() != Some(parent) || gid.starts_with(crate::attach::PREFIX) {
+            continue;
+        }
+        let members = group_members_of(ctx, gid);
+        if members.len() < 2 {
+            continue;
+        }
+        let frame = group_frame_in(ctx, gid, &members);
+        if !point_in_frame(&frame, world, 0.0) {
+            continue;
+        }
+        let top_z = members.iter().map(|i| i.z).fold(f64::NEG_INFINITY, f64::max);
+        let area = (frame.width * frame.height).max(0.0);
+        let replace = match &best {
+            None => true,
+            Some((_, _, bz, ba)) => top_z > *bz || (top_z == *bz && area < *ba),
+        };
+        if replace {
+            best = Some((gid, members, top_z, area));
+        }
+    }
+    best.map(|(gid, members, _, _)| (gid, members))
+}
+
 /// Resolve a group whose frame or empty interior contains `world` when no member item was hit.
-/// Returns `(outermost_group_id, visible_member_ids, any_member_unlocked)`.
+/// Returns `(group_id, visible_member_ids, any_member_unlocked)`.
 fn group_frame_hit(
     ctx: &Ctx,
     world: [f64; 2],
@@ -3119,34 +3294,34 @@ fn group_frame_hit(
     slop: f64,
 ) -> Option<(String, Vec<String>, bool)> {
     let edge_tol = GROUP_FRAME_EDGE_TOL / ctx.camera.zoom.max(0.05);
-    let build = |root: &str, members: &[&Node]| {
+    let build = |group: &str, members: &[&Node]| {
         let ids = members.iter().map(|i| i.id.clone()).collect();
         let any_unlocked = members.iter().any(|i| !i.locked);
-        (root.to_owned(), ids, any_unlocked)
+        (group.to_owned(), ids, any_unlocked)
     };
-    // 1. Currently selected outermost group (frame interior or border edge).
-    if let Some(members) = crate::doc::selected_group(
+    // 1. Currently selected group (frame interior or border edge). A press inside one of its child
+    //    groups' frames drills one level deeper; its own empty space outside them keeps it selected.
+    if let Some((group, members)) = crate::doc::selected_group(
         ctx.groups, ctx.items, ctx.unshown_group_members, ctx.selection,
-    ) && let Some(root) = members[0]
-        .group
-        .as_deref()
-        .map(|g| crate::doc::outermost_group_id(ctx.groups, g))
-    {
-        let frame = transform::group_frame(members.iter().copied());
+    ) {
+        let frame = group_frame_in(ctx, group, &members);
         if point_in_frame(&frame, world, edge_tol) {
-            return Some(build(root, &members));
+            if let Some((child, child_members)) = child_group_at(ctx, group, world) {
+                return Some(build(child, &child_members));
+            }
+            return Some(build(group, &members));
         }
     }
     // 2. Group whose frame/empty area received the first click of this double-click
     //    (click 1 deselected it so single-click-to-deselect keeps working).
-    if let Some((root, start)) = last_click
+    if let Some((group, start)) = last_click
         && screen_dist(screen, *start) <= slop
     {
-        let members = group_members_by_root(ctx, root);
+        let members = group_members_of(ctx, group);
         if !members.is_empty() {
-            let frame = transform::group_frame(members.iter().copied());
+            let frame = group_frame_in(ctx, group, &members);
             if point_in_frame(&frame, world, edge_tol) {
-                return Some(build(root, &members));
+                return Some(build(group, &members));
             }
         }
     }
@@ -3166,7 +3341,7 @@ fn group_frame_hit(
         if members.len() < 2 {
             continue;
         }
-        let frame = transform::group_frame(members.iter().copied());
+        let frame = group_frame_in(ctx, root, &members);
         if !point_in_frame(&frame, world, 0.0) {
             continue;
         }
@@ -3185,26 +3360,27 @@ fn group_frame_hit(
 
 /// A press, tap or shift-click on an unlocked group member acts on that member alone under `canvas_first`
 /// (PureRef); the whole group is selected from its empty space instead. An image's attached ink group, an
-/// explicitly locked group (until entered by double-click), and the web viewer (`!canvas_first`) stay one unit.
+/// explicitly locked group at any nesting depth (until entered by double-click), and the web viewer
+/// (`!canvas_first`) stay one unit.
 fn group_ids_for(item: &Node, ctx: &Ctx, entered: Option<&str>) -> Vec<String> {
+    let Some(g) = item.group.as_deref() else { return vec![item.id.clone()] };
+    // A locked group is one unit however deep it sits: pressing a member keeps the whole group selected.
+    if let Some(locked) = locked_scope_group(item, ctx, entered) {
+        let mut members = group_subtree_ids(ctx, locked);
+        if !members.contains(&item.id) {
+            members.push(item.id.clone());
+        }
+        return members;
+    }
     if let Some(entered) = entered.filter(|e| inside_group(item, ctx, e)) {
         return entered_ids(item, ctx, entered);
     }
-    let Some(g) = item.group.as_deref() else { return vec![item.id.clone()] };
     let root = crate::doc::outermost_group_id(ctx.groups, g);
-    let whole_group = !ctx.canvas_first
-        || root.starts_with(crate::attach::PREFIX)
-        || ctx.groups.get(root).is_some_and(|group| group.locked);
+    let whole_group = !ctx.canvas_first || root.starts_with(crate::attach::PREFIX);
     if !whole_group {
         return vec![item.id.clone()];
     }
-    let mut members: Vec<String> = ctx
-        .items
-        .iter()
-        .copied()
-        .filter(|i| i.group.as_deref().is_some_and(|ig| crate::doc::outermost_group_id(ctx.groups, ig) == root))
-        .map(|i| i.id.clone())
-        .collect();
+    let mut members = group_subtree_ids(ctx, root);
     if !members.contains(&item.id) {
         members.push(item.id.clone());
     }
@@ -3236,7 +3412,9 @@ fn select_for_press(item: &Node, shift: bool, ctx: &Ctx, entered: Option<&str>) 
     (next_selection, outcomes)
 }
 
-fn unlocked_originals(selection: &[String], ctx: &Ctx) -> Vec<Node> {
+/// The unlocked items a move drag carries: a member of a locked group never moves (the group is one
+/// unit, selected from its frame or its hierarchy row instead).
+fn unlocked_originals(selection: &[String], ctx: &Ctx, entered: Option<&str>) -> Vec<Node> {
     ctx.items
         .iter()
         .copied()
@@ -3244,6 +3422,7 @@ fn unlocked_originals(selection: &[String], ctx: &Ctx) -> Vec<Node> {
             !i.locked
                 && selection.iter().any(|id| id == &i.id)
                 && !(i.kind == Kind::Connector && (i.start_binding.is_some() || i.end_binding.is_some()))
+                && locked_scope_group(i, ctx, entered).is_none()
         })
         .cloned()
         .collect()
@@ -3556,6 +3735,69 @@ mod tests {
             g.down(&Pointer { cmd: true, ..pointer([200., 180.]) }, &c);
             assert!(g.is_rotating(), "entered, locked={locked}");
         }
+    }
+
+    #[test]
+    fn empty_space_click_drills_into_nested_groups_one_level_at_a_time() {
+        // A ⊃ B ⊃ C: each level's own empty space lies outside its child's frame, so every click goes one deeper.
+        let mut groups = BTreeMap::new();
+        groups.insert("A".to_string(), Group::default());
+        groups.insert("B".to_string(), Group { parent: Some("A".into()), ..Default::default() });
+        groups.insert("C".to_string(), Group { parent: Some("B".into()), ..Default::default() });
+        let make = |id: &str, group: &str, x: f64, y: f64, w: f64, h: f64| {
+            let mut n = node(Tool::Rectangle, id, x, y, false);
+            (n.width, n.height, n.group) = (w, h, Some(group.into()));
+            n
+        };
+        let (a, b1, b2, c1, c2) = (
+            make("a", "A", 0., 0., 60., 60.),
+            make("b1", "B", 200., 0., 60., 60.),
+            make("b2", "B", 300., 0., 60., 60.),
+            make("c1", "C", 210., 100., 30., 30.),
+            make("c2", "C", 210., 150., 30., 30.),
+        );
+        let items = [&a, &b1, &b2, &c1, &c2];
+        let ids = |list: &[&str]| list.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        let selected = |out: &[Outcome]| {
+            let ids = out
+                .iter()
+                .find_map(|o| match o {
+                    Outcome::Select(ids) => Some(ids.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("expected a group selection: {out:?}"));
+            sorted(ids)
+        };
+        let all = ids(&["a", "b1", "b2", "c1", "c2"]);
+        let b_only = ids(&["b1", "b2", "c1", "c2"]);
+        let c_only = ids(&["c1", "c2"]);
+
+        // Nothing selected: the outer group's own empty space selects it.
+        let none: Vec<String> = Vec::new();
+        let c = Ctx { groups: &groups, canvas_first: true, ..ctx(&items, &none, Tool::Select) };
+        let mut g = Gesture::default();
+        assert_eq!(selected(&g.down(&pointer([100., 150.]), &c)), sorted(all.clone()));
+
+        // Outer group selected: a click on B's empty space (between its members) selects B alone.
+        let c = Ctx { groups: &groups, canvas_first: true, ..ctx(&items, &all, Tool::Select) };
+        let mut g = Gesture::default();
+        assert_eq!(selected(&g.down(&pointer([270., 30.]), &c)), sorted(b_only.clone()));
+
+        // B selected: a click inside C's frame selects C, one level deeper again.
+        let c = Ctx { groups: &groups, canvas_first: true, ..ctx(&items, &b_only, Tool::Select) };
+        let mut g = Gesture::default();
+        assert_eq!(selected(&g.down(&pointer([230., 140.]), &c)), sorted(c_only.clone()));
+
+        // C's own empty space (outside any child frame) keeps C selected without flicker.
+        let c = Ctx { groups: &groups, canvas_first: true, ..ctx(&items, &c_only, Tool::Select) };
+        let mut g = Gesture::default();
+        let out = g.down(&pointer([230., 140.]), &c);
+        assert!(!out.iter().any(|o| matches!(o, Outcome::Select(_))), "no flicker: {out:?}");
+        assert!(matches!(g.state, State::Move { .. }), "the selected group starts a move");
     }
 
     #[test]

@@ -137,14 +137,19 @@ pub(crate) struct Toggled {
     pub restored: bool,
 }
 
+/// Whether `item` belongs to `group` or to a nested group inside it.
+fn item_in_group(board: &crate::doc::Board, item: &ref_editor::Node, group: &str) -> bool {
+    item.group.as_deref().is_some_and(|g| crate::doc::in_group_subtree(board.groups(), g, group))
+}
+
 fn target_exists(core: &Core, target: &Target) -> bool {
     let Some(board) = core.board.as_ref() else { return false };
     match target {
         Target::Item(id) => board.get(id).is_some(),
-        Target::Group(root) => board.items().into_iter().any(|item| {
+        Target::Group(group) => board.items().into_iter().any(|item| {
             !item.hidden
                 && core.modes.shows(item)
-                && board.item_outermost_group(item) == Some(root.as_str())
+                && item_in_group(board, item, group)
         }),
     }
 }
@@ -156,14 +161,14 @@ fn target_extent(core: &Core, target: &Target) -> Option<[f64; 4]> {
             let item = board.get(id).filter(|n| !n.hidden)?;
             Some(camera::item_extent(item))
         }
-        Target::Group(root) => {
+        Target::Group(group) => {
             let members: Vec<_> = board
                 .items()
                 .into_iter()
                 .filter(|item| {
                     !item.hidden
                         && core.modes.shows(item)
-                        && board.item_outermost_group(item) == Some(root.as_str())
+                        && item_in_group(board, item, group)
                 })
                 .collect();
             camera::extent(&members)

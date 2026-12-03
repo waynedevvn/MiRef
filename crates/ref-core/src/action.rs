@@ -108,7 +108,7 @@ pub enum Action {
     SnapToGrid,
     /// Toggle the board navigator minimap.
     ToggleMinimap,
-    /// Keep window toolbars visible instead of revealing them on edge hover (`pinToolbars`).
+    /// Keep toolbars, title bar, and panels visible instead of auto-hiding (`uiPinned`).
     PinToolbars,
     /// Rename the open board inline in its desktop tab (`canvas_first`, where the top-bar title field is gone).
     RenameBoard,
@@ -785,7 +785,7 @@ pub fn specs() -> Vec<Spec> {
         Spec { action: Action::LockCamera, label: "Lock canvas camera", icon: None, keys: &["mod+r"] },
         Spec { action: Action::SnapToGrid, label: "Snap to grid", icon: None, keys: &[] },
         Spec { action: Action::ToggleMinimap, label: tr_key("Show minimap"), icon: None, keys: &["m"] },
-        Spec { action: Action::PinToolbars, label: tr_key("Pin toolbars"), icon: None, keys: &["mod+\\"] },
+        Spec { action: Action::PinToolbars, label: tr_key("Pin UI"), icon: Some("pin.svg"), keys: &["mod+\\"] },
         Spec { action: Action::RenameBoard, label: tr_key("Rename board…"), icon: None, keys: &[] },
         Spec { action: Action::PixelArtSharp, label: "Pixel-art sharp",
             icon: Some("pixel-sharp.svg"), keys: &["alt+t"] },

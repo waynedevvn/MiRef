@@ -194,6 +194,7 @@ fn sections() -> &'static [DialogSection] {
             entries: &[
                 DialogEntry { label: "Command palette", kind: A(Action::CommandPalette) },
                 DialogEntry { label: "Focus mode", kind: A(Action::FocusMode) },
+                DialogEntry { label: "Pin UI", kind: A(Action::PinToolbars) },
                 DialogEntry { label: "Next tab", kind: A(Action::NextTab) },
                 DialogEntry { label: "Previous tab", kind: A(Action::PrevTab) },
                 DialogEntry { label: "Overlay mode (assets only)", kind: A(Action::OverlayMode) },

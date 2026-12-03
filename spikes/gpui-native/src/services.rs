@@ -1173,7 +1173,7 @@ impl Services {
         }).detach();
     }
 
-    /// Rasterize the selection frame for the rich clipboard, then write text + PNG as one item.
+    /// Rasterize the selection for the clipboard alongside its private items payload.
     pub fn copy_rich(
         &self, renderer: &ref_canvas::Renderer, text: String, frame: Vec<u8>,
         window: &mut Window, cx: &mut Context<Studio>,
@@ -1198,12 +1198,9 @@ impl Services {
         }).detach();
     }
 
-    /// Copy only the text payload when the canvas renderer is unavailable or the frame is invalid.
+    /// Copy the private items payload when there is no canvas render.
     pub fn copy_rich_text(&self, text: String, cx: &mut Context<Studio>) {
-        if text.is_empty() {
-            return;
-        }
-        self.copy_text(text, cx);
+        self.write_clipboard_rich(text, None, cx);
     }
 
     /// Write one clipboard item with the MiRef payload and its PNG render (platform decides support).
@@ -1379,14 +1376,14 @@ impl Services {
         platform::write_clipboard_text(text, cx);
     }
 
-    /// Put one image on the clipboard as ONE item: its exact bytes under their type, the MiRef payload when `text`
+    /// Put one image on the clipboard as ONE item: its exact bytes under their type, the private payload when `text`
     /// is set, and next to non-PNG bytes a bounded PNG rendition decoded off the UI thread first.
     pub fn copy_image(&self, bytes: Vec<u8>, mime: String, text: String, cx: &mut Context<Studio>) {
         if mime == "image/png" {
             platform::write_clipboard_image(text, mime, bytes, None, cx);
             return;
         }
-        // Claim the clipboard now (payload text + exact bytes) so an immediate paste gets this copy; the bitmap
+        // Claim the clipboard now (private payload + exact bytes) so an immediate paste gets this copy; the bitmap
         // rendition is decoded off the UI thread and added only while nothing newer was copied, here or elsewhere.
         platform::write_clipboard_image(text.clone(), mime.clone(), bytes.clone(), None, cx);
         let claimed = platform::clipboard_stamp();

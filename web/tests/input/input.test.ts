@@ -1332,26 +1332,36 @@ describe('E12 editing input additions', () => {
     handle.destroy();
   });
 
-  it('follows the reduced-motion preference and stops listening on destroy', () => {
-    const mq = new FakeTarget() as FakeTarget & { matches: boolean };
-    mq.matches = true;
-    vi.stubGlobal('matchMedia', vi.fn(() => mq));
+  it('follows the reduced-motion and hover-capability preferences and stops listening on destroy', () => {
+    const motionMq = new FakeTarget() as FakeTarget & { matches: boolean; media: string };
+    motionMq.matches = true;
+    motionMq.media = '(prefers-reduced-motion: reduce)';
+    const hoverMq = new FakeTarget() as FakeTarget & { matches: boolean; media: string };
+    hoverMq.matches = false;
+    hoverMq.media = '(any-hover: hover)';
+    vi.stubGlobal('matchMedia', vi.fn((q: string) => (q.includes('any-hover') ? hoverMq : motionMq)));
     try {
       const win = new FakeWindow();
       const setReducedMotion = vi.fn();
-      const mock = { ...createMockApp(), setReducedMotion };
+      const setHoverCapable = vi.fn();
+      const mock = { ...createMockApp(), setReducedMotion, setHoverCapable };
       const controller = attachInput(new FakeElement() as unknown as HTMLElement, mock, {
         win: win as unknown as Window,
         doc: new FakeDocument() as unknown as Document,
       });
       expect(setReducedMotion).toHaveBeenLastCalledWith(true);
+      expect(setHoverCapable).toHaveBeenLastCalledWith(false);
       win.flushRaf();
-      mq.dispatch('change', { matches: false });
+      motionMq.dispatch('change', { matches: false });
+      hoverMq.dispatch('change', { matches: true });
       expect(setReducedMotion).toHaveBeenLastCalledWith(false);
+      expect(setHoverCapable).toHaveBeenLastCalledWith(true);
       expect(win.pendingRafCount()).toBeGreaterThan(0);
       controller.destroy();
-      mq.dispatch('change', { matches: true });
+      motionMq.dispatch('change', { matches: true });
+      hoverMq.dispatch('change', { matches: false });
       expect(setReducedMotion).toHaveBeenCalledTimes(2);
+      expect(setHoverCapable).toHaveBeenCalledTimes(2);
     } finally {
       vi.unstubAllGlobals();
     }

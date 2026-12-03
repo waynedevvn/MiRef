@@ -70,7 +70,7 @@ pub(self) struct SurfaceRegistry {
     next_token: u64,
     surfaces: HashMap<isize, SurfaceEntry>,
     click_through: HashMap<isize, WinClickThroughState>,
-    window_locked: HashSet<isize>,
+    window_locked: HashMap<isize, super::WindowLock>,
     maximize_over_taskbar: HashSet<isize>,
     resize_border_width: HashMap<isize, u32>,
     subclassed: HashSet<isize>,
@@ -82,7 +82,7 @@ impl SurfaceRegistry {
             next_token: 1,
             surfaces: HashMap::new(),
             click_through: HashMap::new(),
-            window_locked: HashSet::new(),
+            window_locked: HashMap::new(),
             maximize_over_taskbar: HashSet::new(),
             resize_border_width: HashMap::new(),
             subclassed: HashSet::new(),
@@ -190,19 +190,22 @@ impl SurfaceRegistry {
         self.resize_border_width.get(&parent_hwnd).copied()
     }
 
-    pub(self) fn set_window_locked(&mut self, parent_hwnd: isize, locked: bool) {
+    pub(self) fn set_window_lock(&mut self, parent_hwnd: isize, lock: super::WindowLock) {
         if parent_hwnd == 0 {
             return;
         }
-        if locked {
-            self.window_locked.insert(parent_hwnd);
+        if lock.is_locked() {
+            self.window_locked.insert(parent_hwnd, lock);
         } else {
             self.window_locked.remove(&parent_hwnd);
         }
     }
 
-    pub(self) fn is_window_locked(&self, parent_hwnd: isize) -> bool {
-        parent_hwnd != 0 && self.window_locked.contains(&parent_hwnd)
+    pub(self) fn window_lock(&self, parent_hwnd: isize) -> super::WindowLock {
+        if parent_hwnd == 0 {
+            return super::WindowLock::default();
+        }
+        self.window_locked.get(&parent_hwnd).copied().unwrap_or_default()
     }
 
     pub(self) fn set_click_through(&mut self, parent_hwnd: isize, active: bool) {
@@ -375,19 +378,20 @@ mod imp {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetClientRect, GetCursorPos,
-        GetForegroundWindow, GetParent, GetWindowLongPtrW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-        HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT,
-        HWND_BOTTOM, IsWindow, IsZoomed, KillTimer, MA_NOACTIVATE, RegisterClassW, SC_MOVE,
-        SC_SIZE, SIZE_MINIMIZED, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
-        SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, WM_CAPTURECHANGED, WM_CHAR,
-        WM_DEADCHAR, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
-        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_MOVING, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDBLCLK,
-        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND,
-        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_UNICHAR, WM_WINDOWPOSCHANGED,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWL_STYLE, GetClientRect,
+        GetCursorPos, GetForegroundWindow, GetParent, GetWindowLongPtrW, GetWindowRect, HTBOTTOM,
+        HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON,
+        HTNOWHERE, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, HWND_BOTTOM, IsWindow, IsZoomed,
+        KillTimer, MA_NOACTIVATE, RegisterClassW, SC_MOVE, SC_SIZE, SIZE_MINIMIZED, SW_HIDE,
+        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+        SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
+        WM_CAPTURECHANGED, WM_CHAR, WM_DEADCHAR, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+        WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+        WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVING, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
+        WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR,
+        WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_UNICHAR, WM_WINDOWPOSCHANGED,
         WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
         WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TRANSPARENT, WS_VISIBLE,
     };
@@ -798,7 +802,7 @@ mod imp {
             SURFACES.with(|reg| {
                 let mut reg = reg.borrow_mut();
                 reg.set_click_through(parent_raw, false);
-                reg.set_window_locked(parent_raw, false);
+                reg.set_window_lock(parent_raw, super::super::WindowLock::default());
             });
             clear_click_through_style(hwnd);
             // Revoke OLE targets while both parent and child HWNDs are still valid.
@@ -861,18 +865,19 @@ mod imp {
             unsafe { super::levels::force_bottom(lparam) };
         }
         if msg == WM_SYSCOMMAND {
-            let cmd = wparam & 0xFFF0;
-            let locked = SURFACES.with(|reg| reg.borrow().is_window_locked(parent_raw));
-            if locked && (cmd == SC_MOVE as usize || cmd == SC_SIZE as usize) {
-                return 0;
-            }
-            // Maximize / restore-from-maximized change a locked window's geometry too (caption
-            // double-click, Win+Up, system menu). Restoring a minimized window stays allowed.
             use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SC_MAXIMIZE, SC_RESTORE};
-            if locked
-                && (cmd == SC_MAXIMIZE as usize
-                    || (cmd == SC_RESTORE as usize && unsafe { IsIconic(hwnd) } == 0))
-            {
+            const _: () = assert!(SC_SIZE as usize == super::super::SC_CMD_SIZE);
+            const _: () = assert!(SC_MOVE as usize == super::super::SC_CMD_MOVE);
+            const _: () = assert!(SC_MAXIMIZE as usize == super::super::SC_CMD_MAXIMIZE);
+            const _: () = assert!(SC_RESTORE as usize == super::super::SC_CMD_RESTORE);
+            let cmd = wparam & 0xFFF0;
+            let lock = SURFACES.with(|reg| reg.borrow().window_lock(parent_raw));
+            if super::super::block_syscommand(
+                cmd,
+                lock,
+                unsafe { IsIconic(hwnd) } != 0,
+                unsafe { IsZoomed(hwnd) } != 0,
+            ) {
                 return 0;
             }
         }
@@ -912,61 +917,35 @@ mod imp {
             }
         }
         if msg == WM_NCHITTEST {
-            if SURFACES.with(|reg| reg.borrow().is_window_locked(parent_raw)) {
-                let hit = result as u32;
-                if matches!(
-                    hit,
-                    HTCAPTION
-                        | windows_sys::Win32::UI::WindowsAndMessaging::HTMAXBUTTON
-                        | HTLEFT
-                        | HTRIGHT
-                        | HTTOP
-                        | HTTOPLEFT
-                        | HTTOPRIGHT
-                        | HTBOTTOM
-                        | HTBOTTOMLEFT
-                        | HTBOTTOMRIGHT
-                ) {
-                    return HTCLIENT as LRESULT;
-                }
-            } else if unsafe { IsZoomed(hwnd) } == 0
-                && let Some(border_logical) = SURFACES.with(|reg| reg.borrow().resize_border_width(parent_raw))
-            {
-                use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    GetWindowRect, HTCLOSE, HTMAXBUTTON, HTMINBUTTON,
-                };
-                let hit = result as u32;
-                if !matches!(hit, HTCLOSE | HTMAXBUTTON | HTMINBUTTON) {
-                    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                    if unsafe { GetWindowRect(hwnd, &mut rc) } != 0 {
-                        let sx = (lparam & 0xFFFF) as i16 as i32;
-                        let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                        let scale = super::dpi_scale_f32(unsafe { GetDpiForWindow(hwnd) });
-                        let border_px = (border_logical as f32 * scale).round().max(1.0) as i32;
-                        match super::super::hit_test_resize_border(
-                            [rc.left, rc.top, rc.right, rc.bottom],
-                            [sx, sy],
-                            border_px,
-                        ) {
-                            Some(super::super::ResizeEdge::Left) => return HTLEFT as LRESULT,
-                            Some(super::super::ResizeEdge::Right) => return HTRIGHT as LRESULT,
-                            Some(super::super::ResizeEdge::Top) => return HTTOP as LRESULT,
-                            Some(super::super::ResizeEdge::Bottom) => return HTBOTTOM as LRESULT,
-                            Some(super::super::ResizeEdge::TopLeft) => return HTTOPLEFT as LRESULT,
-                            Some(super::super::ResizeEdge::TopRight) => return HTTOPRIGHT as LRESULT,
-                            Some(super::super::ResizeEdge::BottomLeft) => return HTBOTTOMLEFT as LRESULT,
-                            Some(super::super::ResizeEdge::BottomRight) => return HTBOTTOMRIGHT as LRESULT,
-                            None if matches!(
-                                hit,
-                                HTLEFT | HTRIGHT | HTTOP | HTTOPLEFT | HTTOPRIGHT | HTBOTTOM | HTBOTTOMLEFT | HTBOTTOMRIGHT
-                            ) =>
-                            {
-                                return HTCLIENT as LRESULT;
-                            }
-                            None => {}
-                        }
-                    }
-                }
+            // One resolution for the lock, the configured resize band and the app-drawn caption
+            // buttons (`resolve_hit_test`): a caption button always wins over the resize band, a
+            // locked window reports the client for drag/resize, and a native sizing-border hit is
+            // never turned into `HTCLIENT` (which left the outer frame dead when the configured
+            // band was thinner than the frame).
+            let native = hit_test_from_code(result as u32);
+            let lock = SURFACES.with(|reg| reg.borrow().window_lock(parent_raw));
+            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let rect = if unsafe { GetWindowRect(hwnd, &mut rc) } != 0 {
+                [rc.left, rc.top, rc.right, rc.bottom]
+            } else {
+                [0, 0, 0, 0]
+            };
+            let border_px = SURFACES.with(|reg| reg.borrow().resize_border_width(parent_raw)).map_or(0, |logical| {
+                let scale = super::dpi_scale_f32(unsafe { GetDpiForWindow(hwnd) });
+                (logical as f32 * scale).round().max(1.0) as i32
+            });
+            let sx = (lparam & 0xFFFF) as i16 as i32;
+            let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let resolved = super::super::resolve_hit_test(
+                native,
+                lock,
+                unsafe { IsZoomed(hwnd) } != 0,
+                rect,
+                [sx, sy],
+                border_px,
+            );
+            if resolved != native {
+                return hit_test_code(resolved);
             }
         }
         if (msg == WM_SIZE && wparam != SIZE_MINIMIZED as usize)
@@ -1115,29 +1094,40 @@ mod imp {
         unregister_owner_hwnd(parent_raw, OwnerSource::Surface);
     }
 
-    /// Ensures this window's canvas child HWND matches its parent window's client rectangle.
+    /// Ensures this window's canvas child HWND matches its parent window's client rectangle, and
+    /// repairs top-level chrome styles if a fullscreen/restore round trip dropped them.
     pub fn sync_canvas_bounds(window: &Window) {
         let Some(parent_raw) = window_hwnd_raw(window) else { return };
+        ensure_chrome_styles(parent_raw as HWND, window.is_fullscreen());
         let Some(child_raw) = canvas_child_hwnd_raw(parent_raw) else { return };
         unsafe { resize_child_to_parent(parent_raw as HWND, child_raw as HWND) };
     }
 
     pub fn set_window_buttons(_window: &Window, _hidden: bool) {}
 
-    /// Windows 11: ask DWM for round or square corners (`DWMWA_WINDOW_CORNER_PREFERENCE`, `#119`).
-    /// DWM squares rounded windows itself while maximized. Older Windows ignores the attribute.
+    /// Windows 11: ask DWM for round or square corners (`DWMWA_WINDOW_CORNER_PREFERENCE`, `#119`)
+    /// and suppress the DWM window border in square mode (`DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE`).
+    /// DWM squares rounded windows itself while maximized. Older Windows ignores these attributes.
     pub fn set_rounded_corners(window: &Window, rounded: bool) {
         use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
         const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWA_BORDER_COLOR: u32 = 34;
         let corner: i32 = super::super::win_helpers::dwm_corner_preference(rounded);
+        let border_color: u32 = super::super::win_helpers::dwm_border_color(rounded);
         let Some(raw) = window_hwnd_raw(window) else { return };
-        // SAFETY: `raw` is this live window's HWND and the value is a 4-byte i32 as the attribute requires.
+        // SAFETY: `raw` is this live window's HWND and both attributes take 4-byte values.
         unsafe {
             DwmSetWindowAttribute(
                 raw as HWND,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
                 (&raw const corner).cast(),
                 std::mem::size_of::<i32>() as u32,
+            );
+            DwmSetWindowAttribute(
+                raw as HWND,
+                DWMWA_BORDER_COLOR,
+                (&raw const border_color).cast(),
+                std::mem::size_of::<u32>() as u32,
             );
         }
     }
@@ -1170,6 +1160,9 @@ mod imp {
         if !ensure_parent_subclass(parent_raw) {
             return;
         }
+        // A window without `WS_THICKFRAME` ignores every sizing-border hit test, so repair the
+        // chrome styles before installing the band.
+        ensure_chrome_styles(parent_raw as HWND, window.is_fullscreen());
         SURFACES.with(|reg| reg.borrow_mut().set_resize_border_width(parent_raw, width_px));
     }
 
@@ -1214,6 +1207,9 @@ mod imp {
     pub fn toggle_maximize_window(window: &Window, _cx: &mut gpui_kit::App) {
         if window.is_fullscreen() {
             window.toggle_fullscreen();
+            if let Some(raw) = window_hwnd_raw(window) {
+                ensure_chrome_styles(raw as HWND, window.is_fullscreen());
+            }
             return;
         }
         let Some(raw) = window_hwnd_raw(window) else {
@@ -1221,17 +1217,98 @@ mod imp {
             return;
         };
         let hwnd = raw as HWND;
+        ensure_chrome_styles(hwnd, window.is_fullscreen());
         let cmd = if unsafe { IsZoomed(hwnd) != 0 } { SW_RESTORE } else { SW_MAXIMIZE };
         unsafe { ShowWindowAsync(hwnd, cmd) };
     }
 
-    /// Lock or unlock Win32 caption dragging and border resizing via the parent subclass.
-    pub fn set_window_locked(window: &Window, locked: bool) {
-        let Some(parent_raw) = window_hwnd_raw(window) else { return };
-        if locked && !ensure_parent_subclass(parent_raw) {
+    /// Minimize to the taskbar after re-asserting `WS_MINIMIZEBOX`: Windows neither minimizes nor
+    /// reports `IsIconic` for a window without it, so a style lost in a fullscreen round trip makes
+    /// the in-app Minimize action silently do nothing.
+    pub fn minimize_window(window: &Window) {
+        let Some(raw) = window_hwnd_raw(window) else {
+            window.minimize_window();
+            return;
+        };
+        let hwnd = raw as HWND;
+        ensure_chrome_styles(hwnd, window.is_fullscreen());
+        unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) };
+    }
+
+    /// Re-assert the window styles a frameless top-level window needs for mouse resize and minimize
+    /// (`WS_THICKFRAME` / `WS_MINIMIZEBOX` and friends, see [`super::super::chrome_style_bits`]).
+    /// Popups and tool windows (per-image overlays) keep their borderless style.
+    fn ensure_chrome_styles(hwnd: HWND, fullscreen: bool) {
+        if hwnd.is_null() || fullscreen || unsafe { IsWindow(hwnd) } == 0 {
             return;
         }
-        SURFACES.with(|reg| reg.borrow_mut().set_window_locked(parent_raw, locked));
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        let Some(next) = super::super::chrome_style_bits(style, ex_style) else { return };
+        unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, next as isize) };
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            )
+        };
+    }
+
+    /// `WM_NCHITTEST` code → platform-neutral [`super::super::HitTest`].
+    fn hit_test_from_code(code: u32) -> super::super::HitTest {
+        use super::super::HitTest;
+        match code {
+            HTCLIENT => HitTest::Client,
+            HTCAPTION => HitTest::Caption,
+            HTMINBUTTON => HitTest::Minimize,
+            HTMAXBUTTON => HitTest::Maximize,
+            HTCLOSE => HitTest::Close,
+            HTLEFT => HitTest::Left,
+            HTRIGHT => HitTest::Right,
+            HTTOP => HitTest::Top,
+            HTBOTTOM => HitTest::Bottom,
+            HTTOPLEFT => HitTest::TopLeft,
+            HTTOPRIGHT => HitTest::TopRight,
+            HTBOTTOMLEFT => HitTest::BottomLeft,
+            HTBOTTOMRIGHT => HitTest::BottomRight,
+            _ => HitTest::Other,
+        }
+    }
+
+    /// Platform-neutral [`super::super::HitTest`] → `WM_NCHITTEST` code.
+    fn hit_test_code(hit: super::super::HitTest) -> LRESULT {
+        use super::super::HitTest;
+        let code = match hit {
+            HitTest::Client => HTCLIENT,
+            HitTest::Caption => HTCAPTION,
+            HitTest::Minimize => HTMINBUTTON,
+            HitTest::Maximize => HTMAXBUTTON,
+            HitTest::Close => HTCLOSE,
+            HitTest::Left => HTLEFT,
+            HitTest::Right => HTRIGHT,
+            HitTest::Top => HTTOP,
+            HitTest::Bottom => HTBOTTOM,
+            HitTest::TopLeft => HTTOPLEFT,
+            HitTest::TopRight => HTTOPRIGHT,
+            HitTest::BottomLeft => HTBOTTOMLEFT,
+            HitTest::BottomRight => HTBOTTOMRIGHT,
+            HitTest::Other => HTNOWHERE,
+        };
+        code as LRESULT
+    }
+
+    /// Lock or unlock Win32 caption dragging, border resizing and (when explicit) restore via the parent subclass.
+    pub fn set_window_lock(window: &Window, lock: super::super::WindowLock) {
+        let Some(parent_raw) = window_hwnd_raw(window) else { return };
+        if lock.is_locked() && !ensure_parent_subclass(parent_raw) {
+            return;
+        }
+        SURFACES.with(|reg| reg.borrow_mut().set_window_lock(parent_raw, lock));
     }
 
     /// Visible work area (`[x, y, w, h]` in logical DIPs) of the monitor hosting `window`.

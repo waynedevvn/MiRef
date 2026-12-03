@@ -107,7 +107,7 @@ const BASELINE_HASHES: &[(&str, &str)] = &[
     ("board_default::Share", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("board_default::Lan", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("board_default::Gallery", "a352768f598984d1c90e381b0313e2b8123c5af106ffd96643651281be163824"),
-    ("board_default::TopBar", "e7965e8e64d159645428c62c31fcdfcf33b291b1ed414d4867afe6d5054bbb2d"),
+    ("board_default::TopBar", "da79c7f7af50548448ef01da0a89e5a5bb9e68f84b3c9c28bdcb1720cfb73522"),
     ("board_default::Dock", "2925d52e1f81f6dbcc8d64fb60606a7bac436571989b23bdfb738180ec35fa0c"),
     ("board_default::Camera", "30ae8ba7456c3b5d87863911242c4380d3afb1e20350c99c365814e6468a696b"),
     ("board_default::Minimap", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
@@ -130,17 +130,17 @@ const BASELINE_HASHES: &[(&str, &str)] = &[
     ("board_default::Empty", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("board_default::Palette", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("menu_file::MainMenu", "6a4bc42474ca5921d680699f88cb80dce3268725034900a62a2f4467ab016554"),
-    ("menu_file::TopBar", "354972420f5a95ce631f313729307672b04a0d8d3c8c82b9900f106ff05684ce"),
+    ("menu_file::TopBar", "02e6f4971bf4c642af33c9a79a810082a6401d5a01dfd5dc327bca398b806e2d"),
     ("menu_edit::MainMenu", "f851be0478350daf786531bcf36d532c7e0fb7cfe808e5d625443bb521c9b0aa"),
-    ("menu_edit::TopBar", "354972420f5a95ce631f313729307672b04a0d8d3c8c82b9900f106ff05684ce"),
+    ("menu_edit::TopBar", "02e6f4971bf4c642af33c9a79a810082a6401d5a01dfd5dc327bca398b806e2d"),
     ("menu_insert::MainMenu", "2161b11b8f5d8974ec88d4691ff90a18b21bb78a3909b2d444d0ee88df802a83"),
-    ("menu_insert::TopBar", "354972420f5a95ce631f313729307672b04a0d8d3c8c82b9900f106ff05684ce"),
+    ("menu_insert::TopBar", "02e6f4971bf4c642af33c9a79a810082a6401d5a01dfd5dc327bca398b806e2d"),
     ("menu_object::MainMenu", "181c34b3a078c3ff25f6f65e23d51bef6e57c00201928d55326ce193e1f16cdc"),
-    ("menu_object::TopBar", "354972420f5a95ce631f313729307672b04a0d8d3c8c82b9900f106ff05684ce"),
-    ("menu_view::MainMenu", "1295863bd46f169b3ef75ebabff93c26e94f5a1b6966825f8532813c433b3362"),
-    ("menu_view::TopBar", "354972420f5a95ce631f313729307672b04a0d8d3c8c82b9900f106ff05684ce"),
+    ("menu_object::TopBar", "02e6f4971bf4c642af33c9a79a810082a6401d5a01dfd5dc327bca398b806e2d"),
+    ("menu_view::MainMenu", "c0c0e90aac9326f1057197243d02de9883f3b62ab68d595b69958f11a9648b02"),
+    ("menu_view::TopBar", "02e6f4971bf4c642af33c9a79a810082a6401d5a01dfd5dc327bca398b806e2d"),
     ("menu_help::MainMenu", "fde3d315b1af3fb314e8841e6c35ea5038c3c19d355e7fcba098a16427aef716"),
-    ("menu_help::TopBar", "354972420f5a95ce631f313729307672b04a0d8d3c8c82b9900f106ff05684ce"),
+    ("menu_help::TopBar", "02e6f4971bf4c642af33c9a79a810082a6401d5a01dfd5dc327bca398b806e2d"),
     ("submenu_file_recent::MainMenu", "df0b3fd581d4c003384caf47c814ea06c64a16966470399272273086061f2674"),
     ("submenu_file_templates::MainMenu", "d1c95f86e0b607f7501cd88fdbae2cda0a5231cdf1011c44ed19b7d4314cb047"),
     ("submenu_file_export::MainMenu", "5a2e5a3ff1ccd0e9bb934e72f6cc86e268878837a178f8bdaf7257625a1bd5d8"),
@@ -149,22 +149,22 @@ const BASELINE_HASHES: &[(&str, &str)] = &[
     ("submenu_object_equal::MainMenu", "081d216740b9e99171338e1a86b841e6278702c7407b0f77617a3ad6432d45af"),
     ("submenu_object_sort::MainMenu", "db94c35b61b385a91538f58cdc38bcd2753444b9d5b2a316c0f9409a4c4889ee"),
     ("submenu_object_image::MainMenu", "38834d4ae700156c885e141e8b3271d58b03c43f5f286eb4dbc8bf8b89b7998b"),
-    ("submenu_view_filter::MainMenu", "786c11d481bde640c53c7ea708fa7c6807e9b67c767c8c0f11ec9f007a1d57b6"),
-    ("ctx_canvas::ContextMenu", "3928ab6ad32fc8a4a23f504130f0702f2fecfc440ce11ecd1c0989c34e4276c6"),
+    ("submenu_view_filter::MainMenu", "2239e8854de1c19a02538d0e398d5c35db0221e5415096e36e543a7624525395"),
+    ("ctx_canvas::ContextMenu", "2369b6f71189de809e348ae45ae430d7fcab8cccca1aac96f6d1ca50cf81365c"),
     ("ctx_item_single::ContextMenu", "296b85b1c06e9012b1f6743ed1bc95ddc6bc340134600f74c2004fdc66e99cab"),
     ("ctx_item_single::Selection", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
-    ("ctx_item_multi::ContextMenu", "3928ab6ad32fc8a4a23f504130f0702f2fecfc440ce11ecd1c0989c34e4276c6"),
+    ("ctx_item_multi::ContextMenu", "2369b6f71189de809e348ae45ae430d7fcab8cccca1aac96f6d1ca50cf81365c"),
     ("ctx_item_multi::Selection", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("empty_board::Empty", "2a0f70c8519998bf3029a65e107003b56acf0ee601142e93081a8ac697210cd1"),
-    ("empty_board::TopBar", "6c32379f3df1e9578b9163b50eb85c9f040e4faa2d5983bedbb3967406ae0bae"),
+    ("empty_board::TopBar", "41811ec2882b90da9d14c0d2e46616c6a28fe76fe9386b69b1e618ff3b4b803b"),
     ("empty_board::Dock", "97f3bb9eb3481b9e49f01782ff42598dfc9692f33bebfb2b6d94bc01ace2fc1b"),
     ("empty_board::Camera", "914f3bcde7b3897a9c1f87730ca2e0901825fe39e04ad9fd7f23d9f610ee5ce5"),
     ("empty_board_drag::Empty", "98f45c4f0b7f78a058f3c043e95630daab624d78099e9fe8efd2cc01ab2de273"),
     ("guest_waiting::TopBar", "590676e3e2a72af379eb11254cdcf99d8758f3637e52d2cbe9f22967469d1fab"),
     ("guest_waiting::Share", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("guest_waiting::Toasts", "981bde41f3644bcaaf658e34a8c36cd1be48c72d8d3b3147894dd7a0cdad69bc"),
-    ("dialog_settings::Settings", "9ef321e36c7ada39c4f5b154b9cbb3019b1d68c6d95a786285cc2ff63c3a748c"),
-    ("dialog_shortcuts::Shortcuts", "498098c3b532d5ba029540248ddcab628465ea65257c21a3485b1476b99cc9cc"),
+    ("dialog_settings::Settings", "3c769ec6d7ca51597d8efca71907e0ff8f3f09eb794ad150b77864e0a30341a0"),
+    ("dialog_shortcuts::Shortcuts", "bb61c4111447a1bf23c802e43f9fdab2f01ed48036141d0fe357149d198a04ee"),
     ("dialog_about::About", "f63a76e1978ee284bf7b26894b507ed7f3d1bd1fe06fd97b0afb0e77ec8e6616"),
     ("dialog_about::Toasts", "b52807536902cabbf84f99e4fa2f8713fb4ef77e739f06367ee0d486e3222faa"),
     ("dialog_share::Share", "d5f9f804f69f50995e1ba221db38b0695043574335a13c276839fbc98d1b0c19"),
@@ -431,7 +431,7 @@ fn viewer_main_menu_and_topbar_omit_missing_capabilities_and_keep_viewer_control
     ] {
         assert!(!topbar_ids.contains(&forbidden.to_owned()), "topbar should omit {forbidden}");
     }
-    for required in ["topbar:brand", "topbar:slideshow", "topbar:title", "topbar:peers", "topbar:focus"] {
+    for required in ["topbar:brand", "topbar:slideshow", "topbar:title", "topbar:peers", "topbar:focus", "topbar:pin"] {
         assert!(topbar_ids.contains(&required.to_owned()), "topbar should keep {required}");
     }
     assert!(matches!(
@@ -576,7 +576,7 @@ fn viewer_dock_context_and_empty_omit_missing_capabilities() {
     let canvas_ctx = core.panel(Panel::ContextMenu).unwrap();
     assert_clean_dividers(&canvas_ctx);
     let canvas_ctx_ids: Vec<&str> = canvas_ctx.children.iter().map(|n| n.id.as_str()).collect();
-    assert_eq!(canvas_ctx_ids, vec!["ctx:fit", "ctx:palette", "ctx:settings"]);
+    assert_eq!(canvas_ctx_ids, vec!["ctx:fit", "ctx:palette", "ctx:pin-toolbars", "ctx:settings"]);
 
     // Static image item context menu has no viewer actions, so no empty menu is shown.
     core.dispatch(Event::Ui(Panel::ContextMenu, "ctx:open:600,300".into(), Value::Click), &state);
@@ -739,7 +739,7 @@ fn default_submenu_anchor_indices_follow_the_visible_rows() {
         ("object", "sort", 12),
         ("object", "image", 13),
         // View now starts with the tab pair and a divider, then counts only non-divider rows.
-        ("view", "filter", 17),
+        ("view", "filter", 18),
     ] {
         core.dispatch(Event::Ui(Panel::MainMenu, format!("menu:top:{cat}"), Value::Click), &state);
         core.dispatch(Event::Ui(Panel::MainMenu, format!("menu:sub:{cat}:{sub}"), Value::Click), &state);
@@ -846,7 +846,7 @@ fn default_capabilities_allow_every_action_as_before() {
     assert!(!viewer.image_export && !viewer.folder_picker);
     assert!(!viewer.core_text_nav);
 
-    for act in all_actions().into_iter().filter(|a| !matches!(a, Action::PinToolbars | Action::RenameBoard)) {
+    for act in all_actions().into_iter().filter(|a| !matches!(a, Action::RenameBoard)) {
         assert!(
             caps.allows(act),
             "default capabilities must allow {act:?} just as before",
@@ -942,7 +942,6 @@ fn web_editor_capabilities_table_matches_spec() {
         Action::CopyAsFile,
         Action::OpenLogViewer,
         // canvas_first only
-        Action::PinToolbars,
         Action::RenameBoard,
     ];
 
@@ -1301,8 +1300,8 @@ fn demotion_to_viewer_resets_hand_tool_cancels_gesture_crop_selection_and_closes
 #[test]
 fn canvas_first_is_off_everywhere_but_the_desktop_shell_opt_in() {
     for caps in [Capabilities::all(), Capabilities::macos(), Capabilities::viewer(), Capabilities::web_editor()] {
-        assert!(!caps.canvas_first && !caps.allows(Action::PinToolbars));
+        assert!(!caps.canvas_first && !caps.allows(Action::RenameBoard) && caps.allows(Action::PinToolbars));
     }
     let desktop = Capabilities::macos().with_canvas_first();
-    assert!(desktop.canvas_first && desktop.allows(Action::PinToolbars) && desktop.system_menu);
+    assert!(desktop.canvas_first && desktop.allows(Action::PinToolbars) && desktop.allows(Action::RenameBoard) && desktop.system_menu);
 }

@@ -507,6 +507,7 @@ impl WindowHost {
                         ) {
                             studio.dispatch_event(click_through_off(), window, cx);
                         }
+                        studio.core.reload_chrome_settings();
                         studio.refresh_native_menus(window, cx);
                     });
                 }
@@ -514,6 +515,7 @@ impl WindowHost {
                 host.strip.drag_start = None;
                 if let Some((_, view)) = &host.mounted {
                     view.update(cx, |studio, cx| {
+                        studio.clear_edge_hover(cx);
                         studio.shell_ui.dragging_bar = None;
                         studio.shell_ui.right_down = None;
                         studio.shell_ui.right_move_grab = None;
@@ -801,6 +803,7 @@ impl Render for WindowHost {
         let mut windows = platform.is_windows();
         let mut has_selection = false;
         let mut strip_alpha = 1.0_f32;
+        let mut caption_hidden = window.is_fullscreen();
         let mut policy = tab_strip::TitlebarPolicy {
             glass_tint: crate::is_glass_preset(),
             ..tab_strip::TitlebarPolicy::default()
@@ -809,6 +812,7 @@ impl Render for WindowHost {
             let studio = view.read(cx);
             strip_visible = tab_strip::visible(studio);
             strip_alpha = studio.top_alpha();
+            caption_hidden = studio.hides_caption_controls(window);
             if studio.edge_fading() {
                 window.request_animation_frame();
             }
@@ -850,11 +854,13 @@ impl Render for WindowHost {
                 insets.1 += w;
             }
         }
+        let view_hover = view.as_ref().map(|v| v.downgrade());
         let content: AnyElement = match view {
             Some(view) => div().absolute().inset_0().child(view).into_any_element(),
             None => div().absolute().inset_0().into_any_element(),
         };
         let mut layer = Vec::new();
+        let mut window_controls = None;
         if strip_visible {
             let tabs = cx.global::<DesktopWorkspace>().tab_views(self.id, cx);
             layer = tab_strip::render(
@@ -871,22 +877,34 @@ impl Render for WindowHost {
             );
             layer.extend(actions);
             // The strip is an opaque titlebar row: the platform caption controls must be painted
-            // above it (and above the studio's own copy, which the strip covers) so Minimise,
-            // Maximise/Snap and Close stay visible and hit-testable on every tab kind.
-            layer.extend(platform::render_window_controls(window, false));
+            // above it (and above the studio's own copy, which the strip covers) without inheriting
+            // the edge-reveal fade (`strip_alpha`), so Minimise, Maximise/Snap and Close never pop.
+            window_controls = platform::render_window_controls(window, caption_hidden, policy.explicit_locked);
         }
         if !strip_visible {
             cx.global_mut::<DesktopWorkspace>().tab_strips.remove(&self.id);
         }
-        let root = div().relative().size_full();
+        let root = div()
+            .id("window-host-root")
+            .relative()
+            .size_full()
+            .on_hover(move |hovered, _window, cx| {
+                if !*hovered
+                    && let Some(view) = &view_hover
+                {
+                    let _ = view.update(cx, |studio, cx| studio.clear_edge_hover(cx));
+                }
+            });
         // The strip and its buttons occlude mouse hitboxes behind them. Observe the capture
         // phase without adding a hitbox so caption buttons, close, + and menus still own presses.
         let root = root.when(strip_visible, |root| root.child(tab_move::pointer_listener(self.id)));
-        if strip_alpha < 1. {
-            // The edge reveal fades the strip together with the islands.
-            return root.child(content).child(div().absolute().inset_0().opacity(strip_alpha).children(layer));
-        }
-        root.child(content).children(layer)
+        let root = if strip_alpha < 1. {
+            // The edge reveal fades the strip together with the islands, never the caption buttons.
+            root.child(content).child(div().absolute().inset_0().opacity(strip_alpha).children(layer))
+        } else {
+            root.child(content).children(layer)
+        };
+        root.children(window_controls)
     }
 }
 
@@ -1047,6 +1065,7 @@ pub(crate) fn set_stage_fullscreen(claim: &Cell<bool>, stage: bool, window: &Win
             window.toggle_simple_fullscreen();
         } else {
             window.toggle_fullscreen();
+            crate::platform::sync_canvas_bounds(window);
         }
     }
 }
@@ -1102,6 +1121,50 @@ pub(crate) fn broadcast_app_opacity(source_tab: TabId, opacity: f64, cx: &mut Ap
                         app_opacity(),
                     );
                 }
+            }
+        });
+    }
+}
+
+/// Push changed per-window platform settings (`windowStyle`, ...) to every other live window's
+/// mounted tab, so a window-style switch in one window is not left stale in the others.
+pub(crate) fn broadcast_platform_window_settings(source_tab: TabId, cx: &mut App) {
+    let host_ids: Vec<WindowId> = cx
+        .try_global::<DesktopWorkspace>()
+        .map(|ws| ws.hosts.keys().copied().collect())
+        .unwrap_or_default();
+    for id in host_ids {
+        let _ = update_host(id, cx, |host, window, cx| {
+            if let Some((tab, view)) = &host.mounted
+                && *tab != source_tab
+            {
+                view.update(cx, |studio, cx| {
+                    if studio.core.reload_platform_window_settings() {
+                        studio.apply_platform_window_settings(window);
+                        cx.notify();
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// Broadcast window-wide UI chrome settings (`uiPinned`, `titleBarVisibility`) to other live windows.
+pub(crate) fn broadcast_chrome_settings(source_tab: TabId, cx: &mut App) {
+    let host_ids: Vec<WindowId> = cx
+        .try_global::<DesktopWorkspace>()
+        .map(|ws| ws.hosts.keys().copied().collect())
+        .unwrap_or_default();
+    for id in host_ids {
+        let _ = update_host(id, cx, |host, _, cx| {
+            if let Some((tab, view)) = &host.mounted
+                && *tab != source_tab
+            {
+                view.update(cx, |studio, cx| {
+                    if studio.core.reload_chrome_settings() {
+                        cx.notify();
+                    }
+                });
             }
         });
     }

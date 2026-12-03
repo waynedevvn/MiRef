@@ -27,6 +27,43 @@ export interface ClipboardDeps {
 }
 
 export type RichWriteResult = 'rich' | 'text' | 'none';
+export const MIREF_CLIPBOARD_TYPE = 'web application/x-miref+json';
+
+/** Human-readable text for an ungrouped text-only MiRef selection (never JSON, never groups or images). */
+export function clipboardPlainText(payload: string): string | null {
+  const prefix = 'miref-items:v2:';
+  if (!payload.trimStart().startsWith(prefix)) return null;
+  try {
+    const value = JSON.parse(payload.trimStart().slice(prefix.length)) as
+      { items?: Array<{ kind?: string; text?: string }>; groups?: Record<string, unknown> }
+      | Array<{ kind?: string; text?: string }>;
+    if (!Array.isArray(value) && value.groups && Object.keys(value.groups).length > 0) return null;
+    const items = Array.isArray(value) ? value : value.items;
+    if (!items?.length) return null;
+    const texts: string[] = [];
+    for (const item of items) {
+      if (item.kind !== 'note' && item.kind !== 'text') return null;
+      const text = item.text?.trim();
+      if (!text) return null;
+      texts.push(text);
+    }
+    return texts.join('\n\n');
+  } catch {
+    return null;
+  }
+}
+
+function supportsCustomClipboardType(Item: ClipboardItemClass | undefined, type: string): boolean {
+  if (!Item) return false;
+  if (typeof Item.supports === 'function') {
+    try {
+      return Item.supports(type);
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** BlobPart-safe copy: `Uint8Array<ArrayBufferLike>` may sit on a SharedArrayBuffer, which Blob rejects. */
 function blobBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
@@ -41,11 +78,11 @@ function hasImageClipboard(deps: ClipboardDeps): boolean {
 }
 
 /**
- * Write the MiRef payload and/or its PNG as ONE clipboard item, like a screenshot tool.
+ * Write the private MiRef payload and/or its PNG as ONE clipboard item.
  *
- * `text/plain` comes first so pasting inside MiRef always prefers the items payload and never adds a second
- * image item. Browsers that forbid image writes (Safari outside a gesture, Firefox, a denied clipboard) fall back to
- * the text payload instead of failing the copy.
+ * The MiRef JSON goes only under `MIREF_CLIPBOARD_TYPE` (never `text/plain`); ungrouped note/text
+ * selections may also expose their human-readable text under `text/plain`. Browsers that reject the
+ * custom `web ` format retry with just the public flavours (`image/png` / human text).
  */
 export async function writeRichClipboard(
   text: string,
@@ -56,21 +93,41 @@ export async function writeRichClipboard(
   const Item = deps.ClipboardItem ?? (typeof globalThis === 'undefined' ? undefined : globalThis.ClipboardItem);
   const blob = deps.blob ?? ((parts, type) => new Blob(parts, { type }));
   const hasText = text.length > 0;
+  const plain = hasText ? clipboardPlainText(text) : null;
 
-  if (png && hasImageClipboard({ clipboard, ClipboardItem: Item })) {
-    try {
-      const entries: Record<string, Blob> = {};
-      if (hasText) entries['text/plain'] = blob([text], 'text/plain');
+  if (hasImageClipboard({ clipboard, ClipboardItem: Item })) {
+    const entries: Record<string, Blob> = {};
+    if (hasText && supportsCustomClipboardType(Item, MIREF_CLIPBOARD_TYPE)) {
+      entries[MIREF_CLIPBOARD_TYPE] = blob([text], 'application/x-miref+json');
+    }
+    if (plain) entries['text/plain'] = blob([plain], 'text/plain');
+    if (png) {
       entries['image/png'] = png instanceof Uint8Array ? blob([blobBytes(png)], 'image/png') : png;
-      await clipboard!.write!([new Item!(entries)]);
-      return 'rich';
-    } catch {
-      // Image writes are not allowed here: keep the MiRef payload rather than losing the copy.
+    }
+    if (Object.keys(entries).length > 0) {
+      try {
+        await clipboard!.write!([new Item!(entries)]);
+        return 'rich';
+      } catch {
+        // Retry without the custom web format (Safari/Firefox reject unknown `web ` keys) when public flavours exist.
+        if (MIREF_CLIPBOARD_TYPE in entries) {
+          const fallbackEntries: Record<string, Blob> = {};
+          for (const [key, value] of Object.entries(entries)) {
+            if (key !== MIREF_CLIPBOARD_TYPE) fallbackEntries[key] = value;
+          }
+          if (Object.keys(fallbackEntries).length > 0) {
+            try {
+              await clipboard!.write!([new Item!(fallbackEntries)]);
+              return 'rich';
+            } catch { /* fall through */ }
+          }
+        }
+      }
     }
   }
-  if (hasText) {
+  if (plain) {
     try {
-      await clipboard?.writeText(text);
+      await clipboard?.writeText(plain);
       return 'text';
     } catch {
       return 'none';
@@ -195,7 +252,9 @@ export async function copyOutput(
   const local = src.has(item.board, item.hash);
   const entries: Record<string, Blob | Promise<Blob>> = {};
   let converted = false;
-  if (text) entries['text/plain'] = blob([text], 'text/plain');
+  if (text && supportsCustomClipboardType(Item, MIREF_CLIPBOARD_TYPE)) {
+    entries[MIREF_CLIPBOARD_TYPE] = blob([text], 'application/x-miref+json');
+  }
   const rendered = () => (fallback && src.render ? src.render(fallback) : Promise.resolve(null))
     .then((png) => png ?? Promise.reject(new Error('no image')));
   if (text && !local) {
@@ -218,7 +277,19 @@ export async function copyOutput(
       if (converted) src.copiedAsPng?.();
       return 'rich';
     } catch {
-      // Image writes refused (Firefox without promise items, a denied clipboard): keep the payload.
+      if (MIREF_CLIPBOARD_TYPE in entries) {
+        const fallbackEntries: Record<string, Blob | Promise<Blob>> = {};
+        for (const [key, value] of Object.entries(entries)) {
+          if (key !== MIREF_CLIPBOARD_TYPE) fallbackEntries[key] = value;
+        }
+        if (Object.keys(fallbackEntries).length > 0) {
+          try {
+            await clipboard.write([new Item(fallbackEntries)]);
+            if (converted) src.copiedAsPng?.();
+            return 'rich';
+          } catch { /* fall through */ }
+        }
+      }
     }
   }
   if (!text) {
@@ -226,7 +297,9 @@ export async function copyOutput(
     return 'none';
   }
   try {
-    await clipboard?.writeText(text);
+    const plain = clipboardPlainText(text);
+    if (!plain) return 'none';
+    await clipboard?.writeText(plain);
     return 'text';
   } catch {
     return 'none';

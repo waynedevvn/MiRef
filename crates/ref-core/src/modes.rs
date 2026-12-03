@@ -303,6 +303,76 @@ pub(crate) fn setting(core: &Core, key: &str) -> bool {
     core.settings.get(key) == Some(&Value::Bool(true))
 }
 
+/// PureRef `titleBarVisibility` modes (`#117`) for when the top tab strip and traffic lights reveal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TitleBarVisibility {
+    /// Always visible while UI is pinned or non-canvas-first; auto-hides when UI is unpinned.
+    Always,
+    /// Hidden until the pointer hovers the top window edge, UI is pinned, or held by a menu/drag.
+    #[default]
+    Hover,
+    /// Hidden while idle; reveals whenever the cursor moves in the window (or hovered/pinned/held).
+    CursorMove,
+    /// Always hidden.
+    Never,
+}
+
+impl TitleBarVisibility {
+    /// Parse the `titleBarVisibility` setting value, defaulting to [`Self::Hover`].
+    pub fn from_setting(raw: Option<&str>) -> Self {
+        match raw {
+            Some("hover") => Self::Hover,
+            Some("cursorMove") => Self::CursorMove,
+            Some("always") => Self::Always,
+            Some("never") => Self::Never,
+            _ => Self::Hover,
+        }
+    }
+}
+
+/// Pure inputs to [`titlebar_shown`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TitleBarInputs {
+    pub hides_chrome: bool,
+    pub canvas_first: bool,
+    pub pinned: bool,
+    pub edge_hovered: bool,
+    pub cursor_active: bool,
+    pub held: bool,
+}
+
+/// Whether the title bar (tab strip, top actions, native window buttons) should be revealed.
+pub const fn titlebar_shown(mode: TitleBarVisibility, i: TitleBarInputs) -> bool {
+    if i.hides_chrome {
+        return false;
+    }
+    match mode {
+        TitleBarVisibility::Always | TitleBarVisibility::Hover => {
+            !i.canvas_first || i.pinned || i.edge_hovered || i.held
+        }
+        TitleBarVisibility::CursorMove => {
+            !i.canvas_first || i.pinned || i.edge_hovered || i.cursor_active || i.held
+        }
+        TitleBarVisibility::Never => false,
+    }
+}
+
+/// Inputs of the edge-reveal rule for one window edge (bars and docked side panels).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EdgeChrome {
+    pub hides_chrome: bool,
+    pub canvas_first: bool,
+    pub pinned: bool,
+    /// The pointer is at (or inside) this edge.
+    pub edge: bool,
+}
+
+/// Chrome of one edge is shown unless a hiding mode is on; without `canvas_first` it is always shown,
+/// otherwise when pinned, hovered, or held open by a drag, menu, popover, or focused panel input.
+pub const fn edge_chrome_shown(c: &EdgeChrome, held: bool) -> bool {
+    !c.hides_chrome && (!c.canvas_first || c.pinned || c.edge || held)
+}
+
 pub(crate) fn camera_locked(core: &Core) -> bool { setting(core, "canvasLocked") }
 
 /// Whether interactive image crop mode is currently active on `core`.
@@ -567,12 +637,15 @@ pub(crate) fn run(core: &mut Core, action: Action) -> Vec<Effect> {
             effects
         }
         Action::CanvasGrayscale | Action::FlipView | Action::LockCamera | Action::SnapToGrid | Action::ToggleMinimap | Action::PinToolbars => {
+            if action == Action::PinToolbars && !core.can_auto_hide_chrome() {
+                return Vec::new();
+            }
             let key = match action {
                 Action::CanvasGrayscale => "canvasGray",
                 Action::FlipView => "canvasFlipX",
                 Action::LockCamera => "canvasLocked",
                 Action::ToggleMinimap => "minimap",
-                Action::PinToolbars => "pinToolbars",
+                Action::PinToolbars => "uiPinned",
                 _ => "snap",
             };
             let value = !setting(core, key);
@@ -1653,6 +1726,70 @@ mod tests {
         };
         assert_eq!(slide_centre(true), (720., 450.), "desktop: centred in the full 1440x900 window");
         assert_ne!(slide_centre(false), (720., 450.), "web keeps the inset stage");
+    }
+
+    #[test]
+    fn ui_pin_setting_defaults_shown_persists_and_drives_visibility_rules() {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct MemStore(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+        impl Store for MemStore {
+            fn read(&self, name: &str) -> Option<Vec<u8>> { self.0.lock().unwrap().get(name).cloned() }
+            fn write(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+                self.0.lock().unwrap().insert(name.into(), bytes.to_vec());
+                Ok(())
+            }
+        }
+        let store = MemStore::default();
+        let core = Core::new(Box::new(store.clone()), 1);
+        assert!(core.chrome_pinned(), "first run defaults to pinned");
+        assert_eq!(core.settings().get("uiPinned"), Some(&Value::Bool(true)));
+
+        // Existing users with old `pinToolbars: false` and no `uiPinned` also start pinned.
+        store.write("settings.json", br#"{"pinToolbars":false}"#).unwrap();
+        let mut existing = Core::new(Box::new(store.clone()), 1);
+        assert!(existing.chrome_pinned(), "existing users without uiPinned default to pinned");
+        assert_eq!(existing.settings().get("uiPinned"), Some(&Value::Bool(true)));
+
+        // Unpin via action, verify persistence across reload, and compact phones stay pinned.
+        let state = existing.ui_state(false, false);
+        existing.dispatch(crate::Event::Run(Action::PinToolbars), &state);
+        assert!(!existing.chrome_pinned());
+        assert_eq!(existing.settings().get("uiPinned"), Some(&Value::Bool(false)));
+
+        let mut reloaded = Core::new(Box::new(store), 1);
+        assert!(!reloaded.chrome_pinned());
+        reloaded.set_compact_layout(true);
+        assert!(reloaded.chrome_pinned(), "phone layout stays pinned");
+        reloaded.set_compact_layout(false);
+        reloaded.set_hover_capable(false);
+        assert!(reloaded.chrome_pinned(), "hoverless touch layout stays pinned");
+        // Hoverless or compact layouts refuse to unpin `"uiPinned"`.
+        let st = reloaded.ui_state(false, false);
+        reloaded.dispatch(crate::Event::Run(Action::PinToolbars), &st);
+        assert!(reloaded.chrome_pinned());
+        assert_eq!(reloaded.settings().get("uiPinned"), Some(&Value::Bool(false)));
+
+        // Visibility rules: pinned keeps title bar and edge bars/panels shown; unpinned auto-hides even under Always.
+        let base_tb = TitleBarInputs { hides_chrome: false, canvas_first: true, pinned: false, edge_hovered: false, cursor_active: false, held: false };
+        assert_eq!(TitleBarVisibility::default(), TitleBarVisibility::Hover);
+        assert!(titlebar_shown(TitleBarVisibility::Always, TitleBarInputs { pinned: true, ..base_tb }));
+        assert!(!titlebar_shown(TitleBarVisibility::Always, base_tb));
+        assert!(titlebar_shown(TitleBarVisibility::Always, TitleBarInputs { edge_hovered: true, ..base_tb }));
+        assert!(titlebar_shown(TitleBarVisibility::Hover, TitleBarInputs { pinned: true, ..base_tb }));
+        assert!(!titlebar_shown(TitleBarVisibility::Hover, base_tb));
+        assert!(titlebar_shown(TitleBarVisibility::Hover, TitleBarInputs { edge_hovered: true, ..base_tb }));
+        assert!(titlebar_shown(TitleBarVisibility::CursorMove, TitleBarInputs { pinned: true, ..base_tb }));
+        assert!(!titlebar_shown(TitleBarVisibility::Never, TitleBarInputs { pinned: true, ..base_tb }));
+        assert!(!titlebar_shown(TitleBarVisibility::Hover, TitleBarInputs { hides_chrome: true, pinned: true, ..base_tb }));
+
+        let unpinned_edge = EdgeChrome { hides_chrome: false, canvas_first: true, pinned: false, edge: false };
+        assert!(edge_chrome_shown(&EdgeChrome { pinned: true, ..unpinned_edge }, false));
+        assert!(!edge_chrome_shown(&unpinned_edge, false));
+        assert!(edge_chrome_shown(&EdgeChrome { edge: true, ..unpinned_edge }, false));
+        assert!(edge_chrome_shown(&unpinned_edge, true));
+        assert!(!edge_chrome_shown(&EdgeChrome { hides_chrome: true, pinned: true, edge: true, ..unpinned_edge }, true));
     }
 }
 

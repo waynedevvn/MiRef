@@ -314,8 +314,20 @@ fn open_at(core: &mut Core, coords: &str) -> Vec<Effect> {
     let Some(board) = core.board.as_ref() else { return Vec::new() };
     let cam = core.shown_camera();
     let world = cam.to_world([f64::from(sx), f64::from(sy)]);
-    let shown: Vec<_> = board.items().into_iter().map(|n| crate::text::on_screen(n, cam.zoom)).collect();
+    let shown: Vec<_> = board
+        .items()
+        .into_iter()
+        .filter(|n| core.modes.shows(n))
+        .map(|n| crate::text::on_screen(n, cam.zoom))
+        .collect();
+    let hidden: Vec<_> = board
+        .items()
+        .into_iter()
+        .filter(|n| !core.modes.shows(n))
+        .map(|n| crate::text::on_screen(n, cam.zoom))
+        .collect();
     let items: Vec<&ref_editor::Node> = shown.iter().map(|n| n.as_ref()).collect();
+    let unshown: Vec<&ref_editor::Node> = hidden.iter().map(|n| n.as_ref()).collect();
     let mut effects = Vec::new();
     let hit = select::hit_at(&items, world, cam.zoom);
     let fills = if core.tool == Tool::Select && core.caps.edit && !sync::read_only(core) && !core.crop_mode && !core.editing_text {
@@ -323,7 +335,18 @@ fn open_at(core: &mut Core, coords: &str) -> Vec<Effect> {
     } else {
         Vec::new()
     };
-    if let Some(ids) = crate::group_fill::fill_target(&fills, &items, board.groups(), world, hit.map(|idx| items[idx])) {
+    // The selected group's own frame keeps its selection when it outranks the fill under the pointer: an
+    // outer group's fill covering a selected nested child group must open the child group's menu, not
+    // reset the selection to the outer group, while a fill drawn above the frame still wins.
+    let keep_selection = crate::gesture::in_selected_group_frame(
+        board.groups(), &items, &unshown, &core.selection, &fills, world, hit.map(|idx| items[idx]),
+    );
+    let fill_ids = if keep_selection {
+        None
+    } else {
+        crate::group_fill::fill_target(&fills, &items, board.groups(), world, hit.map(|idx| items[idx]))
+    };
+    if let Some(ids) = fill_ids {
         if core.selection.len() != ids.len() || !ids.iter().all(|id| core.selection.contains(id)) {
             core.selection = ids;
             effects.push(Effect::Selection);
@@ -335,6 +358,8 @@ fn open_at(core: &mut Core, coords: &str) -> Vec<Effect> {
             core.selection = board.outermost_group_members(&items, items[idx]);
             effects.push(Effect::Selection);
         }
+        core.popover = Some(format!("ctx:item:{sx:.0},{sy:.0}"));
+    } else if keep_selection {
         core.popover = Some(format!("ctx:item:{sx:.0},{sy:.0}"));
     } else {
         core.popover = Some(format!("ctx:canvas:{sx:.0},{sy:.0}"));
@@ -719,8 +744,8 @@ fn build_canvas_menu(core: &Core, state: &action::State) -> Node {
     if caps.allows(Action::CommandPalette) {
         rows.push(row("ctx:palette", &tr("Command palette"), "sliders.svg", sc(Action::CommandPalette).as_deref(), false, false, false));
     }
-    if caps.allows(Action::PinToolbars) {
-        rows.push(row("ctx:pin-toolbars", &tr("Pin toolbars"), "pin.svg", sc(Action::PinToolbars).as_deref(), crate::modes::setting(core, "pinToolbars"), false, false).with_checked(crate::modes::setting(core, "pinToolbars")));
+    if core.can_auto_hide_chrome() && caps.allows(Action::PinToolbars) {
+        rows.push(row("ctx:pin-toolbars", &tr("Pin UI"), "pin.svg", sc(Action::PinToolbars).as_deref(), crate::modes::setting(core, "uiPinned"), false, false).with_checked(crate::modes::setting(core, "uiPinned")));
     }
     if caps.allows(Action::RenameBoard) {
         rows.push(row("ctx:rename-board", &tr("Rename board…"), "tool-text.svg", sc(Action::RenameBoard).as_deref(), false, ro, false));
@@ -1154,16 +1179,18 @@ mod tests {
     }
 
     #[test]
-    fn pin_toolbars_toggles_the_setting_only_under_canvas_first() {
+    fn pin_toolbars_toggles_the_setting_on_desktop_and_web() {
         let mut core = canvas_first_core("image");
-        assert!(!core.chrome_pinned());
+        assert!(core.chrome_pinned(), "default is pinned");
         let state = core.ui_state(false, false);
         core.dispatch(Event::Run(Action::PinToolbars), &state);
-        assert!(core.chrome_pinned());
+        assert!(!core.chrome_pinned());
         core.dispatch(Event::Ui(Panel::ContextMenu, "ctx:open:600,600".into(), Value::Click), &state);
         assert!(core.panel(Panel::ContextMenu).unwrap().find("ctx:sub:window").is_some());
         let mut web = Core::new(Box::new(NullStore), 1);
-        assert!(!web.capabilities().allows(Action::PinToolbars));
+        web.set_capabilities(crate::Capabilities::web_editor());
+        assert!(web.capabilities().allows(Action::PinToolbars));
+        assert!(web.chrome_pinned(), "web default is pinned");
         web.dispatch(Event::Run(Action::PinToolbars), &Default::default());
         assert!(!web.chrome_pinned());
     }

@@ -976,8 +976,8 @@
   "Remove items dragged out of a group": "移除拖出群組的項目",
   "Dropping a loose item onto a group's frame adds it to that group.": "將單獨的項目拖放到群組的框內會將其加入該群組。",
   "Dragging a member so its centre leaves the group's frame removes it from the group.": "成員的中心移出群組框後會從群組中移除。",
-  "Pin toolbars": "固定工具欄",
-  "Keep the toolbars visible instead of revealing them at the window edge.": "始終顯示工具欄，而不是僅在滑鼠移到視窗邊緣時顯示。",
+  "Pin UI": "固定介面",
+  "Keep toolbars, title bar, and panels visible instead of auto-hiding.": "始終顯示工具欄、標題欄和面板，而不是自動隱藏。",
   "Zoom into group": "縮放到群組",
   "Show news from MiRef": "顯示來自 MiRef 的消息",
   "Show {name}": "顯示 {name}",
@@ -1490,7 +1490,6 @@
   "Restore all defaults…": "還原所有預設值…",
   "Restore defaults": "還原預設值",
   "Rewrites {count} images: {before} → {after}. Their world size stays the same; the old files stay in history until Clean up unused media.": "將重寫 {count} 張圖片：{before} → {after}。它們的場景尺寸維持不變；舊檔案會保留在記錄中，直到清理未使用的媒體。",
-  "Rounded window corners": "視窗圓角",
   "Save changes to this scene?": "要儲存對此場景的變更嗎？",
   "Save every (minutes)": "儲存間隔（分鐘）",
   "Save periodically": "定期儲存",
@@ -1545,7 +1544,6 @@
   "When and how scenes are saved.": "何時以及如何儲存場景。",
   "When closing an unsaved scene": "關閉未儲存的場景時",
   "Width (px)": "寬度 (px)",
-  "Window border": "視窗邊框",
   "Window modes, chrome and gestures.": "視窗模式、外觀與手勢。",
   "Window move threshold": "視窗移動門檻",
   "Window opacity": "視窗不透明度",
@@ -1562,5 +1560,8 @@
   "Optimize: JPG quality": "最佳化：JPG 品質",
   "Keep": "保持不變",
   "JPG": "JPG",
-  "PNG": "PNG"
+  "PNG": "PNG",
+  "Window style": "視窗樣式",
+  "Rounded": "圓角",
+  "Square (PureRef)": "直角 (PureRef)"
 }

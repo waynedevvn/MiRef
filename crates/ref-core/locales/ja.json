@@ -976,8 +976,8 @@
   "Remove items dragged out of a group": "グループから外へドラッグしたアイテムを削除",
   "Dropping a loose item onto a group's frame adds it to that group.": "グループの枠にドロップした単独のアイテムをそのグループに追加します。",
   "Dragging a member so its centre leaves the group's frame removes it from the group.": "メンバーの中心がグループの枠の外に出ると、そのグループから外れます。",
-  "Pin toolbars": "ツールバーを固定",
-  "Keep the toolbars visible instead of revealing them at the window edge.": "ウィンドウの端にカーソルを置いたときだけでなく、常にツールバーを表示します。",
+  "Pin UI": "UIを固定",
+  "Keep toolbars, title bar, and panels visible instead of auto-hiding.": "自動非表示にせず、ツールバー・タイトルバー・パネルを常に表示します。",
   "Zoom into group": "グループにズーム",
   "Show news from MiRef": "MiRef からのお知らせを表示",
   "Show {name}": "{name}を表示",
@@ -1490,7 +1490,6 @@
   "Restore all defaults…": "すべてのデフォルトに戻す…",
   "Restore defaults": "デフォルトに戻す",
   "Rewrites {count} images: {before} → {after}. Their world size stays the same; the old files stay in history until Clean up unused media.": "{count} 枚の画像を書き換えます: {before} → {after}。ワールド上のサイズは変わりません。古いファイルは「未使用メディアを整理」まで履歴に残ります。",
-  "Rounded window corners": "ウインドウの角を丸くする",
   "Save changes to this scene?": "このシーンの変更を保存しますか?",
   "Save every (minutes)": "保存間隔 (分)",
   "Save periodically": "定期的に保存",
@@ -1545,7 +1544,6 @@
   "When and how scenes are saved.": "シーンを保存するタイミングと方法。",
   "When closing an unsaved scene": "未保存のシーンを閉じるとき",
   "Width (px)": "幅 (px)",
-  "Window border": "ウインドウの枠線",
   "Window modes, chrome and gestures.": "ウインドウモード、外観、ジェスチャー。",
   "Window move threshold": "ウインドウ移動のしきい値",
   "Window opacity": "ウインドウの不透明度",
@@ -1562,5 +1560,8 @@
   "Optimize: JPG quality": "最適化：JPG 品質",
   "Keep": "そのまま",
   "JPG": "JPG",
-  "PNG": "PNG"
+  "PNG": "PNG",
+  "Window style": "ウインドウスタイル",
+  "Rounded": "角丸",
+  "Square (PureRef)": "直角 (PureRef)"
 }

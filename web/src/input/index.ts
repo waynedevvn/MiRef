@@ -100,6 +100,21 @@ export function attachInput(
     stopMotionWatch = () => mq.removeEventListener?.('change', onMotion);
   }
 
+  // Hoverless tablets/phones cannot hover edges back open; keep pin controls hidden and chrome pinned there.
+  let stopHoverWatch = () => {};
+  if (typeof matchMedia === 'function' && typeof app.setHoverCapable === 'function') {
+    const hoverMq = matchMedia('(any-hover: hover)');
+    if (hoverMq.media !== 'not all') {
+      app.setHoverCapable(hoverMq.matches);
+      const onHover = (e: MediaQueryListEvent) => {
+        app.setHoverCapable?.(e.matches);
+        loop.wake();
+      };
+      hoverMq.addEventListener?.('change', onHover);
+      stopHoverWatch = () => hoverMq.removeEventListener?.('change', onHover);
+    }
+  }
+
   const drainAfterInput = (): boolean => {
     if (!options.afterInput) return false;
     const effects = app.takeEffects();
@@ -178,6 +193,7 @@ export function attachInput(
     loop,
     destroy() {
       stopMotionWatch();
+      stopHoverWatch();
       keyboard.destroy();
       wheel.destroy();
       pointer.destroy();
