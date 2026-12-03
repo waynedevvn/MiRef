@@ -28,13 +28,14 @@
     $("title").textContent = title;
     $("title").className = "invite-busy";
     $("lead").hidden = true;
-    ["open", "copy", "view", "guest-note", "link"].forEach(function (id) { $(id).hidden = true; });
+    ["open", "copy", "view", "link"].forEach(function (id) { $(id).hidden = true; });
   }
 
   // The contract with the viewer bundle (web/src/app/boot.ts).
   var boot = {
     base: "",
     build: "",
+    askGuestName: false,
     // Ask the display name once; resolves with the trimmed name (the default when left empty).
     askName: function (fallback) {
       return new Promise(function (resolve) {
@@ -68,12 +69,13 @@
     }
   };
 
-  function startViewer(info) {
+  function startViewer(info, guest) {
     if (started) return;
     started = true;
     setBusy("Opening the board");
     boot.base = info.base;
     boot.build = info.build;
+    boot.askGuestName = guest;
     window.mirefBoot = boot;
     if (info.css) {
       var link = document.createElement("link");
@@ -99,7 +101,7 @@
       open.hidden = true; copy.hidden = true;
       return;
     }
-    // The one fragment check outside the core: guest links (l= and s=) can open in the browser.
+    // Only guest links need a display name before the viewer opens.
     var guest = /[#&]l=/.test(location.hash) && /[#&]s=/.test(location.hash);
     var info = viewerInfo();
     var phone = isPhone();
@@ -110,12 +112,10 @@
       var done = function () { copy.textContent = "Copied"; };
       if (navigator.clipboard) navigator.clipboard.writeText(web).then(done, function () {});
     });
-    if (info && guest) {
-      if (phone || remembered() === "browser") { startViewer(info); return; }
+    if (info) {
+      if (phone || remembered() === "browser") { startViewer(info, guest); return; }
       view.hidden = false;
-      view.addEventListener("click", function () { remember("browser"); startViewer(info); });
-    } else if (info) {
-      $("guest-note").hidden = false;
+      view.addEventListener("click", function () { remember("browser"); startViewer(info, guest); });
     }
     // Try the app once on a desktop; browsers ask before handing the link to it.
     if (!phone) setTimeout(function () { if (!started) location.href = app; }, 300);

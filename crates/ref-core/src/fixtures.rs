@@ -562,6 +562,7 @@ pub fn share_guest_link(core: &mut Core) {
     let _ = crate::sync::host(core, &board);
     crate::access::fixture_owner(core, &board, &[]).expect("fixture owner");
     crate::access::create_link(core, &board, crate::access::Role::Viewer, true).expect("fixture guest link");
+    core.access.local_hd = Some("example.com".into());
     let link = crate::access::record(core, &board).expect("fixture access").body.links[0].id.clone();
     core.access.requests.entry(board).or_default().insert("guest-node".into(), crate::access::Request {
         node: "guest-node".into(), link: Some(link), verified: false,

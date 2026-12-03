@@ -5,6 +5,7 @@ export interface BootCard {
   /** Where the build lives, for example `/web/<build>/`; icons and fonts sit under it. */
   base: string;
   build: string;
+  askGuestName: boolean;
   askName(fallback: string): Promise<string>;
   hide(): void;
   fail(): void;

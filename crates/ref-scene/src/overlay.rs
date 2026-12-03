@@ -232,6 +232,53 @@ pub fn overlay_with(
 
     let mut parts: Vec<Part> = Vec::new();
 
+    for (i, highlight) in core.comment_highlights().into_iter().enumerate() {
+        let [x, y, w, h] = highlight.rect.map(|v| v as f32);
+        let color = css_color(highlight.color);
+        let halo = (highlight.color & 0xffff_ff00) | theme::HIGHLIGHT_HALO_ALPHA;
+        for (suffix, inset, stroke, stroke_width) in [
+            ("halo", 5.0, css_color(halo), 5.0),
+            ("ring", 2.0, color.clone(), 2.0),
+        ] {
+            parts.push(Part::Rect {
+                key: format!("comment-{i}-{suffix}"),
+                rect: [x - inset, y - inset, w + inset * 2.0, h + inset * 2.0],
+                fill: None,
+                stroke: Some(stroke),
+                stroke_width,
+                radius: 7.0 + inset,
+                dashed: false,
+                angle: 0.0,
+            });
+        }
+        parts.push(Part::Label {
+            key: format!("comment-{i}-priority"),
+            at: [x + 5.0, y + 5.0],
+            anchor: LabelAnchor::TopLeft,
+            style: LabelStyle::MediaBadge,
+            text: highlight.label,
+            secondary: None,
+            bg: Some(resolve(theme::HIGHLIGHT_CHIP_BG)),
+            border: Some(color.clone()),
+            color: Some(resolve(theme::INK_STRONG)),
+            dot: Some(color.clone()),
+            opacity: 1.0,
+        });
+        parts.push(Part::Label {
+            key: format!("comment-{i}-count"),
+            at: [x + w, y],
+            anchor: LabelAnchor::Center,
+            style: LabelStyle::Badge,
+            text: highlight.count.to_string(),
+            secondary: None,
+            bg: Some(color),
+            border: None,
+            color: Some(css_color(theme::AVATAR_INK)),
+            dot: None,
+            opacity: 1.0,
+        });
+    }
+
     // 1. Collaborator selection frames and marquees.
     for (i, sel) in core.peer_selections().into_iter().enumerate() {
         let [x, y, w, h] = sel.rect.map(|v| v as f32);

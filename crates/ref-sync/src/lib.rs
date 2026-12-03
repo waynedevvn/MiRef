@@ -29,6 +29,15 @@ pub use board_policy::BoardRelay;
 pub use ref_keep::ALPN_KEEP;
 pub use wire::LiveFrame;
 
+/// Capability tag advertised in `e18ref/2` `Hello.tags` for v2 sharing & comments sync:
+/// `blake3("miref-cap:share-2")[..16]`.
+pub fn cap_share2() -> [u8; 16] {
+    let h = blake3::hash(b"miref-cap:share-2");
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&h.as_bytes()[..16]);
+    out
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 use anyhow::Context;
 use anyhow::{Result, anyhow};
@@ -189,6 +198,9 @@ pub enum SyncEvent {
         node: String,
         bytes: Vec<u8>,
     },
+    PeerCaps { board: String, node: String, share2: bool },
+    CommentsHello { board: String, node: String, version: Vec<u8> },
+    CommentsUpdate { board: String, node: String, bytes: Vec<u8> },
     Presence {
         board: String,
         node: String,
@@ -318,6 +330,8 @@ pub(crate) enum Command {
     Leave(String),
     Allowed(String, Option<Vec<String>>),
     Doc { board: String, bytes: Vec<u8>, to: Option<String> },
+    CommentsJoin { board: String, version: Vec<u8> },
+    CommentsDoc { board: String, bytes: Vec<u8>, to: Option<String> },
     Presence(String, Presence),
     Have(String, Vec<String>),
     Want(String, Vec<String>),
@@ -474,6 +488,11 @@ impl SyncHandle {
     }
     pub fn send_doc_to(&self, board: &str, node: &str, bytes: Vec<u8>) {
         self.cmd(Command::Doc { board: board.into(), bytes, to: Some(node.into()) });
+    }
+    pub fn join_comments(&self, board: &str, version: Vec<u8>) { self.cmd(Command::CommentsJoin { board: board.into(), version }); }
+    pub fn send_comments(&self, board: &str, bytes: Vec<u8>) { self.cmd(Command::CommentsDoc { board: board.into(), bytes, to: None }); }
+    pub fn send_comments_to(&self, board: &str, node: &str, bytes: Vec<u8>) {
+        self.cmd(Command::CommentsDoc { board: board.into(), bytes, to: Some(node.into()) });
     }
     /// Send an access-control message to one connected peer.
     pub fn send_access(&self, board: &str, node: &str, bytes: Vec<u8>) {

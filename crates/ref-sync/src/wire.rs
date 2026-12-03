@@ -6,8 +6,8 @@ use anyhow::{Result, bail};
 use iroh::endpoint::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-/// Largest frame accepted (a whole-board doc export fits easily).
-const MAX_FRAME: u32 = 64 * 1024 * 1024;
+/// Largest frame accepted (a whole-board doc or comments snapshot export fits easily).
+pub(crate) const MAX_FRAME: u32 = 64 * 1024 * 1024;
 /// Largest non-document known control frame (`Hello`, `Join`, `Leave`, `Have`, `Access`, `Peers`, `Keep`).
 pub const MAX_CTRL_FRAME: u32 = 4 * 1024 * 1024;
 /// Largest `Ctrl::Presence` frame buffered and decoded; oversized v1 presence frames (up to
@@ -32,9 +32,11 @@ const CTRL_TAG_ACCESS: u32 = 6;
 const CTRL_TAG_PEERS: u32 = 7;
 const CTRL_TAG_KEEP: u32 = 8;
 const CTRL_TAG_PRESENCE_LIVE: u32 = 9;
+const CTRL_TAG_COMMENTS_JOIN: u32 = 10;
+const CTRL_TAG_COMMENTS_DOC: u32 = 11;
 
 /// Per-variant frame size bound enforced after decoding the canonical postcard varint discriminant,
-/// before allocating the frame buffer. Only [`Ctrl::Doc`] retains [`MAX_FRAME`].
+/// before allocating the frame buffer. Only [`Ctrl::Doc`] and [`Ctrl::CommentsDoc`] retain [`MAX_FRAME`].
 pub const fn max_ctrl_frame(tag: u32) -> u32 {
     match tag {
         CTRL_TAG_DOC => MAX_FRAME,
@@ -47,6 +49,8 @@ pub const fn max_ctrl_frame(tag: u32) -> u32 {
         | CTRL_TAG_ACCESS
         | CTRL_TAG_PEERS
         | CTRL_TAG_KEEP => MAX_CTRL_FRAME,
+        CTRL_TAG_COMMENTS_JOIN => MAX_CTRL_FRAME,
+        CTRL_TAG_COMMENTS_DOC => MAX_FRAME,
         _ => MAX_UNKNOWN_CTRL_FRAME,
     }
 }
@@ -275,6 +279,10 @@ pub enum Ctrl {
         #[serde(deserialize_with = "deserialize_bounded_live")]
         live: Vec<u8>,
     },
+    /// Comments document handshake, sent only to peers advertising `CAP_SHARE2`.
+    CommentsJoin { board: String, version: Vec<u8> },
+    /// Comments document update, sent only to confirmed `CAP_SHARE2` peers.
+    CommentsDoc { board: String, bytes: Vec<u8> },
 }
 
 /// First frame of a blob request (bi stream, client → server).
@@ -380,7 +388,7 @@ async fn read_ctrl_or_skip_from<R: FrameRead>(r: &mut R) -> Result<Option<Ctrl>>
     let (tag, tag_bytes, tag_len) = read_canonical_varint_u32(r, n).await?;
     let rem = (n as usize) - tag_len;
     let limit = max_ctrl_frame(tag);
-    if tag > CTRL_TAG_PRESENCE_LIVE {
+    if tag > CTRL_TAG_COMMENTS_DOC {
         if n > limit {
             bail!("unknown control frame (tag {tag}) too large ({n} bytes > {limit})");
         }
@@ -503,8 +511,8 @@ mod tests {
             }
 
             // Unknown future variant within MAX_UNKNOWN_CTRL_FRAME is drained and skipped; next frame decodes.
-            // Both single-byte (10) and canonical multi-byte (128 = [0x80, 0x01]) unknown tags work.
-            for unk_tag in [&[10u8][..], &[0x80, 0x01]] {
+            // Both single-byte (12) and canonical multi-byte (128 = [0x80, 0x01]) unknown tags work.
+            for unk_tag in [&[12u8][..], &[0x80, 0x01]] {
                 let mut stream = Vec::new();
                 let mut unk_body = unk_tag.to_vec();
                 unk_body.extend(std::iter::repeat_n(0xCCu8, 128));
@@ -519,7 +527,7 @@ mod tests {
 
             // Oversized unknown variant (> MAX_UNKNOWN_CTRL_FRAME) is rejected before draining.
             let mut big_unk = (MAX_UNKNOWN_CTRL_FRAME + 1).to_be_bytes().to_vec();
-            big_unk.push(10);
+            big_unk.push(12);
             let mut reader = MockReader::new(big_unk);
             assert!(read_ctrl_or_skip_from(&mut reader).await.is_err());
             assert_eq!(reader.pos, 5, "oversized unknown tag must fail before draining");
@@ -641,6 +649,24 @@ mod tests {
             let mut reader = MockReader::new(framed(&exact_body));
             let ok = read_ctrl_or_skip_from(&mut reader).await.unwrap().unwrap();
             assert!(matches!(ok, Ctrl::PresenceLive { live, .. } if live.len() == crate::MAX_LIVE_PRESENCE_BYTES));
+            // CommentsDoc larger than MAX_CTRL_FRAME (4 MiB) still decodes cleanly up to MAX_FRAME (64 MiB).
+            assert_eq!(max_ctrl_frame(CTRL_TAG_COMMENTS_JOIN), MAX_CTRL_FRAME);
+            assert_eq!(max_ctrl_frame(CTRL_TAG_COMMENTS_DOC), MAX_FRAME);
+            let big_comments = Ctrl::CommentsDoc {
+                board: "b1".into(),
+                bytes: vec![0xCD; MAX_CTRL_FRAME as usize + 1024],
+            };
+            let raw = framed(&postcard::to_stdvec(&big_comments).unwrap());
+            let mut reader = MockReader::new(raw);
+            let decoded = read_ctrl_or_skip_from(&mut reader).await.unwrap().unwrap();
+            assert!(matches!(decoded, Ctrl::CommentsDoc { bytes, .. } if bytes.len() == MAX_CTRL_FRAME as usize + 1024));
+
+            // Oversized CommentsJoin (> MAX_CTRL_FRAME) is rejected immediately after the variant tag.
+            let mut over_cjoin = ((MAX_CTRL_FRAME + 1) as u32).to_be_bytes().to_vec();
+            over_cjoin.push(CTRL_TAG_COMMENTS_JOIN as u8);
+            let mut reader = MockReader::new(over_cjoin);
+            assert!(read_ctrl_or_skip_from(&mut reader).await.is_err());
+            assert_eq!(reader.pos, 5);
         });
     }
 }

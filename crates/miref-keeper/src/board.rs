@@ -4,7 +4,7 @@ use crate::blobs::BlobBackend;
 use crate::limits::{AccountsMode, Limits, RateLimiter};
 use crate::store::{BoardMeta, BoardStore};
 use anyhow::Result;
-use ref_keep::entry::{Entry, KIND_SNAPSHOT, KIND_UPDATE, verify_entry};
+use ref_keep::entry::{Entry, KIND_COMMENT_SNAPSHOT, KIND_COMMENT_UPDATE, KIND_SNAPSHOT, KIND_UPDATE, verify_entry};
 use ref_keep::record::{Acl, Head, SignedKeep, verify, verify_head_next};
 use ref_keep::wire::{
     FromKeeper, LinkProof, REASON_BAD_REQUEST, REASON_BAD_SIGNATURE, REASON_LINK_EXPIRED,
@@ -16,6 +16,16 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 const BLOB_LIST_CHUNK: usize = 1024;
+
+fn scope_rank(write: bool, comment: bool) -> u8 {
+    if write {
+        2
+    } else if comment {
+        1
+    } else {
+        0
+    }
+}
 
 /// Authenticated caller identity on a control or blob request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +52,7 @@ pub struct CallerRight {
     /// Key that signs entries (`node` key or `link` key).
     pub key: [u8; 32],
     pub write: bool,
+    pub comment: bool,
     pub is_link: bool,
 }
 
@@ -141,6 +152,34 @@ impl Board {
         self.subscribers.keys().copied().collect()
     }
 
+    fn is_subscriber_expired(&self, node: &[u8; 32], sub: Subscriber, now_ms: u64) -> bool {
+        match sub.link {
+            None => self.acl.node(node).is_some_and(|n| n.expires_ms.is_some_and(|exp| now_ms >= exp)),
+            Some(link_key) => self.acl.link(&link_key).is_some_and(|l| l.expires_ms.is_some_and(|exp| now_ms >= exp)),
+        }
+    }
+
+    /// Evict any subscribed node whose node entry or link has reached its expiry at `now_ms`.
+    pub fn evict_expired(&mut self, now_ms: u64) -> Vec<[u8; 32]> {
+        let mut expired: Vec<[u8; 32]> = self
+            .subscribers
+            .iter()
+            .filter(|(node, sub)| self.is_subscriber_expired(node, **sub, now_ms))
+            .map(|(node, _)| *node)
+            .collect();
+        expired.sort_unstable();
+        for node in &expired {
+            self.expire(node);
+        }
+        expired
+    }
+
+    /// Active (non-expired at `now_ms`) subscribers, evicting any expired sessions first.
+    pub fn active_subscribers(&mut self, now_ms: u64) -> Vec<[u8; 32]> {
+        self.evict_expired(now_ms);
+        self.subscribers()
+    }
+
     /// Binds a closed-test board (no account yet) to the account of a signed-in owner that has it
     /// open as itself (spec §14.4). Called on Open and when Account arrives after Open.
     pub fn try_bind_account(&mut self, node: &[u8; 32], account: [u8; 16]) {
@@ -192,23 +231,29 @@ impl Board {
 
     /// Build a `FromKeeper::Blobs` push when a blob upload/replacement commits.
     pub(crate) fn blob_arrival_events(
-        &self,
+        &mut self,
         id: [u8; 16],
         hash: &[u8; 32],
+        now_ms: u64,
     ) -> Vec<(Target, FromKeeper)> {
-        if !self.has_listeners() {
-            return Vec::new();
+        let expired = self.evict_expired(now_ms);
+        let mut out: Vec<(Target, FromKeeper)> = expired
+            .into_iter()
+            .map(|node| (Target::Node(node), FromKeeper::Refused { keep: self.keep_id, why: REASON_LINK_EXPIRED }))
+            .collect();
+        if self.has_listeners() {
+            let mut prefix = [0u8; 8];
+            prefix.copy_from_slice(&hash[..8]);
+            out.push((
+                Target::Others,
+                FromKeeper::Blobs {
+                    keep: self.keep_id,
+                    ids: vec![(id, prefix)],
+                    more: false,
+                },
+            ));
         }
-        let mut prefix = [0u8; 8];
-        prefix.copy_from_slice(&hash[..8]);
-        vec![(
-            Target::Others,
-            FromKeeper::Blobs {
-                keep: self.keep_id,
-                ids: vec![(id, prefix)],
-                more: false,
-            },
-        )]
+        out
     }
 
     /// Check that `caller` is currently subscribed, still listed in the ACL, and
@@ -223,7 +268,13 @@ impl Board {
         };
         match sub.link {
             None => match self.acl.node(&caller.node) {
-                Some(n) => Ok(CallerRight { key: n.key, write: n.write, is_link: false }),
+                Some(n) => {
+                    if n.expires_ms.is_some_and(|exp| now_ms >= exp) {
+                        self.expire(&caller.node);
+                        return Err(REASON_LINK_EXPIRED);
+                    }
+                    Ok(CallerRight { key: n.key, write: n.write, comment: n.comment, is_link: false })
+                }
                 None => {
                     self.subscribers.remove(&caller.node);
                     Err(REASON_NOT_ALLOWED)
@@ -235,7 +286,7 @@ impl Board {
                         self.expire(&caller.node);
                         return Err(REASON_LINK_EXPIRED);
                     }
-                    Ok(CallerRight { key: l.key, write: l.write, is_link: true })
+                    Ok(CallerRight { key: l.key, write: l.write, comment: l.comment, is_link: true })
                 }
                 None => {
                     self.subscribers.remove(&caller.node);
@@ -252,7 +303,7 @@ impl Board {
                 Target::Caller,
                 FromKeeper::Hello {
                     v: PROTOCOL_VERSION,
-                    caps: Vec::new(),
+                    caps: vec![ref_keep::cap_keep_comments()],
                     limits: self.limits.to_wire(),
                 },
             )],
@@ -270,7 +321,10 @@ impl Board {
             ToKeeper::Append { keep, tag, entry } => self.handle_append(caller, keep, tag, entry, now_ms),
             ToKeeper::Compact { keep, tag, entry } => self.handle_compact(caller, keep, tag, entry, now_ms),
             ToKeeper::Put { keep, tag, record, snapshot } => {
-                self.handle_put(caller, keep, tag, record, snapshot, now_ms)
+                self.handle_put(caller, keep, tag, record, snapshot, None, now_ms)
+            }
+            ToKeeper::PutV2 { keep, tag, record, snapshot, comment_snapshot } => {
+                self.handle_put(caller, keep, tag, record, snapshot, comment_snapshot, now_ms)
             }
         }
     }
@@ -281,19 +335,17 @@ impl Board {
         !self.subscribers.is_empty()
     }
 
-    /// Check if a link caller's session expired, on a request that doesn't require Open.
+    /// Check if a subscriber's node or link session expired, on a request that doesn't require Open.
     /// Stays true for that node until it opens again.
     fn check_if_subscribed_link_expired(&mut self, node: &[u8; 32], now_ms: u64) -> bool {
         if self.expired.contains(node) {
             return true;
         }
-        if let Some(Subscriber { link: Some(link_key) }) = self.subscribers.get(node).copied() {
-            if let Some(l) = self.acl.link(&link_key) {
-                if l.expires_ms.is_some_and(|exp| now_ms >= exp) {
-                    self.expire(node);
-                    return true;
-                }
-            }
+        if let Some(sub) = self.subscribers.get(node).copied()
+            && self.is_subscriber_expired(node, sub, now_ms)
+        {
+            self.expire(node);
+            return true;
         }
         false
     }
@@ -317,22 +369,34 @@ impl Board {
             ];
         }
 
-        // A listed node with write rights opens as itself. Otherwise a valid link proof is used
-        // when the node is not listed or the link grants write (a viewer device holding an edit
-        // link). A failed proof falls back to the node entry. A refused Open never drops a
-        // session the node already has (it may be another connection's).
-        let node_entry = self.acl.node(&caller.node).map(|n| n.write);
-        let node_writes = node_entry == Some(true);
-        let link_res: Option<std::result::Result<([u8; 32], bool), u8>> = match proof {
-            Some(p) if !node_writes => Some(self.check_link_proof(&p, &caller.node, now_ms)),
+        // An active listed node with write rights opens as itself. Otherwise a valid link proof
+        // is used when the node is not active or the link grants higher scope (e.g. a viewer
+        // device holding a comment/edit link, or a commenter holding an edit link). A failed
+        // proof falls back to an active node entry. A refused Open never drops an existing session.
+        let (active_node_rank, node_expired) = match self.acl.node(&caller.node) {
+            Some(n) if n.expires_ms.is_some_and(|exp| now_ms >= exp) => (None, true),
+            Some(n) => (Some(scope_rank(n.write, n.comment)), false),
+            None => (None, false),
+        };
+        let link_res: Option<std::result::Result<([u8; 32], bool, bool), u8>> = match proof {
+            Some(p) if active_node_rank != Some(2) => Some(self.check_link_proof(&p, &caller.node, now_ms)),
             _ => None,
         };
-        let effective_link = match (node_entry, link_res) {
-            (Some(_), Some(Ok((key, true)))) => Some(key),
+        let effective_link = match (active_node_rank, link_res) {
+            (Some(nr), Some(Ok((key, lw, lc)))) if scope_rank(lw, lc) > nr => Some(key),
             (Some(_), _) => None,
-            (None, Some(Ok((key, _)))) => Some(key),
+            (None, Some(Ok((key, _, _)))) => Some(key),
             (None, Some(Err(why))) => return vec![(Target::Caller, FromKeeper::Refused { keep, why })],
+            (None, None) if node_expired => {
+                return vec![(Target::Caller, FromKeeper::Refused { keep, why: REASON_LINK_EXPIRED })];
+            }
             (None, None) => return vec![(Target::Caller, FromKeeper::Refused { keep, why: REASON_NOT_ALLOWED })],
+        };
+
+        // Assemble and validate the complete catch-up before subscribing or reporting Opened,
+        // so a missing referenced snapshot or unreadable tail never advances the caller's cursor.
+        let Ok(frames) = self.assemble_catchup(after) else {
+            return vec![(Target::Caller, FromKeeper::Refused { keep, why: REASON_BAD_REQUEST })];
         };
 
         self.subscribers.insert(caller.node, Subscriber { link: effective_link });
@@ -343,7 +407,7 @@ impl Board {
             self.try_bind_account(&caller.node, acct);
         }
 
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(1 + frames.len());
         out.push((
             Target::Caller,
             FromKeeper::Opened {
@@ -352,38 +416,60 @@ impl Board {
                 state: self.state,
             },
         ));
-
-        // Catch-up (spec §8.3):
-        // Send snapshot + tail after snap_seq when first open (after == 0) or after < snap_seq;
-        // otherwise send only entries after `after`.
-        if after == 0 || after < self.state.snap_seq {
-            if let Ok(Some(snap)) = self.store.read_snapshot() {
-                out.push((
-                    Target::Caller,
-                    FromKeeper::Entry { keep, seq: self.state.snap_seq, entry: snap },
-                ));
-            }
-            if let Ok(tail) = self.store.read_entries_after(self.state.snap_seq) {
-                for (seq, entry) in tail {
-                    out.push((Target::Caller, FromKeeper::Entry { keep, seq, entry }));
-                }
-            }
-        } else if let Ok(tail) = self.store.read_entries_after(after) {
-            for (seq, entry) in tail {
-                out.push((Target::Caller, FromKeeper::Entry { keep, seq, entry }));
-            }
+        for (seq, entry) in frames {
+            out.push((Target::Caller, FromKeeper::Entry { keep, seq, entry }));
         }
 
         out
     }
 
-    /// Verify a link proof for `node`; returns the link key and its write right.
+    fn assemble_catchup(&self, after: u64) -> Result<Vec<(u64, Entry)>> {
+        // Dual-stream catch-up (plan §2.4): select board (snap + kind-0 tail) and comments
+        // (csnap + kind-2 tail) independently, then emit all frames sorted by ascending `seq`.
+        let mut frames: Vec<(u64, Entry)> = Vec::new();
+        let snap_seq = self.state.snap_seq;
+        let mut board_tail_after = after;
+        if after == 0 || after < snap_seq {
+            let snap = self
+                .store
+                .read_snapshot()?
+                .ok_or_else(|| anyhow::anyhow!("missing board snapshot at seq {snap_seq}"))?;
+            board_tail_after = after.max(snap.covers);
+            frames.push((snap_seq, snap));
+        }
+        let mut comment_tail_after = after;
+        if let Some(csnap_seq) = self.store.meta().csnap_seq {
+            if after == 0 || after < csnap_seq {
+                let csnap = self
+                    .store
+                    .read_comment_snapshot()?
+                    .ok_or_else(|| anyhow::anyhow!("missing comment snapshot at seq {csnap_seq}"))?;
+                comment_tail_after = after.max(csnap.covers);
+                frames.push((csnap_seq, csnap));
+            }
+        }
+        let min_after = board_tail_after.min(comment_tail_after);
+        for (seq, entry) in self.store.read_entries_after(min_after)? {
+            let keep_entry = match entry.kind {
+                KIND_UPDATE => seq > board_tail_after,
+                KIND_COMMENT_UPDATE => seq > comment_tail_after,
+                _ => false,
+            };
+            if keep_entry {
+                frames.push((seq, entry));
+            }
+        }
+        frames.sort_by_key(|(seq, _)| *seq);
+        Ok(frames)
+    }
+
+    /// Verify a link proof for `node`; returns the link key and its `(write, comment)` rights.
     fn check_link_proof(
         &self,
         proof: &LinkProof,
         node: &[u8; 32],
         now_ms: u64,
-    ) -> std::result::Result<([u8; 32], bool), u8> {
+    ) -> std::result::Result<([u8; 32], bool, bool), u8> {
         if verify_link_proof(proof, &self.keep_id, node, &self.keeper_node).is_err() {
             return Err(REASON_NOT_ALLOWED);
         }
@@ -391,7 +477,7 @@ impl Board {
         if l.expires_ms.is_some_and(|exp| now_ms >= exp) {
             return Err(REASON_LINK_EXPIRED);
         }
-        Ok((l.key, l.write))
+        Ok((l.key, l.write, l.comment))
     }
 
     fn handle_heads(
@@ -466,13 +552,14 @@ impl Board {
             Ok(r) => r,
             Err(why) => return vec![(Target::Caller, FromKeeper::Nack { tag, why })],
         };
-        if !right.write {
+        let comment_kind = entry.kind == KIND_COMMENT_UPDATE;
+        if !(if comment_kind { right.write || right.comment } else { right.write }) {
             return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_NO_WRITE })];
         }
         if entry.author != right.key {
             return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_NOT_ALLOWED })];
         }
-        if entry.kind != KIND_UPDATE {
+        if !matches!(entry.kind, KIND_UPDATE | KIND_COMMENT_UPDATE) {
             return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BAD_REQUEST })];
         }
         if entry.epoch != self.head.epoch {
@@ -500,7 +587,11 @@ impl Board {
         self.state.head_seq = seq;
         self.state.log_bytes = new_log_bytes;
 
+        let expired = self.evict_expired(now_ms);
         let mut out = vec![(Target::Caller, FromKeeper::Ack { tag, seq, state: self.state })];
+        for node in expired {
+            out.push((Target::Node(node), FromKeeper::Refused { keep, why: REASON_LINK_EXPIRED }));
+        }
         if self.has_listeners() {
             out.push((Target::Others, FromKeeper::Entry { keep, seq, entry }));
         }
@@ -525,19 +616,25 @@ impl Board {
             Ok(r) => r,
             Err(why) => return vec![(Target::Caller, FromKeeper::Nack { tag, why })],
         };
-        if !right.write {
+        let comment_kind = entry.kind == KIND_COMMENT_SNAPSHOT;
+        if !(if comment_kind { right.write || right.comment } else { right.write }) {
             return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_NO_WRITE })];
         }
         if entry.author != right.key {
             return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_NOT_ALLOWED })];
         }
-        if entry.kind != KIND_SNAPSHOT {
+        if !matches!(entry.kind, KIND_SNAPSHOT | KIND_COMMENT_SNAPSHOT) {
             return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BAD_REQUEST })];
         }
         if entry.epoch != self.head.epoch {
             return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_STALE_EPOCH })];
         }
-        if entry.covers < self.state.snap_seq || entry.covers > self.state.head_seq {
+        let min_covers = if comment_kind {
+            self.store.meta().csnap_seq.unwrap_or(0)
+        } else {
+            self.state.snap_seq
+        };
+        if entry.covers < min_covers || entry.covers > self.state.head_seq {
             return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BAD_REQUEST })];
         }
         if entry.ct.len() as u64 > self.limits.max_snapshot_bytes {
@@ -551,13 +648,23 @@ impl Board {
         }
 
         let covers = entry.covers;
-        let new_log_bytes = match self.store.compact(covers, &entry, now_ms) {
-            Ok(b) => b,
-            Err(_) => return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BAD_REQUEST })],
+        let (assigned_seq, new_log_bytes) = if comment_kind {
+            match self.store.compact_comments(covers, &entry, now_ms) {
+                Ok(v) => v,
+                Err(_) => return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BAD_REQUEST })],
+            }
+        } else {
+            match self.store.compact(covers, &entry, now_ms) {
+                Ok(v) => v,
+                Err(_) => return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BAD_REQUEST })],
+            }
         };
-        self.state.snap_seq = covers;
+        if !comment_kind {
+            self.state.snap_seq = assigned_seq;
+        }
+        self.state.head_seq = self.store.meta().head_seq;
         self.state.log_bytes = new_log_bytes;
-        vec![(Target::Caller, FromKeeper::Ack { tag, seq: covers, state: self.state })]
+        vec![(Target::Caller, FromKeeper::Ack { tag, seq: assigned_seq, state: self.state })]
     }
 
     fn handle_put(
@@ -567,6 +674,7 @@ impl Board {
         tag: u32,
         record: SignedKeep,
         snapshot: Option<Entry>,
+        comment_snapshot: Option<Entry>,
         now_ms: u64,
     ) -> Vec<(Target, FromKeeper)> {
         if keep != self.keep_id {
@@ -623,6 +731,7 @@ impl Board {
             self.state.log_bytes = 0;
             self.state.blob_bytes = 0;
 
+            let expired = self.evict_expired(now_ms);
             let others: Vec<[u8; 32]> = self
                 .subscribers
                 .keys()
@@ -635,6 +744,9 @@ impl Board {
                 Target::Caller,
                 FromKeeper::Ack { tag, seq: self.state.head_seq, state: self.state },
             )];
+            for node in expired {
+                out.push((Target::Node(node), FromKeeper::Refused { keep, why: REASON_LINK_EXPIRED }));
+            }
             for node in others {
                 out.push((Target::Node(node), FromKeeper::Record { keep, record: record.clone() }));
                 out.push((Target::Node(node), FromKeeper::Refused { keep, why: REASON_TURNED_OFF }));
@@ -671,8 +783,41 @@ impl Board {
             if verify_entry(&self.keep_id, &snap).is_err() {
                 return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BAD_SIGNATURE })];
             }
+            let min_comment_covers = match self.store.comment_reseal_min_covers() {
+                Ok(v) => v,
+                Err(_) => return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BAD_REQUEST })],
+            };
+            if min_comment_covers.is_some() && comment_snapshot.is_none() {
+                return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BAD_REQUEST })];
+            }
+            if let Some(csnap) = &comment_snapshot {
+                if csnap.kind != KIND_COMMENT_SNAPSHOT {
+                    return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BAD_REQUEST })];
+                }
+                if csnap.epoch != new_head.epoch {
+                    return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_STALE_EPOCH })];
+                }
+                if csnap.covers > self.state.head_seq
+                    || min_comment_covers.is_some_and(|min| csnap.covers < min)
+                {
+                    return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BAD_REQUEST })];
+                }
+                if csnap.ct.len() as u64 > self.limits.max_snapshot_bytes {
+                    return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_OVER_LIMIT })];
+                }
+                if !new_acl.node(&csnap.author).is_some_and(|n| n.write || n.comment) {
+                    return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_NO_WRITE })];
+                }
+                if verify_entry(&self.keep_id, csnap).is_err() {
+                    return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BAD_SIGNATURE })];
+                }
+            }
 
-            if self.store.commit_reseal(&record, &new_head, &snap, now_ms).is_err() {
+            if self
+                .store
+                .commit_reseal(&record, &new_head, &snap, comment_snapshot.as_ref(), now_ms)
+                .is_err()
+            {
                 return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BAD_REQUEST })];
             }
 
@@ -681,14 +826,15 @@ impl Board {
             self.acl = new_acl;
             self.state.rev = self.head.rev;
             self.state.epoch = self.head.epoch;
-            self.state.snap_seq = self.state.head_seq;
+            self.state.snap_seq = self.store.meta().snap_seq;
+            self.state.head_seq = self.store.meta().head_seq;
             self.state.log_bytes = 0;
 
             return self.finalize_record_update(keep, tag, record, now_ms);
         }
 
         // Case 3: same-epoch record update.
-        if snapshot.is_some() {
+        if snapshot.is_some() || comment_snapshot.is_some() {
             return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BAD_REQUEST })];
         }
         if self.store.commit_same_epoch_record(&record, &new_head, now_ms).is_err() {
@@ -712,14 +858,17 @@ impl Board {
     ) -> Vec<(Target, FromKeeper)> {
         let mut evicted: Vec<([u8; 32], u8)> = Vec::new();
         self.subscribers.retain(|node, sub| match sub.link {
-            None => {
-                if self.acl.node(node).is_some() {
-                    true
-                } else {
+            None => match self.acl.node(node) {
+                Some(n) if !n.expires_ms.is_some_and(|exp| now_ms >= exp) => true,
+                Some(_) => {
+                    evicted.push((*node, REASON_LINK_EXPIRED));
+                    false
+                }
+                None => {
                     evicted.push((*node, REASON_NOT_ALLOWED));
                     false
                 }
-            }
+            },
             Some(link_key) => match self.acl.link(&link_key) {
                 Some(l) if !l.expires_ms.is_some_and(|exp| now_ms >= exp) => true,
                 Some(_) => {
@@ -739,6 +888,9 @@ impl Board {
             FromKeeper::Ack { tag, seq: self.state.head_seq, state: self.state },
         )];
         for (node, why) in evicted {
+            if why == REASON_LINK_EXPIRED {
+                self.expired.insert(node);
+            }
             out.push((Target::Node(node), FromKeeper::Refused { keep, why }));
         }
         if self.has_listeners() {

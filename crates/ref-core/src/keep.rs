@@ -11,7 +11,7 @@ use crate::i18n::tr;
 use crate::{net, sync, Core, Effect, Store};
 use anyhow::{ensure, Context, Result};
 use ed25519_dalek::SigningKey;
-use ref_keep::entry::{self, Entry, Payload, KIND_SNAPSHOT, KIND_UPDATE};
+use ref_keep::entry::{self, Entry, Payload, KIND_COMMENT_SNAPSHOT, KIND_COMMENT_UPDATE, KIND_SNAPSHOT, KIND_UPDATE};
 use ref_keep::record::{self, Acl, Head, KeeperAddr, LinkEntry, NodeEntry, SignedKeep};
 use ref_keep::wire::{self, FromKeeper, ToKeeper};
 use ref_keep::{blob, keys};
@@ -130,6 +130,8 @@ pub struct State {
     problem: u8,
     /// A kept snapshot was handed over for import.
     imported: bool,
+    /// The comments-document version the keeper is known to have.
+    comments_kept: Vec<u8>,
 }
 
 /// Per board, not persisted.
@@ -164,6 +166,14 @@ struct Run {
     /// the whole board view), or on the next tick / disconnect. The newest entry is last.
     catch_up: Vec<Held>,
     catch_up_bytes: usize,
+    /// Highest comment entry seq imported while board entries of the same catch-up are still held.
+    comment_after: u64,
+    /// Highest processed entry seq waiting behind a held or evicted keeper comment before advancing `st.after`.
+    deferred_after: u64,
+    /// Lowest keeper comment seq evicted from `held_kept_comments` (pins `st.after` until reopened below it).
+    evicted_comment_seq: Option<u64>,
+    /// A comments `Append` in flight.
+    comments_in_flight: Option<u32>,
     /// The ID token sent in `Account` on this connection (spec 14.4); cleared when the connection goes.
     account: Option<String>,
 }
@@ -179,6 +189,7 @@ struct Held {
 
 enum Tag {
     Append { board: String, version: Vec<u8> },
+    AppendComments { board: String, version: Vec<u8> },
     Compact { board: String },
     Put { board: String, record: SignedKeep, key: (u32, [u8; 32]) },
     Off { board: String },
@@ -213,6 +224,8 @@ pub struct AllState {
     /// A keeper `Hello` came since start: before it, `level` is unknown and record 1 waits (it says whether
     /// `Account` must go first).
     hello_seen: bool,
+    /// The keeper's last `Hello` advertised `CAP_KEEP_COMMENTS` (it takes `PutV2` and comment entries).
+    comments_cap: bool,
     /// Boards whose record 1 waits for a sign-in, with the token the keeper refused (`None`: none was sent).
     sign_in_wait: BTreeMap<String, Option<String>>,
     /// A token the keeper answered `Account { ok: false }` to; it is not sent again.
@@ -285,19 +298,95 @@ fn run<'a>(core: &'a mut Core, board: &str) -> &'a mut Run {
     core.keep.run.entry(board.to_owned()).or_default()
 }
 
+/// Lowest keeper comment seq still waiting (held in memory or evicted on overflow): `st.after` must stay below it.
+fn min_pending_comment_seq(core: &Core, board: &str) -> Option<u64> {
+    let held = sync::held_comment_seq(core, board);
+    let evicted = core.keep.run.get(board).and_then(|r| r.evicted_comment_seq);
+    match (held, evicted) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn effective_after(core: &Core, board: &str, after: u64) -> u64 {
+    min_pending_comment_seq(core, board).map_or(after, |seq| after.min(seq.saturating_sub(1)))
+}
+
+/// Record that `seq` was processed and advance `st.after` only as far as no held/evicted keeper comment pins it.
+fn advance_after(core: &mut Core, board: &str, seq: u64) {
+    let next = {
+        let r = run(core, board);
+        r.deferred_after = r.deferred_after.max(seq);
+        r.deferred_after
+    };
+    let capped = effective_after(core, board, next);
+    let cur_capped = state(core, board).map(|st| effective_after(core, board, st.after));
+    if let (Some(st), Some(cur)) = (core.keep.boards.get_mut(board), cur_capped) {
+        st.after = cur.max(capped);
+    }
+}
+
 /// Write `keep/<board>.json`; the cursor part is the one saved with the board file (`durable`).
 fn save(core: &Core, board: &str) {
     let Some(st) = state(core, board) else { return };
-    let bytes = match core.keep.durable.borrow().get(board) {
-        Some(c) => {
+    // A comment entry held or evicted for missing history is fetched again after a restart.
+    let below = min_pending_comment_seq(core, board).map(|seq| seq.saturating_sub(1));
+    let bytes = match (core.keep.durable.borrow().get(board), below) {
+        (Some(c), _) => {
             let mut st = st.clone();
             (st.after, st.kept, st.imported) = (c.after, c.kept.clone(), c.imported);
+            st.after = below.map_or(st.after, |b| st.after.min(b));
             serde_json::to_vec(&st)
         }
-        None => serde_json::to_vec(st),
+        (None, Some(b)) if st.after > b => {
+            let mut st = st.clone();
+            st.after = b;
+            serde_json::to_vec(&st)
+        }
+        (None, _) => serde_json::to_vec(st),
     };
     if let Ok(bytes) = bytes {
         let _ = core.store.write(&format!("keep/{board}.json"), &bytes);
+    }
+}
+
+pub(crate) fn hint_keep(core: &Core, board: &str) -> Option<[u8; 16]> {
+    state(core, board).and_then(|s| s.keep)
+}
+
+/// Kept comment entries evicted from `held_kept_comments` still pin `st.after` below their lowest seq until reopen.
+pub(crate) fn evicted_comments(core: &mut Core, board: &str, seqs: impl IntoIterator<Item = u64>) {
+    let Some(min_seq) = seqs.into_iter().min() else { return };
+    let r = run(core, board);
+    r.evicted_comment_seq = Some(r.evicted_comment_seq.map_or(min_seq, |cur| cur.min(min_seq)));
+    let limit = min_seq.saturating_sub(1);
+    if let Some(st) = core.keep.boards.get_mut(board) {
+        st.after = st.after.min(limit);
+    }
+    save(core, board);
+}
+
+/// Rewind the keeper cursor after discarding unsent local comments, and reopen so kept comments are fetched again
+/// when this device still has active access to the board.
+pub(crate) fn rewind_comments(core: &mut Core, board: &str) -> Vec<Effect> {
+    let Some(st) = core.keep.boards.get_mut(board) else { return Vec::new() };
+    st.after = 0;
+    st.comments_kept.clear();
+    core.keep.durable.get_mut().remove(board);
+    if let Some(r) = core.keep.run.get_mut(board) {
+        r.comment_after = 0;
+        r.deferred_after = 0;
+        r.evicted_comment_seq = None;
+        r.comments_in_flight = None;
+    }
+    save(core, board);
+    let me = core.device.node_id();
+    let now = core.device.now_ms();
+    let active = access::record(core, board).is_some_and(|r| access::active_role_of(&r, &me, now).is_some());
+    if is_kept(core, board) && active {
+        open(core, board, None, None)
+    } else {
+        Vec::new()
     }
 }
 
@@ -324,6 +413,7 @@ pub(crate) fn forget(core: &mut Core, board: &str) {
     core.keep.sign_in_wait.remove(board);
     core.keep.tags.retain(|_, t| match t {
         Tag::Append { board: b, .. }
+        | Tag::AppendComments { board: b, .. }
         | Tag::Compact { board: b }
         | Tag::Put { board: b, .. }
         | Tag::Off { board: b } => b != board,
@@ -338,6 +428,37 @@ fn parse(rec: &SignedKeep) -> Option<(Head, Acl)> {
 
 fn trusted(core: &Core, board: &str) -> Option<(Head, Acl)> {
     parse(state(core, board)?.record.as_ref()?)
+}
+
+/// Parse a node id (hex or base32) into its 32-byte key.
+pub(crate) fn node_key(node: &str) -> Option<[u8; 32]> {
+    node_bytes(node.trim())
+}
+
+/// `(key, write, comment)` entries from the trusted keep record. When `links_only` is true (an authoritative
+/// access record is present), omit `acl.nodes` so lagging keep reseals cannot keep removed device keys writable.
+pub(crate) fn acl_entries(core: &Core, board: &str, links_only: bool) -> Vec<([u8; 32], bool, bool)> {
+    let Some((head, acl)) = trusted(core, board) else { return Vec::new() };
+    if head.off { return Vec::new(); }
+    let mut out = Vec::new();
+    if !links_only {
+        for n in &acl.nodes {
+            out.push((n.key, n.write, n.write || n.comment));
+        }
+    }
+    for l in &acl.links {
+        if !out.iter().any(|(k, _, _)| *k == l.key) {
+            out.push((l.key, l.write, l.write || l.comment));
+        }
+    }
+    out
+}
+
+/// The link key an un-admitted first-time link guest signs its board and comment changes with (spec §2.3).
+pub(crate) fn link_signer(core: &Core, board: &str) -> Option<std::sync::Arc<dyn crate::op_sign::OpSigner>> {
+    if my_role(core, board).is_some() { return None; }
+    let rev = access::record(core, board).map_or(0, |r| r.body.rev);
+    Some(std::sync::Arc::new(crate::op_sign::SigningKeySigner::new(grant_key(core, board)?, rev)))
 }
 
 fn out(effect: net::Out) -> Effect {
@@ -364,14 +485,14 @@ fn vv(bytes: &[u8]) -> loro::VersionVector {
     loro::VersionVector::decode(bytes).unwrap_or_else(|_| loro::VersionVector::new())
 }
 
-fn merged(a: &[u8], b: &[u8]) -> Vec<u8> {
+pub(crate) fn merged(a: &[u8], b: &[u8]) -> Vec<u8> {
     let mut v = vv(a);
     v.merge(&vv(b));
     v.encode()
 }
 
 /// Whether version `a` holds every operation of version `b`.
-fn includes(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn includes(a: &[u8], b: &[u8]) -> bool {
     vv(a).includes_vv(&vv(b))
 }
 
@@ -456,13 +577,30 @@ fn grant_key(core: &Core, board: &str) -> Option<SigningKey> {
     Some(keys::link_key(board, &id, &secret))
 }
 
+/// The auth secret of a link this device created (the URL secret, or the password-derived one).
 fn link_secret(core: &Core, board: &str, id: &str) -> Option<String> {
-    if let Some(map) = core.access.link_secrets.get(board) {
-        return map.get(id).cloned();
+    access::link_auth_secret(core, board, id)
+}
+
+/// `idHash` of a link in the keep record: a password link hashes its `secret_hash` in too, so setting, changing or
+/// clearing the password gives the link a new entry (and key) instead of carrying the old one over.
+fn link_hash(salt: &[u8; 32], link: &access::Link) -> [u8; 16] {
+    if link.has_password {
+        keys::link_id_hash_with_secret(salt, &link.id, &link.secret_hash)
+    } else {
+        keys::link_id_hash(salt, &link.id)
     }
-    core.store.read(&format!("access/{board}.links.json"))
-        .and_then(|b| serde_json::from_slice::<BTreeMap<String, String>>(&b).ok())?
-        .remove(id)
+}
+
+/// `(write, comment)` a role gives in the keep record (`comment` only for comments-only roles).
+fn rights(role: Role) -> (bool, bool) {
+    let write = role.edits_board();
+    (write, !write && role.comments())
+}
+
+/// Whether `next` keeps every right `prev` gave (a board writer may comment too).
+fn keeps_rights(prev: (bool, bool), next: (bool, bool)) -> bool {
+    (next.0 || !prev.0) && (next.0 || next.1 || !prev.1)
 }
 
 fn link_keepable(link: &access::Link) -> bool {
@@ -479,11 +617,11 @@ fn stale(core: &Core, board: &str, head: &Head, acl: &Acl) -> bool {
     if head.access_rev > rec.body.rev { return false; }
     let bad_node = acl.nodes.iter().any(|n| match key_role(&rec, &n.key) {
         None => true,
-        Some(role) => n.write && role == Role::Viewer,
+        Some(role) => !keeps_rights((n.write, n.comment), rights(role)),
     });
     let bad_link = acl.links.iter().any(|e| {
         !rec.body.links.iter().any(|l| {
-            link_keepable(l) && keys::link_id_hash(&head.salt, &l.id) == e.id_hash && (!e.write || l.role == Role::Editor)
+            link_keepable(l) && link_hash(&head.salt, l) == e.id_hash && keeps_rights((e.write, e.comment), rights(l.role))
         })
     });
     bad_node || bad_link
@@ -583,14 +721,14 @@ pub fn link_role(core: &Core, board: &str) -> Option<Role> {
     if my_role(core, board).is_some() { return None; }
     let key = grant_key(core, board)?.verifying_key().to_bytes();
     let (_, acl) = trusted(core, board)?;
-    acl.link(&key).map(|l| if l.write { Role::Editor } else { Role::Viewer })
+    acl.link(&key).map(|l| if l.write { Role::Editor } else if l.comment { Role::Commenter } else { Role::Viewer })
 }
 
 /// Whether this device may edit: its role in the access record, or, with no role there, an edit link.
 pub fn writer(core: &Core, board: &str) -> bool {
     match my_role(core, board) {
-        Some(role) => role != Role::Viewer,
-        None => link_role(core, board) == Some(Role::Editor),
+        Some(role) => role.edits_board(),
+        None => link_role(core, board).is_some_and(Role::edits_board),
     }
 }
 
@@ -601,12 +739,27 @@ pub fn may_write(core: &Core, board: &str, author: &[u8; 32]) -> bool {
     if !in_keep { return false; }
     let Some(rec) = access::record(core, board) else { return true };
     if let Some(role) = key_role(&rec, author) {
-        return role != Role::Viewer;
+        return role.edits_board();
     }
     let Some(entry) = acl.link(author) else { return false };
     rec.body.links.iter().any(|l| {
-        keys::link_id_hash(&head.salt, &l.id) == entry.id_hash && l.role == Role::Editor && link_keepable(l)
+        link_hash(&head.salt, l) == entry.id_hash && l.role.edits_board() && link_keepable(l)
     })
+}
+
+/// Whether a comment entry signed by `author` may be imported (rule 2 with the comment right).
+pub fn may_comment(core: &Core, board: &str, author: &[u8; 32]) -> bool {
+    let Some((head, acl)) = trusted(core, board) else { return false };
+    let scope = |w: bool, c: bool| w || c;
+    let in_keep = acl.node(author).map(|n| scope(n.write, n.comment))
+        .or_else(|| acl.link(author).map(|l| scope(l.write, l.comment))).unwrap_or(false);
+    if !in_keep { return false; }
+    let Some(rec) = access::record(core, board) else { return true };
+    if let Some(role) = key_role(&rec, author) {
+        return role.comments();
+    }
+    let Some(entry) = acl.link(author) else { return false };
+    rec.body.links.iter().any(|l| link_hash(&head.salt, l) == entry.id_hash && l.role.comments() && link_keepable(l))
 }
 
 /// Whether the keeper has everything this device has.
@@ -694,8 +847,8 @@ pub(crate) fn access_pending(core: &Core, board: &str) -> bool {
 }
 
 /// Whether the trusted keep record lists the guest link `id`.
-pub(crate) fn link_kept(core: &Core, board: &str, id: &str) -> bool {
-    trusted(core, board).is_some_and(|(head, acl)| acl.link_by_id_hash(&keys::link_id_hash(&head.salt, id)).is_some())
+pub(crate) fn link_kept(core: &Core, board: &str, link: &access::Link) -> bool {
+    trusted(core, board).is_some_and(|(head, acl)| acl.link_by_id_hash(&link_hash(&head.salt, link)).is_some())
 }
 
 /// A link guest whose link (opened with its `k=`) the keeper refused: the link expired or was revoked.
@@ -740,7 +893,7 @@ pub fn turn_on(core: &mut Core, board: &str) -> Result<Vec<Effect>> {
     let bck = keys::random32();
     let now = core.device.now_ms();
     let acl = Acl {
-        nodes: node_entries(&rec, &keep, 1, &bck),
+        nodes: node_entries(&rec, &keep, 1, &bck, core.device.now_ms()),
         links: link_entries(core, board, &rec, &salt, None, &keep, 1, &bck, now),
         prev_keys: keys::prev_keys_seal(&bck, &keep, 1, &[]),
         seal_vv: keys::seal_vv(&bck, &keep, 1, &version),
@@ -833,9 +986,11 @@ fn open_keep(core: &mut Core, board: &str, keep: [u8; 16], probing: bool) -> Vec
         (None, Some(key), Some(me), Some(keeper)) => wire::encode(&wire::link_proof(&key, &keep, &me, &keeper)).ok(),
         _ => None,
     };
+    let cur_after = state(core, board).map_or(0, |s| s.after);
+    let after = effective_after(core, board, cur_after);
     let st = core.keep.boards.entry(board.into()).or_default();
     st.keep = Some(keep);
-    let after = st.after;
+    st.after = after;
     if !probing {
         save(core, board);
     }
@@ -843,6 +998,10 @@ fn open_keep(core: &mut Core, board: &str, keep: [u8; 16], probing: bool) -> Vec
     r.opened = true;
     r.probing = probing;
     r.proved = proof.is_some();
+    if !probing && r.evicted_comment_seq.is_some() {
+        r.deferred_after = after;
+        r.evicted_comment_seq = None;
+    }
     vec![out(net::Out::KeepOpen { board: board.into(), keep, proof, after })]
 }
 
@@ -907,6 +1066,12 @@ pub fn flush(core: &mut Core) -> Vec<Effect> {
     append(core, &board, now, Flush::Force)
 }
 
+/// Right after a local comment write: send it to the keeper (comments never wait for a live peer).
+pub fn send_comments_now(core: &mut Core) -> Vec<Effect> {
+    let Some(board) = core.board_id.clone() else { return Vec::new() };
+    append_comments(core, &board)
+}
+
 /// Right after a local edit (the shells' send-now path, 50 ms gap): with no live peer the edit goes to the keeper
 /// at once instead of on a later tick; with a live peer only the `KEEP_FLUSH_LIVE` wait starts here.
 pub fn send_now(core: &mut Core) -> Vec<Effect> {
@@ -945,6 +1110,7 @@ pub fn tick(core: &mut Core) -> Vec<Effect> {
         }
         effects.extend(account_kept(core, &board));
         effects.extend(append(core, &board, now, Flush::Tick));
+        effects.extend(append_comments(core, &board));
         effects.extend(compact(core, &board, now));
         effects.extend(blob_list(core, &board, now));
         effects.extend(reconcile_inner(core, &board));
@@ -999,6 +1165,7 @@ pub fn on_net(core: &mut Core, incoming: net::In) -> Outcome {
                 r.up = false;
                 r.state = None;
                 r.in_flight = None;
+                r.comments_in_flight = None;
                 r.put = None;
                 r.listed_known = false;
                 r.account = None;
@@ -1033,14 +1200,18 @@ fn keeper_node(core: &Core, board: &str) -> Option<[u8; 32]> {
     trusted(core, board).map(|(h, _)| h.keeper.node).or_else(|| keeper_addr(core).map(|k| k.node))
 }
 
-fn node_entries(rec: &SignedAccess, keep: &[u8; 16], epoch: u32, bck: &[u8; 32]) -> Vec<NodeEntry> {
+fn node_entries(rec: &SignedAccess, keep: &[u8; 16], epoch: u32, bck: &[u8; 32], now: u64) -> Vec<NodeEntry> {
     let mut seen = BTreeSet::new();
-    let devices = rec.body.members.iter().flat_map(|m| m.nodes.iter().map(move |n| (n, m.role)))
-        .chain(rec.body.guests.iter().map(|g| (&g.node, g.role)));
-    devices.filter_map(|(node, role)| {
+    let devices = rec.body.members.iter().flat_map(|m| m.nodes.iter().map(move |n| (n, m.role, m.expires_ms)))
+        .chain(rec.body.guests.iter().map(|g| (&g.node, g.role, g.expires_ms)));
+    devices.filter_map(|(node, role, expires_ms)| {
+        // A person whose access ran out has no place in the record any more (a re-seal follows, rule 9).
+        if role != Role::Owner && expires_ms.is_some_and(|e| e <= now) { return None; }
         let key = node_bytes(node)?;
         if !seen.insert(key) { return None; }
-        Some(NodeEntry { key, write: role != Role::Viewer, wrap: keys::seal(&key, keep, epoch, bck).ok()? })
+        let (write, comment) = rights(role);
+        Some(NodeEntry { key, write, comment, expires_ms: expires_ms.filter(|_| role != Role::Owner),
+            wrap: keys::seal(&key, keep, epoch, bck).ok()? })
     }).collect()
 }
 
@@ -1050,16 +1221,19 @@ fn link_entries(core: &Core, board: &str, rec: &SignedAccess, salt: &[u8; 32], p
     epoch: u32, bck: &[u8; 32], now: u64) -> Vec<LinkEntry> {
     let mut list = Vec::new();
     for link in rec.body.links.iter().filter(|l| link_usable(l, now)) {
-        let id_hash = keys::link_id_hash(salt, &link.id);
-        let key = match prev.and_then(|a| a.link_by_id_hash(&id_hash)) {
-            Some(entry) => entry.key,
-            None => match link_secret(core, board, &link.id) {
-                Some(secret) => keys::link_key(board, &link.id, &secret).verifying_key().to_bytes(),
-                None => continue,
-            },
+        let id_hash = link_hash(salt, link);
+        // The secret here (whose hash the record signs) wins over a carried-over entry: after a password change the
+        // old key must not stay.
+        let local = link_secret(core, board, &link.id)
+            .filter(|secret| !link.has_password || access::sha256_hex(secret) == link.secret_hash);
+        let key = match (local, prev.and_then(|a| a.link_by_id_hash(&id_hash))) {
+            (Some(secret), _) => keys::link_key(board, &link.id, &secret).verifying_key().to_bytes(),
+            (None, Some(entry)) => entry.key,
+            (None, None) => continue,
         };
         let Ok(wrap) = keys::seal(&key, keep, epoch, bck) else { continue };
-        list.push(LinkEntry { key, id_hash, write: link.role == Role::Editor, expires_ms: link.expires_ms, wrap });
+        let (write, comment) = rights(link.role);
+        list.push(LinkEntry { key, id_hash, write, comment, expires_ms: link.expires_ms, wrap });
     }
     list
 }
@@ -1350,7 +1524,8 @@ fn reconcile_inner(core: &mut Core, board: &str) -> Vec<Effect> {
     let Some(st) = state(core, board) else { return Vec::new() };
     if head.off || st.turning_on || st.turning_off.is_some() { return Vec::new(); }
     let now = core.device.now_ms();
-    let expired = acl.links.iter().any(|l| l.expires_ms.is_some_and(|e| e <= now));
+    let expired = acl.links.iter().any(|l| l.expires_ms.is_some_and(|e| e <= now))
+        || acl.nodes.iter().any(|n| n.expires_ms.is_some_and(|e| e <= now));
     if head.access_rev >= rec.body.rev && !expired && !stale(core, board, &head, &acl) {
         if st.reseal {
             if let Some(s) = core.keep.boards.get_mut(board) { s.reseal = false; }
@@ -1360,10 +1535,10 @@ fn reconcile_inner(core: &mut Core, board: &str) -> Vec<Effect> {
     }
     // Who may read and write after this step; a key that loses a right means a re-seal.
     let probe = [0u8; 32];
-    let nodes = node_entries(&rec, &head.keep_id, head.epoch, &probe);
+    let nodes = node_entries(&rec, &head.keep_id, head.epoch, &probe, now);
     let links = link_entries(core, board, &rec, &head.salt, Some(&acl), &head.keep_id, head.epoch, &probe, now);
-    let lost = acl.nodes.iter().any(|n| !nodes.iter().any(|m| m.key == n.key && (m.write || !n.write)))
-        || acl.links.iter().any(|n| !links.iter().any(|m| m.key == n.key && (m.write || !n.write)));
+    let lost = acl.nodes.iter().any(|n| !nodes.iter().any(|m| m.key == n.key && keeps_rights((n.write, n.comment), (m.write, m.comment))))
+        || acl.links.iter().any(|n| !links.iter().any(|m| m.key == n.key && keeps_rights((n.write, n.comment), (m.write, m.comment))));
     if lost && !st.reseal {
         if let Some(s) = core.keep.boards.get_mut(board) { s.reseal = true; }
         save(core, board);
@@ -1371,7 +1546,9 @@ fn reconcile_inner(core: &mut Core, board: &str) -> Vec<Effect> {
     let st = state(core, board).cloned().unwrap_or_default();
     let r = core.keep.run.get(board);
     if !allowed(core, board) || !r.is_some_and(|r| r.up) || r.is_some_and(|r| r.put.is_some()) { return Vec::new(); }
-    let caught_up = r.and_then(|r| r.state.as_ref()).is_some_and(|s| st.after >= s.head_seq);
+    let after = effective_after(core, board, st.after);
+    let caught_up = min_pending_comment_seq(core, board).is_none()
+        && r.and_then(|r| r.state.as_ref()).is_some_and(|s| after >= s.head_seq);
     if lost && !caught_up { return Vec::new(); }
     let epoch = if lost { head.epoch + 1 } else { head.epoch };
     let bck = if lost { keys::random32() } else {
@@ -1382,13 +1559,19 @@ fn reconcile_inner(core: &mut Core, board: &str) -> Vec<Effect> {
         let old: Option<Vec<[u8; 32]>> = (1..=head.epoch).map(|e| st.keys.get(&e).copied()).collect();
         let Some(old) = old else { return Vec::new() };
         let Some((version, Ok(doc))) = with_doc(core, board, |d| (d.version(), d.snapshot())) else { return Vec::new() };
-        let Some(snap) = seal(core, board, keep, KIND_SNAPSHOT, epoch, st.after, bck, doc) else { return Vec::new() };
+        let Some(snap) = seal(core, board, keep, KIND_SNAPSHOT, epoch, after, bck, doc) else { return Vec::new() };
         (keys::prev_keys_seal(&bck, &keep, epoch, &old), keys::seal_vv(&bck, &keep, epoch, &version), Some(snap))
     } else {
         (acl.prev_keys.clone(), acl.seal_vv.clone(), None)
     };
+    // The comments document goes under the new epoch too (`PutV2`), so the one who lost the right cannot read it.
+    let comment_snapshot = if lost && core.keep.comments_cap {
+        comments_snapshot(core, board).and_then(|doc| seal(core, board, keep, KIND_COMMENT_SNAPSHOT, epoch, after, bck, doc))
+    } else {
+        None
+    };
     let next = Acl {
-        nodes: node_entries(&rec, &keep, epoch, &bck),
+        nodes: node_entries(&rec, &keep, epoch, &bck, now),
         links: link_entries(core, board, &rec, &head.salt, Some(&acl), &keep, epoch, &bck, now),
         prev_keys,
         seal_vv,
@@ -1406,7 +1589,21 @@ fn reconcile_inner(core: &mut Core, board: &str) -> Vec<Effect> {
     };
     let tag = new_tag(core, Tag::Put { board: board.into(), record: signed.clone(), key: (epoch, bck) });
     run(core, board).put = Some((tag, now));
-    send(board, &ToKeeper::Put { keep, tag, record: signed, snapshot })
+    if core.keep.comments_cap {
+        send(board, &ToKeeper::PutV2 { keep, tag, record: signed, snapshot, comment_snapshot })
+    } else {
+        send(board, &ToKeeper::Put { keep, tag, record: signed, snapshot })
+    }
+}
+
+/// Snapshot of the board's comments document (the open one, or `comments.loro`), when it holds anything.
+fn comments_snapshot(core: &Core, board: &str) -> Option<Vec<u8>> {
+    if core.board_id.as_deref() == Some(board) {
+        return core.comments.as_ref().filter(|c| !c.is_empty()).and_then(|c| c.snapshot().ok());
+    }
+    let bytes = core.store.read(&format!("boards/{board}/comments.loro"))?;
+    let doc = crate::comments_doc::CommentsDoc::from_snapshot(&bytes, Some(board), None).ok()?;
+    (!doc.is_empty()).then_some(bytes)
 }
 
 // ---------- entries ----------
@@ -1483,6 +1680,39 @@ fn append(core: &mut Core, board: &str, now: u64, mode: Flush) -> Vec<Effect> {
     send(board, &ToKeeper::Append { keep: head.keep_id, tag, entry })
 }
 
+/// Send comment changes the keeper does not have yet (`KIND_COMMENT_UPDATE`), one `Append` in flight.
+fn append_comments(core: &mut Core, board: &str) -> Vec<Effect> {
+    if !core.keep.comments_cap || core.board_id.as_deref() != Some(board) || !allowed(core, board) { return Vec::new(); }
+    let Some(comments) = core.comments.as_ref().filter(|c| !c.is_empty()) else { return Vec::new() };
+    let version = comments.version();
+    let Some(st) = state(core, board) else { return Vec::new() };
+    if st.problem != 0 || includes(&st.comments_kept, &version) { return Vec::new(); }
+    if core.keep.run.get(board).is_some_and(|r| r.comments_in_flight.is_some()) { return Vec::new(); }
+    let Ok(bytes) = comments.updates_since(&st.comments_kept) else { return Vec::new() };
+    if bytes.len() > ref_keep::MAX_ENTRY_BYTES { return Vec::new(); }
+    let Some((head, key)) = comment_upload_key(core, board) else { return Vec::new() };
+    let Some(entry) = seal(core, board, head.keep_id, KIND_COMMENT_UPDATE, head.epoch, 0, key, bytes) else {
+        return Vec::new();
+    };
+    let tag = new_tag(core, Tag::AppendComments { board: board.into(), version });
+    run(core, board).comments_in_flight = Some(tag);
+    send(board, &ToKeeper::Append { keep: head.keep_id, tag, entry })
+}
+
+/// [`upload_key`] for comment entries: any role with the comment right (or a comment/edit link).
+fn comment_upload_key(core: &Core, board: &str) -> Option<(Head, [u8; 32])> {
+    let may = match my_role(core, board) {
+        Some(role) => role.comments(),
+        None => link_role(core, board).is_some_and(Role::comments),
+    };
+    if !allowed(core, board) || !may { return None; }
+    let st = state(core, board)?;
+    let (head, acl) = trusted(core, board)?;
+    if head.off || st.turning_on || st.turning_off.is_some() || stale(core, board, &head, &acl) { return None; }
+    let key = *st.keys.get(&head.epoch)?;
+    Some((head, key))
+}
+
 fn compact(core: &mut Core, board: &str, now: u64) -> Vec<Effect> {
     let Some(r) = core.keep.run.get_mut(board) else { return Vec::new() };
     let Some((due, snap)) = r.compact else { return Vec::new() };
@@ -1493,8 +1723,10 @@ fn compact(core: &mut Core, board: &str, now: u64) -> Vec<Effect> {
     if core.board_id.as_deref() != Some(board) { return Vec::new(); }
     let Some((head, key)) = upload_key(core, board) else { return Vec::new() };
     let Some(Ok(doc)) = core.board.as_ref().map(|b| b.snapshot()) else { return Vec::new() };
-    if doc.len() > ref_keep::MAX_SNAPSHOT_BYTES { return Vec::new(); }
-    let covers = state(core, board).map_or(0, |s| s.after);
+    if doc.len() > ref_keep::MAX_SNAPSHOT_BYTES || min_pending_comment_seq(core, board).is_some() {
+        return Vec::new();
+    }
+    let covers = state(core, board).map_or(0, |s| effective_after(core, board, s.after));
     let Some(entry) = seal(core, board, head.keep_id, KIND_SNAPSHOT, head.epoch, covers, key, doc) else {
         return Vec::new();
     };
@@ -1521,7 +1753,9 @@ fn check_entry(core: &mut Core, board: &str, keep: [u8; 16], seq: u64, entry: En
         r.dropped += 1;
         return false;
     }
-    if entry::verify_entry(&keep, &entry).is_err() || !may_write(core, board, &entry.author) {
+    let comments = matches!(entry.kind, KIND_COMMENT_UPDATE | KIND_COMMENT_SNAPSHOT);
+    let may = if comments { may_comment(core, board, &entry.author) } else { may_write(core, board, &entry.author) };
+    if entry::verify_entry(&keep, &entry).is_err() || !may {
         run(core, board).dropped += 1;
         return false;
     }
@@ -1542,6 +1776,36 @@ fn check_entry(core: &mut Core, board: &str, keep: [u8; 16], seq: u64, entry: En
     let snapshot = entry.kind == KIND_SNAPSHOT;
     // More of the same catch-up follows: hold it back until its last entry (or the next tick).
     let more = run(core, board).state.as_ref().is_some_and(|s| s.head_seq > seq);
+    if comments {
+        // Comment entries go straight into `comments.loro` (saved at once), each checked per signed change.
+        // One that builds on history not here yet is held, not dropped: `st.after` stays below it until it goes in.
+        let (imported, fx) = sync::import_comments_or_hold(core, board, &hex(&entry.author), &payload.doc, Some(seq));
+        res.effects.extend(fx);
+        if imported == sync::Imported::Refused {
+            run(core, board).dropped += 1;
+        }
+        let catch_up_empty = {
+            let r = run(core, board);
+            if let Some(s) = r.state.as_mut() { s.head_seq = s.head_seq.max(seq); }
+            if r.catch_up.is_empty() {
+                true
+            } else {
+                r.comment_after = r.comment_after.max(seq);
+                false
+            }
+        };
+        if catch_up_empty {
+            advance_after(core, board, seq);
+            save(core, board);
+        }
+        if !more {
+            res.accepted.extend(take_catch_up(core, board));
+        }
+        if state(core, board).is_some_and(|s| s.reseal) {
+            res.effects.extend(reconcile_inner(core, board));
+        }
+        return true;
+    }
     let end = doc::end_version(&payload.doc).ok();
     let r = run(core, board);
     if let Some(s) = r.state.as_mut() {
@@ -1574,26 +1838,55 @@ fn take_catch_up(core: &mut Core, board: &str) -> Option<Accepted> {
     let r = core.keep.run.get_mut(board)?;
     r.catch_up_bytes = 0;
     let held = std::mem::take(&mut r.catch_up);
+    let comment_after = std::mem::take(&mut r.comment_after);
     if held.is_empty() { return None; }
-    let st = core.keep.boards.get_mut(board)?;
-    // The cursor moves in memory now; on disk only once the board file holds these entries (`doc_saved`).
-    core.keep.durable.get_mut().entry(board.to_owned())
-        .or_insert_with(|| Cursor { after: st.after, kept: st.kept.clone(), imported: st.imported });
+    if comment_after > 0 {
+        advance_after(core, board, comment_after);
+    }
+    let mut max_seq = 0u64;
     let mut docs = Vec::with_capacity(held.len());
     let mut last = None;
-    for h in held {
-        st.after = st.after.max(h.seq);
-        if let Some(end) = &h.end {
-            st.kept = merged(&st.kept, end);
+    {
+        let st = core.keep.boards.get_mut(board)?;
+        // The cursor moves in memory now; on disk only once the board file holds these entries (`doc_saved`).
+        core.keep.durable.get_mut().entry(board.to_owned())
+            .or_insert_with(|| Cursor { after: st.after, kept: st.kept.clone(), imported: st.imported });
+        for h in held {
+            max_seq = max_seq.max(h.seq);
+            if let Some(end) = &h.end {
+                st.kept = merged(&st.kept, end);
+            }
+            st.imported |= h.snapshot;
+            if let Some(prev) = last.replace(h.entry) {
+                docs.push(prev.doc);
+            }
         }
-        st.imported |= h.snapshot;
-        if let Some(prev) = last.replace(h.entry) {
-            docs.push(prev.doc);
-        }
+    }
+    if max_seq > 0 {
+        advance_after(core, board, max_seq);
     }
     let mut last: Accepted = last?;
     last.earlier = docs;
     Some(last)
+}
+
+/// The comments-document version the keeper acknowledged for `board` (empty when none).
+pub(crate) fn comments_kept(core: &Core, board: &str) -> Vec<u8> {
+    state(core, board).map(|s| s.comments_kept.clone()).unwrap_or_default()
+}
+
+/// Held comment entries of `board` went in: advance `st.after` past them, save, and resume any waiting re-seal.
+pub(crate) fn held_comments_released(core: &mut Core, board: &str) -> Vec<Effect> {
+    let deferred = core.keep.run.get(board).map_or(0, |r| r.deferred_after);
+    if deferred > 0 {
+        advance_after(core, board, deferred);
+    }
+    save(core, board);
+    if state(core, board).is_some_and(|s| s.reseal) {
+        reconcile_inner(core, board)
+    } else {
+        Vec::new()
+    }
 }
 
 /// Catch-up entries still held back (the last one did not come: disconnect, or a slow catch-up): import them now.
@@ -1711,6 +2004,7 @@ fn keeper_up(core: &mut Core, board: &str) -> Vec<Effect> {
             effects.extend(resend_off(core, board, now));
         } else {
             effects.extend(append(core, board, now, Flush::Force));
+            effects.extend(append_comments(core, board));
         }
     }
     effects.extend(reconcile_inner(core, board));
@@ -1830,8 +2124,9 @@ fn from_keeper(core: &mut Core, board: &str, msg: FromKeeper, res: &mut Outcome)
                 res.effects.extend(blob_list(core, board, core.device.now_ms()));
             }
         }
-        FromKeeper::Hello { limits, .. } => {
+        FromKeeper::Hello { limits, caps, .. } => {
             core.keep.level = limits.account;
+            core.keep.comments_cap = caps.contains(&ref_keep::cap_keep_comments());
             core.keep.hello_seen = true;
             // Record 1 that waited for the first Hello goes now.
             let put_waits = core.keep.run.get(board).is_some_and(|r| r.up && r.put.is_none());
@@ -1863,11 +2158,30 @@ fn on_ack(core: &mut Core, tag: u32, seq: u64, state: wire::State) -> Vec<Effect
     let Some(tag) = core.keep.tags.remove(&tag) else { return Vec::new() };
     let now = core.device.now_ms();
     match tag {
+        Tag::AppendComments { board, version } => {
+            let contiguous = {
+                let Some(st) = core.keep.boards.get_mut(&board) else { return Vec::new() };
+                st.comments_kept = merged(&st.comments_kept, &version);
+                // Only the cursor of an unbroken run moves: an entry of someone else between them is fetched on open.
+                st.after + 1 >= seq
+            };
+            if contiguous {
+                advance_after(core, &board, seq);
+            }
+            save(core, &board);
+            let r = run(core, &board);
+            r.up = true;
+            if r.comments_in_flight == Some(raw) { r.comments_in_flight = None; }
+            append_comments(core, &board)
+        }
         Tag::Append { board, version } => {
-            let Some(st) = core.keep.boards.get_mut(&board) else { return Vec::new() };
-            st.kept = merged(&st.kept, &version);
-            st.after = st.after.max(seq);
-            let after = st.after;
+            {
+                let Some(st) = core.keep.boards.get_mut(&board) else { return Vec::new() };
+                st.kept = merged(&st.kept, &version);
+            }
+            advance_after(core, &board, seq);
+            let after = self::state(core, &board).map_or(0, |s| s.after);
+            let pending_comments = min_pending_comment_seq(core, &board).is_some();
             save(core, &board);
             let r = run(core, &board);
             r.up = true;
@@ -1877,7 +2191,7 @@ fn on_ack(core: &mut Core, tag: u32, seq: u64, state: wire::State) -> Vec<Effect
             }
             let over = state.log_bytes > KEEP_COMPACT_BYTES
                 || state.head_seq.saturating_sub(state.snap_seq) > KEEP_COMPACT_ENTRIES;
-            if over && after >= state.head_seq && r.compact.is_none() {
+            if over && after >= state.head_seq && r.compact.is_none() && !pending_comments {
                 r.compact = Some((now + jitter(), state.snap_seq));
             }
             r.state = Some(state);
@@ -1896,11 +2210,14 @@ fn on_ack(core: &mut Core, tag: u32, seq: u64, state: wire::State) -> Vec<Effect
             r.up = true;
             r.put = None;
             r.state = Some(state);
-            let Some(st) = core.keep.boards.get_mut(&board) else { return Vec::new() };
-            let first = std::mem::take(&mut st.turning_on);
-            st.keys.insert(key.0, key.1);
-            st.reseal = false;
-            st.after = st.after.max(snap_seq);
+            let first = {
+                let Some(st) = core.keep.boards.get_mut(&board) else { return Vec::new() };
+                let first = std::mem::take(&mut st.turning_on);
+                st.keys.insert(key.0, key.1);
+                st.reseal = false;
+                first
+            };
+            advance_after(core, &board, snap_seq);
             save(core, &board);
             if first {
                 core.keep.sign_in_wait.remove(&board);
@@ -1931,6 +2248,13 @@ fn on_ack(core: &mut Core, tag: u32, seq: u64, state: wire::State) -> Vec<Effect
 fn on_nack(core: &mut Core, tag: u32, why: u8) -> Vec<Effect> {
     let Some(tag) = core.keep.tags.remove(&tag) else { return Vec::new() };
     match tag {
+        Tag::AppendComments { board, .. } => {
+            run(core, &board).comments_in_flight = None;
+            if !matches!(why, wire::REASON_STALE_EPOCH | wire::REASON_BUSY | wire::REASON_RATE_LIMITED) {
+                set_problem(core, &board, why);
+            }
+            Vec::new()
+        }
         Tag::Append { board, .. } => {
             run(core, &board).in_flight = None;
             // A stale epoch is answered by the new record: the next Append goes out under it.
@@ -2285,7 +2609,7 @@ pub(crate) mod tests {
         let (salt, bck) = (keys::keep_salt(board), keys::random32());
         let keep = keys::keep_id(&salt, &f);
         let acl = Acl {
-            nodes: nodes.iter().map(|k| NodeEntry { key: *k, write: true, wrap: keys::seal(k, &keep, 1, &bck).unwrap() }).collect(),
+            nodes: nodes.iter().map(|k| NodeEntry { key: *k, write: true, comment: false, expires_ms: None, wrap: keys::seal(k, &keep, 1, &bck).unwrap() }).collect(),
             links: vec![], prev_keys: keys::prev_keys_seal(&bck, &keep, 1, &[]), seal_vv: keys::seal_vv(&bck, &keep, 1, &[]),
         };
         let head = Head {
@@ -2550,10 +2874,14 @@ pub(crate) mod tests {
         assert_eq!(stored(&o.store), 1, "the board file does not hold 2..=3 yet");
         let store = o.store.clone();
         drop(o);
-        // Restart: entry 5 came over a live peer first, so the catch-up's last entry imports nothing new.
+        // Restart: entry 5 came over a live peer first, so the catch-up's last entry imports nothing new. It builds
+        // on 2..=4, which are not here yet: it is held (no error), and goes in once the catch-up brings them.
         let mut o = restart(&store);
-        o.core.board.as_mut().unwrap().import(&docs[3]).unwrap();
+        let fx = sync::apply_update(&mut o.core, B, &id(10), &docs[3]).unwrap();
+        assert!(fx.is_empty(), "{fx:?}");
+        assert_eq!(o.core.sync.held_docs[B].len(), 1);
         catch_up(&mut o, 2..=5);
+        assert!(!o.core.sync.held_docs.contains_key(B));
         assert_eq!(stored(&store), 5);
         drop(o);
         let o = restart(&store);
@@ -3207,15 +3535,15 @@ pub(crate) mod tests {
             members: vec![
                 access::Member {
                     email: "owner@example.com".into(), name: "Owner".into(), role: Role::Owner,
-                    nodes: vec![o10.id()], picture: String::new(),
+                    nodes: vec![o10.id()], picture: String::new(), expires_ms: None, sub: String::new(),
                 },
                 access::Member {
                     email: "mgr@example.com".into(), name: "Manager".into(), role: Role::Manager,
-                    nodes: (21u8..30).map(id).collect(), picture: String::new(),
+                    nodes: (21u8..30).map(id).collect(), picture: String::new(), expires_ms: None, sub: String::new(),
                 },
                 access::Member {
                     email: "viewer@example.com".into(), name: "Viewer".into(), role: Role::Viewer,
-                    nodes: vec![id(30)], picture: String::new(),
+                    nodes: vec![id(30)], picture: String::new(), expires_ms: None, sub: String::new(),
                 },
             ],
             ..Default::default()
@@ -3333,8 +3661,8 @@ pub(crate) mod tests {
             let bck = keys::random32();
             let acl = Acl {
                 nodes: vec![
-                    NodeEntry { key: pk(8), write: true, wrap: keys::seal(&pk(8), &keep, 1, &bck).unwrap() },
-                    NodeEntry { key: pk(11), write: true, wrap: keys::seal(&pk(11), &keep, 1, &bck).unwrap() },
+                    NodeEntry { key: pk(8), write: true, comment: false, expires_ms: None, wrap: keys::seal(&pk(8), &keep, 1, &bck).unwrap() },
+                    NodeEntry { key: pk(11), write: true, comment: false, expires_ms: None, wrap: keys::seal(&pk(11), &keep, 1, &bck).unwrap() },
                 ],
                 links: vec![],
                 prev_keys: keys::prev_keys_seal(&bck, &keep, 1, &[]),
@@ -3431,6 +3759,292 @@ pub(crate) mod tests {
         assert_eq!((head(&rec4).epoch, snap.unwrap().covers), (3, 7));
     }
 
+    /// `PutV2` frames: (tag, record, board snapshot, comments snapshot).
+    fn put_v2s(fx: &[Effect]) -> Vec<(u32, SignedKeep, Option<Entry>, Option<Entry>)> {
+        sent(fx).into_iter().filter_map(|m| match m {
+            ToKeeper::PutV2 { tag, record, snapshot, comment_snapshot, .. } => Some((tag, record, snapshot, comment_snapshot)),
+            _ => None,
+        }).collect()
+    }
+
+    /// Keeping on with a keeper that takes comments, opened and caught up, and one board comment.
+    fn kept_with_comments(o: &mut Node) -> SignedKeep {
+        let (rec, _) = keep_on(o);
+        o.frame(FromKeeper::Hello { v: 1, caps: vec![ref_keep::cap_keep_comments()], limits: wire::Limits::default() });
+        o.frame(FromKeeper::Opened { keep: head(&rec).keep_id, record: rec.clone(), state: kstate(1, 1) });
+        let fx = o.core.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Comments, "comments:text:@board".into(), crate::ui::Value::Text("Note".into())),
+            &Default::default(),
+        );
+        let (tag, entry) = appends(&fx).remove(0);
+        assert_eq!(entry.kind, KIND_COMMENT_UPDATE, "a comment goes to the keeper at once");
+        o.frame(FromKeeper::Ack { tag, seq: 2, state: kstate(2, 1) });
+        rec
+    }
+
+    #[test]
+    fn a_password_on_a_kept_link_rotates_its_entry_and_reseals_the_board_and_comments() {
+        let mut o = owner_with(&[("Ana Nguyen", 10, Role::Editor)]);
+        let link = new_link(&mut o, Role::Editor, false);
+        let rec = kept_with_comments(&mut o);
+        let old_key = keys::link_key(B, &link.0, &link.1).verifying_key().to_bytes();
+        assert!(acl(&rec).link(&old_key).is_some());
+        let fx = access::set_link_password(&mut o.core, B, &link.0, Some("hunter2")).unwrap();
+        let (_, rec2, snap, csnap) = put_v2s(&fx).remove(0);
+        let (h2, a2) = record::verify(&rec2).unwrap();
+        assert_eq!(h2.epoch, 2, "the old link key lost its place: re-seal");
+        assert!(a2.link(&old_key).is_none(), "the bare URL copied before the password opens nothing");
+        let auth = access::derive_link_auth(B, &link.0, &link.1, "hunter2");
+        let new_key = keys::link_key(B, &link.0, &auth).verifying_key().to_bytes();
+        let entry = a2.link(&new_key).expect("the password link is listed under its new key");
+        let secret_hash = access::sha256_hex(&auth);
+        assert_eq!(entry.id_hash, keys::link_id_hash_with_secret(&h2.salt, &link.0, &secret_hash));
+        assert_eq!((snap.unwrap().kind, csnap.unwrap().kind), (KIND_SNAPSHOT, KIND_COMMENT_SNAPSHOT));
+    }
+
+    #[test]
+    fn demotion_and_expiry_narrow_the_keep_record_and_reseal() {
+        let mut o = owner_with(&[("Ana Nguyen", 10, Role::Editor)]);
+        let ana = sk(10).verifying_key().to_bytes();
+        let rec = kept_with_comments(&mut o);
+        assert!(acl(&rec).node(&ana).is_some_and(|n| n.write));
+        let keep = head(&rec).keep_id;
+        let mut seq = 2;
+        let mut step = |o: &mut Node, fx: Vec<Effect>| {
+            let (tag, rec, _, _) = put_v2s(&fx).remove(0);
+            seq += 1;
+            o.frame(FromKeeper::Ack { tag, seq, state: kstate(seq, seq) });
+            o.frame(FromKeeper::Opened { keep, record: rec.clone(), state: kstate(seq, seq) });
+            record::verify(&rec).unwrap()
+        };
+        // Editor -> Commenter: comments only, under a new epoch.
+        let fx = access::set_role(&mut o.core, B, "ana@example.com", Role::Commenter).unwrap();
+        let (h, a) = step(&mut o, fx);
+        let n = a.node(&ana).unwrap();
+        assert_eq!((h.epoch, n.write, n.comment), (2, false, true));
+        // Commenter -> Viewer: no comment right, new epoch again.
+        let fx = access::set_role(&mut o.core, B, "ana@example.com", Role::Viewer).unwrap();
+        let (h, a) = step(&mut o, fx);
+        let n = a.node(&ana).unwrap();
+        assert_eq!((h.epoch, n.write, n.comment), (3, false, false));
+        // An expiry is listed for the keeper; once it passes, the device leaves the record (new epoch).
+        let until = o.clock.get() + 60_000;
+        let fx = access::set_member_expiry(&mut o.core, B, "ana@example.com", Some(until)).unwrap();
+        let (h, a) = step(&mut o, fx);
+        assert_eq!((h.epoch, a.node(&ana).unwrap().expires_ms), (3, Some(until)));
+        o.wait(60_001);
+        let fx = tick(&mut o.core);
+        let (h, a) = step(&mut o, fx);
+        assert!(a.node(&ana).is_none());
+        assert_eq!(h.epoch, 4);
+    }
+
+    #[test]
+    fn kept_comment_entries_import_into_the_comments_document_and_a_viewer_s_are_dropped() {
+        let mut o = owner_with(&[("Ana Nguyen", 10, Role::Commenter), ("Minh Le", 11, Role::Viewer)]);
+        let rec = kept_with_comments(&mut o);
+        let bck = o.key(1);
+        let comments = o.core.comments.as_ref().unwrap().snapshot().unwrap();
+        let rev = o.access().body.rev;
+        // Each author writes a signed comment on its own copy of the comments document.
+        let write = |seed: u8, text: &str| {
+            let mut doc = crate::comments_doc::CommentsDoc::from_snapshot(&comments, Some(B), None).unwrap();
+            let signer = std::sync::Arc::new(crate::op_sign::SigningKeySigner::new(sk(seed), rev));
+            let key = signer.author_key_hex().to_owned();
+            doc.set_signer(Some(signer));
+            let before = doc.version();
+            let entry: crate::comments_doc::StoredEntry = serde_json::from_value(serde_json::json!({
+                "id": format!("c-{seed}"), "author": "x", "authorId": format!("node:{key}"), "author_id": format!("node:{key}"),
+                "signer": key, "text": text, "color": [0, 0, 0, 255], "label": "", "resolved": false, "at_ms": 1u64,
+            })).unwrap();
+            doc.put_entry(crate::comments_doc::BOARD_TARGET, &entry).unwrap();
+            let payload = Payload { node: sk(seed).verifying_key().to_bytes(), name: "x".into(), doc: doc.updates_since(&before).unwrap() };
+            entry::seal_entry(&head(&rec).keep_id, KIND_COMMENT_UPDATE, 1, 0, &bck, &payload, &sk(seed)).unwrap()
+        };
+        let (ana, minh) = (write(10, "From Ana"), write(11, "From Minh"));
+        o.frame(FromKeeper::Opened { keep: head(&rec).keep_id, record: rec.clone(), state: kstate(4, 1) });
+        give_entry(&mut o, &rec, 3, ana);
+        give_entry(&mut o, &rec, 4, minh);
+        let thread = o.core.comments.as_ref().unwrap().effective_thread(crate::comments_doc::BOARD_TARGET, "");
+        let texts: Vec<&str> = thread.entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, ["From Ana", "Note"], "the viewer's entry is dropped");
+        assert_eq!(o.st().after, 3, "a dropped entry moves the cursor no more than a dropped board entry does");
+    }
+
+    #[test]
+    fn a_kept_comment_entry_ahead_of_its_history_is_held_and_the_saved_cursor_waits_for_it() {
+        let mut o = owner_with(&[("Ana Nguyen", 10, Role::Commenter)]);
+        let rec = kept_with_comments(&mut o);
+        let bck = o.key(1);
+        let comments = o.core.comments.as_ref().unwrap().snapshot().unwrap();
+        let signer = std::sync::Arc::new(crate::op_sign::SigningKeySigner::new(sk(10), o.access().body.rev));
+        let key = signer.author_key_hex().to_owned();
+        let mut doc = crate::comments_doc::CommentsDoc::from_snapshot(&comments, Some(B), None).unwrap();
+        doc.set_signer(Some(signer));
+        // Ana's two comments, the second written on top of the first; the keeper stores them the other way round.
+        let mut write = |id: &str, text: &str| {
+            let before = doc.version();
+            let entry: crate::comments_doc::StoredEntry = serde_json::from_value(serde_json::json!({
+                "id": id, "author": "x", "authorId": format!("node:{key}"), "author_id": format!("node:{key}"),
+                "signer": key, "text": text, "color": [0, 0, 0, 255], "label": "", "resolved": false, "at_ms": 1u64,
+            })).unwrap();
+            doc.put_entry(crate::comments_doc::BOARD_TARGET, &entry).unwrap();
+            let payload = Payload { node: sk(10).verifying_key().to_bytes(), name: "x".into(), doc: doc.updates_since(&before).unwrap() };
+            entry::seal_entry(&head(&rec).keep_id, KIND_COMMENT_UPDATE, 1, 0, &bck, &payload, &sk(10)).unwrap()
+        };
+        let (first, second) = (write("c-1", "First"), write("c-2", "Second"));
+        let texts = |o: &Node| {
+            let mut t: Vec<String> = o.core.comments.as_ref().unwrap()
+                .effective_thread(crate::comments_doc::BOARD_TARGET, "").entries.into_iter().map(|e| e.text).collect();
+            t.sort();
+            t
+        };
+        let saved = |o: &Node| AllState::load(&o.store).boards[B].after;
+        o.frame(FromKeeper::Opened { keep: head(&rec).keep_id, record: rec.clone(), state: kstate(4, 1) });
+        give_entry(&mut o, &rec, 3, second);
+        assert_eq!(texts(&o), ["Note"], "held, not shown and not dropped");
+        assert_eq!(saved(&o), 2, "a restart fetches the held entry again");
+        give_entry(&mut o, &rec, 4, first);
+        assert_eq!(texts(&o), ["First", "Note", "Second"]);
+        assert_eq!(saved(&o), 4);
+        assert!(!o.core.sync.held_kept_comments.contains_key(B));
+    }
+
+    #[test]
+    fn held_keeper_comment_blocks_in_memory_after_reseal_and_survives_p2p_eviction() {
+        let mut o = owner_with(&[("Ana Nguyen", 10, Role::Commenter), ("Minh Le", 11, Role::Viewer)]);
+        let rec = kept_with_comments(&mut o);
+        let bck = o.key(1);
+        let comments = o.core.comments.as_ref().unwrap().snapshot().unwrap();
+        let signer = std::sync::Arc::new(crate::op_sign::SigningKeySigner::new(sk(10), o.access().body.rev));
+        let key = signer.author_key_hex().to_owned();
+        let mut doc = crate::comments_doc::CommentsDoc::from_snapshot(&comments, Some(B), None).unwrap();
+        doc.set_signer(Some(signer));
+        let mut make_delta = |id: &str, text: &str| {
+            let before = doc.version();
+            let entry: crate::comments_doc::StoredEntry = serde_json::from_value(serde_json::json!({
+                "id": id, "author": "x", "authorId": format!("node:{key}"), "author_id": format!("node:{key}"),
+                "signer": key, "text": text, "color": [0, 0, 0, 255], "label": "", "resolved": false, "at_ms": 1u64,
+            })).unwrap();
+            doc.put_entry(crate::comments_doc::BOARD_TARGET, &entry).unwrap();
+            doc.updates_since(&before).unwrap()
+        };
+        let first_delta = make_delta("c-1", "First");
+        let second_delta = make_delta("c-2", "Second");
+        let seal_comment = |delta: Vec<u8>| {
+            let payload = Payload { node: sk(10).verifying_key().to_bytes(), name: "x".into(), doc: delta };
+            entry::seal_entry(&head(&rec).keep_id, KIND_COMMENT_UPDATE, 1, 0, &bck, &payload, &sk(10)).unwrap()
+        };
+        let saved = |o: &Node| AllState::load(&o.store).boards[B].after;
+
+        // Keeper reports head_seq = 3 and delivers seq 3 (`second`) before its parent `first`.
+        o.frame(FromKeeper::Opened { keep: head(&rec).keep_id, record: rec.clone(), state: kstate(3, 1) });
+        give_entry(&mut o, &rec, 3, seal_comment(second_delta));
+        assert_eq!(o.st().after, 2, "in-memory st.after must not advance past held comment seq 3");
+        assert_eq!(saved(&o), 2, "on-disk cursor stays below seq 3");
+
+        // Owner removes Minh: re-seal must wait because seq 3 is still held (no Put/PutV2 that would prune seq 3).
+        let fx = access::remove(&mut o.core, B, "minh@example.com").unwrap();
+        assert!(put_v2s(&fx).is_empty() && puts(&fx).is_empty(), "re-seal must not run while comment seq 3 is held: {fx:?}");
+        assert!(o.st().reseal);
+
+        // Flood P2P held_comments beyond its count cap: keeper's seq 3 in held_kept_comments is never evicted.
+        let p2p_deltas: Vec<Vec<u8>> = (3..=8).map(|i| make_delta(&format!("p-{i}"), &format!("P2P {i}"))).collect();
+        sync::with_held_caps(2, 8 * 1024 * 1024, || {
+            for delta in &p2p_deltas {
+                let (imp, _) = sync::import_comments_or_hold(&mut o.core, B, &id(10), delta, None);
+                assert_eq!(imp, sync::Imported::Held);
+            }
+        });
+        assert_eq!(o.core.sync.held_kept_comments[B].len(), 1, "P2P flood must not evict keeper entry");
+        save(&o.core, B);
+        assert_eq!(saved(&o), 2, "saved cursor stays pinned below seq 3");
+        let reopen = open(&mut o.core, B, None, None);
+        assert_eq!(opens(&reopen)[0].2, 2, "reopen asks keeper starting after 2");
+
+        // Now `first` arrives over P2P: seq 3 replays, st.after advances to 3, and the waiting re-seal fires with both comments.
+        let (imp, fx) = sync::import_comments_or_hold(&mut o.core, B, &id(10), &first_delta, None);
+        assert_eq!(imp, sync::Imported::Done);
+        assert!(!o.core.sync.held_kept_comments.contains_key(B));
+        assert_eq!(o.st().after, 3);
+        assert_eq!(saved(&o), 3);
+        let (_, _, snap, csnap) = put_v2s(&fx).remove(0);
+        assert_eq!((snap.unwrap().covers, csnap.unwrap().covers), (3, 3));
+        let mut texts: Vec<String> = o.core.comments.as_ref().unwrap()
+            .effective_thread(crate::comments_doc::BOARD_TARGET, "").entries.into_iter().map(|e| e.text).collect();
+        texts.sort();
+        assert!(texts.contains(&"First".to_owned()) && texts.contains(&"Second".to_owned()), "{texts:?}");
+    }
+
+    #[test]
+    fn demotion_to_viewer_keeps_clean_comments_and_rewinds_keeper_when_discarding_unsent() {
+        let mut o = owner_with(&[("Ana Nguyen", 10, Role::Commenter)]);
+        let rec = kept_with_comments(&mut o);
+        let keep = head(&rec).keep_id;
+        let bck = o.key(1);
+        let comments_snap = o.core.comments.as_ref().unwrap().snapshot().unwrap();
+        let comment_entry = {
+            let payload = Payload { node: pk(7), name: "Owner".into(), doc: comments_snap };
+            entry::seal_entry(&keep, KIND_COMMENT_SNAPSHOT, 1, 2, &bck, &payload, &sk(7)).unwrap()
+        };
+
+        let setup_commenter = |o: &Node| {
+            let mut c = Node::new(10);
+            c.give(&o.id(), &o.access());
+            c.core.board_id = Some(B.into());
+            c.core.board = Some(crate::doc::Board::from_snapshot(&o.core.board.as_ref().unwrap().snapshot().unwrap(), 10).unwrap());
+            c.core.comments = Some(crate::comments_doc::CommentsDoc::new(B, None).unwrap());
+            c.peer(&rec);
+            c.frame(FromKeeper::Hello { v: 1, caps: vec![ref_keep::cap_keep_comments()], limits: wire::Limits::default() });
+            c.frame(FromKeeper::Opened { keep, record: rec.clone(), state: kstate(2, 1) });
+            give_entry(&mut c, &rec, 2, comment_entry.clone());
+            assert_eq!(c.st().after, 2);
+            assert!(!sync::unsent_comments_any(&c.core, B));
+            c
+        };
+
+        // Case 1: Clean comments.loro (zero unsent comments) — demotion to Viewer keeps kept comments intact.
+        let mut clean = setup_commenter(&o);
+        access::set_role(&mut o.core, B, "ana@example.com", Role::Viewer).unwrap();
+        let demote_msg = serde_json::to_vec(&serde_json::json!({ "record": o.access() })).unwrap();
+        let fx = access::on_message(&mut clean.core, B, &o.id(), &demote_msg).unwrap();
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Notice(_))), "clean demotion shows no discard notice: {fx:?}");
+        let entries = &clean.core.comments.as_ref().unwrap().effective_thread(crate::comments_doc::BOARD_TARGET, "").entries;
+        assert_eq!(entries.len(), 1, "clean kept comment must survive demotion without P2P peers");
+        assert_eq!(entries[0].text, "Note");
+
+        // Case 2: Unsent offline comment — demotion discards local comments AND rewinds + reopens keeper at after=0.
+        let mut o2 = owner_with(&[("Ana Nguyen", 10, Role::Commenter)]);
+        let rec2 = kept_with_comments(&mut o2);
+        let keep2 = head(&rec2).keep_id;
+        let bck2 = o2.key(1);
+        let csnap2 = {
+            let payload = Payload { node: pk(7), name: "Owner".into(), doc: o2.core.comments.as_ref().unwrap().snapshot().unwrap() };
+            entry::seal_entry(&keep2, KIND_COMMENT_SNAPSHOT, 1, 2, &bck2, &payload, &sk(7)).unwrap()
+        };
+        let mut dirty = Node::new(10);
+        dirty.give(&o2.id(), &o2.access());
+        dirty.core.board_id = Some(B.into());
+        dirty.core.board = Some(crate::doc::Board::from_snapshot(&o2.core.board.as_ref().unwrap().snapshot().unwrap(), 10).unwrap());
+        dirty.core.comments = Some(crate::comments_doc::CommentsDoc::new(B, None).unwrap());
+        dirty.peer(&rec2);
+        dirty.frame(FromKeeper::Hello { v: 1, caps: vec![ref_keep::cap_keep_comments()], limits: wire::Limits::default() });
+        dirty.frame(FromKeeper::Opened { keep: keep2, record: rec2.clone(), state: kstate(2, 1) });
+        give_entry(&mut dirty, &rec2, 2, csnap2);
+        dirty.core.dispatch(
+            crate::Event::Ui(crate::ui::Panel::Comments, "comments:text:@board".into(), crate::ui::Value::Text("Unsent".into())),
+            &Default::default(),
+        );
+        assert!(sync::unsent_comments_any(&dirty.core, B));
+        access::set_role(&mut o2.core, B, "ana@example.com", Role::Viewer).unwrap();
+        let demote_msg2 = serde_json::to_vec(&serde_json::json!({ "record": o2.access() })).unwrap();
+        let fx = access::on_message(&mut dirty.core, B, &o2.id(), &demote_msg2).unwrap();
+        assert!(fx.iter().any(|e| matches!(e, Effect::Notice(_))), "unsent discard raises notice: {fx:?}");
+        assert_eq!(dirty.st().after, 0, "keeper cursor must rewind to 0");
+        assert_eq!(AllState::load(&dirty.store).boards[B].after, 0, "persisted cursor must rewind to 0");
+        assert!(opens(&fx).iter().any(|(k, _, after)| *k == keep2 && *after == 0), "must reopen keeper at after=0: {fx:?}");
+    }
+
     // R3-3
     #[test]
     fn approval_and_max_uses_links_are_stale_and_cannot_write() {
@@ -3458,6 +4072,7 @@ pub(crate) mod tests {
                 key: lk,
                 id_hash: keys::link_id_hash(&salt, id),
                 write: true,
+                comment: false,
                 expires_ms: None,
                 wrap: keys::seal(&lk, &keep, 1, &bck).unwrap(),
             }

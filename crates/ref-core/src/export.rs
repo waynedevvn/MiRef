@@ -1151,7 +1151,6 @@ pub fn compat_png(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// World rect and 2x-capped scale for one image item (no outer padding): the shell's fallback render.
-#[cfg(not(feature = "cpu-export"))]
 fn single_image_render(item: &Node) -> Option<crate::PngRequest> {
     let b = item_bounds(item);
     let w = (b[2] - b[0]).max(1.0);
@@ -1166,6 +1165,12 @@ fn single_image_render(item: &Node) -> Option<crate::PngRequest> {
 /// Save the single selected image: its original when unedited, else a PNG with crop, mask, flip and adjustments.
 #[cfg(feature = "cpu-export")]
 pub fn save_image_as(core: &Core) -> Vec<Effect> {
+    if !core.caps.media_bytes {
+        return match single_image_item(core).and_then(|(item, _)| image_output(core, item)) {
+            Ok(out) => vec![Effect::ImageOutputs { target: OutputTarget::Download, text: String::new(), items: vec![out], fallback: None }],
+            Err(err) => vec![Effect::Error(err.to_string())],
+        };
+    }
     match single_image_item(core).and_then(|(item, _)| image_output_bytes(core, item)) {
         Ok((name, _, bytes)) => vec![Effect::SaveFile { name, bytes }],
         Err(err) => vec![Effect::Error(err.to_string())],
@@ -1203,6 +1208,12 @@ pub fn save_original(core: &Core) -> Vec<Effect> {
 /// Copy the single selected image or GIF: its original file when unedited, else the edited PNG.
 #[cfg(feature = "cpu-export")]
 pub fn copy_image(core: &Core) -> Vec<Effect> {
+    if !core.caps.media_bytes {
+        return match single_image_item(core).and_then(|(item, _)| image_output(core, item).map(|out| (item, out))) {
+            Ok((item, out)) => vec![Effect::ImageOutputs { target: OutputTarget::Clipboard, text: String::new(), items: vec![out], fallback: single_image_render(item) }],
+            Err(err) => vec![Effect::Error(err.to_string())],
+        };
+    }
     match single_image_item(core).and_then(|(item, _)| image_output_bytes(core, item)) {
         Ok((_, mime, bytes)) => vec![Effect::CopyImage { bytes, mime, text: String::new() }],
         Err(err) => vec![Effect::Error(err.to_string())],
@@ -1229,6 +1240,10 @@ pub(crate) fn copy_single_image(core: &Core, items: &[Node], text: &str) -> Opti
     let [item] = items else { return None };
     if !crate::transform::is_image(item) || item.asset.is_none() {
         return None;
+    }
+    if !core.caps.media_bytes {
+        let out = image_output(core, item).ok()?;
+        return Some(Effect::ImageOutputs { target: OutputTarget::Clipboard, text: text.to_owned(), items: vec![out], fallback: selection_render(core) });
     }
     #[cfg(feature = "cpu-export")]
     {

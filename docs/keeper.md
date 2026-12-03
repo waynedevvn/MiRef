@@ -7,6 +7,13 @@ offline. Install and operate: `deploy/keeper/README.md`.
 Keys travel in the link fragment and in sealed copies inside an owner-signed keep record. The keeper never joins a
 board as a peer and is never in the access record; **no access record travels through it.**
 
+View, Comment and Edit links without approval can open a kept board while the owner's devices are offline,
+including links protected by a password. Email invitations, Workspace domains and approval links require an
+owner or manager online once to admit a new device. The keeper does not receive link passwords or plaintext.
+Revoking a link prevents new joins but people who already joined keep access until removed individually.
+Removal rotates the online encryption key; downloaded copies remain on their devices, and offline peers learn
+about access changes when they reconnect.
+
 ## What the server sees
 
 - The keep id of each board (a pseudonym), a salt, the founder's node id.

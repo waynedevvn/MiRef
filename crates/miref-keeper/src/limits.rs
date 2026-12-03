@@ -94,10 +94,11 @@ impl Limits {
         self
     }
 
-    /// Largest control frame worth reading: one snapshot plus one record plus envelope.
+    /// Largest control frame worth reading: two snapshots (`PutV2`) plus one record plus envelope.
     pub fn max_control_frame(&self) -> u32 {
         let n = self
             .max_snapshot_bytes
+            .saturating_mul(2)
             .saturating_add(self.max_record_bytes as u64)
             .saturating_add(4096);
         n.min(u32::MAX as u64) as u32
@@ -597,7 +598,7 @@ mod tests {
         assert_eq!(l.max_entry_bytes, ref_keep::MAX_ENTRY_BYTES as u64);
         assert_eq!(l.max_snapshot_bytes, ref_keep::MAX_SNAPSHOT_BYTES as u64);
         assert_eq!(l.max_record_bytes, ref_keep::MAX_RECORD_BYTES as u32);
-        assert_eq!(Limits { max_snapshot_bytes: MIB, max_record_bytes: KIB as u32, ..l }.max_control_frame(), (MIB + KIB + 4096) as u32);
+        assert_eq!(Limits { max_snapshot_bytes: MIB, max_record_bytes: KIB as u32, ..l }.max_control_frame(), (2 * MIB + KIB + 4096) as u32);
     }
 
     #[test]

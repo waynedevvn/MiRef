@@ -1,10 +1,13 @@
 //! Item comments, priority highlights, replies, edits, and the grouped board comments list (`21-comments.html`).
+use crate::comments_doc::{
+    BOARD_TARGET, Entry, Extra, Reply, StoredEntry, StoredReply, Thread, ThreadStyle,
+    parse_legacy as parse,
+};
 use crate::i18n::{tr, tr_key, tr_str, trf};
 use crate::settings;
 use crate::ui::{BadgeTone, ButtonKind, Node, Panel, Tone, Value, Widget};
-use crate::{Core, Effect, identity, modes, sync, theme};
-use ref_editor::{Command, Kind, Node as BoardNode};
-use serde::{Deserialize, Serialize};
+use crate::{Core, Effect, identity, modes, op_sign, sync, theme};
+use ref_editor::{Kind, Node as BoardNode};
 
 pub(crate) const MODE_KEY: &str = ":comments:mode";
 const PRIO_KEY: &str = ":comments:prio";
@@ -20,106 +23,6 @@ const PRIORITIES: [([u8; 4], &str, &str, BadgeTone); 4] = [
     ([105, 190, 147, 255], "#69be93", tr_key("Nice to have"), BadgeTone::Live),
     ([116, 168, 232, 255], "#74a8e8", tr_key("Note"), BadgeTone::Neutral),
 ];
-
-fn is_false(v: &bool) -> bool { !*v }
-
-fn is_zero(v: &u64) -> bool { *v == 0 }
-
-/// Fields a newer build wrote that this one does not know: kept so a rewrite here hands them back.
-type Extra = serde_json::Map<String, serde_json::Value>;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Thread {
-    v: u8,
-    highlight_on: bool,
-    highlight_color: [u8; 4],
-    entries: Vec<Entry>,
-    #[serde(flatten)]
-    extra: Extra,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Reply {
-    id: String,
-    author: String,
-    /// Who wrote it (`google:<sub>` or `node:<key>`), empty in replies from before author ids.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    author_id: String,
-    text: String,
-    /// When it was posted, Unix milliseconds UTC. Old replies only hold a UTC clock in `when`.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    at_ms: u64,
-    /// The posted UTC clock `HH:MM`. Always written: builds before `at_ms` require the field (a
-    /// thread without it fails to parse there) and show it as the time.
-    #[serde(default)]
-    when: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    edited: bool,
-    #[serde(flatten)]
-    extra: Extra,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Entry {
-    id: String,
-    author: String,
-    /// Who wrote it (`google:<sub>` or `node:<key>`), empty in entries from before author ids.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    author_id: String,
-    text: String,
-    color: [u8; 4],
-    label: String,
-    resolved: bool,
-    /// When it was posted, Unix milliseconds UTC. Old entries only hold a UTC clock in `when`.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    at_ms: u64,
-    /// The posted UTC clock `HH:MM`. Always written: builds before `at_ms` require the field (a
-    /// thread without it fails to parse there) and show it as the time.
-    #[serde(default)]
-    when: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    edited: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    replies: Vec<Reply>,
-    #[serde(flatten)]
-    extra: Extra,
-}
-
-fn parse(raw: &str) -> Thread {
-    let fallback = Thread {
-        v: 1, highlight_on: true, highlight_color: PRIORITIES[1].0, entries: Vec::new(), extra: Extra::new(),
-    };
-    if let Some(json) = raw.strip_prefix("miref-comments:v1:") {
-        serde_json::from_str(json).unwrap_or(fallback)
-    } else if raw.trim().is_empty() {
-        fallback
-    } else {
-        let mut thread = fallback;
-        thread.entries.push(Entry {
-            id: "legacy".into(),
-            author: "Note".into(),
-            author_id: String::new(),
-            text: raw.into(),
-            color: PRIORITIES[1].0,
-            label: "Note".into(),
-            resolved: false,
-            at_ms: 0,
-            when: String::new(),
-            edited: false,
-            replies: Vec::new(),
-            extra: Extra::new(),
-        });
-        thread
-    }
-}
-
-fn encode(thread: &Thread) -> String {
-    if thread.entries.is_empty() {
-        String::new()
-    } else {
-        format!("miref-comments:v1:{}", serde_json::to_string(thread).unwrap_or_default())
-    }
-}
 
 /// Whether the comments panel is currently showing an item thread rather than the board list.
 pub fn is_item_mode(core: &Core) -> bool {
@@ -144,7 +47,7 @@ pub fn composer_focus(core: &Core) -> Option<String> {
     // `build_item` only draws the card for exactly one selected item, and skips a locked thread.
     let [item_id] = core.selection.as_slice() else { return None };
     let item = core.board.as_ref()?.get(item_id)?;
-    if item.locked || sync::read_only(core) {
+    if item.locked || !sync::can_comment(core) {
         return None;
     }
     Some(format!("comments:draft:{item_id}"))
@@ -179,14 +82,37 @@ fn current_author(core: &Core) -> String {
     identity::author_name(core)
 }
 
-/// Stable id my entries are stored with, so "mine" never depends on a name two guests can share.
+/// Stable id my entries are stored with, bound to the identity authorized on the open board so
+/// link guests and non-member Google users never record an author_id other devices reject.
 fn current_author_id(core: &Core) -> String {
+    let Some(board) = core.board_id.as_deref() else {
+        return identity::author_id(core);
+    };
+    let signer = current_signer(core);
+    if crate::keep::link_signer(core, board).is_some() {
+        return if signer.is_empty() { "device:guest".to_owned() } else { format!("node:{signer}") };
+    }
+    if let Some(rec) = crate::access::record(core, board) {
+        let member = rec.body.members.iter().find(|m| m.nodes.iter().any(|n| n.eq_ignore_ascii_case(&signer)));
+        if let Some(member) = member
+            && let Some(user) = &core.auth.user
+        {
+            let sub = user.sub.trim();
+            if !sub.is_empty() && (member.sub.is_empty() || member.sub == sub) {
+                return format!("google:{sub}");
+            }
+        }
+        return if signer.is_empty() { "device:guest".to_owned() } else { format!("node:{signer}") };
+    }
+    if core.access.pending.contains_key(board) {
+        return if signer.is_empty() { "device:guest".to_owned() } else { format!("node:{signer}") };
+    }
     identity::author_id(core)
 }
 
 /// Whether the entry or reply at `key` (`target:entry[:reply]`) is mine: posted from this device.
 fn is_own(core: &Core, key: &str, author_id: &str) -> bool {
-    identity::is_mine(core, key, author_id)
+    identity::is_mine_as(core, key, author_id, &current_author_id(core))
 }
 
 /// Whose entry this is on my screen: "Me" for my own, else the name the author announced.
@@ -726,14 +652,41 @@ fn composer(core: &Core, target_id: Option<&str>, locked: bool) -> Node {
     )
 }
 
+/// Effective comment thread for `target_id` (`"@board"` or an item id): live `CommentsDoc` entries
+/// unioned with any unmigrated, non-tombstoned legacy entries from `Board`.
+pub fn effective_thread(core: &Core, target_id: &str) -> Option<Thread> {
+    let board = core.board.as_ref()?;
+    let legacy = if target_id == BOARD {
+        board.comment()
+    } else {
+        &board.get(target_id)?.comment
+    };
+    match core.comments.as_ref() {
+        Some(doc) => Some(doc.effective_thread(target_id, legacy)),
+        None => Some(parse(legacy)),
+    }
+}
+
 /// Whether a comment thread has an entry nobody resolved yet.
 pub fn has_open(raw: &str) -> bool {
     parse(raw).entries.iter().any(|e| !e.resolved)
 }
 
-/// Whether the board or any item on it has an unresolved comment (drives the top-bar unread dot).
+/// Whether the board or any item on it has an unresolved legacy comment.
 pub fn board_has_open(board: &crate::doc::Board) -> bool {
     has_open(board.comment()) || board.items().iter().any(|item| has_open(&item.comment))
+}
+
+/// Whether the open board or any item on it has an unresolved comment across `CommentsDoc` and legacy fields.
+pub fn core_has_open_comments(core: &Core) -> bool {
+    let Some(board) = core.board.as_ref() else { return false };
+    if effective_thread(core, BOARD).is_some_and(|t| t.entries.iter().any(|e| !e.resolved)) {
+        return true;
+    }
+    board.items().into_iter().any(|item| {
+        effective_thread(core, &item.id)
+            .is_some_and(|t| t.entries.iter().any(|e| !e.resolved))
+    })
 }
 
 /// A commented item with its highlight on, placed on screen (`21-comments`: ring, priority chip, count pin).
@@ -759,7 +712,7 @@ impl Core {
         if !shown || self.modes.overlay { return Vec::new(); }
         board.items().iter().filter_map(|item| {
             if !self.modes.shows(item) { return None; }
-            let thread = parse(&item.comment);
+            let thread = effective_thread(self, &item.id)?;
             if !thread.highlight_on || thread.entries.is_empty() { return None; }
             let [r, g, b, a] = thread.highlight_color;
             let label = PRIORITIES.iter().find(|p| p.0 == thread.highlight_color).map_or("Note", |p| p.2);
@@ -775,7 +728,7 @@ impl Core {
 }
 
 /// Target id of the board-level thread in node ids (`comments:post:@board`).
-const BOARD: &str = "@board";
+const BOARD: &str = BOARD_TARGET;
 
 /// Build the floating card with the selected item's thread (`21-comments`: beside the item).
 pub fn build_item(core: &Core) -> Option<Node> {
@@ -783,11 +736,11 @@ pub fn build_item(core: &Core) -> Option<Node> {
         return None;
     }
     let board = core.board.as_ref()?;
-    let read_only = sync::read_only(core);
+    let read_only = !sync::can_comment(core);
     let [item_id] = core.selection.as_slice() else { return None };
     let item = board.get(item_id)?;
     {
-        let thread = parse(&item.comment);
+        let thread = effective_thread(core, item_id)?;
         let locked = item.locked || read_only;
         let prio = priority_index(core, item_id, Some(&thread));
         let count_s = thread.entries.len().to_string();
@@ -827,8 +780,8 @@ pub fn build(core: &Core) -> Option<Node> {
         return None;
     }
     let board = core.board.as_ref()?;
-    let read_only = sync::read_only(core);
-    let thread = parse(board.comment());
+    let read_only = !sync::can_comment(core);
+    let thread = effective_thread(core, BOARD)?;
     let prio = priority_index(core, BOARD, None);
     let board_count_s = thread.entries.len().to_string();
     let mut children = vec![
@@ -844,7 +797,7 @@ pub fn build(core: &Core) -> Option<Node> {
         .items()
         .into_iter()
         .filter_map(|item| {
-            let t = parse(&item.comment);
+            let t = effective_thread(core, &item.id)?;
             (!t.entries.is_empty()).then_some((item, t))
         })
         .collect();
@@ -998,13 +951,15 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         core.setting_drafts.insert(format!("{PRIO_KEY}:{target_id}"), idx.to_string());
         let color = PRIORITIES[idx].0;
         if target_id != BOARD {
-            let has_entries = core
-                .board
-                .as_ref()
-                .and_then(|b| b.get(target_id))
-                .is_some_and(|n| !parse(&n.comment).entries.is_empty());
-            if has_entries {
-                return comment_put(core, target_id, |t| t.highlight_color = color);
+            let thread = effective_thread(core, target_id);
+            if let Some(t) = thread
+                && !t.entries.is_empty()
+            {
+                return set_thread_style(
+                    core,
+                    target_id,
+                    ThreadStyle { highlight_on: t.highlight_on, highlight_color: color },
+                );
             }
         }
         return vec![Effect::View];
@@ -1030,8 +985,8 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             return Vec::new();
         }
         let effects = post_entry(core, item_id, trimmed);
-        if effects.is_empty() {
-            // Read-only board or locked item: nothing was posted, so keep the composed text.
+        if !effects.contains(&Effect::View) {
+            // Read-only board, locked item, load failure, or validation error: keep the composed text.
             return effects;
         }
         core.setting_drafts.remove(&key);
@@ -1145,28 +1100,21 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             return Vec::new();
         }
         clear_edit(core, rkey);
-        let entry_id = entry_id.to_owned();
-        let reply_id = reply_id.to_owned();
-        return comment_put(core, target_id, |t| {
-            if let Some(entry) = t.entries.iter_mut().find(|e| e.id == entry_id) {
-                entry.replies.retain(|r| r.id != reply_id);
-            }
-        });
+        return delete_reply(core, target_id, reply_id);
     }
     if let Some(item_id) = id.strip_prefix("comments:highlight:")
         && let Value::Bool(on) = value
     {
-        return comment_put(core, item_id, |t| t.highlight_on = on);
+        let color = effective_thread(core, item_id)
+            .map(|t| t.highlight_color)
+            .unwrap_or(PRIORITIES[1].0);
+        return set_thread_style(core, item_id, ThreadStyle { highlight_on: on, highlight_color: color });
     }
     if let Some(rest) = id.strip_prefix("comments:resolve:")
         && matches!(value, Value::Click)
         && let Some((item_id, entry_id)) = rest.rsplit_once(':')
     {
-        return comment_put(core, item_id, |t| {
-            if let Some(entry) = t.entries.iter_mut().find(|e| e.id == entry_id) {
-                entry.resolved = !entry.resolved;
-            }
-        });
+        return toggle_resolve_entry(core, item_id, entry_id);
     }
     if let Some(rest) = id.strip_prefix("comments:delete:")
         && matches!(value, Value::Click)
@@ -1177,9 +1125,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         }
         clear_edit(core, rest);
         clear_reply(core, rest);
-        return comment_put(core, item_id, |t| {
-            t.entries.retain(|e| e.id != entry_id);
-        });
+        return delete_entry(core, item_id, entry_id);
     }
     Vec::new()
 }
@@ -1191,12 +1137,7 @@ fn split_reply_key(rkey: &str) -> Option<(&str, &str, &str)> {
 }
 
 fn read_thread(core: &Core, target_id: &str) -> Option<Thread> {
-    let board = core.board.as_ref()?;
-    if target_id == BOARD {
-        Some(parse(board.comment()))
-    } else {
-        board.get(target_id).map(|n| parse(&n.comment))
-    }
+    effective_thread(core, target_id)
 }
 
 fn find_own_entry_text(core: &Core, target_id: &str, entry_id: &str) -> Option<String> {
@@ -1226,6 +1167,186 @@ fn clear_reply(core: &mut Core, key: &str) {
     core.setting_drafts.remove(&format!("{REPLY_DRAFT_PREFIX}{key}"));
 }
 
+fn can_mutate_target(core: &Core, target_id: &str) -> bool {
+    let Some(board) = core.board.as_ref() else { return false };
+    if !sync::can_comment(core) {
+        return false;
+    }
+    if target_id != BOARD {
+        let Some(item) = board.get(target_id) else { return false };
+        if item.locked {
+            return false;
+        }
+    }
+    true
+}
+
+fn current_signer(core: &Core) -> String {
+    if let Some(signer) = core.board_id.as_deref().and_then(|b| crate::keep::link_signer(core, b)) {
+        return op_sign::OpSigner::author_key(signer.as_ref()).to_ascii_lowercase();
+    }
+    core.device.node_id().trim().to_ascii_lowercase()
+}
+
+fn ensure_comments_ready(core: &mut Core) -> bool {
+    let ready = comments_doc_ready(core);
+    // An un-admitted link guest signs with its link key; everyone else with the device (`None`).
+    if ready && let Some(board) = core.board_id.clone() {
+        let signer = crate::keep::link_signer(core, &board);
+        if let Some(comments) = core.comments.as_mut() { comments.set_signer(signer); }
+    }
+    ready
+}
+
+fn comments_doc_ready(core: &mut Core) -> bool {
+    if core.comments_load_failed {
+        return false;
+    }
+    if core.comments.is_some() {
+        return true;
+    }
+    let Some(board) = core.board.as_ref() else { return false };
+    let doc_id = core
+        .board_id
+        .clone()
+        .or_else(|| board.id().ok())
+        .unwrap_or_else(|| "board".into());
+    // An un-admitted link guest must sign even the initial `meta.board` commit with its link key,
+    // otherwise other devices reject the whole comments update on verified import.
+    let link_signer = core.board_id.as_deref().and_then(|b| crate::keep::link_signer(core, b));
+    let created = if link_signer.is_some() {
+        crate::comments_doc::CommentsDoc::new(&doc_id, link_signer)
+    } else {
+        let rev = core.open_access_rev();
+        crate::comments_doc::CommentsDoc::new_with_device(&doc_id, &mut core.device, rev)
+    };
+    if let Ok(doc) = created {
+        core.comments = Some(doc);
+        return true;
+    }
+    false
+}
+
+fn ensure_target_migrated(core: &mut Core, target_id: &str) {
+    if !ensure_comments_ready(core) {
+        return;
+    }
+    let legacy = match core.board.as_ref() {
+        Some(b) if target_id == BOARD => b.comment().to_owned(),
+        Some(b) => b.get(target_id).map(|n| n.comment.clone()).unwrap_or_default(),
+        None => return,
+    };
+    if legacy.trim().is_empty() {
+        return;
+    }
+    let rev = core.open_access_rev();
+    if let Some(comments) = core.comments.as_mut() {
+        let _ = op_sign::with_device_signing(&mut core.device, rev, || {
+            comments.migrate_thread(target_id, &legacy)
+        });
+    }
+}
+
+fn finish_comment_write(core: &mut Core) -> Vec<Effect> {
+    core.comments_dirty = true;
+    let mut effects = match crate::library::save_comments(core) {
+        Ok(()) => vec![Effect::View],
+        Err(err) => {
+            core.library.save_failed = true;
+            vec![Effect::Error(err.to_string()), Effect::View]
+        }
+    };
+    effects.extend(sync::comments_changed(core));
+    effects.extend(crate::keep::send_comments_now(core));
+    effects
+}
+
+fn comments_load_blocked_effects(core: &Core) -> Vec<Effect> {
+    if core.comments_load_failed {
+        vec![Effect::Error(
+            tr("Comments snapshot could not be loaded; recover the file before editing comments.")
+                .into_owned(),
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+fn set_thread_style(core: &mut Core, target_id: &str, style: ThreadStyle) -> Vec<Effect> {
+    if !can_mutate_target(core, target_id) || !ensure_comments_ready(core) {
+        return comments_load_blocked_effects(core);
+    }
+    let rev = core.open_access_rev();
+    let Some(comments) = core.comments.as_mut() else { return Vec::new() };
+    if let Err(err) = op_sign::with_device_signing(&mut core.device, rev, || comments.set_style(target_id, style)) {
+        return vec![Effect::Error(err.to_string())];
+    }
+    finish_comment_write(core)
+}
+
+fn toggle_resolve_entry(core: &mut Core, target_id: &str, entry_id: &str) -> Vec<Effect> {
+    if !can_mutate_target(core, target_id) {
+        return Vec::new();
+    }
+    ensure_target_migrated(core, target_id);
+    let rev = core.open_access_rev();
+    let Some(comments) = core.comments.as_mut() else { return Vec::new() };
+    let Some(mut entry) = comments
+        .thread_raw(target_id)
+        .and_then(|mut r| r.entries.remove(entry_id))
+        .filter(|e| !e.deleted)
+    else {
+        return Vec::new();
+    };
+    entry.resolved = !entry.resolved;
+    if op_sign::with_device_signing(&mut core.device, rev, || comments.put_entry(target_id, &entry)).is_err() {
+        return Vec::new();
+    }
+    finish_comment_write(core)
+}
+
+fn delete_entry(core: &mut Core, target_id: &str, entry_id: &str) -> Vec<Effect> {
+    if !can_mutate_target(core, target_id) {
+        return Vec::new();
+    }
+    ensure_target_migrated(core, target_id);
+    let rev = core.open_access_rev();
+    let Some(comments) = core.comments.as_mut() else { return Vec::new() };
+    let Some(mut entry) = comments
+        .thread_raw(target_id)
+        .and_then(|mut r| r.entries.remove(entry_id))
+        .filter(|e| !e.deleted)
+    else {
+        return Vec::new();
+    };
+    entry.deleted = true;
+    if op_sign::with_device_signing(&mut core.device, rev, || comments.put_entry(target_id, &entry)).is_err() {
+        return Vec::new();
+    }
+    finish_comment_write(core)
+}
+
+fn delete_reply(core: &mut Core, target_id: &str, reply_id: &str) -> Vec<Effect> {
+    if !can_mutate_target(core, target_id) {
+        return Vec::new();
+    }
+    ensure_target_migrated(core, target_id);
+    let rev = core.open_access_rev();
+    let Some(comments) = core.comments.as_mut() else { return Vec::new() };
+    let Some(mut reply) = comments
+        .thread_raw(target_id)
+        .and_then(|mut r| r.replies.remove(reply_id))
+        .filter(|r| !r.deleted)
+    else {
+        return Vec::new();
+    };
+    reply.deleted = true;
+    if op_sign::with_device_signing(&mut core.device, rev, || comments.put_reply(target_id, &reply)).is_err() {
+        return Vec::new();
+    }
+    finish_comment_write(core)
+}
+
 fn save_entry_edit(core: &mut Core, key: &str) -> Vec<Effect> {
     let Some((target_id, entry_id)) = key.rsplit_once(':') else { return Vec::new() };
     let draft = core
@@ -1234,27 +1355,32 @@ fn save_entry_edit(core: &mut Core, key: &str) -> Vec<Effect> {
         .cloned()
         .unwrap_or_default();
     let trimmed = draft.trim().to_owned();
-    if trimmed.is_empty() || find_own_entry_text(core, target_id, entry_id).is_none() {
+    if trimmed.is_empty()
+        || !can_mutate_target(core, target_id)
+        || find_own_entry_text(core, target_id, entry_id).is_none()
+    {
         return Vec::new();
     }
-    let mut updated = false;
-    let entry_id = entry_id.to_owned();
-    let mut effects = comment_put(core, target_id, |t| {
-        if let Some(entry) = t.entries.iter_mut().find(|e| e.id == entry_id) {
-            if entry.text != trimmed {
-                entry.text = trimmed;
-                entry.edited = true;
-            }
-            updated = true;
-        }
-    });
-    if updated {
-        clear_edit(core, key);
-        if !effects.contains(&Effect::View) {
-            effects.push(Effect::View);
+    ensure_target_migrated(core, target_id);
+    let rev = core.open_access_rev();
+    let Some(comments) = core.comments.as_mut() else { return Vec::new() };
+    let Some(mut entry) = comments
+        .thread_raw(target_id)
+        .and_then(|mut r| r.entries.remove(entry_id))
+        .filter(|e| !e.deleted)
+    else {
+        return Vec::new();
+    };
+    if entry.text != trimmed {
+        entry.text = trimmed;
+        entry.edited = true;
+        entry.text_chunks = 0;
+        if let Err(err) = op_sign::with_device_signing(&mut core.device, rev, || comments.put_entry(target_id, &entry)) {
+            return vec![Effect::Error(err.to_string())];
         }
     }
-    effects
+    clear_edit(core, key);
+    finish_comment_write(core)
 }
 
 fn post_reply(core: &mut Core, key: &str) -> Vec<Effect> {
@@ -1265,41 +1391,51 @@ fn post_reply(core: &mut Core, key: &str) -> Vec<Effect> {
         .cloned()
         .unwrap_or_default();
     let trimmed = draft.trim().to_owned();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || !can_mutate_target(core, target_id) {
         return Vec::new();
+    }
+    ensure_target_migrated(core, target_id);
+    if core.comments_load_failed {
+        return comments_load_blocked_effects(core);
     }
     let author = current_author(core);
     let author_id = current_author_id(core);
+    let signer = current_signer(core);
     let now_ms = core.device.now_ms();
-    let entry_id = entry_id.to_owned();
-    let mut posted = None;
-    let mut effects = comment_put(core, target_id, |t| {
-        if let Some(entry) = t.entries.iter_mut().find(|e| e.id == entry_id) {
-            let reply_id = format!("r-{now_ms}-{}", entry.replies.len() + 1);
-            posted = Some(reply_id.clone());
-            entry.replies.push(Reply {
-                id: reply_id,
-                author,
-                author_id,
-                text: trimmed,
-                at_ms: now_ms,
-                when: format_when(now_ms),
-                edited: false,
-                extra: Extra::new(),
-            });
-        }
-    });
-    // Record ownership only when the commit really landed (read-only or locked boards reject it).
-    if let Some(reply_id) = posted.filter(|r| committed_thread(core, target_id)
-        .is_some_and(|t| t.entries.iter().any(|e| e.replies.iter().any(|x| &x.id == r))))
-    {
-        identity::remember_mine(core, &format!("{key}:{reply_id}"));
-        clear_reply(core, key);
-        if !effects.contains(&Effect::View) {
-            effects.push(Effect::View);
-        }
+    let rev = core.open_access_rev();
+    let device_hint = format!("{}:{}", core.device.node_id(), core.seed);
+    let Some(comments) = core.comments.as_mut() else { return Vec::new() };
+    let raw = comments.thread_raw(target_id);
+    let has_parent = raw
+        .as_ref()
+        .and_then(|r| r.entries.get(entry_id))
+        .is_some_and(|e| !e.deleted);
+    if !has_parent {
+        return Vec::new();
     }
-    effects
+    let reply_id = comments.next_comment_id("r", target_id, now_ms, &device_hint);
+    let stored = StoredReply {
+        entry_id: entry_id.to_owned(),
+        id: reply_id.clone(),
+        author,
+        author_id,
+        signer,
+        migrated: false,
+        text: trimmed,
+        at_ms: now_ms,
+        when: format_when(now_ms),
+        edited: false,
+        deleted: false,
+        text_chunks: 0,
+        chunk_of: None,
+        extra: Extra::new(),
+    };
+    if let Err(err) = op_sign::with_device_signing(&mut core.device, rev, || comments.put_reply(target_id, &stored)) {
+        return vec![Effect::Error(err.to_string())];
+    }
+    identity::remember_mine(core, &format!("{key}:{reply_id}"));
+    clear_reply(core, key);
+    finish_comment_write(core)
 }
 
 fn save_reply_edit(core: &mut Core, rkey: &str) -> Vec<Effect> {
@@ -1310,103 +1446,86 @@ fn save_reply_edit(core: &mut Core, rkey: &str) -> Vec<Effect> {
         .cloned()
         .unwrap_or_default();
     let trimmed = draft.trim().to_owned();
-    if trimmed.is_empty() || find_own_reply_text(core, target_id, entry_id, reply_id).is_none() {
+    if trimmed.is_empty()
+        || !can_mutate_target(core, target_id)
+        || find_own_reply_text(core, target_id, entry_id, reply_id).is_none()
+    {
         return Vec::new();
     }
-    let entry_id = entry_id.to_owned();
-    let reply_id = reply_id.to_owned();
-    let mut updated = false;
-    let mut effects = comment_put(core, target_id, |t| {
-        if let Some(entry) = t.entries.iter_mut().find(|e| e.id == entry_id)
-            && let Some(reply) = entry.replies.iter_mut().find(|r| r.id == reply_id)
-        {
-            if reply.text != trimmed {
-                reply.text = trimmed;
-                reply.edited = true;
-            }
-            updated = true;
-        }
-    });
-    if updated {
-        clear_edit(core, rkey);
-        if !effects.contains(&Effect::View) {
-            effects.push(Effect::View);
+    ensure_target_migrated(core, target_id);
+    let rev = core.open_access_rev();
+    let Some(comments) = core.comments.as_mut() else { return Vec::new() };
+    let Some(mut reply) = comments
+        .thread_raw(target_id)
+        .and_then(|mut r| r.replies.remove(reply_id))
+        .filter(|r| !r.deleted && r.entry_id == entry_id)
+    else {
+        return Vec::new();
+    };
+    if reply.text != trimmed {
+        reply.text = trimmed;
+        reply.edited = true;
+        reply.text_chunks = 0;
+        if let Err(err) = op_sign::with_device_signing(&mut core.device, rev, || comments.put_reply(target_id, &reply)) {
+            return vec![Effect::Error(err.to_string())];
         }
     }
-    effects
+    clear_edit(core, rkey);
+    finish_comment_write(core)
 }
 
 fn post_entry(core: &mut Core, item_id: &str, text: String) -> Vec<Effect> {
-    let thread = (item_id != BOARD).then(|| core.board.as_ref().and_then(|b| b.get(item_id)).map(|n| parse(&n.comment))).flatten();
-    let prio = priority_index(core, item_id, thread.as_ref());
+    if !can_mutate_target(core, item_id) || !ensure_comments_ready(core) {
+        return comments_load_blocked_effects(core);
+    }
+    let existing = effective_thread(core, item_id);
+    let prio = priority_index(core, item_id, (item_id != BOARD).then_some(existing.as_ref()).flatten());
     let (color, _, label, _) = PRIORITIES[prio];
     let author = current_author(core);
     let author_id = current_author_id(core);
+    let signer = current_signer(core);
     let now_ms = core.device.now_ms();
-    let mut posted = None;
-    let effects = comment_put(core, item_id, |t| {
-        let entry_id = format!("c-{now_ms}-{}", t.entries.len() + 1);
-        posted = Some(entry_id.clone());
-        t.entries.push(Entry {
-            id: entry_id,
-            author,
-            author_id,
-            text,
-            color,
-            label: label.into(),
-            resolved: false,
-            at_ms: now_ms,
-            when: format_when(now_ms),
-            edited: false,
-            replies: Vec::new(),
-            extra: Extra::new(),
-        });
-        t.highlight_color = color;
-        t.highlight_on = true;
-    });
-    if let Some(entry_id) = posted.filter(|e| committed_thread(core, item_id)
-        .is_some_and(|t| t.entries.iter().any(|x| &x.id == e)))
-    {
-        identity::remember_mine(core, &format!("{item_id}:{entry_id}"));
+    let rev = core.open_access_rev();
+    let device_hint = format!("{}:{}", core.device.node_id(), core.seed);
+    let Some(comments) = core.comments.as_mut() else { return Vec::new() };
+    let entry_id = comments.next_comment_id("c", item_id, now_ms, &device_hint);
+    let stored = StoredEntry {
+        id: entry_id.clone(),
+        author,
+        author_id,
+        signer,
+        migrated: false,
+        text,
+        color,
+        label: label.into(),
+        resolved: false,
+        at_ms: now_ms,
+        when: format_when(now_ms),
+        edited: false,
+        deleted: false,
+        text_chunks: 0,
+        chunk_of: None,
+        extra: Extra::new(),
+    };
+    let style = ThreadStyle { highlight_on: true, highlight_color: color };
+    if let Err(err) = op_sign::with_device_signing(&mut core.device, rev, || {
+        comments.put_entry_with_style(item_id, &stored, style)
+    }) {
+        return vec![Effect::Error(err.to_string())];
     }
-    effects
-}
-
-/// The thread as the board holds it now, after any commit attempt.
-fn committed_thread(core: &Core, id: &str) -> Option<Thread> {
-    let board = core.board.as_ref()?;
-    if id == BOARD {
-        return Some(parse(board.comment()));
-    }
-    board.get(id).map(|item| parse(&item.comment))
-}
-
-fn comment_put<F: FnOnce(&mut Thread)>(core: &mut Core, id: &str, f: F) -> Vec<Effect> {
-    let Some(board) = core.board.as_ref() else { return Vec::new() };
-    if id == BOARD {
-        if sync::read_only(core) { return Vec::new(); }
-        let mut thread = parse(board.comment());
-        f(&mut thread);
-        return core.commit_board(Command::Comment { comment: encode(&thread) });
-    }
-    let Some(item) = board.get(id) else { return Vec::new() };
-    if item.locked {
-        return Vec::new();
-    }
-    let mut next = item.clone();
-    let mut thread = parse(&next.comment);
-    f(&mut thread);
-    next.comment = encode(&thread);
-    core.commit_board(Command::Put { items: vec![next] })
+    identity::remember_mine(core, &format!("{item_id}:{entry_id}"));
+    finish_comment_write(core)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::comments_doc::encode_legacy as encode;
     use crate::doc::Board;
     use crate::tool::Tool;
     use crate::ui::Panel;
     use crate::{Effect, Event, Store};
+    use serde::{Deserialize, Serialize};
 
     struct NullStore;
     impl Store for NullStore {
@@ -1439,37 +1558,36 @@ mod tests {
         assert!(core.panel(Panel::Comments).unwrap().find("comments:draft:@board").is_some());
         assert!(tree.find("comments:prio:row").is_some());
         assert!(tree.find("comments:draft:item").is_some());
-        let raw = &core.board.as_ref().unwrap().get("item").unwrap().comment;
-        assert!(!raw.is_empty());
-        let thread = parse(raw);
+        let thread = effective_thread(&core, "item").unwrap();
         assert_eq!(thread.entries.len(), 1);
         assert_eq!(thread.entries[0].label, "Critical");
+        assert!(core.board.as_ref().unwrap().get("item").unwrap().comment.is_empty(), "comments live in CommentsDoc, not Node.comment");
         let eid = thread.entries[0].id.clone();
 
         core.dispatch(
             Event::Ui(Panel::Comments, format!("comments:resolve:item:{eid}"), Value::Click),
             &Default::default(),
         );
-        assert!(parse(&core.board.as_ref().unwrap().get("item").unwrap().comment).entries[0].resolved);
+        assert!(effective_thread(&core, "item").unwrap().entries[0].resolved);
 
         core.dispatch(
             Event::Ui(Panel::Comments, format!("comments:delete:item:{eid}"), Value::Click),
             &Default::default(),
         );
-        assert!(core.board.as_ref().unwrap().get("item").unwrap().comment.is_empty());
+        assert!(effective_thread(&core, "item").unwrap().entries.is_empty());
 
-        // Board mode writes the board's own thread, one undo step.
+        // Board mode writes to CommentsDoc without pushing onto canvas Undo.
         core.selection.clear();
         core.dispatch(
             Event::Ui(Panel::Comments, "comments:text:@board".into(), Value::Text("Board note".into())),
             &Default::default(),
         );
-        assert_eq!(parse(core.board.as_ref().unwrap().comment()).entries.len(), 1);
+        assert_eq!(effective_thread(&core, "@board").unwrap().entries.len(), 1);
         let tree = core.panel(Panel::Comments).unwrap();
         assert!(tree.find("comments:title").is_some());
         let state = core.ui_state(false, false);
         core.dispatch(Event::Run(crate::action::Action::Undo), &state);
-        assert!(core.board.as_ref().unwrap().comment().is_empty());
+        assert_eq!(effective_thread(&core, "@board").unwrap().entries.len(), 1, "canvas Undo does not undo comments");
 
         // Close buttons close item card and side panels even though SIDE_PANELS are excluded from popover_open.
         core.selection = vec!["item".into()];
@@ -1502,13 +1620,13 @@ mod tests {
         core.dispatch(Event::Viewport([0., 0., 1440., 900.]), &Default::default());
         core.dialog = Some(Panel::Comments);
 
-        // Post an item comment; board thread is empty, yet topbar unread dot activates.
+        // Post an item comment; board thread is empty, yet core_has_open_comments activates and highlight renders.
         core.dispatch(
             Event::Ui(Panel::Comments, "comments:text:hero".into(), Value::Text("Check lighting".into())),
             &Default::default(),
         );
-        let topbar = core.panel(Panel::TopBar).unwrap();
-        assert!(topbar.find("topbar:comments:unread").is_some());
+        assert!(core_has_open_comments(&core));
+        assert_eq!(core.comment_highlights().len(), 1);
 
         // Board comments panel lists the commented item grouped under comments:board:hero; clicking focuses it.
         core.selection.clear();
@@ -1522,8 +1640,8 @@ mod tests {
         assert_eq!(core.selection, vec!["hero".to_string()]);
         assert_ne!(core.camera, cam_before);
 
-        // Reply to the comment and edit our own comment; both persist in item.comment.
-        let eid = parse(&core.board.as_ref().unwrap().get("hero").unwrap().comment).entries[0].id.clone();
+        // Reply to the comment and edit our own comment; both persist in CommentsDoc.
+        let eid = effective_thread(&core, "hero").unwrap().entries[0].id.clone();
         core.dispatch(
             Event::Ui(Panel::Comments, format!("comments:reply-open:hero:{eid}"), Value::Click),
             &Default::default(),
@@ -1536,7 +1654,7 @@ mod tests {
             Event::Ui(Panel::Comments, format!("comments:reply-post:hero:{eid}"), Value::Click),
             &Default::default(),
         );
-        let thread = parse(&core.board.as_ref().unwrap().get("hero").unwrap().comment);
+        let thread = effective_thread(&core, "hero").unwrap();
         assert_eq!(thread.entries[0].replies.len(), 1);
         assert_eq!(thread.entries[0].replies[0].text, "On it");
 
@@ -1552,7 +1670,7 @@ mod tests {
             Event::Ui(Panel::Comments, format!("comments:edit-save:hero:{eid}"), Value::Click),
             &Default::default(),
         );
-        let thread = parse(&core.board.as_ref().unwrap().get("hero").unwrap().comment);
+        let thread = effective_thread(&core, "hero").unwrap();
         assert_eq!(thread.entries[0].text, "Check rim light");
         assert!(thread.entries[0].edited);
 
@@ -1561,11 +1679,9 @@ mod tests {
             Event::Set("displayName".into(), settings::Value::Text("Other".into())),
             &Default::default(),
         );
-        let mut foreign = core.board.as_ref().unwrap().get("hero").unwrap().clone();
-        let mut thread = parse(&foreign.comment);
-        thread.entries[0].author_id = "node:another-device".into();
-        foreign.comment = encode(&thread);
-        let _ = core.commit_board(ref_editor::Command::Put { items: vec![foreign] });
+        let mut foreign_entry = core.comments.as_ref().unwrap().thread_raw("hero").unwrap().entries[&eid].clone();
+        foreign_entry.author_id = "node:another-device".into();
+        core.comments.as_mut().unwrap().put_entry("hero", &foreign_entry).unwrap();
         let panel = core.panel(Panel::ItemComments).unwrap();
         assert!(panel.find(&format!("comments:edit-open:hero:{eid}")).is_none());
         assert!(panel.find(&format!("comments:delete:hero:{eid}")).is_none());
@@ -1581,7 +1697,7 @@ mod tests {
             Event::Ui(Panel::Comments, format!("comments:delete:hero:{eid}"), Value::Click),
             &Default::default(),
         );
-        assert_eq!(parse(&core.board.as_ref().unwrap().get("hero").unwrap().comment).entries[0].text, "Check rim light");
+        assert_eq!(effective_thread(&core, "hero").unwrap().entries[0].text, "Check rim light");
     }
 
     /// Somewhere between 20:00 and 14:09 UTC, so a UTC clock and a UTC+7 clock disagree (QA: 14:09 vs 21:09).
@@ -1629,13 +1745,14 @@ mod tests {
     }
 
     fn store_comment(core: &mut Core, item_id: &str, thread: &Thread) {
+        core.comments = crate::comments_doc::CommentsDoc::new("board", None).ok();
         let mut item = core.board.as_ref().unwrap().get(item_id).unwrap().clone();
         item.comment = encode(thread);
         let _ = core.commit_board(ref_editor::Command::Put { items: vec![item] });
     }
 
     fn read_comment(core: &Core, item_id: &str) -> Thread {
-        parse(&core.board.as_ref().unwrap().get(item_id).unwrap().comment)
+        effective_thread(core, item_id).unwrap()
     }
 
     fn text_of(core: &Core, panel: Panel, id: &str) -> Option<String> {
@@ -1834,21 +1951,26 @@ mod tests {
         );
         submit(&mut core, &format!("comments:reply-draft:item:{id}"), "On it");
 
-        // The old peer parses the thread (it requires `when`) and shows the clock it always did.
-        let raw = core.board.as_ref().unwrap().get("item").unwrap().comment.clone();
+        // The old peer parses the serialized thread (it requires `when`) and shows the clock it always did.
+        let raw = encode(&read_comment(&core, "item"));
         let json = raw.strip_prefix("miref-comments:v1:").unwrap();
         let mut old: OldThread = serde_json::from_str(json).expect("an old build parses a new thread");
         assert_eq!(old.entries[0].when, "14:09");
         assert_eq!(old.entries[0].replies[0].when, "14:09");
 
-        // It rewrites the thread (adds its own reply), dropping `at_ms` and `author_id` it does not know.
+        // It rewrites the legacy item.comment (adds its own reply), dropping `at_ms` and `author_id` it does not know.
         old.entries[0].replies.push(OldReply { id: "r-old".into(), author: "Ana".into(), text: "Seen".into(), when: "14:10".into() });
         let mut item = core.board.as_ref().unwrap().get("item").unwrap().clone();
         item.comment = format!("miref-comments:v1:{}", serde_json::to_string(&old).unwrap());
         let _ = core.commit_board(ref_editor::Command::Put { items: vec![item] });
 
-        // Here the entry and my reply stay mine and keep their local time; the old peer's reply is not mine.
-        let reply_id = read_comment(&core, "item").entries[0].replies[0].id.clone();
+        // Mixed-version union surfaces the old peer's reply while keeping our entry/reply mine and local-timed.
+        let merged = read_comment(&core, "item");
+        assert_eq!(merged.entries[0].replies.len(), 2);
+        // The old peer's reply surfaces under its parent-namespaced legacy id (`legacy-r-<parent>-r-old`).
+        let old_id = merged.entries[0].replies.iter().find(|r| r.text == "Seen").unwrap().id.clone();
+        assert!(old_id.starts_with("legacy-r-") && old_id.ends_with("-r-old"), "{old_id}");
+        let reply_id = merged.entries[0].replies.iter().find(|r| r.text == "On it").unwrap().id.clone();
         let panel = core.panel(Panel::ItemComments).unwrap();
         assert!(panel.find(&format!("comments:edit-open:item:{id}")).is_some(), "still mine after the rewrite");
         assert_eq!(text_of(&core, Panel::ItemComments, &format!("comments:entry:author:item:{id}")).as_deref(), Some("Me"));
@@ -1858,7 +1980,7 @@ mod tests {
             Some("21:09"),
         );
         assert!(find_own_reply_text(&core, "item", &id, &reply_id).is_some());
-        assert!(find_own_reply_text(&core, "item", &id, "r-old").is_none());
+        assert!(find_own_reply_text(&core, "item", &id, &old_id).is_none());
 
         // Fields from a newer build survive a rewrite here.
         let newer = format!(
@@ -1952,5 +2074,43 @@ mod tests {
         submit(&mut core, "comments:draft:item", "Keep me");
         assert_eq!(read_comment(&core, "item").entries.len(), 2, "a locked item takes no comment");
         assert_eq!(core.setting_drafts.get(":comments:draft:item").map(String::as_str), Some("Keep me"));
+    }
+
+    #[test]
+    fn concurrent_posts_on_two_devices_at_same_timestamp_produce_distinct_ids() {
+        let mut item = crate::tool::place(Tool::Rectangle, [100., 100.], 1., 0).unwrap();
+        item.id = "item".into();
+        let board_snap = Board::from_items("Board", vec![item], 1).unwrap().snapshot().unwrap();
+        let base_comments = crate::comments_doc::CommentsDoc::new("b-conc", None).unwrap().snapshot().unwrap();
+
+        let setup_core = |seed: u64| {
+            let mut c = Core::new(Box::new(NullStore), seed);
+            c.dispatch(Event::Open(Board::from_snapshot(&board_snap, seed).unwrap()), &Default::default());
+            c.comments = Some(crate::comments_doc::CommentsDoc::from_snapshot(&base_comments, Some("b-conc"), None).unwrap());
+            c.selection = vec!["item".into()];
+            c.dialog = Some(Panel::Comments);
+            c
+        };
+        let mut a = setup_core(1);
+        let mut b = setup_core(2);
+
+        // Both cores have identical initial thread state and mock clock `now_ms() == 0`.
+        a.dispatch(Event::Ui(Panel::Comments, "comments:text:item".into(), Value::Text("From A".into())), &Default::default());
+        b.dispatch(Event::Ui(Panel::Comments, "comments:text:item".into(), Value::Text("From B".into())), &Default::default());
+        let id_a = effective_thread(&a, "item").unwrap().entries[0].id.clone();
+        let id_b = effective_thread(&b, "item").unwrap().entries[0].id.clone();
+        assert_ne!(id_a, id_b, "concurrent entry posts must receive replica-unique IDs");
+
+        // Concurrent replies to the same parent entry at the same timestamp also get distinct IDs.
+        let parent_id = id_a.clone();
+        let snap_with_entry = a.comments.as_ref().unwrap().snapshot().unwrap();
+        b.comments = Some(crate::comments_doc::CommentsDoc::from_snapshot(&snap_with_entry, Some("b-conc"), None).unwrap());
+        for (core, text) in [(&mut a, "Reply A"), (&mut b, "Reply B")] {
+            core.dispatch(Event::Ui(Panel::Comments, format!("comments:reply-draft:item:{parent_id}"), Value::Text(text.into())), &Default::default());
+            core.dispatch(Event::Ui(Panel::Comments, format!("comments:reply-post:item:{parent_id}"), Value::Click), &Default::default());
+        }
+        let rep_a = effective_thread(&a, "item").unwrap().entries[0].replies[0].id.clone();
+        let rep_b = effective_thread(&b, "item").unwrap().entries[0].replies[0].id.clone();
+        assert_ne!(rep_a, rep_b, "concurrent reply posts must receive replica-unique IDs");
     }
 }

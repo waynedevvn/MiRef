@@ -4,15 +4,20 @@ use crate::i18n::{tr, tr_key};
 use crate::{Core, Effect};
 
 /// The signed-in Google account.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct User {
     /// Google subject id.
+    #[serde(default)]
     pub sub: String,
     /// Email, lower case.
+    #[serde(default)]
     pub email: String,
     /// Display name.
+    #[serde(default)]
     pub name: String,
     /// Photo URL, empty for none.
+    #[serde(default)]
     pub picture: String,
 }
 
@@ -55,6 +60,8 @@ pub enum Out {
     },
     /// Download Google's signing keys (`In::Certs`).
     FetchCerts,
+    /// Cancel an in-progress browser sign-in flow and invalidate any pending state.
+    CancelSignIn,
 }
 
 /// Action to resume when the user explicitly clicks Retry after a sign-in failure.
@@ -154,6 +161,7 @@ fn clear_signed_out_session(core: &mut Core) -> (Vec<Effect>, bool) {
     core.avatar_requested.clear();
     core.access.token = None;
     core.access.pending_token = None;
+    core.access.certs_in_flight = false;
     core.access.resume_host = None;
     core.access.resume_link = None;
     core.access.pending.clear();
@@ -162,6 +170,7 @@ fn clear_signed_out_session(core: &mut Core) -> (Vec<Effect>, bool) {
     core.access.request_roles.clear();
     core.access.dismissed_alert.clear();
     core.access.share_board = None;
+    crate::access::clear_session_state(core);
     core.popover = None;
     crate::access::drop_all_peer_tickets(core);
     let mut effects = Vec::new();
@@ -188,9 +197,24 @@ fn clear_signed_out_session(core: &mut Core) -> (Vec<Effect>, bool) {
     (effects, was_waiting)
 }
 
+/// Cancel an in-progress Google sign-in so the user can retry (e.g. after dismissing a popup).
+pub fn cancel_sign_in(core: &mut Core) -> Vec<Effect> {
+    if !core.auth.busy {
+        return vec![];
+    }
+    core.auth.busy = false;
+    core.auth.error.clear();
+    core.auth.error_dismissed = false;
+    core.auth.retry = None;
+    core.access.pending_token = None;
+    core.access.certs_in_flight = false;
+    vec![Effect::Auth(Out::CancelSignIn), Effect::View]
+}
+
 /// Sign out of the current Google account, clearing local tokens, active sessions, and pending share flows.
 pub fn sign_out(core: &mut Core) -> Vec<Effect> {
     let mut effects = clear_signed_out_session(core).0;
+    crate::access::clear_local_hd(core, true);
     crate::panels::toasts::push_notice(
         core,
         tr("Signed out"),
@@ -251,8 +275,10 @@ pub fn on_auth(core: &mut Core, incoming: In) -> Vec<Effect> {
                 core.access.resume_host = None;
                 core.access.resume_link = None;
                 core.auth.retry = None;
+                crate::access::clear_local_hd(core, true);
                 return vec![Effect::View];
             }
+            crate::access::load_local_hd(core);
             let mut extra = Vec::new();
             if let Some(u) = &core.auth.user {
                 let pic = u.picture.clone();
@@ -287,6 +313,10 @@ pub fn on_auth(core: &mut Core, incoming: In) -> Vec<Effect> {
             Ok(effects)
         }),
         In::Failed(error) => {
+            if core.access.certs_in_flight || core.access.pending_token.is_some() {
+                core.access.certs_in_flight = false;
+                core.access.certs_fetch_failed = true;
+            }
             core.access.pending_token = None;
             Err(anyhow::anyhow!(error))
         }
@@ -338,6 +368,11 @@ pub fn apply_shared(core: &mut Core, user: Option<User>, client_id: &str) -> Vec
         core.access.client_id = client_id.to_owned();
         core.auth.configured = configured;
         core.auth.user = user;
+        if core.auth.user.is_none() {
+            crate::access::clear_local_hd(core, true);
+        } else {
+            crate::access::load_local_hd(core);
+        }
         effects.push(Effect::View);
         return effects;
     }
@@ -355,6 +390,9 @@ pub fn apply_shared(core: &mut Core, user: Option<User>, client_id: &str) -> Vec
         core.avatars.clear();
         core.avatar_requested.clear();
         core.auth.retry = None;
+        crate::access::clear_local_hd(core, true);
+    } else {
+        crate::access::load_local_hd(core);
     }
     vec![Effect::View]
 }
@@ -386,7 +424,12 @@ fn finish_token(core: &mut Core) -> anyhow::Result<Vec<Effect>> {
         }
         Err(error) if error.to_string() == "Unknown Google signing key" => {
             core.auth.busy = false;
-            Ok(crate::access::fetch_certs(core))
+            let effects = crate::access::fetch_certs_for_sign_in(core);
+            if effects.is_empty() && !core.access.certs_in_flight {
+                core.access.pending_token = None;
+                return Err(error);
+            }
+            Ok(effects)
         }
         Err(error) => {
             core.access.pending_token = None;

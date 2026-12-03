@@ -1312,7 +1312,7 @@ mod tests {
         fn frame(&self, _: Vec<u8>) {}
     }
 
-    const PEER_EDITOR_NODE: &str = "peer-remote";
+    fn peer_editor_node() -> String { ref_sync::node_id_from_key(&[6; 32]) }
 
     fn shared_session(session_id: u64) -> (BoardSession, MemStore, String) {
         let store = MemStore::default();
@@ -1326,7 +1326,7 @@ mod tests {
         let board_id = core.board_id().unwrap().to_owned();
 
         // Authorize owner + remote editor and host sync so ticks emit presence, local edits emit
-        // `net::Out::Doc`, and incoming `net::In::DocUpdate` from `PEER_EDITOR_NODE` applies.
+        // `net::Out::Doc`, and incoming `net::In::DocUpdate` from the editor applies.
         let node = TestDevice.node_id();
         let body = AccessBody {
             board: board_id.clone(),
@@ -1339,13 +1339,17 @@ mod tests {
                     role: Role::Owner,
                     nodes: vec![node],
                     picture: String::new(),
+                    expires_ms: None,
+                    sub: String::new(),
                 },
                 Member {
                     email: "peer@example.test".into(),
                     name: "Peer".into(),
                     role: Role::Editor,
-                    nodes: vec![PEER_EDITOR_NODE.into()],
+                    nodes: vec![peer_editor_node()],
                     picture: String::new(),
+                    expires_ms: None,
+                    sub: String::new(),
                 },
             ],
             ..Default::default()
@@ -1362,7 +1366,7 @@ mod tests {
         let _ = core.dispatch(
             Event::Net(net::In::PeerUp {
                 board: board_id.clone(),
-                node: PEER_EDITOR_NODE.into(),
+                node: peer_editor_node(),
                 user: net::PeerUser {
                     name: "Peer".into(),
                     email: "peer@example.test".into(),
@@ -1470,7 +1474,7 @@ mod tests {
         let update_bytes = remote_board.snapshot().unwrap();
         assert!(sender.send(SessionEvent::Core(Event::Net(net::In::DocUpdate {
             board: board_id.clone(),
-            node: PEER_EDITOR_NODE.into(),
+            node: peer_editor_node(),
             bytes: update_bytes,
         }))));
         let drained = hub.drain_for_session(&session, None);

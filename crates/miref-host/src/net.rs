@@ -34,6 +34,9 @@ pub fn apply_net_out(handle: &SyncHandle, user: &UserInfo, out: net::Out) {
         net::Out::KeepSend { board, frame } => handle.keeper_send(&board, frame),
         net::Out::KeepBlobs { board, blobs } => handle.keeper_blobs(&board, blobs.into_iter().map(to_sync_blob).collect()),
         net::Out::KeepRecord { board, bytes } => handle.send_keep(&board, bytes),
+        net::Out::CommentsJoin { board, version } => handle.join_comments(&board, version),
+        net::Out::CommentsDoc { board, to: Some(node), bytes } => handle.send_comments_to(&board, &node, bytes),
+        net::Out::CommentsDoc { board, to: None, bytes } => handle.send_comments(&board, bytes),
     }
 }
 
@@ -65,6 +68,9 @@ pub fn map_sync_event(event: SyncEvent) -> Option<net::In> {
         SyncEvent::KeeperFrame { board, bytes } => net::In::KeeperFrame { board, bytes },
         SyncEvent::KeepRecord { board, node, bytes } => net::In::KeepRecord { board, node, bytes },
         SyncEvent::KeptBlob { board, hash, ok, ct_hash } => net::In::KeptBlob { board, hash, ok, ct_hash },
+        SyncEvent::PeerCaps { board, node, share2 } => net::In::PeerCaps { board, node, share2 },
+        SyncEvent::CommentsHello { board, node, version } => net::In::CommentsHello { board, node, version },
+        SyncEvent::CommentsUpdate { board, node, bytes } => net::In::CommentsUpdate { board, node, bytes },
         SyncEvent::LiveFrame { .. } => return None,
     })
 }

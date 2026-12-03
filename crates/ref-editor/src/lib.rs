@@ -17,6 +17,8 @@ const GROUP_FILLS: &str = "studio:groupFills";
 const GROUP_LOCKS: &str = "studio:groupLocks";
 /// Side map `child_id -> parent_id` for item parenting; `parentId` never enters `studio:item:<id>`.
 const PARENTS: &str = "studio:parents";
+/// Side map used only for empty-semantics endorsing commits (signing over current DAG frontiers).
+const ENDORSE: &str = "studio:endorse";
 /// Undo depth used until `Editor::set_undo_limit` is called.
 pub const DEFAULT_UNDO_LIMIT: usize = 200;
 
@@ -902,11 +904,13 @@ pub struct Editor {
     doc: LoroDoc,
     history: undo::History,
     kept: usize,
+    commit_sub: Option<loro::Subscription>,
 }
 impl Editor {
     pub fn new(id: &str, title: &str) -> Result<Self> {
         ensure!(valid_id(id), "Invalid board ID");
         let doc = LoroDoc::new();
+        doc.set_change_merge_interval(-1);
         let meta = doc.get_map("studio");
         write(&meta, "version", &VERSION)?;
         write(&meta, "id", &id)?;
@@ -915,22 +919,68 @@ impl Editor {
         Ok(Self::wrap(doc))
     }
     fn wrap(doc: LoroDoc) -> Self {
+        doc.set_change_merge_interval(-1);
         Self {
             doc,
             history: undo::History::default(),
             kept: 0,
+            commit_sub: None,
         }
     }
     pub fn from_snapshot(bytes: &[u8]) -> Result<Self> {
+        Self::from_snapshot_verified(bytes, |_| Ok(()))
+    }
+
+    /// Verify the imported document before returning an editor for a remote first snapshot.
+    pub fn from_snapshot_verified(bytes: &[u8], verify: impl FnOnce(&LoroDoc) -> Result<()>) -> Result<Self> {
         let doc = LoroDoc::new();
-        doc.import(bytes)?;
+        doc.set_change_merge_interval(-1);
+        let status = doc.import(bytes)?;
+        if status.pending.as_ref().is_some_and(|p| !p.is_empty()) {
+            return Err(MissingHistory.into());
+        }
+        if doc.get_map("studio").get("id").is_none() && !doc.oplog_vv().is_empty() {
+            return Err(MissingHistory.into());
+        }
         let editor = Self::wrap(doc);
         editor.view()?;
+        verify(&editor.doc)?;
         Ok(editor)
     }
     /// Wrap an existing (possibly shared) document. Call `view()` to validate it.
     pub fn from_doc(doc: LoroDoc) -> Self {
         Self::wrap(doc)
+    }
+    /// Install a pre-commit hook that returns an optional commit message for each local commit.
+    pub fn set_commit_hook(
+        &mut self,
+        hook: impl Fn(&LoroDoc, &loro::PreCommitCallbackPayload) -> Option<String> + Send + Sync + 'static,
+    ) {
+        let doc = self.doc.clone();
+        self.commit_sub = Some(self.doc.subscribe_pre_commit(Box::new(move |payload| {
+            if let Some(msg) = hook(&doc, payload) {
+                payload.modifier.set_message(&msg);
+            }
+            true
+        })));
+    }
+    /// Remove any active pre-commit hook.
+    pub fn clear_commit_hook(&mut self) {
+        self.commit_sub = None;
+    }
+    /// Return the board id stored in `studio.id`.
+    pub fn doc_id(&self) -> Result<String> {
+        read::<String>(&self.doc.get_map("studio"), "id")
+    }
+    /// Return the committed oplog version vector.
+    pub fn oplog_vv(&self) -> loro::VersionVector {
+        self.doc.oplog_vv()
+    }
+    /// Append a no-op endorsing commit referencing all current DAG frontiers without touching undo history.
+    pub fn endorse(&mut self, tag: &str) -> Result<()> {
+        self.doc.get_map(ENDORSE).insert("at", tag)?;
+        self.doc.commit();
+        Ok(())
     }
     fn item(&self, id: &str) -> Result<Node> {
         let mut item = Self::parse_item(
@@ -1384,14 +1434,34 @@ impl Editor {
         self.import_updates_batch(std::slice::from_ref(&bytes.to_vec()))
     }
 
+    /// Validate incremental updates on a fork with a custom verifier before mutating the live document.
+    pub fn import_updates_verified(
+        &mut self,
+        bytes: &[u8],
+        verify: impl FnOnce(&LoroDoc, &loro::VersionVector, &loro::VersionVector) -> Result<()>,
+    ) -> Result<View> {
+        self.import_updates_batch_verified(std::slice::from_ref(&bytes.to_vec()), verify)
+    }
+
     /// [`Self::import_updates`] for several updates (or snapshots) at once: one check on the fork and one view for
     /// all of them, instead of one per update (each view reads every item).
     pub fn import_updates_batch(&mut self, updates: &[Vec<u8>]) -> Result<View> {
+        self.import_updates_batch_verified(updates, |_, _, _| Ok(()))
+    }
+
+    /// [`Self::import_updates_batch`] running `verify` on the forked `probe` document over the newly
+    /// introduced `(before_vv, after_vv)` spans before mutating `self.doc`.
+    pub fn import_updates_batch_verified(
+        &mut self,
+        updates: &[Vec<u8>],
+        verify: impl FnOnce(&LoroDoc, &loro::VersionVector, &loro::VersionVector) -> Result<()>,
+    ) -> Result<View> {
         let id = read::<String>(&self.doc.get_map("studio"), "id")?;
         // A board id written by the updates themselves must be ours. Checking only the merged view is not
         // enough: two concurrent `id` writes resolve by peer id, so another board could win or lose at random.
         for update in updates {
             let alone = LoroDoc::new();
+            alone.set_change_merge_interval(-1);
             if alone.import(update).is_ok()
                 && let Ok(other) = read::<String>(&alone.get_map("studio"), "id")
             {
@@ -1399,10 +1469,17 @@ impl Editor {
             }
         }
         let probe = LoroDoc::new();
+        probe.set_change_merge_interval(-1);
         probe.import(&self.snapshot()?)?;
-        probe.import_batch(updates)?;
-        let view = Self::wrap(probe).view()?;
+        let before_vv = probe.oplog_vv();
+        let status = probe.import_batch(updates)?;
+        if status.pending.as_ref().is_some_and(|p| !p.is_empty()) {
+            return Err(MissingHistory.into());
+        }
+        let after_vv = probe.oplog_vv();
+        let view = Self::wrap(probe.clone()).view()?;
         ensure!(view.id == id, "Cannot merge different boards");
+        verify(&probe, &before_vv, &after_vv)?;
         self.doc.import_batch(updates)?;
         self.view()
     }
@@ -1420,6 +1497,15 @@ impl Editor {
         }
     }
     pub fn merge(&mut self, bytes: &[u8]) -> Result<View> {
+        self.merge_verified(bytes, |_, _, _| Ok(()))
+    }
+
+    /// Validate a remote snapshot on a fork with a custom verifier before mutating `self.doc`.
+    pub fn merge_verified(
+        &mut self,
+        bytes: &[u8],
+        verify: impl FnOnce(&LoroDoc, &loro::VersionVector, &loro::VersionVector) -> Result<()>,
+    ) -> Result<View> {
         let remote = Self::from_snapshot(bytes)?;
         ensure!(
             remote.view()?.id == self.view()?.id,
@@ -1427,9 +1513,17 @@ impl Editor {
         );
         // Validate the merged result on a fork before changing the live document.
         let probe = LoroDoc::new();
+        probe.set_change_merge_interval(-1);
         probe.import(&self.snapshot()?)?;
-        probe.import(bytes)?;
-        Self::wrap(probe).view()?;
+        let before_vv = probe.oplog_vv();
+        let status = probe.import(bytes)?;
+        ensure!(
+            status.pending.as_ref().is_none_or(|p| p.is_empty()),
+            "Cannot merge board snapshot with pending missing dependencies"
+        );
+        let after_vv = probe.oplog_vv();
+        Self::wrap(probe.clone()).view()?;
+        verify(&probe, &before_vv, &after_vv)?;
         self.doc.import(bytes)?;
         self.view()
     }
@@ -1442,6 +1536,24 @@ pub fn is_valid_version(bytes: &[u8]) -> bool {
 
 /// Compare two encoded Loro version vectors independent of map serialization order.
 /// Returns `None` if either slice fails to decode.
+/// An update (or batch) that builds on history this document does not hold yet. It is refused whole, but it is not
+/// bad: the caller keeps the bytes and imports them again once the missing history has arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingHistory;
+
+impl std::fmt::Display for MissingHistory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Update arrived before the history it builds on")
+    }
+}
+
+impl std::error::Error for MissingHistory {}
+
+/// True when `error` is (or wraps) [`MissingHistory`].
+pub fn is_missing_history(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.is::<MissingHistory>())
+}
+
 pub fn versions_equal(a: &[u8], b: &[u8]) -> Option<bool> {
     let va = if a.is_empty() {
         loro::VersionVector::new()
@@ -2584,5 +2696,123 @@ mod tests {
         assert!(e.view().unwrap().items.is_empty());
         assert!(e.view().unwrap().groups.is_empty());
         assert!(!e.view().unwrap().undo);
+    }
+
+    #[test]
+    fn commit_hook_and_verified_imports_inspect_spans_without_merging_or_mutating() {
+        let mut a = Editor::new("b-hook", "Board").unwrap();
+        let seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seq_clone = seq.clone();
+        a.set_commit_hook(move |doc, payload| {
+            let id = payload.change_meta.id;
+            let changes = doc.export_json_in_id_span(loro::IdSpan::new(
+                id.peer,
+                id.counter,
+                id.counter + payload.change_meta.len as i32,
+            ));
+            assert_eq!(changes.len(), 1);
+            let n = seq_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Some(format!("sig:{n}"))
+        });
+        let base_snap = a.snapshot().unwrap();
+        let base_ver = a.version();
+        a.execute(Command::Put { items: vec![node("n1")] }).unwrap();
+        a.execute(Command::Put { items: vec![node("n2")] }).unwrap();
+        let updates = a.updates_since(&base_ver).unwrap();
+
+        let mut b = Editor::from_snapshot(&base_snap).unwrap();
+        // Rejection leaves `b` completely untouched.
+        let err = b
+            .import_updates_batch_verified(&[updates.clone()], |probe, before, after| {
+                let mut msgs = Vec::new();
+                for (peer, &end) in after.iter() {
+                    let start = before.get(peer).copied().unwrap_or(0);
+                    if end > start {
+                        for ch in probe.export_json_in_id_span(loro::IdSpan::new(*peer, start, end)) {
+                            msgs.push(ch.msg.unwrap_or_default());
+                        }
+                    }
+                }
+                assert_eq!(msgs, vec!["sig:1".to_string(), "sig:2".to_string()]);
+                anyhow::bail!("rejected by verifier");
+            })
+            .unwrap_err();
+        assert_eq!(err.to_string(), "rejected by verifier");
+        assert!(b.view().unwrap().items.is_empty());
+
+        // Acceptance imports both commits and preserves distinct messages.
+        let view = b
+            .import_updates_batch_verified(&[updates], |_, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(view.items.len(), 2);
+
+        // `endorse` creates a signed commit referencing current frontiers without adding an undo step.
+        let before_endorse = a.oplog_vv();
+        a.endorse("rev-2").unwrap();
+        let after_endorse = a.oplog_vv();
+        assert_ne!(before_endorse, after_endorse);
+        let snap = a.snapshot().unwrap();
+        let mut c = Editor::from_snapshot(&base_snap).unwrap();
+        assert!(c.merge_verified(&snap, |_, _, _| anyhow::bail!("deny merge")).is_err());
+        assert!(c.view().unwrap().items.is_empty());
+        assert_eq!(c.merge_verified(&snap, |_, _, _| Ok(())).unwrap().items.len(), 2);
+    }
+
+    #[test]
+    fn pending_updates_stay_outside_live_doc_until_complete_batch_passes_verification() {
+        let mut a = Editor::new("b-pend", "Board").unwrap();
+        let base_snap = a.snapshot().unwrap();
+        let v0 = a.version();
+        a.execute(Command::Put { items: vec![node("n1")] }).unwrap();
+        let u1 = a.updates_since(&v0).unwrap();
+        let v1 = a.version();
+        a.execute(Command::Put { items: vec![node("n2")] }).unwrap();
+        let u2 = a.updates_since(&v1).unwrap();
+
+        // Receiving `u2` without its dependency `u1` must fail and leave `b` free of pending bytes,
+        // so subsequently importing `u1` alone does not surface unverified `u2`.
+        let mut b = Editor::from_snapshot(&base_snap).unwrap();
+        let refused = b.import_updates_verified(&u2, |_, _, _| Ok(())).unwrap_err();
+        assert!(is_missing_history(&refused), "{refused:#}");
+        let view_after_u1 = b.import_updates_verified(&u1, |_, _, _| Ok(())).unwrap();
+        assert_eq!(
+            view_after_u1.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["n1"]
+        );
+
+        // Sending the complete out-of-order batch `[u2, u1]` resolves dependencies and passes verification.
+        let mut c = Editor::from_snapshot(&base_snap).unwrap();
+        let view_batch = c
+            .import_updates_batch_verified(&[u2, u1], |_probe, before, after| {
+                let mut seen = 0usize;
+                for (peer, &end) in after.iter() {
+                    let start = before.get(peer).copied().unwrap_or(0);
+                    if end > start {
+                        seen += 1;
+                    }
+                }
+                anyhow::ensure!(seen > 0, "expected verified changes");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(view_batch.items.len(), 2);
+    }
+
+    #[test]
+    fn from_snapshot_returns_missing_history_for_incremental_updates() {
+        let mut a = Editor::new("b-first", "Board").unwrap();
+        let v0 = a.version();
+        a.execute(Command::Put { items: vec![node("n1")] }).unwrap();
+        let delta = a.updates_since(&v0).unwrap();
+        let err = Editor::from_snapshot(&delta).err().expect("expected MissingHistory");
+        assert!(is_missing_history(&err), "incremental delta must return MissingHistory: {err:#}");
+
+        // A concurrent update with no pending deps that still lacks `studio.id` also returns MissingHistory.
+        let bare = LoroDoc::new();
+        bare.get_map("studio:item:x").insert("id", "x").unwrap();
+        bare.commit();
+        let bare_bytes = bare.export(ExportMode::Snapshot).unwrap();
+        let err = Editor::from_snapshot(&bare_bytes).err().expect("expected MissingHistory");
+        assert!(is_missing_history(&err), "update without studio.id must return MissingHistory: {err:#}");
     }
 }

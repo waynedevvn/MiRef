@@ -74,7 +74,7 @@
   {/if}
   <input
     id={`field-${node.id}`}
-    type="text"
+    type={node.id === 'share:password:input' || /^share:rlink:(view|comment|edit):password$/.test(node.id) ? 'password' : 'text'}
     class="miref-input"
     value={draft}
     placeholder={widget.placeholder || undefined}

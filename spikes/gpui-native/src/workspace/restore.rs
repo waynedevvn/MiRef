@@ -1301,12 +1301,15 @@ mod tests {
                 role: ref_core::access::Role::Owner,
                 nodes: vec![owner_node.clone()],
                 picture: String::new(),
+                expires_ms: None,
+                sub: String::new(),
             }],
             guests: vec![ref_core::access::Guest {
                 node: guest_node.clone(),
                 name: "Guest".into(),
                 role: ref_core::access::Role::Editor,
                 link: "l1".into(),
+                expires_ms: None,
             }],
             ..Default::default()
         };
@@ -1342,6 +1345,8 @@ mod tests {
                 role: ref_core::access::Role::Owner,
                 nodes: vec![owner_node.clone()],
                 picture: String::new(),
+                expires_ms: None,
+                sub: String::new(),
             }],
             ..Default::default()
         };

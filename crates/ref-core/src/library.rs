@@ -1,6 +1,7 @@
 //! Studio-compatible boards, recents, assets and file operations through `Store`.
+use crate::comments_doc::{BOARD_TARGET, CommentsDoc};
 use crate::i18n::{tr, trf};
-use crate::{Core, Effect, Event, ProcessState, access, doc::Board, theme, versions};
+use crate::{Core, Effect, Event, ProcessState, access, doc::Board, op_sign, theme, versions};
 use anyhow::{Context, Result, ensure};
 use ref_editor::{Command, Editor, Kind, Node};
 #[cfg(feature = "cpu-export")]
@@ -1599,6 +1600,9 @@ pub fn save_result(core: &mut Core) -> Result<()> {
     let Some(board) = core.board.as_ref() else { return Ok(()) };
     let snapshot = board.snapshot()?;
     persist(core, &id, board.title(), &snapshot)?;
+    if core.comments_dirty {
+        save_comments(core)?;
+    }
     core.library.pending_text_fill = None;
     core.library.saved = snapshot.clone();
     core.library.observed = snapshot;
@@ -1608,6 +1612,33 @@ pub fn save_result(core: &mut Core) -> Result<()> {
     core.library.save_failed = false;
     if core.library.assets_unflushed {
         flush_assets(core)?;
+    }
+    Ok(())
+}
+
+/// Persist the open board's [`CommentsDoc`] to `boards/<id>/comments.loro`.
+pub(crate) fn save_comments(core: &mut Core) -> Result<()> {
+    let Some(id) = core.board_id.clone() else { return Ok(()) };
+    if core.comments_load_failed || core.library.locked_by.is_some() || core.library.folder_busy {
+        return Ok(());
+    }
+    match check_write_claim(core, &id) {
+        WriteClaim::Owned => {}
+        WriteClaim::Foreign(owner) => {
+            make_read_only(core, &id, owner);
+            return Ok(());
+        }
+        WriteClaim::Unverified => {
+            anyhow::bail!("{}", tr("Could not save board. Try again."));
+        }
+    }
+    let Some(comments) = core.comments.as_ref() else { return Ok(()) };
+    let path = format!("boards/{id}/comments.loro");
+    if !comments.is_empty() || core.comments_dirty || core.store.exists(&path) {
+        let bytes = comments.snapshot()?;
+        core.store.write(&path, &bytes)?;
+        core.comments_dirty = false;
+        invalidate_cache(core);
     }
     Ok(())
 }
@@ -1649,7 +1680,7 @@ pub fn tick(core: &mut Core) -> Vec<Effect> {
         // The shell's tick is the first observation of the committed change.
         core.library.changed_at = Some(now.saturating_sub(1000));
     }
-    if (core.library.dirty || core.library.pending_text_fill.is_some())
+    if (core.library.dirty || core.library.pending_text_fill.is_some() || core.comments_dirty)
         && now.saturating_sub(core.library.changed_at.unwrap_or(core.library.saved_at)) >= 1000
     { save(core) } else { Vec::new() }
 }
@@ -1695,6 +1726,9 @@ fn open_with_lock(core: &mut Core, id: &str, force: bool) -> Vec<Effect> {
         if !keep_writer {
             start_writer(core, id, now, claim);
         }
+        if let Err(err) = load_and_migrate_comments(core, id) {
+            effects.push(Effect::Error(err.to_string()));
+        }
         core.library.assets = read_asset_catalog(core, id).unwrap_or_default();
         core.library.assets_base = core.library.assets.clone();
         crate::sync::load_pending_uploads(core, id);
@@ -1710,6 +1744,56 @@ fn open_with_lock(core: &mut Core, id: &str, force: bool) -> Vec<Effect> {
         Ok(effects)
     })();
     result.unwrap_or_else(|e| vec![Effect::Error(e.to_string())])
+}
+
+pub(crate) fn load_and_migrate_comments(core: &mut Core, id: &str) -> Result<()> {
+    let rev = core.open_access_rev();
+    let path = format!("boards/{id}/comments.loro");
+    let mut comments = if core.store.exists(&path) {
+        let Some(bytes) = core.store.read(&path) else {
+            // The file exists but cannot be read: never leave the empty doc from `Event::Open` armed to overwrite it.
+            core.comments = None;
+            core.comments_dirty = false;
+            core.comments_load_failed = true;
+            anyhow::bail!("Could not read comments snapshot");
+        };
+        match CommentsDoc::from_snapshot(&bytes, Some(id), None) {
+            Ok(doc) => {
+                core.comments_load_failed = false;
+                doc
+            }
+            Err(err) => {
+                core.comments = None;
+                core.comments_dirty = false;
+                core.comments_load_failed = true;
+                return Err(err).context("Could not load comments snapshot");
+            }
+        }
+    } else {
+        core.comments_load_failed = false;
+        match CommentsDoc::new_with_device(id, &mut core.device, rev) {
+            Ok(doc) => doc,
+            Err(err) => {
+                core.comments = None;
+                core.comments_dirty = false;
+                return Err(err);
+            }
+        }
+    };
+    let can_migrate = !crate::sync::read_only(core) && core.library.locked_by.is_none();
+    let migrated = if can_migrate
+        && let Some(board) = core.board.as_ref()
+    {
+        op_sign::with_device_signing(&mut core.device, rev, || comments.migrate_from_board(board))?
+    } else {
+        false
+    };
+    core.comments = Some(comments);
+    core.comments_dirty = migrated;
+    if migrated {
+        save_comments(core)?;
+    }
+    Ok(())
 }
 
 fn start_writer(core: &mut Core, id: &str, now: u64, claim: Result<Option<LocalBoardLock>, String>) {
@@ -1818,8 +1902,11 @@ pub fn rename(core: &mut Core, id: &str, title: &str) -> Vec<Effect> {
 pub fn duplicate_board(core: &mut Core, id: &str) -> Vec<Effect> {
     let result = (|| -> Result<String> {
         ensure!(valid_id(id), "Invalid board id");
-        if core.board_id.as_deref() == Some(id) && core.library.dirty {
+        if core.board_id.as_deref() == Some(id) && (core.library.dirty || core.comments_dirty) {
             save_result(core)?;
+            if core.comments_dirty {
+                save_comments(core)?;
+            }
         }
         let bytes = core.store.read(&format!("boards/{id}/doc.loro")).context(tr("Board not found on device"))?;
         let view = Editor::from_snapshot(&bytes)?.view()?;
@@ -1829,14 +1916,41 @@ pub fn duplicate_board(core: &mut Core, id: &str) -> Vec<Effect> {
         let new_title = trf("{title} copy", &[("title", base_title)]);
         let mut editor = Editor::new(&new_id, &new_title)?;
         if !view.items.is_empty() {
-            editor.execute(Command::Put { items: view.items })?;
+            editor.execute(Command::Put { items: view.items.clone() })?;
         }
         if !view.groups.is_empty() {
-            editor.execute(Command::PutGroups { groups: view.groups })?;
+            editor.execute(Command::PutGroups { groups: view.groups.clone() })?;
         }
         if !view.comment.is_empty() {
-            editor.execute(Command::Comment { comment: view.comment })?;
+            editor.execute(Command::Comment { comment: view.comment.clone() })?;
         }
+        let src_comments = if core.board_id.as_deref() == Some(id) {
+            if core.comments_load_failed {
+                anyhow::bail!("Comments snapshot could not be loaded");
+            }
+            core.comments
+                .as_ref()
+                .map(|c| c.snapshot().and_then(|b| CommentsDoc::from_snapshot(&b, Some(id), None)))
+                .transpose()?
+        } else {
+            let path = format!("boards/{id}/comments.loro");
+            if core.store.exists(&path) {
+                let b = core.store.read(&path).context("Could not read comments snapshot")?;
+                Some(CommentsDoc::from_snapshot(&b, Some(id), None)?)
+            } else {
+                None
+            }
+        };
+        let cloned_comments = if let Some(src_c) = src_comments {
+            op_sign::with_device_signing(&mut core.device, 0, || {
+                src_c.clone_for_board(&new_id, Some(&view), None)
+            })?
+        } else {
+            let empty = CommentsDoc::new_with_device(id, &mut core.device, 0)?;
+            op_sign::with_device_signing(&mut core.device, 0, || {
+                empty.clone_for_board(&new_id, Some(&view), None)
+            })?
+        };
         let assets: BTreeMap<String, Asset> = core
             .store
             .read(&format!("boards/{id}/assets.json"))
@@ -1864,6 +1978,10 @@ pub fn duplicate_board(core: &mut Core, id: &str) -> Vec<Effect> {
             write_json(core, &format!("boards/{new_id}/assets.json"), &assets)?;
         }
         persist(core, &new_id, &new_title, &editor.snapshot()?)?;
+        if !cloned_comments.is_empty() {
+            core.store
+                .write(&format!("boards/{new_id}/comments.loro"), &cloned_comments.snapshot()?)?;
+        }
         let src_meta = json(core, &format!("boards/{id}/board.json"));
         let dropped = src_meta.get("importDropped").filter(|v| v.is_object());
         let text_fill = src_meta.get("textFill").filter(|v| v.is_string());
@@ -1907,6 +2025,7 @@ pub fn delete(core: &mut Core, id: &str) -> Vec<Effect> {
             return Err(error.into());
         }
         core.sync.pending_blobs.remove(id);
+        crate::sync::clear_held_updates(core, id);
         access::forget(core, id);
         let mut recent = recents(core);
         recent.retain(|r| r.id != id);
@@ -1922,6 +2041,9 @@ pub fn delete(core: &mut Core, id: &str) -> Vec<Effect> {
             // The session identity outlives the board: this core keeps owning its next lock.
             let session_id = core.library.session_id;
             core.board = None;
+            core.comments = None;
+            core.comments_dirty = false;
+            core.comments_load_failed = false;
             core.board_id = None;
             core.focus.clear();
             core.selection.clear();
@@ -2629,6 +2751,9 @@ pub fn close_board(core: &mut Core) -> Vec<Effect> {
         if core.library.locked_by.is_none() && core.library.dirty {
             effects = save(core);
         }
+        if core.comments_dirty {
+            let _ = save_comments(core);
+        }
         release_writer(core, &id);
     }
     effects
@@ -2746,6 +2871,9 @@ pub(crate) fn on_folder_switched(core: &mut Core, path: String, result: Result<(
             }
             core.media.startup_error = None;
             core.board = None;
+            core.comments = None;
+            core.comments_dirty = false;
+            core.comments_load_failed = false;
             core.board_id = None;
             core.focus.clear();
             core.selection.clear();
@@ -3110,9 +3238,38 @@ pub fn export_board(core: &mut Core, id: &str) -> Vec<Effect> {
 #[cfg(not(feature = "cpu-export"))]
 pub fn export_board(_core: &mut Core, _id: &str) -> Vec<Effect> { Vec::new() }
 
+const PUR_BOARD_COMMENT_TAG: &str = "miref-board-comments:v1:";
+
+#[cfg(feature = "cpu-export")]
+fn effective_comment_for_export(
+    comments: Option<&CommentsDoc>,
+    target_id: &str,
+    legacy: &str,
+) -> Option<String> {
+    let encoded = match comments {
+        Some(doc) => doc.encode_effective_thread(target_id, legacy),
+        None => legacy.to_owned(),
+    };
+    (!encoded.is_empty()).then_some(encoded)
+}
+
 #[cfg(feature = "cpu-export")]
 fn export_contents(core: &Core, board: &Board, board_id: Option<&str>, legacy: bool) -> Vec<Effect> {
     let result = (|| -> Result<Vec<Effect>> {
+    let stored_comments = if board_id == core.board_id.as_deref() {
+        None
+    } else {
+        board_id.and_then(|id| {
+            core.store
+                .read(&format!("boards/{id}/comments.loro"))
+                .and_then(|b| CommentsDoc::from_snapshot(&b, Some(id), None).ok())
+        })
+    };
+    let comments_ref = if board_id == core.board_id.as_deref() {
+        core.comments.as_ref()
+    } else {
+        stored_comments.as_ref()
+    };
     // Images the PureRef 1.x copy re-encodes as PNG.
     let mut converted = 0usize;
     let mut images = Vec::new();
@@ -3181,7 +3338,7 @@ fn export_contents(core: &Core, board: &Board, board_id: Option<&str>, legacy: b
                     source_path: String::new(),
                     opacity: node.opacity,
                     locked: node.locked,
-                    comment: (!node.comment.is_empty()).then(|| node.comment.clone()),
+                    comment: effective_comment_for_export(comments_ref, &node.id, &node.comment),
                     playback_state: 0,
                     playback_frame: 0,
                     playback_speed: 1.0,
@@ -3276,7 +3433,7 @@ fn export_contents(core: &Core, board: &Board, board_id: Option<&str>, legacy: b
                     raw_html: None,
                     opacity: node.opacity,
                     locked: node.locked,
-                    comment: (!node.comment.is_empty()).then(|| node.comment.clone()),
+                    comment: effective_comment_for_export(comments_ref, &node.id, &node.comment),
                 });
             }
             Kind::Swatch | Kind::Chip | Kind::Frame | Kind::Page | Kind::Sticker | Kind::Table => {
@@ -3332,7 +3489,7 @@ fn export_contents(core: &Core, board: &Board, board_id: Option<&str>, legacy: b
                     pad_y: 12.0,
                     opacity: node.opacity,
                     locked: node.locked,
-                    comment: (!node.comment.is_empty()).then(|| node.comment.clone()),
+                    comment: effective_comment_for_export(comments_ref, &node.id, &node.comment),
                     ..Default::default()
                 });
             }
@@ -3355,6 +3512,28 @@ fn export_contents(core: &Core, board: &Board, board_id: Option<&str>, legacy: b
         if texts.len() > texts_before {
             text_groups.push(node.group.clone());
         }
+    }
+
+    if let Some(board_comment) = effective_comment_for_export(comments_ref, BOARD_TARGET, board.comment()) {
+        let (text, comment) = if legacy {
+            (format!("{PUR_BOARD_COMMENT_TAG}{board_comment}"), None)
+        } else {
+            (PUR_BOARD_COMMENT_TAG.to_owned(), Some(board_comment))
+        };
+        texts.push(PurText {
+            text,
+            x: 0.0,
+            y: 0.0,
+            w: 240.0,
+            h: 60.0,
+            size: 16.0,
+            color: [224, 225, 226, 255],
+            z: -1_000_000.0,
+            opacity: 1.0,
+            comment,
+            ..Default::default()
+        });
+        text_groups.push(None);
     }
 
     // PureRef 2.1 needs stable IDs to place items in groups.
@@ -3915,6 +4094,9 @@ where
         if !view.groups.is_empty() {
             out.execute(Command::PutGroups { groups: view.groups })?;
         }
+        if !view.comment.is_empty() {
+            out.execute(Command::Comment { comment: view.comment })?;
+        }
         return Ok(PreparedBoardImport {
             title: board_title.into(),
             snapshot: out.snapshot()?,
@@ -3943,7 +4125,25 @@ where
     } else {
         anyhow::bail!("{}", tr("Choose a PureRef or MiRef board."));
     };
+    let mut pur_board_comment: Option<String> = None;
     if ext == "pur" {
+        import.items.retain(|item| {
+            if item.kind == Kind::Note {
+                if item.text == PUR_BOARD_COMMENT_TAG {
+                    if !item.comment.is_empty() && pur_board_comment.is_none() {
+                        pur_board_comment = Some(item.comment.clone());
+                    }
+                    return false;
+                }
+                if let Some(rest) = item.text.strip_prefix(PUR_BOARD_COMMENT_TAG) {
+                    if !rest.is_empty() && pur_board_comment.is_none() {
+                        pur_board_comment = Some(rest.to_owned());
+                    }
+                    return false;
+                }
+            }
+            true
+        });
         // PureRef keeps each note's centre but saves a stale box size; measure the text again around that centre.
         for item in import.items.iter_mut().filter(|n| matches!(n.kind, Kind::Text | Kind::Note)) {
             crate::text::fit_centered(item);
@@ -4006,6 +4206,9 @@ where
     if !import.groups.is_empty() {
         editor.execute(Command::PutGroups { groups: import.groups })?;
     }
+    if let Some(comment) = pur_board_comment {
+        editor.execute(Command::Comment { comment })?;
+    }
     Ok(PreparedBoardImport {
         title: title.into(),
         snapshot: editor.snapshot()?,
@@ -4044,6 +4247,96 @@ pub fn commit_prepared_import(
         }));
     }
     Ok(effects)
+}
+
+/// Serialize effective [`CommentsDoc`] threads into exported `.mir` bundle `document.loro` files.
+pub(crate) fn attach_comments_to_mir(
+    core: &Core,
+    effects: Vec<Effect>,
+    include_board_thread: bool,
+) -> Vec<Effect> {
+    let Some(comments) = core.comments.as_ref() else {
+        return effects;
+    };
+    if comments.is_empty() {
+        return effects;
+    }
+    effects
+        .into_iter()
+        .map(|effect| match effect {
+            Effect::SaveFile { name, bytes } if name.ends_with(".mir") => {
+                match rewrite_mir_comments(comments, &bytes, include_board_thread) {
+                    Ok(updated) => Effect::SaveFile { name, bytes: updated },
+                    Err(_) => Effect::SaveFile { name, bytes },
+                }
+            }
+            other => other,
+        })
+        .collect()
+}
+
+fn rewrite_mir_comments(
+    comments: &CommentsDoc,
+    mir_bytes: &[u8],
+    include_board_thread: bool,
+) -> Result<Vec<u8>> {
+    use std::io::{Cursor, Read, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+    let mut archive = ZipArchive::new(Cursor::new(mir_bytes))?;
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(archive.len());
+    let mut doc_idx = None;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let name = entry.name().to_owned();
+        let mut data = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut data)?;
+        if name == "document.loro" {
+            doc_idx = Some(entries.len());
+        }
+        entries.push((name, data));
+    }
+    let Some(idx) = doc_idx else {
+        return Ok(mir_bytes.to_vec());
+    };
+    let mut editor = Editor::from_snapshot(&entries[idx].1)?;
+    let view = editor.view()?;
+    let mut changed = false;
+    if include_board_thread {
+        let eff_board = comments.encode_effective_thread(BOARD_TARGET, &view.comment);
+        if eff_board != view.comment {
+            editor.execute(Command::Comment { comment: eff_board })?;
+            changed = true;
+        }
+    }
+    let mut updated_items = Vec::new();
+    for mut item in view.items {
+        let eff = comments.encode_effective_thread(&item.id, &item.comment);
+        if eff != item.comment {
+            item.comment = eff;
+            updated_items.push(item);
+        }
+    }
+    if !updated_items.is_empty() {
+        editor.execute(Command::Put { items: updated_items })?;
+        changed = true;
+    }
+    if !changed {
+        return Ok(mir_bytes.to_vec());
+    }
+    entries[idx].1 = editor.snapshot()?;
+    let mut out = Cursor::new(Vec::new());
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    {
+        let mut zip = ZipWriter::new(&mut out);
+        for (name, data) in entries {
+            zip.start_file(name, opts)?;
+            zip.write_all(&data)?;
+        }
+        zip.finish()?;
+    }
+    Ok(out.into_inner())
 }
 
 /// Start a fresh import of a `.pur`/`.mir` file (always a new board unless a `.mir` carries its own id).
@@ -5501,6 +5794,128 @@ pub(crate) mod tests {
             let _ = close_board(&mut writer);
             assert_eq!(*store.files.borrow(), files_after_takeover);
         }
+    }
+
+    #[test]
+    fn opening_board_preserves_unreadable_comments_snapshot_and_blocks_overwrite() {
+        let store = Memory::default();
+        let mut core = Core::new(Box::new(store.clone()), 1);
+        successful(create(&mut core, "Legacy Board", ""));
+        let board_id = core.board_id.clone().unwrap();
+
+        // Add legacy board comment directly to doc.loro and write a corrupt comments.loro on disk.
+        core.board
+            .as_mut()
+            .unwrap()
+            .commit(Command::Comment { comment: "Legacy board feedback".into() })
+            .unwrap();
+        save_result(&mut core).unwrap();
+        let _ = close_board(&mut core);
+        let corrupt = b"not-a-valid-loro-comments-snapshot".to_vec();
+        let comments_path = format!("boards/{board_id}/comments.loro");
+        store.write(&comments_path, &corrupt).unwrap();
+
+        // Reopening must surface an error, leave `comments_load_failed` set, and preserve `corrupt`.
+        let mut reopened = Core::new(Box::new(store.clone()), 2);
+        let fx = open(&mut reopened, &board_id);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Error(_))), "expected load error, got {fx:?}");
+        assert!(reopened.comments_load_failed);
+        assert!(reopened.comments.is_none());
+        assert_eq!(store.read(&comments_path).as_deref(), Some(corrupt.as_slice()));
+
+        // Attempting to post a comment, save, or close must NOT overwrite the preserved file.
+        let post_fx = reopened.dispatch(
+            Event::Ui(crate::ui::Panel::Comments, "comments:text:@board".into(), crate::ui::Value::Text("New".into())),
+            &Default::default(),
+        );
+        assert!(post_fx.iter().any(|e| matches!(e, Effect::Error(_))), "{post_fx:?}");
+        save_result(&mut reopened).unwrap();
+        let _ = close_board(&mut reopened);
+        assert_eq!(store.read(&comments_path).as_deref(), Some(corrupt.as_slice()));
+    }
+
+    #[test]
+    fn opening_board_with_unreadable_comments_file_blocks_overwrite() {
+        #[derive(Clone)]
+        struct UnreadableComments {
+            inner: Memory,
+            hide: Rc<Cell<bool>>,
+        }
+        impl Store for UnreadableComments {
+            fn read(&self, name: &str) -> Option<Vec<u8>> {
+                if self.hide.get() && name.ends_with("/comments.loro") {
+                    return None;
+                }
+                self.inner.read(name)
+            }
+            fn write(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> { self.inner.write(name, bytes) }
+            fn remove(&self, name: &str) -> std::io::Result<()> { self.inner.remove(name) }
+            fn list(&self, prefix: &str) -> Vec<String> { self.inner.list(prefix) }
+            fn exists(&self, name: &str) -> bool { self.inner.exists(name) }
+        }
+        let inner = Memory::default();
+        let hide = Rc::new(Cell::new(false));
+        let store = UnreadableComments { inner: inner.clone(), hide: hide.clone() };
+        let mut core = Core::new(Box::new(store.clone()), 1);
+        successful(create(&mut core, "Board", ""));
+        let board_id = core.board_id.clone().unwrap();
+        let _ = close_board(&mut core);
+        let comments_path = format!("boards/{board_id}/comments.loro");
+        let original = b"existing-comments-snapshot".to_vec();
+        inner.write(&comments_path, &original).unwrap();
+
+        hide.set(true);
+        let mut reopened = Core::new(Box::new(store), 2);
+        let fx = open(&mut reopened, &board_id);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Error(_))), "expected read error, got {fx:?}");
+        assert!(reopened.comments_load_failed);
+        assert!(reopened.comments.is_none());
+        hide.set(false);
+        save_result(&mut reopened).unwrap();
+        let _ = close_board(&mut reopened);
+        assert_eq!(inner.read(&comments_path).as_deref(), Some(original.as_slice()));
+    }
+
+    #[test]
+    fn direct_comments_save_verifies_write_claim_across_two_window_takeover() {
+        let store = Memory::default();
+        let clock = Rc::new(Cell::new(1_000_000));
+        let device = |machine: &str, pid| HostDevice { now: clock.clone(), machine: machine.into(), pid };
+
+        let mut win_a = Core::new(Box::new(store.clone()), 1);
+        win_a.set_device(Box::new(device("Mac-A", 101)));
+        successful(create(&mut win_a, "Shared Board", ""));
+        let board_id = win_a.board_id.clone().unwrap();
+
+        // Window B forces takeover and writes its own board comment.
+        let mut win_b = Core::new(Box::new(store.clone()), 2);
+        win_b.set_device(Box::new(device("Mac-B", 202)));
+        successful(open(&mut win_b, &board_id));
+        successful(open_anyway(&mut win_b));
+        win_b.dispatch(
+            Event::Ui(crate::ui::Panel::Comments, "comments:text:@board".into(), crate::ui::Value::Text("From B".into())),
+            &Default::default(),
+        );
+        let comments_path = format!("boards/{board_id}/comments.loro");
+        let b_bytes = store.read(&comments_path).expect("B wrote comments.loro");
+
+        // Before Window A's heartbeat expires, A still has `locked_by == None` in memory.
+        // Posting a comment in A must verify the claim, demote A to read-only, preserve `comments_dirty`,
+        // and leave B's `comments.loro` untouched on disk.
+        assert!(win_a.library.locked_by.is_none());
+        clock.set(clock.get() + 500);
+        win_a.dispatch(
+            Event::Ui(crate::ui::Panel::Comments, "comments:text:@board".into(), crate::ui::Value::Text("From A".into())),
+            &Default::default(),
+        );
+        assert!(crate::sync::read_only(&win_a));
+        assert_eq!(win_a.library.locked_by.as_deref(), Some("Mac-B"));
+        assert!(win_a.comments_dirty, "dirty state must be preserved when save is refused");
+        assert_eq!(store.read(&comments_path).as_deref(), Some(b_bytes.as_slice()));
+
+        // Closing Window A must also preserve B's `comments.loro`.
+        let _ = close_board(&mut win_a);
+        assert_eq!(store.read(&comments_path).as_deref(), Some(b_bytes.as_slice()));
     }
 
     #[test]
@@ -7210,5 +7625,78 @@ mod v2_tests {
         assert!(ref_pur::extract_thumbnail_bytes(&with).is_some_and(|t| image::load_from_memory(&t).is_ok()));
         core.settings.set("generateSceneThumbnails", crate::settings::Value::Bool(false)).unwrap();
         assert!(ref_pur::extract_thumbnail_bytes(&bytes(&mut core)).is_none());
+    }
+
+    #[test]
+    fn duplicate_board_and_pur_mir_round_trip_preserve_comments_doc_threads() {
+        let (mut core, _, _) = with_image(png(8, 8, [40, 120, 200, 255]));
+        let board_id = core.board_id.clone().unwrap();
+        let item_id = core.board.as_ref().unwrap().items()[0].id.clone();
+
+        // Post both an item comment and a board-level comment (stored in CommentsDoc, not Node.comment).
+        core.dispatch(
+            Event::Ui(crate::ui::Panel::Comments, format!("comments:text:{item_id}"), crate::ui::Value::Text("Item feedback".into())),
+            &Default::default(),
+        );
+        core.dispatch(
+            Event::Ui(crate::ui::Panel::Comments, "comments:text:@board".into(), crate::ui::Value::Text("Board feedback".into())),
+            &Default::default(),
+        );
+        assert!(core.store.exists(&format!("boards/{board_id}/comments.loro")));
+        assert!(core.board.as_ref().unwrap().get(&item_id).unwrap().comment.is_empty());
+
+        // 1. duplicate_board clones CommentsDoc with `meta.board = new_id` and preserves both threads.
+        let dup_fx = duplicate_board(&mut core, &board_id);
+        assert!(!dup_fx.iter().any(|e| matches!(e, Effect::Error(_))), "{dup_fx:?}");
+        let copy_id = list(&core).into_iter().find(|s| s.id != board_id).unwrap().id;
+        let dup_bytes = core.store.read(&format!("boards/{copy_id}/comments.loro")).expect("duplicated comments.loro");
+        let dup_doc = CommentsDoc::from_snapshot(&dup_bytes, Some(&copy_id), None).unwrap();
+        assert_eq!(dup_doc.effective_thread(&item_id, "").entries[0].text, "Item feedback");
+        assert_eq!(dup_doc.effective_thread(BOARD_TARGET, "").entries[0].text, "Board feedback");
+
+        // 2. .pur export -> re-import into a fresh core migrates both item and board comments into CommentsDoc.
+        let pur_bytes = export_pur(&mut core)
+            .into_iter()
+            .find_map(|e| match e { Effect::SaveFile { bytes, .. } => Some(bytes), _ => None })
+            .expect("expected .pur export");
+        let (mut pur_core, _, _) = setup();
+        // `Event::File` returns an `OpenIntent` for the shell when tabs are on; open it here directly.
+        let fx = file(&mut pur_core, "import", "Exported.pur", pur_bytes);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Error(_))), "{fx:?}");
+        assert_eq!(pur_core.board.as_ref().unwrap().items().len(), 1, "carrier note must be stripped");
+        let imported_item_id = pur_core.board.as_ref().unwrap().items()[0].id.clone();
+        let pur_thread = crate::panels::comments::effective_thread(&pur_core, &imported_item_id).unwrap();
+        assert_eq!(pur_thread.entries[0].text, "Item feedback");
+        let pur_board_thread = crate::panels::comments::effective_thread(&pur_core, BOARD_TARGET).unwrap();
+        assert_eq!(pur_board_thread.entries[0].text, "Board feedback");
+        let pur_board_id = pur_core.board_id.clone().unwrap();
+        assert!(pur_core.store.exists(&format!("boards/{pur_board_id}/comments.loro")));
+
+        // 3. .mir export (via Action::SaveBoardFile) -> re-import into a fresh core preserves both board & item comments.
+        let state = core.ui_state(false, false);
+        let mir_bytes = core
+            .dispatch(Event::Run(crate::action::Action::SaveBoardFile), &state)
+            .into_iter()
+            .find_map(|e| match e { Effect::SaveFile { name, bytes } if name.ends_with(".mir") => Some(bytes), _ => None })
+            .expect("expected .mir SaveFile");
+        let (mut mir_core, _, _) = setup();
+        // `Event::File` returns an `OpenIntent` for the shell when tabs are on; open it here directly.
+        let fx = file(&mut mir_core, "import", "Exported.mir", mir_bytes);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Error(_))), "{fx:?}");
+        assert_eq!(
+            crate::panels::comments::effective_thread(&mir_core, &item_id).unwrap().entries[0].text,
+            "Item feedback"
+        );
+        assert_eq!(
+            crate::panels::comments::effective_thread(&mir_core, BOARD_TARGET).unwrap().entries[0].text,
+            "Board feedback"
+        );
+        let mir_board_id = mir_core.board_id.clone().unwrap();
+        assert!(mir_core.store.exists(&format!("boards/{mir_board_id}/comments.loro")));
+
+        // 4. Layers panel comment status icon reflects CommentsDoc even when Node.comment is empty.
+        core.dialog = Some(crate::ui::Panel::Layers);
+        let layers_tree = crate::panels::layers::build(&core).unwrap();
+        assert!(layers_tree.find(&format!("layers:status:comment:{item_id}")).is_some());
     }
 }

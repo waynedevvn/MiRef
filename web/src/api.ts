@@ -21,12 +21,16 @@ export interface StartOptions {
   locales: string[];
   platform: 'mac' | 'windows' | 'linux';   // for shortcut labels
   touch: boolean;
+  /** Override the browser OAuth client ID compiled into WASM. */
+  googleClientId?: string;
   /** Media limits by device class (spec 6.5). */
   limits: { maxFileBytes: number; maxFiles: number; maxPixels: number };
 }
 
 export interface App {
   openLink(href: string, guestName: string): void;
+  authCallback?(hash: string): boolean;
+  authCancelled?(): void;
   setViewport(
     width: number,
     height: number,
@@ -179,6 +183,8 @@ export type ShellEffect =
   | { kind: 'pickFile'; purpose: string; extensions: string[]; multiple: boolean }
   | { kind: 'readClipboard' }
   | { kind: 'fetch'; url: string; purpose: string }
+  | { kind: 'authSignIn'; url: string }
+  | { kind: 'authCancel' }
   | { kind: 'focusUi'; id: string | null }
   /** Playback state for one GIF/video item; `time` is seconds (video) or a frame index (GIF). `asset`: its blob. */
   | { kind: 'media'; id: string; asset: string | null; playing: boolean; time: number; seek: number | null; loop: boolean;

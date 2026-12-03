@@ -15,7 +15,7 @@
 
 use crate::limits::{sync_dir, write_atomic};
 use anyhow::{Context, Result, ensure};
-use ref_keep::entry::Entry;
+use ref_keep::entry::{Entry, KIND_COMMENT_UPDATE, KIND_UPDATE};
 use ref_keep::record::{Head, SignedKeep};
 use ref_keep::wire::{decode, encode};
 use ref_keep::{decode_hex_exact, encode_hex};
@@ -66,6 +66,12 @@ pub struct PendingReseal {
     pub record_tmp: String,
     pub snap_tmp: String,
     pub snap_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csnap_tmp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csnap_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csnap_covers: Option<u64>,
 }
 
 /// Persistent per-board metadata stored in `meta.json` (spec §14.2).
@@ -75,6 +81,12 @@ pub struct BoardMeta {
     pub epoch: u32,
     pub snap_seq: u64,
     pub head_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snap_covers: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csnap_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csnap_covers: Option<u64>,
     #[serde(with = "hex32")]
     pub founder: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hex16")]
@@ -92,6 +104,16 @@ pub struct BoardMeta {
     pub traffic_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_reseal: Option<PendingReseal>,
+}
+
+impl BoardMeta {
+    pub fn snap_covers_eff(&self) -> u64 {
+        self.snap_covers.unwrap_or(self.snap_seq)
+    }
+
+    pub fn csnap_covers_eff(&self) -> Option<u64> {
+        self.csnap_seq.map(|s| self.csnap_covers.unwrap_or(s))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -204,11 +226,31 @@ impl BoardStore {
         account: Option<[u8; 16]>,
         now_ms: u64,
     ) -> Result<Self> {
+        Self::create_with_account_and_comments(root, keep_id, record, head, snapshot, None, account, now_ms)
+    }
+
+    /// Create a newly founded board on disk with an optional comments snapshot (at seq 1) and account hash.
+    pub fn create_with_account_and_comments(
+        root: &Path,
+        keep_id: &[u8; 16],
+        record: &SignedKeep,
+        head: &Head,
+        snapshot: &Entry,
+        comment_snapshot: Option<&Entry>,
+        account: Option<[u8; 16]>,
+        now_ms: u64,
+    ) -> Result<Self> {
         let dir = Self::board_dir(root, keep_id);
         fs::create_dir_all(&dir)?;
 
         write_atomic(&dir.join("record.bin"), &encode(record)?, true)?;
         write_atomic(&dir.join("snap-0.bin"), &encode(snapshot)?, true)?;
+        let (csnap_seq, csnap_covers, head_seq) = if let Some(csnap) = comment_snapshot {
+            write_atomic(&dir.join("csnap-1.bin"), &encode(csnap)?, true)?;
+            (Some(1), Some(csnap.covers), 1)
+        } else {
+            (None, None, 0)
+        };
 
         // Write heads.log with rev 1.
         let heads_path = dir.join("heads.log");
@@ -222,7 +264,10 @@ impl BoardStore {
             rev: head.rev,
             epoch: head.epoch,
             snap_seq: 0,
-            head_seq: 0,
+            head_seq,
+            snap_covers: Some(snapshot.covers),
+            csnap_seq,
+            csnap_covers,
             founder: head.founder,
             account,
             created_ms: now_ms,
@@ -272,9 +317,10 @@ impl BoardStore {
             store.remove_all_logs()?;
             store.log_bytes = 0;
         } else {
-            // Remove any obsolete snap-*.bin files that do not match meta.snap_seq.
+            // Remove any obsolete snap-*.bin / csnap-*.bin files that do not match current seqs.
             store.cleanup_stale_snapshots(store.meta.snap_seq)?;
-            // Scan log segments, truncating torn tails and dropping entries <= snap_seq.
+            store.cleanup_stale_csnapshots(store.meta.csnap_seq)?;
+            // Scan log segments, truncating torn tails and dropping entries covered by snapshots.
             store.recover_logs()?;
         }
 
@@ -376,35 +422,93 @@ impl BoardStore {
         Ok(self.log_bytes)
     }
 
-    /// Replace the snapshot at `covers` and delete log entries with `seq <= covers`.
-    pub fn compact(&mut self, covers: u64, snapshot: &Entry, now_ms: u64) -> Result<u64> {
+    /// True if any log entry at `target_seq` has a kind other than `pruned_kind` (so it survives compaction).
+    fn has_log_entry_of_other_kind(&self, target_seq: u64, pruned_kind: u8) -> Result<bool> {
+        for (_, path) in self.list_log_segments()? {
+            let (frames, _) = read_framed_vec::<LogFrame>(&path)?;
+            if frames.iter().any(|f| f.seq == target_seq && f.entry.kind != pruned_kind) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Replace the board snapshot covering kind-0 entries up to `covers` and prune only kind-0 entries <= `covers`.
+    /// Assigns `head_seq + 1` if `covers` collides with `csnap_seq` or a surviving kind-2 log entry.
+    /// Returns `(assigned_snap_seq, new_log_bytes)`.
+    pub fn compact(&mut self, covers: u64, snapshot: &Entry, now_ms: u64) -> Result<(u64, u64)> {
         ensure!(
             covers >= self.meta.snap_seq && covers <= self.meta.head_seq,
             "covers {covers} out of bounds [{}, {}]",
             self.meta.snap_seq,
             self.meta.head_seq
         );
+        let collides = self.meta.csnap_seq == Some(covers)
+            || self.has_log_entry_of_other_kind(covers, KIND_UPDATE)?;
+        let new_snap_seq = if collides { self.meta.head_seq.saturating_add(1) } else { covers };
         let old_snap_seq = self.meta.snap_seq;
 
         // 1. Write new snapshot atomically.
-        write_atomic(&self.snap_path(covers), &encode(snapshot)?, true)?;
+        write_atomic(&self.snap_path(new_snap_seq), &encode(snapshot)?, true)?;
 
-        // 2. Commit new snap_seq in meta.json.
-        self.meta.snap_seq = covers;
+        // 2. Commit new snap_seq (and bumped head_seq on collision) in meta.json.
+        self.meta.snap_seq = new_snap_seq;
+        self.meta.snap_covers = Some(covers);
+        self.meta.head_seq = self.meta.head_seq.max(new_snap_seq);
         self.meta.last_use_ms = now_ms;
         self.save_meta()?;
 
         // 3. Delete old snapshot if its seq differed.
-        if old_snap_seq != covers {
+        if old_snap_seq != new_snap_seq {
             let old_path = self.snap_path(old_snap_seq);
             if old_path.exists() {
                 let _ = fs::remove_file(&old_path);
             }
         }
 
-        // 4. Prune log entries <= covers while keeping entries > covers.
-        self.prune_logs_up_to(covers)?;
-        Ok(self.log_bytes)
+        // 4. Prune only kind-0 log entries <= covers while keeping kind-2 entries and kind-0 > covers.
+        self.prune_logs_by_kind(covers, KIND_UPDATE)?;
+        Ok((new_snap_seq, self.log_bytes))
+    }
+
+    /// Replace the comments snapshot covering kind-2 entries up to `covers` and prune only kind-2 entries <= `covers`.
+    /// Leaves `meta.snap_seq` untouched; assigns `head_seq + 1` if `covers` collides with `snap_seq` or a surviving kind-0 entry.
+    /// Returns `(assigned_csnap_seq, new_log_bytes)`.
+    pub fn compact_comments(&mut self, covers: u64, snapshot: &Entry, now_ms: u64) -> Result<(u64, u64)> {
+        let min_covers = self.meta.csnap_seq.unwrap_or(0);
+        ensure!(
+            covers >= min_covers && covers <= self.meta.head_seq,
+            "comment covers {covers} out of bounds [{min_covers}, {}]",
+            self.meta.head_seq
+        );
+        let collides = covers == self.meta.snap_seq
+            || self.has_log_entry_of_other_kind(covers, KIND_COMMENT_UPDATE)?;
+        let new_csnap_seq = if collides { self.meta.head_seq.saturating_add(1) } else { covers };
+        let old_csnap_seq = self.meta.csnap_seq;
+
+        // 1. Write new comments snapshot atomically.
+        write_atomic(&self.csnap_path(new_csnap_seq), &encode(snapshot)?, true)?;
+
+        // 2. Commit new csnap_seq (and bumped head_seq on collision) in meta.json.
+        self.meta.csnap_seq = Some(new_csnap_seq);
+        self.meta.csnap_covers = Some(covers);
+        self.meta.head_seq = self.meta.head_seq.max(new_csnap_seq);
+        self.meta.last_use_ms = now_ms;
+        self.save_meta()?;
+
+        // 3. Delete old comments snapshot if its seq differed.
+        if let Some(old) = old_csnap_seq {
+            if old != new_csnap_seq {
+                let old_path = self.csnap_path(old);
+                if old_path.exists() {
+                    let _ = fs::remove_file(&old_path);
+                }
+            }
+        }
+
+        // 4. Prune only kind-2 log entries <= covers while keeping kind-0 entries and kind-2 > covers.
+        self.prune_logs_by_kind(covers, KIND_COMMENT_UPDATE)?;
+        Ok((new_csnap_seq, self.log_bytes))
     }
 
     /// Commit a same-epoch keep record update (no snapshot change, log stays).
@@ -416,8 +520,28 @@ impl BoardStore {
         self.save_meta()
     }
 
-    /// Atomically commit an epoch-raising `Put` (spec §9 step 5).
+    /// Minimum `covers` required on a replacement `comment_snapshot` during an epoch reseal.
+    /// Returns `None` only when the board has neither a comments snapshot nor any comment updates.
+    pub fn comment_reseal_min_covers(&self) -> Result<Option<u64>> {
+        let mut max_comment_log: Option<u64> = None;
+        for (_, path) in self.list_log_segments()? {
+            let (frames, _) = read_framed_vec::<LogFrame>(&path)?;
+            for f in frames {
+                if f.entry.kind == KIND_COMMENT_UPDATE {
+                    max_comment_log = Some(max_comment_log.map_or(f.seq, |m| m.max(f.seq)));
+                }
+            }
+        }
+        let snap_covers = self.meta.csnap_covers_eff();
+        match (snap_covers, max_comment_log) {
+            (None, None) => Ok(None),
+            (a, b) => Ok(Some(a.unwrap_or(0).max(b.unwrap_or(0)))),
+        }
+    }
+
+    /// Atomically commit an epoch-raising `Put` or `PutV2` (spec §9 step 5).
     ///
+    /// When `comment_snapshot` is present, writes `snap` at `S` and `csnap` at `S + 1` with `head_seq = S + 1`.
     /// A crash before `meta.json` rename leaves the old state intact; a crash after it
     /// is completed deterministically by `finish_pending_reseal` on next open.
     pub fn commit_reseal(
@@ -425,8 +549,19 @@ impl BoardStore {
         record: &SignedKeep,
         head: &Head,
         snapshot: &Entry,
+        comment_snapshot: Option<&Entry>,
         now_ms: u64,
     ) -> Result<()> {
+        if let Some(min_covers) = self.comment_reseal_min_covers()? {
+            let csnap = comment_snapshot
+                .context("epoch reseal must include a replacement comment_snapshot once comments exist")?;
+            ensure!(
+                csnap.covers >= min_covers,
+                "comment snapshot covers {} below accepted comment seq {}",
+                csnap.covers,
+                min_covers
+            );
+        }
         let new_snap_seq = self.meta.head_seq;
         let record_tmp = format!("record.e{}.tmp", head.epoch);
         let snap_tmp = format!("snap-{new_snap_seq}.e{}.tmp", head.epoch);
@@ -434,18 +569,32 @@ impl BoardStore {
         // 1. Write and fsync staged files without touching live record/snapshot/logs.
         write_file_fsync(&self.dir.join(&record_tmp), &encode(record)?)?;
         write_file_fsync(&self.dir.join(&snap_tmp), &encode(snapshot)?)?;
+        let (csnap_tmp, new_csnap_seq, new_head_seq) = if let Some(csnap) = comment_snapshot {
+            let cs_seq = new_snap_seq.saturating_add(1);
+            let tmp = format!("csnap-{cs_seq}.e{}.tmp", head.epoch);
+            write_file_fsync(&self.dir.join(&tmp), &encode(csnap)?)?;
+            (Some(tmp), Some(cs_seq), cs_seq)
+        } else {
+            (None, None, new_snap_seq)
+        };
         self.append_head(head.rev, &record.head, record.sig)?;
 
         // 2. Atomic commit point: write meta.json with pending_reseal marker.
         self.meta.rev = head.rev;
         self.meta.epoch = head.epoch;
         self.meta.snap_seq = new_snap_seq;
-        self.meta.head_seq = new_snap_seq;
+        self.meta.snap_covers = Some(new_snap_seq);
+        self.meta.csnap_seq = new_csnap_seq;
+        self.meta.csnap_covers = new_csnap_seq;
+        self.meta.head_seq = new_head_seq;
         self.meta.last_use_ms = now_ms;
         self.meta.pending_reseal = Some(PendingReseal {
             record_tmp,
             snap_tmp,
             snap_seq: new_snap_seq,
+            csnap_tmp,
+            csnap_seq: new_csnap_seq,
+            csnap_covers: new_csnap_seq,
         });
         self.save_meta()?;
 
@@ -476,6 +625,14 @@ impl BoardStore {
         }
         self.cleanup_stale_snapshots(pending.snap_seq)?;
 
+        if let (Some(ctmp), Some(cseq)) = (&pending.csnap_tmp, pending.csnap_seq) {
+            let csnap_tmp_path = self.dir.join(ctmp);
+            if csnap_tmp_path.exists() {
+                fs::rename(&csnap_tmp_path, self.csnap_path(cseq))?;
+            }
+        }
+        self.cleanup_stale_csnapshots(pending.csnap_seq)?;
+
         sync_dir(&self.dir)?;
         self.meta.pending_reseal = None;
         self.save_meta()
@@ -487,6 +644,9 @@ impl BoardStore {
         write_atomic(&self.dir.join("record.bin"), &encode(record)?, true)?;
         self.meta.rev = head.rev;
         self.meta.epoch = head.epoch;
+        self.meta.snap_covers = None;
+        self.meta.csnap_seq = None;
+        self.meta.csnap_covers = None;
         self.meta.off = true;
         self.meta.off_at_ms = Some(now_ms);
         self.meta.moved = head.moved;
@@ -506,6 +666,22 @@ impl BoardStore {
             return Ok(None);
         }
         let path = self.snap_path(self.meta.snap_seq);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = fs::read(&path)?;
+        Ok(Some(decode(&raw)?))
+    }
+
+    /// Read the current comments snapshot entry, if present.
+    pub fn read_comment_snapshot(&self) -> Result<Option<Entry>> {
+        if self.meta.off {
+            return Ok(None);
+        }
+        let Some(seq) = self.meta.csnap_seq else {
+            return Ok(None);
+        };
+        let path = self.csnap_path(seq);
         if !path.exists() {
             return Ok(None);
         }
@@ -568,6 +744,10 @@ impl BoardStore {
 
     fn snap_path(&self, seq: u64) -> PathBuf {
         self.dir.join(format!("snap-{seq}.bin"))
+    }
+
+    fn csnap_path(&self, seq: u64) -> PathBuf {
+        self.dir.join(format!("csnap-{seq}.bin"))
     }
 
     /// Always fsynced: a non-durable rename over meta.json could leave it empty after power loss.
@@ -638,7 +818,7 @@ impl BoardStore {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if name.starts_with("snap-") && name.ends_with(".bin") {
+            if (name.starts_with("snap-") || name.starts_with("csnap-")) && name.ends_with(".bin") {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -653,6 +833,20 @@ impl BoardStore {
                 continue;
             };
             if name.starts_with("snap-") && name.ends_with(".bin") && name != keep_name {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
+    }
+
+    fn cleanup_stale_csnapshots(&self, keep_seq: Option<u64>) -> Result<()> {
+        let keep_name = keep_seq.map(|s| format!("csnap-{s}.bin"));
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with("csnap-") && name.ends_with(".bin") && keep_name.as_deref() != Some(name.as_str()) {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -705,9 +899,16 @@ impl BoardStore {
     fn recover_logs(&mut self) -> Result<()> {
         let segs = self.list_log_segments()?;
         let mut total_bytes = 0u64;
-        let mut max_seq = self.meta.head_seq.max(self.meta.snap_seq);
+        let mut max_seq = self
+            .meta
+            .head_seq
+            .max(self.meta.snap_seq)
+            .max(self.meta.csnap_seq.unwrap_or(0));
         let mut last_seg: Option<(PathBuf, u64)> = None;
-        let mut needs_prune = false;
+        let board_covered = self.meta.snap_covers_eff();
+        let comment_covered = self.meta.csnap_covers_eff();
+        let mut needs_board_prune = false;
+        let mut needs_comment_prune = false;
 
         for (_, path) in segs {
             let file_len = fs::metadata(&path)?.len();
@@ -725,8 +926,11 @@ impl BoardStore {
                 if fr.seq > max_seq {
                     max_seq = fr.seq;
                 }
-                if fr.seq <= self.meta.snap_seq {
-                    needs_prune = true;
+                if fr.entry.kind == KIND_UPDATE && fr.seq <= board_covered {
+                    needs_board_prune = true;
+                }
+                if fr.entry.kind == KIND_COMMENT_UPDATE && comment_covered.is_some_and(|c| fr.seq <= c) {
+                    needs_comment_prune = true;
                 }
             }
             total_bytes = total_bytes.saturating_add(valid_len);
@@ -737,30 +941,36 @@ impl BoardStore {
         self.log_bytes = total_bytes;
         self.active_segment = last_seg;
 
-        if needs_prune {
-            self.prune_logs_up_to(self.meta.snap_seq)?;
+        if needs_board_prune {
+            self.prune_logs_by_kind(board_covered, KIND_UPDATE)?;
+        }
+        if needs_comment_prune {
+            if let Some(c) = comment_covered {
+                self.prune_logs_by_kind(c, KIND_COMMENT_UPDATE)?;
+            }
         }
         Ok(())
     }
 
-    fn prune_logs_up_to(&mut self, covers: u64) -> Result<()> {
+    fn prune_logs_by_kind(&mut self, covers: u64, kind: u8) -> Result<()> {
         let segs = self.list_log_segments()?;
         let mut new_total = 0u64;
         let mut new_last: Option<(PathBuf, u64)> = None;
 
         for (_, path) in segs {
             let (frames, valid_len) = read_framed_vec::<LogFrame>(&path)?;
-            if frames.is_empty() || frames.iter().all(|f| f.seq <= covers) {
+            let dropped = |f: &LogFrame| f.entry.kind == kind && f.seq <= covers;
+            if frames.is_empty() || frames.iter().all(dropped) {
                 let _ = fs::remove_file(&path);
                 continue;
             }
-            if frames.iter().all(|f| f.seq > covers) {
+            if !frames.iter().any(dropped) {
                 new_total = new_total.saturating_add(valid_len);
                 new_last = Some((path, valid_len));
                 continue;
             }
-            // Boundary segment: rewrite surviving entries (> covers) to a fresh segment.
-            let survivors: Vec<LogFrame> = frames.into_iter().filter(|f| f.seq > covers).collect();
+            // Boundary segment: rewrite surviving entries to a fresh segment.
+            let survivors: Vec<LogFrame> = frames.into_iter().filter(|f| !dropped(f)).collect();
             let first_seq = survivors[0].seq;
             let new_path = self.dir.join(format!("log-{first_seq}.bin"));
             let tmp_path = self.dir.join(format!("log-{first_seq}.bin.tmp"));
@@ -853,7 +1063,7 @@ fn read_framed_vec<T: serde::de::DeserializeOwned>(path: &Path) -> Result<(Vec<T
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
-    use ref_keep::entry::{KIND_SNAPSHOT, KIND_UPDATE, Payload, seal_entry};
+    use ref_keep::entry::{KIND_COMMENT_SNAPSHOT, KIND_COMMENT_UPDATE, KIND_SNAPSHOT, KIND_UPDATE, Payload, seal_entry};
     use ref_keep::keys::{keep_id, keep_salt, seal};
     use ref_keep::record::{Acl, KeeperAddr, NodeEntry, sign};
     use tempfile::tempdir;
@@ -884,7 +1094,7 @@ mod tests {
             moved: None,
         };
         let acl = Acl {
-            nodes: vec![NodeEntry { key: fpk, write: true, wrap: seal(&fpk, &kid, epoch, bck).unwrap() }],
+            nodes: vec![NodeEntry { key: fpk, write: true, comment: false, expires_ms: None, wrap: seal(&fpk, &kid, epoch, bck).unwrap() }],
             links: vec![],
             prev_keys: vec![],
             seal_vv: vec![],
@@ -937,6 +1147,9 @@ mod tests {
             record_tmp: "record.e2.tmp".into(),
             snap_tmp: "snap-1.e2.tmp".into(),
             snap_seq: 1,
+            csnap_tmp: None,
+            csnap_seq: None,
+            csnap_covers: None,
         });
         write_atomic(&reopened.dir().join("meta.json"), &serde_json::to_vec(&crashed_meta).unwrap(), true).unwrap();
         drop(reopened);
@@ -1053,5 +1266,61 @@ mod tests {
         fs::set_permissions(&old, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(tail.unwrap().iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![2]);
         assert!(caught_up.unwrap().is_empty());
+    }
+
+    #[test]
+    fn reseal_with_comments_snapshot_recovers_atomically_with_unique_seqs() {
+        let dir = tempdir().unwrap();
+        let founder = SigningKey::from_bytes(&[9u8; 32]);
+        let fpk = founder.verifying_key().to_bytes();
+        let bck1 = [1u8; 32];
+        let bck2 = [2u8; 32];
+        let (kid, head1, rec1) = test_rec(&founder, 1, 1, &bck1);
+        let snap1 = seal_entry(&kid, KIND_SNAPSHOT, 1, 0, &bck1, &Payload { node: fpk, name: "o".into(), doc: b"s1".to_vec() }, &founder).unwrap();
+        let csnap1 = seal_entry(&kid, KIND_COMMENT_SNAPSHOT, 1, 0, &bck1, &Payload { node: fpk, name: "o".into(), doc: b"cs1".to_vec() }, &founder).unwrap();
+        let mut store = BoardStore::create_with_account_and_comments(dir.path(), &kid, &rec1, &head1, &snap1, Some(&csnap1), None, 1000).unwrap();
+        assert_eq!((store.meta().snap_seq, store.meta().csnap_seq, store.meta().head_seq), (0, Some(1), 1));
+
+        let c1 = seal_entry(&kid, KIND_COMMENT_UPDATE, 1, 0, &bck1, &Payload { node: fpk, name: "o".into(), doc: b"cu1".to_vec() }, &founder).unwrap();
+        store.append_batch(&[(2, c1)], 1001).unwrap();
+
+        // Simulate crash immediately after meta.json commit for PutV2 re-seal (snap at S=2, csnap at S+1=3).
+        let (_, _head2, rec2) = test_rec(&founder, 2, 2, &bck2);
+        let snap2 = seal_entry(&kid, KIND_SNAPSHOT, 2, 2, &bck2, &Payload { node: fpk, name: "o".into(), doc: b"s2".to_vec() }, &founder).unwrap();
+        let csnap2 = seal_entry(&kid, KIND_COMMENT_SNAPSHOT, 2, 2, &bck2, &Payload { node: fpk, name: "o".into(), doc: b"cs2".to_vec() }, &founder).unwrap();
+        write_file_fsync(&store.dir().join("record.e2.tmp"), &encode(&rec2).unwrap()).unwrap();
+        write_file_fsync(&store.dir().join("snap-2.e2.tmp"), &encode(&snap2).unwrap()).unwrap();
+        write_file_fsync(&store.dir().join("csnap-3.e2.tmp"), &encode(&csnap2).unwrap()).unwrap();
+        store.append_head(2, &rec2.head, rec2.sig).unwrap();
+        let mut crashed_meta = store.meta().clone();
+        crashed_meta.rev = 2;
+        crashed_meta.epoch = 2;
+        crashed_meta.snap_seq = 2;
+        crashed_meta.snap_covers = Some(2);
+        crashed_meta.csnap_seq = Some(3);
+        crashed_meta.csnap_covers = Some(3);
+        crashed_meta.head_seq = 3;
+        crashed_meta.pending_reseal = Some(PendingReseal {
+            record_tmp: "record.e2.tmp".into(),
+            snap_tmp: "snap-2.e2.tmp".into(),
+            snap_seq: 2,
+            csnap_tmp: Some("csnap-3.e2.tmp".into()),
+            csnap_seq: Some(3),
+            csnap_covers: Some(3),
+        });
+        write_atomic(&store.dir().join("meta.json"), &serde_json::to_vec(&crashed_meta).unwrap(), true).unwrap();
+        drop(store);
+
+        let (recovered, loaded_rec2) = BoardStore::open(dir.path(), &kid).unwrap();
+        assert_eq!(loaded_rec2, rec2);
+        assert_eq!((recovered.meta().snap_seq, recovered.meta().csnap_seq, recovered.meta().head_seq), (2, Some(3), 3));
+        assert_eq!(recovered.meta().pending_reseal, None);
+        assert!(recovered.read_entries_after(0).unwrap().is_empty());
+        assert_eq!(recovered.read_snapshot().unwrap().unwrap().epoch, 2);
+        assert_eq!(recovered.read_comment_snapshot().unwrap().unwrap().epoch, 2);
+        assert!(recovered.dir().join("snap-2.bin").exists());
+        assert!(recovered.dir().join("csnap-3.bin").exists());
+        assert!(!recovered.dir().join("snap-0.bin").exists());
+        assert!(!recovered.dir().join("csnap-1.bin").exists());
     }
 }

@@ -19,7 +19,7 @@ export function mediaLimits(phone: boolean): StartOptions['limits'] {
 }
 
 /** Panels only an editor gets (crates/miref-web `EDITOR_PANELS` minus the viewer's): their presence means "edit". */
-const EDITOR_ONLY = new Set(['dock', 'selection', 'contextMenu', 'properties', 'layers']);
+const EDITOR_ONLY = new Set(['dock', 'contextMenu', 'properties', 'layers']);
 
 export function isEditing(panels: readonly string[]): boolean {
   return panels.some((p) => EDITOR_ONLY.has(p));
@@ -101,10 +101,10 @@ export function createEditing(o: EditingOptions): Editing {
   o.surface.addEventListener('pointerdown', onDown);
   o.surface.addEventListener('pointerup', onUp);
 
-  // A desktop browser asks before the tab closes while edits or images are not sent (spec 6.6, 6.9). Phones never
-  // get the question (it does not show reliably there); their work is flushed when the page hides.
+  // Comment changes can also be pending when the board canvas is read-only.
   const onBeforeUnload = (e: BeforeUnloadEvent) => {
-    if (o.platform.phone || !editing) return;
+    const before = o.app.pending();
+    if (!before.unsent && before.uploads.length === 0) return;
     o.app.flush();
     const p = o.app.pending();
     if (!p.unsent && p.uploads.length === 0) return;
@@ -137,7 +137,10 @@ export function createEditing(o: EditingOptions): Editing {
     handleEffects(effects) {
       let rest = effects;
       if (sink && rest.length) rest = sink.handleEffects(rest);
-      if (media && rest.length) rest = media.handleEffects(rest);
+      if (media && rest.length) {
+        const auth = rest.filter((e) => e.kind === 'fetch' && e.purpose.startsWith('auth:google-certs:'));
+        rest = auth.length ? [...auth, ...media.handleEffects(rest.filter((e) => !auth.includes(e)))] : media.handleEffects(rest);
+      }
       return rest;
     },
     update() {

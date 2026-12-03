@@ -60,6 +60,9 @@ pub fn apply_net_out(handle: &SyncHandle, user: &UserInfo, out: net::Out) {
                 .collect(),
         ),
         net::Out::KeepRecord { board, bytes } => handle.send_keep(&board, bytes),
+        net::Out::CommentsJoin { board, version } => handle.join_comments(&board, version),
+        net::Out::CommentsDoc { board, to: Some(node), bytes } => handle.send_comments_to(&board, &node, bytes),
+        net::Out::CommentsDoc { board, to: None, bytes } => handle.send_comments(&board, bytes),
     }
 }
 
@@ -97,6 +100,9 @@ pub fn map_sync_event(event: SyncEvent) -> Option<net::In> {
         SyncEvent::BlobServed { board, hash, node } => net::In::BlobServed { board, hash, node },
         SyncEvent::Error(msg) => net::In::Error(msg),
         SyncEvent::LiveFrame { .. } => return None,
+        SyncEvent::PeerCaps { board, node, share2 } => net::In::PeerCaps { board, node, share2 },
+        SyncEvent::CommentsHello { board, node, version } => net::In::CommentsHello { board, node, version },
+        SyncEvent::CommentsUpdate { board, node, bytes } => net::In::CommentsUpdate { board, node, bytes },
         SyncEvent::KeeperUp { board } => net::In::KeeperUp { board },
         SyncEvent::KeeperDown { board } => net::In::KeeperDown { board },
         SyncEvent::KeeperFrame { board, bytes } => net::In::KeeperFrame { board, bytes },

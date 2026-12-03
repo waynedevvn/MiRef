@@ -165,7 +165,10 @@ impl Board {
 
     /// Open a board from an editor snapshot and initialize its ID generator.
     pub fn from_snapshot(bytes: &[u8], seed: u64) -> Result<Self> {
-        let editor = Editor::from_snapshot(bytes)?;
+        Self::from_editor(Editor::from_snapshot(bytes)?, seed)
+    }
+
+    pub(crate) fn from_editor(editor: Editor, seed: u64) -> Result<Self> {
         let view = editor.view()?;
         let committed_index = index_by_id(&view.items);
         Ok(Self {
@@ -704,6 +707,34 @@ impl Board {
         self.editor.version()
     }
 
+    /// Return the board id stored inside the underlying editor document.
+    pub fn id(&self) -> Result<String> {
+        self.editor.doc_id().map_err(|error| anyhow!(error))
+    }
+
+    /// Return the committed oplog version vector.
+    pub fn oplog_vv(&self) -> loro::VersionVector {
+        self.editor.oplog_vv()
+    }
+
+    /// Install a pre-commit signing hook on the underlying Loro document.
+    pub fn set_commit_hook(
+        &mut self,
+        hook: impl Fn(&loro::LoroDoc, &loro::PreCommitCallbackPayload) -> Option<String> + Send + Sync + 'static,
+    ) {
+        self.editor.set_commit_hook(hook);
+    }
+
+    /// Remove any active pre-commit hook on the underlying Loro document.
+    pub fn clear_commit_hook(&mut self) {
+        self.editor.clear_commit_hook();
+    }
+
+    /// Append a no-op endorsing commit referencing all current DAG frontiers without touching undo history.
+    pub fn endorse(&mut self, tag: &str) -> Result<()> {
+        self.editor.endorse(tag).map_err(|error| anyhow!(error))
+    }
+
     /// Export updates missing from the given encoded version vector.
     pub fn updates_since(&self, version: &[u8]) -> Result<Vec<u8>> {
         self.editor.updates_since(version)
@@ -714,9 +745,27 @@ impl Board {
         self.import_batch(std::slice::from_ref(&bytes.to_vec()))
     }
 
+    /// Import remote operations after running `verify` on the forked `probe` document.
+    pub fn import_verified(
+        &mut self,
+        bytes: &[u8],
+        verify: impl FnOnce(&loro::LoroDoc, &loro::VersionVector, &loro::VersionVector) -> Result<()>,
+    ) -> Result<Change> {
+        self.import_batch_verified(std::slice::from_ref(&bytes.to_vec()), verify)
+    }
+
     /// Import several updates (or snapshots) with one view rebuild, e.g. a keeper catch-up.
     pub fn import_batch(&mut self, updates: &[Vec<u8>]) -> Result<Change> {
-        let view = self.editor.import_updates_batch(updates)?;
+        self.import_batch_verified(updates, |_, _, _| Ok(()))
+    }
+
+    /// Import several updates (or snapshots) after running `verify` on the forked `probe` document.
+    pub fn import_batch_verified(
+        &mut self,
+        updates: &[Vec<u8>],
+        verify: impl FnOnce(&loro::LoroDoc, &loro::VersionVector, &loro::VersionVector) -> Result<()>,
+    ) -> Result<Change> {
+        let view = self.editor.import_updates_batch_verified(updates, verify)?;
         let next_index = index_by_id(&view.items);
         let changed = view.items.iter()
             .filter(|item| self.committed_index.get(&item.id).and_then(|&i| self.committed.get(i)) != Some(*item))

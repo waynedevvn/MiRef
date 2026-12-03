@@ -20,7 +20,7 @@ use ref_core::gesture::{Pointer, Wheel};
 use ref_core::keys::Chord;
 use ref_core::ui::{Panel, Value as UiValue};
 use ref_core::drop::{DropFile, DropItem, DropPayload, PreparedDropFile, PreparedDropPayload};
-use ref_core::{Capabilities, Core, Effect, Event, net};
+use ref_core::{Capabilities, Core, Effect, Event, Store, auth, net};
 
 /// Phone breakpoint of the web shell (`web/src/ui/PanelHost.svelte` `isPhone`, keep both equal): narrower than
 /// 600 px, or a phone on its side (lower than 500 px and narrower than a desktop window). The core then builds its
@@ -35,13 +35,16 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 /// Panels a viewer shell draws (spec 6.3); `overlay` carries the focus-mode exit button.
-const VIEWER_PANELS: [Panel; 11] = [
+const VIEWER_PANELS: [Panel; 14] = [
     Panel::TopBar,
     Panel::Camera,
     Panel::Pages,
     Panel::Minimap,
     Panel::Toasts,
     Panel::Share,
+    Panel::Comments,
+    Panel::ItemComments,
+    Panel::Selection,
     Panel::Slideshow,
     Panel::Player,
     Panel::Empty,
@@ -50,8 +53,8 @@ const VIEWER_PANELS: [Panel; 11] = [
 ];
 
 /// Panels an editor shell draws (spec 6.2). Not in step 2: library, versions, LAN, gallery,
-/// shortcuts, about, comments and tables.
-const EDITOR_PANELS: [Panel; 24] = [
+/// shortcuts, about and tables.
+const EDITOR_PANELS: [Panel; 26] = [
     Panel::TopBar,
     Panel::Dock,
     Panel::Selection,
@@ -68,6 +71,8 @@ const EDITOR_PANELS: [Panel; 24] = [
     Panel::Minimap,
     Panel::Toasts,
     Panel::Share,
+    Panel::Comments,
+    Panel::ItemComments,
     Panel::Slideshow,
     Panel::Player,
     Panel::Empty,
@@ -83,6 +88,8 @@ const EDITOR_PANELS: [Panel; 24] = [
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ShellEffect {
     OpenUrl { url: String },
+    AuthSignIn { url: String },
+    AuthCancel,
     Copy { text: String },
     Fullscreen { on: bool },
     WakeLock { on: bool },
@@ -267,6 +274,7 @@ pub fn prepare_media(bytes: &[u8]) -> Option<PreparedMedia> {
 const APP_NAME: &str = "MiRef";
 /// Shortest gap between two `send_now` sends: one update per 50 ms while typing or dragging.
 const SEND_GAP_MS: f64 = 50.0;
+const COMMENT_TAP_SLOP: f64 = 4.0;
 
 /// Connection/access summary returned by `App.status()`, matching `web/src/api.ts`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -280,6 +288,7 @@ struct ActivePointer {
     id: i32,
     at: [f64; 2],
     button: ref_core::gesture::Button,
+    comment_tap: Option<[f64; 2]>,
 }
 
 /// Target-independent core controller behind the `wasm-bindgen` `App` export.
@@ -289,6 +298,9 @@ pub struct AppCore {
     host: Rc<dyn HostPort>,
     store_state: Rc<RefCell<StoreState>>,
     guest_name: Rc<RefCell<String>>,
+    node_id: String,
+    auth: WebAuth,
+    comments_supported: std::collections::HashMap<String, CommentCaps>,
     sync: SyncBridge,
     frames: Vec<Vec<u8>>,
     /// A camera animation (focus toggle) was running at the last frame pull.
@@ -338,6 +350,95 @@ pub struct AppCore {
     reading_pixel_pick: bool,
     #[cfg(target_arch = "wasm32")]
     reading_adjust_histogram: bool,
+}
+
+const WEB_SESSION: &str = "auth/web-session.json";
+const GOOGLE_CERTS: &str = "auth:google-certs:";
+
+#[derive(Default)]
+struct CommentCaps {
+    /// Current `share2` advertisement per connected peer node.
+    peers: std::collections::HashMap<String, bool>,
+    /// Latest keeper `Hello` advertisement (`Some(true)` capable, `Some(false)` legacy).
+    keeper: Option<bool>,
+    /// Remembered capability for offline drafting when every peer disconnects without a downgrade.
+    offline_capable: bool,
+}
+
+impl CommentCaps {
+    fn set_peer(&mut self, node: String, share2: bool) {
+        self.peers.insert(node, share2);
+        if share2 {
+            self.offline_capable = true;
+        } else if !self.has_live_capable() {
+            self.offline_capable = false;
+        }
+    }
+
+    fn remove_peer(&mut self, node: &str) {
+        self.peers.remove(node);
+    }
+
+    fn set_keeper(&mut self, comments: bool) {
+        self.keeper = Some(comments);
+        if comments {
+            self.offline_capable = true;
+        } else if !self.has_live_capable() {
+            self.offline_capable = false;
+        }
+    }
+
+    fn clear_keeper(&mut self) {
+        self.keeper = None;
+    }
+
+    fn has_live_capable(&self) -> bool {
+        self.keeper == Some(true) || self.peers.values().any(|&cap| cap)
+    }
+
+    fn supported(&self) -> bool {
+        if self.has_live_capable() {
+            return true;
+        }
+        if self.keeper == Some(false) || !self.peers.is_empty() {
+            return false;
+        }
+        self.offline_capable
+    }
+}
+
+#[derive(Serialize, serde::Deserialize)]
+struct WebSession {
+    client_id: String,
+    nonce: String,
+    token: String,
+    expires_ms: u64,
+}
+
+struct WebAuth {
+    client_id: String,
+    origin: String,
+    member_link: Option<String>,
+    popup_state: Option<String>,
+    verifying: Option<WebSession>,
+    certs_generation: u64,
+    certs_request: Option<String>,
+    new_state: fn() -> Option<String>,
+}
+
+impl Default for WebAuth {
+    fn default() -> Self {
+        Self {
+            client_id: String::new(),
+            origin: String::new(),
+            member_link: None,
+            popup_state: None,
+            verifying: None,
+            certs_generation: 0,
+            certs_request: None,
+            new_state: input::random_auth_state,
+        }
+    }
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -400,6 +501,9 @@ impl AppCore {
             host,
             store_state,
             guest_name,
+            node_id,
+            auth: WebAuth::default(),
+            comments_supported: Default::default(),
             sync: SyncBridge::new(opts.node_key),
             frames: Vec::new(),
             view_anim: false,
@@ -487,6 +591,9 @@ impl AppCore {
     }
 
     pub fn open_link(&mut self, href: &str, guest_name: &str) {
+        self.auth.member_link = ref_core::sync::parse_board_link(href).ok()
+            .filter(|link| link.grant.is_none() && link.peer.is_some())
+            .map(|_| href.to_owned());
         let clean_name = guest_name.trim();
         *self.guest_name.borrow_mut() = if clean_name.is_empty() {
             "Guest".to_owned()
@@ -505,6 +612,170 @@ impl AppCore {
         }
         self.denied = false;
         self.dispatch_event(Event::OpenLink(href.to_owned()));
+        if !ref_core::identity::author_id(&self.core).starts_with("google:") {
+            let nonce = ref_core::access::identity_nonce(&self.node_id);
+            if let Some(session) = self.cached_auth(&nonce) {
+                self.verify_auth(session);
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn configure_auth(&mut self, client_id: String, origin: String) {
+        self.auth.client_id = client_id;
+        self.auth.origin = origin;
+        self.apply_effects(vec![Effect::Auth(auth::Out::Status)], false);
+    }
+
+    fn session_store(&self) -> MemStore {
+        MemStore::new(self.store_state.clone(), self.host.clone())
+    }
+
+    fn cached_auth(&self, nonce: &str) -> Option<WebSession> {
+        let session: WebSession = serde_json::from_slice(&self.session_store().read(WEB_SESSION)?).ok()?;
+        let now_ms = self.host.now_ms();
+        (!self.auth.client_id.is_empty()
+            && session.client_id == self.auth.client_id
+            && session.nonce == nonce
+            && session.expires_ms > now_ms.saturating_add(60_000)).then_some(session)
+    }
+
+    fn verify_auth(&mut self, session: WebSession) {
+        let incoming = auth::In::Token { nonce: session.nonce.clone(), token: session.token.clone() };
+        self.auth.verifying = Some(session);
+        let effects = self.dispatch_auth(incoming);
+        self.apply_effects(effects, false);
+    }
+
+    fn dispatch_auth(&mut self, incoming: auth::In) -> Vec<Effect> {
+        let verification = matches!(incoming, auth::In::Token { .. } | auth::In::Certs(_) | auth::In::Failed(_));
+        let mut effects = self.dispatch_raw(Event::Auth(incoming));
+        if verification {
+            if effects.iter().any(|effect| matches!(effect, Effect::Error(_))) {
+                if let Some(rejected) = self.auth.verifying.take()
+                    && self.cached_auth(&rejected.nonce).is_some_and(|cached| cached.token == rejected.token)
+                {
+                    let _ = self.session_store().remove(WEB_SESSION);
+                }
+                effects.extend(self.rearm_member_link());
+            } else if effects.iter().any(|effect| matches!(effect, Effect::View))
+                && !effects.iter().any(|effect| matches!(effect, Effect::Auth(auth::Out::FetchCerts)))
+                && ref_core::identity::author_id(&self.core).starts_with("google:")
+                && let Some(session) = self.auth.verifying.take()
+                && let Ok(bytes) = serde_json::to_vec(&session)
+            {
+                let _ = self.session_store().write(WEB_SESSION, &bytes);
+            }
+        }
+        effects
+    }
+
+    // The shared Sign in action also serves desktop hosting. Restore the web invite it replaced.
+    fn rearm_member_link(&mut self) -> Vec<Effect> {
+        if self.core.board_id().is_none() && !ref_core::identity::author_id(&self.core).starts_with("google:")
+            && let Some(link) = self.auth.member_link.clone()
+        {
+            return self.dispatch_raw(Event::OpenLink(link));
+        }
+        Vec::new()
+    }
+
+    fn auth_failure(&mut self, message: &'static str) -> Vec<Effect> {
+        self.dispatch_auth(auth::In::Failed(ref_core::i18n::tr(message).into_owned()))
+    }
+
+    fn start_auth_popup(&mut self, nonce: &str, state: String) {
+        let encode = input::oauth_query;
+        let client = encode(&self.auth.client_id);
+        let redirect = encode(&format!("{}/auth/callback.html", self.auth.origin));
+        let nonce = encode(nonce);
+        let url = format!("https://accounts.google.com/o/oauth2/v2/auth?client_id={client}&redirect_uri={redirect}&response_type=id_token&scope=openid%20email%20profile&nonce={nonce}&state={state}&prompt=select_account");
+        self.auth.popup_state = Some(state);
+        self.effects.push(ShellEffect::AuthSignIn { url });
+    }
+
+    fn auth_out(&mut self, out: auth::Out) -> Vec<Effect> {
+        match out {
+            auth::Out::Status => self.dispatch_auth(auth::In::Status { user: None, client_id: self.auth.client_id.clone() }),
+            auth::Out::SignOut => {
+                if self.auth.popup_state.take().is_some() {
+                    self.effects.push(ShellEffect::AuthCancel);
+                }
+                self.auth.verifying = None;
+                self.auth.member_link = None;
+                self.auth.certs_request = None;
+                let _ = self.session_store().remove(WEB_SESSION);
+                Vec::new()
+            }
+            auth::Out::CancelSignIn => {
+                self.auth.popup_state = None;
+                self.auth.verifying = None;
+                self.auth.certs_request = None;
+                self.effects.push(ShellEffect::AuthCancel);
+                self.rearm_member_link()
+            }
+            auth::Out::FetchCerts => {
+                self.auth.certs_generation = self.auth.certs_generation.wrapping_add(1);
+                let purpose = format!("{GOOGLE_CERTS}{}", self.auth.certs_generation);
+                self.auth.certs_request = Some(purpose.clone());
+                vec![Effect::Fetch { url: "https://www.googleapis.com/oauth2/v3/certs".into(), purpose }]
+            }
+            auth::Out::SignIn | auth::Out::Token { .. } => {
+                if self.auth.client_id.is_empty() || self.auth.origin.is_empty() {
+                    return self.auth_failure(auth::UNCONFIGURED_MSG);
+                }
+                let mut effects = self.rearm_member_link();
+                let nonce = match out {
+                    auth::Out::Token { nonce } => nonce,
+                    _ => ref_core::access::identity_nonce(&self.node_id),
+                };
+                if let Some(session) = self.cached_auth(&nonce) {
+                    let incoming = auth::In::Token { nonce, token: session.token.clone() };
+                    self.auth.verifying = Some(session);
+                    effects.extend(self.dispatch_auth(incoming));
+                } else if let Some(state) = (self.auth.new_state)() {
+                    self.start_auth_popup(&nonce, state);
+                } else {
+                    effects.extend(self.auth_failure("Google sign-in could not open."));
+                }
+                effects
+            }
+        }
+    }
+
+    pub fn auth_callback(&mut self, hash: &str) -> bool {
+        let Some(response) = self.auth.popup_state.as_deref()
+            .and_then(|expected| input::auth_response(hash, expected)) else { return false; };
+        self.auth.popup_state = None;
+        if let Ok(token) = response
+            && let Some(expires_ms) = input::auth_expiry_ms(token)
+        {
+            self.verify_auth(WebSession {
+                client_id: self.auth.client_id.clone(),
+                nonce: ref_core::access::identity_nonce(&self.node_id),
+                token: token.to_owned(),
+                expires_ms,
+            });
+        } else {
+            let effects = self.auth_failure("Google sign-in did not complete.");
+            self.apply_effects(effects, false);
+        }
+        true
+    }
+
+    pub fn auth_cancelled(&mut self) {
+        if self.auth.popup_state.take().is_some() {
+            let effects = self.auth_failure("The browser blocked the Google sign-in window. Allow pop-ups and try again.");
+            self.apply_effects(effects, false);
+        }
+    }
+
+    fn finish_certs_request(&mut self, purpose: &str, incoming: auth::In) {
+        if self.auth.certs_request.as_deref() == Some(purpose) {
+            self.auth.certs_request = None;
+            let effects = self.dispatch_auth(incoming);
+            self.apply_effects(effects, false);
+        }
     }
 
     pub fn set_viewport(&mut self, width: f64, height: f64, dpr: f64) {
@@ -696,7 +967,12 @@ impl AppCore {
         };
         match kind {
             "down" => {
-                self.active_pointer = Some(ActivePointer { id, at: [x, y], button: btn });
+                let caps = self.core.capabilities();
+                let comment_tap = (!caps.edit && caps.comments && self.core.board_visible()
+                    && self.core.tool() == ref_core::tool::Tool::Select && self.core.modes().slideshow.is_none()
+                    && btn == ref_core::gesture::Button::Left
+                    && clicks == 1 && !(space || shift || alt || ctrl || cmd)).then_some([x, y]);
+                self.active_pointer = Some(ActivePointer { id, at: [x, y], button: btn, comment_tap });
                 self.hover = (!coarse).then_some([x, y]);
                 self.dispatch_event(Event::PointerDown(pointer([x, y], btn)));
             }
@@ -705,22 +981,36 @@ impl AppCore {
                     && active.id == id
                 {
                     active.at = [x, y];
+                    if active.comment_tap.is_some_and(|[sx, sy]| (x - sx).hypot(y - sy) > COMMENT_TAP_SLOP) {
+                        active.comment_tap = None;
+                    }
                 }
                 self.hover = (!coarse).then_some([x, y]);
                 self.dispatch_event(Event::PointerMove(pointer([x, y], btn)));
             }
             "up" => {
+                let mut effects = Vec::new();
                 if self.active_pointer.is_some_and(|a| a.id == id) {
-                    self.active_pointer = None;
+                    if let Some([sx, sy]) = self.active_pointer.take().and_then(|active| active.comment_tap)
+                        && self.core.board_visible() && self.core.capabilities().comments
+                        && (x - sx).hypot(y - sy) <= COMMENT_TAP_SLOP
+                    {
+                        let selection = input::comment_selection(&self.core, [x, y]);
+                        effects = self.core.restore_selection(selection);
+                    }
                 }
                 // The held letter outlives the drag: only its key-up, blur or cancel clears it.
-                self.dispatch_event(Event::PointerUp(pointer([x, y], btn)));
+                effects.extend(self.dispatch_raw(Event::PointerUp(pointer([x, y], btn))));
+                self.apply_effects(effects, false);
                 self.restore_eraser_mode();
             }
             // A still touch past the hold time (spec 6.8): the core decides what it means.
             "hold" => {
-                let (at, hold_btn) = match self.active_pointer {
-                    Some(a) if a.id == id => (a.at, a.button),
+                let (at, hold_btn) = match &mut self.active_pointer {
+                    Some(a) if a.id == id => {
+                        a.comment_tap = None;
+                        (a.at, a.button)
+                    }
                     _ => ([x, y], btn),
                 };
                 self.dispatch_event(Event::PointerHold(pointer(at, hold_btn)));
@@ -994,6 +1284,10 @@ impl AppCore {
     /// Bytes for a `pickFile` or `fetch` effect.
     pub fn file(&mut self, purpose: &str, name: &str, bytes: Vec<u8>) {
         self.pending_https_fetches.remove(purpose);
+        if purpose.starts_with(GOOGLE_CERTS) {
+            self.finish_certs_request(purpose, auth::In::Certs(bytes));
+            return;
+        }
         self.dispatch_event(Event::File { purpose: purpose.to_owned(), name: name.to_owned(), bytes });
     }
 
@@ -1011,6 +1305,11 @@ impl AppCore {
     /// A `pickFile` or `fetch` effect failed (or the shell's store refused the bytes).
     pub fn file_failed(&mut self, purpose: &str, message: &str) {
         let was_https = self.pending_https_fetches.remove(purpose);
+        if purpose.starts_with(GOOGLE_CERTS) {
+            let message = ref_core::i18n::tr("Could not load Google signing keys. Try again.").into_owned();
+            self.finish_certs_request(purpose, auth::In::Failed(message));
+            return;
+        }
         let cors_hint;
         let message = if was_https && message.trim() == "network" && purpose.starts_with("media-url:") {
             cors_hint = ref_core::i18n::tr(
@@ -1263,13 +1562,40 @@ impl AppCore {
             }
             return;
         };
-        let is_access = matches!(mapped, net::In::Access { .. });
-        let role = role_input(&mapped);
-        let effects = self.dispatch_raw(Event::Net(mapped));
-        self.apply_effects_with(effects, is_access, role);
+        self.dispatch_event(Event::Net(mapped));
         if peers_changed {
             self.host.wake();
         }
+    }
+
+    fn apply_net_event(&mut self, input: net::In) {
+        match &input {
+            net::In::PeerCaps { board, node, share2 } => {
+                self.comments_supported.entry(board.clone()).or_default().set_peer(node.clone(), *share2);
+            }
+            net::In::PeerDown { board, node } => {
+                if let Some(caps) = self.comments_supported.get_mut(board) {
+                    caps.remove_peer(node);
+                }
+            }
+            net::In::KeeperDown { board } => {
+                if let Some(caps) = self.comments_supported.get_mut(board) {
+                    caps.clear_keeper();
+                }
+            }
+            // Hello is variant zero in the frozen keeper wire format. Only decode that small frame here.
+            net::In::KeeperFrame { board, bytes } if bytes.first() == Some(&0) => {
+                if let Ok(ref_keep::wire::FromKeeper::Hello { caps, .. }) = ref_keep::wire::decode(bytes) {
+                    let supported = caps.contains(&ref_keep::cap_keep_comments());
+                    self.comments_supported.entry(board.clone()).or_default().set_keeper(supported);
+                }
+            }
+            _ => {}
+        }
+        let is_access = matches!(input, net::In::Access { .. });
+        let role = role_input(&input);
+        let effects = self.dispatch_raw(Event::Net(input));
+        self.apply_effects_with(effects, is_access, role);
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1309,11 +1635,24 @@ impl AppCore {
     /// (spec 6.1, 6.2). Called after a dispatch that handled an access message or opened a board.
     /// Returns the effects of ending a text edit when the device lost write access.
     fn update_role(&mut self) -> (bool, Vec<Effect>) {
-        let editor = self
-            .core
-            .board_id()
-            .is_some_and(|board| ref_core::keep::writer(&self.core, board));
-        let caps = if editor { Capabilities::web_editor() } else { Capabilities::viewer() };
+        let mut caps = Capabilities::viewer();
+        if let Some(board) = self.core.board_id() {
+            let link_role = ref_core::keep::link_role(&self.core, board);
+            let editor = ref_core::access::can_write(&self.core, board, &self.node_id)
+                || link_role == Some(ref_core::access::Role::Editor);
+            let commenter = !editor && (ref_core::access::can_comment(&self.core, board, &self.node_id)
+                || link_role == Some(ref_core::access::Role::Commenter));
+            if editor || commenter {
+                caps = if editor { Capabilities::web_editor() } else { Capabilities::web_commenter() };
+                caps.comments = self.comments_supported.get(board).is_some_and(CommentCaps::supported);
+            } else {
+                let has_comments = |id| ref_core::panels::comments::effective_thread(&self.core, id)
+                    .is_some_and(|thread| !thread.entries.is_empty());
+                caps.comments = has_comments(ref_core::comments_doc::BOARD_TARGET)
+                    || self.core.board().is_some_and(|doc| doc.items().iter().any(|item| has_comments(&item.id)));
+            }
+        }
+        let editor = caps.edit;
         let changed = self.core.capabilities() != caps;
         if changed {
             self.core.set_capabilities(caps);
@@ -1365,6 +1704,11 @@ impl AppCore {
         self.shell_selection = None;
         self.effects.push(ShellEffect::EndEdit);
         let mut effects = self.dispatch_raw(Event::TextEnd);
+        // The last keystrokes may be behind an in-flight append. Give the keeper transport time to
+        // send them while the page is still active, before a close can tear down its connection.
+        if self.sync.peer_count(self.core.board_id()) == 0 && !ref_core::sync::read_only(&self.core) {
+            effects.extend(ref_core::keep::flush(&mut self.core));
+        }
         if self.core.board().and_then(|b| b.get(&id)).is_some() {
             effects.push(Effect::Items { changed: vec![id], deleted: Vec::new() });
         }
@@ -1372,10 +1716,13 @@ impl AppCore {
     }
 
     fn dispatch_event(&mut self, event: Event) {
-        let is_access = matches!(event, Event::Net(net::In::Access { .. }));
-        let role = matches!(&event, Event::Net(input) if role_input(input));
-        let effects = self.dispatch_raw(event);
-        self.apply_effects_with(effects, is_access, role);
+        match event {
+            Event::Net(input) => self.apply_net_event(input),
+            event => {
+                let effects = self.dispatch_raw(event);
+                self.apply_effects(effects, false);
+            }
+        }
     }
 
     fn current_board_key(&self) -> Option<String> {
@@ -1604,6 +1951,9 @@ impl AppCore {
                     Effect::ReadClipboard => {
                         self.effects.push(ShellEffect::ReadClipboard);
                     }
+                    Effect::Auth(out) => {
+                        queue.extend(self.auth_out(out).into_iter().map(|effect| (effect, false)));
+                    }
                     Effect::Fetch { url, purpose } => {
                         if url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
                             self.pending_https_fetches.insert(purpose.clone());
@@ -1816,7 +2166,9 @@ impl AppCore {
 /// Inputs after which this device's role may differ: an access record, or a keep record or keeper
 /// frame (a first-time link guest gets its role from the keep record, `keep::writer`).
 fn role_input(input: &net::In) -> bool {
-    matches!(input, net::In::Access { .. } | net::In::KeeperFrame { .. } | net::In::KeepRecord { .. })
+    matches!(input, net::In::Access { .. } | net::In::KeeperFrame { .. } | net::In::KeepRecord { .. }
+        | net::In::KeeperDown { .. } | net::In::PeerCaps { .. } | net::In::PeerDown { .. }
+        | net::In::CommentsUpdate { .. } | net::In::DocUpdate { .. })
 }
 
 fn effect_variant_name(effect: &Effect) -> &'static str {
@@ -1935,6 +2287,13 @@ mod wasm_api {
             ShellEffect::OpenUrl { url } => {
                 set_prop(&obj, "kind", JsValue::from_str("openUrl"));
                 set_prop(&obj, "url", JsValue::from_str(&url));
+            }
+            ShellEffect::AuthSignIn { url } => {
+                set_prop(&obj, "kind", JsValue::from_str("authSignIn"));
+                set_prop(&obj, "url", JsValue::from_str(&url));
+            }
+            ShellEffect::AuthCancel => {
+                set_prop(&obj, "kind", JsValue::from_str("authCancel"));
             }
             ShellEffect::Copy { text } => {
                 set_prop(&obj, "kind", JsValue::from_str("copy"));
@@ -2337,7 +2696,14 @@ mod wasm_api {
         pub fn new(host: JsValue, options: JsValue) -> Result<App, JsValue> {
             let js_host: Rc<dyn HostPort> = Rc::new(JsHost::from_js(host)?);
             let parsed = parse_start_options(&options)?;
-            let core = AppCore::new(js_host, parsed);
+            let mut core = AppCore::new(js_host, parsed);
+            let client_id = js_sys::Reflect::get(&options, &JsValue::from_str("googleClientId"))
+                .ok().and_then(|value| value.as_string())
+                .unwrap_or_else(|| option_env!("MIREF_WEB_OAUTH_CLIENT_ID").unwrap_or_default().into());
+            let origin = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("location")).ok()
+                .and_then(|location| js_sys::Reflect::get(&location, &JsValue::from_str("origin")).ok())
+                .and_then(|origin| origin.as_string()).unwrap_or_default();
+            core.configure_auth(client_id, origin);
             Ok(Self { inner: Rc::new(RefCell::new(core)) })
         }
 
@@ -2347,6 +2713,18 @@ mod wasm_api {
                 inner.open_link(href, guest_name);
             }
             drain_and_spawn(&self.inner);
+        }
+
+        #[wasm_bindgen(js_name = authCallback)]
+        pub fn auth_callback(&self, hash: &str) -> bool {
+            let accepted = self.inner.try_borrow_mut().is_ok_and(|mut app| app.auth_callback(hash));
+            drain_and_spawn(&self.inner);
+            accepted
+        }
+
+        #[wasm_bindgen(js_name = authCancelled)]
+        pub fn auth_cancelled(&self) {
+            self.with(AppCore::auth_cancelled);
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -2966,6 +3344,8 @@ mod tests {
                 role: Role::Owner,
                 nodes: vec![owner_node.clone()],
                 picture: String::new(),
+                expires_ms: None,
+                sub: String::new(),
             }],
             signer: owner_node.clone(),
             recovery: vec![],
@@ -2976,7 +3356,10 @@ mod tests {
                 name: "Viewer".into(),
                 role,
                 link: "link1".into(),
+                expires_ms: None,
             }],
+            domains: vec![],
+            at_ms: None,
         };
         let mut sign_msg = b"miref-board-access-v1\0".to_vec();
         sign_msg.extend(serde_json::to_vec(&body).unwrap());
@@ -3893,6 +4276,7 @@ mod tests {
                     name: "Viewer".into(),
                     role,
                     link: "link1".into(),
+                    expires_ms: None,
                 }]
             })
             .unwrap_or_default();
@@ -3906,12 +4290,16 @@ mod tests {
                 role: Role::Owner,
                 nodes: vec![owner_node.clone()],
                 picture: String::new(),
+                expires_ms: None,
+                sub: String::new(),
             }],
             signer: owner_node,
             recovery: vec![],
             pending_owner: String::new(),
             links: vec![],
             guests,
+            domains: vec![],
+            at_ms: None,
         };
         let mut sign_msg = b"miref-board-access-v1\0".to_vec();
         sign_msg.extend(serde_json::to_vec(&body).unwrap());
@@ -4234,6 +4622,290 @@ mod tests {
         AppCore::new(Rc::new(TestHost::new()), opts)
     }
 
+    fn auth_invite_app() -> (AppCore, String) {
+        let owner = ref_sync::node_id_from_key(&[41; 32]);
+        let mut app = bare_app([42; 32], BTreeMap::new());
+        app.configure_auth("web-test".into(), "https://test.example".into());
+        app.auth.new_state = || Some("test-state".into());
+        internet(&mut app);
+        app.open_link(&ref_core::sync::make_link("auth_board", Some(&owner)), "");
+        (app, owner)
+    }
+
+    #[test]
+    fn auth_callback_rejects_mismatched_state_and_replay() {
+        let (mut app, _) = auth_invite_app();
+        app.ui("share", "share:sign-in", UiValue::Click);
+        assert!(!app.auth_callback("#state=other-state&error=access_denied"));
+        let response = "#state=test-state&error=access_denied";
+        assert!(app.auth_callback(response));
+        assert!(!app.auth_callback(response));
+    }
+
+    #[test]
+    fn cold_member_invite_waits_for_click_and_recovers_after_a_blocked_popup() {
+        let (mut app, _) = auth_invite_app();
+        let popup = |app: &mut AppCore| app.take_effects().into_iter().find_map(|effect| match effect {
+            ShellEffect::AuthSignIn { url } => Some(url),
+            _ => None,
+        });
+        assert!(popup(&mut app).is_none(), "cold boot must wait for a gesture");
+        app.ui("share", "share:sign-in", UiValue::Click);
+        let url = popup(&mut app).expect("the click opens Google");
+        assert!(url.contains("response_type=id_token"));
+        assert!(url.contains("redirect_uri=https%3A%2F%2Ftest.example%2Fauth%2Fcallback.html"));
+        assert!(url.contains(&format!("nonce={}", ref_core::access::identity_nonce(&app.node_id))));
+
+        app.auth_cancelled();
+        assert!(!app.auth_callback("#state=test-state&error=access_denied"));
+        app.ui("share", "share:sign-in", UiValue::Click);
+        assert!(popup(&mut app).is_some(), "the Share sign-in button is usable again");
+
+        // Closing the opened popup manually leaves auth.busy set; the explicit Cancel button invalidates
+        // the pending state, emits AuthCancel, re-enables Sign in, and lets a fresh attempt open.
+        let share = app.panel_json("share").expect("share panel");
+        assert!(share.contains("\"share:sign-in:cancel\""));
+        app.ui("share", "share:sign-in:cancel", UiValue::Click);
+        let effects = app.take_effects();
+        assert!(effects.contains(&ShellEffect::AuthCancel));
+        assert!(!app.auth_callback("#state=test-state&error=access_denied"));
+        app.ui("share", "share:sign-in", UiValue::Click);
+        assert!(popup(&mut app).is_some(), "Sign in works again after explicit cancel");
+    }
+
+    #[test]
+    fn verified_web_token_joins_a_workspace_invite_and_signout_removes_the_session() {
+        // Synthetic RS256 token for node key [42; 32] and TestHost's fixed clock. Only the public key is stored.
+        const TOKEN: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QifQ.eyJpc3MiOiJodHRwczovL2FjY291bnRzLmdvb2dsZS5jb20iLCJhdWQiOiJ3ZWItdGVzdCIsImlhdCI6OTAwLCJleHAiOjQ1OTksIm5vbmNlIjoiZjIwUkJJdFFjbzdaVnZ0T0EzWUdLMGlnaXVrTkxyd1BxZkFyZlc1RkdDUSIsImVtYWlsIjoicmV2aWV3ZXJAZXhhbXBsZS5jb20iLCJlbWFpbF92ZXJpZmllZCI6dHJ1ZSwibmFtZSI6IlJldmlld2VyIiwic3ViIjoid2ViLXRlc3Qtc3ViIiwiaGQiOiJleGFtcGxlLmNvbSJ9.rttlsn8pBriXwqZwffoRJggQv8AHe1OacXF6mKZqLdvkFN-W19pVdSGfP7zWV8Itd9udBFxkw74pJrJ57ss-inWdDceRgosm9nWQBNsZ2ew_Xvru18ftTWKVpwfViuv5xeh3dCz-XtV5M-LmTyxgM84TBoRT3HkCujnikqNdY8_hcaQ-uMBcvvd8BoClpUz7DGzOhLwLbY0PrBDb0op7Sbu-DDFGXjHhKspB_S_XV6TK3xXBLWg3Vd6r0y_nvhPTRr2TgvcGd6qa2PMeWw-7EV_aLneVTLBvLqZXxmLm7PcFRbDWdcnboN6Lv2F5rYmclo_XBU7OFHA6htgsyf2DcQ";
+        const CERTS: &[u8] = br#"{"keys":[{"kid":"test","n":"rz2zTO-A-fQse6LohgD4tO-YKtvJs_eqfoThpAR20-d5ASUFU7Aily1ajdjWbEE0RHMkKqOFmbqlcOvaRZ6UC0cNZ5yup-xSlhKmAHZTRlXpL8faDP_VN5FftkTP7mAt3Iz-_aF7nDn_WYEXjhssvNMOS8ps4cYgqXIpR52dC_PL1ihPzbmzLmxQkasmmy5gM7s3Fayjmi_2dv9Cnkg3tweAfycvxhTlGTQdSPRRp97PbzSjqmhgbfuolKGLY5_FQZQnj9kJ8G0rC_gN_rmk8J1JaQMhn7ifG5yqjRQ-hhuUfsAFmb8giVsw_WRxuIEt6uZ3pmJH6K2qoZApC03nDw","e":"AQAB"}]}"#;
+        let (mut app, owner_node) = auth_invite_app();
+        app.ui("share", "share:sign-in", UiValue::Click);
+        assert!(app.auth_callback(&format!("#state=test-state&id_token={TOKEN}")));
+        let purpose = app.take_effects().into_iter().find_map(|effect| match effect {
+            ShellEffect::Fetch { url, purpose } if purpose.starts_with(GOOGLE_CERTS)
+                && url.ends_with("/oauth2/v3/certs") => Some(purpose),
+            _ => None,
+        }).expect("unknown signing keys are fetched");
+        assert!(app.session_store().read(WEB_SESSION).is_none(), "unverified tokens stay out of the cache");
+        app.file(&purpose, "", CERTS.to_vec());
+        assert_eq!(ref_core::identity::author_id(&app.core), "google:web-test-sub");
+        let nonce = ref_core::access::identity_nonce(&app.node_id);
+        assert!(app.cached_auth(&nonce).is_some());
+        assert!(app.cached_auth("another-device").is_none());
+
+        let cache = app.session_store().read(WEB_SESSION).unwrap();
+        let files = BTreeMap::from([
+            (WEB_SESSION.into(), cache),
+            ("sync/google-certs.json".into(), CERTS.to_vec()),
+        ]);
+        let mut restored = bare_app([42; 32], files);
+        restored.configure_auth("web-test".into(), "https://test.example".into());
+        restored.open_link(&ref_core::sync::make_link("auth_board", Some(&owner_node)), "");
+        assert_eq!(ref_core::identity::author_id(&restored.core), "google:web-test-sub");
+        assert!(restored.take_effects().iter().all(|effect| !matches!(effect, ShellEffect::AuthSignIn { .. })));
+
+        app.on_sync_event(ref_sync::SyncEvent::PeerSeen { board: "auth_board".into(), node: owner_node });
+        let request = app.sync.queued_out().iter().find_map(|out| match out {
+            net::Out::Access { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        }).expect("the resumed invite sent its verified request");
+        let (files, _) = seed_with_role("auth_board", &[41; 32], &[43; 32], vec![], Role::Viewer);
+        let mut owner = bare_app([41; 32], files);
+        owner.configure_auth("web-test".into(), "https://test.example".into());
+        internet(&mut owner);
+        owner.open_link(&ref_core::sync::make_link("auth_board", None), "");
+        owner.session_store().write("sync/google-certs.json", CERTS).unwrap();
+        ref_core::access::set_domain_role(&mut owner.core, "auth_board", "example.com", Some(Role::Commenter)).unwrap();
+        owner.on_sync_event(ref_sync::SyncEvent::Access { board: "auth_board".into(), node: app.node_id.clone(), bytes: request });
+        assert!(ref_core::access::is_member(&owner.core, "auth_board", &app.node_id));
+        assert!(ref_core::access::can_comment(&owner.core, "auth_board", &app.node_id));
+
+        // Invoke Sign out through a web-accessible panel (`app.ui`), not direct `auth::sign_out`.
+        assert!(app.panel_json("share").expect("share waiting panel").contains("\"share:sign-out\""));
+        app.ui("share", "share:sign-out", UiValue::Click);
+        assert!(app.session_store().read(WEB_SESSION).is_none());
+        assert!(!ref_core::identity::author_id(&app.core).starts_with("google:"));
+
+        // Opening the next member invite must ask for sign-in rather than reusing the previous user.
+        app.take_effects();
+        app.open_link(&ref_core::sync::make_link("auth_board_2", Some(&ref_sync::node_id_from_key(&[41; 32]))), "");
+        assert!(!ref_core::identity::author_id(&app.core).starts_with("google:"));
+        assert!(app.panel_json("share").expect("signed-out share panel").contains("\"share:sign-in\""));
+        app.ui("share", "share:sign-in", UiValue::Click);
+        assert!(app.take_effects().iter().any(|e| matches!(e, ShellEffect::AuthSignIn { .. })));
+
+        // TopBar sign-out works for signed-in web Commenter/Viewer (no Settings panel), and Settings sign-out works for web Editor.
+        for role in [Role::Commenter, Role::Editor] {
+            let (mut files, link) = seed_with_role("web_signout_board", &[41; 32], &[42; 32], vec![], role);
+            files.insert("sync/google-certs.json".into(), CERTS.to_vec());
+            let mut web = bare_app([42; 32], files);
+            web.set_viewport(1280.0, 800.0, 2.0);
+            web.configure_auth("web-test".into(), "https://test.example".into());
+            web.open_link(&link, "");
+            assert!(web.core.board_visible());
+            web.verify_auth(WebSession {
+                client_id: "web-test".into(),
+                nonce: ref_core::access::identity_nonce(&web.node_id),
+                token: TOKEN.into(),
+                expires_ms: u64::MAX,
+            });
+            assert_eq!(ref_core::identity::author_id(&web.core), "google:web-test-sub");
+            if role == Role::Editor {
+                web.dispatch_event(Event::Run(Action::OpenSettings));
+                web.ui("settings", "settings:nav", UiValue::Text("system".into()));
+                assert!(web.panel_json("settings").expect("settings").contains("\"settings:sign-out\""));
+                web.ui("settings", "settings:sign-out", UiValue::Click);
+            } else {
+                assert!(web.panel_json("topBar").expect("topBar").contains("\"topbar:sign-out\""));
+                web.ui("topBar", "topbar:sign-out", UiValue::Click);
+            }
+            assert!(web.session_store().read(WEB_SESSION).is_none());
+            assert!(!ref_core::identity::author_id(&web.core).starts_with("google:"));
+        }
+    }
+
+    #[test]
+    fn web_sign_in_retries_immediately_after_certs_fetch_failure() {
+        const TOKEN: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QifQ.eyJpc3MiOiJodHRwczovL2FjY291bnRzLmdvb2dsZS5jb20iLCJhdWQiOiJ3ZWItdGVzdCIsImlhdCI6OTAwLCJleHAiOjQ1OTksIm5vbmNlIjoiZjIwUkJJdFFjbzdaVnZ0T0EzWUdLMGlnaXVrTkxyd1BxZkFyZlc1RkdDUSIsImVtYWlsIjoicmV2aWV3ZXJAZXhhbXBsZS5jb20iLCJlbWFpbF92ZXJpZmllZCI6dHJ1ZSwibmFtZSI6IlJldmlld2VyIiwic3ViIjoid2ViLXRlc3Qtc3ViIiwiaGQiOiJleGFtcGxlLmNvbSJ9.rttlsn8pBriXwqZwffoRJggQv8AHe1OacXF6mKZqLdvkFN-W19pVdSGfP7zWV8Itd9udBFxkw74pJrJ57ss-inWdDceRgosm9nWQBNsZ2ew_Xvru18ftTWKVpwfViuv5xeh3dCz-XtV5M-LmTyxgM84TBoRT3HkCujnikqNdY8_hcaQ-uMBcvvd8BoClpUz7DGzOhLwLbY0PrBDb0op7Sbu-DDFGXjHhKspB_S_XV6TK3xXBLWg3Vd6r0y_nvhPTRr2TgvcGd6qa2PMeWw-7EV_aLneVTLBvLqZXxmLm7PcFRbDWdcnboN6Lv2F5rYmclo_XBU7OFHA6htgsyf2DcQ";
+        const CERTS: &[u8] = br#"{"keys":[{"kid":"test","n":"rz2zTO-A-fQse6LohgD4tO-YKtvJs_eqfoThpAR20-d5ASUFU7Aily1ajdjWbEE0RHMkKqOFmbqlcOvaRZ6UC0cNZ5yup-xSlhKmAHZTRlXpL8faDP_VN5FftkTP7mAt3Iz-_aF7nDn_WYEXjhssvNMOS8ps4cYgqXIpR52dC_PL1ihPzbmzLmxQkasmmy5gM7s3Fayjmi_2dv9Cnkg3tweAfycvxhTlGTQdSPRRp97PbzSjqmhgbfuolKGLY5_FQZQnj9kJ8G0rC_gN_rmk8J1JaQMhn7ifG5yqjRQ-hhuUfsAFmb8giVsw_WRxuIEt6uZ3pmJH6K2qoZApC03nDw","e":"AQAB"}]}"#;
+        let fetch_purpose = |app: &mut AppCore| app.take_effects().into_iter().find_map(|effect| match effect {
+            ShellEffect::Fetch { purpose, .. } if purpose.starts_with(GOOGLE_CERTS) => Some(purpose),
+            _ => None,
+        });
+
+        let (mut app, _) = auth_invite_app();
+        app.ui("share", "share:sign-in", UiValue::Click);
+        assert!(app.auth_callback(&format!("#state=test-state&id_token={TOKEN}")));
+        let first = fetch_purpose(&mut app).expect("first signing-key fetch");
+        app.file_failed(&first, "network");
+        assert!(!ref_core::identity::author_id(&app.core).starts_with("google:"));
+
+        // Immediate retry (same TestHost clock, well inside the 5-minute throttle) fetches again and succeeds.
+        app.ui("share", "share:sign-in", UiValue::Click);
+        assert!(app.auth_callback(&format!("#state=test-state&id_token={TOKEN}")));
+        let second = fetch_purpose(&mut app).expect("immediate retry must re-fetch signing keys");
+        assert_ne!(first, second);
+        app.file(&second, "", CERTS.to_vec());
+        assert_eq!(ref_core::identity::author_id(&app.core), "google:web-test-sub");
+    }
+
+    #[test]
+    fn web_comment_writing_disables_when_capable_keeper_is_replaced_by_legacy_keeper() {
+        let hello = |capable: bool| {
+            let caps = if capable { vec![ref_keep::cap_keep_comments()] } else { Vec::new() };
+            ref_keep::wire::encode(&ref_keep::wire::FromKeeper::Hello { v: 1, caps, limits: Default::default() }).unwrap()
+        };
+        let (mut app, _) = app_with_role("web_comment_downgrade", vec![], Role::Commenter, false);
+        assert!(!app.core.capabilities().comments);
+
+        app.on_sync_event(ref_sync::SyncEvent::KeeperFrame { board: "web_comment_downgrade".into(), bytes: hello(true) });
+        assert!(app.core.capabilities().comments);
+
+        // Replacing the keeper with one whose Hello omits CAP_KEEP_COMMENTS disables comment writing.
+        app.on_sync_event(ref_sync::SyncEvent::KeeperFrame { board: "web_comment_downgrade".into(), bytes: hello(false) });
+        assert!(!app.core.capabilities().comments);
+
+        // A connected legacy peer does not re-enable it, while an upgraded peer does.
+        let legacy_peer = ref_sync::node_id_from_key(&[32; 32]);
+        let capable_peer = ref_sync::node_id_from_key(&[33; 32]);
+        app.on_sync_event(ref_sync::SyncEvent::PeerCaps {
+            board: "web_comment_downgrade".into(), node: legacy_peer, share2: false,
+        });
+        assert!(!app.core.capabilities().comments);
+        app.on_sync_event(ref_sync::SyncEvent::PeerCaps {
+            board: "web_comment_downgrade".into(), node: capable_peer.clone(), share2: true,
+        });
+        assert!(app.core.capabilities().comments);
+
+        // Dropping the capable peer while only legacy keeper/peer remain disables writing again.
+        app.on_sync_event(ref_sync::SyncEvent::PeerDown {
+            board: "web_comment_downgrade".into(), node: capable_peer,
+        });
+        assert!(!app.core.capabilities().comments);
+    }
+
+    #[test]
+    fn web_comment_writing_requires_an_upgraded_peer_or_keeper() {
+        for (role, keeper) in [(Role::Editor, false), (Role::Commenter, false), (Role::Commenter, true)] {
+            let (mut app, _) = app_with_role("web_comment_caps", vec![], role, false);
+            assert!(!app.core.capabilities().comments);
+            if keeper {
+                let bytes = ref_keep::wire::encode(&ref_keep::wire::FromKeeper::Hello {
+                    v: 1, caps: vec![ref_keep::cap_keep_comments()], limits: Default::default(),
+                }).unwrap();
+                app.on_sync_event(ref_sync::SyncEvent::KeeperFrame { board: "web_comment_caps".into(), bytes });
+            } else {
+                enable_peer_comments(&mut app, "web_comment_caps");
+            }
+            assert!(app.core.capabilities().comments, "{role:?}");
+            assert_eq!(app.core.capabilities().edit, role.edits_board());
+            assert_eq!(app.sync.can_write(), role.edits_board());
+        }
+    }
+
+    fn enable_peer_comments(app: &mut AppCore, board: &str) {
+        app.on_sync_event(ref_sync::SyncEvent::PeerCaps {
+            board: board.into(), node: ref_sync::node_id_from_key(&[31; 32]), share2: true,
+        });
+    }
+
+    #[test]
+    fn web_commenter_selects_and_sends_presence_without_mutating_the_board() {
+        let item = make_note_node("note", 0., 0., "Review");
+        let (mut app, _) = app_with_role("web_comment_selection", vec![item], Role::Commenter, false);
+        enable_peer_comments(&mut app, "web_comment_selection");
+        internet(&mut app);
+        let node = app.node_id.clone();
+        app.dispatch_event(Event::Net(net::In::Started { board: "web_comment_selection".into(), ticket: node.clone(), node }));
+        let [x, y] = screen_center(&app, "note");
+        let before = item_pos(&app, "note");
+        app.pointer("down", 1, x, y, 0, 0, "mouse", 1);
+        app.pointer("up", 1, x, y, 0, 0, "mouse", 1);
+        let selection = app.core.panel(Panel::Selection).expect("Commenter selection bar");
+        assert_eq!(selection.children.iter().map(|node| node.id.as_str()).collect::<Vec<_>>(), ["sel:comments"]);
+        assert!(!app.panels().iter().any(|name| matches!(*name, "dock" | "properties" | "layers" | "contextMenu")));
+        app.pointer("move", 1, x + 5.0, y, 0, 0, "mouse", 0);
+        assert!(app.sync.queued_out().iter().any(|out| matches!(out, net::Out::Presence { presence, .. }
+            if presence.cursor.is_some() && presence.selection == ["note"] && presence.live.is_empty())));
+        app.pointer("down", 1, x, y, 0, 0, "mouse", 1);
+        app.pointer("move", 1, x + 80.0, y, 0, 0, "mouse", 0);
+        app.pointer("up", 1, x + 80.0, y, 0, 0, "mouse", 1);
+        app.key("Delete", "Delete", 0, true);
+        assert_eq!(item_pos(&app, "note"), before);
+    }
+
+    #[test]
+    fn web_commenter_pending_includes_offline_comments() {
+        let (mut app, _) = app_with_role("web_comment_pending", vec![], Role::Commenter, false);
+        enable_peer_comments(&mut app, "web_comment_pending");
+        app.on_sync_event(ref_sync::SyncEvent::PeerDown {
+            board: "web_comment_pending".into(), node: ref_sync::node_id_from_key(&[31; 32]),
+        });
+        assert!(!app.pending().unsent);
+        app.dispatch_event(Event::Run(Action::BoardComments));
+        app.ui("comments", "comments:draft:@board", UiValue::Text("Needs review".into()));
+        app.ui("comments", "comments:post:@board", UiValue::Click);
+        assert!(app.pending().unsent);
+    }
+
+    #[test]
+    fn web_viewer_can_read_comments_and_cannot_post() {
+        let mut item = make_note_node("note", 0., 0., "Review");
+        item.comment = "Check the lighting".into();
+        let (mut app, _) = app_with_role("web_viewer_comment", vec![item], Role::Viewer, true);
+        assert!(app.core.capabilities().comments);
+        let [x, y] = screen_center(&app, "note");
+        app.pointer("down", 1, x, y, 0, 0, "touch", 1);
+        app.pointer("up", 1, x, y, 0, 0, "touch", 1);
+        app.ui("selection", "sel:comments", UiValue::Click);
+        assert!(app.panels().contains(&"itemComments"));
+        app.ui("itemComments", "comments:draft:note", UiValue::Text("Unwanted change".into()));
+        app.ui("itemComments", "comments:post:note", UiValue::Click);
+        let thread = ref_core::panels::comments::effective_thread(&app.core, "note").unwrap();
+        assert_eq!(thread.entries.len(), 1);
+        assert_eq!(thread.entries[0].text, "Check the lighting");
+    }
+
     /// An owner device that kept `board` online with an edit and a view link: the two link URLs, the keep id,
     /// and the keeper's `Opened` and snapshot `Entry` frames as a guest would receive them.
     fn kept_board(board: &str) -> (String, String, [u8; 16], Vec<u8>, Vec<u8>) {
@@ -4337,6 +5009,51 @@ mod tests {
             assert_eq!(g.core.capabilities(), caps, "capabilities for {role:?}");
             assert_eq!(g.sync.can_write(), editor);
         }
+    }
+
+    #[test]
+    fn finishing_a_kept_note_sends_the_final_text_before_unload() {
+        use ref_keep::wire::{self, FromKeeper, ToKeeper};
+
+        let board = "kept_close";
+        let (edit, _, keep, opened, snapshot) = kept_board(board);
+        let open_guest = |seed| {
+            let mut app = bare_app([seed; 32], BTreeMap::new());
+            app.set_viewport(1280.0, 800.0, 1.0);
+            app.open_link(&edit, "Guest");
+            internet(&mut app);
+            assert!(!ref_core::keep::open(&mut app.core, board, Some(keep), None).is_empty());
+            for bytes in [&opened, &snapshot] {
+                app.on_sync_event(ref_sync::SyncEvent::KeeperFrame { board: board.into(), bytes: bytes.clone() });
+            }
+            app
+        };
+        let mut first = open_guest(43);
+        first.ui("dock", "dock:note", UiValue::Click);
+        first.pointer("down", 1, 640.0, 480.0, 0, 0, "mouse", 1);
+        first.pointer("up", 1, 640.0, 480.0, 0, 0, "mouse", 1);
+        let note = first.editing().expect("new note opens an edit").to_owned();
+        first.text_input("typed");
+        first.send_now(1000.0);
+
+        first.text_input("typed then closed");
+        first.text_key("Escape", "Escape", 0);
+        assert!(first.pending().unsent);
+
+        let updates: Vec<_> = first.sync.queued_out().iter().filter_map(|out| match out {
+            net::Out::KeepSend { frame, .. } => match wire::decode(frame).unwrap() {
+                ToKeeper::Append { entry, .. } => Some(entry),
+                _ => None,
+            },
+            _ => None,
+        }).collect();
+        assert_eq!(updates.len(), 2, "ending the edit sends the latest text before unload, even with an append in flight");
+        let mut next = open_guest(44);
+        for (seq, entry) in (2..).zip(updates) {
+            let bytes = wire::encode(&FromKeeper::Entry { keep, seq, entry }).unwrap();
+            next.on_sync_event(ref_sync::SyncEvent::KeeperFrame { board: board.into(), bytes });
+        }
+        assert_eq!(next.item_text(&note).as_deref(), Some("typed then closed"));
     }
 
     #[test]

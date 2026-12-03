@@ -42,6 +42,8 @@ const CTRL_ACCESS: &str = "0607626f6172642d310f7b226b696e64223a2270696e67227d";
 const CTRL_PEERS: &str = "0707626f6172642d3102111111111111111111111111111111111111111111111111111111111111111100222222222222222222222222222222222222222222222222222222222222222201";
 const CTRL_KEEP: &str = "0807626f6172642d310a6b6565702d6279746573";
 const CTRL_PRESENCE_LIVE: &str = "0907626f6172642d3103752d31034164610a141e0100000000000029400000000000000ac001000000000000f03f00000000000000400000000000003e40000000000000444002066974656d2d61066974656d2d6200000000000059c000000000000049c0000000000000944000000000008086400301ab02";
+const CTRL_COMMENTS_JOIN: &str = "0a07626f6172642d3103010203";
+const CTRL_COMMENTS_DOC: &str = "0b07626f6172642d310d636f6d6d656e742d6279746573";
 
 const BLOB_REQ: &str = "07626f6172642d3140626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262628008";
 const BLOB_RESP_OK: &str = "0080208008";
@@ -139,14 +141,30 @@ fn ctrl_variants_match_wire_snapshot() {
         }
         other => panic!("unexpected variant: {other:?}"),
     }
+
+    let comments_join = Ctrl::CommentsJoin { board: "board-1".into(), version: vec![1, 2, 3] };
+    assert_eq!(hex(&postcard::to_stdvec(&comments_join).unwrap()), CTRL_COMMENTS_JOIN);
+    match postcard::from_bytes::<Ctrl>(&unhex(CTRL_COMMENTS_JOIN)).unwrap() {
+        Ctrl::CommentsJoin { board, version } => assert_eq!((board.as_str(), version), ("board-1", vec![1, 2, 3])),
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    let comments_doc = Ctrl::CommentsDoc { board: "board-1".into(), bytes: b"comment-bytes".to_vec() };
+    assert_eq!(hex(&postcard::to_stdvec(&comments_doc).unwrap()), CTRL_COMMENTS_DOC);
+    match postcard::from_bytes::<Ctrl>(&unhex(CTRL_COMMENTS_DOC)).unwrap() {
+        Ctrl::CommentsDoc { board, bytes } => {
+            assert_eq!((board.as_str(), bytes.as_slice()), ("board-1", b"comment-bytes".as_slice()));
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
 }
 
 /// A build only knows the variants it was compiled with: a later variant (index
-/// 10 here) fails to decode, which is why the control reader skips such frames
+/// 12 here) fails to decode, which is why the control reader skips such frames
 /// instead of ending the connection (spec 5.3).
 #[test]
 fn an_unknown_variant_is_not_decodable_but_the_next_frame_is() {
-    assert!(postcard::from_bytes::<Ctrl>(&unhex("0a07626f6172642d3100")).is_err());
+    assert!(postcard::from_bytes::<Ctrl>(&unhex("0c07626f6172642d3100")).is_err());
     assert!(matches!(postcard::from_bytes::<Ctrl>(&unhex(CTRL_LEAVE)).unwrap(), Ctrl::Leave { .. }));
 }
 

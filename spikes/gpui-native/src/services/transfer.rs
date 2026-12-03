@@ -1188,6 +1188,8 @@ mod tests {
                         role: Role::Owner,
                         nodes: vec![other_owner.clone()],
                         picture: String::new(),
+                        expires_ms: None,
+                        sub: String::new(),
                     },
                     Member {
                         email: "guest@example.test".into(),
@@ -1195,6 +1197,8 @@ mod tests {
                         role,
                         nodes: vec![our_node.clone()],
                         picture: String::new(),
+                        expires_ms: None,
+                        sub: String::new(),
                     },
                 ],
                 ..Default::default()
@@ -1564,6 +1568,8 @@ mod tests {
                 role: Role::Owner,
                 nodes: vec![other_owner.clone()],
                 picture: String::new(),
+                expires_ms: None,
+                sub: String::new(),
             }];
             if include_us {
                 members.push(Member {
@@ -1572,6 +1578,8 @@ mod tests {
                     role: Role::Viewer,
                     nodes: vec![our_node.clone()],
                     picture: String::new(),
+                    expires_ms: None,
+                    sub: String::new(),
                 });
             }
             let body = AccessBody {
@@ -1945,6 +1953,8 @@ mod tests {
                 role: Role::Owner,
                 nodes: vec![our_node.clone()],
                 picture: String::new(),
+                expires_ms: None,
+                sub: String::new(),
             }],
             ..Default::default()
         };

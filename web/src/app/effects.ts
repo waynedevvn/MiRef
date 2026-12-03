@@ -20,7 +20,7 @@ export interface EffectRunner {
  */
 export function createEffects(
   root: HTMLElement,
-  app: Pick<App, 'key'> & Partial<Pick<App, 'framePng'>>,
+  app: Pick<App, 'key'> & Partial<Pick<App, 'framePng' | 'authCallback' | 'authCancelled' | 'file' | 'fileFailed'>>,
   onChange: () => void,
   renderPng?: (req: PngRender) => Promise<Blob | null>,
   outputs?: OutputSources,
@@ -29,6 +29,47 @@ export function createEffects(
   let wantFullscreen = false;
   let wantWake = false;
   let lock: WakeLockSentinel | null = null;
+  let popup: Window | null = null;
+  let authChannel: BroadcastChannel | null = null;
+
+  const onAuth = (event: MessageEvent) => {
+    const message = event.data;
+    if (!popup || event.origin !== window.location.origin || message?.kind !== 'miref-auth' ||
+        typeof message.hash !== 'string') return;
+    if (event.currentTarget === window && event.source !== popup) return;
+    if (app.authCallback?.(message.hash)) {
+      popup = null;
+      onChange();
+    }
+  };
+  const cancelSignIn = () => {
+    const current = popup;
+    popup = null;
+    try { current?.close(); } catch { /* COOP may sever opener */ }
+  };
+  const signIn = (url: string) => {
+    cancelSignIn();
+    if (!authChannel && typeof BroadcastChannel === 'function') {
+      authChannel = new BroadcastChannel('miref-auth');
+      authChannel.addEventListener('message', onAuth);
+    }
+    popup = window.open(url, '_blank', 'popup,width=500,height=640');
+    if (!popup) {
+      app.authCancelled?.();
+      onChange();
+    }
+  };
+
+  const fetchAuth = async (url: string, purpose: string) => {
+    try {
+      const response = await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer' });
+      if (!response.ok) throw new Error();
+      app.file?.(purpose, '', new Uint8Array(await response.arrayBuffer()));
+    } catch {
+      app.fileFailed?.(purpose, 'network');
+    }
+    onChange();
+  };
 
   const fsElement = () => doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
 
@@ -90,11 +131,21 @@ export function createEffects(
   document.addEventListener('fullscreenchange', onFsChange);
   document.addEventListener('webkitfullscreenchange', onFsChange);
   document.addEventListener('visibilitychange', onVisible);
+  window.addEventListener('message', onAuth);
 
   return {
     run(effects) {
       for (const e of effects) {
         switch (e.kind) {
+          case 'authSignIn':
+            signIn(e.url);
+            break;
+          case 'authCancel':
+            cancelSignIn();
+            break;
+          case 'fetch':
+            if (e.purpose.startsWith('auth:google-certs:')) void fetchAuth(e.url, e.purpose);
+            break;
           case 'openUrl':
             if (/^(https?:|mailto:)/i.test(e.url)) window.open(e.url, '_blank', 'noopener,noreferrer');
             break;
@@ -154,6 +205,9 @@ export function createEffects(
       }
     },
     destroy() {
+      cancelSignIn();
+      window.removeEventListener('message', onAuth);
+      authChannel?.close();
       document.removeEventListener('fullscreenchange', onFsChange);
       document.removeEventListener('webkitfullscreenchange', onFsChange);
       document.removeEventListener('visibilitychange', onVisible);

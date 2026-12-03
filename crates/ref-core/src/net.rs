@@ -178,6 +178,33 @@ pub enum In {
         /// blake3 of the uploaded ciphertext.
         ct_hash: [u8; 32],
     },
+    /// Whether a peer speaks the comments document and signed ops (`CAP_SHARE2`).
+    PeerCaps {
+        /// Board id.
+        board: String,
+        /// Peer node id.
+        node: String,
+        /// The peer advertises `CAP_SHARE2`.
+        share2: bool,
+    },
+    /// A peer sent its comments-document version vector.
+    CommentsHello {
+        /// Board id.
+        board: String,
+        /// Peer node id.
+        node: String,
+        /// Encoded Loro version vector.
+        version: Vec<u8>,
+    },
+    /// A peer sent comments-document updates.
+    CommentsUpdate {
+        /// Board id.
+        board: String,
+        /// Peer node id.
+        node: String,
+        /// Encoded Loro updates.
+        bytes: Vec<u8>,
+    },
 }
 
 /// An image the keeper holds or should get, with its keeper id and key (`ref_sync::KeptBlob`).
@@ -317,6 +344,22 @@ pub enum Out {
         /// Board id.
         board: String,
         /// Postcard `ref_keep::record::SignedKeep`.
+        bytes: Vec<u8>,
+    },
+    /// Ask peers for comments-document updates (`Ctrl::CommentsJoin`, `CAP_SHARE2` peers only).
+    CommentsJoin {
+        /// Board id.
+        board: String,
+        /// Our encoded comments version vector.
+        version: Vec<u8>,
+    },
+    /// Send comments-document updates to one peer, or to all `CAP_SHARE2` peers when `to` is `None`.
+    CommentsDoc {
+        /// Board id.
+        board: String,
+        /// Peer node id, or all peers.
+        to: Option<String>,
+        /// Encoded Loro updates of `comments.loro`.
         bytes: Vec<u8>,
     },
 }

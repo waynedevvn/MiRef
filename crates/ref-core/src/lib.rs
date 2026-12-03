@@ -30,6 +30,10 @@ pub mod dedup;
 pub mod modes;
 /// Board document and preview state.
 pub mod doc;
+/// Separate synced CRDT document for board and item comments (`boards/<id>/comments.loro`).
+pub mod comments_doc;
+/// Per-commit Ed25519 author signatures and verification for Loro documents.
+pub mod op_sign;
 /// Item editing commands and style helpers.
 pub mod edit;
 /// Pure pointer and wheel gesture state machine.
@@ -863,6 +867,13 @@ pub struct Core {
     pub(crate) settings: settings::Settings,
     pub(crate) seed: u64,
     pub(crate) board: Option<Board>,
+    /// Separate synced comments document (`boards/<id>/comments.loro`) for the open board.
+    pub(crate) comments: Option<comments_doc::CommentsDoc>,
+    /// Whether `comments` has local changes not yet written to `boards/<id>/comments.loro`.
+    pub(crate) comments_dirty: bool,
+    /// True when an existing `boards/<id>/comments.loro` failed to load/validate on open;
+    /// prevents migration or subsequent writes from overwriting the preserved file until recovery.
+    pub(crate) comments_load_failed: bool,
     pub(crate) camera: Camera,
     pub(crate) viewport: [f64; 4],
     pub(crate) selection: Vec<String>,
@@ -1039,6 +1050,9 @@ impl Core {
             settings,
             seed,
             board: None,
+            comments: None,
+            comments_dirty: false,
+            comments_load_failed: false,
             camera: Camera { flip_x, ..Camera::default() },
             viewport: [0., 0., 0., 0.],
             selection: Vec::new(),
@@ -1155,6 +1169,19 @@ impl Core {
             return;
         }
         effects.push(Effect::FetchAvatar { url });
+    }
+
+    /// Return the currently active comments document, if a board is open.
+    pub fn comments(&self) -> Option<&comments_doc::CommentsDoc> {
+        self.comments.as_ref()
+    }
+
+    /// Return the active `SignedAccess` revision for the open board (`0` when unshared).
+    pub(crate) fn open_access_rev(&self) -> u64 {
+        self.board_id
+            .as_deref()
+            .and_then(|id| access::record(self, id))
+            .map_or(0, |r| r.body.rev)
     }
 
     /// Return the currently resolved interface language.
@@ -3243,16 +3270,25 @@ impl Core {
                     Err(error) => vec![Effect::Error(error.to_string())],
                 }
             }
-            Event::Open(board) => {
+            Event::Open(mut board) => {
                 let mut effects = self.cancel_gesture();
                 self.focus.clear();
                 self.adjust_histogram_cache.take();
                 effects.extend(arrange::cancel_pending(self));
                 effects.extend(media::reset(self));
                 let changed = board.items().into_iter().map(|item| item.id.clone()).collect();
+                let doc_id = board.id().unwrap_or_else(|_| "board".into());
+                board.set_commit_hook(op_sign::make_pre_commit_hook(
+                    op_sign::Scope::Board,
+                    doc_id.clone(),
+                    None,
+                ));
                 self.modes.slideshow = None;
                 self.gesture.leave_group();
                 self.board = Some(board);
+                self.comments = comments_doc::CommentsDoc::new_with_device(&doc_id, &mut self.device, 0).ok();
+                self.comments_dirty = false;
+                self.comments_load_failed = false;
                 self.apply_undo_limit();
                 self.gesture.sync_settings(&self.settings);
                 self.crop_mode = false;
@@ -4806,8 +4842,19 @@ impl Core {
         } else {
             false
         };
+        let access_rev = self.open_access_rev();
+        // An un-admitted link guest signs with its link key: its device has no place in either record.
+        let link_signer = self.board_id.as_deref().and_then(|b| keep::link_signer(self, b));
+        let board_id = self.board_id.clone().unwrap_or_default();
         let Some(board) = &mut self.board else { return Vec::new() };
-        match board.commit(command) {
+        if let Some(signer) = link_signer.clone() {
+            board.set_commit_hook(op_sign::make_pre_commit_hook(op_sign::Scope::Board, board_id.clone(), Some(signer)));
+        }
+        let result = op_sign::with_device_signing(&mut self.device, access_rev, || board.commit(command));
+        if link_signer.is_some() {
+            board.set_commit_hook(op_sign::make_pre_commit_hook(op_sign::Scope::Board, board_id, None));
+        }
+        match result {
             Ok(change) => {
                 if promotes_draft {
                     self.text_draft_id = None;
@@ -4967,11 +5014,11 @@ impl Core {
                 let Some(id) = self.selection.first().cloned() else { return Vec::new() };
                 media::open(self, &id)
             }
-            Action::SaveBoardFile => export::save_board_file(self),
+            Action::SaveBoardFile => library::attach_comments_to_mir(self, export::save_board_file(self), true),
             Action::ExportPng => export::export_png(self),
             Action::ExportSvg => export::export_svg(self),
             Action::ExportPur => library::export_pur(self),
-            Action::ExportSelection => export::export_selection(self),
+            Action::ExportSelection => library::attach_comments_to_mir(self, export::export_selection(self), false),
             Action::ExportBoardFolder => export::export_board_folder(self),
             Action::ExportMedia => export::export_original_media(self),
             Action::SaveImageAs => export::save_image_as(self),
@@ -7889,11 +7936,15 @@ mod tests {
             assert_eq!(core.board().unwrap().items(), original.iter().collect::<Vec<_>>(), "{mode}: drag mutated");
 
             // Selection bar disables all group transform controls.
-            let tree = core.panel(ui::Panel::Selection)
-                .unwrap_or_else(|| panic!("{mode}: selection bar must build"));
-            for id in sel_ids {
-                let node = tree.find(id).unwrap_or_else(|| panic!("{mode}: missing {id}"));
-                assert!(is_disabled(node), "{mode}: {id} must be disabled");
+            let tree = core.panel(ui::Panel::Selection);
+            if viewer {
+                assert!(tree.is_none(), "viewers do not get an editing toolbar");
+            } else {
+                let tree = tree.expect("read-only selection bar must build");
+                for id in sel_ids {
+                    let node = tree.find(id).unwrap_or_else(|| panic!("{mode}: missing {id}"));
+                    assert!(is_disabled(node), "{mode}: {id} must be disabled");
+                }
             }
 
             // Main menu omits Object (viewer) or keeps menu:sub:object:image reachable with editing rows disabled (read_only).
@@ -8946,7 +8997,7 @@ mod tests {
         }, &state);
         assert_eq!(esc_fx, vec![Effect::FocusUi(None)]);
 
-        // Comments UiKey Cmd+Enter posts comment directly from core.
+        // Comments UiKey Cmd+Enter posts comment directly to CommentsDoc without mutating item.comment.
         core.selection = vec!["r1".into()];
         let post_fx = core.dispatch(Event::UiKey {
             panel: ui::Panel::Comments,
@@ -8954,8 +9005,9 @@ mod tests {
             chord: mk("enter", true, false),
             text: "Check rim light".into(),
         }, &state);
-        assert!(post_fx.iter().any(|e| matches!(e, Effect::Items { .. })));
-        assert!(core.board().unwrap().get("r1").unwrap().comment.contains("Check rim light"));
+        assert!(post_fx.contains(&Effect::View));
+        let thread = panels::comments::effective_thread(&core, "r1").expect("effective thread");
+        assert!(thread.entries.iter().any(|e| e.text == "Check rim light"));
 
         // Layers DoubleClick selects and focuses the item in core.
         core.dispatch(Event::Viewport([0., 0., 1000., 800.]), &state);

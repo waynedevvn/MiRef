@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 pub const KIND_UPDATE: u8 = 0;
 /// Entry kind: full Loro snapshot covering entries up to `covers`.
 pub const KIND_SNAPSHOT: u8 = 1;
+/// Entry kind: incremental comments document update.
+pub const KIND_COMMENT_UPDATE: u8 = 2;
+/// Entry kind: comments document snapshot covering entries up to `covers`.
+pub const KIND_COMMENT_SNAPSHOT: u8 = 3;
 
 const SIGNING_CONTEXT: &[u8] = b"miref-keep-entry-v1\0";
 
@@ -31,6 +35,25 @@ pub struct Payload {
     pub node: [u8; 32],
     pub name: String,
     pub doc: Vec<u8>,
+}
+
+fn ciphertext_limit(kind: u8, covers: u64) -> Result<usize> {
+    match kind {
+        KIND_UPDATE | KIND_COMMENT_UPDATE => {
+            ensure!(covers == 0, "update entry must have covers == 0");
+            Ok(MAX_ENTRY_BYTES)
+        }
+        KIND_SNAPSHOT | KIND_COMMENT_SNAPSHOT => Ok(MAX_SNAPSHOT_BYTES),
+        _ => Err(anyhow!("invalid entry kind {kind}")),
+    }
+}
+
+fn entry_key(bck: &[u8; 32], kind: u8, salt: &[u8; 24]) -> [u8; 32] {
+    let document_key = match kind {
+        KIND_COMMENT_UPDATE | KIND_COMMENT_SNAPSHOT => keys::comments_key(bck),
+        _ => keys::doc_key(bck),
+    };
+    *blake3::keyed_hash(&document_key, salt).as_bytes()
 }
 
 fn entry_aad(keep_id: &[u8; 16], kind: u8, epoch: u32, covers: u64, author: &[u8; 32]) -> [u8; 61] {
@@ -87,25 +110,20 @@ pub fn seal_entry_with<F>(
 where
     F: FnOnce(&[u8]) -> Result<[u8; 64]>,
 {
-    ensure!(kind == KIND_UPDATE || kind == KIND_SNAPSHOT, "invalid entry kind {kind}");
     ensure!(epoch >= 1, "entry epoch must be >= 1");
-    if kind == KIND_UPDATE {
-        ensure!(covers == 0, "update entry must have covers == 0");
-    }
+    let max_ct = ciphertext_limit(kind, covers)?;
     ensure!(
         payload.name.chars().count() <= MAX_PAYLOAD_NAME_CHARS,
         "payload name exceeds {MAX_PAYLOAD_NAME_CHARS} chars"
     );
 
     let pt = postcard::to_stdvec(payload)?;
-    let max_ct = if kind == KIND_UPDATE { MAX_ENTRY_BYTES } else { MAX_SNAPSHOT_BYTES };
     ensure!(
         pt.len().saturating_add(16) <= max_ct,
         "entry ciphertext exceeds {max_ct} byte limit"
     );
     let salt = keys::random24();
-    let k_doc = keys::doc_key(bck);
-    let entry_key = *blake3::keyed_hash(&k_doc, &salt).as_bytes();
+    let entry_key = entry_key(bck, kind, &salt);
     let aad = entry_aad(keep_id, kind, epoch, covers, &author);
     let ct = keys::aead_seal(&entry_key, &[0u8; 12], &aad, &pt);
     let to_sign = entry_signing_bytes_parts(keep_id, kind, epoch, covers, &salt, &ct);
@@ -132,12 +150,8 @@ pub fn seal_entry(
 
 /// Verify an entry's metadata invariants and Ed25519 signature without decrypting (what the keeper runs).
 pub fn verify_entry(keep_id: &[u8; 16], entry: &Entry) -> Result<()> {
-    ensure!(entry.kind == KIND_UPDATE || entry.kind == KIND_SNAPSHOT, "invalid entry kind {}", entry.kind);
     ensure!(entry.epoch >= 1, "entry epoch must be >= 1");
-    if entry.kind == KIND_UPDATE {
-        ensure!(entry.covers == 0, "update entry must have covers == 0");
-    }
-    let max_ct = if entry.kind == KIND_UPDATE { MAX_ENTRY_BYTES } else { MAX_SNAPSHOT_BYTES };
+    let max_ct = ciphertext_limit(entry.kind, entry.covers)?;
     ensure!(entry.ct.len() >= 16, "entry ciphertext shorter than AEAD tag");
     ensure!(entry.ct.len() <= max_ct, "entry ciphertext exceeds {max_ct} byte limit");
     let vk = VerifyingKey::from_bytes(&entry.author).map_err(|_| anyhow!("invalid author public key"))?;
@@ -150,8 +164,7 @@ pub fn verify_entry(keep_id: &[u8; 16], entry: &Entry) -> Result<()> {
 /// Verify signature, then decrypt and decode an entry payload (clients only).
 pub fn open_entry(keep_id: &[u8; 16], bck: &[u8; 32], entry: &Entry) -> Result<Payload> {
     verify_entry(keep_id, entry)?;
-    let k_doc = keys::doc_key(bck);
-    let entry_key = *blake3::keyed_hash(&k_doc, &entry.salt).as_bytes();
+    let entry_key = entry_key(bck, entry.kind, &entry.salt);
     let aad = entry_aad(keep_id, entry.kind, entry.epoch, entry.covers, &entry.author);
     let pt = keys::aead_open(&entry_key, &[0u8; 12], &aad, &entry.ct)?;
     let payload: Payload = postcard::from_bytes(&pt)?;

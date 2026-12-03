@@ -836,7 +836,7 @@ pub fn build(core: &Core) -> Option<Node> {
             }),
         )
         .unwrap_or_else(|| Node::with("group:Profile", Widget::Group { title: tr("Profile").into_owned() }, Vec::new()));
-        if core.caps.share_manage {
+        if core.caps.share_manage || core.auth.user.is_some() {
             let account_row = if let Some(user) = &core.auth.user {
                 let desc = if !user.name.trim().is_empty() && !user.name.eq_ignore_ascii_case(&user.email) {
                     format!("{} ({})", user.name.trim(), user.email)
@@ -1110,7 +1110,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         return crate::library::clean_unused_media(core);
     }
     if id == "settings:sign-out" && matches!(value, Value::Click) {
-        if !core.caps.share_manage {
+        if !core.caps.share_manage && core.auth.user.is_none() {
             return Vec::new();
         }
         return crate::auth::sign_out(core);

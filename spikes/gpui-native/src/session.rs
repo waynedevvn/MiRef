@@ -718,6 +718,8 @@ mod tests {
                 role: Role::Owner,
                 nodes: vec![node],
                 picture: String::new(),
+                expires_ms: None,
+                sub: String::new(),
             }],
             ..Default::default()
         };
@@ -981,6 +983,8 @@ mod tests {
                     role: Role::Owner,
                     nodes: vec![owner_node.clone()],
                     picture: String::new(),
+                    expires_ms: None,
+                    sub: String::new(),
                 },
                 Member {
                     email: "viewer@example.test".into(),
@@ -988,6 +992,8 @@ mod tests {
                     role: Role::Viewer,
                     nodes: vec![viewer_node],
                     picture: String::new(),
+                    expires_ms: None,
+                    sub: String::new(),
                 },
             ],
             ..Default::default()

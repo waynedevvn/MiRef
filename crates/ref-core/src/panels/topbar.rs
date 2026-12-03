@@ -49,19 +49,32 @@ pub fn build(core: &Core) -> Option<Node> {
             ));
         }
         if let Some(user) = &core.auth.user {
+            let mut right_items = vec![Node::leaf(
+                "topbar:self-avatar",
+                Widget::Avatar {
+                    initials: crate::access::initials(&user.name, &user.email),
+                    peer_index: 4,
+                    medium: false,
+                    online: None,
+                    image: core.avatar_image(&user.picture),
+                },
+            )];
+            if !core.caps.library {
+                right_items.push(Node::leaf(
+                    "topbar:sign-out",
+                    Widget::ActionButton {
+                        label: tr("Sign out").into_owned(),
+                        icon: None,
+                        shortcut: None,
+                        kind: ButtonKind::Ghost,
+                        disabled: core.auth.busy,
+                    },
+                ));
+            }
             let right = Node::with(
                 "topbar:right",
                 Widget::Island { solid: false, gap: theme::SPACE_3 },
-                vec![Node::leaf(
-                    "topbar:self-avatar",
-                    Widget::Avatar {
-                        initials: crate::access::initials(&user.name, &user.email),
-                        peer_index: 4,
-                        medium: false,
-                        online: None,
-                        image: core.avatar_image(&user.picture),
-                    },
-                )],
+                right_items,
             );
             children.push(right);
         }
@@ -138,7 +151,7 @@ pub fn build(core: &Core) -> Option<Node> {
         right_children.push(Node::leaf("topbar:sep-peers", Widget::Divider));
     }
     if caps.allows(Action::BoardComments) {
-        let has_comments = super::comments::board_has_open(board);
+        let has_comments = super::comments::core_has_open_comments(core);
         let comments_id = if has_comments { "topbar:comments:unread" } else { "topbar:comments" };
         right_children.push(icon_btn(comments_id, "comment.svg", &tr("Board comments"), core.dialog == Some(Panel::Comments), false));
     }
@@ -165,6 +178,18 @@ pub fn build(core: &Core) -> Option<Node> {
     if core.can_auto_hide_chrome() && caps.allows(Action::PinToolbars) {
         right_children.push(icon_btn("topbar:pin", "pin.svg", &tr("Pin UI"), core.chrome_pinned(), false));
     }
+    if super::share::can_request_edit(core) {
+        right_children.push(Node::leaf(
+            "topbar:request-edit",
+            Widget::ActionButton {
+                label: request_edit_label(core),
+                icon: None,
+                shortcut: None,
+                kind: ButtonKind::Surface,
+                disabled: request_edit_sent(core),
+            },
+        ));
+    }
     if caps.allows(Action::Share) {
         right_children.push(Node::leaf("topbar:sep-share", Widget::Divider));
         let live = core.board_id.as_deref().is_some_and(|id| core.sync.sessions.contains_key(id));
@@ -179,6 +204,19 @@ pub fn build(core: &Core) -> Option<Node> {
                 shortcut: None,
                 kind: share_kind,
                 disabled: false,
+            },
+        ));
+    }
+    if !caps.library && core.auth.user.is_some() {
+        right_children.push(Node::leaf("topbar:sep-account", Widget::Divider));
+        right_children.push(Node::leaf(
+            "topbar:sign-out",
+            Widget::ActionButton {
+                label: tr("Sign out").into_owned(),
+                icon: None,
+                shortcut: None,
+                kind: ButtonKind::Ghost,
+                disabled: core.auth.busy,
             },
         ));
     }
@@ -358,8 +396,13 @@ fn build_compact(core: &Core, board: &crate::doc::Board) -> Node {
         let live = core.board_id.as_deref().is_some_and(|id| core.sync.sessions.contains_key(id));
         rows.push(item(if live { "topbar:share:live" } else { "topbar:share" }, "user-plus.svg", &tr("Share"), false));
     }
+    if super::share::can_request_edit(core) {
+        let mut request = item("topbar:request-edit", "user-plus.svg", &request_edit_label(core), false);
+        if let Widget::Button { disabled, .. } = &mut request.widget { *disabled = request_edit_sent(core); }
+        rows.push(request);
+    }
     if caps.allows(Action::BoardComments) {
-        let id = if super::comments::board_has_open(board) { "topbar:comments:unread" } else { "topbar:comments" };
+        let id = if super::comments::core_has_open_comments(core) { "topbar:comments:unread" } else { "topbar:comments" };
         rows.push(item(id, "comment.svg", &tr("Board comments"), core.dialog == Some(Panel::Comments)));
     }
     // The phone never shows the layers panel; a narrow tabbed desktop window still needs its toggle.
@@ -381,6 +424,20 @@ fn build_compact(core: &Core, board: &crate::doc::Board) -> Node {
     }
     if core.can_auto_hide_chrome() && caps.allows(Action::PinToolbars) {
         rows.push(item("topbar:pin", "pin.svg", &tr("Pin UI"), core.chrome_pinned()));
+    }
+    if !caps.library && core.auth.user.is_some() {
+        rows.push(Node::leaf(
+            "topbar:sign-out",
+            Widget::Button {
+                label: tr("Sign out").into_owned(),
+                icon: None,
+                shortcut: None,
+                selected: false,
+                disabled: core.auth.busy,
+                danger: true,
+                swatch: None,
+            },
+        ));
     }
     let trigger = icon_btn("topbar:more:trigger", "more.svg", &tr("More"), false, false);
     right_children.push(Node::with(
@@ -451,8 +508,20 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         ("topbar:layers", Value::Click) => run(core, Action::ToggleLayers),
         ("topbar:pin", Value::Click) => run(core, Action::PinToolbars),
         ("topbar:share" | "topbar:share:live", Value::Click) => run(core, Action::Share),
+        ("topbar:request-edit", Value::Click) => super::share::request_edit(core),
+        ("topbar:sign-out", Value::Click) if !core.caps.library && core.auth.user.is_some() => {
+            crate::auth::sign_out(core)
+        }
         _ => Vec::new(),
     }
+}
+
+fn request_edit_sent(core: &Core) -> bool {
+    core.board_id.as_deref().is_some_and(|id| core.access.upgrade_pending.contains_key(id))
+}
+
+fn request_edit_label(core: &Core) -> String {
+    if request_edit_sent(core) { tr("Edit access requested") } else { tr("Request edit access") }.into_owned()
 }
 
 fn rename_open_board(core: &mut Core, raw: &str) -> Vec<Effect> {
@@ -656,6 +725,41 @@ mod tests {
         let board = Board::from_items("9682 Art direction", vec![], 1).unwrap();
         core.dispatch(Event::Open(board), &Default::default());
         core
+    }
+
+    #[test]
+    fn request_edit_is_available_on_desktop_and_compact_topbars() {
+        for role in [access::Role::Viewer, access::Role::Commenter] {
+            for compact in [false, true] {
+                let (mut owner, mut guest) = super::super::share::tests::joined_guest(role);
+                guest.set_compact_layout(compact);
+                let tree = build(&guest).unwrap();
+                assert!(tree.find("topbar:request-edit").is_some());
+                let fx = handle(&mut guest, "topbar:request-edit", Value::Click);
+                let pending = build(&guest).unwrap();
+                let widget = &pending.find("topbar:request-edit").unwrap().widget;
+                assert!(matches!(widget, Widget::Button { disabled: true, .. } | Widget::ActionButton { disabled: true, .. }));
+                super::super::share::tests::deliver(&mut guest, &mut owner, &fx);
+                let node = guest.device.node_id();
+                assert!(owner.access.requests.get("board-1").unwrap().contains_key(&node));
+                let fx = super::super::share::handle(&mut owner, &format!("share:request:{node}:approve"), Value::Click);
+                super::super::share::tests::deliver(&mut owner, &mut guest, &fx);
+                assert!(access::can_write(&guest, "board-1", &node));
+                assert!(build(&guest).unwrap().find("topbar:request-edit").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn unread_comments_doc_shows_in_both_topbars() {
+        let mut core = core_with_board();
+        core.dialog = Some(Panel::Comments);
+        super::super::comments::handle(&mut core, "comments:text:@board", Value::Text("Note".into()));
+        assert!(core.comments.is_some());
+        for compact in [false, true] {
+            core.set_compact_layout(compact);
+            assert!(build(&core).unwrap().find("topbar:comments:unread").is_some());
+        }
     }
 
     #[test]

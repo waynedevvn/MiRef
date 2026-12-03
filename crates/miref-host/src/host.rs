@@ -121,6 +121,7 @@ fn to_keeper_name(bytes: &[u8]) -> String {
         Ok(T::Open { .. }) => "Open",
         Ok(T::Close { .. }) => "Close",
         Ok(T::Put { .. }) => "Put",
+        Ok(T::PutV2 { .. }) => "PutV2",
         Ok(T::Append { .. }) => "Append",
         Ok(T::Compact { .. }) => "Compact",
         Ok(T::Heads { .. }) => "Heads",
@@ -162,14 +163,16 @@ fn role_name(role: Role) -> &'static str {
         Role::Manager => "manager",
         Role::Editor => "edit",
         Role::Viewer => "view",
+        Role::Commenter => "comment",
     }
 }
 
 pub fn parse_role(raw: &str) -> Result<Role> {
     match raw {
         "view" | "viewer" => Ok(Role::Viewer),
+        "comment" | "commenter" => Ok(Role::Commenter),
         "edit" | "editor" => Ok(Role::Editor),
-        other => bail!("role must be view or edit, not {other:?}"),
+        other => bail!("role must be view, comment or edit, not {other:?}"),
     }
 }
 
@@ -416,7 +419,7 @@ impl Host {
             }
             auth::Out::Token { nonce } => sign_in.token(&nonce).map(|token| auth::In::Token { nonce, token }),
             auth::Out::FetchCerts => sign_in.certs().map(auth::In::Certs),
-            auth::Out::SignOut => return Vec::new(),
+            auth::Out::SignOut | auth::Out::CancelSignIn => return Vec::new(),
         };
         vec![Event::Auth(reply.unwrap_or_else(|e| auth::In::Failed(e.to_string())))]
     }
@@ -1025,6 +1028,8 @@ mod tests {
     #[test]
     fn roles_parse() {
         assert_eq!(parse_role("view").unwrap(), Role::Viewer);
+        assert_eq!(parse_role("comment").unwrap(), Role::Commenter);
+        assert_eq!(parse_role("commenter").unwrap(), Role::Commenter);
         assert_eq!(parse_role("edit").unwrap(), Role::Editor);
         assert!(parse_role("owner").is_err());
     }

@@ -45,6 +45,10 @@ pub struct Head {
     pub moved: Option<[u8; 16]>,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// One admitted device entry in `Acl.nodes`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,6 +56,10 @@ pub struct NodeEntry {
     #[serde(with = "codec::hex32")]
     pub key: [u8; 32],
     pub write: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub comment: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ms: Option<u64>,
     #[serde(with = "codec::b64_80")]
     pub wrap: [u8; 80],
 }
@@ -65,6 +73,8 @@ pub struct LinkEntry {
     #[serde(with = "codec::hex16")]
     pub id_hash: [u8; 16],
     pub write: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub comment: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_ms: Option<u64>,
     #[serde(with = "codec::b64_80")]

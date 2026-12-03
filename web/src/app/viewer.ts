@@ -67,7 +67,7 @@ export async function startViewer(): Promise<Viewer | null> {
   try {
     const platform = await openPlatform();
     const [name, nodeKey, core] = await Promise.all([
-      guestName(platform, card),
+      card?.askGuestName === false ? '' : guestName(platform, card),
       platform.keys.loadOrCreate(),
       corePromise,
     ]);

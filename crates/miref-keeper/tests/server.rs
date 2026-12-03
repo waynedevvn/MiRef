@@ -189,7 +189,7 @@ fn make_record(
     for (sk, write) in nodes {
         let pk = pubkey(sk);
         let wrap = seal(&pk, &kid, epoch, bck).unwrap();
-        node_entries.push(NodeEntry { key: pk, write: *write, wrap });
+        node_entries.push(NodeEntry { key: pk, write: *write, comment: false, expires_ms: None, wrap });
     }
     let prev_keys = if prev_bcks.is_empty() {
         Vec::new()

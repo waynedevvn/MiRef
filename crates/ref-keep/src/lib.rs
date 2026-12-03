@@ -36,6 +36,14 @@ pub fn cap_keep() -> [u8; 16] {
     out
 }
 
+/// Capability advertised by keepers that accept and store comments documents.
+pub fn cap_keep_comments() -> [u8; 16] {
+    let h = blake3::hash(b"miref-cap:keep-comments-1");
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&h.as_bytes()[..16]);
+    out
+}
+
 pub(crate) mod codec {
     use anyhow::{Result, bail, ensure};
     use base64::Engine as _;

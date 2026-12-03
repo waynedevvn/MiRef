@@ -749,6 +749,8 @@
   const selection = $derived(panelMap.get('selection') ?? null);
   const contextMenu = $derived(panelMap.get('contextMenu') ?? null);
   const properties = $derived(panelMap.get('properties') ?? null);
+  const comments = $derived(panelMap.get('comments') ?? null);
+  const itemComments = $derived(panelMap.get('itemComments') ?? null);
   const layers = $derived(isPhone ? null : (panelMap.get('layers') ?? null));
   const mainMenu = $derived(panelMap.get('mainMenu') ?? null);
   const settings = $derived(panelMap.get('settings') ?? null);
@@ -860,6 +862,8 @@
     contextMenu,
     bars: [['topBar', topBar], ['pages', pages], ['camera', camera], ['selection', selection], ['dock', dock]],
     properties,
+    comments,
+    itemComments,
   }));
 
   function closePhoneOverlay(top: PhoneOverlay): void {
@@ -905,7 +909,7 @@
     void localRev;
     if (anchorsOverride !== undefined) return anchorsOverride;
     if (anchors !== undefined) return anchors;
-    if (!selection && !contextMenu) return null;
+    if (!selection && !contextMenu && !itemComments) return null;
     if (typeof app.overlay !== 'function') return null;
     return parsePanelAnchors(app.overlay());
   });
@@ -1017,6 +1021,19 @@
       left: Math.round(clamp(moved[0], minLeft, Math.max(minLeft, viewportWidth - safeInsets.right - POPOVER_MARGIN - barW))),
       top: Math.round(clamp(moved[1], minTop, Math.max(minTop, viewportHeight - safeInsets.bottom - POPOVER_MARGIN - barH))),
     };
+  });
+
+  const itemCommentPos = $derived.by(() => {
+    const [x, y, w] = resolvedAnchors?.selectionBox ?? [viewportWidth / 2, TOPBAR_CLEARANCE, 0, 0];
+    const minLeft = safeInsets.left + PANEL_MARGIN;
+    const maxRight = viewportWidth - safeInsets.right - PANEL_MARGIN;
+    const width = Math.min(304, maxRight - minLeft);
+    const right = x + w + POPOVER_GAP;
+    const left = right + width <= maxRight ? right : x - POPOVER_GAP - width;
+    const minTop = safeInsets.top + TOPBAR_CLEARANCE;
+    const maxBottom = viewportHeight - safeInsets.bottom - PANEL_MARGIN;
+    const top = clamp(y, minTop, Math.max(minTop, maxBottom - 240));
+    return { left: clamp(left, minLeft, maxRight - width), top, width, maxHeight: maxBottom - top };
   });
 
   let selectionPinCache: SelectionBarPin | null = null;
@@ -1175,6 +1192,52 @@
   }
 </script>
 
+{#snippet commentBody(node: UiNode, panel: 'comments' | 'itemComments', closeId: string)}
+  {@const parsed = extractTitle(node, 'comments:title')}
+  <div class="miref-side-panel-head">
+    <h2 class="miref-side-panel-title" data-node-id="comments:title">{parsed.title}</h2>
+    <button
+      type="button"
+      class="miref-icon-btn"
+      aria-label={labels().close ?? (parsed.title || undefined)}
+      data-node-id={closeId}
+      onclick={() => emitUi(panel, closeId, null)}
+    >
+      <Icon name="close.svg" size="sm" />
+    </button>
+  </div>
+  <div class="miref-side-panel-body miref-comment-body">
+    <NodeRenderer node={{ ...node, children: parsed.bodyChildren }} {panel} />
+  </div>
+{/snippet}
+
+{#snippet commentSheet(node: UiNode, panel: 'comments' | 'itemComments', closeId: string)}
+  <div
+    class="miref-sheet-backdrop"
+    role="presentation"
+    data-panel={panel}
+    onpointerdown={stopCanvasEvent}
+    ontouchstart={stopCanvasEvent}
+    onclick={(e) => {
+      if (e.target === e.currentTarget) emitUi(panel, closeId, null);
+    }}
+    onkeydown={(e) => handleDismissKeyDown(e, panel, closeId)}
+  >
+    <div
+      class="miref-sheet"
+      role="dialog"
+      aria-modal="true"
+      aria-label={textOf(childById(node, 'comments:title')) || undefined}
+      tabindex="-1"
+      data-sheet={panel}
+      use:modalSheet
+    >
+      <div class="miref-sheet-handle" aria-hidden="true"></div>
+      {@render commentBody(node, panel, closeId)}
+    </div>
+  </div>
+{/snippet}
+
 <div
   class="miref-panels"
   bind:this={rootEl}
@@ -1186,7 +1249,7 @@
   data-text-editing={isTextEditing ? 'true' : 'false'}
   data-has-dock={dock ? 'true' : 'false'}
   data-dock-stacked={dockStacked ? 'true' : 'false'}
-  data-has-properties={properties && !isPhone ? 'true' : 'false'}
+  data-has-properties={(properties || comments) && !isPhone ? 'true' : 'false'}
   data-has-layers={layers && !isPhone ? 'true' : 'false'}
   data-chrome-pinned={effectiveChromePinned ? 'true' : 'false'}
   data-edge-top={topRevealed ? 'true' : 'false'}
@@ -1470,6 +1533,43 @@
         <div class="miref-side-panel-body miref-properties-body">
           <NodeRenderer node={bodyNode} panel="properties" />
         </div>
+      </div>
+    {/if}
+  {/if}
+
+  {#if isPhone}
+    {#if itemComments}
+      {@render commentSheet(itemComments, 'itemComments', 'comments:item-close')}
+    {:else if comments}
+      {@render commentSheet(comments, 'comments', 'comments:close')}
+    {/if}
+  {:else}
+    {#if comments}
+      <div
+        class="miref-side-panel miref-slot-properties"
+        role="presentation"
+        data-panel="comments"
+        onpointerdown={stopCanvasEvent}
+        ontouchstart={stopCanvasEvent}
+        onkeydown={(e) => handleDismissKeyDown(e, 'comments', 'comments:close')}
+      >
+        {@render commentBody(comments, 'comments', 'comments:close')}
+      </div>
+    {/if}
+    {#if itemComments}
+      <div
+        class="miref-side-panel miref-item-comments"
+        role="presentation"
+        data-panel="itemComments"
+        style:left={`${itemCommentPos.left}px`}
+        style:top={`${itemCommentPos.top}px`}
+        style:width={`${itemCommentPos.width}px`}
+        style:max-height={`${itemCommentPos.maxHeight}px`}
+        onpointerdown={stopCanvasEvent}
+        ontouchstart={stopCanvasEvent}
+        onkeydown={(e) => handleDismissKeyDown(e, 'itemComments', 'comments:item-close')}
+      >
+        {@render commentBody(itemComments, 'itemComments', 'comments:item-close')}
       </div>
     {/if}
   {/if}
@@ -1797,6 +1897,15 @@
 </div>
 
 <style>
+  .miref-comment-body {
+    padding: 10px 12px;
+  }
+
+  .miref-side-panel.miref-item-comments {
+    bottom: auto;
+    z-index: 27;
+  }
+
   /* Command palette: 560 px wide, top-centred, at most 10 rows (32 px each) before the list scrolls. */
   :global([data-panel='palette'] .miref-dialog-backdrop) {
     align-items: flex-start;

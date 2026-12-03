@@ -190,8 +190,10 @@ async function phoneFlow(page: Page, editHost: Host, baseURL: string, info: Test
   // Top More menu: the right side actions that do not fit.
   await node(page, 'topbar:more:trigger').click();
   await expect(node(page, 'topbar:focus')).toBeVisible();
-  // A web-editor guest's only other right side action is focus mode (no share, comments or history on the web).
-  await expect(page.locator('[data-node-id="topbar:more:list"] button')).toHaveCount(1);
+  // A web-editor guest's other right side actions: board comments (sharing v2 enables comments on the web) and focus
+  // mode; still no share or history on the web.
+  await expect(node(page, 'topbar:comments')).toBeVisible();
+  await expect(page.locator('[data-node-id="topbar:more:list"] button')).toHaveCount(2);
   await check(page, info, 'top-more');
   await node(page, 'topbar:more:trigger').click();
   await expect(node(page, 'topbar:focus')).toHaveCount(0);

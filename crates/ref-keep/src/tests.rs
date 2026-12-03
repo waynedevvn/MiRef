@@ -1,5 +1,5 @@
 use crate::blob::{self, BLOB_CHUNK, CIPHER_CHUNK, Decryptor, Encryptor, TAG_LEN};
-use crate::entry::{self, Entry, KIND_SNAPSHOT, KIND_UPDATE, Payload};
+use crate::entry::{self, Entry, KIND_COMMENT_SNAPSHOT, KIND_COMMENT_UPDATE, KIND_SNAPSHOT, KIND_UPDATE, Payload};
 use crate::keys;
 use crate::record::{self, Acl, Head, KeeperAddr, LinkEntry, NodeEntry, SignedKeep};
 use crate::wire;
@@ -53,12 +53,15 @@ fn make_acl(keep_id: &[u8; 16], epoch: u32, bck: &[u8; 32], node_pub: [u8; 32], 
         nodes: vec![NodeEntry {
             key: node_pub,
             write: true,
+            comment: false,
+            expires_ms: None,
             wrap: keys::seal(&node_pub, keep_id, epoch, bck).unwrap(),
         }],
         links: vec![LinkEntry {
             key: link_pub,
             id_hash,
             write: true,
+            comment: false,
             expires_ms: Some(1_800_000_000_000),
             wrap: keys::seal(&link_pub, keep_id, epoch, bck).unwrap(),
         }],
@@ -89,6 +92,57 @@ fn known_answers() {
     assert_eq!(encode_hex(&lpub), "38c237988354275c5260cccce1f209d90bd53d8c481fb2b9be1e8bfab6e42bb8");
     assert_eq!(encode_hex(&lid_hash), "33b6dd50192fdbcf19a9135b8b694070");
     assert_eq!(encode_hex(&bid), "7b27f2cf17665e8e22fc0afacf280177");
+}
+
+#[test]
+fn password_link_id_hash_binds_secret_hash() {
+    let salt = keys::keep_salt("board");
+    let password_hash = "0123456789abcdef".repeat(4);
+    let id_hash = keys::link_id_hash_with_secret(&salt, "link", &password_hash);
+    assert_eq!(id_hash, keys::link_id_hash_with_secret(&salt, "link", &password_hash));
+    assert_ne!(id_hash, keys::link_id_hash(&salt, "link"));
+    assert_ne!(id_hash, keys::link_id_hash_with_secret(&salt, "link", &"0".repeat(64)));
+    assert_ne!(id_hash, keys::link_id_hash_with_secret(&salt, "link-2", &password_hash));
+    assert_ne!(id_hash, keys::link_id_hash_with_secret(&keys::keep_salt("other"), "link", &password_hash));
+}
+
+#[test]
+fn acl_v1_json_defaults_comment_and_node_expiry() {
+    let kid = [0x55u8; 16];
+    let bck = [0x66u8; 32];
+    let nkey = key_from(0x31).verifying_key().to_bytes();
+    let lkey = key_from(0x32).verifying_key().to_bytes();
+    let wrap = keys::seal(&nkey, &kid, 1, &bck).unwrap();
+    let lwrap = keys::seal(&lkey, &kid, 1, &bck).unwrap();
+    let v1_json = serde_json::json!({
+        "nodes": [{
+            "key": encode_hex(&nkey),
+            "write": false,
+            "wrap": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, wrap),
+        }],
+        "links": [{
+            "key": encode_hex(&lkey),
+            "idHash": encode_hex(&[0x77u8; 16]),
+            "write": false,
+            "wrap": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, lwrap),
+        }],
+        "prevKeys": "",
+        "sealVv": "",
+    });
+    let acl: Acl = serde_json::from_value(v1_json).unwrap();
+    assert!(!acl.nodes[0].comment);
+    assert_eq!(acl.nodes[0].expires_ms, None);
+    assert!(!acl.links[0].comment);
+    assert_eq!(acl.links[0].expires_ms, None);
+
+    // Commenter node with expires_ms round-trips cleanly.
+    let mut acl2 = acl;
+    acl2.nodes[0].comment = true;
+    acl2.nodes[0].expires_ms = Some(1_900_000_000_000);
+    acl2.links[0].comment = true;
+    let raw = serde_json::to_vec(&acl2).unwrap();
+    let parsed: Acl = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(parsed, acl2);
 }
 
 // Test 2: node_dh symmetry, invalid/low-order rejection, seal/open for device & link keys, Device::dh path.
@@ -315,6 +369,8 @@ fn record_verify_next() {
         nodes: vec![NodeEntry {
             key: fpub,
             write: true,
+            comment: false,
+            expires_ms: None,
             wrap: keys::seal(&fpub, &h1.keep_id, 1, &bck1).unwrap(),
         }],
         ..Acl::default()
@@ -327,6 +383,8 @@ fn record_verify_next() {
     acl2.nodes.push(NodeEntry {
         key: gpub,
         write: true,
+        comment: false,
+        expires_ms: None,
         wrap: keys::seal(&gpub, &h1.keep_id, 1, &bck1).unwrap(),
     });
     let h2_mgr = make_head("board-x", &founder, &manager, vec![fpub, mpub], vec![fpub], 2, 6, 1);
@@ -408,6 +466,25 @@ fn entry_seal_verify_open() {
     let upd = entry::seal_entry(&kid, KIND_UPDATE, 1, 0, &bck1, &payload, &author).unwrap();
     assert_eq!(entry::open_entry(&kid, &bck1, &upd).unwrap(), payload);
 
+    for (kind, covers) in [(KIND_COMMENT_UPDATE, 0), (KIND_COMMENT_SNAPSHOT, 42)] {
+        let comment = entry::seal_entry(&kid, kind, 1, covers, &bck1, &payload, &author).unwrap();
+        let decoded: Entry = wire::decode(&wire::encode(&comment).unwrap()).unwrap();
+        assert_eq!(decoded, comment);
+        assert_eq!(entry::open_entry(&kid, &bck1, &decoded).unwrap(), payload);
+
+        let entry_key = *blake3::keyed_hash(&keys::comments_key(&bck1), &comment.salt).as_bytes();
+        let mut aad = [0u8; 61];
+        aad[..16].copy_from_slice(&kid);
+        aad[16] = kind;
+        aad[17..21].copy_from_slice(&1u32.to_be_bytes());
+        aad[21..29].copy_from_slice(&covers.to_be_bytes());
+        aad[29..].copy_from_slice(&comment.author);
+        let plaintext = postcard::to_stdvec(&payload).unwrap();
+        assert_eq!(comment.ct, keys::aead_seal(&entry_key, &[0u8; 12], &aad, &plaintext));
+        let board_entry_key = *blake3::keyed_hash(&keys::doc_key(&bck1), &comment.salt).as_bytes();
+        assert!(keys::aead_open(&board_entry_key, &[0u8; 12], &aad, &comment.ct).is_err());
+    }
+
     // Changed ct fails signature.
     let mut bad = entry.clone();
     bad.ct[0] ^= 1;
@@ -433,12 +510,13 @@ fn entry_seal_verify_open() {
     assert!(entry::verify_entry(&other_kid, &entry).is_err());
     assert!(entry::open_entry(&other_kid, &bck1, &entry).is_err());
 
-    // KIND_UPDATE with covers != 0 is rejected on seal and verify.
-    assert!(entry::seal_entry(&kid, KIND_UPDATE, 1, 1, &bck1, &payload, &author).is_err());
-    let mut bad_upd = upd.clone();
-    bad_upd.covers = 1;
-    bad_upd.sig = author.sign(&entry::entry_signing_bytes(&kid, &bad_upd)).to_bytes();
-    assert!(entry::verify_entry(&kid, &bad_upd).is_err());
+    // Updates with a coverage watermark are rejected on seal and verify.
+    for kind in [KIND_UPDATE, KIND_COMMENT_UPDATE] {
+        assert!(entry::seal_entry(&kid, kind, 1, 1, &bck1, &payload, &author).is_err());
+        let mut bad_upd = Entry { kind, covers: 1, ..upd.clone() };
+        bad_upd.sig = author.sign(&entry::entry_signing_bytes(&kid, &bad_upd)).to_bytes();
+        assert!(entry::verify_entry(&kid, &bad_upd).is_err());
+    }
 
     // Payload name > MAX_PAYLOAD_NAME_CHARS is rejected on seal and open.
     let long_payload = Payload {

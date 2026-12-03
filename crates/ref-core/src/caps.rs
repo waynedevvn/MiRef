@@ -152,6 +152,14 @@ impl Capabilities {
         }
     }
 
+    /// Browser commenter profile: read-only canvas with item and board comments enabled.
+    pub const fn web_commenter() -> Self {
+        Self {
+            comments: true,
+            ..Self::viewer()
+        }
+    }
+
     /// Whether `action` is supported under these capabilities.
     pub const fn allows(self, action: Action) -> bool {
         match action {
@@ -238,7 +246,7 @@ impl Capabilities {
             Action::SampleBoard => self.edit && self.library,
 
             // Comments panels.
-            Action::OpenComments | Action::BoardComments => self.edit && self.comments,
+            Action::OpenComments | Action::BoardComments => self.comments,
 
             // Help dialogs (Shortcuts, About).
             Action::OpenShortcuts | Action::OpenAbout => self.help_dialogs,

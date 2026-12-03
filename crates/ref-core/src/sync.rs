@@ -1,9 +1,9 @@
 //! Board sessions and document exchange through the shell's transport port.
 use crate::i18n::{tr, trf};
-use crate::{access, doc::Board, keep, net, Core, Effect};
+use crate::{access, doc::Board, keep, net, op_sign, Core, Effect};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Persisted LAN settings, using Studio's `studio-sync.json` board map.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -43,6 +43,14 @@ pub(crate) struct Session {
     prioritized: Vec<String>,
     /// Originals an output asked for with [`request_blob`]: wanted first, wherever their items are.
     pub(crate) on_demand: Vec<String>,
+    /// `Out::CommentsJoin` went out for this session (the transport repeats it to later `CAP_SHARE2` peers).
+    comments_joined: bool,
+    /// Comments-document version every `CAP_SHARE2` peer was sent.
+    comments_sent: Vec<u8>,
+    /// Comments-document version each peer reported with `CommentsHello`.
+    comments_peer_versions: BTreeMap<String, Vec<u8>>,
+    /// Cooldown for full-history requests after a held queue overflows (board, comments).
+    history_retry_at: [u64; 2],
 }
 
 /// A planned D8 probe: since, the link's `k=`, the link's ticket node.
@@ -85,6 +93,106 @@ pub struct State {
     /// Synced / remote markers ([0] / [1]) of imports whose board file is not saved yet (keeper catch-up, a
     /// board locked by another machine): read before the files, written with the board file (`doc_saved`).
     unsaved_versions: std::cell::RefCell<BTreeMap<String, [Option<Vec<u8>>; 2]>>,
+    /// Board updates that arrived before the history they build on (in a mesh of three or more peers one peer's
+    /// edit can overtake the edit it builds on), by board.
+    pub(crate) held_docs: BTreeMap<String, VecDeque<HeldUpdate>>,
+    held_comments: BTreeMap<String, VecDeque<HeldUpdate>>,
+    /// The keeper's own budget: peer traffic cannot evict entries that pin its cursor.
+    pub(crate) held_kept_comments: BTreeMap<String, VecDeque<HeldUpdate>>,
+}
+
+/// An update refused only because its history has not arrived yet: who sent it (checked again on retry), the
+/// bytes, and the keeper seq for a kept comment entry.
+pub(crate) struct HeldUpdate {
+    pub(crate) sender: String,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) seq: Option<u64>,
+}
+
+const MAX_HELD_UPDATES: usize = 256;
+const MAX_HELD_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const HISTORY_RETRY_MS: u64 = 1_000;
+
+#[cfg(test)]
+thread_local! {
+    static HELD_UPDATES_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_HELD_UPDATES) };
+    static HELD_BYTES_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_HELD_BYTES) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_held_caps<R>(max_updates: usize, max_bytes: usize, f: impl FnOnce() -> R) -> R {
+    let prev_u = HELD_UPDATES_CAP.with(|c| c.replace(max_updates));
+    let prev_b = HELD_BYTES_CAP.with(|c| c.replace(max_bytes));
+    struct Reset(usize, usize);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HELD_UPDATES_CAP.with(|c| c.set(self.0));
+            HELD_BYTES_CAP.with(|c| c.set(self.1));
+        }
+    }
+    let _guard = Reset(prev_u, prev_b);
+    f()
+}
+
+fn held_updates_cap() -> usize {
+    #[cfg(test)]
+    { HELD_UPDATES_CAP.with(|c| c.get()) }
+    #[cfg(not(test))]
+    { MAX_HELD_UPDATES }
+}
+
+fn held_bytes_cap() -> usize {
+    #[cfg(test)]
+    { HELD_BYTES_CAP.with(|c| c.get()) }
+    #[cfg(not(test))]
+    { MAX_HELD_BYTES }
+}
+
+/// Retain a bounded backlog per board and source, deduplicated by keeper seq or by peer and payload.
+fn hold(
+    held: &mut BTreeMap<String, VecDeque<HeldUpdate>>, board: &str, sender: &str, bytes: &[u8], seq: Option<u64>,
+    mut dropped: impl FnMut(Option<u64>),
+) {
+    let max_updates = held_updates_cap().max(1);
+    let max_bytes = held_bytes_cap();
+    if bytes.len() > max_bytes {
+        dropped(seq);
+        return;
+    }
+    let list = held.entry(board.to_owned()).or_default();
+    if list.iter().any(|h| match seq {
+        Some(seq) => h.seq == Some(seq),
+        None => h.sender == sender && h.bytes == bytes,
+    }) {
+        return;
+    }
+    let mut size = list.iter().map(|h| h.bytes.len()).sum::<usize>() + bytes.len();
+    while list.len() >= max_updates || size > max_bytes {
+        let old = list.pop_front().unwrap();
+        size -= old.bytes.len();
+        dropped(old.seq);
+    }
+    list.push_back(HeldUpdate { sender: sender.into(), bytes: bytes.to_vec(), seq });
+}
+
+fn request_peer_history(core: &mut Core, board: &str, comments: bool) -> Vec<Effect> {
+    let now = core.device.now_ms();
+    let Some(session) = core.sync.sessions.get_mut(board) else { return Vec::new() };
+    let due = &mut session.history_retry_at[usize::from(comments)];
+    if now < *due { return Vec::new(); }
+    *due = now.saturating_add(HISTORY_RETRY_MS);
+    let message = if comments {
+        net::Out::CommentsJoin { board: board.into(), version: Vec::new() }
+    } else {
+        net::Out::Join { board: board.into(), version: Vec::new(), peers: access::dial_peers(core, board) }
+    };
+    vec![Effect::Net(message)]
+}
+
+pub(crate) fn clear_held_updates(core: &mut Core, board: &str) {
+    core.sync.held_docs.remove(board);
+    core.sync.held_comments.remove(board);
+    core.sync.held_kept_comments.remove(board);
 }
 
 pub(crate) fn valid_board_id(id: &str) -> bool {
@@ -157,6 +265,8 @@ pub struct BoardLink {
     pub keep: Option<[u8; 16]>,
     /// Test keeper address (`keeper=<node>@<relay>`), read only for dev links.
     pub keeper: Option<String>,
+    /// `p=1`: the link needs a typed password (never in the URL; older builds ignore the hint).
+    pub password_hint: bool,
 }
 
 #[cfg(all(not(debug_assertions), feature = "dev-links"))]
@@ -240,7 +350,8 @@ fn parse_board_link_in(link: &str, dev: bool) -> Result<BoardLink> {
         .filter(|(l, s)| [l, s].iter().all(|v| v.len() <= 128 && v.bytes().all(|b| b.is_ascii_alphanumeric())));
     let keep = get("k=").and_then(|k| ref_keep::decode_hex_exact::<16>(&k.to_ascii_lowercase()).ok());
     let keeper = if dev { get("keeper=").filter(|k| k.split_once('@').is_some_and(|(n, r)| !n.is_empty() && !r.is_empty())) } else { None };
-    Ok(BoardLink { board: id.into(), peer, grant, keep, keeper })
+    let password_hint = get("p=").as_deref() == Some("1");
+    Ok(BoardLink { board: id.into(), peer, grant, keep, keeper, password_hint })
 }
 
 /// Parse a board link into its board id and inviter ticket.
@@ -872,6 +983,14 @@ pub fn host(core: &mut Core, board: &str) -> Vec<Effect> {
 /// Open a kept board at the keeper, or plan the D8 probe (spec 8.6) for a board not known to be kept: it runs from
 /// [`tick`] when no peer answered within `KEEP_PROBE_WAIT_MS`, once per board and session.
 fn keep_open(core: &mut Core, board: &str, hint: Option<[u8; 16]>, ticket_node: Option<String>) -> Vec<Effect> {
+    // A `&p=1` link waits for the password before proving the link at the keeper (avoid a wasted bare-secret open).
+    if core.access.password_required.contains_key(board) {
+        let now = core.device.now_ms();
+        let probe = core.sync.keep_probe.entry(board.into()).or_insert((now, None, None));
+        probe.1 = hint.or(probe.1);
+        probe.2 = ticket_node.or(probe.2.take());
+        return Vec::new();
+    }
     if keep::is_kept(core, board) || keep::pending_off(core, board).is_some() {
         return keep::open(core, board, None, None);
     }
@@ -893,6 +1012,16 @@ fn keep_open(core: &mut Core, board: &str, hint: Option<[u8; 16]>, ticket_node: 
     Vec::new()
 }
 
+/// Resume keeper opening after the user submits a link password (`submit_link_password`).
+pub(crate) fn resume_keep_after_password(core: &mut Core, board: &str) -> Vec<Effect> {
+    let (hint, ticket_node) = core.sync.keep_probe.remove(board)
+        .map(|(_, hint, node)| (hint, node))
+        .unwrap_or((None, None));
+    let hint = hint.or_else(|| keep::hint_keep(core, board));
+    core.sync.keep_probed.remove(board);
+    keep_open(core, board, hint, ticket_node)
+}
+
 /// A peer of `board` answered: no probe needed.
 fn keep_answered(core: &mut Core, board: &str) {
     core.sync.keep_probe.remove(board);
@@ -903,7 +1032,7 @@ fn keep_probe_tick(core: &mut Core) -> Vec<Effect> {
     if core.sync.keep_probe.is_empty() { return Vec::new(); }
     let now = core.device.now_ms();
     let due: Vec<String> = core.sync.keep_probe.iter()
-        .filter(|(_, (since, _, _))| now.saturating_sub(*since) >= keep::KEEP_PROBE_WAIT_MS)
+        .filter(|(b, (since, _, _))| !core.access.password_required.contains_key(*b) && now.saturating_sub(*since) >= keep::KEEP_PROBE_WAIT_MS)
         .map(|(b, _)| b.clone()).collect();
     let mut effects = Vec::new();
     for board in due {
@@ -931,6 +1060,8 @@ pub(crate) fn refresh_join(core: &mut Core, board: &str) -> Vec<Effect> {
 /// Leave a session and disable its automatic LAN setting.
 pub fn leave(core: &mut Core, board: &str) -> Vec<Effect> {
     let removed = core.sync.sessions.remove(board);
+    access::clear_board_peer_caps(core, board);
+    clear_held_updates(core, board);
     core.sync.started_relays.remove(board);
     core.sync.tickets.remove(board);
     core.sync.board_errors.remove(board);
@@ -1347,6 +1478,20 @@ pub fn read_only(core: &Core) -> bool {
     !access::can_write(core, board, &core.device.node_id())
 }
 
+/// Whether this device may add, reply to and resolve comments on the open board (`Role::comments`; board
+/// editors, Commenters, and a first-time guest of an edit or comment link on its kept copy).
+pub fn can_comment(core: &Core) -> bool {
+    if core.library.locked_by.is_some() {
+        return false;
+    }
+    let Some(board) = core.board_id.as_deref() else { return true; };
+    if !core.sync.sessions.contains_key(board) { return true; }
+    if core.access.pending.contains_key(board) {
+        return keep::link_role(core, board).is_some_and(access::Role::comments);
+    }
+    access::can_comment(core, board, &core.device.node_id())
+}
+
 /// Join a Studio share link, pinning the owner's key before accepting a record or document.
 pub fn open_link(core: &mut Core, link: &str) -> Vec<Effect> {
     open_link_in(core, link, dev_links())
@@ -1354,7 +1499,7 @@ pub fn open_link(core: &mut Core, link: &str) -> Vec<Effect> {
 
 fn open_link_in(core: &mut Core, link: &str, dev: bool) -> Vec<Effect> {
     let result = (|| -> Result<Vec<Effect>> {
-        let BoardLink { board: id, peer, grant, keep: keep_hint, keeper } = parse_board_link_in(link, dev)?;
+        let BoardLink { board: id, peer, grant, keep: keep_hint, keeper, password_hint } = parse_board_link_in(link, dev)?;
         let current = access::record(core, &id);
         let me = core.device.node_id();
         let role = current.as_ref().and_then(|r| access::role_of(r, &me));
@@ -1369,6 +1514,12 @@ fn open_link_in(core: &mut Core, link: &str, dev: bool) -> Vec<Effect> {
         if !admitted && grant.is_none() && !recovering && core.access.token.is_none() {
             core.access.resume_link = Some(link.into());
             core.access.resume_host = None;
+            if !core.caps.share_manage {
+                // Web: a sign-in popup needs a user gesture, so the Share panel asks for it (no `auth.busy` here).
+                core.access.share_board = Some(id.clone());
+                core.dialog = Some(crate::ui::Panel::Share);
+                return Ok(vec![Effect::View]);
+            }
             return Ok(access::require_token(core));
         }
         let owner = current.as_ref().map(|r| r.body.owner_node.clone())
@@ -1391,6 +1542,12 @@ fn open_link_in(core: &mut Core, link: &str, dev: bool) -> Vec<Effect> {
         if !admitted {
             if grant.is_some() {
                 access::save_join_link(core, &id, link);
+            }
+            // `p=1`: ask for the password before the first join request instead of after a refusal.
+            if password_hint && let Some((link_id, _)) = &grant
+                && !core.access.password_required.contains_key(&id)
+            {
+                core.access.password_required.insert(id.clone(), link_id.clone());
             }
             core.access.pending.insert(id.clone(), access::Pending {
                 owner, since: core.device.now_ms(), asked_at: None, approval_confirmed: false, retried: false, grant,
@@ -1645,6 +1802,14 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
             access::confirm_peer_ticket(core, &board);
             effects
         }
+        net::In::PeerCaps { board, node, share2 } => {
+            let Some(session) = core.sync.sessions.get(&board) else { return Ok(vec![]) };
+            let confirmed = session.peers.contains_key(&node);
+            access::set_peer_share2(core, &board, &node, share2);
+            Ok(if share2 && confirmed { comments_join(core, &board) } else { Vec::new() })
+        }
+        net::In::CommentsHello { board, node, version } => Ok(on_comments_hello(core, &board, &node, &version)),
+        net::In::CommentsUpdate { board, node, bytes } => Ok(on_comments_update(core, &board, &node, &bytes)),
         net::In::PeerSeen { board, node } => {
             if !core.sync.sessions.contains_key(&board) { return Ok(vec![]); }
             keep_answered(core, &board);
@@ -1685,6 +1850,8 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
         }
         net::In::PeerDown { board, node } => {
             access::peer_down(core, &board, &node);
+            access::clear_peer_share2(core, &board, &node);
+            if let Some(session) = core.sync.sessions.get_mut(&board) { session.comments_peer_versions.remove(&node); }
             let active_board = (core.board_id.as_deref() == Some(board.as_str()))
                 .then(|| core.board.as_ref())
                 .flatten();
@@ -1740,6 +1907,11 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
                 _ => None,
             };
             let mut effects = Vec::new();
+            // The reply goes first: it holds everything this peer lacks, so the broadcast below adds nothing for it
+            // (and a peer that starts from nothing never gets an update whose history it lacks first).
+            if let Some(bytes) = reply {
+                effects.push(Effect::Net(net::Out::Doc { board: board.clone(), to: Some(node), bytes }));
+            }
             // Local edits nobody has been sent yet go to everybody: the reply reaches only this peer, and `sent`
             // is advanced to the current version below (with several peers the others would never get them).
             let mut release_held = false;
@@ -1756,9 +1928,6 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
             }
             if release_held && let Some(presence) = presence_effect(core) {
                 effects.push(presence);
-            }
-            if let Some(bytes) = reply {
-                effects.push(Effect::Net(net::Out::Doc { board: board.clone(), to: Some(node), bytes }));
             }
             if let Some(cur) = cur_version {
                 if peer_matches {
@@ -1886,6 +2055,452 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
             Ok(effects)
         }
     }
+}
+
+// ---------- signed ops: who may author board and comment changes ----------
+
+/// [`op_sign::Authorizer`] over a board's signed access record, its verified history, and the trusted keep record.
+pub(crate) struct BoardAuthorizer {
+    record: Option<access::SignedAccess>,
+    history: Vec<access::SignedAccess>,
+    /// `(key, write, comment)` from the trusted keep record (devices and links), used when the key has no place in
+    /// the access record (a first-time link guest) or there is no access record yet.
+    keep: Vec<([u8; 32], bool, bool)>,
+    now: u64,
+    /// The transport sender (or keeper entry author): it vouches for authors no record here knows yet.
+    sender: Option<[u8; 32]>,
+}
+
+impl BoardAuthorizer {
+    pub(crate) fn new(core: &Core, board: &str) -> Self {
+        let now = core.device.now_ms();
+        let record = access::record(core, board);
+        let mut history = access::history(core, board);
+        if let Some(rec) = &record && !history.iter().any(|r| r.body.rev == rec.body.rev) {
+            history.push(rec.clone());
+        }
+        let keep = keep::acl_entries(core, board, record.is_some());
+        Self { record, history, keep, now, sender: None }
+    }
+
+    /// A key no access record (current or past) nor the keep record lists: someone admitted by a record this
+    /// device has not received yet.
+    fn unknown(&self, key: &[u8; 32]) -> bool {
+        !self.history.iter().any(|r| Self::role_in(r, key, None).is_some()) && !self.keep.iter().any(|(k, _, _)| k == key)
+    }
+
+    fn known_can_write(&self, key: &[u8; 32], scope: op_sign::Scope) -> bool {
+        if let Some(rec) = &self.record && self.in_record(key) {
+            return Self::role_in(rec, key, Some(self.now)).is_some_and(|(role, _)| scope_allows(role, scope));
+        }
+        // A device an earlier record lists and the current one does not was removed: a keep record that lags (a
+        // reseal not acknowledged yet) gives it nothing.
+        if self.record.is_some() && self.history.iter().any(|r| Self::role_in(r, key, None).is_some()) {
+            return false;
+        }
+        // No place in the access record: only a right the trusted keep record gives (a link key).
+        self.keep.iter().find(|(k, _, _)| k == key).is_some_and(|(_, w, c)| match scope {
+            op_sign::Scope::Board => *w,
+            op_sign::Scope::Comments => *c,
+        })
+    }
+
+    fn role_in(rec: &access::SignedAccess, key: &[u8; 32], now: Option<u64>) -> Option<(access::Role, Option<op_sign::MemberIdentity>)> {
+        let same = |n: &String| keep::node_key(n).as_ref() == Some(key);
+        if let Some(m) = rec.body.members.iter().find(|m| m.nodes.iter().any(same)) {
+            if now.is_some_and(|now| m.expires_ms.is_some_and(|e| e <= now) && m.role != access::Role::Owner) {
+                return None;
+            }
+            let id = op_sign::MemberIdentity { sub: m.sub.clone(), member_key: m.email.trim().to_ascii_lowercase() };
+            return Some((m.role, Some(id)));
+        }
+        rec.body.guests.iter().find(|g| same(&g.node))
+            .filter(|g| now.is_none_or(|now| g.expires_ms.is_none_or(|e| e > now)))
+            .map(|g| (g.role, None))
+    }
+
+    fn in_record(&self, key: &[u8; 32]) -> bool {
+        self.record.as_ref().is_some_and(|r| Self::role_in(r, key, None).is_some())
+    }
+}
+
+fn scope_allows(role: access::Role, scope: op_sign::Scope) -> bool {
+    match scope {
+        op_sign::Scope::Board => role.edits_board(),
+        op_sign::Scope::Comments => role.comments(),
+    }
+}
+
+impl op_sign::Authorizer for BoardAuthorizer {
+    fn can_write(&self, author_key: &str, scope: op_sign::Scope) -> bool {
+        keep::node_key(author_key).is_some_and(|key| self.known_can_write(&key, scope))
+    }
+
+    /// A writer relays the change of someone admitted by a record newer than ours (the record and the document
+    /// race). That gives the sender nothing it could not write itself. Removed writers stay refused: they are in
+    /// the history, or (a joiner without the log) their signature claims a revision no newer than our record.
+    fn vouches_for(&self, author_key: &str, scope: op_sign::Scope, access_rev: u64) -> bool {
+        let Some(key) = keep::node_key(author_key) else { return false };
+        let ours = self.record.as_ref().map_or(0, |r| r.body.rev);
+        access_rev > ours && self.unknown(&key) && self.sender.is_some_and(|s| s != key && self.known_can_write(&s, scope))
+    }
+
+    fn can_write_at_rev(&self, author_key: &str, scope: op_sign::Scope, access_rev: u64) -> Option<bool> {
+        let key = keep::node_key(author_key)?;
+        let rec = self.history.iter().find(|r| r.body.rev == access_rev)?;
+        Some(Self::role_in(rec, &key, None).is_some_and(|(role, _)| scope_allows(role, scope)))
+    }
+
+    fn member_identity(&self, author_key: &str) -> Option<op_sign::MemberIdentity> {
+        let key = keep::node_key(author_key)?;
+        Self::role_in(self.record.as_ref()?, &key, Some(self.now))?.1
+    }
+
+    fn member_identity_at_rev(&self, author_key: &str, access_rev: u64) -> Option<op_sign::MemberIdentity> {
+        let key = keep::node_key(author_key)?;
+        match self.history.iter().find(|r| r.body.rev == access_rev) {
+            Some(rec) => Self::role_in(rec, &key, None)?.1,
+            None => self.member_identity(author_key),
+        }
+    }
+}
+
+/// Check every board change a remote import brings (signed ops must verify; unsigned ones need a writing sender).
+fn verify_board(probe: &loro::LoroDoc, before: &loro::VersionVector, after: &loro::VersionVector, board: &str,
+    sender: Option<&str>, auth: &BoardAuthorizer) -> Result<()> {
+    let ctx = op_sign::VerifyContext { scope: op_sign::Scope::Board, board_id: board, sender_key: sender, seal_vv: None, authorizer: auth };
+    op_sign::verify_changes(probe, before, after, &ctx).map(|_| ())
+}
+
+/// The authorizer and the normalised hex key of `sender` (a peer, or a keeper entry's author) for a `VerifyContext`.
+pub(crate) fn verifier(core: &Core, board: &str, sender: Option<&str>) -> (BoardAuthorizer, Option<String>) {
+    let mut auth = BoardAuthorizer::new(core, board);
+    auth.sender = sender.and_then(keep::node_key);
+    let hex = auth.sender.map(|k| op_sign::encode_hex(&k));
+    (auth, hex)
+}
+
+// ---------- comments document sync (`CAP_SHARE2` peers) ----------
+
+/// The comments document of `board`: the open one, or the saved `comments.loro`.
+fn stored_comments(core: &Core, board: &str) -> Option<crate::comments_doc::CommentsDoc> {
+    let bytes = core.store.read(&format!("boards/{board}/comments.loro"))?;
+    crate::comments_doc::CommentsDoc::from_snapshot(&bytes, Some(board), None).ok()
+}
+
+fn comments_version(core: &Core, board: &str) -> Vec<u8> {
+    if core.board_id.as_deref() == Some(board) {
+        return core.comments.as_ref().map(|c| c.version()).unwrap_or_default();
+    }
+    stored_comments(core, board).map(|c| c.version()).unwrap_or_default()
+}
+
+/// Ask `CAP_SHARE2` peers for comment updates once per session (the transport repeats it to peers that join later).
+fn comments_join(core: &mut Core, board: &str) -> Vec<Effect> {
+    let version = comments_version(core, board);
+    let Some(session) = core.sync.sessions.get_mut(board) else { return Vec::new() };
+    if session.comments_joined { return Vec::new(); }
+    session.comments_joined = true;
+    vec![Effect::Net(net::Out::CommentsJoin { board: board.into(), version })]
+}
+
+/// Send local comment changes nobody was sent yet to every `CAP_SHARE2` peer (after a local comment write).
+pub(crate) fn comments_changed(core: &mut Core) -> Vec<Effect> {
+    let Some(board) = core.board_id.clone() else { return Vec::new() };
+    if !access::has_share2_peer(core, &board)
+        || !access::can_comment(core, &board, &core.device.node_id()) {
+        return Vec::new();
+    }
+    let Some(comments) = core.comments.as_ref() else { return Vec::new() };
+    let version = comments.version();
+    let session = core.sync.sessions.get_mut(&board).unwrap();
+    if !session.comments_sent.is_empty() && same_version(&session.comments_sent, &version) { return Vec::new(); }
+    let Ok(bytes) = comments.updates_since(&session.comments_sent) else { return Vec::new() };
+    session.comments_sent = version.clone();
+    note_comments_elsewhere(core, &board, &version);
+    vec![Effect::Net(net::Out::CommentsDoc { board, to: None, bytes })]
+}
+
+/// Send the open board's local changes (and comment changes) no peer was sent yet, e.g. an endorsing commit.
+pub(crate) fn send_unsent(core: &mut Core, board: &str) -> Vec<Effect> {
+    if core.board_id.as_deref() != Some(board) || !access::can_write(core, board, &core.device.node_id()) {
+        return comments_changed(core);
+    }
+    let mut effects = Vec::new();
+    if let (Some(doc), Some(session)) = (core.board.as_ref(), core.sync.sessions.get_mut(board))
+        && !session.sent.is_empty() && !same_version(&session.sent, &doc.version())
+        && let Ok(bytes) = doc.updates_since(&session.sent)
+    {
+        session.sent = doc.version();
+        effects.push(Effect::Net(net::Out::Doc { board: board.into(), to: None, bytes }));
+    }
+    effects.extend(comments_changed(core));
+    effects
+}
+
+/// Whether the open board's comments document holds changes that are neither elsewhere (sent to or received from
+/// a peer, `comments-synced.bin`; sent this session) nor kept by the keeper, whether or not a peer is online.
+pub(crate) fn unsent_comments(core: &Core, board: &str) -> bool {
+    let may = access::can_comment(core, board, &core.device.node_id())
+        || (core.access.pending.contains_key(board)
+            && keep::link_role(core, board).is_some_and(access::Role::comments));
+    core.board_id.as_deref() == Some(board) && may && unsent_comments_any(core, board)
+}
+
+/// [`unsent_comments`] for the open or a stored board, whatever this device's right is now (a demotion asks
+/// after the new record is in).
+pub(crate) fn unsent_comments_any(core: &Core, board: &str) -> bool {
+    let open = core.board_id.as_deref() == Some(board);
+    let stored = if open { None } else { stored_comments(core, board) };
+    let Some(comments) = (if open { core.comments.as_ref() } else { stored.as_ref() }) else { return false };
+    if comments.is_empty() { return false; }
+    let mut have = keep::comments_kept(core, board);
+    if let Some(elsewhere) = core.store.read(&comments_synced_path(board)) {
+        have = keep::merged(&have, &elsewhere);
+    }
+    if let Some(session) = core.sync.sessions.get(board) {
+        have = keep::merged(&have, &session.comments_sent);
+    }
+    !keep::includes(&have, &comments.version())
+}
+
+fn comments_synced_path(board: &str) -> String {
+    format!("boards/{board}/comments-synced.bin")
+}
+
+/// Record that the comments-document `version` of `board` is held elsewhere too (a peer has it).
+fn note_comments_elsewhere(core: &Core, board: &str, version: &[u8]) {
+    if !valid_board_id(board) || version.is_empty() { return; }
+    let path = comments_synced_path(board);
+    let old = core.store.read(&path).unwrap_or_default();
+    if !old.is_empty() && keep::includes(&old, version) { return; }
+    let _ = core.store.write(&path, &keep::merged(&old, version));
+}
+
+/// The comment right of this device on `board` is gone (demotion, expiry, removal): its comment changes nobody has
+/// are dropped, like unsent board writes. The comments document is fetched again from peers (and the keeper).
+pub(crate) fn discard_unsent_comments(core: &mut Core, board: &str, show_notice: bool) -> Vec<Effect> {
+    let _ = core.store.remove(&format!("boards/{board}/comments.loro"));
+    let _ = core.store.remove(&comments_synced_path(board));
+    core.sync.held_comments.remove(board);
+    core.sync.held_kept_comments.remove(board);
+    let mut effects = keep::rewind_comments(core, board);
+    if core.board_id.as_deref() == Some(board) {
+        core.comments = None;
+        core.comments_dirty = false;
+        if let Err(error) = crate::library::load_and_migrate_comments(core, board) {
+            effects.push(Effect::Error(format!("{error:#}")));
+        }
+    }
+    if let Some(session) = core.sync.sessions.get_mut(board) {
+        session.comments_sent.clear();
+        session.comments_peer_versions.clear();
+        session.comments_joined = true;
+        // An empty version: every peer sends its whole comments document again.
+        effects.push(Effect::Net(net::Out::CommentsJoin { board: board.into(), version: Vec::new() }));
+    }
+    if show_notice {
+        effects.push(Effect::Notice(
+            tr("Your changes made offline were not saved because your access changed.").into_owned(),
+        ));
+    }
+    effects.push(Effect::View);
+    effects
+}
+
+/// Keep only `(peer_id, counter)` entries that `local` already contains (`0 < counter <= local[peer_id]`),
+/// never clamping an inflated counter down to falsely confirm unsent local operations.
+fn verified_peer_version(local: &loro::VersionVector, peer: &loro::VersionVector) -> Vec<u8> {
+    let mut out = loro::VersionVector::new();
+    for (&peer_id, &counter) in peer.iter() {
+        if counter > 0 && local.get(&peer_id).copied().unwrap_or(0) >= counter {
+            out.insert(peer_id, counter);
+        }
+    }
+    if out.is_empty() { Vec::new() } else { out.encode() }
+}
+
+fn on_comments_hello(core: &mut Core, board: &str, node: &str, version: &[u8]) -> Vec<Effect> {
+    if !authorized(core, board, node) { return Vec::new(); }
+    let peer = if version.is_empty() {
+        loro::VersionVector::new()
+    } else {
+        let Ok(peer) = loro::VersionVector::decode(version) else { return Vec::new() };
+        if peer.iter().any(|(_, &counter)| counter < 0) { return Vec::new(); }
+        peer
+    };
+    let prev = core.sync.sessions.get_mut(board)
+        .and_then(|s| s.comments_peer_versions.insert(node.into(), version.to_vec()));
+    let open = core.board_id.as_deref() == Some(board);
+    let loaded = if open { None } else { stored_comments(core, board) };
+    let Some(doc) = (if open { core.comments.as_ref() } else { loaded.as_ref() }) else { return Vec::new() };
+    let cur = doc.version();
+    let peer_can_comment = access::can_comment(core, board, node);
+    if peer_can_comment
+        && let Ok(local) = loro::VersionVector::decode(&cur)
+    {
+        let confirmed = verified_peer_version(&local, &peer);
+        if !confirmed.is_empty() {
+            note_comments_elsewhere(core, board, &confirmed);
+            if let Some(session) = core.sync.sessions.get_mut(board) {
+                session.comments_sent = keep::merged(&session.comments_sent, &confirmed);
+            }
+        }
+    }
+    let mut effects = Vec::new();
+    if !same_version(version, &cur) && (version.is_empty() || prev.is_none()) && !doc.is_empty()
+        && let Ok(bytes) = doc.updates_since(version)
+    {
+        effects.push(Effect::Net(net::Out::CommentsDoc { board: board.into(), to: Some(node.into()), bytes }));
+    }
+    if open && peer_can_comment { effects.extend(comments_changed(core)); }
+    effects
+}
+
+fn on_comments_update(core: &mut Core, board: &str, node: &str, bytes: &[u8]) -> Vec<Effect> {
+    if !authorized(core, board, node) || !access::can_comment(core, board, node) { return Vec::new(); }
+    let open = core.board_id.as_deref() == Some(board);
+    let mut effects = if open { comments_changed(core) } else { Vec::new() };
+    let (imported, recovery) = import_comments_or_hold(core, board, node, bytes, None);
+    effects.extend(recovery);
+    if open && imported == Imported::Done {
+        effects.push(Effect::View);
+    }
+    effects
+}
+
+/// What became of a comments update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Imported {
+    Done,
+    /// It builds on history not here yet: held and retried after later imports.
+    Held,
+    Refused,
+}
+
+/// [`import_comments`], holding an update whose history has not arrived yet, and retrying the held ones after
+/// each import. `seq` is the keeper seq of a kept entry.
+pub(crate) fn import_comments_or_hold(
+    core: &mut Core, board: &str, sender: &str, bytes: &[u8], seq: Option<u64>,
+) -> (Imported, Vec<Effect>) {
+    let result = import_comments(core, board, sender, bytes);
+    let mut effects = Vec::new();
+    match result {
+        Imported::Done => effects.extend(retry_held_comments(core, board)),
+        Imported::Held => {
+            let mut dropped = Vec::new();
+            let queue = if seq.is_some() { &mut core.sync.held_kept_comments } else { &mut core.sync.held_comments };
+            hold(queue, board, sender, bytes, seq, |seq| dropped.push(seq));
+            let overflow = !dropped.is_empty();
+            keep::evicted_comments(core, board, dropped.into_iter().flatten());
+            if overflow {
+                effects.extend(request_peer_history(core, board, true));
+            }
+        }
+        Imported::Refused => {}
+    }
+    (result, effects)
+}
+
+/// Import the held comment updates of `board` whose history has arrived, until none more goes in. A kept entry
+/// that goes in lets the keep cursor advance past it and resumes any waiting re-seal.
+fn retry_held_comments(core: &mut Core, board: &str) -> Vec<Effect> {
+    let mut released = false;
+    loop {
+        let mut progress = false;
+        for kept in [false, true] {
+            let queue = if kept { &mut core.sync.held_kept_comments } else { &mut core.sync.held_comments };
+            let Some(held) = queue.remove(board) else { continue };
+            let mut left = VecDeque::new();
+            for update in held {
+                match import_comments(core, board, &update.sender, &update.bytes) {
+                    Imported::Done => {
+                        progress = true;
+                        released |= kept;
+                    }
+                    Imported::Held => left.push_back(update),
+                    Imported::Refused => released |= kept,
+                }
+            }
+            if !left.is_empty() {
+                let queue = if kept { &mut core.sync.held_kept_comments } else { &mut core.sync.held_comments };
+                queue.insert(board.into(), left);
+            }
+        }
+        if !progress { break; }
+    }
+    if released {
+        keep::held_comments_released(core, board)
+    } else {
+        Vec::new()
+    }
+}
+
+/// The lowest keeper seq of a held comment entry of `board`: the saved keep cursor stays below it.
+pub(crate) fn held_comment_seq(core: &Core, board: &str) -> Option<u64> {
+    core.sync.held_kept_comments.get(board)?.iter().filter_map(|h| h.seq).min()
+}
+
+/// Import comment updates (or a snapshot) from `sender` (a peer, or a keeper entry's author) into the board's
+/// comments document, checking every signed change on a fork first, and save it.
+pub(crate) fn import_comments(core: &mut Core, board: &str, sender: &str, bytes: &[u8]) -> Imported {
+    let is_active = core.board_id.as_deref() == Some(board);
+    if is_active && core.comments_load_failed { return Imported::Refused; }
+    let open = is_active && core.comments.is_some();
+    let path = format!("boards/{board}/comments.loro");
+    let mut loaded = if open { None } else {
+        match stored_comments(core, board) {
+            Some(doc) => Some(doc),
+            // An unreadable file is never overwritten.
+            None if core.store.exists(&path) => return Imported::Refused,
+            None => {
+                if let Some(signer) = keep::link_signer(core, board) {
+                    crate::comments_doc::CommentsDoc::new(board, Some(signer)).ok()
+                } else {
+                    let rev = access::record(core, board).map_or(0, |r| r.body.rev);
+                    crate::comments_doc::CommentsDoc::new_with_device(board, &mut core.device, rev).ok()
+                }
+            }
+        }
+    };
+    let (auth, sender) = verifier(core, board, Some(sender));
+    let ctx = op_sign::VerifyContext {
+        scope: op_sign::Scope::Comments, board_id: board, sender_key: sender.as_deref(), seal_vv: None, authorizer: &auth,
+    };
+    let doc = if open { core.comments.as_mut() } else { loaded.as_mut() };
+    // A refused update (forged signature, another author's text, no comment right) is dropped whole.
+    let Some(doc) = doc else { return Imported::Refused };
+    // An empty `CommentsDoc` holds only its local `meta.board` bootstrap commit (zero real comments):
+    // once remote comments arrive, that bootstrap commit must not look like an unsent local comment.
+    let pre_empty = if doc.is_empty() { Some(doc.version()) } else { None };
+    match doc.import_verified(bytes, &ctx) {
+        Ok(()) => {}
+        Err(error) if ref_editor::is_missing_history(&error) => return Imported::Held,
+        Err(_) => return Imported::Refused,
+    }
+    if open {
+        core.comments_dirty = true;
+        if crate::library::save_comments(core).is_err() { core.library.save_failed = true; }
+    } else if let Some(doc) = loaded {
+        if let Ok(snap) = doc.snapshot() {
+            let _ = core.store.write(&path, &snap);
+        }
+        if is_active {
+            core.comments = Some(doc);
+        }
+    }
+    // What came in is held by its sender (or the keeper).
+    if let Ok(meta) = loro::LoroDoc::decode_import_blob_meta(bytes, false) {
+        let mut imported = meta.partial_end_vv.encode();
+        if let Some(empty_ver) = pre_empty {
+            imported = keep::merged(&imported, &empty_ver);
+        }
+        note_comments_elsewhere(core, board, &imported);
+        if let Some(session) = core.sync.sessions.get_mut(board) {
+            session.comments_sent = keep::merged(&session.comments_sent, &imported);
+        }
+    }
+    Imported::Done
 }
 
 /// Order-independent equality for encoded Loro version vectors.
@@ -2333,7 +2948,7 @@ pub fn unsent_changes(core: &Core) -> bool {
         return false;
     };
     // The keeper having every edit counts as "a peer has my changes".
-    unsent_changes_for(core, id) && !keep::acked(core, id)
+    (unsent_changes_for(core, id) && !keep::acked(core, id)) || unsent_comments(core, id)
 }
 
 /// Content hashes of locally added blobs on the open shared board awaiting peer confirmation.
@@ -2378,6 +2993,7 @@ fn discard_unsent_for_viewer_inner(
     emit_join: bool,
     show_notice: bool,
 ) -> Vec<Effect> {
+    core.sync.held_docs.remove(board);
     let _ = core.store.remove(&format!("boards/{board}/doc.loro"));
     clear_synced_version(core, board);
     clear_remote_version(core, board);
@@ -2423,6 +3039,7 @@ fn discard_unsent_for_viewer_inner(
 /// Remove the local document, pending blobs, and version markers when a non-library device with
 /// unsent offline edits is removed from the board's access record.
 pub(crate) fn discard_removed_board(core: &mut Core, board: &str) {
+    clear_held_updates(core, board);
     let _ = core.store.remove(&format!("boards/{board}/doc.loro"));
     for hash in pending_uploads_for(core, board) {
         if let Some(path) = crate::library::blob_path(Some(board), &hash) {
@@ -2496,7 +3113,9 @@ fn import_kept(core: &mut Core, entry: keep::Accepted) -> Result<Vec<Effect>> {
     let was_visible = core.board.is_some();
     let mut docs = entry.earlier;
     docs.push(entry.doc);
-    let mut effects = import_updates(core, &board, &node, &docs, name, entry.persist)?;
+    let mut effects = import_updates(core, &board, &node, &docs, Some((name, entry.persist)))?;
+    // A live peer's update that came before this history goes in now.
+    effects.extend(retry_held_docs(core, &board));
     // A first-time link guest (spec 8.2): the kept copy opens the board; `pending` stays and the device keeps
     // dialling the inviter.
     if core.board_id.as_deref() == Some(board.as_str())
@@ -2516,8 +3135,45 @@ fn import_kept(core: &mut Core, entry: keep::Accepted) -> Result<Vec<Effect>> {
     Ok(effects)
 }
 
-fn apply_update(core: &mut Core, id: &str, node: &str, bytes: &[u8]) -> Result<Vec<Effect>> {
-    import_updates(core, id, node, std::slice::from_ref(&bytes.to_vec()), None, true)
+pub(crate) fn apply_update(core: &mut Core, id: &str, node: &str, bytes: &[u8]) -> Result<Vec<Effect>> {
+    match import_updates(core, id, node, std::slice::from_ref(&bytes.to_vec()), None) {
+        Ok(mut effects) => {
+            effects.extend(retry_held_docs(core, id));
+            Ok(effects)
+        }
+        // Not an error: the history it builds on is on its way (from its author, or forwarded by another peer).
+        Err(error) if ref_editor::is_missing_history(&error) => {
+            let mut overflow = false;
+            hold(&mut core.sync.held_docs, id, node, bytes, None, |_| overflow = true);
+            Ok(if overflow { request_peer_history(core, id, false) } else { Vec::new() })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Import the held board updates of `board` whose history has arrived, until none more goes in.
+pub(crate) fn retry_held_docs(core: &mut Core, board: &str) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    loop {
+        let Some(held) = core.sync.held_docs.remove(board) else { return effects };
+        let mut progress = false;
+        let mut left = VecDeque::new();
+        for update in held {
+            match import_updates(core, board, &update.sender, std::slice::from_ref(&update.bytes), None) {
+                Ok(fx) => {
+                    effects.extend(fx);
+                    progress = true;
+                }
+                Err(error) if ref_editor::is_missing_history(&error) => left.push_back(update),
+                // Refused for good (its author lost the right meanwhile, a bad signature): dropped like any refusal.
+                Err(_) => {}
+            }
+        }
+        if !left.is_empty() {
+            core.sync.held_docs.insert(board.into(), left);
+        }
+        if !progress { return effects; }
+    }
 }
 
 /// Move the synced and remote markers after a remote import: in the live session when there is one, and on disk
@@ -2569,12 +3225,15 @@ fn note_imported(core: &mut Core, id: &str, had_local: bool, pre_version: &[u8],
 /// `persist: false` leaves the open board unsaved: `library::tick` saves it (more keeper catch-up follows).
 /// Import remote updates (or snapshots), oldest first, with one view rebuild for all of them.
 fn import_updates(
-    core: &mut Core, id: &str, node: &str, docs: &[Vec<u8>], name: Option<String>, persist: bool,
+    core: &mut Core, id: &str, node: &str, docs: &[Vec<u8>], kept: Option<(Option<String>, bool)>,
 ) -> Result<Vec<Effect>> {
     let Some((first, rest)) = docs.split_first() else { return Ok(Vec::new()) };
     let active = core.board_id.as_deref() == Some(id);
     let someone = || tr("Someone").into_owned();
-    let author = access::person(core, id, node).or_else(|| name.clone()).unwrap_or_else(someone);
+    let persist = kept.as_ref().is_none_or(|(_, persist)| *persist);
+    let from_keeper = kept.is_some();
+    let kept_name = kept.and_then(|(name, _)| name);
+    let author = access::person(core, id, node).or_else(|| kept_name.clone()).unwrap_or_else(someone);
     let live = core.sync.sessions.contains_key(id);
     let mut effects = Vec::new();
     if active && core.board.is_some() {
@@ -2606,7 +3265,10 @@ fn import_updates(
                 flushed_local = true;
             }
         }
-        let change = core.board.as_mut().unwrap().import_batch(docs)?;
+        let (auth, sender) = verifier(core, id, Some(node));
+        let change = core.board.as_mut().unwrap().import_batch_verified(docs, |probe, before, after| {
+            verify_board(probe, before, after, id, sender.as_deref(), &auth)
+        })?;
         let version = core.board.as_ref().unwrap().version();
         let imported_remote = !same_version(&pre_version, &version);
         let was_writable = core.library.locked_by.is_none();
@@ -2637,7 +3299,7 @@ fn import_updates(
         if core.caps.library {
             let version_effects = crate::versions::note_remote(core, &author);
             if version_effects.iter().any(|e| matches!(e, Effect::Notice(_))) {
-                let name = access::person_name(core, id, node).or(name).unwrap_or_else(someone);
+                let name = access::person_name(core, id, node).or(kept_name).unwrap_or_else(someone);
                 crate::panels::toasts::set_version_alert(core, name, change.deleted.len().max(1));
             }
             effects.extend(version_effects);
@@ -2712,12 +3374,27 @@ fn import_updates(
             let mut board = Board::from_snapshot(&snapshot, core.seed)?;
             had_local = true;
             pre_version = board.version();
-            board.import_batch(docs)?;
+            let (auth, sender) = verifier(core, id, Some(node));
+            board.import_batch_verified(docs, |probe, before, after| {
+                verify_board(probe, before, after, id, sender.as_deref(), &auth)
+            })?;
             board
-        } else {
+        } else if from_keeper {
             let mut board = Board::from_snapshot(first, core.seed)?;
             if !rest.is_empty() {
                 board.import_batch(rest)?;
+            }
+            board
+        } else {
+            let (auth, sender) = verifier(core, id, Some(node));
+            let editor = ref_editor::Editor::from_snapshot_verified(first, |probe| {
+                verify_board(probe, &loro::VersionVector::new(), &probe.oplog_vv(), id, sender.as_deref(), &auth)
+            })?;
+            let mut board = Board::from_editor(editor, core.seed)?;
+            if !rest.is_empty() {
+                board.import_batch_verified(rest, |probe, before, after| {
+                    verify_board(probe, before, after, id, sender.as_deref(), &auth)
+                })?;
             }
             board
         };
@@ -2754,7 +3431,17 @@ fn import_updates(
         let should_auto_open = !active && core.access.auto_open.remove(id);
         if active {
             crate::library::claim_open_board(core, id);
+            let comments = core.comments.take();
+            let comments_dirty = core.comments_dirty;
+            let comments_load_failed = core.comments_load_failed;
             effects.extend(core.dispatch(crate::Event::Open(board), &Default::default()));
+            if comments.is_some() || comments_load_failed {
+                core.comments = comments;
+                core.comments_dirty = comments_dirty;
+                core.comments_load_failed = comments_load_failed;
+            } else if let Err(error) = crate::library::load_and_migrate_comments(core, id) {
+                effects.push(Effect::Error(error.to_string()));
+            }
             crate::library::mark_synced_snapshot(core, snap);
             if core.caps.library {
                 effects.extend(crate::versions::note_remote(core, &author));
@@ -4020,6 +4707,645 @@ pub(crate) mod tests {
     }
 
     /// K5: the keeper hooks (spec `docs/specs/2026-11-23-board-keeper.md`, plan section K5).
+    /// Spec §2.3–§2.4: the comments document, signed ops, and writer-removal endorsement across real peers.
+    mod share2 {
+        use super::*;
+        use crate::comments_doc::{CommentsDoc, BOARD_TARGET};
+        use crate::ui::{Panel, Value};
+
+        const B: &str = "board-1";
+
+        fn node(c: &Core) -> String { c.device.node_id() }
+
+        fn record_msg(owner: &Core) -> Vec<u8> {
+            serde_json::to_vec(&serde_json::json!({ "record": access::record(owner, B).unwrap() })).unwrap()
+        }
+
+        fn signing(c: &mut Core) {
+            let hook = op_sign::make_pre_commit_hook(op_sign::Scope::Board, B.into(), None);
+            c.board.as_mut().unwrap().set_commit_hook(hook);
+        }
+
+        /// The owner (seed 7, board open, comments document) and one admitted link guest per role, all peers up
+        /// with `CAP_SHARE2` both ways.
+        fn mesh(roles: &[Role]) -> (Core, Vec<Core>) {
+            let mut owner = core(7);
+            shared(&mut owner, "peer", Role::Viewer);
+            owner.board_id = Some(B.into());
+            owner.board = Some(board());
+            signing(&mut owner);
+            let sent = owner.board.as_ref().unwrap().version();
+            owner.sync.sessions.insert(B.into(), Session { sent, ..Session::default() });
+            owner.comments = Some(CommentsDoc::new_with_device(B, &mut owner.device, 1).unwrap());
+            let mut guests: Vec<Core> = Vec::new();
+            for (i, role) in roles.iter().enumerate() {
+                let (id, _) = access::ensure_role_link(&mut owner, B, *role).unwrap();
+                let secret = owner.access.link_secrets[B][&id].clone();
+                let g = core(20 + i as u8);
+                let join = serde_json::json!({ "linkJoin": { "link": id, "secret": secret, "name": format!("G{i}") } });
+                access::on_message(&mut owner, B, &node(&g), &serde_json::to_vec(&join).unwrap()).unwrap();
+                guests.push(g);
+            }
+            let snap = owner.board.as_ref().unwrap().snapshot().unwrap();
+            let csnap = owner.comments.as_ref().unwrap().snapshot().unwrap();
+            for (i, g) in guests.iter_mut().enumerate() {
+                admit(&owner, g, &snap, &csnap, 30 + i as u64);
+            }
+            for i in 0..guests.len() {
+                connect(&mut owner, &mut guests[i]);
+                for j in 0..i {
+                    let (a, b) = guests.split_at_mut(i);
+                    connect(&mut a[j], &mut b[0]);
+                }
+            }
+            (owner, guests)
+        }
+
+        fn admit(owner: &Core, g: &mut Core, snap: &[u8], csnap: &[u8], seed: u64) {
+            let owner_node = node(owner);
+            g.access.token = Some(access::tests::token(owner, &node(g)));
+            open_link(g, &make_link(B, Some(&owner_node)));
+            on_net(g, net::In::Access { board: B.into(), node: owner_node, bytes: record_msg(owner) });
+            g.board_id = Some(B.into());
+            g.board = Some(Board::from_snapshot(snap, seed).unwrap());
+            signing(g);
+            let sent = g.board.as_ref().unwrap().version();
+            g.sync.sessions.insert(B.into(), Session { sent, ..Session::default() });
+            g.comments = Some(CommentsDoc::from_snapshot(csnap, Some(B), None).unwrap());
+        }
+
+        fn connect(a: &mut Core, b: &mut Core) {
+            let (na, nb) = (node(a), node(b));
+            for (x, y) in [(nb, &mut *a), (na, &mut *b)] {
+                peer_up(y, &x);
+                on_net(y, net::In::PeerCaps { board: B.into(), node: x, share2: true });
+            }
+        }
+
+        fn comments_out(fx: &[Effect]) -> Vec<u8> {
+            fx.iter().find_map(|e| match e {
+                Effect::Net(net::Out::CommentsDoc { to: None, bytes, .. }) => Some(bytes.clone()),
+                _ => None,
+            }).unwrap_or_else(|| panic!("no comments broadcast: {fx:?}"))
+        }
+
+        fn ui(c: &mut Core, id: String, value: Value) -> Vec<Effect> {
+            c.dispatch(crate::Event::Ui(Panel::Comments, id, value), &Default::default())
+        }
+
+        fn thread(c: &Core) -> crate::comments_doc::Thread {
+            c.comments.as_ref().unwrap().effective_thread(BOARD_TARGET, "")
+        }
+
+        fn deliver(to: &mut Core, from: &Core, bytes: Vec<u8>) {
+            on_net(to, net::In::CommentsUpdate { board: B.into(), node: node(from), bytes });
+        }
+
+        #[test]
+        fn a_commenter_comments_and_shows_its_cursor_while_its_board_writes_are_dropped() {
+            let (mut o, mut gs) = mesh(&[Role::Commenter]);
+            let g = &mut gs[0];
+            // The owner posts; the commenter replies to it, resolves it, and posts its own comment.
+            let fx = ui(&mut o, "comments:text:@board".into(), Value::Text("Owner note".into()));
+            deliver(g, &o, comments_out(&fx));
+            let id = thread(g).entries[0].id.clone();
+            let key = format!("@board:{id}");
+            ui(g, format!("comments:reply-draft:{key}"), Value::Text("On it".into()));
+            let reply = ui(g, format!("comments:reply-post:{key}"), Value::Click);
+            let resolve = ui(g, format!("comments:resolve:{key}"), Value::Click);
+            let post = ui(g, "comments:text:@board".into(), Value::Text("Guest note".into()));
+            for fx in [reply, resolve, post] {
+                deliver(&mut o, g, comments_out(&fx));
+            }
+            let t = thread(&o);
+            assert_eq!(t.entries.len(), 2);
+            let owner_entry = t.entries.iter().find(|e| e.id == id).unwrap();
+            assert!(owner_entry.resolved && owner_entry.replies[0].text == "On it", "{t:?}");
+            assert!(t.entries.iter().any(|e| e.text == "Guest note"));
+            // Its cursor reaches the owner; a board change it sends does not.
+            let presence = net::Presence { cursor: Some([4.0, 5.0]), ..Default::default() };
+            on_net(&mut o, net::In::Presence { board: B.into(), node: node(g), presence });
+            assert_eq!(o.sync.sessions[B].presence[&node(g)].cursor, Some([4.0, 5.0]));
+            assert!(read_only(g) && can_comment(g));
+            let bytes = renamed(g, "By commenter");
+            on_net(&mut o, net::In::DocUpdate { board: B.into(), node: node(g), bytes });
+            assert_eq!(o.board.as_ref().unwrap().title(), "Shared");
+        }
+
+        /// A board change committed on `c`'s own board: only the new operations.
+        fn edit(c: &mut Core, title: &str) -> Vec<u8> {
+            let b = c.board.as_mut().unwrap();
+            let v = b.version();
+            b.commit(Command::Rename { title: title.into() }).unwrap();
+            b.updates_since(&v).unwrap()
+        }
+
+        fn no_error(fx: &[Effect]) { assert!(!fx.iter().any(|e| matches!(e, Effect::Error(_))), "{fx:?}"); }
+
+        #[test]
+        fn updates_that_overtake_their_history_on_a_mesh_of_three_are_held_until_it_comes() {
+            let (mut o, mut gs) = mesh(&[Role::Editor, Role::Editor]);
+            let (c, rest) = gs.split_first_mut().unwrap();
+            let b = &mut rest[0];
+            // C edits; B gets it and edits on top; B's edit reaches the owner before C's.
+            let from_c = edit(c, "By C");
+            no_error(&on_net(b, net::In::DocUpdate { board: B.into(), node: node(c), bytes: from_c.clone() }));
+            let from_b = edit(b, "By B");
+            no_error(&on_net(&mut o, net::In::DocUpdate { board: B.into(), node: node(b), bytes: from_b }));
+            assert_eq!(o.board.as_ref().unwrap().title(), "Shared");
+            assert_eq!(o.sync.held_docs[B].len(), 1);
+            no_error(&on_net(&mut o, net::In::DocUpdate { board: B.into(), node: node(c), bytes: from_c }));
+            assert_eq!(o.board.as_ref().unwrap().title(), "By B", "the owner converges with B");
+            assert!(!o.sync.held_docs.contains_key(B));
+            // The same for comments.
+            let from_c = comments_out(&ui(c, "comments:text:@board".into(), Value::Text("C note".into())));
+            deliver(b, c, from_c.clone());
+            let from_b = comments_out(&ui(b, "comments:text:@board".into(), Value::Text("B note".into())));
+            no_error(&on_net(&mut o, net::In::CommentsUpdate { board: B.into(), node: node(b), bytes: from_b }));
+            assert!(thread(&o).entries.is_empty());
+            deliver(&mut o, c, from_c);
+            assert_eq!(thread(&o).entries.len(), 2);
+            assert!(!o.sync.held_comments.contains_key(B));
+        }
+
+        #[test]
+        fn a_commenter_s_live_drag_frames_are_dropped_and_an_editor_s_are_kept() {
+            let (mut o, gs) = mesh(&[Role::Commenter, Role::Editor]);
+            let r1 = crate::library::item("r1", ref_editor::Kind::Rectangle, 100., 100.);
+            o.board.as_mut().unwrap().commit(Command::Put { items: vec![r1] }).unwrap();
+            let live = crate::live::encode(&crate::live::LivePresence {
+                preview: Some(crate::live::LivePreview::Move { ids: vec!["r1".into()], delta: [70., 0.], base_first: [100., 100.] }),
+                draft: None,
+                ink: None,
+            });
+            for g in &gs {
+                let presence = net::Presence { cursor: Some([1.0, 2.0]), live: live.clone(), ..Default::default() };
+                on_net(&mut o, net::In::Presence { board: B.into(), node: node(g), presence });
+            }
+            let session = &o.sync.sessions[B];
+            assert_eq!(session.presence[&node(&gs[0])].cursor, Some([1.0, 2.0]), "the commenter's cursor shows");
+            assert!(!session.peer_live.contains_key(&node(&gs[0])), "its drag is a board write: dropped");
+            assert!(session.peer_live.contains_key(&node(&gs[1])));
+        }
+
+        #[test]
+        fn comments_nobody_has_count_as_unsent_with_no_peer_online() {
+            let (o, mut gs) = mesh(&[Role::Commenter]);
+            let g = &mut gs[0];
+            let owner = node(&o);
+            on_net(g, net::In::PeerDown { board: B.into(), node: owner.clone() });
+            on_net(g, net::In::PeerCaps { board: B.into(), node: owner.clone(), share2: true });
+            assert!(!g.unsent_changes());
+            let fx = ui(g, "comments:text:@board".into(), Value::Text("Offline note".into()));
+            assert!(!fx.iter().any(|e| matches!(e, Effect::Net(net::Out::CommentsDoc { .. }))));
+            assert!(g.unsent_changes(), "the page warns before closing");
+            // The advertised peer confirms the board, so the comment can now go out.
+            peer_up(g, &owner);
+            comments_out(&comments_changed(g));
+            assert!(!g.unsent_changes());
+            g.sync.sessions.get_mut(B).unwrap().comments_sent.clear();
+            assert!(!g.unsent_changes(), "what a peer was sent is remembered on disk");
+        }
+
+        #[test]
+        fn losing_the_board_then_the_comment_right_discards_the_unsent_writes_on_the_device() {
+            let (mut o, mut gs) = mesh(&[Role::Editor]);
+            let ed = &mut gs[0];
+            let ed_node = node(ed);
+            access::clear_peer_share2(ed, B, &node(&o));
+            ui(ed, "comments:text:@board".into(), Value::Text("Offline note".into()));
+            edit(ed, "Offline edit");
+            let mut demote = |o: &mut Core, ed: &mut Core, role| {
+                access::set_guest_role(o, B, &ed_node, role).unwrap();
+                on_net(ed, net::In::Access { board: B.into(), node: node(o), bytes: record_msg(o) })
+            };
+            // Editor -> Commenter: the board edit goes, the comment stays (still allowed).
+            let fx = demote(&mut o, ed, Role::Commenter);
+            assert!(ed.board.is_none(), "{fx:?}");
+            assert_eq!(thread(ed).entries.len(), 1);
+            // Commenter -> Viewer: the unsent comment goes too, and the comments are fetched again.
+            let fx = demote(&mut o, ed, Role::Viewer);
+            assert!(thread(ed).entries.is_empty());
+            assert!(!ed.store.exists(&format!("boards/{B}/comments.loro")) || !unsent_comments_any(ed, B));
+            assert!(fx.iter().any(|e| matches!(e, Effect::Notice(_))), "{fx:?}");
+            assert!(fx.iter().any(|e| matches!(e, Effect::Net(net::Out::CommentsJoin { version, .. }) if version.is_empty())));
+        }
+
+        #[test]
+        fn a_password_link_says_p_1_and_asks_the_password_before_any_join_request() {
+            let (mut o, _) = mesh(&[]);
+            let (link, _) = access::ensure_role_link(&mut o, B, Role::Commenter).unwrap();
+            access::set_link_password(&mut o, B, &link, Some("hunter2")).unwrap();
+            let url = access::guest_link_url(&mut o, B, &link).unwrap();
+            assert!(url.contains("&p=1") && !url.contains("hunter2"), "{url}");
+            assert!(parse_board_link(&url).unwrap().password_hint);
+            let mut g = core(30);
+            g.access.token = Some(access::tests::token(&o, &node(&g)));
+            open_link(&mut g, &url);
+            assert_eq!(g.access.password_required.get(B), Some(&link), "the prompt shows at once");
+            assert!(access::peer_seen(&mut g, B, &node(&o)).is_empty(), "no join request with the bare URL secret");
+            // The typed password admits over P2P.
+            let fx = access::submit_link_password(&mut g, B, "hunter2");
+            let ask = fx.iter().find_map(|e| match e {
+                Effect::Net(net::Out::Access { bytes, .. }) => Some(bytes.clone()),
+                _ => None,
+            }).expect("join request");
+            let reply = access::on_message(&mut o, B, &node(&g), &ask).unwrap();
+            assert!(access::role_of(&access::record(&o, B).unwrap(), &node(&g)) == Some(Role::Commenter), "{reply:?}");
+        }
+
+        #[test]
+        fn a_signed_out_web_guest_opening_a_link_gets_the_share_panel_to_sign_in() {
+            let (o, _) = mesh(&[]);
+            // A member's link: the board and the owner's ticket, no guest grant.
+            let url = make_link(B, Some(&node(&o)));
+            assert!(url.contains("#t="), "{url}");
+            let mut g = core(31);
+            g.caps = crate::caps::Capabilities::web_editor();
+            g.access.token = None;
+            let fx = open_link(&mut g, &url);
+            assert_eq!((g.dialog, g.access.share_board.as_deref()), (Some(Panel::Share), Some(B)), "{fx:?}");
+            assert_eq!(g.access.resume_link.as_deref(), Some(url.as_str()));
+            assert!(!fx.iter().any(|e| matches!(e, Effect::Net(_))), "no sign-in popup without a user gesture");
+        }
+
+        #[test]
+        fn a_writer_losing_access_endorses_board_and_comments_once_not_on_every_later_change() {
+            let (mut o, gs) = mesh(&[Role::Editor, Role::Viewer]);
+            ui(&mut o, "comments:text:@board".into(), Value::Text("Note".into()));
+            let versions = |o: &Core| (o.board.as_ref().unwrap().version(), o.comments.as_ref().unwrap().version());
+            let before = versions(&o);
+            let now = o.device.now_ms();
+            access::set_guest_expiry(&mut o, B, &node(&gs[0]), Some(now - 1)).unwrap();
+            let after = versions(&o);
+            assert!(after.0 != before.0 && after.1 != before.1, "both documents get an endorsing commit");
+            // The editor had already expired: removing the viewer loses no writer.
+            access::remove_guest(&mut o, B, &node(&gs[1])).unwrap();
+            assert!(versions(&o) == after, "no new endorsement");
+        }
+
+        #[test]
+        fn a_removed_device_is_no_writer_while_the_keep_record_still_lists_it() {
+            let (mut o, gs) = mesh(&[Role::Editor]);
+            let key = keep::node_key(&node(&gs[0])).unwrap();
+            access::remove_guest(&mut o, B, &node(&gs[0])).unwrap();
+            let mut auth = BoardAuthorizer::new(&o, B);
+            auth.keep.push((key, true, true)); // the reseal is not acknowledged yet
+            assert!(!auth.known_can_write(&key, op_sign::Scope::Board));
+            assert!(!auth.known_can_write(&key, op_sign::Scope::Comments));
+            let link = [9u8; 32];
+            auth.keep.push((link, true, false));
+            assert!(auth.known_can_write(&link, op_sign::Scope::Board), "a link key still writes through the keep record");
+        }
+
+        /// A test signer that claims a real key but signs with garbage.
+        struct Forger(String);
+        impl op_sign::OpSigner for Forger {
+            fn author_key(&self) -> String { self.0.clone() }
+            fn access_rev(&self) -> u64 { 1 }
+            fn sign(&self, _: &[u8]) -> String { "00".repeat(64) }
+        }
+
+        #[test]
+        fn forged_signed_ops_and_cross_author_comment_edits_are_refused_while_unsigned_relays_pass() {
+            let (mut o, mut gs) = mesh(&[Role::Editor, Role::Commenter]);
+            let (ed, rest) = gs.split_first_mut().unwrap();
+            let cm = &mut rest[0];
+            // An unsigned board change (an old build) relayed by an editor imports.
+            let bytes = renamed(ed, "Unsigned relay");
+            on_net(&mut o, net::In::DocUpdate { board: B.into(), node: node(ed), bytes });
+            assert_eq!(o.board.as_ref().unwrap().title(), "Unsigned relay");
+            // A change whose `miref-op:v1:` signature does not verify is refused, even from an editor.
+            let mut forged = Board::from_snapshot(&o.board.as_ref().unwrap().snapshot().unwrap(), 41).unwrap();
+            let forger: std::sync::Arc<dyn op_sign::OpSigner> = std::sync::Arc::new(Forger(op_sign::encode_hex(&keep::node_key(&node(ed)).unwrap())));
+            forged.set_commit_hook(op_sign::make_pre_commit_hook(op_sign::Scope::Board, B.into(), Some(forger)));
+            let v = forged.version();
+            forged.commit(Command::Rename { title: "Forged".into() }).unwrap();
+            let bytes = forged.updates_since(&v).unwrap();
+            on_net(&mut o, net::In::DocUpdate { board: B.into(), node: node(ed), bytes });
+            assert_eq!(o.board.as_ref().unwrap().title(), "Unsigned relay");
+            // The commenter rewrites the owner's comment text: refused whole.
+            let fx = ui(&mut o, "comments:text:@board".into(), Value::Text("Owner note".into()));
+            deliver(cm, &o, comments_out(&fx));
+            let mut entry = cm.comments.as_ref().unwrap().thread_raw(BOARD_TARGET).unwrap().entries.into_values().next().unwrap();
+            entry.text = "Rewritten".into();
+            let before = cm.comments.as_ref().unwrap().version();
+            let rev = cm.open_access_rev();
+            let c = cm.comments.as_mut().unwrap();
+            op_sign::with_device_signing(&mut cm.device, rev, || c.put_entry(BOARD_TARGET, &entry)).unwrap();
+            let bytes = cm.comments.as_ref().unwrap().updates_since(&before).unwrap();
+            deliver(&mut o, cm, bytes);
+            assert_eq!(thread(&o).entries[0].text, "Owner note");
+        }
+
+        #[test]
+        fn a_writer_edit_survives_its_removal_and_reaches_a_new_joiner_without_the_log() {
+            let (mut o, mut gs) = mesh(&[Role::Editor]);
+            let ed = &mut gs[0];
+            // The editor's signed edit reaches the owner, then the owner removes it at once (rev + 1).
+            let v = ed.board.as_ref().unwrap().version();
+            let rev = ed.open_access_rev();
+            let b = ed.board.as_mut().unwrap();
+            op_sign::with_device_signing(&mut ed.device, rev, || b.commit(Command::Rename { title: "By editor".into() })).unwrap();
+            let bytes = ed.board.as_ref().unwrap().updates_since(&v).unwrap();
+            on_net(&mut o, net::In::DocUpdate { board: B.into(), node: node(ed), bytes });
+            assert_eq!(o.board.as_ref().unwrap().title(), "By editor");
+            let fx = access::remove_guest(&mut o, B, &node(ed)).unwrap();
+            assert!(fx.iter().any(|e| matches!(e, Effect::Net(net::Out::Doc { to: None, .. }))), "endorsement goes out: {fx:?}");
+            // A viewer joins afterwards: it only ever sees the newest record, and takes the owner's whole board.
+            let (id, _) = access::ensure_role_link(&mut o, B, Role::Viewer).unwrap();
+            let secret = o.access.link_secrets[B][&id].clone();
+            let mut joiner = core(40);
+            let join = serde_json::json!({ "linkJoin": { "link": id, "secret": secret, "name": "Late" } });
+            access::on_message(&mut o, B, &node(&joiner), &serde_json::to_vec(&join).unwrap()).unwrap();
+            admit(&o, &mut joiner, &board().snapshot().unwrap(), &o.comments.as_ref().unwrap().snapshot().unwrap(), 50);
+            assert_eq!(access::history(&joiner, B).len(), 1);
+            peer_up(&mut joiner, &node(&o));
+            let all = o.board.as_ref().unwrap().updates_since(&joiner.board.as_ref().unwrap().version()).unwrap();
+            on_net(&mut joiner, net::In::DocUpdate { board: B.into(), node: node(&o), bytes: all });
+            assert_eq!(joiner.board.as_ref().unwrap().title(), "By editor");
+            // The removed editor's later edit, still claiming its old revision, is refused even relayed by a writer.
+            let v = ed.board.as_ref().unwrap().version();
+            let b = ed.board.as_mut().unwrap();
+            op_sign::with_device_signing(&mut ed.device, rev, || b.commit(Command::Rename { title: "After removal".into() })).unwrap();
+            let bytes = ed.board.as_ref().unwrap().updates_since(&v).unwrap();
+            on_net(&mut joiner, net::In::DocUpdate { board: B.into(), node: node(&o), bytes });
+            assert_eq!(joiner.board.as_ref().unwrap().title(), "By editor");
+        }
+
+        #[test]
+        fn held_queues_cap_bytes_and_count_request_history_and_clear_on_teardown() {
+            let (mut o, mut gs) = mesh(&[Role::Editor, Role::Editor]);
+            let (c, rest) = gs.split_first_mut().unwrap();
+            let b = &mut rest[0];
+            // Create a chain of 4 dependent edits on B built on C's edit so none applies on O until C arrives.
+            let from_c = edit(c, "By C");
+            no_error(&on_net(b, net::In::DocUpdate { board: B.into(), node: node(c), bytes: from_c }));
+            let u1 = edit(b, "B1");
+            let u2 = edit(b, "B2");
+            let u3 = edit(b, "B3");
+            let cap_two = u1.len() + u2.len();
+            with_held_caps(256, cap_two, || {
+                // Deduplication: same update twice stays count 1, no overflow.
+                let fx = on_net(&mut o, net::In::DocUpdate { board: B.into(), node: node(b), bytes: u1.clone() });
+                assert!(fx.is_empty(), "{fx:?}");
+                let fx = on_net(&mut o, net::In::DocUpdate { board: B.into(), node: node(b), bytes: u1.clone() });
+                assert!(fx.is_empty(), "{fx:?}");
+                assert_eq!(o.sync.held_docs[B].len(), 1);
+                let fx = on_net(&mut o, net::In::DocUpdate { board: B.into(), node: node(b), bytes: u2.clone() });
+                assert!(fx.is_empty(), "{fx:?}");
+                assert_eq!(o.sync.held_docs[B].len(), 2);
+                // Third exceeds byte cap: drops oldest and requests full board history (Join with empty version).
+                let fx = on_net(&mut o, net::In::DocUpdate { board: B.into(), node: node(b), bytes: u3.clone() });
+                assert!(fx.iter().any(|e| matches!(e, Effect::Net(net::Out::Join { version, .. }) if version.is_empty())), "{fx:?}");
+                assert!(o.sync.held_docs[B].iter().map(|h| h.bytes.len()).sum::<usize>() <= cap_two);
+                assert!(!o.sync.held_docs[B].iter().any(|h| h.bytes == u1), "oldest evicted");
+            });
+
+            // Same byte cap + CommentsJoin retry for held_comments.
+            let cc = comments_out(&ui(c, "comments:text:@board".into(), Value::Text("C note".into())));
+            deliver(b, c, cc);
+            let cu1 = comments_out(&ui(b, "comments:text:@board".into(), Value::Text("B c1".into())));
+            let cu2 = comments_out(&ui(b, "comments:text:@board".into(), Value::Text("B c2".into())));
+            let c_cap = cu1.len();
+            with_held_caps(256, c_cap, || {
+                let fx = on_net(&mut o, net::In::CommentsUpdate { board: B.into(), node: node(b), bytes: cu1.clone() });
+                assert!(!fx.iter().any(|e| matches!(e, Effect::Net(net::Out::CommentsJoin { .. }))), "{fx:?}");
+                let fx = on_net(&mut o, net::In::CommentsUpdate { board: B.into(), node: node(b), bytes: cu2.clone() });
+                assert!(fx.iter().any(|e| matches!(e, Effect::Net(net::Out::CommentsJoin { version, .. }) if version.is_empty())), "{fx:?}");
+                assert_eq!(o.sync.held_comments[B].len(), 1);
+            });
+
+            // Teardown: viewer discard clears held_docs (keeps held_comments); leave and library::delete clear all.
+            let snap = o.board.as_ref().unwrap().snapshot().unwrap();
+            discard_unsent_for_viewer(&mut o, B, false);
+            assert!(!o.sync.held_docs.contains_key(B));
+            assert!(o.sync.held_comments.contains_key(B));
+            o.sync.held_docs.entry(B.into()).or_default().push_back(HeldUpdate { sender: node(b), bytes: u3.clone(), seq: None });
+            o.sync.held_kept_comments.entry(B.into()).or_default().push_back(HeldUpdate { sender: node(b), bytes: cu2.clone(), seq: Some(9) });
+            leave(&mut o, B);
+            assert!(!o.sync.held_docs.contains_key(B) && !o.sync.held_comments.contains_key(B) && !o.sync.held_kept_comments.contains_key(B));
+
+            crate::library::persist_snapshot(&mut o, B, "Shared", &snap).unwrap();
+            o.sync.held_docs.entry(B.into()).or_default().push_back(HeldUpdate { sender: node(b), bytes: u3, seq: None });
+            o.sync.held_comments.entry(B.into()).or_default().push_back(HeldUpdate { sender: node(b), bytes: cu2.clone(), seq: None });
+            o.sync.held_kept_comments.entry(B.into()).or_default().push_back(HeldUpdate { sender: node(b), bytes: cu2, seq: Some(10) });
+            let del_fx = crate::library::delete(&mut o, B);
+            no_error(&del_fx);
+            assert!(!o.sync.held_docs.contains_key(B) && !o.sync.held_comments.contains_key(B) && !o.sync.held_kept_comments.contains_key(B));
+        }
+
+        #[test]
+        fn incremental_doc_update_before_doc_loro_exists_is_held_and_applied_after_snapshot() {
+            let (mut o, mut gs) = mesh(&[Role::Editor, Role::Editor]);
+            let (a, rest) = gs.split_first_mut().unwrap();
+            let b = &mut rest[0];
+            // Demote A to Viewer so A drops doc.loro and waits for a fresh snapshot.
+            let a_node = node(a);
+            access::set_guest_role(&mut o, B, &a_node, Role::Viewer).unwrap();
+            no_error(&on_net(a, net::In::Access { board: B.into(), node: node(&o), bytes: record_msg(&o) }));
+            assert!(a.board.is_none() && !a.store.exists(&format!("boards/{B}/doc.loro")));
+
+            // B makes a live signed edit on top of the base snapshot; B's delta reaches A before O's full snapshot.
+            let base_snap = o.board.as_ref().unwrap().snapshot().unwrap();
+            let rev = b.open_access_rev();
+            let v0 = b.board.as_ref().unwrap().version();
+            let b_doc = b.board.as_mut().unwrap();
+            op_sign::with_device_signing(&mut b.device, rev, || b_doc.commit(Command::Rename { title: "Live from B".into() })).unwrap();
+            let u1 = b.board.as_ref().unwrap().updates_since(&v0).unwrap();
+
+            let fx = on_net(a, net::In::DocUpdate { board: B.into(), node: node(b), bytes: u1 });
+            no_error(&fx);
+            assert!(a.board.is_none(), "board still waits for base snapshot");
+            assert_eq!(a.sync.held_docs[B].len(), 1, "incremental update held instead of dropped");
+
+            // A forged initial snapshot fails verify_board instead of opening.
+            let mut forged = Board::from_snapshot(&base_snap, 99).unwrap();
+            let forger: std::sync::Arc<dyn op_sign::OpSigner> = std::sync::Arc::new(Forger(op_sign::encode_hex(&keep::node_key(&node(b)).unwrap())));
+            forged.set_commit_hook(op_sign::make_pre_commit_hook(op_sign::Scope::Board, B.into(), Some(forger)));
+            forged.commit(Command::Rename { title: "Forged".into() }).unwrap();
+            let bad = on_net(a, net::In::DocUpdate { board: B.into(), node: node(b), bytes: forged.snapshot().unwrap() });
+            assert!(bad.iter().any(|e| matches!(e, Effect::Error(_))), "forged initial snapshot must fail verify_board: {bad:?}");
+            assert!(a.board.is_none());
+
+            // Now O's full snapshot arrives: A opens the board and replays B's held delta immediately.
+            let fx = on_net(a, net::In::DocUpdate { board: B.into(), node: node(&o), bytes: base_snap });
+            no_error(&fx);
+            assert_eq!(a.board.as_ref().unwrap().title(), "Live from B");
+            assert!(!a.sync.held_docs.contains_key(B));
+        }
+
+        #[test]
+        fn background_comments_update_preserves_unsent_and_comments_hello_verifies_peer_version() {
+            let (mut o, mut gs) = mesh(&[Role::Commenter, Role::Viewer]);
+            let (c, rest) = gs.split_first_mut().unwrap();
+            let v = &mut rest[0];
+            // Commenter C writes an offline comment while no share2 peer is online.
+            access::clear_peer_share2(c, B, &node(&o));
+            access::clear_peer_share2(c, B, &node(v));
+            ui(c, "comments:text:@board".into(), Value::Text("Offline on B".into()));
+            assert!(unsent_comments_any(c, B));
+
+            // Viewer sends CommentsHello with an inflated counter for C's peer_id: must not silence unsent_comments.
+            let local_vv = loro::VersionVector::decode(&c.comments.as_ref().unwrap().version()).unwrap();
+            let mut inflated = loro::VersionVector::new();
+            for (&pid, &ctr) in local_vv.iter() {
+                inflated.insert(pid, ctr + 1000);
+            }
+            on_net(c, net::In::CommentsHello { board: B.into(), node: node(v), version: inflated.encode() });
+            assert!(unsent_comments_any(c, B), "viewer inflated CommentsHello must not mark unsent comments synced");
+            // Even an authorized Commenter/Owner sending an inflated counter must not clamp and confirm local unsent ops.
+            on_net(c, net::In::CommentsHello { board: B.into(), node: node(&o), version: inflated.encode() });
+            assert!(unsent_comments_any(c, B), "inflated CommentsHello from owner must not confirm unsent ops");
+            // Viewer sending the exact local version also must not confirm (a Viewer cannot relay CommentsDoc).
+            on_net(c, net::In::CommentsHello { board: B.into(), node: node(v), version: local_vv.encode() });
+            assert!(unsent_comments_any(c, B), "viewer CommentsHello must never confirm comments");
+
+            // Switch C to another board while B's session stays open; owner's CommentsUpdate arrives on background B.
+            c.board_id = Some("other-board".into());
+            let from_o = comments_out(&ui(&mut o, "comments:text:@board".into(), Value::Text("Owner note".into())));
+            on_net(c, net::In::CommentsUpdate { board: B.into(), node: node(&o), bytes: from_o });
+            assert!(unsent_comments_any(c, B), "background CommentsUpdate must not mark C's unsent comment as sent");
+
+            // Switch back to B: unsent_changes is still true and comments_changed broadcasts C's offline comment.
+            c.board_id = Some(B.into());
+            c.comments = stored_comments(c, B);
+            assert!(c.unsent_changes());
+            access::set_peer_share2(c, B, &node(&o), true);
+            let out = comments_out(&comments_changed(c));
+            deliver(&mut o, c, out);
+            assert!(thread(&o).entries.iter().any(|e| e.text == "Offline on B"));
+            assert!(!c.unsent_changes());
+        }
+
+        #[test]
+        fn password_kept_link_defers_keep_open_until_password_is_submitted() {
+            let (mut o, _) = mesh(&[]);
+            o.dispatch(crate::Event::Set("syncConnection".into(), crate::settings::Value::Text("internet".into())), &Default::default());
+            let keeper_addr = format!("{}@https://relay.test", core(90).device.node_id());
+            keep::set_keeper(&mut o, Some(keeper_addr.clone()));
+            let hello = ref_keep::wire::encode(&ref_keep::wire::FromKeeper::Hello {
+                v: 1, caps: vec![ref_keep::cap_keep_comments()], limits: ref_keep::wire::Limits::default(),
+            }).unwrap();
+            on_net(&mut o, net::In::KeeperFrame { board: B.into(), bytes: hello.clone() });
+            keep::turn_on(&mut o, B).unwrap();
+            let (link, _) = access::ensure_role_link(&mut o, B, Role::Commenter).unwrap();
+            access::set_link_password(&mut o, B, &link, Some("hunter2")).unwrap();
+            let url = access::guest_link_url(&mut o, B, &link).unwrap();
+            assert!(url.contains("&p=1") && url.contains("&k="), "{url}");
+
+            let mut g = core(32);
+            g.dispatch(crate::Event::Set("syncConnection".into(), crate::settings::Value::Text("internet".into())), &Default::default());
+            keep::set_keeper(&mut g, Some(keeper_addr));
+            on_net(&mut g, net::In::KeeperFrame { board: B.into(), bytes: hello });
+            let fx = open_link(&mut g, &url);
+            assert!(!fx.iter().any(|e| matches!(e, Effect::Net(net::Out::KeepOpen { .. }))), "must not open keeper before password: {fx:?}");
+            // Even after KEEP_PROBE_WAIT_MS, tick must not send KeepOpen before password entry.
+            let fx_tick = tick(&mut g);
+            assert!(!fx_tick.iter().any(|e| matches!(e, Effect::Net(net::Out::KeepOpen { .. }))), "{fx_tick:?}");
+
+            // Submitting the password opens the board at the keeper with a proof under the derived link key.
+            let fx = access::submit_link_password(&mut g, B, "hunter2");
+            assert!(
+                fx.iter().any(|e| matches!(e, Effect::Net(net::Out::KeepOpen { proof: Some(_), .. }))),
+                "submit_link_password must open keeper with password-derived proof: {fx:?}"
+            );
+        }
+
+        #[test]
+        fn joiner_without_history_ignores_lagging_keep_node_entry_for_removed_device() {
+            let (mut o, gs) = mesh(&[Role::Editor]);
+            let removed = &gs[0];
+            let (link_id, _) = access::ensure_role_link(&mut o, B, Role::Editor).unwrap();
+            let link_secret = o.access.link_secrets[B][&link_id].clone();
+            let link_key = ref_keep::keys::link_key(B, &link_id, &link_secret).verifying_key().to_bytes();
+
+            // Trust a keep record that lists both `removed` in acl.nodes and the active link in acl.links.
+            let keeper_node = keep::node_key(&core(91).device.node_id()).unwrap();
+            let founder = keep::node_key(&node(&o)).unwrap();
+            let removed_pk = keep::node_key(&node(removed)).unwrap();
+            let salt = ref_keep::keys::keep_salt(B);
+            let kid = ref_keep::keys::keep_id(&salt, &founder);
+            let bck = [7u8; 32];
+            let mut joiner = core(42);
+            let joiner_pk = keep::node_key(&node(&joiner)).unwrap();
+            let acl = ref_keep::record::Acl {
+                nodes: vec![
+                    ref_keep::record::NodeEntry {
+                        key: founder, write: true, comment: true, expires_ms: None,
+                        wrap: ref_keep::keys::seal(&founder, &kid, 1, &bck).unwrap(),
+                    },
+                    ref_keep::record::NodeEntry {
+                        key: removed_pk, write: true, comment: true, expires_ms: None,
+                        wrap: ref_keep::keys::seal(&removed_pk, &kid, 1, &bck).unwrap(),
+                    },
+                    ref_keep::record::NodeEntry {
+                        key: joiner_pk, write: false, comment: false, expires_ms: None,
+                        wrap: ref_keep::keys::seal(&joiner_pk, &kid, 1, &bck).unwrap(),
+                    },
+                ],
+                links: vec![ref_keep::record::LinkEntry {
+                    key: link_key, id_hash: ref_keep::keys::link_id_hash(&salt, &link_id),
+                    write: true, comment: true, expires_ms: None,
+                    wrap: ref_keep::keys::seal(&link_key, &kid, 1, &bck).unwrap(),
+                }],
+                prev_keys: Vec::new(),
+                seal_vv: Vec::new(),
+            };
+            let head = ref_keep::record::Head {
+                v: 1, keep_id: kid, salt, founder, rev: 1, access_rev: 1, epoch: 1, signer: founder,
+                signers: vec![founder], owners: vec![founder],
+                keeper: ref_keep::record::KeeperAddr { node: keeper_node, relay: "https://relay.test".into() },
+                acl_hash: [0; 32], off: false, moved: None,
+            };
+            let signed_keep = ref_keep::record::sign_with(&head, &acl, |b| {
+                ref_keep::decode_hex_exact::<64>(&o.device.sign(b)).map_err(|e| anyhow::anyhow!("{e}"))
+            }).unwrap();
+
+            // Owner removes `removed` and admits `joiner` as a Viewer afterwards: `joiner` receives ONLY
+            // the post-removal access record (no prior history) plus the lagging keep record that still lists `removed`.
+            access::remove_guest(&mut o, B, &node(removed)).unwrap();
+            let (vlink, _) = access::ensure_role_link(&mut o, B, Role::Viewer).unwrap();
+            let vsecret = o.access.link_secrets[B][&vlink].clone();
+            let join_msg = serde_json::json!({ "linkJoin": { "link": vlink, "secret": vsecret, "name": "Joiner" } });
+            access::on_message(&mut o, B, &node(&joiner), &serde_json::to_vec(&join_msg).unwrap()).unwrap();
+            admit(&o, &mut joiner, &o.board.as_ref().unwrap().snapshot().unwrap(), &o.comments.as_ref().unwrap().snapshot().unwrap(), 42);
+            assert_eq!(access::history(&joiner, B).len(), 1, "joiner has only the current post-removal record");
+            keep::on_net(&mut joiner, net::In::KeepRecord {
+                board: B.into(), node: node(&o), bytes: ref_keep::wire::encode(&signed_keep).unwrap(),
+            });
+            assert!(keep::is_kept(&joiner, B), "joiner trusts the lagging keep record");
+
+            let auth = BoardAuthorizer::new(&joiner, B);
+            let removed_hex = op_sign::encode_hex(&removed_pk);
+            let link_hex = op_sign::encode_hex(&link_key);
+            assert!(!op_sign::Authorizer::can_write(&auth, &removed_hex, op_sign::Scope::Board), "lagging keep acl.nodes must not authorize removed device");
+            assert!(!op_sign::Authorizer::can_write(&auth, &removed_hex, op_sign::Scope::Comments));
+            assert!(op_sign::Authorizer::can_write(&auth, &link_hex, op_sign::Scope::Board), "acl.links still authorizes link key");
+        }
+
+        #[test]
+        fn only_access_record_signer_appends_endorsing_commit_on_writer_removal() {
+            let (mut o, mut gs) = mesh(&[Role::Editor, Role::Editor]);
+            let (e1, rest) = gs.split_first_mut().unwrap();
+            let e2 = &mut rest[0];
+            let fx = ui(&mut o, "comments:text:@board".into(), Value::Text("Shared note".into()));
+            deliver(e1, &o, comments_out(&fx));
+            let versions = |c: &Core| (c.board.as_ref().unwrap().version(), c.comments.as_ref().unwrap().version());
+            let o_before = versions(&o);
+            let e1_before = versions(e1);
+
+            // Owner (record signer) removes E2 -> Owner appends endorsing commits on both docs.
+            access::remove_guest(&mut o, B, &node(e2)).unwrap();
+            let o_after = versions(&o);
+            assert!(o_after.0 != o_before.0 && o_after.1 != o_before.1, "record signer endorses both docs");
+
+            // Active Editor E1 receives the removal record -> non-signer E1 appends NO duplicate endorsing commits.
+            no_error(&on_net(e1, net::In::Access { board: B.into(), node: node(&o), bytes: record_msg(&o) }));
+            assert_eq!(versions(e1), e1_before, "non-signer active writer must not append redundant endorsing commits");
+        }
+    }
+
     mod keeper {
         use super::*;
         use crate::access::Pending;
@@ -4178,7 +5504,7 @@ pub(crate) mod tests {
             let plain = parse_board_link("https://miref.e18.us/b/board-1#t=abc&l=l1&s=s1").unwrap();
             assert_eq!((plain.keep, plain.grant), (None, Some(("l1".into(), "s1".into()))));
             let old = parse_board_link("miref://board/board-1?peer=abc").unwrap();
-            assert_eq!(old, BoardLink { board: B.into(), peer: Some("abc".into()), grant: None, keep: None, keeper: None });
+            assert_eq!(old, BoardLink { board: B.into(), peer: Some("abc".into()), grant: None, keep: None, keeper: None, password_hint: false });
         }
 
         // 2
@@ -4230,6 +5556,138 @@ pub(crate) mod tests {
             t.load();
             assert!(t.g.core.board_visible());
             assert!(read_only(&t.g.core));
+        }
+
+        // 3b: a first-time Commenter link guest on a kept board reports unsent comments until the keeper acks them,
+        // and both link-key and returning-Google guest entries/replies verify on a second core.
+        #[test]
+        fn a_first_time_comment_link_guest_reports_unsent_comments_until_keeper_acks() {
+            let mut t = link_guest(access::Role::Commenter);
+            let keep = head(&t.rec).keep_id;
+            let hello = FromKeeper::Hello {
+                v: 1,
+                caps: vec![ref_keep::cap_keep_comments()],
+                limits: wire::Limits::default(),
+            };
+            t.o.frame(hello.clone());
+            t.g.frame(hello);
+            t.load();
+            assert!(t.g.core.access.pending.contains_key(B));
+            assert!(access::record(&t.g.core, B).is_none());
+            assert!(read_only(&t.g.core) && can_comment(&t.g.core));
+            assert!(!unsent_changes(&t.g.core));
+
+            // 1. Un-admitted first-time link guest posts an entry and a reply under its link key.
+            let fx = t.g.core.dispatch(
+                Event::Ui(
+                    crate::ui::Panel::Comments,
+                    "comments:text:@board".into(),
+                    crate::ui::Value::Text("Guest comment before admission".into()),
+                ),
+                &Default::default(),
+            );
+            let mut sent = appends(&fx);
+            assert_eq!(sent.len(), 1, "guest comment is appended to keeper: {fx:?}");
+            assert!(unsent_changes(&t.g.core), "unacked guest comment counts as unsent before signed access arrives");
+            assert!(status_note(&t.g.core).is_some());
+
+            let (tag, entry_frame) = sent.remove(0);
+            t.g.frame(FromKeeper::Ack { tag, seq: 2, state: kstate(2) });
+            assert!(!unsent_changes(&t.g.core), "keeper ack clears unsent_comments for the link guest");
+            assert!(status_note(&t.g.core).is_none());
+
+            let entry_id = crate::panels::comments::effective_thread(&t.g.core, "@board")
+                .expect("guest entry").entries[0].id.clone();
+            t.g.core.dispatch(
+                Event::Ui(
+                    crate::ui::Panel::Comments,
+                    format!("comments:reply-draft:@board:{entry_id}"),
+                    crate::ui::Value::Text("Link guest reply".into()),
+                ),
+                &Default::default(),
+            );
+            let reply_fx = t.g.core.dispatch(
+                Event::Ui(
+                    crate::ui::Panel::Comments,
+                    format!("comments:reply-post:@board:{entry_id}"),
+                    crate::ui::Value::Click,
+                ),
+                &Default::default(),
+            );
+            let (rtag, reply_frame) = appends(&reply_fx).remove(0);
+            t.g.frame(FromKeeper::Ack { tag: rtag, seq: 3, state: kstate(3) });
+
+            // 2. Returning Google user on the same Comment link (still un-admitted, then admitted as Guest).
+            t.g.core.auth.user = Some(crate::auth::User {
+                sub: "returning-google-sub".into(),
+                email: "gina@example.com".into(),
+                name: "Gina".into(),
+                picture: String::new(),
+            });
+            let g_fx = t.g.core.dispatch(
+                Event::Ui(
+                    crate::ui::Panel::Comments,
+                    "comments:text:@board".into(),
+                    crate::ui::Value::Text("Signed-in link guest comment".into()),
+                ),
+                &Default::default(),
+            );
+            let (gtag, g_frame) = appends(&g_fx).remove(0);
+            t.g.frame(FromKeeper::Ack { tag: gtag, seq: 4, state: kstate(4) });
+
+            // Deliver all three keeper entries to the owner's core and verify import succeeds.
+            t.o.frame(FromKeeper::Entry { keep, seq: 2, entry: entry_frame });
+            t.o.frame(FromKeeper::Entry { keep, seq: 3, entry: reply_frame });
+            t.o.frame(FromKeeper::Entry { keep, seq: 4, entry: g_frame });
+            let owner_thread = crate::panels::comments::effective_thread(&t.o.core, "@board")
+                .expect("owner imported link-guest comments");
+            assert_eq!(owner_thread.entries.len(), 2);
+            assert_eq!(owner_thread.entries[0].text, "Guest comment before admission");
+            assert_eq!(owner_thread.entries[0].replies.len(), 1);
+            assert_eq!(owner_thread.entries[0].replies[0].text, "Link guest reply");
+            assert_eq!(owner_thread.entries[1].text, "Signed-in link guest comment");
+            assert!(owner_thread.entries[1].author_id.starts_with("node:"));
+
+            // 3. After admission into SignedAccess.guests, the signed-in Google user still authors under node:<device>.
+            on_net(&mut t.o.core, net::In::PeerCaps { board: B.into(), node: t.g.id(), share2: true });
+            let record_bytes = t.inviter_record();
+            on_net(&mut t.g.core, net::In::Access { board: B.into(), node: t.o.id(), bytes: record_bytes });
+            let before_vv = t.g.core.comments.as_ref().unwrap().version();
+            t.g.core.dispatch(
+                Event::Ui(
+                    crate::ui::Panel::Comments,
+                    "comments:text:@board".into(),
+                    crate::ui::Value::Text("Admitted Google guest entry".into()),
+                ),
+                &Default::default(),
+            );
+            let admitted_id = crate::panels::comments::effective_thread(&t.g.core, "@board")
+                .unwrap().entries.last().unwrap().id.clone();
+            t.g.core.dispatch(
+                Event::Ui(
+                    crate::ui::Panel::Comments,
+                    format!("comments:reply-draft:@board:{admitted_id}"),
+                    crate::ui::Value::Text("Admitted Google guest reply".into()),
+                ),
+                &Default::default(),
+            );
+            t.g.core.dispatch(
+                Event::Ui(
+                    crate::ui::Panel::Comments,
+                    format!("comments:reply-post:@board:{admitted_id}"),
+                    crate::ui::Value::Click,
+                ),
+                &Default::default(),
+            );
+            let delta = t.g.core.comments.as_ref().unwrap().updates_since(&before_vv).unwrap();
+            on_net(&mut t.o.core, net::In::CommentsUpdate { board: B.into(), node: t.g.id(), bytes: delta });
+            let owner_thread = crate::panels::comments::effective_thread(&t.o.core, "@board").unwrap();
+            assert_eq!(owner_thread.entries.len(), 3);
+            assert_eq!(owner_thread.entries[2].text, "Admitted Google guest entry");
+            assert_eq!(owner_thread.entries[2].author_id, format!("node:{}", t.g.id()));
+            assert_eq!(owner_thread.entries[2].replies.len(), 1);
+            assert_eq!(owner_thread.entries[2].replies[0].text, "Admitted Google guest reply");
+            assert_eq!(owner_thread.entries[2].replies[0].author_id, format!("node:{}", t.g.id()));
         }
 
         // 4b (K8 bug 3): a guest that only reached the board through the keeper is reopened without its link.

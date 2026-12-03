@@ -548,6 +548,18 @@ pub fn screen_box(item: &BoardNode, camera: Camera) -> [f32; 4] {
 
 /// Build the selection toolbar tree, or `None` when not exactly one item is selected or while dragging.
 pub fn build(core: &Core) -> Option<Node> {
+    if !core.caps.edit {
+        let [id] = core.selection.as_slice() else { return None; };
+        if !core.caps.comments || core.waiting_for_access() || core.modes().slideshow.is_some()
+            || !core.board.as_ref()?.get(id).is_some_and(|item| core.modes().shows(item))
+        {
+            return None;
+        }
+        return Some(Node::with("selection", Widget::Row { gap: toolbar_gap(core) }, vec![
+            icon_button("sel:comments", "comment.svg", &tr("Comments"),
+                core.dialog == Some(Panel::Comments), false),
+        ]));
+    }
     let mut tree = build_bar(core)?;
     if !core.compact {
         // Only a movable bar carries a grip: Tool Options (nothing selected) everywhere, and the
@@ -716,6 +728,9 @@ fn build_bar(core: &Core) -> Option<Node> {
 
 /// Handle keyboard input inside selection toolbar popovers (Enter to save, Escape to close).
 pub fn handle_key(core: &mut Core, id: &str, chord: &keys::Chord, text: String) -> Vec<Effect> {
+    if !core.caps.edit {
+        return Vec::new();
+    }
     if id != "sel:attach-link:url" {
         return Vec::new();
     }
@@ -742,6 +757,9 @@ pub fn handle_key(core: &mut Core, id: &str, chord: &keys::Chord, text: String) 
 /// Apply a user interaction from the selection toolbar (or Tool Options Bar) to the selected item(s),
 /// active tool defaults, or popover state.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    if !core.caps.edit && id != "sel:comments" {
+        return Vec::new();
+    }
     if id == crate::bars::GRIP_ID {
         return match crate::bars::selection_panel_kind(core) {
             Some(kind) => crate::bars::handle_grip(core, kind, value),
@@ -6184,8 +6202,12 @@ mod tests {
             let disabled = !caps.edit || read_only || editing;
             for ids in [vec!["stroke"], vec!["stroke", "image"]] {
                 core.selection = ids.into_iter().map(str::to_owned).collect();
-                let bar = core.panel(Panel::Selection).unwrap();
-                assert_eq!(is_disabled(&bar, "sel:detach-ink"), disabled, "{label}");
+                let bar = core.panel(Panel::Selection);
+                if !caps.edit {
+                    assert!(bar.is_none(), "viewer has no editing toolbar");
+                } else {
+                    assert_eq!(is_disabled(&bar.unwrap(), "sel:detach-ink"), disabled, "{label}");
+                }
             }
 
             let state = core.ui_state(false, editing);

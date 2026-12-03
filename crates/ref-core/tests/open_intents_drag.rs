@@ -155,6 +155,8 @@ fn seed_owner_access(store: &MemStore, dev: &TestDevice, board_id: &str) {
             role: access::Role::Owner,
             nodes: vec![owner_node.clone()],
             picture: String::new(),
+            expires_ms: None,
+            sub: String::new(),
         }],
         signer: owner_node,
         ..Default::default()

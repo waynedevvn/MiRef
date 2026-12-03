@@ -710,8 +710,21 @@ fn layer_row(core: &Core, item: &BoardNode, indented: bool, has_children: bool, 
             },
         ));
     }
-    if !item.comment.trim().is_empty() {
-        let preview: String = item.comment.trim().chars().take(80).collect();
+    if let Some(thread) = super::comments::effective_thread(core, &item.id)
+        && !thread.entries.is_empty()
+    {
+        let preview_src = thread
+            .entries
+            .iter()
+            .find(|e| !e.resolved)
+            .unwrap_or(&thread.entries[0])
+            .text
+            .trim();
+        let preview: String = if preview_src.is_empty() {
+            item.comment.trim().chars().take(80).collect()
+        } else {
+            preview_src.chars().take(80).collect()
+        };
         children.push(Node::leaf(
             format!("layers:status:comment:{}", item.id),
             Widget::IconButton {

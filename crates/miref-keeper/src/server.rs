@@ -30,9 +30,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-/// Largest `e18keep/1` control frame accepted (64 MiB snapshot + 256 KiB record + envelope).
+/// Largest `e18keep/1` control frame accepted (two 64 MiB snapshots for `PutV2` + 256 KiB record + envelope).
 /// The server caps it lower with [`Limits::max_control_frame`].
-pub const MAX_KEEPER_FRAME: u32 = 65 * 1024 * 1024;
+pub const MAX_KEEPER_FRAME: u32 = 129 * 1024 * 1024;
 /// Frame bodies grow in steps of this size as bytes arrive (never sized from the prefix alone).
 const READ_CHUNK: usize = 64 * 1024;
 const MAX_BLOB_REQ_FRAME: u32 = 4096;
@@ -946,7 +946,7 @@ fn plan_deliveries(
                 let subs: Vec<[u8; 32]> = keep
                     .map(|k| {
                         keeper
-                            .subscribers(&k)
+                            .active_subscribers(&k, now)
                             .into_iter()
                             .filter(|n| n != &caller_node)
                             .collect()
@@ -1407,8 +1407,21 @@ async fn handle_blob_put(
                 {
                     let mut hub = shared.hub.lock().expect("hub mutex poisoned");
                     for item in deliveries {
-                        if let DeliveryTarget::Subscribers(nodes) = item.target {
-                            send_to_listeners(&mut hub, &nodes, peer_node, conn_id, item.keep, &item.encoded, &mut stalled);
+                        match item.target {
+                            DeliveryTarget::Node(node) => {
+                                send_to_node_in_hub(
+                                    &mut hub,
+                                    &node,
+                                    item.keep,
+                                    item.is_refused,
+                                    &item.encoded,
+                                    &mut stalled,
+                                );
+                            }
+                            DeliveryTarget::Subscribers(nodes) => {
+                                send_to_listeners(&mut hub, &nodes, peer_node, conn_id, item.keep, &item.encoded, &mut stalled);
+                            }
+                            DeliveryTarget::Caller => {}
                         }
                     }
                 }
@@ -1508,6 +1521,7 @@ fn to_keeper_keep(msg: &ToKeeper) -> Option<[u8; 16]> {
         ToKeeper::Open { keep, .. }
         | ToKeeper::Close { keep }
         | ToKeeper::Put { keep, .. }
+        | ToKeeper::PutV2 { keep, .. }
         | ToKeeper::Append { keep, .. }
         | ToKeeper::Compact { keep, .. }
         | ToKeeper::Heads { keep, .. }
@@ -1550,4 +1564,120 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use ref_keep::entry::{KIND_SNAPSHOT, KIND_UPDATE, Payload, seal_entry};
+    use ref_keep::keys::{keep_id, keep_salt, link_id_hash, link_key, seal};
+    use ref_keep::record::{Acl, Head, KeeperAddr, LinkEntry, NodeEntry, SignedKeep, sign};
+    use ref_keep::wire::link_proof;
+    use tempfile::tempdir;
+
+    #[test]
+    fn put_v2_keep_routing_and_frame_ceiling_cover_dual_snapshots() {
+        let keep = [0x42u8; 16];
+        let rec = SignedKeep { head: Vec::new(), sig: [0; 64], acl: Vec::new() };
+        let msg = ToKeeper::PutV2 { keep, tag: 7, record: rec, snapshot: None, comment_snapshot: None };
+        assert_eq!(to_keeper_keep(&msg), Some(keep));
+        let max_ctrl = Limits::default().clamped().max_control_frame();
+        assert!(max_ctrl > 2 * 64 * 1024 * 1024);
+        assert!(max_ctrl <= MAX_KEEPER_FRAME);
+    }
+
+    #[test]
+    fn plan_deliveries_excludes_idle_expired_node_and_link_subscribers() {
+        let dir = tempdir().unwrap();
+        let keeper_node = [99u8; 32];
+        let t0 = 1_795_000_000_000u64;
+        let exp = t0 + 1_000;
+        let owner = SigningKey::from_bytes(&[1u8; 32]);
+        let exp_node = SigningKey::from_bytes(&[2u8; 32]);
+        let guest = SigningKey::from_bytes(&[3u8; 32]);
+        let lsk = link_key("exp-push", "l", "s");
+        let owner_pk = owner.verifying_key().to_bytes();
+        let exp_node_pk = exp_node.verifying_key().to_bytes();
+        let guest_pk = guest.verifying_key().to_bytes();
+        let lpk = lsk.verifying_key().to_bytes();
+        let salt = keep_salt("exp-push");
+        let kid = keep_id(&salt, &owner_pk);
+        let bck = [7u8; 32];
+
+        let head = Head {
+            v: 1,
+            keep_id: kid,
+            salt,
+            founder: owner_pk,
+            rev: 1,
+            access_rev: 1,
+            epoch: 1,
+            signer: owner_pk,
+            signers: vec![owner_pk],
+            owners: vec![owner_pk],
+            keeper: KeeperAddr { node: keeper_node, relay: "https://r.example".into() },
+            acl_hash: [0u8; 32],
+            off: false,
+            moved: None,
+        };
+        let acl = Acl {
+            nodes: vec![
+                NodeEntry { key: owner_pk, write: true, comment: true, expires_ms: None, wrap: seal(&owner_pk, &kid, 1, &bck).unwrap() },
+                NodeEntry { key: exp_node_pk, write: false, comment: false, expires_ms: Some(exp), wrap: seal(&exp_node_pk, &kid, 1, &bck).unwrap() },
+            ],
+            links: vec![LinkEntry {
+                key: lpk,
+                id_hash: link_id_hash(&salt, "l"),
+                write: false,
+                comment: false,
+                expires_ms: Some(exp),
+                wrap: seal(&lpk, &kid, 1, &bck).unwrap(),
+            }],
+            prev_keys: vec![],
+            seal_vv: vec![],
+        };
+        let rec = sign(&head, &acl, &owner).unwrap();
+        let snap = seal_entry(&kid, KIND_SNAPSHOT, 1, 0, &bck, &Payload { node: owner_pk, name: "o".into(), doc: b"s".to_vec() }, &owner).unwrap();
+
+        let limits = Limits { min_disk_free_bytes: 0, ..Limits::default() };
+        let keeper = Arc::new(Mutex::new(Keeper::open(dir.path(), keeper_node, limits, t0).unwrap()));
+        let metrics = Metrics::new(Arc::clone(&keeper));
+        let mut keeper = keeper.lock().unwrap();
+        keeper.handle(Caller { node: owner_pk, link: None, account: None }, ToKeeper::Put { keep: kid, tag: 1, record: rec, snapshot: Some(snap) }, t0);
+        keeper.handle(Caller { node: owner_pk, link: None, account: None }, ToKeeper::Open { keep: kid, proof: None, after: 0 }, t0);
+        keeper.handle(Caller { node: exp_node_pk, link: None, account: None }, ToKeeper::Open { keep: kid, proof: None, after: 0 }, t0);
+        let proof = link_proof(&lsk, &kid, &guest_pk, &keeper_node);
+        keeper.handle(Caller { node: guest_pk, link: None, account: None }, ToKeeper::Open { keep: kid, proof: Some(proof), after: 0 }, t0);
+
+        // Neither expired subscriber sends anything after `exp`; owner appends after `exp`.
+        let upd = seal_entry(&kid, KIND_UPDATE, 1, 0, &bck, &Payload { node: owner_pk, name: "o".into(), doc: b"u1".to_vec() }, &owner).unwrap();
+        let responses = keeper.handle(
+            Caller { node: owner_pk, link: None, account: None },
+            ToKeeper::Append { keep: kid, tag: 2, entry: upd.clone() },
+            exp,
+        );
+        let deliveries = plan_deliveries(&mut keeper, &metrics, owner_pk, Some(kid), true, responses, exp);
+        let pushed_to: Vec<[u8; 32]> = deliveries
+            .iter()
+            .filter_map(|d| match &d.target {
+                DeliveryTarget::Subscribers(nodes) => Some(nodes.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(pushed_to.is_empty(), "expired idle subscribers must not receive Target::Others: {pushed_to:?}");
+
+        // Even if Target::Others is planned directly at `exp`, plan_deliveries filters expired subscribers.
+        let direct = plan_deliveries(
+            &mut keeper,
+            &metrics,
+            owner_pk,
+            Some(kid),
+            true,
+            vec![(Target::Others, FromKeeper::Entry { keep: kid, seq: 1, entry: upd })],
+            exp,
+        );
+        assert!(matches!(direct.as_slice(), [PlannedDelivery { target: DeliveryTarget::Subscribers(s), .. }] if s.is_empty()));
+    }
 }

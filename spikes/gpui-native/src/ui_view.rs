@@ -2059,6 +2059,9 @@ fn is_space_between_row(id: &str, panel: Panel) -> bool {
         || id.ends_with(":footer")
         || id.ends_with(":foot")
         || id.starts_with("share:member:")
+        || id.starts_with("share:guest:")
+        || id.starts_with("share:rlink:")
+        || id.starts_with("share:domain:")
         || id.starts_with("share:request:")
         || id.starts_with("lan:peer:")
     {
@@ -11867,6 +11870,10 @@ fn ensure_input(
     )
 }
 
+fn is_share_password_field(id: &str) -> bool {
+    matches!(id, "share:password:input" | "share:rlink:view:password" | "share:rlink:comment:password" | "share:rlink:edit:password")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ensure_input_live(
     studio: &mut Studio,
@@ -11886,6 +11893,7 @@ fn ensure_input_live(
         let initial_placeholder = placeholder.to_owned();
         let state = cx.new(|cx| {
             InputState::new(window, cx)
+                .masked(is_share_password_field(node_id))
                 .placeholder(initial_placeholder)
                 .default_value(initial_value)
         });
@@ -12107,13 +12115,21 @@ mod tests {
     // in a `#[cfg(test)]` module trips the crate's macro recursion limit while expanding `#[test]`.
     use super::{
         COMPOSER_CONTEXT, checkbox_menu_width, collect_pending_blur_inputs, composer_tab_bindings,
-        field_renders_editor, popover_submenu_offset,
+        field_renders_editor, is_share_password_field, popover_submenu_offset,
     };
     /// A real action standing in for the window root's Tab -> focus traversal binding.
     use crate::native_menu::Quit as FocusNextTabStop;
     use gpui_kit::{KeyBinding, KeyContext, Keymap, Keystroke};
     use ref_core::{Core, Event, library, ui::{Panel, Value}};
     use std::cell::Cell;
+
+    #[test]
+    fn share_password_fields_are_masked() {
+        for id in ["share:password:input", "share:rlink:view:password", "share:rlink:comment:password", "share:rlink:edit:password"] {
+            assert!(is_share_password_field(id));
+        }
+        assert!(!is_share_password_field("share:domain:input"));
+    }
 
     #[test]
     fn checkbox_menu_width_fits_the_longest_label_up_to_the_cap() {

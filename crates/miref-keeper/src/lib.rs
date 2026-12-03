@@ -19,7 +19,7 @@ use crate::board::{Board, Caller, Target};
 use crate::limits::{AccountsMode, Bans, Limits, RateLimiter, StorageStatus, TrafficMeter, disk_free_bytes};
 use crate::store::BoardStore;
 use anyhow::Result;
-use ref_keep::entry::{KIND_SNAPSHOT, verify_entry};
+use ref_keep::entry::{KIND_COMMENT_SNAPSHOT, KIND_SNAPSHOT, verify_entry};
 use ref_keep::record::{verify, verify_first};
 use ref_keep::wire::{
     BlobGet, BlobGetResp, BlobPut, BlobPutResp, FromKeeper, REASON_BAD_REQUEST,
@@ -269,6 +269,10 @@ impl Keeper {
         self.boards.get(keep).map(Board::subscribers).unwrap_or_default()
     }
 
+    pub fn active_subscribers(&mut self, keep: &[u8; 16], now_ms: u64) -> Vec<[u8; 32]> {
+        self.boards.get_mut(keep).map(|b| b.active_subscribers(now_ms)).unwrap_or_default()
+    }
+
     /// Unsubscribe `node` from one board.
     pub fn unsubscribe_board(&mut self, keep: &[u8; 16], node: &[u8; 32]) {
         if let Some(board) = self.boards.get_mut(keep) {
@@ -463,7 +467,7 @@ impl Keeper {
                     Target::Caller,
                     FromKeeper::Hello {
                         v: PROTOCOL_VERSION,
-                        caps: Vec::new(),
+                        caps: vec![ref_keep::cap_keep_comments()],
                         limits: self.limits.to_wire(),
                     },
                 )];
@@ -481,6 +485,7 @@ impl Keeper {
             ToKeeper::Open { keep, .. }
             | ToKeeper::Close { keep }
             | ToKeeper::Put { keep, .. }
+            | ToKeeper::PutV2 { keep, .. }
             | ToKeeper::Append { keep, .. }
             | ToKeeper::Compact { keep, .. }
             | ToKeeper::Heads { keep, .. }
@@ -493,6 +498,7 @@ impl Keeper {
             return match msg {
                 ToKeeper::Close { .. } => Vec::new(),
                 ToKeeper::Put { tag, .. }
+                | ToKeeper::PutV2 { tag, .. }
                 | ToKeeper::Append { tag, .. }
                 | ToKeeper::Compact { tag, .. } => {
                     vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BANNED })]
@@ -512,7 +518,10 @@ impl Keeper {
         // Board does not exist yet.
         match msg {
             ToKeeper::Put { keep, tag, record, snapshot } => {
-                self.handle_found(caller, keep, tag, record, snapshot, now_ms)
+                self.handle_found(caller, keep, tag, record, snapshot, None, now_ms)
+            }
+            ToKeeper::PutV2 { keep, tag, record, snapshot, comment_snapshot } => {
+                self.handle_found(caller, keep, tag, record, snapshot, comment_snapshot, now_ms)
             }
             ToKeeper::Close { .. } => Vec::new(),
             ToKeeper::Append { tag, .. } | ToKeeper::Compact { tag, .. } => {
@@ -534,6 +543,7 @@ impl Keeper {
         tag: u32,
         record: ref_keep::record::SignedKeep,
         snapshot: Option<ref_keep::entry::Entry>,
+        comment_snapshot: Option<ref_keep::entry::Entry>,
         now_ms: u64,
     ) -> Vec<(Target, FromKeeper)> {
         if record.head.len().saturating_add(record.acl.len()).saturating_add(64)
@@ -600,18 +610,39 @@ impl Keeper {
         if verify_entry(&keep, &snap).is_err() {
             return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BAD_SIGNATURE })];
         }
+        if let Some(csnap) = &comment_snapshot {
+            if csnap.kind != KIND_COMMENT_SNAPSHOT || csnap.covers != 0 {
+                return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BAD_REQUEST })];
+            }
+            if csnap.epoch != 1 {
+                return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_STALE_EPOCH })];
+            }
+            if csnap.ct.len() as u64 > self.limits.max_snapshot_bytes {
+                return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_OVER_LIMIT })];
+            }
+            if csnap.author != caller.node || !acl.node(&csnap.author).is_some_and(|n| n.write || n.comment) {
+                return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_NO_WRITE })];
+            }
+            if verify_entry(&keep, csnap).is_err() {
+                return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BAD_SIGNATURE })];
+            }
+        }
 
-        let est_incoming = (record.head.len() + record.acl.len() + snap.ct.len()) as u64;
+        let est_incoming = (record.head.len()
+            + record.acl.len()
+            + snap.ct.len()
+            + comment_snapshot.as_ref().map_or(0, |c| c.ct.len())) as u64;
         if !self.limits.storage_allows(self.total_stored_bytes, self.effective_disk_free(), est_incoming) {
             return vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BUSY })];
         }
 
-        let store = match BoardStore::create_with_account(
+        let store = match BoardStore::create_with_account_and_comments(
             &self.root,
             &keep,
             &record,
             &head,
             &snap,
+            comment_snapshot.as_ref(),
             board_account,
             now_ms,
         ) {
@@ -811,7 +842,7 @@ impl Keeper {
         let after = board.stored_bytes();
         self.total_stored_bytes = self.total_stored_bytes.saturating_sub(before).saturating_add(after);
 
-        Ok(board.blob_arrival_events(id, &hash))
+        Ok(board.blob_arrival_events(id, &hash, now_ms))
     }
 
     pub fn abort_blob_put(&mut self, keep: [u8; 16], id: [u8; 16], hash: [u8; 32]) {
@@ -885,7 +916,9 @@ mod tests {
     use super::*;
     use crate::limits::Founders;
     use ed25519_dalek::SigningKey;
-    use ref_keep::entry::{Entry, KIND_SNAPSHOT, KIND_UPDATE, Payload, seal_entry};
+    use ref_keep::entry::{
+        Entry, KIND_COMMENT_SNAPSHOT, KIND_COMMENT_UPDATE, KIND_SNAPSHOT, KIND_UPDATE, Payload, seal_entry,
+    };
     use ref_keep::keys::{keep_id, keep_salt, link_id_hash, link_key, seal};
     use ref_keep::record::{Acl, Head, KeeperAddr, LinkEntry, NodeEntry, SignedKeep, sign};
     use ref_keep::wire::{ACCOUNT_OFF, REASON_LINK_EXPIRED, REASON_RATE_LIMITED, REASON_STALE_REV, link_proof};
@@ -934,7 +967,7 @@ mod tests {
         for (sk, write) in nodes {
             let pk = pubkey(sk);
             let wrap = seal(&pk, &kid, epoch, bck).unwrap();
-            node_entries.push(NodeEntry { key: pk, write: *write, wrap });
+            node_entries.push(NodeEntry { key: pk, write: *write, comment: false, expires_ms: None, wrap });
         }
         let mut link_entries = Vec::new();
         for (lsk, id_hash, write, expires_ms) in links {
@@ -944,6 +977,7 @@ mod tests {
                 key: lpk,
                 id_hash: *id_hash,
                 write: *write,
+                comment: false,
                 expires_ms: *expires_ms,
                 wrap,
             });
@@ -2057,5 +2091,417 @@ mod tests {
         assert_eq!(reloaded.board(&legacy_kid).unwrap().meta().account, Some(acct_alice));
         assert_eq!(reloaded.active_board_count_for_account(&acct_alice), 20);
         assert_eq!(reloaded.active_board_count_for_account(&acct_bob), 1);
+    }
+
+    #[test]
+    fn test_23_share2_comment_scopes_node_expiry_dual_compact_and_put_v2() {
+        let dir = tempdir().unwrap();
+        let keeper_node = [99u8; 32];
+        let owner = key(60);
+        let commenter = key(61);
+        let viewer = key(62);
+        let expiring = key(63);
+        let guest_dev = key(64);
+        let bck1 = [31u8; 32];
+        let bck2 = [32u8; 32];
+        let board_name = "share2-board";
+        let salt = keep_salt(board_name);
+        let fpk = pubkey(&owner);
+        let kid = keep_id(&salt, &fpk);
+        let comment_link = link_key(board_name, "link-c", "secret-c");
+        let comment_link_pk = pubkey(&comment_link);
+
+        let build_rec = |rev: u64, epoch: u32, bck: &[u8; 32], exp_ms: Option<u64>| -> SignedKeep {
+            let head = Head {
+                v: 1,
+                keep_id: kid,
+                salt,
+                founder: fpk,
+                rev,
+                access_rev: rev,
+                epoch,
+                signer: fpk,
+                signers: vec![fpk],
+                owners: vec![fpk],
+                keeper: dummy_addr(keeper_node),
+                acl_hash: [0u8; 32],
+                off: false,
+                moved: None,
+            };
+            let acl = Acl {
+                nodes: vec![
+                    NodeEntry { key: fpk, write: true, comment: true, expires_ms: None, wrap: seal(&fpk, &kid, epoch, bck).unwrap() },
+                    NodeEntry { key: pubkey(&commenter), write: false, comment: true, expires_ms: None, wrap: seal(&pubkey(&commenter), &kid, epoch, bck).unwrap() },
+                    NodeEntry { key: pubkey(&viewer), write: false, comment: false, expires_ms: None, wrap: seal(&pubkey(&viewer), &kid, epoch, bck).unwrap() },
+                    NodeEntry { key: pubkey(&expiring), write: true, comment: true, expires_ms: exp_ms, wrap: seal(&pubkey(&expiring), &kid, epoch, bck).unwrap() },
+                ],
+                links: vec![LinkEntry {
+                    key: comment_link_pk,
+                    id_hash: link_id_hash(&salt, "link-c"),
+                    write: false,
+                    comment: true,
+                    expires_ms: None,
+                    wrap: seal(&comment_link_pk, &kid, epoch, bck).unwrap(),
+                }],
+                prev_keys: vec![],
+                seal_vv: vec![],
+            };
+            sign(&head, &acl, &owner).unwrap()
+        };
+
+        let mut keeper = Keeper::open(dir.path(), keeper_node, test_limits(), T0).unwrap();
+
+        // 1. Hello advertises CAP_KEEP_COMMENTS.
+        let hello = keeper.handle(caller_node(&owner), ToKeeper::Hello { v: 1, caps: vec![] }, T0);
+        assert!(matches!(
+            hello.as_slice(),
+            [(Target::Caller, FromKeeper::Hello { caps, .. })] if caps.contains(&ref_keep::cap_keep_comments())
+        ));
+
+        // 2. PutV2 founding writes snap at 0 and csnap at 1 (head_seq = 1).
+        let rec1 = build_rec(1, 1, &bck1, Some(T0 + 500));
+        let snap0 = seal_entry(&kid, KIND_SNAPSHOT, 1, 0, &bck1, &Payload { node: fpk, name: "o".into(), doc: b"s0".to_vec() }, &owner).unwrap();
+        let csnap0 = seal_entry(&kid, KIND_COMMENT_SNAPSHOT, 1, 0, &bck1, &Payload { node: fpk, name: "o".into(), doc: b"cs0".to_vec() }, &owner).unwrap();
+        let out = keeper.handle(
+            caller_node(&owner),
+            ToKeeper::PutV2 { keep: kid, tag: 1, record: rec1, snapshot: Some(snap0), comment_snapshot: Some(csnap0) },
+            T0,
+        );
+        assert!(matches!(
+            out.as_slice(),
+            [(Target::Caller, FromKeeper::Ack { tag: 1, seq: 1, state })] if state.snap_seq == 0 && state.head_seq == 1
+        ));
+
+        // 3. Commenter node appends kind 2 & compacts kind 3, but is refused on kind 0, kind 1, and blob Put.
+        let _ = keeper.handle(caller_node(&owner), ToKeeper::Open { keep: kid, proof: None, after: 0 }, T0 + 1);
+        let _ = keeper.handle(caller_node(&commenter), ToKeeper::Open { keep: kid, proof: None, after: 0 }, T0 + 1);
+
+        let bad_board_upd = seal_entry(&kid, KIND_UPDATE, 1, 0, &bck1, &Payload { node: pubkey(&commenter), name: "c".into(), doc: b"no".to_vec() }, &commenter).unwrap();
+        let out = keeper.handle(caller_node(&commenter), ToKeeper::Append { keep: kid, tag: 2, entry: bad_board_upd }, T0 + 2);
+        assert!(matches!(out.as_slice(), [(Target::Caller, FromKeeper::Nack { tag: 2, why: REASON_NO_WRITE })]));
+
+        let bdata = b"blob-ct";
+        let bput = keeper.begin_blob_put(
+            caller_node(&commenter),
+            BlobPut { keep: kid, id: [0x22; 16], total: bdata.len() as u64, hash: *blake3::hash(bdata).as_bytes() },
+            T0 + 2,
+        );
+        assert!(matches!(bput, BlobPutStart::Refused { why: REASON_NO_WRITE }));
+
+        let cupd1 = seal_entry(&kid, KIND_COMMENT_UPDATE, 1, 0, &bck1, &Payload { node: pubkey(&commenter), name: "c".into(), doc: b"c1".to_vec() }, &commenter).unwrap();
+        let out = keeper.handle(caller_node(&commenter), ToKeeper::Append { keep: kid, tag: 3, entry: cupd1 }, T0 + 3);
+        assert!(matches!(out.first(), Some((Target::Caller, FromKeeper::Ack { tag: 3, seq: 2, .. }))));
+
+        // 4. Viewer node holding a comment link proof upgrades to comment scope and can append kind 2 (still refused on kind 0).
+        let viewer_proof = link_proof(&comment_link, &kid, &pubkey(&viewer), &keeper_node);
+        let out = keeper.handle(caller_node(&viewer), ToKeeper::Open { keep: kid, proof: Some(viewer_proof), after: 0 }, T0 + 4);
+        assert!(matches!(out.first(), Some((Target::Caller, FromKeeper::Opened { .. }))));
+        let link_cupd = seal_entry(&kid, KIND_COMMENT_UPDATE, 1, 0, &bck1, &Payload { node: pubkey(&viewer), name: "v".into(), doc: b"c2".to_vec() }, &comment_link).unwrap();
+        let out = keeper.handle(caller_node(&viewer), ToKeeper::Append { keep: kid, tag: 4, entry: link_cupd }, T0 + 5);
+        assert!(matches!(out.first(), Some((Target::Caller, FromKeeper::Ack { tag: 4, seq: 3, .. }))));
+        let link_bupd = seal_entry(&kid, KIND_UPDATE, 1, 0, &bck1, &Payload { node: pubkey(&viewer), name: "v".into(), doc: b"no".to_vec() }, &comment_link).unwrap();
+        let out = keeper.handle(caller_node(&viewer), ToKeeper::Append { keep: kid, tag: 5, entry: link_bupd }, T0 + 5);
+        assert!(matches!(out.as_slice(), [(Target::Caller, FromKeeper::Nack { tag: 5, why: REASON_NO_WRITE })]));
+
+        // 5. Expiring NodeEntry succeeds before expiry and gets REASON_LINK_EXPIRED at/after expiry.
+        let out = keeper.handle(caller_node(&expiring), ToKeeper::Open { keep: kid, proof: None, after: 0 }, T0 + 100);
+        assert!(matches!(out.first(), Some((Target::Caller, FromKeeper::Opened { .. }))));
+        let exp_upd = seal_entry(&kid, KIND_UPDATE, 1, 0, &bck1, &Payload { node: pubkey(&expiring), name: "e".into(), doc: b"b1".to_vec() }, &expiring).unwrap();
+        let out = keeper.handle(caller_node(&expiring), ToKeeper::Append { keep: kid, tag: 6, entry: exp_upd.clone() }, T0 + 200);
+        assert!(matches!(out.first(), Some((Target::Caller, FromKeeper::Ack { tag: 6, seq: 4, .. }))));
+        let out = keeper.handle(caller_node(&expiring), ToKeeper::Append { keep: kid, tag: 7, entry: exp_upd }, T0 + 500);
+        assert!(matches!(out.as_slice(), [(Target::Caller, FromKeeper::Nack { tag: 7, why: REASON_LINK_EXPIRED })]));
+        let out = keeper.handle(caller_node(&expiring), ToKeeper::Open { keep: kid, proof: None, after: 0 }, T0 + 501);
+        assert!(matches!(out.as_slice(), [(Target::Caller, FromKeeper::Refused { why: REASON_LINK_EXPIRED, .. })]));
+
+        // 6. Interleaved log + independent board/comment Compact + collision + Open { after } catch-up.
+        // Currently: snap@0, csnap@1, c1@2 (kind2), c2@3 (kind2), b1@4 (kind0).
+        // Add c3@5 (kind2) and b2@6 (kind0).
+        let cupd3 = seal_entry(&kid, KIND_COMMENT_UPDATE, 1, 0, &bck1, &Payload { node: pubkey(&commenter), name: "c".into(), doc: b"c3".to_vec() }, &commenter).unwrap();
+        let _ = keeper.handle(caller_node(&commenter), ToKeeper::Append { keep: kid, tag: 8, entry: cupd3 }, T0 + 502); // seq 5
+        let bupd2 = seal_entry(&kid, KIND_UPDATE, 1, 0, &bck1, &Payload { node: fpk, name: "o".into(), doc: b"b2".to_vec() }, &owner).unwrap();
+        let _ = keeper.handle(caller_node(&owner), ToKeeper::Append { keep: kid, tag: 9, entry: bupd2 }, T0 + 503); // seq 6
+
+        // Board compacts with covers=5 (collides with surviving kind-2 at seq 5!) -> snap_seq becomes head_seq+1 = 7, kind-0 at seq 4 pruned, kind-2 at seq 5 and kind-0 at seq 6 survive!
+        let bsnap5 = seal_entry(&kid, KIND_SNAPSHOT, 1, 5, &bck1, &Payload { node: fpk, name: "o".into(), doc: b"bsnap5".to_vec() }, &owner).unwrap();
+        let out = keeper.handle(caller_node(&owner), ToKeeper::Compact { keep: kid, tag: 10, entry: bsnap5 }, T0 + 504);
+        assert!(matches!(
+            out.as_slice(),
+            [(Target::Caller, FromKeeper::Ack { tag: 10, seq: 7, state })] if state.snap_seq == 7 && state.head_seq == 7
+        ));
+
+        // Open with after=3 (after < snap_seq=7 && after >= csnap_seq=1): MUST receive c3@5, b2@6, bsnap@7 in ascending seq order!
+        let guest_proof = link_proof(&comment_link, &kid, &pubkey(&guest_dev), &keeper_node);
+        let out = keeper.handle(caller_node(&guest_dev), ToKeeper::Open { keep: kid, proof: Some(guest_proof.clone()), after: 3 }, T0 + 505);
+        let entries: Vec<(u64, u8)> = out.iter().filter_map(|(_, m)| match m {
+            FromKeeper::Entry { seq, entry, .. } => Some((*seq, entry.kind)),
+            _ => None,
+        }).collect();
+        assert_eq!(entries, vec![(5, KIND_COMMENT_UPDATE), (6, KIND_UPDATE), (7, KIND_SNAPSHOT)]);
+
+        // Now commenter compacts comments with covers=6 (collides with surviving kind-0 at seq 6!) -> csnap_seq becomes head_seq+1 = 8, snap_seq stays 7!
+        let csnap6 = seal_entry(&kid, KIND_COMMENT_SNAPSHOT, 1, 6, &bck1, &Payload { node: pubkey(&commenter), name: "c".into(), doc: b"csnap6".to_vec() }, &commenter).unwrap();
+        let out = keeper.handle(caller_node(&commenter), ToKeeper::Compact { keep: kid, tag: 11, entry: csnap6 }, T0 + 506);
+        assert!(matches!(
+            out.as_slice(),
+            [(Target::Caller, FromKeeper::Ack { tag: 11, seq: 8, state })] if state.snap_seq == 7 && state.head_seq == 8
+        ));
+
+        // Add b3@9 (kind0), then Open with after=7 (after >= snap_seq=7 && after < csnap_seq=8): MUST receive csnap@8 and b3@9!
+        let bupd3 = seal_entry(&kid, KIND_UPDATE, 1, 0, &bck1, &Payload { node: fpk, name: "o".into(), doc: b"b3".to_vec() }, &owner).unwrap();
+        let _ = keeper.handle(caller_node(&owner), ToKeeper::Append { keep: kid, tag: 12, entry: bupd3 }, T0 + 507); // seq 9
+        let out = keeper.handle(caller_node(&guest_dev), ToKeeper::Open { keep: kid, proof: Some(guest_proof.clone()), after: 7 }, T0 + 508);
+        let entries: Vec<(u64, u8)> = out.iter().filter_map(|(_, m)| match m {
+            FromKeeper::Entry { seq, entry, .. } => Some((*seq, entry.kind)),
+            _ => None,
+        }).collect();
+        assert_eq!(entries, vec![(8, KIND_COMMENT_SNAPSHOT), (9, KIND_UPDATE)]);
+
+        // 7. PutV2 epoch re-seal assigns snap at S=9 and csnap at S+1=10 (head_seq = 10).
+        let rec2 = build_rec(2, 2, &bck2, None);
+        let snap_e2 = seal_entry(&kid, KIND_SNAPSHOT, 2, 9, &bck2, &Payload { node: fpk, name: "o".into(), doc: b"e2".to_vec() }, &owner).unwrap();
+        let csnap_e2 = seal_entry(&kid, KIND_COMMENT_SNAPSHOT, 2, 9, &bck2, &Payload { node: fpk, name: "o".into(), doc: b"ce2".to_vec() }, &owner).unwrap();
+        let out = keeper.handle(
+            caller_node(&owner),
+            ToKeeper::PutV2 { keep: kid, tag: 13, record: rec2, snapshot: Some(snap_e2), comment_snapshot: Some(csnap_e2) },
+            T0 + 509,
+        );
+        assert!(matches!(
+            out.first(),
+            Some((Target::Caller, FromKeeper::Ack { tag: 13, seq: 10, state })) if state.epoch == 2 && state.snap_seq == 9 && state.head_seq == 10
+        ));
+
+        // Client reconnecting with after=9 (disconnected right after snap@9) still receives csnap@10!
+        let out = keeper.handle(caller_node(&guest_dev), ToKeeper::Open { keep: kid, proof: Some(guest_proof), after: 9 }, T0 + 510);
+        let entries: Vec<(u64, u8)> = out.iter().filter_map(|(_, m)| match m {
+            FromKeeper::Entry { seq, entry, .. } => Some((*seq, entry.kind)),
+            _ => None,
+        }).collect();
+        assert_eq!(entries, vec![(10, KIND_COMMENT_SNAPSHOT)]);
+    }
+
+    // W1 #5: an idle expired node or link subscriber must be evicted and receive no pushes when another subscriber appends.
+    #[test]
+    fn test_24_idle_expired_subscribers_receive_no_live_pushes() {
+        let dir = tempdir().unwrap();
+        let keeper_node = [99u8; 32];
+        let owner = key(70);
+        let exp_node = key(71);
+        let active_viewer = key(72);
+        let guest = key(73);
+        let bck = [41u8; 32];
+        let board_name = "idle-exp-board";
+        let salt = keep_salt(board_name);
+        let fpk = pubkey(&owner);
+        let kid = keep_id(&salt, &fpk);
+        let exp_link = link_key(board_name, "exp-l", "secret");
+        let exp_ms = T0 + 1_000;
+
+        let head = Head {
+            v: 1,
+            keep_id: kid,
+            salt,
+            founder: fpk,
+            rev: 1,
+            access_rev: 1,
+            epoch: 1,
+            signer: fpk,
+            signers: vec![fpk],
+            owners: vec![fpk],
+            keeper: dummy_addr(keeper_node),
+            acl_hash: [0u8; 32],
+            off: false,
+            moved: None,
+        };
+        let acl = Acl {
+            nodes: vec![
+                NodeEntry { key: fpk, write: true, comment: true, expires_ms: None, wrap: seal(&fpk, &kid, 1, &bck).unwrap() },
+                NodeEntry { key: pubkey(&exp_node), write: false, comment: false, expires_ms: Some(exp_ms), wrap: seal(&pubkey(&exp_node), &kid, 1, &bck).unwrap() },
+                NodeEntry { key: pubkey(&active_viewer), write: false, comment: false, expires_ms: None, wrap: seal(&pubkey(&active_viewer), &kid, 1, &bck).unwrap() },
+            ],
+            links: vec![LinkEntry {
+                key: pubkey(&exp_link),
+                id_hash: link_id_hash(&salt, "exp-l"),
+                write: false,
+                comment: false,
+                expires_ms: Some(exp_ms),
+                wrap: seal(&pubkey(&exp_link), &kid, 1, &bck).unwrap(),
+            }],
+            prev_keys: vec![],
+            seal_vv: vec![],
+        };
+        let rec = sign(&head, &acl, &owner).unwrap();
+        let snap = make_snap(&kid, 1, 0, &bck, &owner, b"s");
+
+        let mut keeper = Keeper::open(dir.path(), keeper_node, test_limits(), T0).unwrap();
+        keeper.handle(caller_node(&owner), ToKeeper::Put { keep: kid, tag: 1, record: rec, snapshot: Some(snap) }, T0);
+        keeper.handle(caller_node(&owner), ToKeeper::Open { keep: kid, proof: None, after: 0 }, T0);
+        keeper.handle(caller_node(&exp_node), ToKeeper::Open { keep: kid, proof: None, after: 0 }, T0);
+        keeper.handle(caller_node(&active_viewer), ToKeeper::Open { keep: kid, proof: None, after: 0 }, T0);
+        let proof = link_proof(&exp_link, &kid, &pubkey(&guest), &keeper_node);
+        keeper.handle(caller_node(&guest), ToKeeper::Open { keep: kid, proof: Some(proof), after: 0 }, T0);
+
+        // Neither `exp_node` nor `guest` sends anything after `exp_ms`.
+        // `owner` appends at `exp_ms`: expired subscribers must be evicted and excluded from delivery.
+        let upd = make_update(&kid, 1, &bck, &owner, b"after-deadline");
+        let out = keeper.handle(caller_node(&owner), ToKeeper::Append { keep: kid, tag: 2, entry: upd }, exp_ms);
+        assert!(matches!(out.first(), Some((Target::Caller, FromKeeper::Ack { tag: 2, seq: 1, .. }))));
+        assert!(out.iter().any(|(t, m)| *t == Target::Node(pubkey(&exp_node)) && matches!(m, FromKeeper::Refused { why: REASON_LINK_EXPIRED, .. })));
+        assert!(out.iter().any(|(t, m)| *t == Target::Node(pubkey(&guest)) && matches!(m, FromKeeper::Refused { why: REASON_LINK_EXPIRED, .. })));
+        assert!(out.iter().any(|(t, m)| *t == Target::Others && matches!(m, FromKeeper::Entry { seq: 1, .. })));
+        assert!(!keeper.is_subscribed(&kid, &pubkey(&exp_node)));
+        assert!(!keeper.is_subscribed(&kid, &pubkey(&guest)));
+        assert!(keeper.is_subscribed(&kid, &pubkey(&active_viewer)));
+        assert_eq!(keeper.active_subscribers(&kid, exp_ms).into_iter().collect::<std::collections::HashSet<_>>(),
+            std::collections::HashSet::from([fpk, pubkey(&active_viewer)]));
+
+        // Later Heads from quiet expired subscribers also returns REASON_LINK_EXPIRED.
+        let out = keeper.handle(caller_node(&exp_node), ToKeeper::Heads { keep: kid, from_rev: 1 }, exp_ms + 1);
+        assert!(matches!(out.as_slice(), [(Target::Caller, FromKeeper::Refused { why: REASON_LINK_EXPIRED, .. })]));
+        let out = keeper.handle(caller_node(&guest), ToKeeper::Heads { keep: kid, from_rev: 1 }, exp_ms + 1);
+        assert!(matches!(out.as_slice(), [(Target::Caller, FromKeeper::Refused { why: REASON_LINK_EXPIRED, .. })]));
+    }
+
+    // W1 #7: once comments exist (log update or csnap), legacy Put and PutV2 without a covering csnap cannot reseal.
+    #[test]
+    fn test_25_reseal_requires_covering_comment_snapshot_once_comments_exist() {
+        let dir = tempdir().unwrap();
+        let keeper_node = [99u8; 32];
+        let owner = key(80);
+        let fpk = pubkey(&owner);
+        let bck1 = [51u8; 32];
+        let bck2 = [52u8; 32];
+        let bck3 = [53u8; 32];
+
+        let mut keeper = Keeper::open(dir.path(), keeper_node, test_limits(), T0).unwrap();
+        let kid = found_board(&mut keeper, "reseal-comments", &owner, &bck1, &[(&owner, true)], &[], T0);
+        keeper.handle(caller_node(&owner), ToKeeper::Open { keep: kid, proof: None, after: 0 }, T0);
+
+        // Append one board update (seq 1) and one comment update (seq 2).
+        let bu1 = make_update(&kid, 1, &bck1, &owner, b"b1");
+        keeper.handle(caller_node(&owner), ToKeeper::Append { keep: kid, tag: 1, entry: bu1 }, T0 + 1);
+        let cu1 = seal_entry(&kid, KIND_COMMENT_UPDATE, 1, 0, &bck1, &Payload { node: fpk, name: "o".into(), doc: b"c1".to_vec() }, &owner).unwrap();
+        keeper.handle(caller_node(&owner), ToKeeper::Append { keep: kid, tag: 2, entry: cu1 }, T0 + 2);
+
+        let (_, rec2) = make_record("reseal-comments", &owner, &owner, keeper_node, 2, 2, 2, &bck2, &[(&owner, true)], &[], false, None);
+        let snap_e2 = make_snap(&kid, 2, 2, &bck2, &owner, b"snap-e2");
+
+        // Legacy Put without comment_snapshot must be refused.
+        let out = keeper.handle(
+            caller_node(&owner),
+            ToKeeper::Put { keep: kid, tag: 3, record: rec2.clone(), snapshot: Some(snap_e2.clone()) },
+            T0 + 3,
+        );
+        assert!(matches!(out.as_slice(), [(Target::Caller, FromKeeper::Nack { tag: 3, why: REASON_BAD_REQUEST })]));
+
+        // PutV2 with comment_snapshot: None must be refused.
+        let out = keeper.handle(
+            caller_node(&owner),
+            ToKeeper::PutV2 { keep: kid, tag: 4, record: rec2.clone(), snapshot: Some(snap_e2.clone()), comment_snapshot: None },
+            T0 + 4,
+        );
+        assert!(matches!(out.as_slice(), [(Target::Caller, FromKeeper::Nack { tag: 4, why: REASON_BAD_REQUEST })]));
+
+        // PutV2 with stale comment_snapshot (covers = 1 < accepted comment seq 2) must be refused.
+        let csnap_stale = seal_entry(&kid, KIND_COMMENT_SNAPSHOT, 2, 1, &bck2, &Payload { node: fpk, name: "o".into(), doc: b"stale".to_vec() }, &owner).unwrap();
+        let out = keeper.handle(
+            caller_node(&owner),
+            ToKeeper::PutV2 { keep: kid, tag: 5, record: rec2.clone(), snapshot: Some(snap_e2.clone()), comment_snapshot: Some(csnap_stale) },
+            T0 + 5,
+        );
+        assert!(matches!(out.as_slice(), [(Target::Caller, FromKeeper::Nack { tag: 5, why: REASON_BAD_REQUEST })]));
+
+        // State and comment log remain intact at epoch 1.
+        assert_eq!(keeper.board_state(&kid).unwrap().epoch, 1);
+
+        // PutV2 with csnap covering seq 2 succeeds and preserves comments for fresh joiners.
+        let csnap_e2 = seal_entry(&kid, KIND_COMMENT_SNAPSHOT, 2, 2, &bck2, &Payload { node: fpk, name: "o".into(), doc: b"cs-e2".to_vec() }, &owner).unwrap();
+        let out = keeper.handle(
+            caller_node(&owner),
+            ToKeeper::PutV2 { keep: kid, tag: 6, record: rec2, snapshot: Some(snap_e2), comment_snapshot: Some(csnap_e2.clone()) },
+            T0 + 6,
+        );
+        assert!(matches!(out.first(), Some((Target::Caller, FromKeeper::Ack { tag: 6, seq: 3, state })) if state.epoch == 2));
+
+        // Even with empty log in epoch 2, a subsequent epoch-3 Put without comment_snapshot is refused.
+        let (_, rec3) = make_record("reseal-comments", &owner, &owner, keeper_node, 3, 3, 3, &bck3, &[(&owner, true)], &[], false, None);
+        let snap_e3 = make_snap(&kid, 3, 3, &bck3, &owner, b"snap-e3");
+        let out = keeper.handle(
+            caller_node(&owner),
+            ToKeeper::Put { keep: kid, tag: 7, record: rec3, snapshot: Some(snap_e3) },
+            T0 + 7,
+        );
+        assert!(matches!(out.as_slice(), [(Target::Caller, FromKeeper::Nack { tag: 7, why: REASON_BAD_REQUEST })]));
+
+        // Existing csnap_e2 is still intact for Open catch-up.
+        let out = keeper.handle(caller_node(&owner), ToKeeper::Open { keep: kid, proof: None, after: 0 }, T0 + 8);
+        assert!(out.iter().any(|(_, m)| matches!(m, FromKeeper::Entry { seq: 3, entry, .. } if entry == &csnap_e2)));
+    }
+
+    // W1 #14: handle_open must fail without emitting Opened or partial entries when a snapshot or tail cannot be read.
+    #[test]
+    fn test_26_open_fails_closed_when_snapshot_or_tail_is_missing_or_unreadable() {
+        let dir = tempdir().unwrap();
+        let keeper_node = [99u8; 32];
+        let owner = key(90);
+        let joiner = key(91);
+        let fpk = pubkey(&owner);
+        let bck = [61u8; 32];
+        let (kid, rec) = make_record("open-fail", &owner, &owner, keeper_node, 1, 1, 1, &bck, &[(&owner, true), (&joiner, false)], &[], false, None);
+        let snap0 = make_snap(&kid, 1, 0, &bck, &owner, b"s0");
+        let csnap0 = seal_entry(&kid, KIND_COMMENT_SNAPSHOT, 1, 0, &bck, &Payload { node: fpk, name: "o".into(), doc: b"cs0".to_vec() }, &owner).unwrap();
+
+        let mut keeper = Keeper::open(dir.path(), keeper_node, test_limits(), T0).unwrap();
+        let out = keeper.handle(
+            caller_node(&owner),
+            ToKeeper::PutV2 { keep: kid, tag: 1, record: rec, snapshot: Some(snap0), comment_snapshot: Some(csnap0) },
+            T0,
+        );
+        assert!(matches!(out.as_slice(), [(Target::Caller, FromKeeper::Ack { tag: 1, seq: 1, .. })]));
+        keeper.handle(caller_node(&owner), ToKeeper::Open { keep: kid, proof: None, after: 0 }, T0 + 1);
+        let upd2 = make_update(&kid, 1, &bck, &owner, b"u2");
+        let out = keeper.handle(caller_node(&owner), ToKeeper::Append { keep: kid, tag: 2, entry: upd2 }, T0 + 2);
+        assert!(matches!(out.first(), Some((Target::Caller, FromKeeper::Ack { tag: 2, seq: 2, .. }))));
+
+        let bdir = BoardStore::board_dir(dir.path(), &kid);
+        let csnap_path = bdir.join("csnap-1.bin");
+        let csnap_bytes = fs::read(&csnap_path).unwrap();
+
+        // 1. Missing csnap-1.bin while log entry @2 is readable: must refuse Open and emit neither Opened nor @2.
+        fs::remove_file(&csnap_path).unwrap();
+        let out = keeper.handle(caller_node(&joiner), ToKeeper::Open { keep: kid, proof: None, after: 0 }, T0 + 3);
+        assert!(matches!(out.as_slice(), [(Target::Caller, FromKeeper::Refused { keep, why: REASON_BAD_REQUEST })] if *keep == kid), "got {out:?}");
+        assert!(!keeper.is_subscribed(&kid, &pubkey(&joiner)));
+        fs::write(&csnap_path, &csnap_bytes).unwrap();
+
+        // 2. Missing snap-0.bin: must refuse Open with no Opened / Entry.
+        let snap_path = bdir.join("snap-0.bin");
+        let snap_bytes = fs::read(&snap_path).unwrap();
+        fs::remove_file(&snap_path).unwrap();
+        let out = keeper.handle(caller_node(&joiner), ToKeeper::Open { keep: kid, proof: None, after: 0 }, T0 + 4);
+        assert!(matches!(out.as_slice(), [(Target::Caller, FromKeeper::Refused { keep, why: REASON_BAD_REQUEST })] if *keep == kid), "got {out:?}");
+        assert!(!keeper.is_subscribed(&kid, &pubkey(&joiner)));
+        fs::write(&snap_path, &snap_bytes).unwrap();
+
+        // 3. Unreadable log segment: must refuse Open without emitting Opened or snapshots.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let log_path = bdir.join("log-2.bin");
+            fs::set_permissions(&log_path, fs::Permissions::from_mode(0o000)).unwrap();
+            let out = keeper.handle(caller_node(&joiner), ToKeeper::Open { keep: kid, proof: None, after: 0 }, T0 + 5);
+            fs::set_permissions(&log_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(matches!(out.as_slice(), [(Target::Caller, FromKeeper::Refused { keep, why: REASON_BAD_REQUEST })] if *keep == kid), "got {out:?}");
+            assert!(!keeper.is_subscribed(&kid, &pubkey(&joiner)));
+        }
+
+        // Once all files are present and readable, Open succeeds with all 3 frames in ascending seq.
+        let out = keeper.handle(caller_node(&joiner), ToKeeper::Open { keep: kid, proof: None, after: 0 }, T0 + 6);
+        let seqs: Vec<u64> = out.iter().filter_map(|(_, m)| match m {
+            FromKeeper::Entry { seq, .. } => Some(*seq),
+            _ => None,
+        }).collect();
+        assert_eq!(seqs, vec![0, 1, 2]);
+        assert!(keeper.is_subscribed(&kid, &pubkey(&joiner)));
     }
 }

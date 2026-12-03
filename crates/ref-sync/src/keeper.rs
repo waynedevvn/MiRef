@@ -33,8 +33,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// Largest `e18keep/1` control frame accepted (64 MiB snapshot + 256 KiB record + envelope).
-pub const MAX_KEEPER_FRAME: u32 = 65 * 1024 * 1024;
+/// Largest `e18keep/1` control frame accepted (two 64 MiB snapshots for `PutV2` + 256 KiB record + envelope).
+pub const MAX_KEEPER_FRAME: u32 = 129 * 1024 * 1024;
 
 /// How long a connection must stay up after receiving `FromKeeper::Hello` before dial backoff resets.
 pub(crate) const HEALTHY_CONN_AGE: Duration = Duration::from_secs(30);
@@ -156,11 +156,11 @@ enum OutgoingHeader {
 
 /// Peek only the postcard variant and routing fields of an outgoing `ToKeeper` frame.
 /// Variant indices are frozen in `crates/ref-keep/tests/wire_snapshot.rs`:
-/// 0 Hello, 1 Open, 2 Close, 3 Put, 4 Append, 5 Compact, 6 Heads, 7 Blobs, 8 Account.
+/// 0 Hello, 1 Open, 2 Close, 3 Put, 4 Append, 5 Compact, 6 Heads, 7 Blobs, 8 Account, 9 PutV2.
 fn peek_to_keeper(mut bytes: &[u8]) -> Option<OutgoingHeader> {
     let variant = take_varint_u32(&mut bytes)?;
     match variant {
-        3 => {
+        3 | 5 | 9 => {
             let _keep = take_keep(&mut bytes)?;
             let tag = take_varint_u32(&mut bytes)?;
             Some(OutgoingHeader::Tagged { tag, is_append: false })
@@ -169,11 +169,6 @@ fn peek_to_keeper(mut bytes: &[u8]) -> Option<OutgoingHeader> {
             let _keep = take_keep(&mut bytes)?;
             let tag = take_varint_u32(&mut bytes)?;
             Some(OutgoingHeader::Tagged { tag, is_append: true })
-        }
-        5 => {
-            let _keep = take_keep(&mut bytes)?;
-            let tag = take_varint_u32(&mut bytes)?;
-            Some(OutgoingHeader::Tagged { tag, is_append: false })
         }
         8 => Some(OutgoingHeader::Account),
         0 | 1 | 2 | 6 | 7 => Some(OutgoingHeader::Other),
@@ -1274,7 +1269,7 @@ async fn write_ct_slice(
 mod tests {
     use super::*;
     use iroh::SecretKey;
-    use ref_keep::entry::{Entry, KIND_SNAPSHOT, KIND_UPDATE};
+    use ref_keep::entry::{Entry, KIND_COMMENT_SNAPSHOT, KIND_SNAPSHOT, KIND_UPDATE};
     use ref_keep::record::SignedKeep;
     use ref_keep::wire::{Limits, State};
 
@@ -1363,6 +1358,22 @@ mod tests {
             peek_to_keeper(&kwire::encode(&ToKeeper::Account { token: "tok".into() }).unwrap()),
             Some(OutgoingHeader::Account)
         );
+        let small_snap = Entry { ct: vec![1, 2, 3], ..big_entry.clone() };
+        let small_csnap = Entry { kind: KIND_COMMENT_SNAPSHOT, ct: vec![4, 5, 6], ..big_entry.clone() };
+        let put_v2_bytes = kwire::encode(&ToKeeper::PutV2 {
+            keep,
+            tag: 999_999,
+            record: rec.clone(),
+            snapshot: Some(small_snap),
+            comment_snapshot: Some(small_csnap),
+        })
+        .unwrap();
+        assert!(put_v2_bytes.len() < 1024);
+        assert_eq!(
+            peek_to_keeper(&put_v2_bytes),
+            Some(OutgoingHeader::Tagged { tag: 999_999, is_append: false })
+        );
+        assert_eq!(peek_to_keeper(&[10, 0]), None);
         assert_eq!(peek_to_keeper(&[9, 0]), None);
         assert_eq!(peek_to_keeper(&[4, 0, 1]), None);
 

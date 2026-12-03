@@ -1305,3 +1305,23 @@ fn canvas_first_is_off_everywhere_but_the_desktop_shell_opt_in() {
     let desktop = Capabilities::macos().with_canvas_first();
     assert!(desktop.canvas_first && desktop.allows(Action::PinToolbars) && desktop.allows(Action::RenameBoard) && desktop.system_menu);
 }
+
+#[test]
+fn web_commenter_allows_comments_without_board_edit_actions() {
+    let commenter = Capabilities::web_commenter();
+    assert_eq!(commenter, Capabilities { comments: true, ..Capabilities::viewer() });
+    assert!(!commenter.edit && commenter.comments);
+    assert!(commenter.allows(Action::OpenComments));
+    assert!(commenter.allows(Action::BoardComments));
+    assert!(!Capabilities::viewer().allows(Action::OpenComments));
+    assert!(!Capabilities::viewer().allows(Action::BoardComments));
+    for action in all_actions() {
+        let expected = Capabilities::viewer().allows(action)
+            || matches!(action, Action::OpenComments | Action::BoardComments);
+        assert_eq!(
+            commenter.allows(action),
+            expected,
+            "web_commenter().allows({action:?}) expected {expected}",
+        );
+    }
+}

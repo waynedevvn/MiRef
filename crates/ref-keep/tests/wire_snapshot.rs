@@ -1,13 +1,13 @@
 //! Wire compatibility snapshot: freezes the exact postcard bytes for every
 //! `ToKeeper`, `FromKeeper`, and blob stream message variant (spec §7, plan K0 test 9).
 
-use ref_keep::entry::{Entry, KIND_SNAPSHOT, KIND_UPDATE};
+use ref_keep::entry::{Entry, KIND_COMMENT_SNAPSHOT, KIND_COMMENT_UPDATE, KIND_SNAPSHOT, KIND_UPDATE};
 use ref_keep::record::SignedKeep;
 use ref_keep::wire::{
     ACCOUNT_NEEDED, BlobGet, BlobGetResp, BlobPut, BlobPutResp, BlobReq, FromKeeper, Limits, LinkProof,
     REASON_LINK_EXPIRED, REASON_OK, REASON_STALE_EPOCH, State, ToKeeper,
 };
-use ref_keep::{ALPN_KEEP, PROTOCOL_VERSION, cap_keep, encode_hex};
+use ref_keep::{ALPN_KEEP, PROTOCOL_VERSION, cap_keep, cap_keep_comments, encode_hex};
 
 fn unhex(s: &str) -> Vec<u8> {
     assert!(s.len().is_multiple_of(2));
@@ -193,8 +193,45 @@ fn blob_messages_match_wire_snapshot() {
 }
 
 #[test]
+fn put_v2_and_comment_kinds_round_trip() {
+    let keep = sample_keep();
+    let rec = sample_record();
+    let snap = sample_entry(KIND_SNAPSHOT, 10);
+    let csnap = sample_entry(KIND_COMMENT_SNAPSHOT, 11);
+    let cupd = sample_entry(KIND_COMMENT_UPDATE, 0);
+
+    // PutV2 is appended at postcard discriminant index 9.
+    let put_v2 = ToKeeper::PutV2 {
+        keep,
+        tag: 12,
+        record: rec,
+        snapshot: Some(snap),
+        comment_snapshot: Some(csnap.clone()),
+    };
+    let encoded = postcard::to_stdvec(&put_v2).unwrap();
+    assert_eq!(encoded[0], 9, "PutV2 must be at postcard variant index 9");
+    assert_eq!(postcard::from_bytes::<ToKeeper>(&encoded).unwrap(), put_v2);
+
+    // Comment kinds 2 and 3 round-trip across Append, Compact, and FromKeeper::Entry.
+    let append_comment = ToKeeper::Append { keep, tag: 13, entry: cupd.clone() };
+    assert_eq!(postcard::from_bytes::<ToKeeper>(&postcard::to_stdvec(&append_comment).unwrap()).unwrap(), append_comment);
+
+    let compact_comment = ToKeeper::Compact { keep, tag: 14, entry: csnap };
+    assert_eq!(postcard::from_bytes::<ToKeeper>(&postcard::to_stdvec(&compact_comment).unwrap()).unwrap(), compact_comment);
+
+    let from_comment = FromKeeper::Entry { keep, seq: 15, entry: cupd };
+    assert_eq!(postcard::from_bytes::<FromKeeper>(&postcard::to_stdvec(&from_comment).unwrap()).unwrap(), from_comment);
+
+    // CAP_KEEP_COMMENTS is distinct from CAP_KEEP and matches blake3("miref-cap:keep-comments-1")[..16].
+    assert_ne!(cap_keep_comments(), cap_keep());
+    let expected = blake3::hash(b"miref-cap:keep-comments-1");
+    assert_eq!(&cap_keep_comments()[..], &expected.as_bytes()[..16]);
+}
+
+#[test]
 fn unknown_future_variants_fail_to_decode_while_known_frames_still_decode() {
     assert!(postcard::from_bytes::<ToKeeper>(&unhex("0900")).is_err());
+    assert!(postcard::from_bytes::<ToKeeper>(&unhex("0a00")).is_err());
     assert!(postcard::from_bytes::<FromKeeper>(&unhex("0a00")).is_err());
     assert!(matches!(postcard::from_bytes::<ToKeeper>(&unhex(TO_CLOSE)).unwrap(), ToKeeper::Close { .. }));
     assert!(matches!(postcard::from_bytes::<FromKeeper>(&unhex(FROM_NACK)).unwrap(), FromKeeper::Nack { .. }));

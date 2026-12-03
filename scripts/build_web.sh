@@ -12,6 +12,8 @@ source scripts/web_env.sh
 if [ -n "${MIREF_N0_API_KEY:-}" ]; then
   export MIREF_N0_API_KEY
 fi
+# Public OAuth client identifier for the browser application.
+export MIREF_WEB_OAUTH_CLIENT_ID="${MIREF_WEB_OAUTH_CLIENT_ID:-}"
 
 WORK="$ROOT/web/.build"
 rm -rf "$WORK"; mkdir -p "$WORK"
@@ -22,8 +24,8 @@ WASM_BR_LIMIT="${WASM_BR_LIMIT:-3600000}"  # ~3.43 MiB (was 3.2 MiB per docs/spe
 JS_BR_LIMIT="${JS_BR_LIMIT:-450000}"
 
 if [ -d crates/miref-web ]; then
-  # Size-tuned release for the web: opt-level s, fat LTO, keep symbols for wasm-bindgen (2.87 MB brotli vs 3.36).
-  CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_LTO=true CARGO_PROFILE_RELEASE_STRIP=false \
+  # Size-tuned release for the web: opt-level z, fat LTO, keep symbols for wasm-bindgen.
+  CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_PROFILE_RELEASE_LTO=true CARGO_PROFILE_RELEASE_STRIP=false \
     wasm-pack build crates/miref-web --target web --release --out-dir "$ROOT/web/src/wasm" -- --features external-locales
   for f in web/src/wasm/*_bg.wasm; do
     wasm-opt -Os --all-features "$f" -o "$f.opt" && mv "$f.opt" "$f"
@@ -87,6 +89,11 @@ fs.mkdirSync(pageOut, { recursive: true });
 fs.writeFileSync(path.join(pageOut, 'index.html'),
   page.replace(slot, `<meta name="miref-web" content="/web/${build}/" data-build="${build}" data-entry="${entry}" data-css="${css}">`));
 fs.copyFileSync(path.join(pageDir, 'boot.js'), path.join(pageOut, 'boot.js'));
+const authOut = path.join(outRoot, 'auth');
+fs.mkdirSync(authOut, { recursive: true });
+for (const name of ['callback.html', 'callback.js']) {
+  fs.copyFileSync(path.join(pageDir, '../auth', name), path.join(authOut, name));
+}
 const now = new Date(); fs.utimesSync(out, now, now); // the build folder stays the newest entry in dist/web
 const pad = (s, n) => String(s).padStart(n);
 console.log(`\nbuild ${build} -> ${path.relative(process.cwd(), out)}`);

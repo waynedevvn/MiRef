@@ -903,6 +903,7 @@ impl Broker {
                             let _ = tx.send(AuthDelivery::To(sub, auth::In::Failed(err)));
                         }
                     },
+                    auth::Out::CancelSignIn => {}
                 }
                 wake();
             });
@@ -1590,7 +1591,9 @@ fn out_board(out: &net::Out) -> Option<&str> {
         | net::Out::KeepClose { board }
         | net::Out::KeepSend { board, .. }
         | net::Out::KeepBlobs { board, .. }
-        | net::Out::KeepRecord { board, .. } => Some(board.as_str()),
+        | net::Out::KeepRecord { board, .. }
+        | net::Out::CommentsJoin { board, .. }
+        | net::Out::CommentsDoc { board, .. } => Some(board.as_str()),
         net::Out::Start { .. } | net::Out::UpdateUser { .. } | net::Out::Keeper { .. } => None,
     }
 }
@@ -1613,7 +1616,10 @@ fn in_board(incoming: &net::In) -> Option<&str> {
         | net::In::KeeperDown { board }
         | net::In::KeeperFrame { board, .. }
         | net::In::KeepRecord { board, .. }
-        | net::In::KeptBlob { board, .. } => Some(board.as_str()),
+        | net::In::KeptBlob { board, .. }
+        | net::In::PeerCaps { board, .. }
+        | net::In::CommentsHello { board, .. }
+        | net::In::CommentsUpdate { board, .. } => Some(board.as_str()),
         net::In::Started { .. } | net::In::FirewallBlocked(_) | net::In::Error(_) => None,
     }
 }
@@ -1654,6 +1660,9 @@ pub(crate) fn apply_net_out(handle: &SyncHandle, user: &UserInfo, out: net::Out)
                 .collect(),
         ),
         net::Out::KeepRecord { board, bytes } => handle.send_keep(&board, bytes),
+        net::Out::CommentsJoin { board, version } => handle.join_comments(&board, version),
+        net::Out::CommentsDoc { board, to: Some(node), bytes } => handle.send_comments_to(&board, &node, bytes),
+        net::Out::CommentsDoc { board, to: None, bytes } => handle.send_comments(&board, bytes),
     }
 }
 
@@ -1692,6 +1701,9 @@ pub(crate) fn map_sync_event(event: SyncEvent) -> Option<net::In> {
         SyncEvent::KeptBlob { board, hash, ok, ct_hash } => net::In::KeptBlob { board, hash, ok, ct_hash },
         SyncEvent::Error(msg) => net::In::Error(msg),
         SyncEvent::LiveFrame { .. } => return None,
+        SyncEvent::PeerCaps { board, node, share2 } => net::In::PeerCaps { board, node, share2 },
+        SyncEvent::CommentsHello { board, node, version } => net::In::CommentsHello { board, node, version },
+        SyncEvent::CommentsUpdate { board, node, bytes } => net::In::CommentsUpdate { board, node, bytes },
     })
 }
 

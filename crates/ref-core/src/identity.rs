@@ -113,15 +113,20 @@ pub(crate) fn remember_mine(core: &Core, key: &str) {
     let _ = core.store.write(&mine_path(&board), &bytes);
 }
 
+/// Whether comment `key` on the open board is mine under `expected_id`.
+pub(crate) fn is_mine_as(core: &Core, key: &str, author_id: &str, expected_id: &str) -> bool {
+    let id = author_id.trim();
+    if !id.is_empty() && id != expected_id {
+        return false;
+    }
+    with_mine(core, |keys| keys.contains(key))
+}
+
 /// Whether comment `key` on the open board is mine: I posted it from this device and its stored
 /// author id, when it has one, is still mine. A peer writing my id into its own comment does not
 /// make it mine, and an older build that drops `author_id` on rewrite does not take mine away.
 pub fn is_mine(core: &Core, key: &str, author_id: &str) -> bool {
-    let id = author_id.trim();
-    if !id.is_empty() && id != self::author_id(core) {
-        return false;
-    }
-    with_mine(core, |keys| keys.contains(key))
+    is_mine_as(core, key, author_id, &self::author_id(core))
 }
 
 #[cfg(test)]

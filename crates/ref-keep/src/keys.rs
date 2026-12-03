@@ -7,6 +7,8 @@ use sha2::{Digest, Sha512};
 
 /// Context for deriving `K_doc_e` from `BCK_e`.
 pub const CTX_DOC: &str = "miref-keep doc v1";
+/// Context for deriving the comments document key from `BCK_e`.
+pub const CTX_COMMENTS: &str = "miref-keep comments v1";
 /// Context for deriving `K_id_e` from `BCK_e`.
 pub const CTX_BLOB_ID: &str = "miref-keep blob-id v1";
 /// Context for deriving per-blob encryption keys from `BCK_e || file_hash`.
@@ -23,6 +25,7 @@ pub const CTX_VV: &str = "miref-keep vv v1";
 const PREFIX_SALT: &[u8] = b"miref-keep-salt-v1\0";
 const PREFIX_KEEP_ID: &[u8] = b"miref-keep-id-v1\0";
 const PREFIX_LINK_ID: &[u8] = b"miref-keep-link-id-v1\0";
+const PREFIX_PASSWORD_LINK_ID: &[u8] = b"miref-keep-password-link-id-v1\0";
 
 /// 32 cryptographically random bytes from the operating system (or browser Web Crypto on wasm).
 pub fn random32() -> [u8; 32] {
@@ -41,6 +44,11 @@ pub fn random24() -> [u8; 24] {
 /// `K_doc_e = derive("miref-keep doc v1", BCK_e)`.
 pub fn doc_key(bck: &[u8; 32]) -> [u8; 32] {
     blake3::derive_key(CTX_DOC, bck)
+}
+
+/// Derive the comments document key for an epoch.
+pub fn comments_key(bck: &[u8; 32]) -> [u8; 32] {
+    blake3::derive_key(CTX_COMMENTS, bck)
 }
 
 /// `K_id_e = derive("miref-keep blob-id v1", BCK_e)`.
@@ -85,6 +93,19 @@ pub fn link_id_hash(salt: &[u8; 32], link_id: &str) -> [u8; 16] {
     h.update(PREFIX_LINK_ID);
     h.update(salt);
     h.update(link_id.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    out
+}
+
+/// Identify a password-protected link by its id and current hex-encoded secret hash.
+pub fn link_id_hash_with_secret(salt: &[u8; 32], link_id: &str, secret_hash: &str) -> [u8; 16] {
+    let mut h = blake3::Hasher::new();
+    h.update(PREFIX_PASSWORD_LINK_ID);
+    h.update(salt);
+    h.update(link_id.as_bytes());
+    h.update(b"\0");
+    h.update(secret_hash.as_bytes());
     let mut out = [0u8; 16];
     out.copy_from_slice(&h.finalize().as_bytes()[..16]);
     out

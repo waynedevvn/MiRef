@@ -209,6 +209,104 @@ pub(crate) fn decode_ui_json(value: &serde_json::Value) -> Option<ref_core::ui::
     }
 }
 
+/// Read the callback's state and token. Both fields use URL-safe alphabets.
+pub(crate) fn auth_response<'a>(hash: &'a str, expected: &str) -> Option<Result<&'a str, ()>> {
+    if hash.len() > 40 * 1024 {
+        return None;
+    }
+    let mut state = None;
+    let mut token = None;
+    let mut error = None;
+    for (name, value) in hash.strip_prefix('#')?.split('&').filter_map(|part| part.split_once('=')) {
+        let slot = match name {
+            "state" => &mut state,
+            "id_token" => &mut token,
+            "error" => &mut error,
+            _ => continue,
+        };
+        if slot.replace(value).is_some() {
+            return None;
+        }
+    }
+    if state != Some(expected) {
+        return None;
+    }
+    match (token, error) {
+        (Some(token), None) => Some(Ok(token)),
+        (None, Some(_)) => Some(Err(())),
+        _ => None,
+    }
+}
+
+/// Pick a thread target through the same visible-item hit test the canvas uses.
+pub(crate) fn comment_selection(core: &ref_core::Core, at: [f64; 2]) -> Vec<String> {
+    let Some(board) = core.board().filter(|_| core.board_visible()) else { return Vec::new(); };
+    let camera = core.shown_camera();
+    let visible: Vec<_> = board.items().into_iter().filter(|item| core.modes().shows(item))
+        .map(|item| core.render_item(item)).collect();
+    let items: Vec<_> = visible.iter().map(|item| item.as_ref()).collect();
+    ref_core::select::hit_any_at(&items, camera.to_world(at), camera.zoom)
+        .map(|index| items[index].id.clone()).into_iter().collect()
+}
+
+/// The core verifies the JWT. Here the expiry claim is used only to decide cache freshness.
+pub(crate) fn auth_expiry_ms(token: &str) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    struct Claims { exp: u64 }
+
+    let payload = token.split('.').nth(1)?;
+    let mut bytes = Vec::with_capacity(payload.len() * 3 / 4);
+    let mut acc = 0u16;
+    let mut bits = 0;
+    for byte in payload.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u16::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((acc >> bits) as u8);
+        }
+    }
+    serde_json::from_slice::<Claims>(&bytes).ok()?.exp.checked_mul(1000)
+}
+
+pub(crate) fn oauth_query(value: &str) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn random_auth_state() -> Option<String> {
+    use js_sys::{Function, Reflect, Uint8Array};
+    use wasm_bindgen::{JsCast, JsValue};
+
+    let crypto = Reflect::get(&js_sys::global(), &JsValue::from_str("crypto")).ok()?;
+    let random: Function = Reflect::get(&crypto, &JsValue::from_str("getRandomValues")).ok()?.dyn_into().ok()?;
+    let bytes = Uint8Array::new_with_length(32);
+    random.call1(&crypto, &bytes).ok()?;
+    Some(ref_keep::encode_hex(&bytes.to_vec()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn random_auth_state() -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

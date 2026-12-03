@@ -58,6 +58,43 @@ describe('E11 PanelHost anchors, synchronous effects, uiKey, focusUi & keepTextF
     await server?.close();
   });
 
+  it('mounts comments beside the board or selected item and as a single phone sheet', async () => {
+    const thread = (title: string) => ({
+      id: 'comments', widget: { type: 'stack', gap: 8 },
+      children: [{ id: 'comments:title', widget: { type: 'text', text: title, tone: 'normal' }, children: [] }],
+    });
+    const panels = { comments: thread('Board comments'), itemComments: thread('Item comments') };
+    const mount = async (item: boolean) => {
+      await page.evaluate(({ panels, item }) => {
+        const h = (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest;
+        h.mount({
+          panels: item ? panels : { comments: panels.comments },
+          anchors: { selectionBox: [110, 150, 100, 80], topLabelLift: 0 },
+        });
+      }, { panels, item });
+    };
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await mount(true);
+    expect(await page.getByRole('heading', { name: 'Board comments' }).isVisible()).toBe(true);
+    const item = page.locator('[data-panel="itemComments"]');
+    expect((await item.boundingBox())?.x).toBeGreaterThan(210);
+
+    await page.setViewportSize({ width: 375, height: 800 });
+    await mount(true);
+    const sheet = page.getByRole('dialog', { name: 'Item comments' });
+    expect(await sheet.isVisible()).toBe(true);
+    expect(await page.getByRole('heading', { name: 'Board comments' }).count()).toBe(0);
+    await sheet.getByRole('button', { name: 'Close' }).focus();
+    await page.keyboard.press('Escape');
+    const calls = await page.evaluate(() => (window as unknown as { __mirefLayoutTest: LayoutHarness }).__mirefLayoutTest.getRecords());
+    expect(calls).toContainEqual({ method: 'ui', args: ['itemComments', 'comments:item-close', null] });
+
+    await mount(false);
+    expect(await page.getByRole('dialog', { name: 'Board comments' }).isVisible()).toBe(true);
+    await page.setViewportSize({ width: 1280, height: 800 });
+  });
+
   it('places selection bar and contextMenu from E5 overlay anchors (prop and app.overlay())', async () => {
     const selTree = loadFixture('editor-selection-image');
     const ctxTree = loadFixture('editor-contextMenu-canvas');

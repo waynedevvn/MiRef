@@ -139,6 +139,13 @@ pub enum ToKeeper {
     Account {
         token: String,
     },
+    PutV2 {
+        keep: [u8; 16],
+        tag: u32,
+        record: SignedKeep,
+        snapshot: Option<Entry>,
+        comment_snapshot: Option<Entry>,
+    },
 }
 
 /// Keeper -> client control-stream messages. Append-only enum.

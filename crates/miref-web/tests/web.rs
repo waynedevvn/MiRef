@@ -116,6 +116,8 @@ fn seed_board_with_role(
             role: Role::Owner,
             nodes: vec![owner_node.clone()],
             picture: String::new(),
+            expires_ms: None,
+            sub: String::new(),
         }],
         signer: owner_node.clone(),
         recovery: vec![],
@@ -126,7 +128,10 @@ fn seed_board_with_role(
             name: "Web Guest".into(),
             role,
             link: "l1".into(),
+            expires_ms: None,
         }],
+        domains: vec![],
+        at_ms: None,
     };
     let mut sign_msg = b"miref-board-access-v1\0".to_vec();
     sign_msg.extend(serde_json::to_vec(&body).unwrap());
@@ -395,7 +400,7 @@ fn malformed_js_inputs_never_panic() {
     // NaN / unknown inputs are safely ignored.
     app.set_viewport(f64::NAN, -10.0, 0.0, None, None, None, None);
     app.pointer("bogus", 0, f64::NAN, f64::INFINITY, 99, 0, "touch", 0, 0.0);
-    app.wheel(f64::NAN, 0.0, 1.0, 1.0, 0);
+    app.wheel(f64::NAN, 0.0, 1.0, 1.0, 0, None);
     app.pinch(0.0, 0.0, f64::NAN, f64::INFINITY, 0.0);
     app.ui("unknownPanel", "x", JsValue::from_str("val"));
     assert!(app.decode_image(b"not an image", 256).is_null());

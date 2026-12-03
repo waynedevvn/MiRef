@@ -19,8 +19,8 @@ export function openPopoverIn(node: UiNode): string | null {
 
 /**
  * The top phone menu or sheet which Escape / Android back closes (spec 2026-11-22): the app menu
- * sheet, then a context menu, a bar's menu or sheet, then the properties sheet. A popover opened
- * inside properties (Adjust Color) is dismissed first; the sheet itself only closes once none is open.
+ * sheet, then a context menu, a bar's menu or sheet, then a side panel's sheet. Dismiss a popover
+ * inside a sheet before closing the sheet itself.
  */
 export function topPhoneOverlay(input: {
   isPhone: boolean;
@@ -28,6 +28,8 @@ export function topPhoneOverlay(input: {
   contextMenu: UiNode | null;
   bars: ReadonlyArray<readonly [string, UiNode | null]>;
   properties: UiNode | null;
+  comments?: UiNode | null;
+  itemComments?: UiNode | null;
 }): PhoneOverlay | null {
   if (!input.isPhone) return null;
   if (input.mainMenu && input.mainMenu.children.length > 1) {
@@ -38,10 +40,16 @@ export function topPhoneOverlay(input: {
     const id = node ? openPopoverIn(node) : null;
     if (id) return { panel: name, id, close: 'key' };
   }
-  if (input.properties) {
-    const id = openPopoverIn(input.properties);
-    if (id) return { panel: 'properties', id, close: 'key' };
-    return { panel: 'properties', id: 'properties:close', close: 'click' };
+  const sheets = [
+    ['itemComments', input.itemComments, 'comments:item-close'],
+    ['comments', input.comments, 'comments:close'],
+    ['properties', input.properties, 'properties:close'],
+  ] as const;
+  for (const [panel, node, closeId] of sheets) {
+    if (!node) continue;
+    const id = openPopoverIn(node);
+    if (id) return { panel, id, close: 'key' };
+    return { panel, id: closeId, close: 'click' };
   }
   return null;
 }

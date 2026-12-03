@@ -157,6 +157,8 @@ fn setup_owner_and_guest(
             role: access::Role::Owner,
             nodes: vec![owner_node.clone()],
             picture: String::new(),
+            expires_ms: None,
+            sub: String::new(),
         }],
         signer: owner_node.clone(),
         ..Default::default()
@@ -2204,6 +2206,8 @@ fn viewer_and_guest_never_forward_and_inactive_first_receipt_never_forwards() {
         role: access::Role::Viewer,
         nodes: vec![member_viewer_node.clone()],
         picture: String::new(),
+        expires_ms: None,
+        sub: String::new(),
     });
     let signed_rec = sign_access_record(&owner_dev, rec.body);
     let rec_json = serde_json::to_vec(&signed_rec).unwrap();
@@ -2309,6 +2313,7 @@ fn dial_peers_excludes_guests_so_offline_owner_bounds_dial_targets() {
             name: format!("Old Guest {i}"),
             role: access::Role::Editor,
             link: "l1".into(),
+            expires_ms: None,
         });
     }
     assert_eq!(rec.body.guests.len(), 30);

@@ -154,6 +154,7 @@ pub enum Msg {
 struct Board {
     tag: Tag,
     version: Vec<u8>,
+    comments_version: Option<Vec<u8>>,
     /// latest local presence (also greets peers that join later)
     presence: Option<Presence>,
     presence_dirty: bool,
@@ -173,6 +174,7 @@ struct Peer {
     /// Boards reported via `PeerSeen`, including peers still waiting for admission.
     seen_boards: HashSet<String>,
     sent_join: HashSet<String>,
+    sent_comments_join: HashSet<String>,
     /// boards confirmed both ways
     boards: HashSet<String>,
     haves: HashMap<String, HashSet<String>>,
@@ -183,6 +185,7 @@ struct Peer {
     mesh: PeerMesh,
     /// latest `Hello` carried `CAP_KEEP`
     keep_cap: bool,
+    share2_cap: bool,
     /// latest `Hello` carried `CAP_PRESENCE_LIVE`
     live_cap: bool,
     /// The selected path has a local-network remote address.
@@ -286,6 +289,10 @@ fn cap_keep() -> Tag {
     ref_keep::cap_keep()
 }
 
+fn cap_share2() -> Tag {
+    crate::cap_share2()
+}
+
 fn cap_presence_live() -> Tag {
     mesh::cap_tag("presence-live-1")
 }
@@ -301,6 +308,7 @@ fn hello_tags(boards: impl Iterator<Item = Tag>, policy: &mesh::Policy) -> Vec<T
         tags.push(cap_relay_only());
     }
     tags.push(cap_keep());
+    tags.push(cap_share2());
     tags.push(cap_presence_live());
     tags
 }
@@ -1111,6 +1119,35 @@ impl Node {
                     }
                 }
             }
+            Command::CommentsJoin { board, version } => {
+                if let Some(b) = self.boards.get_mut(&board) {
+                    b.comments_version = Some(version.clone());
+                }
+                let policy = self.board_policy(&board);
+                for p in self.peers.values_mut() {
+                    if p.boards.contains(&board)
+                        && p.share2_cap
+                        && board_policy::path_allows(&policy, p.lan)
+                    {
+                        p.sent_comments_join.insert(board.clone());
+                        p.send(Ctrl::CommentsJoin { board: board.clone(), version: version.clone() });
+                    }
+                }
+            }
+            Command::CommentsDoc { board, bytes, to } => {
+                if bytes.len() > wire::MAX_FRAME as usize {
+                    return;
+                }
+                for (id, p) in &self.peers {
+                    if p.share2_cap
+                        && p.boards.contains(&board)
+                        && self.board_path_ok(id, &board)
+                        && to.as_ref().is_none_or(|n| n == &id.to_string())
+                    {
+                        p.send(Ctrl::CommentsDoc { board: board.clone(), bytes: bytes.clone() });
+                    }
+                }
+            }
             Command::Presence(board, p) => {
                 if let Some(b) = self.boards.get_mut(&board) {
                     b.presence = Some(p);
@@ -1311,8 +1348,14 @@ impl Node {
     }
 
     fn peer_seen(&mut self, id: EndpointId, board: String) {
-        self.peers.get_mut(&id).expect("peer").seen_boards.insert(board.clone());
-        self.events.send(SyncEvent::PeerSeen { board, node: id.to_string() });
+        let peer = self.peers.get_mut(&id).expect("peer");
+        peer.seen_boards.insert(board.clone());
+        let node = id.to_string();
+        if !peer.boards.contains(&board) {
+            // A signed access record may be needed to confirm the board in the first place.
+            self.events.send(SyncEvent::PeerCaps { board: board.clone(), node: node.clone(), share2: peer.share2_cap });
+        }
+        self.events.send(SyncEvent::PeerSeen { board, node });
     }
 
     fn board_errors_remove(&self, board: &str) {
@@ -1498,6 +1541,7 @@ impl Node {
         let was_confirmed = peer.boards.remove(board);
         let was_seen = peer.seen_boards.remove(board);
         peer.sent_join.remove(board);
+        peer.sent_comments_join.remove(board);
         peer.haves.remove(board);
         peer.views.remove(board);
         peer.presence_sent.remove(board);
@@ -1683,6 +1727,7 @@ impl Node {
         let b = self.boards.entry(board.clone()).or_insert_with(|| Board {
             tag,
             version: vec![],
+            comments_version: None,
             presence: None,
             presence_dirty: false,
             ticket_peers: HashSet::new(),
@@ -1778,6 +1823,7 @@ impl Node {
         self.mesh_waiting.retain(|(b, _), _| b != board);
         for (id, p) in self.peers.iter_mut() {
             p.sent_join.remove(board);
+            p.sent_comments_join.remove(board);
             p.seen_boards.remove(board);
             p.mesh.forget(board);
             if p.boards.remove(board) {
@@ -1806,6 +1852,7 @@ impl Node {
                 for (id, p) in self.peers.iter_mut() {
                     if !set.contains(&id.to_string()) && p.boards.remove(&board) {
                         p.sent_join.remove(&board);
+                        p.sent_comments_join.remove(&board);
                         p.mesh.forget(&board);
                         self.mesh.drop_advertiser(Some(&board), id.as_bytes());
                         p.send(Ctrl::Leave { board: board.clone() });
@@ -1949,12 +1996,14 @@ impl Node {
             tags: HashSet::new(),
             seen_boards: HashSet::new(),
             sent_join: HashSet::new(),
+            sent_comments_join: HashSet::new(),
             boards: HashSet::new(),
             haves: HashMap::new(),
             views: HashMap::new(),
             presence_sent: HashMap::new(),
             mesh: PeerMesh { mesh_opened: mesh_dial.then(Instant::now), ..PeerMesh::default() },
             keep_cap: false,
+            share2_cap: false,
             live_cap: false,
             lan,
         };
@@ -2361,18 +2410,32 @@ impl Node {
                     .collect();
                 let p = self.peers.get_mut(&id).expect("peer");
                 let changed = p.user.as_ref() != Some(&user);
+                let prev_had_hello = p.user.is_some();
+                let prev_share2 = p.share2_cap;
                 let active_boards: Vec<String> = p.boards.iter().cloned().collect();
                 p.user = Some(user.clone());
                 p.tags = tags.into_iter().collect();
                 p.mesh.cap = p.tags.contains(&cap_mesh());
                 p.mesh.relay_only = p.tags.contains(&cap_relay_only());
                 p.keep_cap = p.tags.contains(&cap_keep());
+                p.share2_cap = p.tags.contains(&cap_share2());
                 p.live_cap = p.tags.contains(&cap_presence_live());
                 let peer_relay_only = p.mesh.relay_only;
                 note_relay_proven(&mut self.relay_ever_online, peer_relay_only);
                 if changed {
-                    for board in active_boards {
-                        self.events.send(SyncEvent::PeerUp { board, node: node.clone(), user: user.clone() });
+                    for board in &active_boards {
+                        self.events.send(SyncEvent::PeerUp { board: board.clone(), node: node.clone(), user: user.clone() });
+                    }
+                }
+                if !prev_had_hello || p.share2_cap != prev_share2 {
+                    for board in &active_boards {
+                        self.events.send(SyncEvent::PeerCaps { board: board.clone(), node: node.clone(), share2: p.share2_cap });
+                        if p.share2_cap && !blocked.contains(board) && !p.sent_comments_join.contains(board) {
+                            if let Some(cv) = self.boards.get(board).and_then(|b| b.comments_version.clone()) {
+                                p.sent_comments_join.insert(board.clone());
+                                p.send(Ctrl::CommentsJoin { board: board.clone(), version: cv });
+                            }
+                        }
                     }
                 }
                 let lost: Vec<String> = p.seen_boards.union(&p.boards)
@@ -2441,10 +2504,32 @@ impl Node {
                     if let Some(pr) = self.boards.get(&board).and_then(|b| b.presence.clone()) {
                         p.send(build_presence_ctrl(p.live_cap, board.clone(), &pr));
                     }
+                    if p.share2_cap && !p.sent_comments_join.contains(&board) {
+                        if let Some(cv) = self.boards.get(&board).and_then(|b| b.comments_version.clone()) {
+                            p.sent_comments_join.insert(board.clone());
+                            p.send(Ctrl::CommentsJoin { board: board.clone(), version: cv });
+                        }
+                    }
                     self.events.send(SyncEvent::PeerUp { board: board.clone(), node: node.clone(), user });
+                    self.events.send(SyncEvent::PeerCaps { board: board.clone(), node: node.clone(), share2: p.share2_cap });
                 }
                 self.events.send(SyncEvent::DocHello { board, node, version });
                 self.schedule();
+            }
+            Ctrl::CommentsJoin { board, version } => {
+                if self.confirmed(&id, &board)
+                    && self.board_path_ok(&id, &board)
+                    && self.peers.get(&id).is_some_and(|p| p.share2_cap)
+                {
+                    if let Some(local) = self.boards.get(&board).and_then(|b| b.comments_version.clone()) {
+                        if let Some(p) = self.peers.get_mut(&id) {
+                            if p.sent_comments_join.insert(board.clone()) {
+                                p.send(Ctrl::CommentsJoin { board: board.clone(), version: local });
+                            }
+                        }
+                    }
+                    self.events.send(SyncEvent::CommentsHello { board, node, version });
+                }
             }
             Ctrl::Leave { board } => {
                 let p = self.peers.get_mut(&id).expect("peer");
@@ -2467,6 +2552,15 @@ impl Node {
             Ctrl::Doc { board, bytes } => {
                 if self.confirmed(&id, &board) && self.board_path_ok(&id, &board) {
                     self.events.send(SyncEvent::DocUpdate { board, node, bytes });
+                }
+            }
+            Ctrl::CommentsDoc { board, bytes } => {
+                if self.confirmed(&id, &board)
+                    && self.board_path_ok(&id, &board)
+                    && self.peers.get(&id).is_some_and(|p| p.share2_cap)
+                    && bytes.len() <= wire::MAX_FRAME as usize
+                {
+                    self.events.send(SyncEvent::CommentsUpdate { board, node, bytes });
                 }
             }
             Ctrl::Presence { board, presence } => {
@@ -3192,11 +3286,11 @@ mod tests {
         let board = board_tag("b1");
         let off = mesh::Policy { enabled: false, native_pairs: false, relay_only: false };
         let native = mesh::Policy { enabled: true, native_pairs: false, relay_only: false };
-        assert_eq!(hello_tags([board].into_iter(), &off), vec![board, cap_keep(), cap_presence_live()]);
-        assert_eq!(hello_tags([board].into_iter(), &native), vec![board, cap_mesh(), cap_keep(), cap_presence_live()]);
+        assert_eq!(hello_tags([board].into_iter(), &off), vec![board, cap_keep(), cap_share2(), cap_presence_live()]);
+        assert_eq!(hello_tags([board].into_iter(), &native), vec![board, cap_mesh(), cap_keep(), cap_share2(), cap_presence_live()]);
         assert_eq!(
             hello_tags([board].into_iter(), &RELAY_ONLY),
-            vec![board, cap_mesh(), cap_relay_only(), cap_keep(), cap_presence_live()]
+            vec![board, cap_mesh(), cap_relay_only(), cap_keep(), cap_share2(), cap_presence_live()]
         );
     }
 
@@ -3242,6 +3336,7 @@ mod tests {
         let mut board = Board {
             tag: board_tag("b1"),
             version: vec![1],
+            comments_version: None,
             presence: Some(live_presence.clone()),
             presence_dirty: true,
             ticket_peers: HashSet::new(),
@@ -3801,12 +3896,14 @@ mod tests {
                     tags: HashSet::new(),
                     seen_boards: HashSet::new(),
                     sent_join: HashSet::new(),
+                    sent_comments_join: HashSet::new(),
                     boards: HashSet::new(),
                     haves: HashMap::new(),
                     views: HashMap::new(),
                     presence_sent: HashMap::new(),
                     mesh: PeerMesh::default(),
                     keep_cap: true,
+                    share2_cap: true,
                     live_cap: true,
                     lan,
                 },
@@ -4304,12 +4401,14 @@ mod tests {
                 tags: HashSet::new(),
                 seen_boards: HashSet::new(),
                 sent_join: HashSet::new(),
+                sent_comments_join: HashSet::new(),
                 boards: HashSet::new(),
                 haves: HashMap::new(),
                 views: HashMap::new(),
                 presence_sent: HashMap::new(),
                 mesh: PeerMesh::default(),
                 keep_cap: false,
+                share2_cap: false,
                 live_cap: false,
                 lan: true,
             },
@@ -4397,6 +4496,104 @@ mod tests {
         assert!(!h.node.boards[board].presence_dirty);
         assert!(h.drain_ctrl().iter().any(|c| matches!(c, Ctrl::PresenceLive { live, .. } if live == &[1, 42])));
         assert!(matches!(legacy_rx.try_recv().unwrap(), Ctrl::Presence { .. }));
+
+        h.shutdown();
+    }
+
+    #[test]
+    fn node_comments_gating_and_legacy_peer_isolation() {
+        let mut h = NodeHarness::new(None, true);
+        let rt_handle = h.rt.handle().clone();
+        let _rt = rt_handle.enter();
+        let cap_id = h.peer_id;
+        let legacy_id = key(78);
+        let (legacy_tx, mut legacy_rx) = mpsc::unbounded_channel();
+        let conn_clone = h.node.peers.get(&cap_id).unwrap().conn.clone();
+        h.node.peers.insert(
+            legacy_id,
+            Peer {
+                conn: conn_clone,
+                sid: h.peer_sid + 1,
+                outgoing: true,
+                out: legacy_tx,
+                user: None,
+                tags: HashSet::new(),
+                seen_boards: HashSet::new(),
+                sent_join: HashSet::new(),
+                sent_comments_join: HashSet::new(),
+                boards: HashSet::new(),
+                haves: HashMap::new(),
+                views: HashMap::new(),
+                presence_sent: HashMap::new(),
+                mesh: PeerMesh::default(),
+                keep_cap: true,
+                share2_cap: false,
+                live_cap: true,
+                lan: true,
+            },
+        );
+
+        // Hello advertises CAP_SHARE2.
+        let Ctrl::Hello { tags: local_tags, .. } = h.node.hello(true) else { panic!("expected Hello") };
+        assert!(local_tags.contains(&cap_share2()));
+
+        let board = "b-comments";
+        h.node.handle(Msg::Cmd(Command::Join { board: board.into(), version: vec![1], peers: vec![] }));
+        let _ = h.drain_ctrl();
+        while legacy_rx.try_recv().is_ok() {}
+
+        let user = UserInfo { user_id: "u".into(), name: "Peer".into(), color: [1, 2, 3] };
+        let btag = board_tag(board);
+
+        // Unconfirmed peer cannot deliver CommentsJoin or CommentsDoc.
+        h.node.frame(cap_id, Ctrl::CommentsJoin { board: board.into(), version: vec![9] });
+        h.node.frame(cap_id, Ctrl::CommentsDoc { board: board.into(), bytes: vec![1, 2, 3] });
+        assert!(h.drain_events().is_empty());
+
+        // Access messages can arrive before Join, so report the capability before PeerSeen.
+        for (id, share2, tags) in [(cap_id, true, vec![btag, cap_share2()]), (legacy_id, false, vec![btag])] {
+            h.node.frame(id, Ctrl::Hello { user: user.clone(), tags });
+            let node = id.to_string();
+            let caps = SyncEvent::PeerCaps { board: board.into(), node: node.clone(), share2 };
+            let seen = SyncEvent::PeerSeen { board: board.into(), node };
+            assert!(h.node.peers[&id].boards.is_empty());
+            assert_eq!(h.drain_events(), vec![caps, seen]);
+        }
+
+        h.node.frame(cap_id, Ctrl::Join { board: board.into(), version: vec![1] });
+        h.node.frame(legacy_id, Ctrl::Join { board: board.into(), version: vec![1] });
+
+        let evs = h.drain_events();
+        assert!(evs.iter().any(|e| matches!(e, SyncEvent::PeerCaps { board: b, node, share2: true } if b == board && node == &cap_id.to_string())));
+        assert!(evs.iter().any(|e| matches!(e, SyncEvent::PeerCaps { board: b, node, share2: false } if b == board && node == &legacy_id.to_string())));
+        let _ = h.drain_ctrl();
+        while legacy_rx.try_recv().is_ok() {}
+
+        // Outgoing join_comments and send_comments reach cap_id only; legacy_id gets nothing.
+        h.node.handle(Msg::Cmd(Command::CommentsJoin { board: board.into(), version: vec![4, 5] }));
+        h.node.handle(Msg::Cmd(Command::CommentsDoc { board: board.into(), bytes: vec![7, 8, 9], to: None }));
+        h.node.handle(Msg::Cmd(Command::CommentsDoc {
+            board: board.into(),
+            bytes: vec![10],
+            to: Some(legacy_id.to_string()),
+        }));
+        let cap_ctrl = h.drain_ctrl();
+        assert!(cap_ctrl.iter().any(|c| matches!(c, Ctrl::CommentsJoin { board: b, version } if b == board && version == &[4, 5])));
+        assert!(cap_ctrl.iter().any(|c| matches!(c, Ctrl::CommentsDoc { board: b, bytes } if b == board && bytes == &[7, 8, 9])));
+        assert!(legacy_rx.try_recv().is_err(), "legacy peer without CAP_SHARE2 must never receive Ctrl::Comments*");
+
+        // Incoming CommentsJoin from cap_id emits CommentsHello without echoing a duplicate CommentsJoin (no ping-pong).
+        h.node.frame(cap_id, Ctrl::CommentsJoin { board: board.into(), version: vec![6] });
+        assert!(h.drain_events().iter().any(|e| matches!(e, SyncEvent::CommentsHello { board: b, version, .. } if b == board && version == &[6])));
+        assert!(h.drain_ctrl().is_empty(), "already sent CommentsJoin must not ping-pong");
+
+        // Incoming CommentsDoc from cap_id emits CommentsUpdate; from legacy_id is dropped.
+        h.node.frame(cap_id, Ctrl::CommentsDoc { board: board.into(), bytes: vec![42] });
+        assert!(h.drain_events().iter().any(|e| matches!(e, SyncEvent::CommentsUpdate { board: b, bytes, .. } if b == board && bytes == &[42])));
+
+        h.node.frame(legacy_id, Ctrl::CommentsJoin { board: board.into(), version: vec![1] });
+        h.node.frame(legacy_id, Ctrl::CommentsDoc { board: board.into(), bytes: vec![99] });
+        assert!(h.drain_events().is_empty());
 
         h.shutdown();
     }

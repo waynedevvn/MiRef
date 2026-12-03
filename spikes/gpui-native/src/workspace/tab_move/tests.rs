@@ -118,6 +118,8 @@ impl Fixture {
                 role: Role::Owner,
                 nodes: vec![node],
                 picture: String::new(),
+                expires_ms: None,
+                sub: String::new(),
             }],
             ..Default::default()
         };
