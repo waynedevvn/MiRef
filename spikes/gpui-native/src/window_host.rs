@@ -2046,8 +2046,10 @@ pub(crate) fn start_input_devices(cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Ok(event) = rx.recv().await {
             cx.update(|cx| {
-                let target = DesktopWorkspace::focused_window(cx)
-                    .or_else(|| cx.try_global::<DesktopWorkspace>()?.tabs.focused_window());
+                let target = input_target(
+                    DesktopWorkspace::focused_window(cx),
+                    cx.try_global::<DesktopWorkspace>().and_then(|ws| ws.tabs.focused_window()),
+                );
                 if let Some(id) = target {
                     deliver_to_active_tab(id, event, cx);
                 }
@@ -2055,6 +2057,11 @@ pub(crate) fn start_input_devices(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Window for an input-device event: the focused window, else the last active one (MiRef in the background).
+fn input_target(focused: Option<WindowId>, last_active: Option<WindowId>) -> Option<WindowId> {
+    focused.or(last_active)
 }
 
 pub(crate) fn deliver_to_active_tab(window_id: WindowId, event: Event, cx: &mut App) {
@@ -2261,6 +2268,15 @@ mod tests {
     use ref_core::{Core, Platform, Store, action::State, keys::parse_for, library};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn input_events_route_to_last_active_window_when_app_inactive() {
+        let mut ws = Workspace::<()>::new();
+        let (a, b) = (ws.create_window(), ws.create_window());
+        assert_eq!(input_target(Some(a), Some(b)), Some(a));
+        assert_eq!(input_target(None, Some(b)), Some(b));
+        assert_eq!(input_target(None, None), None);
+    }
 
     #[test]
     fn right_grab_keeps_the_press_point_under_the_cursor_from_the_first_frame() {

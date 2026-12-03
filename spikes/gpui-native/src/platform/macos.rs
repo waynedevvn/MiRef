@@ -1965,12 +1965,15 @@ const SCREEN_RECORDING_NOTICE: &str =
 unsafe extern "C" {
     static kCGColorSpaceSRGB: *const std::ffi::c_void;
     fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
     fn CGWindowListCreateImage(
         screen_bounds: NSRect,
         list_option: u32,
         window_id: u32,
         image_option: u32,
     ) -> *const std::ffi::c_void;
+    fn CGImageGetWidth(image: *const std::ffi::c_void) -> usize;
+    fn CGImageGetHeight(image: *const std::ffi::c_void) -> usize;
     fn CGColorSpaceCreateWithName(name: *const std::ffi::c_void) -> *const std::ffi::c_void;
     fn CGColorSpaceCreateDeviceRGB() -> *const std::ffi::c_void;
     fn CGBitmapContextCreate(
@@ -2014,23 +2017,29 @@ fn sample_screen_pixel_scaled(global_logical: [f64; 2], scale: f64) -> super::Sc
     const CG_NULL_WINDOW_ID: u32 = 0;
     const CG_WINDOW_IMAGE_BEST_RESOLUTION: u32 = 0;
     const CG_WINDOW_IMAGE_NOMINAL_RESOLUTION: u32 = 1 << 4;
-    const CG_IMAGE_ALPHA_NONE_SKIP_LAST: u32 = 5;
-    const CG_BITMAP_BYTE_ORDER_32_BIG: u32 = 2 << 12;
+    const CG_IMAGE_ALPHA_PREMULTIPLIED_FIRST: u32 = 2;
+    const CG_BITMAP_BYTE_ORDER_32_LITTLE: u32 = 2 << 12;
 
     if !unsafe { CGPreflightScreenCaptureAccess() } {
+        // Ask once per process so macOS lists MiRef under Screen Recording; the notice explains the rest.
+        static REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !REQUESTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            unsafe { CGRequestScreenCaptureAccess() };
+        }
         return super::ScreenPixelSample::PermissionDenied(
             ref_core::i18n::tr(SCREEN_RECORDING_NOTICE).into_owned(),
         );
     }
-    let ([sx, sy], step) = super::align_logical_sample_rect(global_logical, scale);
+    let ([sx, sy], frac) = super::capture_cell(global_logical);
     let image_option = if scale > 1.0 {
         CG_WINDOW_IMAGE_BEST_RESOLUTION
     } else {
         CG_WINDOW_IMAGE_NOMINAL_RESOLUTION
     };
+    // Whole-point 1×1 cell: CoreGraphics returns `scale × scale` pixels without rounding the rect.
     let rect = NSRect {
         origin: NSPoint { x: sx, y: sy },
-        size: NSSize { width: step, height: step },
+        size: NSSize { width: 1.0, height: 1.0 },
     };
     let Some(image) = Cf::new(unsafe {
         CGWindowListCreateImage(
@@ -2042,33 +2051,42 @@ fn sample_screen_pixel_scaled(global_logical: [f64; 2], scale: f64) -> super::Sc
     }) else {
         return super::ScreenPixelSample::Unavailable;
     };
+    let (w, h) = unsafe { (CGImageGetWidth(image.0), CGImageGetHeight(image.0)) };
+    if w == 0 || h == 0 || w > 16 || h > 16 {
+        return super::ScreenPixelSample::Unavailable;
+    }
     let space = Cf::new(unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) })
         .or_else(|| Cf::new(unsafe { CGColorSpaceCreateDeviceRGB() }));
     let Some(space) = space else {
         return super::ScreenPixelSample::Unavailable;
     };
-    let mut rgba = [0u8; 4];
+    // Draw at native size into a BGRA premultiplied buffer (no resampling), then pick the sub-pixel.
+    let stride = w * 4;
+    let mut buf = vec![0u8; stride * h];
     let Some(ctx) = Cf::new(unsafe {
         CGBitmapContextCreate(
-            rgba.as_mut_ptr().cast(),
-            1,
-            1,
+            buf.as_mut_ptr().cast(),
+            w,
+            h,
             8,
-            4,
+            stride,
             space.0,
-            CG_IMAGE_ALPHA_NONE_SKIP_LAST | CG_BITMAP_BYTE_ORDER_32_BIG,
+            CG_IMAGE_ALPHA_PREMULTIPLIED_FIRST | CG_BITMAP_BYTE_ORDER_32_LITTLE,
         )
     }) else {
         return super::ScreenPixelSample::Unavailable;
     };
     let dst = NSRect {
         origin: NSPoint { x: 0.0, y: 0.0 },
-        size: NSSize { width: 1.0, height: 1.0 },
+        size: NSSize { width: w as f64, height: h as f64 },
     };
-    // SAFETY: `ctx` writes into our 4-byte stack buffer `rgba` which outlives `ctx`.
+    // SAFETY: `ctx` writes into `buf`, which outlives `ctx`.
     unsafe { CGContextDrawImage(ctx.0, dst, image.0) };
     drop(ctx);
-    super::ScreenPixelSample::Color([rgba[0], rgba[1], rgba[2], 255])
+    match super::decode_bgra_pixel(&buf, w, h, stride, frac) {
+        Some(px) => super::ScreenPixelSample::Color(px),
+        None => super::ScreenPixelSample::Unavailable,
+    }
 }
 
 /// Hide the host window while per-image overlay child windows are active (`#101`).

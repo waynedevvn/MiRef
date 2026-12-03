@@ -1011,6 +1011,16 @@ mod tests {
     }
 
     #[test]
+    fn global_shortcut_runs_action_without_focus() {
+        let mut c = core(vec![node("a", 0., 0.)]);
+        let fx = c.dispatch(Event::GlobalShortcut(Action::AlwaysOnTop), &Default::default());
+        assert_eq!(c.modes.level, WindowLevel::Top);
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::Top, transparent: false, click_through: false, opacity: 1.,
+        }));
+    }
+
+    #[test]
     fn window_level_toggling_and_app_windows() {
         let mut c = core(vec![node("a", 0., 0.)]);
         assert_eq!(c.modes.level, WindowLevel::Normal);
@@ -1660,6 +1670,11 @@ pub struct OverlayItemWindow {
 }
 
 /// `Event::GlobalShortcut`: a system-wide hotkey fired while MiRef may be in the background (`v2-platform-input-hid`).
-pub fn on_global_shortcut(_core: &mut Core, _action: Action) -> Vec<Effect> {
-    Vec::new()
+/// It runs the action like a local `Event::Run`, so the window-level effects apply without MiRef being active.
+pub fn on_global_shortcut(core: &mut Core, action: Action, state: &crate::action::State) -> Vec<Effect> {
+    if crate::action::enabled_for(action, state, core.caps) {
+        core.run_action(action)
+    } else {
+        Vec::new()
+    }
 }

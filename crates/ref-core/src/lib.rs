@@ -853,6 +853,8 @@ struct CachedMultiScale {
 pub struct Core {
     pub(crate) platform: Platform,
     pub(crate) traffic_lights_shown: bool,
+    /// Last system-wide hotkey list handed to the shell; `None` until the start-up sync.
+    global_hotkeys_synced: Option<Vec<(Action, String)>>,
     pub(crate) caps: caps::Capabilities,
     pub(crate) store: Box<dyn Store>,
     pub(crate) settings: settings::Settings,
@@ -1026,6 +1028,7 @@ impl Core {
         let mut core = Self {
             platform: Platform::default(),
             traffic_lights_shown: true,
+            global_hotkeys_synced: None,
             caps: caps::Capabilities::default(),
             store,
             settings,
@@ -2108,6 +2111,11 @@ impl Core {
         self.gesture.active() || (self.editing_text && self.text_state.is_dragging())
     }
 
+    /// Whether a held-`S` colour probe gesture is running (the shell forwards drags outside the window to it).
+    pub fn color_probe_active(&self) -> bool {
+        self.gesture.is_color_probe()
+    }
+
     /// The pointer button that started the active gesture or inline text drag, if any.
     pub fn active_gesture_button(&self) -> Option<gesture::Button> {
         if self.gesture.active() {
@@ -2934,6 +2942,7 @@ impl Core {
             }
         }
         effects.extend(self.shell_changes(before));
+        self.sync_global_hotkeys_after(&mut effects);
         self.view_only = view_event
             && dirty_before == self.library.dirty
             && working_before == self.working
@@ -2970,6 +2979,37 @@ impl Core {
             self.pur_page.clear_pending();
         }
         effects
+    }
+
+    /// Start-up sync of the saved Global shortcuts (desktop only): call once per window's core after
+    /// capabilities are set. The shell's registration is idempotent, so a second window is harmless.
+    pub fn startup_global_hotkeys(&mut self) -> Vec<Effect> {
+        if !self.caps.windows {
+            return Vec::new();
+        }
+        let list = panels::shortcuts::global_hotkeys(self);
+        self.global_hotkeys_synced = Some(list.clone());
+        if list.is_empty() { Vec::new() } else { vec![Effect::SyncGlobalHotkeys(list)] }
+    }
+
+    /// Re-sync system-wide hotkeys when a settings change (import, restore, reset, chord override)
+    /// altered the Global list or its chords.
+    fn sync_global_hotkeys_after(&mut self, effects: &mut Vec<Effect>) {
+        if !self.caps.windows {
+            return;
+        }
+        if let Some(Effect::SyncGlobalHotkeys(list)) = effects.iter().rev().find(|e| matches!(e, Effect::SyncGlobalHotkeys(_))) {
+            self.global_hotkeys_synced = Some(list.clone());
+            return;
+        }
+        if !effects.contains(&Effect::SettingsChanged) {
+            return;
+        }
+        let list = panels::shortcuts::global_hotkeys(self);
+        if self.global_hotkeys_synced.clone().unwrap_or_default() != list {
+            self.global_hotkeys_synced = Some(list.clone());
+            effects.push(Effect::SyncGlobalHotkeys(list));
+        }
     }
 
     fn shell_state(&self) -> ShellState {
@@ -3521,7 +3561,7 @@ impl Core {
             Event::SpaceMouse { dx, dy, dz, rx, ry, rz } => gesture::on_space_mouse(self, [dx, dy, dz], [rx, ry, rz]),
             Event::ScreenPixel(rgba) => gesture::on_screen_pixel(self, rgba),
             Event::FramePng { id, bytes, drag_out } => media::on_frame_png(self, id, bytes, drag_out),
-            Event::GlobalShortcut(action) => modes::on_global_shortcut(self, action),
+            Event::GlobalShortcut(action) => modes::on_global_shortcut(self, action, state),
             Event::LogContent(text) => panels::log_viewer::on_log_content(self, text),
             Event::CloseRequested => panels::unsaved_prompt::on_close_requested(self),
             Event::ExternalPurSaved { mark, error } => panels::unsaved_prompt::on_saved(self, mark, error),
@@ -5732,6 +5772,9 @@ impl Core {
             && self.caps.windows
             && self.point_outside_viewport(screen)
         {
+            // Drop the last inside sample: if the screen cannot be read (no permission), releasing must
+            // not copy a stale canvas colour.
+            self.color_probe = None;
             return vec![Effect::SampleScreenPixel(screen)];
         }
         let cam = self.shown_camera();
@@ -11533,5 +11576,38 @@ mod v2_glue_tests {
             !web_outside.iter().any(|e| matches!(e, Effect::SampleScreenPixel(_))),
             "caps.windows=false must not emit SampleScreenPixel: {web_outside:?}"
         );
+    }
+
+    #[test]
+    fn color_probe_outside_offset_viewport_uses_latest_screen_sample() {
+        let mut core = open(Vec::new());
+        core.set_capabilities(Capabilities::all());
+        let st = core.ui_state(false, false);
+        // Canvas below a tab strip, inset from the window edges (window-local coordinates).
+        core.dispatch(Event::Viewport([40., 60., 1200., 700.]), &st);
+        let mut down = press([300., 300.], Button::Left, 1);
+        down.held = Some('s');
+        core.dispatch(Event::PointerDown(down), &st);
+        assert!(core.color_probe_active());
+        let at = |p: [f64; 2]| {
+            let mut m = press(p, Button::Left, 1);
+            m.held = Some('s');
+            m
+        };
+        // Over the tab strip / right edge / bottom edge / past the window: all outside.
+        for p in [[300., 20.], [1240., 300.], [300., 760.], [1700., 300.]] {
+            let fx = core.dispatch(Event::PointerMove(at(p)), &st);
+            assert!(fx.contains(&Effect::SampleScreenPixel(p)), "{p:?}: {fx:?}");
+            // The inside sample is dropped: an unreadable screen must not leave a stale colour.
+            assert!(core.color_probe.is_none());
+        }
+        let inside = core.dispatch(Event::PointerMove(at([40., 60.])), &st);
+        assert!(!inside.iter().any(|e| matches!(e, Effect::SampleScreenPixel(_))), "{inside:?}");
+
+        core.dispatch(Event::PointerMove(at([1700., 300.])), &st);
+        core.dispatch(Event::ScreenPixel([1, 2, 3, 255]), &st);
+        core.dispatch(Event::ScreenPixel([22, 24, 28, 255]), &st);
+        let up = core.dispatch(Event::PointerUp(at([1700., 300.])), &st);
+        assert!(up.contains(&Effect::Copy("#16181c".into())), "{up:?}");
     }
 }

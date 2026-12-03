@@ -1361,6 +1361,34 @@ pub(crate) fn align_logical_sample_rect(global_logical: [f64; 2], scale: f64) ->
     ([x, y], step)
 }
 
+/// Whole-point capture cell (origin, always 1×1 pt) containing `global_logical`, plus the fractional
+/// position inside it in `[0, 1)`. Capturing a whole-point cell keeps CoreGraphics from rounding a
+/// fractional rect, so the returned image is exactly `scale × scale` backing pixels.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn capture_cell(global_logical: [f64; 2]) -> ([f64; 2], [f64; 2]) {
+    let ox = global_logical[0].floor();
+    let oy = global_logical[1].floor();
+    ([ox, oy], [global_logical[0] - ox, global_logical[1] - oy])
+}
+
+/// Decode the pixel at fractional position `frac` from a top-row-first BGRA (little-endian
+/// premultiplied-first) buffer of `w × h` pixels with `stride` bytes per row. Returns straight sRGB.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn decode_bgra_pixel(buf: &[u8], w: usize, h: usize, stride: usize, frac: [f64; 2]) -> Option<[u8; 4]> {
+    if w == 0 || h == 0 || stride < w * 4 || buf.len() < stride * (h - 1) + w * 4 {
+        return None;
+    }
+    let ix = ((frac[0].clamp(0.0, 0.999_999) * w as f64) as usize).min(w - 1);
+    let iy = ((frac[1].clamp(0.0, 0.999_999) * h as f64) as usize).min(h - 1);
+    let o = iy * stride + ix * 4;
+    let (b, g, r, a) = (buf[o], buf[o + 1], buf[o + 2], buf[o + 3]);
+    if a == 0 {
+        return Some([0, 0, 0, 255]);
+    }
+    let un = |c: u8| ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
+    Some([un(r), un(g), un(b), 255])
+}
+
 /// Sample a single 1×1 screen pixel at window-local logical point `[x, y]` relative to `window` (`#43`).
 pub fn sample_screen_pixel_for_window(window: &Window, local_logical: [f64; 2]) -> ScreenPixelSample {
     if !local_logical[0].is_finite() || !local_logical[1].is_finite() {
@@ -2364,6 +2392,23 @@ mod tests {
         // Retina 2x logical backing-pixel alignment.
         assert_eq!(align_logical_sample_rect([100.75, 50.25], 2.0), ([100.5, 50.0], 0.5));
         assert_eq!(align_logical_sample_rect([100.75, 50.25], 1.0), ([100.0, 50.0], 1.0));
+        // Retina probe: content origin (145,100) + local (1515, 400) → global (1660, 500) points.
+        let g = window_local_to_screen_point([145.0, 100.0], [1515.0, 400.0], 1.0).unwrap();
+        assert_eq!(g, [1660.0, 500.0]);
+        assert_eq!(super::capture_cell([1660.25, 500.75]), ([1660.0, 500.0], [0.25, 0.75]));
+        // 2×2 BGRA (top row first, stride 8): px(0,0)=#16181c, others distinct.
+        let buf = [
+            0x1c, 0x18, 0x16, 0xff, 0x00, 0x00, 0xff, 0xff, // row 0: #16181c, #ff0000
+            0x00, 0xff, 0x00, 0xff, 0xff, 0x00, 0x00, 0xff, // row 1: #00ff00, #0000ff
+        ];
+        let d = |f| super::decode_bgra_pixel(&buf, 2, 2, 8, f);
+        assert_eq!(d([0.25, 0.25]), Some([0x16, 0x18, 0x1c, 255]));
+        assert_eq!(d([0.75, 0.25]), Some([255, 0, 0, 255]));
+        assert_eq!(d([0.25, 0.75]), Some([0, 255, 0, 255]));
+        assert_eq!(d([0.75, 0.75]), Some([0, 0, 255, 255]));
+        assert_eq!(super::decode_bgra_pixel(&buf[..7], 2, 2, 8, [0.0, 0.0]), None);
+        // Premultiplied half alpha un-premultiplies.
+        assert_eq!(super::decode_bgra_pixel(&[0x40, 0x40, 0x40, 0x80], 1, 1, 4, [0.0, 0.0]), Some([128, 128, 128, 255]));
 
         // Windows reserved device stems in CopyAsFile staging.
         assert_eq!(sanitize_clipboard_filename("CON.png", 0), "_CON.png");

@@ -1352,5 +1352,36 @@ mod tests {
         import_file(&mut core, br#"{"new-board":["mod+u"]}"#.to_vec());
         assert_eq!(core.settings.shortcuts().get("new-board"), Some(&vec!["mod+u".to_owned()]));
     }
+
+    fn saved_global_core() -> Core {
+        use crate::Store as _;
+        let (_, store, _) = setup();
+        store.write("settings.json", br#"{"globalShortcuts":"[\"always-on-top\"]"}"#).unwrap();
+        Core::new(Box::new(store), 42)
+    }
+
+    fn synced(fx: &[Effect]) -> Option<Vec<(Action, String)>> {
+        fx.iter().find_map(|e| match e { Effect::SyncGlobalHotkeys(l) => Some(l.clone()), _ => None })
+    }
+
+    #[test]
+    fn saved_globals_register_at_startup_and_follow_settings_changes() {
+        let mut core = saved_global_core();
+        let list = synced(&core.startup_global_hotkeys()).expect("start-up sync");
+        assert_eq!(list.first().map(|(a, _)| *a), Some(Action::AlwaysOnTop));
+
+        // A chord override of the Global action re-syncs with the new chord.
+        core.dialog = Some(Panel::Shortcuts);
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Ui(Panel::Shortcuts, "shortcuts:bind:always-on-top".into(), Value::Click), &state);
+        let state = core.ui_state(false, false);
+        let fx = core.dispatch(Event::Key(keys::parse_for("alt+mod+k", core.platform).unwrap()), &state);
+        let list = synced(&fx).expect("override re-syncs");
+        assert_eq!(list, vec![(Action::AlwaysOnTop, "alt+mod+k".to_owned())]);
+
+        // Reset (and so import/restore) clears the registration.
+        let fx = core.dispatch(Event::Ui(Panel::Shortcuts, "shortcuts:reset-all".into(), Value::Click), &state);
+        assert_eq!(synced(&fx), Some(Vec::new()));
+    }
 }
 

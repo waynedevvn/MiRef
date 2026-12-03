@@ -510,6 +510,12 @@ impl Studio {
         if !gallery && !is_screen {
             core.set_capabilities(core.capabilities().with_canvas_first());
         }
+        // Saved Global shortcuts are registered at start-up, not only when toggled in the panel.
+        for effect in core.startup_global_hotkeys() {
+            if let Effect::SyncGlobalHotkeys(bindings) = effect {
+                global_hotkeys::sync(bindings);
+            }
+        }
         core.set_system_locales(platform::system_locales());
         core.set_async_import(true);
         core.set_async_color_sort(true);
@@ -4424,6 +4430,18 @@ impl Render for Studio {
                                         cx.notify();
                                     }
                                 }
+                            }
+                            // Held-S colour probe dragged off the canvas or window: the canvas move listener
+                            // is hover-gated and never sees these, so forward them (#43).
+                            if this.editing.is_none()
+                                && !this.canvas_hovered
+                                && e.pressed_button == Some(MouseButton::Left)
+                                && this.core.color_probe_active()
+                            {
+                                let pointer = this.pointer_from_move(e);
+                                this.pointer_at = Some(pointer.at);
+                                this.dispatch_event(Event::PointerMove(pointer), window, cx);
+                                cx.notify();
                             }
                         });
                     });
