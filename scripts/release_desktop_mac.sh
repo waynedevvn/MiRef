@@ -37,7 +37,8 @@ MIREF_RELEASE_PUBLIC_KEY_HEX="$(openssl pkey -in "$RELEASE_KEY" -pubout -outform
 [[ "$MIREF_RELEASE_PUBLIC_KEY_HEX" =~ ^[0-9a-f]{64}$ ]] || { echo "could not derive the release public key" >&2; exit 1; }
 MIREF_OAUTH_CLIENT_ID="$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));d=d.get("installed",d);print(d["client_id"])' "$SECRETS/google_oauth_client.json")"
 MIREF_OAUTH_CLIENT_SECRET="$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));d=d.get("installed",d);print(d["client_secret"])' "$SECRETS/google_oauth_client.json")"
-export MIREF_VERSION MIREF_BUILD MIREF_RELEASE_PUBLIC_KEY_HEX MIREF_OAUTH_CLIENT_ID MIREF_OAUTH_CLIENT_SECRET
+MIREF_WEB_OAUTH_CLIENT_ID="${MIREF_WEB_OAUTH_CLIENT_ID:-$(tr -d '[:space:]' < "$SECRETS/google_web_client_id.txt" 2>/dev/null || true)}"
+export MIREF_VERSION MIREF_BUILD MIREF_RELEASE_PUBLIC_KEY_HEX MIREF_OAUTH_CLIENT_ID MIREF_OAUTH_CLIENT_SECRET MIREF_WEB_OAUTH_CLIENT_ID
 LEGACY_OAUTH_JSON="$SECRETS/old-oauth-miref-514910/google_oauth_client.json"
 if [[ -r "$LEGACY_OAUTH_JSON" ]]; then
   MIREF_OAUTH_LEGACY_CLIENT_IDS="$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));d=d.get("installed",d.get("web",d));print(d["client_id"])' "$LEGACY_OAUTH_JSON")"

@@ -13,6 +13,10 @@ if [ -n "${MIREF_N0_API_KEY:-}" ]; then
   export MIREF_N0_API_KEY
 fi
 # Public OAuth client identifier for the browser application.
+# Falls back to $MIREF_SECRETS/google_web_client_id.txt (one line) when the variable is unset.
+if [ -z "${MIREF_WEB_OAUTH_CLIENT_ID:-}" ] && [ -n "${MIREF_SECRETS:-}" ] && [ -r "$MIREF_SECRETS/google_web_client_id.txt" ]; then
+  MIREF_WEB_OAUTH_CLIENT_ID="$(tr -d '[:space:]' < "$MIREF_SECRETS/google_web_client_id.txt")"
+fi
 export MIREF_WEB_OAUTH_CLIENT_ID="${MIREF_WEB_OAUTH_CLIENT_ID:-}"
 
 WORK="$ROOT/web/.build"
