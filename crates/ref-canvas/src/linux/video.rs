@@ -27,7 +27,7 @@ pub fn poster(path: &Path, side: u32) -> Result<Pixels, String> {
     }
     let img = image::load_from_memory_with_format(&output.stdout, image::ImageFormat::Png)
         .map_err(|e| format!("Video poster PNG decode failed: {e}"))?;
-    super::raster::rgba_to_premul_bgra(&img.into_rgba8(), true)
+    crate::anim::rgba_to_premul_bgra(&img.into_rgba8(), true)
 }
 
 /// Placeholder live video decoder on Linux (playback not yet implemented).

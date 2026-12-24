@@ -18,7 +18,7 @@ export interface EmbedBoard extends EmbedPayload {
   svg: Record<string, string>;
 }
 export interface MirefEmbed {
-  open(board: EmbedPayload, canEdit: boolean): void;
+  open(board: EmbedPayload, editable: boolean): void;
   /** Centred at a point of the frame in CSS pixels, or in the middle of the view. */
   insert(board: EmbedPayload, x?: number, y?: number): void;
   /** Centred at a point of the board. */
@@ -72,7 +72,7 @@ async function start(): Promise<MirefEmbed> {
   const exported = () => JSON.parse(app.embedExport()) as { items: Record<string, unknown>[]; groups: EmbedBoard['groups'];
     svg: EmbedBoard['svg']; assets: Record<string, { name: string; mime: string; width: number; height: number }> };
   return {
-    open(board, canEdit) { app.embedOpen(payload(board), canEdit); wake(); },
+    open(board, editable) { app.embedOpen(payload(board), editable); wake(); },
     insert(board, x, y) { app.embedInsert(payload(board), x, y); wake(); },
     insertAt(board, x, y) { app.embedInsert(payload(board), x, y, true); wake(); },
     patch(changes) { app.embedPatch(JSON.stringify(changes)); wake(); },

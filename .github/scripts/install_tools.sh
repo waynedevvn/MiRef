@@ -33,6 +33,9 @@ for tool in "$@"; do
     iroh-relay:Darwin-arm64)
       get $GH/n0-computer/iroh/releases/download/v1.5.0/iroh-relay-v1.5.0-aarch64-apple-darwin.tar.gz \
         cd06ef1254000891e6297550aa60b94e0c4af9162bbee36d7284fd31038432df iroh-relay ;;
+    iroh-relay:Darwin-x86_64)
+      get $GH/n0-computer/iroh/releases/download/v1.5.0/iroh-relay-v1.5.0-x86_64-apple-darwin.tar.gz \
+        e02c205d0112bccc29e8776aea792e1ba43bd453e09a430e646a6e8e8e7cb165 iroh-relay ;;
     *) echo "no $tool for $HOST" >&2; exit 1 ;;
   esac
 done

@@ -622,7 +622,7 @@
 
 /* Touch: the grip gets a finger-sized hit target like its neighbours. */
 .miref-panels[data-touch="true"] .miref-drag-handle {
-  min-width: 28px;
+  min-width: 44px;
   min-height: 44px;
 }
 

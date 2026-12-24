@@ -100,8 +100,9 @@ test('group fill: set from the bucket, click and drag select and move the whole 
     if (c.x < view.l + 120 || c.x > view.r - 40 || c.y < view.t + 80 || c.y > view.b - 40) continue;
     await click(page, c);
     await frames(page, 4);
-    // Some plates sit under another board item at their centre; keep only those a click selects.
-    if (await page.evaluate(() => JSON.parse(window.__miref!.viewer!.app.overlay() ?? '{}').selectionBox != null)) members.push(i);
+    // Keep only plates a click selects: one is locked (the click takes the frame behind it), another may be covered.
+    const box = await page.evaluate(() => JSON.parse(window.__miref!.viewer!.app.overlay() ?? '{}').selectionBox as number[] | null);
+    if (box && Math.hypot(view.l + box[0] + box[2] / 2 - c.x, view.t + box[1] + box[3] / 2 - c.y) < 2) members.push(i);
     await page.keyboard.press('Escape');
     await frames(page, 4);
     if (members.length === 3) break;
@@ -110,6 +111,7 @@ test('group fill: set from the bucket, click and drag select and move the whole 
 
   // Group the three images, lowest first: the floating selection bar sits under the selection and would cover a lower plate.
   members.sort((a, b) => b.y - a.y);
+  await pace(700); // the plate just tried may come first: its next click must not make a double-click, which zooms
   await click(page, await centreOf(page, members[0].asset!));
   for (const [n, m] of members.slice(1).entries()) {
     await click(page, await centreOf(page, m.asset!), true);

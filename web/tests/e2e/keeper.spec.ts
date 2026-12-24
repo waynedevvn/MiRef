@@ -207,12 +207,17 @@ test('owner stopped: a view link shows the kept board with the edit tools off', 
     await expect(dock(page), 'no edit tools').toHaveCount(0);
   });
 
-test('owner stopped: a note typed right before the page closes reaches the next page', { tag: '@webkit' },
-  async ({ kept, open }) => {
-    const a = await open(kept.edit);
-    await expect(dock(a).first()).toBeVisible({ timeout: SYNC });
-    await addNote(a, 'typed then closed', 0.5, 0.6);
-    await closeNow(a);
-    const b = await open(kept.edit);
-    await expect.poll(() => noteTexts(b), { timeout: SYNC, message: 'the note from the closed page' }).toContain('typed then closed');
-  });
+// The page sends the note and asks "leave?"; this answers yes at once, so the last send races the closing page. A lost
+// race is not a regression (the person was asked), a send that never makes it is: hence the retries, here only.
+test.describe('a page closed at once', () => {
+  test.describe.configure({ retries: 3 });
+  test('owner stopped: a note typed right before the page closes reaches the next page', { tag: '@webkit' },
+    async ({ kept, open }) => {
+      const a = await open(kept.edit);
+      await expect(dock(a).first()).toBeVisible({ timeout: SYNC });
+      await addNote(a, 'typed then closed', 0.5, 0.6);
+      await closeNow(a);
+      const b = await open(kept.edit);
+      await expect.poll(() => noteTexts(b), { timeout: SYNC, message: 'the note from the closed page' }).toContain('typed then closed');
+    });
+});

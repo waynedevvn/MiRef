@@ -665,14 +665,15 @@ test('hiding the page calls flush once and keys are ignored while the text sink 
 }) => {
   await loadHarness(page);
 
-  // Focus hidden text sink and send keys -> must NOT reach app.key().
+  // Focus hidden text sink and send keys -> the presses must NOT reach app.key(). Releases always do (keyboard.ts:
+  // a key held while the focus moves would stay stuck in the core).
   await page.evaluate(() => {
     (document.getElementById('text-sink') as HTMLTextAreaElement).focus();
   });
   await page.keyboard.press('f');
   await page.keyboard.press('Escape');
 
-  const keysWhileTextSinkFocused = await page.evaluate(() => window.__inputHarness!.keys.length);
+  const keysWhileTextSinkFocused = await page.evaluate(() => window.__inputHarness!.keys.filter((k) => k.down).length);
   expect(keysWhileTextSinkFocused).toBe(0);
 
   // Hide the page via visibilitychange -> hidden, then pagehide -> flush called once total.

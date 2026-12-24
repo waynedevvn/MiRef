@@ -47,7 +47,7 @@ export interface App {
   /** Dev/e2e-only local editable board fixture (absent from release builds). */
   openLocalFixture?(boardId: string, hashes: string[]): void;
   /** Embed mode (`ref_core::embed`): items of the embedding page, no link and no sync. */
-  embedOpen?(payload: string, canEdit: boolean): void;
+  embedOpen?(payload: string, editable: boolean): void;
   embedInsert?(payload: string, x?: number, y?: number, world?: boolean): void;
   embedPatch?(changes: string): void;
   embedSet?(key: string, value: string): void;

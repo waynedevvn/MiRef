@@ -31,7 +31,7 @@ jobs:
       matrix:
         include:
           - { target: aarch64-apple-darwin, os: macos-latest, jobs: '3' }
-          - { target: x86_64-apple-darwin, os: macos-latest, jobs: '3' }
+          - { target: x86_64-apple-darwin, os: macos-15-intel, jobs: '4' }
           - { target: x86_64-pc-windows-msvc, os: ubuntu-latest, jobs: '4' }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180

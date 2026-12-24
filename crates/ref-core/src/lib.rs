@@ -875,7 +875,10 @@ pub enum Platform {
 impl Platform {
     /// Compile-time default for native targets (macOS elsewhere, including wasm).
     pub const fn current() -> Self {
-        if cfg!(target_os = "windows") {
+        if cfg!(test) {
+            // This crate's unit tests press Mac shortcuts wherever they run; the ones about other systems name them.
+            Self::Mac
+        } else if cfg!(target_os = "windows") {
             Self::Windows
         } else if cfg!(target_os = "linux") {
             Self::Linux
@@ -9607,11 +9610,11 @@ mod tests {
 
         // Keymap alignments: Cmd+O optimizes canvas, Cmd+L opens file, Shift+Cmd+B toggles Always on bottom, Alt+Cmd+B opens library, Shift+? opens shortcuts.
         let mk = |key: &str, cmd: bool, shift: bool| keys::Chord { key: key.into(), cmd, ctrl: false, alt: false, shift };
-        assert_eq!(keys::resolve(&mk("o", cfg!(target_os = "macos"), false), &state), Some(Action::OptimizeCanvas));
-        assert_eq!(keys::resolve(&mk("l", cfg!(target_os = "macos"), false), &state), Some(Action::ImportFile));
-        assert_eq!(keys::resolve(&mk("b", cfg!(target_os = "macos"), true), &state), Some(Action::AlwaysOnBottom));
+        assert_eq!(keys::resolve(&mk("o", true, false), &state), Some(Action::OptimizeCanvas));
+        assert_eq!(keys::resolve(&mk("l", true, false), &state), Some(Action::ImportFile));
+        assert_eq!(keys::resolve(&mk("b", true, true), &state), Some(Action::AlwaysOnBottom));
         assert_eq!(
-            keys::resolve(&keys::Chord { key: "b".into(), cmd: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), alt: true, shift: false }, &state),
+            keys::resolve(&keys::Chord { key: "b".into(), cmd: true, ctrl: false, alt: true, shift: false }, &state),
             Some(Action::OpenLibrary),
         );
         assert_eq!(keys::resolve(&mk("?", false, true), &state), Some(Action::OpenShortcuts));

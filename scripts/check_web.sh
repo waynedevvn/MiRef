@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Checks for the web viewer and editor: wasm32 cargo check, wire snapshot, document schema freeze, editor panel lists,
 # logic-leak search, wasm and JS size budgets, pnpm check.
-# WASM_BUDGET_BYTES overrides the brotli budget of the wasm file (default 3.3 MiB), JS_BR_LIMIT that of all JS and CSS
+# WASM_BUDGET_BYTES overrides the brotli budget of the wasm file (default 3.43 MiB, as build_web.sh), JS_BR_LIMIT that of all JS and CSS
 # (default 0.45 MB, as build_web.sh); SKIP_BUILD=1 reuses the newest dist/web build.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 # shellcheck source=web_env.sh
 source scripts/web_env.sh
-BUDGET="${WASM_BUDGET_BYTES:-3460300}" # 3.3 MiB (01/12: fidelity probes + PureRef composite split went 13 KB over 3.2 MiB)
+BUDGET="${WASM_BUDGET_BYTES:-${WASM_BR_LIMIT:-3600000}}" # the same limit as build_web.sh
 JS_BUDGET="${JS_BR_LIMIT:-450000}"
 
 step() { printf '\n== %s\n' "$*"; }
@@ -33,8 +33,9 @@ step "logic-leak search over web/src"
 FORBIDDEN='miref://|e18ref|/b/[A-Za-z0-9_-]|[?&]peer=|new URL\(|URLSearchParams|location\.(hash|href)|\bhitTest|\bhit_test|\bisOwner\b|\bisGuest\b|\bcanEdit\b|\bcanView\b|\bpermission|\bscreenToWorld|\bworldToScreen|\bfitToView\b|\bticket\b'
 # Allowed matches: Vite's module-worker pattern for the image decoder and media worker (bundler idioms, not link parsing),
 # and the one scheme gate of a URL import in media/index.ts (`new URL(url).protocol === 'https:'`: the browser refuses
-# to fetch other schemes for the core; the core still decides what the fetched bytes are). Anything else is a leak.
-WORKER_LINE="^web/src/(canvas/textures\.ts:[0-9]+: *const w = new Worker\(new URL\('\./decode\.worker\.ts'|media/workerPool\.ts:[0-9]+: *const w = new Worker\(new URL\('\./media\.worker\.ts'), import\.meta\.url\), \{ type: 'module' \}\);$|^web/src/media/index\.ts:[0-9]+: *try \{ secure = new URL\(url\)\.protocol === 'https:'; \} catch \{ /\* not a URL \*/ \}$"
+# to fetch other schemes for the core; the core still decides what the fetched bytes are), and the folder embed.html
+# is served from (its own assets, no board link). Anything else is a leak.
+WORKER_LINE="^web/src/(canvas/textures\.ts:[0-9]+: *const w = new Worker\(new URL\('\./decode\.worker\.ts'|media/workerPool\.ts:[0-9]+: *const w = new Worker\(new URL\('\./media\.worker\.ts'), import\.meta\.url\), \{ type: 'module' \}\);$|^web/src/media/index\.ts:[0-9]+: *try \{ secure = new URL\(url\)\.protocol === 'https:'; \} catch \{ /\* not a URL \*/ \}$|^web/src/embed\.ts:[0-9]+: *const viewer = await mountViewer\(.*, new URL\('\./', document\.baseURI\)\.href,$"
 if grep -rnE --include='*.ts' --include='*.svelte' --include='*.js' --exclude-dir=wasm --exclude-dir=node_modules "$FORBIDDEN" web/src \
   | grep -vE "$WORKER_LINE"; then
   echo "check_web: forbidden feature logic found in web/src (see above)" >&2

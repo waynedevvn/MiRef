@@ -155,7 +155,7 @@ const CAMERA = 1;
 
 const nextFrame = () => new Promise<number>((r) => requestAnimationFrame(r));
 
-async function waitIdle(timeout = 20000) {
+async function waitIdle(timeout = 120000) { // ends as soon as it is idle; software GL on a small machine takes long
   const t0 = performance.now();
   // Idle means: nothing decoding, queued or waiting for upload, and the drawn image count unchanged, for 5 frames
   // in a row (the queue only fills while a frame is drawn, so one idle poll is not enough).

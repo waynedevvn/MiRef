@@ -6,5 +6,9 @@ if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then
   export AR_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/llvm-ar
 elif [ "$(uname -s)" = Linux ]; then
   export CC_wasm32_unknown_unknown="${CC_wasm32_unknown_unknown:-clang}"
-  export AR_wasm32_unknown_unknown="${AR_wasm32_unknown_unknown:-llvm-ar}"
+  # Ubuntu names it llvm-ar-18 and the like unless the unversioned package is installed.
+  if [ -z "${AR_wasm32_unknown_unknown:-}" ]; then
+    AR_wasm32_unknown_unknown="$(command -v llvm-ar || find /usr/bin -name 'llvm-ar-*' | sort -V | tail -n 1)"
+  fi
+  export AR_wasm32_unknown_unknown
 fi
