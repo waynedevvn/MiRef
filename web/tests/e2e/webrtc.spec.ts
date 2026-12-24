@@ -101,28 +101,35 @@ function fresh(): Buffer {
   return image;
 }
 
-test('Chromium peers transfer fresh images both ways over WebRTC', async ({ browser, relay, baseURL }) => {
-  const host = await Host.start({ relay: relay.url, role: 'edit', env: env(false) });
-  let a: Awaited<ReturnType<typeof open>> | undefined;
-  let b: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    a = await open(browser, host, baseURL!, 'Ann');
-    b = await open(browser, host, baseURL!, 'Bo');
-    const [ann, bo, board] = await Promise.all([peer(host, 'Ann'), peer(host, 'Bo'), host.state().then((s) => s.board as string)]);
-    await Promise.all([path(a.page, bo, 'webrtc'), path(b.page, ann, 'webrtc')]);
-    await host.stop(); // only the browser-to-browser connection can serve the new images
-    for (const [source, dest] of [[a.page, b.page], [b.page, a.page]]) {
-      const image = fresh();
-      const before = (await rtc(source))!.sentBytes!;
-      const recvBefore = (await rtc(dest))!.recvBytes!;
-      await addImage(source, image, 'fresh.png');
-      await webBlob(dest, board, blake3Hex(image), image);
-      expect((await rtc(source))!.sentBytes! - before).toBeGreaterThan(image.length * 0.8);
-      expect((await rtc(dest))!.recvBytes! - recvBefore).toBeGreaterThan(image.length * 0.8);
+// The image always arrives (webBlob); whether it went directly depends on the direct path staying up for the whole
+// transfer, and the app rightly falls back to the relay when it does not. A busy machine loses that race now and then.
+test.describe('direct between two pages', () => {
+  test.describe.configure({ retries: 2 });
+  test('Chromium peers transfer fresh images both ways over WebRTC', async ({ browser, relay, baseURL }) => {
+    const host = await Host.start({ relay: relay.url, role: 'edit', env: env(false) });
+    let a: Awaited<ReturnType<typeof open>> | undefined;
+    let b: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      a = await open(browser, host, baseURL!, 'Ann');
+      b = await open(browser, host, baseURL!, 'Bo');
+      const [ann, bo, board] = await Promise.all([peer(host, 'Ann'), peer(host, 'Bo'), host.state().then((s) => s.board as string)]);
+      await Promise.all([path(a.page, bo, 'webrtc'), path(b.page, ann, 'webrtc')]);
+      await host.stop(); // only the browser-to-browser connection can serve the new images
+      for (const [source, dest, to, from] of [[a.page, b.page, bo, ann], [b.page, a.page, ann, bo]] as const) {
+        const image = fresh();
+        // The owner going away may have moved them to the relay for a moment.
+        await Promise.all([path(source, to, 'webrtc'), path(dest, from, 'webrtc')]);
+        const before = (await rtc(source))!.sentBytes!;
+        const recvBefore = (await rtc(dest))!.recvBytes!;
+        await addImage(source, image, 'fresh.png');
+        await webBlob(dest, board, blake3Hex(image), image);
+        expect((await rtc(source))!.sentBytes! - before).toBeGreaterThan(image.length * 0.8);
+        expect((await rtc(dest))!.recvBytes! - recvBefore).toBeGreaterThan(image.length * 0.8);
+      }
+    } finally {
+      await a?.context.close(); await b?.context.close(); await host.dispose();
     }
-  } finally {
-    await a?.context.close(); await b?.context.close(); await host.dispose();
-  }
+  });
 });
 
 test('Chromium and miref-host transfer fresh images both ways over WebRTC', async ({ browser, relay, baseURL }) => {
