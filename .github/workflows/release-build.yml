@@ -10,6 +10,11 @@ on:
       build:
         description: Build number, above the live one
         required: true
+      apple_silicon_on:
+        description: Machine for the Apple Silicon app (the Intel one is slower, but rarely has a queue)
+        type: choice
+        default: macos-latest
+        options: [macos-latest, macos-15-intel]
 permissions:
   contents: read
 env:
@@ -30,7 +35,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-latest, jobs: '3' }
+          - { target: aarch64-apple-darwin, os: "${{ inputs.apple_silicon_on }}", jobs: '4' }
           - { target: x86_64-apple-darwin, os: macos-15-intel, jobs: '4' }
           - { target: x86_64-pc-windows-msvc, os: ubuntu-latest, jobs: '4' }
     runs-on: ${{ matrix.os }}
