@@ -6,6 +6,10 @@
 | e2e, fast (the gate) | `e2e/*.spec.ts` against a real `miref-host` + `iroh-relay` | `bash scripts/test_web_e2e.sh` | ~3–4 min |
 | everything | fast e2e, then `@perf` e2e on one worker, then harness suites (`text input media ui platform overlay canvas`) | `FULL=1 bash scripts/test_web_e2e.sh` | see the script's summary |
 
+On GitHub (public repository, "Test" workflow) all of this runs on every push to main, together with the Rust and
+desktop tests; `gh workflow run test.yml -f only=browser` (or `core`, `desktop`, `web`) runs one group. Prefer it to
+running the whole suite on your own machine.
+
 Rules for every test here:
 
 - **One test per behaviour, at the cheapest level that catches it.** A rule the core decides is a Rust test; a

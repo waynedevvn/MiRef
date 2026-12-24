@@ -58,7 +58,8 @@ export default defineConfig({
     cwd: '../..',
   },
   reporter: [['list'], ['json', { outputFile: process.env.MIREF_E2E_JSON ?? 'test-results/e2e/report.json' }]],
-  timeout: 120000,
+  // GitHub's machines have few cores and no GPU: the same steps take about twice as long there.
+  timeout: process.env.CI ? 300000 : 120000,
   // One relay per worker (MIREF_E2E_RELAY_PORT + worker index); hosts are per test.
   workers: perf ? 1 : W,
   fullyParallel: true,
