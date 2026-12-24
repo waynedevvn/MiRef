@@ -1129,7 +1129,8 @@ impl Studio {
         let pinned = self.core.chrome_pinned();
         let top_zone = if self.edge_top || pinned { theme::TITLEBAR_H * 2. + 24. } else { EDGE_TRIGGER };
         let bottom_zone = if self.edge_bottom || pinned {
-            theme::DOCK_ISLAND_H + 48.
+            let upper_row = if self.shell_ui.pages_up.get() { theme::DOCK_ISLAND_H + theme::SPACE_8 } else { 0. };
+            theme::DOCK_ISLAND_H + 48. + upper_row
         } else {
             EDGE_TRIGGER
         };

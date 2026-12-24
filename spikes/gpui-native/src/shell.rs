@@ -39,6 +39,17 @@ const ITEM_COMMENTS_W: f32 = 318.;
 const SIDE_TOP: f32 = 0.;
 /// Bottom inset for docked side panels: flush to the window edge.
 const SIDE_BOTTOM: f32 = 0.;
+
+/// Where the bottom row puts the tool dock (its left edge), and whether the page bar moves up above it. The dock is
+/// centred; on a narrower window it slides left to keep clear of the camera island. The page bar sits left of it while
+/// there is room for both, so a tool never covers a page's name.
+fn bottom_row(viewport_w: f32, pages_w: Option<f32>, dock_w: Option<f32>) -> (f32, bool) {
+    let Some(dock_w) = dock_w else { return (theme::SPACE_14, false) };
+    let free = viewport_w - dock_w;
+    let dock_x = (free / 2.).min(free - theme::DOCK_CAMERA_CLEAR_W).max(theme::SPACE_14);
+    let pages_up = pages_w.is_some_and(|w| theme::SPACE_14 + w + theme::SPACE_10 > dock_x);
+    (dock_x, pages_up)
+}
 /// Width of the inline table row/column action menu (`.row-menu` in `20-table.html`).
 const TABLE_MENU_W: f32 = 198.;
 
@@ -137,6 +148,8 @@ pub struct ShellUi {
     pub(crate) dragging_minimap: Option<MinimapDrag>,
     /// Measured screen bounds of the minimap canvas surface.
     pub(crate) minimap_bounds: std::rc::Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The page bar is on a second row above the tool dock (`bottom_row`): the bottom edge zone reaches that far.
+    pub(crate) pages_up: std::rc::Rc<Cell<bool>>,
     /// Cached parsed minimap model keyed by core's JSON payload.
     pub(crate) minimap_cache: Option<(String, std::sync::Arc<ref_core::panels::minimap::Model>)>,
     /// Focus handle of the currently open colour popover so dragging blurs text inputs without breaking Escape.
@@ -537,38 +550,68 @@ impl Studio {
             }
         }
 
-        // Bottom-Left floating page bar island (.ui3-bl).
-        if let Some(pages) = self.core.panel(Panel::Pages).filter(|_| bottom_shown) {
+        // Bottom-Left floating page bar island (.ui3-bl) and Bottom-Center floating tool dock (.ui3-bc), placed together
+        // by their real widths: `bottom_row`.
+        let viewport_w = f32::from(window.viewport_size().width);
+        let pages = self.core.panel(Panel::Pages).filter(|_| bottom_shown).map(|pages| {
             let el = ui_view::render(self, &pages, Panel::Pages, window, cx);
-            out.push(
-                div()
-                    .absolute()
-                    .bottom(px(theme::SPACE_14))
-                    .left(px(theme::SPACE_14))
-                    .when(bottom_alpha < 1., |d| d.opacity(bottom_alpha))
-                    .when(receded, |d| d.opacity(theme::RECEDED_OPACITY))
-                    .child(el)
-                    .into_any_element(),
-            );
-        }
-
-        // Bottom-Center 16-tool floating dock (.ui3-bc).
-        if let Some(dock) = self.core.panel(Panel::Dock).filter(|_| bottom_shown) {
+            // On a narrow window the camera island is on the same upper row: the page bar ends before it.
+            let max_w = if viewport_w < theme::DOCK_SHARED_ROW_MIN_W {
+                viewport_w - theme::DOCK_CAMERA_CLEAR_W - theme::SPACE_14
+            } else {
+                theme::PAGES_BAR_MAX_W
+            };
+            div()
+                .flex()
+                .max_w(px(max_w))
+                .when(bottom_alpha < 1., |d| d.opacity(bottom_alpha))
+                .when(receded, |d| d.opacity(theme::RECEDED_OPACITY))
+                .child(div().min_w_0().child(el))
+                .into_any_element()
+        });
+        let dock = self.core.panel(Panel::Dock).filter(|_| bottom_shown).map(|dock| {
             let el = ui_view::render_anchored(self, &dock, Panel::Dock, Anchor::BottomLeft, window, cx);
+            div()
+                .when(bottom_alpha < 1., |d| d.opacity(bottom_alpha))
+                .child(div().when(receded, |d| d.opacity(theme::RECEDED_OPACITY)).child(el))
+                .into_any_element()
+        });
+        if pages.is_some() || dock.is_some() {
+            let pages_up_cell = self.shell_ui.pages_up.clone();
             out.push(
-                div()
-                    .absolute()
-                    .bottom(px(theme::SPACE_14))
-                    .when(bottom_alpha < 1., |d| d.opacity(bottom_alpha))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    // Two growing spacers keep the dock centred; the right one never shrinks below the
-                    // camera island, so a narrow window slides the dock left instead of overlapping.
-                    .child(div().flex_1().min_w(px(theme::SPACE_14)))
-                    .child(div().flex_none().when(receded, |d| d.opacity(theme::RECEDED_OPACITY)).child(el))
-                    .child(div().flex_1().min_w(px(theme::DOCK_CAMERA_CLEAR_W)))
-                    .into_any_element(),
+                canvas(
+                    move |bounds, window, cx| {
+                        let mut measured = [pages, dock].map(|el| {
+                            el.map(|mut el| {
+                                let size = el.layout_as_root(
+                                    gpui_kit::size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                                    window,
+                                    cx,
+                                );
+                                (el, [f32::from(size.width), f32::from(size.height)])
+                            })
+                        });
+                        let widths = [0, 1].map(|i| measured[i].as_ref().map(|(_, size)| size[0]));
+                        let (dock_x, pages_up) = bottom_row(f32::from(bounds.size.width), widths[0], widths[1]);
+                        pages_up_cell.set(pages_up);
+                        let lift = if pages_up { theme::DOCK_ISLAND_H + theme::SPACE_8 } else { 0. };
+                        for (at, (x, up)) in measured.iter_mut().zip([(theme::SPACE_14, lift), (dock_x, 0.)]) {
+                            if let Some((el, size)) = at {
+                                let y = f32::from(bounds.size.height) - theme::SPACE_14 - up - size[1];
+                                el.prepaint_at(bounds.origin + point(px(x), px(y)), window, cx);
+                            }
+                        }
+                        measured
+                    },
+                    |_, measured, window, cx| {
+                        for (mut el, _) in measured.into_iter().flatten() {
+                            el.paint(window, cx);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .into_any_element(),
             );
         }
 
@@ -1946,5 +1989,25 @@ mod strip_actions_tests {
         assert!(place.top >= min_top);
         assert!(place.top + sub_h <= win[1] - margin + 0.01, "bottom {} > {}", place.top + sub_h, win[1] - margin);
         assert!(place.max_h >= sub_h - 0.01, "max_h {} < sub_h {}", place.max_h, sub_h);
+    }
+}
+
+#[cfg(test)]
+mod bottom_row_tests {
+    use super::{bottom_row, theme};
+
+    #[test]
+    fn the_page_bar_never_goes_under_the_tools() {
+        // Room for both: one row, the dock centred.
+        assert_eq!(bottom_row(1440., Some(310.), Some(560.)), (440., false));
+        // The dock slides left for the camera island and would reach the pages: they move up.
+        let (x, up) = bottom_row(1024., Some(310.), Some(560.));
+        assert_eq!((x, up), (1024. - 560. - theme::DOCK_CAMERA_CLEAR_W, true));
+        // Never off the left edge, and one short page name still fits beside the dock.
+        assert_eq!(bottom_row(720., Some(310.), Some(560.)).0, theme::SPACE_14);
+        assert_eq!(bottom_row(1024., Some(100.), Some(560.)), (140., false));
+        // Viewers have no dock: the pages stay at the bottom.
+        assert_eq!(bottom_row(720., Some(310.), None), (theme::SPACE_14, false));
+        assert!(!bottom_row(1024., None, Some(560.)).1);
     }
 }
