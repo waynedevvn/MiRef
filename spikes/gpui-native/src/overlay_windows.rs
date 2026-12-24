@@ -381,17 +381,13 @@ pub(crate) struct OverlayFocusPolicy {
     /// `Ctrl+Y`/`Cmd+Y`/`Escape` immediately exit overlay without needing a click first.
     pub focus_first_child: bool,
     /// Hide the parent `Studio` window (`orderOut:` / `SW_HIDE` / `unmap_window`) while child
-    /// popups are active. Never hide the parent when click-through is enabled without a global
-    /// hotkey, so the parent remains a reachable key target and never traps the user.
+    /// popups are active with mouse input enabled. Keep the parent presenting during click-through.
     pub hide_parent: bool,
 }
 
 /// Decide whether a per-image overlay session should focus child 0 and hide the parent window.
-pub(crate) const fn overlay_focus_policy(
-    click_through: bool,
-    has_global_hotkey: bool,
-) -> OverlayFocusPolicy {
-    if click_through && !has_global_hotkey {
+pub(crate) const fn overlay_focus_policy(click_through: bool) -> OverlayFocusPolicy {
+    if click_through {
         OverlayFocusPolicy { focus_first_child: false, hide_parent: false }
     } else {
         OverlayFocusPolicy { focus_first_child: true, hide_parent: true }
@@ -929,36 +925,15 @@ mod tests {
     }
 
     #[std::prelude::v1::test]
-    fn overlay_focus_policy_never_drops_exit_key_focus_or_traps_click_through() {
-        // Without click-through: hide parent and focus child 0 on every platform.
+    fn click_through_keeps_the_board_window_presenting() {
         assert_eq!(
-            overlay_focus_policy(false, false),
-            OverlayFocusPolicy { focus_first_child: true, hide_parent: true }
-        );
-        assert_eq!(
-            overlay_focus_policy(false, true),
-            OverlayFocusPolicy { focus_first_child: true, hide_parent: true }
-        );
-        // Click-through with a global escape hotkey (macOS): hide parent, still focus child 0 for Cmd+Y/Esc.
-        assert_eq!(
-            overlay_focus_policy(true, true),
-            OverlayFocusPolicy { focus_first_child: true, hide_parent: true }
-        );
-        // Click-through without a global escape hotkey (Windows/Linux): keep parent visible & focused.
-        assert_eq!(
-            overlay_focus_policy(true, false),
+            overlay_focus_policy(true),
             OverlayFocusPolicy { focus_first_child: false, hide_parent: false }
         );
-        // Invariant: never hide the parent unless child 0 receives keyboard focus.
-        for click_through in [false, true] {
-            for has_global_hotkey in [false, true] {
-                let p = overlay_focus_policy(click_through, has_global_hotkey);
-                assert!(
-                    !p.hide_parent || p.focus_first_child,
-                    "hiding parent without focusing child 0 drops exit keys ({click_through}, {has_global_hotkey})"
-                );
-            }
-        }
+        assert_eq!(
+            overlay_focus_policy(false),
+            OverlayFocusPolicy { focus_first_child: true, hide_parent: true }
+        );
     }
 
     #[std::prelude::v1::test]

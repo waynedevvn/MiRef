@@ -56,7 +56,9 @@ Before homepage downloads reopen (plan task O5), switch to per-account counting 
 - `--accounts off | required`: default `off`. With `required`, founding a board requires a valid Google ID token whose
   nonce matches the caller's node id; boards are counted per Google account (20 per account across all of a person's
   devices) and `--founders` is ignored. Boards founded before accounts were turned on are bound to an account the
-  first time an owner device opens them signed in, and accept no new images before that.
+  first time an owner device opens them signed in, and accept no new images before that. Account cards (the list of
+  a person's boards on their other devices, see `docs/keeper.md`) work only with `required`. Each is stored as
+  `boards/<keep id>/card.bin`, counts as stored bytes, is in the nightly backup, and goes with the board on `rm`.
 - `--client-id <id>`: Google OAuth client id (`aud` claim). Required when `--accounts required`. May be repeated or
   given as a comma-separated list to accept multiple audiences (for example during an OAuth client switch).
 - `--account-key <file>`: 32-byte random key for `blake3_keyed(account_key, sub)[..16]` (mode `0600`). Created on

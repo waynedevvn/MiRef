@@ -22,11 +22,34 @@
 
   const spec = $derived(widget.spectrum);
   const isClear = $derived(widget.value === '' || widget.value.toLowerCase() === 'transparent');
+  // Settings adds a screen sampling button beside these controls. Keep the picker
+  // folded even though the sample wrapper renders its children inline.
+  const compact = $derived(widget.compact || (panel === 'settings' && inRow && node.id.startsWith('setting:')));
+  const preview = $derived(isClear && spec ? rgbaCss(spec.currentRgba) : widget.value);
   const swatchId = $derived(spec ? `${node.id}:swatch` : node.id);
   /** A labelled full picker in a list (settings, properties) folds behind a colour well, as on the desktop. */
   const folds = $derived(spec !== null && widget.label !== '' && !inRow);
   let unfolded = $state(false);
   const expanded = $derived(!folds || unfolded);
+  let compactRoot = $state<HTMLDivElement>();
+  let compactTrigger = $state<HTMLButtonElement>();
+
+  $effect(() => {
+    if (!compact || !unfolded) return;
+    const onClick = (event: MouseEvent) => {
+      if (!compactRoot?.contains(event.target as Node)) unfolded = false;
+    };
+    window.addEventListener('click', onClick, true);
+    return () => window.removeEventListener('click', onClick, true);
+  });
+
+  function compactKey(event: KeyboardEvent): void {
+    if (event.key !== 'Escape' || !unfolded) return;
+    event.preventDefault();
+    event.stopPropagation();
+    unfolded = false;
+    compactTrigger?.focus({ preventScroll: true });
+  }
 
   function rgbaCss(rgba: number): string {
     return `#${((rgba >>> 8) & 0xffffff).toString(16).padStart(6, '0')}`;
@@ -161,7 +184,8 @@
       commitHex();
     } else if (event.key === 'Escape') {
       hexDraft = isClear ? '' : widget.value;
-      (event.currentTarget as HTMLInputElement).blur();
+      if (widget.compact) compactKey(event);
+      else (event.currentTarget as HTMLInputElement).blur();
     }
   }
 
@@ -169,6 +193,39 @@
   const channelKeys = ['rgbR', 'rgbG', 'rgbB'] as const;
 </script>
 
+{#if compact}
+  <div
+    class="miref-popover miref-colors-compact"
+    data-node-id={node.id}
+    bind:this={compactRoot}
+    role="presentation"
+    onkeydown={compactKey}
+    onfocusout={(event) => {
+      if (event.relatedTarget && !compactRoot?.contains(event.relatedTarget as Node)) unfolded = false;
+    }}
+  >
+    <button
+      type="button"
+      class="miref-colors-trigger"
+      aria-expanded={unfolded}
+      aria-controls={unfolded ? `colors-picker-${node.id}` : undefined}
+      bind:this={compactTrigger}
+      onpointerdown={stopCanvasEvent}
+      onclick={() => (unfolded = !unfolded)}
+    >
+      <span class="miref-colors-role">{widget.label}</span>
+      <span class="miref-colors-chip" style:background-color={safeColor(preview)} aria-hidden="true"></span>
+      <span class="miref-colors-value">{preview}</span>
+    </button>
+    {#if unfolded}
+      <div class="miref-popover-surface miref-colors-picker" id={`colors-picker-${node.id}`}>
+        <div class="miref-colors">
+          {@render picker()}
+        </div>
+      </div>
+    {/if}
+  </div>
+{:else}
 <div class="miref-colors" class:is-folded={!expanded} data-node-id={node.id}>
   {#if folds}
     <div class="miref-colors-head">
@@ -191,6 +248,12 @@
   {/if}
 
   {#if expanded}
+    {@render picker()}
+  {/if}
+</div>
+{/if}
+
+{#snippet picker()}
     {#if widget.swatches.length > 0}
       <div class="miref-colors-swatches" role="radiogroup" aria-label={widget.label || undefined}>
         {#each widget.swatches as sw, i (`${i}:${sw.value}`)}
@@ -343,8 +406,7 @@
     {#if widget.error}
       <span class="miref-field-error" role="alert">{widget.error}</span>
     {/if}
-  {/if}
-</div>
+{/snippet}
 
 <style>
   .miref-colors {

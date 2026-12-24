@@ -48,6 +48,15 @@ pub struct MediaRef {
     pub poster: Option<String>,
 }
 
+#[derive(Clone, Default)]
+struct LinkedSources(Vec<crate::linked_images::OriginalSource>);
+
+impl std::fmt::Debug for LinkedSources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkedSources").field("count", &self.0.len()).finish()
+    }
+}
+
 /// Immutable copy of a selection, ready to be applied on another board.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -70,6 +79,8 @@ pub struct Snapshot {
     /// Catalogue records of every hash in [`Self::assets`] (originals and posters), so the target
     /// keeps natural size, MIME, duration and perceptual hash even when the source tab is gone.
     pub asset_meta: BTreeMap<String, library::Asset>,
+    linked_sources: LinkedSources,
+    max_file_bytes: u64,
 }
 
 impl PartialEq for Snapshot {
@@ -104,6 +115,25 @@ fn same_asset(a: &library::Asset, b: &library::Asset) -> bool {
 }
 
 impl Snapshot {
+    /// Read this selection's authorized originals before publishing any destination blobs.
+    pub fn read_linked_originals(
+        &self, store: &dyn crate::Store, cancelled: impl Fn() -> bool,
+    ) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
+        if self.linked_sources.0.is_empty() { return Ok(BTreeMap::new()); }
+        let job = crate::linked_images::OriginalsJob {
+            job: 0,
+            board_id: self.source_board.clone().unwrap_or_default(),
+            purpose: crate::linked_images::OriginalsPurpose::Embed,
+            items: self.linked_sources.0.clone(),
+            max_file_bytes: self.max_file_bytes,
+        };
+        let result = crate::linked_images::import::read_originals(&job, store, cancelled)
+            .ok_or_else(|| anyhow::anyhow!("Transfer cancelled"))?;
+        anyhow::ensure!(result.failed.is_empty(), "{}", result.failed.into_iter()
+            .map(|failure| failure.message).collect::<Vec<_>>().join("\n"));
+        Ok(result.read.into_iter().map(|(_, hash, bytes)| (hash, bytes)).collect())
+    }
+
     /// World scale this snapshot takes on a target board at `target_zoom`.
     pub fn scale(&self, target_zoom: f64, viewport: [f64; 4]) -> f64 {
         media::transfer_scale(
@@ -163,6 +193,12 @@ pub fn snapshot(core: &Core, grab: [f64; 2]) -> Option<Snapshot> {
     let world = cam.to_world(grab);
     let groups = ancestor_groups(board, &items);
     let (assets, asset_meta) = media_refs(core, &items);
+    let linked_sources = items.iter().filter_map(|item| {
+        let link = item.linked_image.as_ref()?;
+        (item.asset.as_deref() == Some(&link.for_asset)).then(|| {
+            crate::linked_images::carry::original_source(core, core.board_id.as_deref().unwrap_or_default(), item, link)
+        })
+    }).collect();
     Some(Snapshot {
         source_board: core.board_id.clone(),
         source_zoom: zoom,
@@ -175,6 +211,8 @@ pub fn snapshot(core: &Core, grab: [f64; 2]) -> Option<Snapshot> {
         asset_meta,
         items,
         groups,
+        linked_sources: LinkedSources(linked_sources),
+        max_file_bytes: core.media_limits.max_file_bytes,
     })
 }
 
@@ -221,6 +259,7 @@ pub fn apply(
     let mut placed = Vec::with_capacity(snapshot.items.len());
     for (index, source) in snapshot.items.iter().enumerate() {
         let mut item = source.clone();
+        item.linked_image = None;
         item.id = ids[&source.id].clone();
         item.group = source.group.as_ref().and_then(|id| group_ids.get(id).cloned());
         item.start_binding = source.start_binding.as_ref().and_then(|id| ids.get(id).cloned());

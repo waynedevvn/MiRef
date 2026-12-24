@@ -57,8 +57,28 @@ pub fn reduced_motion() -> bool {
     }
 }
 
+/// Whether Windows has disabled animation effects.
+#[cfg(target_os = "windows")]
+pub fn reduced_motion() -> bool {
+    use ::windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    use ::windows::core::BOOL;
+
+    let mut enabled = BOOL(0);
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(std::ptr::from_mut(&mut enabled).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    result.is_err() || !enabled.as_bool()
+}
+
 /// Whether the OS asks for reduced motion (not read on this platform yet).
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn reduced_motion() -> bool {
     false
 }
@@ -357,6 +377,9 @@ pub enum NativeDragEvent {
     Entered(Option<(String, usize)>),
     Exited,
     Dropped(DropPayload),
+    /// An OS file drop carrying the non-transient local paths alongside the resolved payload so
+    /// Link mode keeps exact OS file provenance (never set for paste, promises or temp copies).
+    DroppedWithPaths { payload: DropPayload, paths: Vec<PathBuf> },
 }
 
 /// Synchronous clipboard or drag snapshot collected on the UI thread before async file reads.
@@ -414,6 +437,16 @@ impl SyncSnapshot {
 
     pub fn has_local_paths(&self) -> bool {
         self.items.iter().any(|item| !item.local_paths.is_empty())
+    }
+
+    /// Real OS file paths from this drag (excludes transient folders like macOS screenshot drops).
+    pub(crate) fn linkable_local_paths(&self) -> Vec<PathBuf> {
+        self.items
+            .iter()
+            .flat_map(|item| item.local_paths.iter())
+            .filter(|path| !is_transient_drop_path(path))
+            .cloned()
+            .collect()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -793,6 +826,9 @@ pub fn sync_canvas_bounds(window: &Window) {
 pub fn set_rounded_corners(window: &Window, rounded: bool) {
     imp::set_rounded_corners(window, rounded);
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos::window_display;
 
 /// Show or hide the native window chrome buttons (overlay, focus, and slideshow hide them).
 pub fn set_window_buttons(window: &Window, hidden: bool) {
@@ -1203,6 +1239,62 @@ pub fn set_window_frame(window: &Window, rect: [f32; 4], cx: &mut gpui_kit::App)
     imp::set_window_frame(window, rect, cx);
 }
 
+/// Least width of title bar that must sit on a display so the window can still be dragged.
+const REACHABLE_TITLE_W: f32 = 120.0;
+
+/// A frame for a window whose title bar is on no display any more (a display was unplugged or
+/// changed resolution), or `None` while it is still reachable. The window moves onto the display it
+/// overlaps most (else the first) and shrinks to fit its work area. All rects are `[x, y, w, h]`
+/// in global top-left logical points.
+pub(crate) fn reachable_frame(frame: [f32; 4], work_areas: &[[f32; 4]], titlebar_h: f32) -> Option<[f32; 4]> {
+    let [x, y, w, h] = frame;
+    if !frame.iter().all(|v| v.is_finite()) || w < 1.0 || h < 1.0 || work_areas.is_empty() {
+        return None;
+    }
+    let reachable = work_areas.iter().any(|&[ax, ay, aw, ah]| {
+        let visible_w = (x + w).min(ax + aw) - x.max(ax);
+        visible_w >= REACHABLE_TITLE_W.min(aw) && y >= ay && y + titlebar_h <= ay + ah
+    });
+    if reachable {
+        return None;
+    }
+    let overlap = |&[ax, ay, aw, ah]: &[f32; 4]| {
+        ((x + w).min(ax + aw) - x.max(ax)).max(0.0) * ((y + h).min(ay + ah) - y.max(ay)).max(0.0)
+    };
+    let target = work_areas
+        .iter()
+        .copied()
+        .max_by(|a, b| overlap(a).total_cmp(&overlap(b)))
+        .filter(|a| overlap(a) > 0.0)
+        .unwrap_or(work_areas[0]);
+    let [ax, ay, aw, ah] = target;
+    let (nw, nh) = (w.min(aw), h.min(ah));
+    Some([x.clamp(ax, ax + aw - nw), y.clamp(ay, ay + ah - nh), nw, nh])
+}
+
+/// macOS: bring `window` back when no display shows its title bar (after a display change AppKit
+/// does not move borderless or full-size-content windows itself). Skipped while a mouse button is
+/// held, so a window being dragged across displays is left alone.
+#[cfg(target_os = "macos")]
+pub fn keep_window_reachable(window: &Window, cx: &mut gpui_kit::App) {
+    if window.is_fullscreen() || window.is_maximized() || imp::mouse_button_held() {
+        return;
+    }
+    let Some(b) = query_window_bounds(window) else { return };
+    let areas: Vec<[f32; 4]> = imp::connected_display_work_areas(cx)
+        .into_iter()
+        .map(|a| [a.visible.x, a.visible.y, a.visible.width, a.visible.height])
+        .filter(|a| a[2] > 0.0 && a[3] > 0.0)
+        .collect();
+    if let Some(rect) = reachable_frame([b.x, b.y, b.width, b.height], &areas, ref_core::theme::TITLEBAR_H) {
+        set_window_frame(window, rect, cx);
+    }
+}
+
+/// Other platforms move windows back onto a display themselves.
+#[cfg(not(target_os = "macos"))]
+pub fn keep_window_reachable(_window: &Window, _cx: &mut gpui_kit::App) {}
+
 /// Logical window-space rectangle (`[x, y, width, height]`, top-left origin in points/DIPs).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InteractiveRect {
@@ -1275,11 +1367,6 @@ pub fn set_click_through_hotkey_for_window(window: &Window, active: bool) {
         let _ = window;
         imp::set_click_through_hotkey(active);
     }
-}
-
-/// Whether this platform registers an active OS-level global hotkey to exit click-through mode.
-pub const fn has_global_click_through_hotkey() -> bool {
-    cfg!(target_os = "macos")
 }
 
 /// Show a custom rotated double-arrow cursor at `angle_deg`, or pass `None` to restore GPUI's cursor.
@@ -1682,6 +1769,16 @@ pub(crate) fn decode_bgra_pixel(buf: &[u8], w: usize, h: usize, stride: usize, f
     Some([un(r), un(g), un(b), 255])
 }
 
+#[cfg(target_os = "macos")]
+pub fn pick_screen_color(finish: impl Fn(Option<[u8; 4]>) + 'static) {
+    macos::pick_screen_color(finish);
+}
+
+#[cfg(target_os = "linux")]
+pub fn pick_screen_color() -> async_channel::Receiver<Result<Option<[u8; 4]>, ()>> {
+    linux::pick_screen_color()
+}
+
 /// Sample a single 1×1 screen pixel at window-local logical point `[x, y]` relative to `window` (`#43`).
 pub fn sample_screen_pixel_for_window(window: &Window, local_logical: [f64; 2]) -> ScreenPixelSample {
     if !local_logical[0].is_finite() || !local_logical[1].is_finite() {
@@ -1965,9 +2062,9 @@ pub fn hide_for_overlay(window: &Window) -> bool {
     imp::hide_for_overlay(window)
 }
 
-/// Restore the parent host window when per-image overlay exits or unmounts (`#101`).
-pub fn restore_from_overlay(window: &Window, was_hidden: bool) {
-    imp::restore_from_overlay(window, was_hidden);
+/// Show the hidden overlay host. Entering click-through keeps the current key window.
+pub fn restore_from_overlay(window: &Window, activate: bool) {
+    imp::restore_from_overlay(window, activate);
 }
 
 /// Run an interactive screen region capture off the UI thread.
@@ -2494,6 +2591,29 @@ mod tests {
     }
 
     #[test]
+    fn reachable_frame_leaves_a_reachable_window_and_brings_back_a_lost_one() {
+        let laptop = [0.0, 25.0, 1512.0, 920.0];
+        // Fully on screen, or hanging off the right/bottom with the title bar showing: untouched.
+        assert_eq!(super::reachable_frame([100.0, 40.0, 800.0, 600.0], &[laptop], 40.0), None);
+        assert_eq!(super::reachable_frame([1300.0, 600.0, 900.0, 900.0], &[laptop], 40.0), None);
+        // A window sized for a big external display, now taller and wider than the laptop and
+        // with its title bar above the menu bar: moved and shrunk to the work area.
+        assert_eq!(
+            super::reachable_frame([-300.0, -200.0, 2400.0, 1400.0], &[laptop], 40.0),
+            Some([0.0, 25.0, 1512.0, 920.0])
+        );
+        // Left on an unplugged display far to the right: lands on the remaining one, size kept.
+        assert_eq!(
+            super::reachable_frame([3000.0, 100.0, 800.0, 600.0], &[laptop], 40.0),
+            Some([712.0, 100.0, 800.0, 600.0])
+        );
+        // With two displays, a title bar on the second one counts as reachable.
+        let external = [1512.0, -200.0, 2560.0, 1415.0];
+        assert_eq!(super::reachable_frame([2000.0, -150.0, 900.0, 700.0], &[laptop, external], 40.0), None);
+        assert_eq!(super::reachable_frame([0.0, 0.0, f32::NAN, 10.0], &[laptop], 40.0), None);
+    }
+
+    #[test]
     fn restored_window_rect_round_trips_without_a_display_id() {
         let rect = super::WindowRect {
             x: -120.0,
@@ -2534,6 +2654,7 @@ mod tests {
         assert!(should_pass_through(true, &empty, 50.0, 60.0));
     }
 
+    #[cfg(target_os = "macos")] // NSIRD screenshot staging is a macOS drop behaviour.
     #[test]
     fn a_screenshot_file_deleted_after_the_drop_is_still_read() {
         let root = tempfile::tempdir().unwrap();

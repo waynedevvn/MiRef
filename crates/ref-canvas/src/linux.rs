@@ -108,8 +108,9 @@ impl Renderer {
             let mut active = false;
             let mut retry = false;
             loop {
+                gpu.follow_display(active && !is_suspended, 0);
                 let timeout = if is_suspended { None }
-                    else if active { Some(Duration::from_millis(if gpu.animating() { 8 } else { 16 })) }
+                    else if active { Some(gpu.nap()) }
                     else if !released { Some(Duration::from_secs(1).saturating_sub(last_draw.elapsed())) } else { None };
                 let incoming = worker_mailbox.receive(timeout);
                 if matches!(incoming, Receive::Closed) { break; }

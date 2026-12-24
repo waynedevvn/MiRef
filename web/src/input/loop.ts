@@ -49,7 +49,7 @@ export interface FrameLoop {
  */
 export function createFrameLoop(
   app: Pick<App, 'tick' | 'takeFrames' | 'takeEffects' | 'panels'> &
-    Partial<Pick<App, 'overlay' | 'flush' | 'sendNow'>>,
+    Partial<Pick<App, 'overlay' | 'flush' | 'sendNow' | 'setAway'>>,
   options: FrameLoopOptions = {},
 ): FrameLoop {
   const win = options.win ?? window;
@@ -85,6 +85,7 @@ export function createFrameLoop(
     if (flushedWhileHidden) return;
     flushedWhileHidden = true;
     app.flush?.();
+    app.setAway?.(true);
     options.onFlush?.(reason);
   };
 
@@ -170,6 +171,7 @@ export function createFrameLoop(
       return;
     }
     flushedWhileHidden = false;
+    app.setAway?.(false);
     startTickTimer();
     app.tick(now());
     options.onConnectionCheck?.('visibilitychange');
@@ -185,6 +187,7 @@ export function createFrameLoop(
   const onPageShow = () => {
     if (destroyed) return;
     flushedWhileHidden = false;
+    app.setAway?.(!isVisible());
     if (isVisible()) {
       startTickTimer();
     }
@@ -199,6 +202,7 @@ export function createFrameLoop(
     doc.addEventListener('visibilitychange', onVisibilityChange);
     win.addEventListener('pagehide', onPageHide);
     win.addEventListener('pageshow', onPageShow);
+    if (!isVisible()) app.setAway?.(true);
     startTickTimer();
   };
 

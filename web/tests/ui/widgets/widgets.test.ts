@@ -48,6 +48,63 @@ function leaf(id: string, widget: Record<string, unknown>, children: Node[] = []
   return { id, widget: widget as Node['widget'], children };
 }
 
+const settingsPages = {
+  general: ['updates', 'windows', 'storage'],
+  look: ['colours'],
+  canvas: ['behaviour', 'view-tools'],
+  images: ['groups', 'editing', 'display'],
+  account: ['backup'],
+};
+
+function settingsTree(tab: keyof typeof settingsPages, subPage?: string): Node {
+  const action = (id: string, label: string, icon: string) =>
+    leaf(id, { type: 'actionButton', kind: 'ghost', label, icon });
+  const names: Record<string, string> = { look: 'Look', colours: 'Colours' };
+  const rows = subPage
+    ? Array.from({ length: subPage === 'colours' ? 17 : 3 }, (_, i) =>
+      leaf(`setting:example${i}`, { type: 'toggle', label: `Option ${i}`, value: false }))
+    : settingsPages[tab].map((name) => action(`settings:page:${name}`, names[name] ?? name, 'chevron-right.svg'));
+  return leaf('settings', { type: 'dialog', title: subPage ? names[subPage] ?? subPage : 'Settings' }, [
+    ...(subPage ? [action('settings:back', names[tab] ?? tab, 'chevron-left.svg')] : []),
+    leaf('settings:nav', {
+      type: 'tabs', style: 'sidebar', value: tab,
+      options: Object.keys(settingsPages).map((value) => ({ value, label: names[value] ?? value })),
+    }),
+    leaf(`settings:content:${subPage ?? tab}`, { type: 'stack', gap: 8 }, rows),
+  ]);
+}
+
+function shareWithPeople(count: number, wrapLast = false): Node {
+  const rows = Array.from({ length: count }, (_, index) => {
+    const id = `share:member:${index}`;
+    const role = index === 0
+      ? leaf(`${id}:role`, { type: 'text', text: 'Owner', tone: 'muted' })
+      : leaf(`${id}:role`, { type: 'select', label: '', value: 'editor', options: [
+        { value: 'editor', label: 'Can edit' }, { value: 'viewer', label: 'Can view' },
+      ] });
+    const row = leaf(id, { type: 'row', gap: 10 }, [
+      leaf(`${id}:info`, { type: 'stack', gap: 1 }, [
+        leaf(`${id}:name`, { type: 'text', text: `Person ${index + 1}`, tone: 'normal' }),
+      ]),
+      role,
+    ]);
+    return wrapLast && index === count - 1 ? leaf(`${id}:wrap`, { type: 'stack', gap: 4 }, [row]) : row;
+  });
+  return leaf('share', { type: 'dialog', title: 'Share' }, [
+    leaf('share:invite-email', {
+      type: 'field', label: 'Email address', value: '', placeholder: '', maxLen: 254, error: '', disabled: false,
+    }),
+    leaf('share:people-section', { type: 'stack', gap: 6 }, [
+      leaf('share:people-head', { type: 'text', text: 'People with access', tone: 'muted' }),
+      leaf('share:people', { type: 'stack', gap: 0 }, rows),
+    ]),
+    leaf('share:link-band', { type: 'text', text: 'Link access', tone: 'muted' }),
+    leaf('share:foot', { type: 'row', gap: 8 }, [
+      leaf('share:done', { type: 'actionButton', label: 'Done', kind: 'surface', disabled: false }),
+    ]),
+  ]);
+}
+
 describe('edit panel widgets (E10)', { timeout: 20000 }, () => {
   let server: ViteDevServer;
   let browser: Browser;
@@ -55,6 +112,8 @@ describe('edit panel widgets (E10)', { timeout: 20000 }, () => {
 
   const mount = (panels: Record<string, Node>, opts: { touch?: boolean; handledKeys?: string[] } = {}) =>
     page.evaluate(([p, o]) => (window as any).__widgets.mount(p, o), [panels, opts] as const);
+  const update = (panels: Record<string, Node>) =>
+    page.evaluate((trees) => (window as any).__widgets.update(trees), panels);
   const calls = (): Promise<Call[]> => page.evaluate(() => (window as any).__widgets.calls());
   const uiCalls = async () => (await calls()).filter((c) => c.kind === 'ui').map(({ panel, id, value }) => ({ panel, id, value }));
 
@@ -71,7 +130,11 @@ describe('edit panel widgets (E10)', { timeout: 20000 }, () => {
     browser = await chromium.launch({ headless: true });
     page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     page.setDefaultTimeout(4000);
-    await page.goto(`http://127.0.0.1:${addr.port}/tests/ui/widgets/harness.html`, { waitUntil: 'networkidle' });
+    await page.goto(`http://127.0.0.1:${addr.port}/tests/ui/widgets/harness.html`, {
+      waitUntil: 'domcontentloaded',
+      timeout: 20_000,
+    });
+    await page.waitForFunction(() => '__widgets' in window, undefined, { timeout: 5_000 });
   }, 30000);
 
   afterAll(async () => {
@@ -85,6 +148,161 @@ describe('edit panel widgets (E10)', { timeout: 20000 }, () => {
 
   it('has all 16 editor fixtures', () => {
     expect(EDITOR_FIXTURES.length).toBe(16);
+  });
+
+  it('keeps Settings bounds, header and rail fixed across every page and clamps on resize', async () => {
+    await mount({ settings: settingsTree('general') });
+    const frame = page.getByRole('dialog');
+    const header = frame.locator('.miref-dialog-head');
+    const rail = frame.getByRole('tablist');
+    const originalRail = await rail.elementHandle();
+    const expected = await frame.boundingBox();
+    const expectedHeader = await header.boundingBox();
+    const expectedRail = await rail.boundingBox();
+    const content = frame.locator('.miref-settings-pane > .miref-stack');
+    const contentWidth = await content.evaluate((pane) => pane.clientWidth);
+    expect(expected).toMatchObject({ width: 760, height: 560 });
+    for (const tab of Object.keys(settingsPages) as (keyof typeof settingsPages)[]) {
+      for (const subPage of [undefined, ...settingsPages[tab]]) {
+        await update({ settings: settingsTree(tab, subPage) });
+        expect(await frame.boundingBox()).toEqual(expected);
+        expect(await header.boundingBox()).toEqual(expectedHeader);
+        expect(await rail.boundingBox()).toEqual(expectedRail);
+        expect(await content.evaluate((pane) => pane.clientWidth)).toBe(contentWidth);
+      }
+    }
+    expect(await rail.evaluate((current, original) => current === original, originalRail)).toBe(true);
+    await originalRail?.dispose();
+    try {
+      await page.setViewportSize({ width: 700, height: 480 });
+      expect(await frame.boundingBox()).toMatchObject({ width: 652, height: 432 });
+      await update({ settings: settingsTree('look', 'colours') });
+      expect(await frame.boundingBox()).toMatchObject({ width: 652, height: 432 });
+      expect(await frame.locator('.miref-settings-pane').evaluate((pane) => pane.scrollHeight > pane.clientHeight)).toBe(true);
+      await page.setViewportSize({ width: 390, height: 580 });
+      expect(await frame.boundingBox()).toMatchObject({ width: 390, height: 580 });
+      expect(await rail.evaluate((tabs) => getComputedStyle(tabs).flexDirection)).toBe('row');
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 900 });
+    }
+  });
+
+  it('keeps other dynamic dialog frames fixed when their content changes', async () => {
+    for (const [id, width, height] of [
+      ['share', 560, 660], ['exportImages', 460, 420], ['exportScene', 460, 420],
+      ['shortcuts', 940, 640], ['versions', 940, 640], ['import-media', 492, 600],
+      ['manageImages', 460, 620], ['library', 808, 680],
+    ] as const) {
+      const dialog = (children: Node[]) => leaf(id, { type: 'dialog', title: id }, children);
+      await mount({ [id]: dialog([leaf('first', { type: 'text', text: 'Sign in' })]) });
+      const frame = page.getByRole('dialog');
+      const expected = await frame.boundingBox();
+      expect(expected, id).toMatchObject({ width, height });
+      await update({ [id]: dialog(Array.from({ length: 50 }, (_, i) =>
+        leaf(`item:${i}`, { type: 'text', text: `Item ${i}` }))) });
+      expect(await frame.boundingBox(), id).toEqual(expected);
+    }
+  });
+
+  it('keeps every line of the join card in place from one state to the next', async () => {
+    const text = (id: string, value: string, tone = 'normal') => leaf(id, { type: 'text', text: value, tone });
+    const button = (id: string, label: string, kind: string) => leaf(id, { type: 'actionButton', label, icon: null, shortcut: null, kind, disabled: false });
+    const card = (state: string, heading: string, line: Node, field: Node[], actions: Node[], account = true) => ({
+      share: leaf('share', { type: 'dialog', title: 'Joining shared board' }, [
+        leaf('share:wait-card', { type: 'stack', gap: 0 }, [
+          leaf('share:mark', { type: 'boardMark', state }), text('share:waiting', heading), line, ...field,
+          leaf('share:actions', { type: 'row', gap: 8 }, actions),
+        ]),
+        ...(account ? [leaf('share:account', { type: 'row', gap: 11 }, [
+          leaf('share:account:avatar', { type: 'avatar', initials: 'W', peerIndex: 4, medium: true, online: null }),
+          text('share:account:email', 'wayne@example.com', 'muted'), button('share:sign-out', 'Đăng xuất', 'ghost'),
+        ])] : []),
+      ]),
+    });
+    const detail = (value: string) => text('share:waiting-detail', value, 'muted');
+    const password = [leaf('share:password:input', { type: 'field', label: '', value: '', placeholder: 'Mật khẩu', maxLen: 128, error: '', disabled: false })];
+    const open = [button('share:password:submit', 'Mở bảng', 'gold')];
+    const states: [string, Record<string, Node>][] = [
+      ['opening', card('opening', 'Đang mở bảng…', detail('Chỉ mất vài giây.'), [], [button('share:cancel-request', 'Hủy', 'ghost')])],
+      ['waiting', card('waiting', 'Đang chờ phê duyệt', detail('Bảng sẽ mở khi bạn được cho vào.'), [], [button('share:cancel-request', 'Hủy yêu cầu', 'ghost'), button('share:keep-waiting', 'Chờ ở nền', 'gold')])],
+      ['problem', card('problem', 'Không thể kết nối', detail(''), [], [])],
+      ['ended', card('ended', 'Yêu cầu bị từ chối', detail('Hãy nhắn chủ bảng nếu bạn cần vào.'), [], [], false)],
+      ['password', card('locked', 'Nhập mật khẩu', detail('Hỏi người đã gửi liên kết cho bạn.'), password, open, false)],
+      ['wrong', card('locked', 'Nhập mật khẩu', text('share:password:error', 'Sai mật khẩu. Hãy thử lại.', 'error'), password, open, false)],
+    ];
+    const seen: Record<string, number[]> = {};
+    await mount(states[0][1]);
+    for (const [name, tree] of states) {
+      await update(tree);
+      if (process.env.JOIN_CARD_SHOTS) await page.screenshot({ path: `${process.env.JOIN_CARD_SHOTS}/w-${name}.png`, clip: { x: 430, y: 270, width: 420, height: 360 } });
+      seen[name] = await page.evaluate(() => {
+        const at = (q: string) => Math.round(document.querySelector(q)!.getBoundingClientRect().top);
+        const line = document.querySelector('[data-node-id="share:waiting"]')!.nextElementSibling!;
+        return [at('.miref-dialog'), at('[data-node-id="share:mark"]'), at('[data-node-id="share:waiting"]'), Math.round(line.getBoundingClientRect().top), Math.round(line.getBoundingClientRect().height), at('[data-node-id="share:actions"]')];
+      });
+    }
+    expect(seen.opening[0]).toBe(900 / 2 - 148);
+    const centre = (q: string) => page.locator(q).first().evaluate((e) => { const r = e.getBoundingClientRect(); return Math.round(r.left + r.width / 2); });
+    expect(await centre('[data-node-id="share:mark"]')).toBe(await centre('.miref-dialog'));
+    for (const name of ['waiting', 'problem', 'ended']) expect(seen[name], name).toEqual(seen.opening);
+    expect(seen.wrong).toEqual(seen.password);
+    expect(seen.password.slice(0, 5)).toEqual(seen.opening.slice(0, 5));
+  });
+
+  it('lists shared boards with their actions inside the page, also on a phone', async () => {
+    const text = (id: string, value: string, tone = 'normal') => leaf(id, { type: 'text', text: value, tone });
+    const button = (id: string, label: string, kind: string) => leaf(id, { type: 'actionButton', label, icon: null, shortcut: null, kind, disabled: false });
+    const row = (key: string, name: Node, note: string, action: Node) => leaf(`library:shared:row:${key}`, { type: 'row', gap: 12 }, [
+      leaf(`library:shared:row:${key}:copy`, { type: 'stack', gap: 2 }, [name, text(`library:shared:row:${key}:note`, note, 'muted')]),
+      leaf(`library:shared:row:${key}:actions`, { type: 'row', gap: 8 }, [action]),
+    ]);
+    const long = 'Bảng tham khảo phong cách cho chiến dịch Tết Nguyên Đán năm sau';
+    await mount({ share: leaf('share', { type: 'dialog', title: 'Bảng được chia sẻ' }, [
+      leaf('library:shared:waiting', { type: 'group', title: 'Đang chờ phê duyệt' }, [
+        row('waiting:a', button('library:shared:continue:a', 'Bảng được chia sẻ', 'ghost'), 'Đã xin hôm nay, 14:05', button('library:shared:cancel:a', 'Hủy yêu cầu', 'surface')),
+      ]),
+      leaf('library:shared:with-me', { type: 'group', title: 'Được chia sẻ với bạn' }, [
+        row('with-me:b', text('library:shared:row:with-me:b:name', 'UI Slot Neon'), 'Từ An N., bạn được sửa', button('library:shared:open:b', 'Mở', 'surface')),
+        row('with-me:c', text('library:shared:row:with-me:c:name', long), 'Từ Minh T., chỉ xem', button('library:shared:open:c', 'Mở', 'surface')),
+      ]),
+      leaf('share:foot-divider', { type: 'divider' }),
+      leaf('share:foot', { type: 'row', gap: 12 }, [text('share:account:email', 'wayne@example.com', 'muted'), button('share:sign-out', 'Đăng xuất', 'ghost')]),
+    ]) });
+    try {
+      for (const width of [1280, 375]) {
+        await page.setViewportSize({ width, height: 812 });
+        if (process.env.JOIN_CARD_SHOTS) await page.screenshot({ path: `${process.env.JOIN_CARD_SHOTS}/list-${width}.png` });
+        const dialog = (await page.getByRole('dialog').boundingBox())!;
+        const actions = await page.locator('[data-node-id^="library:shared:row:"][data-node-id$=":actions"]').all();
+        expect(actions).toHaveLength(3);
+        const rights = await Promise.all(actions.map(async (a) => { const b = (await a.boundingBox())!; return Math.round(b.x + b.width); }));
+        expect(new Set(rights).size, 'one right edge').toBe(1);
+        expect(rights[0]).toBeLessThan(dialog.x + dialog.width);
+      }
+      await page.getByRole('button', { name: 'Mở' }).first().click();
+      expect(await calls()).toContainEqual(expect.objectContaining({ kind: 'ui', panel: 'share', id: 'library:shared:open:b' }));
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 900 });
+    }
+  });
+
+  it('opens Settings sub-pages from the full row and emits back by click or Escape', async () => {
+    await mount({ settings: settingsTree('look') });
+    const link = page.getByRole('button', { name: 'Colours' });
+    const { width, height } = (await link.boundingBox())!;
+    await link.click({ position: { x: width / 2, y: height / 2 } });
+    await update({ settings: settingsTree('look', 'colours') });
+    expect(await page.getByRole('dialog').getByRole('heading').textContent()).toBe('Colours');
+    await page.getByRole('button', { name: 'Look' }).click();
+    await update({ settings: settingsTree('look') });
+    await link.click();
+    await update({ settings: settingsTree('look', 'colours') });
+    await page.keyboard.press('Escape');
+    await update({ settings: settingsTree('look') });
+    expect(await page.getByRole('dialog').getByRole('heading').textContent()).toBe('Settings');
+    expect(await uiCalls()).toEqual(['page:colours', 'back', 'page:colours', 'back'].map((id) => ({
+      panel: 'settings', id: `settings:${id}`, value: null,
+    })));
   });
 
   for (const touch of [false, true]) {
@@ -211,6 +429,35 @@ describe('edit panel widgets (E10)', { timeout: 20000 }, () => {
     ]);
   });
 
+  it('Segmented fits every pill to the widest label and centres the label', async () => {
+    const options = [
+      { value: 'rounded', label: 'Rounded' },
+      { value: 'square', label: 'Square (PureRef)' },
+      { value: 'other', label: 'Other' },
+    ];
+    await mount({ settings: leaf('setting:windowStyle', {
+      type: 'segmented', label: 'Window style', options, value: 'square',
+    }) });
+    const segments = await page.getByRole('radio').evaluateAll((buttons) => buttons.map((button) => {
+      const pill = button.getBoundingClientRect();
+      const slot = button.parentElement!.getBoundingClientRect();
+      const label = button.firstElementChild!.getBoundingClientRect();
+      const css = getComputedStyle(button);
+      return {
+        width: pill.width,
+        contentWidth: label.width + parseFloat(css.paddingLeft) + parseFloat(css.paddingRight),
+        slotWidth: slot.width,
+        centreOffset: (label.left + label.width / 2) - (pill.left + pill.width / 2),
+      };
+    }));
+    const widest = Math.max(...segments.map((segment) => segment.contentWidth));
+    for (const segment of segments) {
+      expect(Math.abs(segment.width - widest)).toBeLessThan(1);
+      expect(segment.width).toBeCloseTo(segment.slotWidth);
+      expect(Math.abs(segment.centreOffset)).toBeLessThan(1);
+    }
+  });
+
   it('Select is a custom list (no native select) and sends the chosen value', async () => {
     const settings = load('editor-settings');
     await mount({ settings });
@@ -275,12 +522,48 @@ describe('edit panel widgets (E10)', { timeout: 20000 }, () => {
 
   it('Colors with a label in a list fold behind a colour well', async () => {
     const settings = load('editor-settings');
-    await mount({ settings });
     const id = 'setting:canvasBackground';
-    expect(await page.locator(`[data-node-id="${id}"] [data-colors-part="sv"]`).count()).toBe(0);
-    await page.click(`[data-colors-well="${id}"]`);
-    expect(await page.locator(`[data-node-id="${id}"] [data-colors-part="sv"]`).count()).toBe(1);
-    expect(await uiCalls()).toEqual([]);
+    const sampleRow = leaf(`${id}:sample-row`, { type: 'row', gap: 6 }, [
+      find(settings, id)!,
+      leaf(`${id}:sample-inline`, { type: 'iconButton', icon: 'tool-eyedropper.svg', tooltip: 'Pick colour' }),
+    ]);
+    for (const [tree, trigger] of [
+      [settings, `[data-colors-well="${id}"]`],
+      [sampleRow, `[data-node-id="${id}"] .miref-colors-trigger`],
+    ] as const) {
+      await mount({ settings: tree });
+      const spectrum = page.locator(`[data-node-id="${id}"] [data-colors-part="sv"]`);
+      expect(await spectrum.count()).toBe(0);
+      await page.click(trigger);
+      expect(await spectrum.count()).toBe(1);
+      expect(await uiCalls()).toEqual([]);
+    }
+  });
+
+  it('a compact colour opens its picker and commits a role edit', async () => {
+    const id = 'settings:role:primary';
+    const role = leaf(id, {
+      type: 'colors', compact: true, label: 'Accent', value: '#aabbcc', swatches: [
+        { label: 'Blue', value: '#445566' },
+      ], clearable: false, hexInput: true, spectrum: null, error: '',
+    });
+    await mount({ settings: leaf('group:Colours', { type: 'group', title: 'Colours' }, [role]) });
+    const row = page.locator(`[data-node-id="${id}"]`);
+    const trigger = row.getByRole('button', { name: 'Accent #aabbcc' });
+    const hex = row.getByRole('textbox', { name: 'Accent' });
+    expect(await row.getByRole('radio').count()).toBe(0);
+    expect(await hex.count()).toBe(0);
+    const height = (await row.boundingBox())!.height;
+    expect(height).toBe(30);
+    await trigger.press('Enter');
+    await hex.fill('#102030');
+    await hex.press('Enter');
+    expect(await row.getByRole('radio', { name: 'Blue' }).count()).toBe(1);
+    expect((await row.boundingBox())!.height).toBe(height);
+    expect(await uiCalls()).toEqual([{ panel: 'settings', id: `${id}:hex`, value: '#102030' }]);
+    await hex.press('Escape');
+    expect(await hex.count()).toBe(0);
+    expect(await trigger.evaluate((el) => el === document.activeElement)).toBe(true);
   });
 
   it('Card, Dock, Grid and ThumbnailCard send their ids', async () => {
@@ -332,6 +615,98 @@ describe('edit panel widgets (E10)', { timeout: 20000 }, () => {
       ['uiKey', 'importChoice', 'import-choice', 'Enter'],
       ['ui', 'importChoice', 'import-choice:cancel', null],
     ]);
+  });
+
+  it('renders Invite at full opacity with a distinct disabled fill', async () => {
+    for (const disabled of [true, false]) {
+      const invite = leaf('share:invite', {
+        type: 'actionButton', label: 'Invite', kind: 'gold', icon: null, shortcut: null, disabled,
+      });
+      await mount({ share: leaf('share', { type: 'dialog', title: 'Share' }, [invite]) });
+      const button = page.getByRole('button', { name: 'Invite' });
+      expect(await button.isDisabled()).toBe(disabled);
+      const style = await button.evaluate((element) => {
+        const { backgroundColor, color, opacity } = getComputedStyle(element);
+        return { backgroundColor, color, opacity };
+      });
+      expect(style).toEqual(disabled
+        ? { backgroundColor: 'rgb(45, 41, 37)', color: 'rgb(246, 241, 233)', opacity: '1' }
+        : { backgroundColor: 'rgb(59, 91, 219)', color: 'rgb(255, 255, 255)', opacity: '1' });
+    }
+  });
+
+  it('centres Only you in a row with the same padding and height as the email field', async () => {
+    const email = leaf('share:invite-email', {
+      type: 'field', label: '', value: '', placeholder: 'Add email address', maxLen: 254, error: '', disabled: false,
+    });
+    const people = leaf('share:people', { type: 'stack', gap: 2 }, [
+      leaf('share:people:empty', { type: 'text', text: 'Only you', tone: 'muted' }),
+    ]);
+    await mount({ share: leaf('share', { type: 'dialog', title: 'Share' }, [email, people]) });
+    const input = page.getByPlaceholder('Add email address');
+    const inputStyle = await input.evaluate((element) => {
+      const { height, padding } = getComputedStyle(element);
+      return { height, padding };
+    });
+    const rowStyle = await page.getByText('Only you', { exact: true }).evaluate((element) => {
+      const { height, padding, alignItems } = getComputedStyle(element);
+      return { height, padding, alignItems };
+    });
+    expect(rowStyle).toEqual({ ...inputStyle, alignItems: 'center' });
+  });
+
+  it('keeps short people lists compact and scrolls long lists only when the dialog runs out of space', async () => {
+    const list = page.locator('[data-node-id="share:people"]');
+    const heights = () => list.evaluate((el) => ({
+      visible: el.clientHeight, content: el.scrollHeight,
+      body: el.closest('.miref-dialog-body')!.clientHeight,
+    }));
+    await mount({ share: shareWithPeople(1) });
+    expect(await heights()).toMatchObject({ visible: 48, content: 48 });
+    await mount({ share: shareWithPeople(8) });
+    expect(await heights()).toMatchObject({ visible: 384, content: 384 });
+    await mount({ share: shareWithPeople(15) });
+    const tall = await heights();
+    expect(tall.visible).toBeGreaterThan(384);
+    expect(tall.visible).toBeLessThan(tall.content);
+    expect(tall.visible).toBeLessThan(tall.body);
+    try {
+      await page.setViewportSize({ width: 600, height: 310 });
+      const short = await heights();
+      expect(short.visible).toBeGreaterThanOrEqual(144);
+      expect(short.visible).toBeLessThan(tall.visible);
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 900 });
+    }
+  });
+
+  it('aligns a read-only role with an editable role and keeps the last menu usable', async () => {
+    await mount({ share: shareWithPeople(2) });
+    const rightEdge = (selector: string) => page.locator(selector).evaluate((el) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      return range.getBoundingClientRect().right;
+    });
+    const owner = await rightEdge('[data-node-id="share:member:0:role"]');
+    const editable = await rightEdge('[data-node-id="share:member:1:role"] .miref-select-value');
+    expect(Math.abs(owner - editable)).toBeLessThan(1);
+    await page.getByRole('combobox', { name: 'Can edit' }).click();
+    await page.getByRole('option', { name: 'Can view' }).click();
+    expect(await uiCalls()).toEqual([{ panel: 'share', id: 'share:member:1:role', value: 'viewer' }]);
+  });
+
+  it('clips people rows to the rounded list and omits the final divider, including for wrapped rows', async () => {
+    for (const wrapLast of [false, true]) {
+      await mount({ share: shareWithPeople(2, wrapLast) });
+      const list = await page.locator('[data-node-id="share:people"]').evaluate((el) => ({
+        radius: getComputedStyle(el).borderBottomLeftRadius,
+        overflow: getComputedStyle(el).overflow,
+        dividers: Array.from(el.children, (row) => getComputedStyle(row).borderBottomWidth),
+      }));
+      expect(parseFloat(list.radius)).toBeGreaterThan(0);
+      expect(list.overflow).toBe('auto');
+      expect(list.dividers).toEqual(['1px', '0px']);
+    }
   });
 
   it('Field forwards Enter, Escape, Tab and arrows to uiKey with the draft, and skips its own commit when handled', async () => {
@@ -607,16 +982,16 @@ describe('edit panel widgets (E10)', { timeout: 20000 }, () => {
     await page.mouse.up();
   });
 
-  it('line rows show a name, right-aligned value and fixed check column', async () => {
+  it('line rows share one grid: preview, left-aligned name, fixed check column', async () => {
     const row = (
       id: string, label: string, text: string, value: string, width: number, selected: boolean,
     ) => leaf(id, {
       type: 'strokeRow', label, text, value, width, length: 96,
-      paths: [[[8, 16], [88, 16]]], dots: [], height: 32, color: '#cc3344', selected, disabled: false,
+      paths: [[[8, 16], [88, 16]]], dots: [], height: 28, color: '#cc3344', selected, disabled: false,
     });
     const tree = leaf('sel:line:widths', { type: 'stack', gap: 2 }, [
-      row('sel:line:width:4', '4 pt', '', '4 pt', 4, true),
-      row('sel:line:width:22', '22 pt', '', '22 pt', 12, false),
+      row('sel:line:width:4', '4 pt', '4 pt', '', 4, true),
+      row('sel:line:width:22', '22 pt', '22 pt', '', 12, false),
       row('sel:line:style:solid', 'Solid', 'Solid', '', 3, false),
     ]);
     await mount({ selection: tree });
@@ -637,12 +1012,13 @@ describe('edit panel widgets (E10)', { timeout: 20000 }, () => {
         };
       }));
     expect(measured.map((r) => [r.id, r.height, r.padding, r.text, r.value, r.checked, r.stroke])).toEqual([
-      ['sel:line:width:4', 32, '12px', '', '4 pt', true, '#cc3344'],
-      ['sel:line:width:22', 32, '12px', '', '22 pt', false, '#cc3344'],
-      ['sel:line:style:solid', 32, '12px', 'Solid', '', false, '#cc3344'],
+      ['sel:line:width:4', 28, '8px', '4 pt', '', true, '#cc3344'],
+      ['sel:line:width:22', 28, '8px', '22 pt', '', false, '#cc3344'],
+      ['sel:line:style:solid', 28, '8px', 'Solid', '', false, '#cc3344'],
     ]);
-    expect(measured[0].valueAlign).toBe('right');
-    expect(measured[0].value).not.toBe('');
+    const lefts = await page.evaluate(() =>
+      [...document.querySelectorAll('.miref-stroke-name')].map((el) => Math.round(el.getBoundingClientRect().left)));
+    expect(new Set(lefts).size, 'every label starts at the same x').toBe(1);
   });
 
   it('line trigger shows the current width and arrow glyph, then reports a click', async () => {

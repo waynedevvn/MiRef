@@ -1,6 +1,7 @@
 <script lang="ts">
   import { flushSync, onMount } from 'svelte';
   import type { App, ShellEffect } from '../api';
+  import { playerBarPosition } from '../canvas/player';
   import type { InputController } from '../input';
   import { isPopoverWidget, type UiNode, type UiValue } from './types';
   import {
@@ -14,7 +15,9 @@
   import Icon from './widgets/Icon.svelte';
   import { focusUiNode } from './widgets/focus';
   import { computePopoverPlacement } from './popoverPosition';
+  import { placeSubmenu } from './submenuPosition';
   import { topPhoneOverlay, type PhoneOverlay } from './phoneOverlay';
+  import { layerDrag } from './layerDrag';
   import {
     PANEL_MARGIN,
     TOPBAR_CLEARANCE,
@@ -33,7 +36,7 @@
   const PHONE_SHEET_POPOVERS = `.miref-phone-bar .miref-selection-bar .miref-popover, ${DOCK_PALETTE_POPOVERS}, [data-node-id="dock:more"], [data-node-id="pages:sheet"]`;
   /** Popovers centred on their trigger instead of left-aligned (the dock palettes). */
   const CENTERED_POPOVERS = DOCK_PALETTE_POPOVERS;
-  const DOCK_SHARED_ROW_MIN_W = 1024;
+  const DOCK_SHARED_ROW_MIN_W = 1180;
   const EDGE_TRIGGER = 14;
   const EDGE_LEAVE_MS = 180;
   const TOP_CHROME_ZONE = 88;
@@ -41,7 +44,7 @@
   const BOTTOM_STACKED_ZONE = 140;
   const LEFT_PANEL_ZONE = 306;
   const RIGHT_PANEL_ZONE = 328;
-  const MENU_MARGIN = 12;
+  const MENU_MARGIN = 8;
   const POPOVER_MARGIN = 8;
   const POPOVER_GAP = 6;
   /** Height of the one-row phone top bar plus its gap: phone sheets stop below it. */
@@ -82,12 +85,16 @@
   let safeProbeEl = $state<HTMLDivElement | null>(null);
   let selectionEl = $state<HTMLDivElement | null>(null);
   let contextMenuEl = $state<HTMLDivElement | null>(null);
+  let contextSubmenuEl = $state<HTMLDivElement | null>(null);
+  let contextSubmenu2El = $state<HTMLDivElement | null>(null);
   let mainMenuBarEl = $state<HTMLDivElement | null>(null);
   let mainDropdownEl = $state<HTMLDivElement | null>(null);
   let mainSubmenuEl = $state<HTMLDivElement | null>(null);
 
   let viewportWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1280);
   let viewportHeight = $state(typeof window !== 'undefined' ? window.innerHeight : 800);
+  let playerWidth = $state(0);
+  let playerHeight = $state(0);
   // Layout viewport (the canvas size miref-web sees); unlike the visual viewport it does not shrink for the keyboard.
   let layoutWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1280);
   let layoutHeight = $state(typeof window !== 'undefined' ? window.innerHeight : 800);
@@ -121,8 +128,16 @@
 
   let selectionSize = $state<[number, number]>([420, 40]);
   let contextMenuSize = $state<[number, number]>([242, 260]);
+  let contextSubmenuSize = $state<[number, number]>([220, 220]);
+  let contextSubmenu2Size = $state<[number, number]>([220, 220]);
+  let contextSubAnchorOffset = $state<number | null>(null);
+  let contextSub2AnchorOffset = $state<number | null>(null);
+  let contextSubFirstItemOffset = $state(6);
+  let contextSub2FirstItemOffset = $state(6);
   let mainDropdownSize = $state<[number, number]>([264, 300]);
   let mainSubmenuSize = $state<[number, number]>([226, 220]);
+  let mainSubAnchorTop = $state<number | null>(null);
+  let mainSubFirstItemOffset = $state(6);
   let mainMenuBarRect = $state<{ top: number; bottom: number; left: number; activeLeft: number | null }>({
     top: 56,
     bottom: 94,
@@ -185,7 +200,7 @@
     if (el.closest('.miref-slot-topbar-left, .miref-slot-topbar-right, .miref-slot-topbar-following')) return 'top';
     if (el.closest('.miref-slot-layers')) return 'left';
     if (el.closest('.miref-slot-properties')) return 'right';
-    if (el.closest('.miref-slot-dock, .miref-slot-pages, .miref-slot-bottom-right, .miref-slot-player')) return 'bottom';
+    if (el.closest('.miref-slot-dock, .miref-slot-pages, .miref-slot-bottom-right')) return 'bottom';
     return null;
   }
 
@@ -574,7 +589,7 @@
       const leftZone = layers ? (edgeLeft || pinned ? LEFT_PANEL_ZONE : EDGE_TRIGGER) + safeInsets.left : 0;
       const rightZone = properties ? (edgeRight || pinned ? RIGHT_PANEL_ZONE : EDGE_TRIGGER) + safeInsets.right : 0;
       let top = y <= topZone || Boolean(target?.closest('.miref-slot-topbar-left, .miref-slot-topbar-right, .miref-slot-topbar-following'));
-      let bottom = y >= h - bottomZone || Boolean(target?.closest('.miref-slot-dock, .miref-slot-pages, .miref-slot-bottom-right, .miref-slot-player'));
+      let bottom = y >= h - bottomZone || Boolean(target?.closest('.miref-slot-dock, .miref-slot-pages, .miref-slot-bottom-right'));
       let left = leftZone > 0 && (x <= leftZone || Boolean(target?.closest('.miref-slot-layers')));
       let right = rightZone > 0 && (x >= w - rightZone || Boolean(target?.closest('.miref-slot-properties')));
       if ((e.buttons & 0b11111) !== 0 && !target?.closest('.miref-panels')) {
@@ -738,6 +753,15 @@
   const camera = $derived(panelMap.get('camera') ?? null);
   const minimap = $derived(isPhone ? null : (panelMap.get('minimap') ?? null));
   const player = $derived(panelMap.get('player') ?? null);
+  const playerPosition = $derived.by(() => {
+    // Camera and move previews can change on a frame even when the player tree is unchanged.
+    void revision;
+    void localRev;
+    if (!player) return null;
+    return playerBarPosition(app, [playerWidth, playerHeight], {
+      left: vvOffsetLeft, top: vvOffsetTop, width: viewportWidth, height: viewportHeight,
+    }, safeInsets);
+  });
   const slideshow = $derived(panelMap.get('slideshow') ?? null);
   const toasts = $derived(panelMap.get('toasts') ?? null);
   const share = $derived(panelMap.get('share') ?? null);
@@ -875,6 +899,17 @@
   // on click, so focus sits on the bar itself (e.g. the dock toolbar), outside the popover's own Escape handler, and
   // the page keyboard skips keys on panels (QA 22/11: the More sheet stayed open on iPhone).
   function handlePanelsKeyDown(e: KeyboardEvent): void {
+    if (!e.defaultPrevented && !e.isComposing && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey
+      && e.target instanceof Element && e.target.closest('[data-panel="player"]')) {
+      const step = e.key === 'ArrowLeft' ? 'player:prev-frame'
+        : e.key === 'ArrowRight' ? 'player:next-frame' : null;
+      if (step) {
+        e.preventDefault();
+        e.stopPropagation();
+        emitUi('player', step, null);
+        return;
+      }
+    }
     if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
     const t = e.target;
     if (t instanceof Element && t.closest('input, textarea, [contenteditable="true"]')) return;
@@ -932,20 +967,88 @@
     return () => ro.disconnect();
   });
 
+  function splitContextMenu(root: UiNode): {
+    primary: UiNode;
+    submenu: UiNode | null;
+    submenu2: UiNode | null;
+  } {
+    let submenu: UiNode | null = null;
+    let submenu2: UiNode | null = null;
+    const children: UiNode[] = [];
+    for (const child of root.children) {
+      if (child.id === 'ctx:submenu') {
+        submenu = child;
+      } else if (child.id === 'ctx:submenu2') {
+        submenu2 = child;
+      } else {
+        children.push(child);
+      }
+    }
+    return { primary: { ...root, children }, submenu, submenu2 };
+  }
+
+  function firstMenuItemOffset(surface: HTMLElement): number {
+    const first = surface.querySelector<HTMLElement>('button, [role="menuitem"]');
+    if (!first) return 6;
+    const sr = surface.getBoundingClientRect();
+    const fr = first.getBoundingClientRect();
+    return Math.max(0, fr.top - sr.top);
+  }
+
   $effect(() => {
     const el = contextMenuEl;
+    const subEl = contextSubmenuEl;
+    const sub2El = contextSubmenu2El;
+    const menu = contextMenu;
+    void localRev;
     if (!el) return;
     const update = () => {
-      const w = el.offsetWidth;
-      const h = el.offsetHeight;
+      const { width, height } = el.getBoundingClientRect();
+      const w = Math.ceil(width);
+      const h = Math.ceil(height);
       if (w > 0 && h > 0 && (Math.abs(w - contextMenuSize[0]) > 0.5 || Math.abs(h - contextMenuSize[1]) > 0.5)) {
         contextMenuSize = [w, h];
+      }
+      if (menu) {
+        const parts = splitContextMenu(menu);
+        const anchor1 = parts.submenu?.anchor;
+        if (anchor1) {
+          const row = el.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(anchor1)}"]`);
+          contextSubAnchorOffset = row ? row.getBoundingClientRect().top - el.getBoundingClientRect().top : null;
+        } else {
+          contextSubAnchorOffset = null;
+        }
+        const anchor2 = parts.submenu2?.anchor;
+        if (anchor2 && subEl) {
+          const row = subEl.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(anchor2)}"]`);
+          contextSub2AnchorOffset = row ? row.getBoundingClientRect().top - subEl.getBoundingClientRect().top : null;
+        } else {
+          contextSub2AnchorOffset = null;
+        }
+      }
+      if (subEl) {
+        const sw = Math.ceil(subEl.getBoundingClientRect().width) || subEl.offsetWidth;
+        const sh = Math.max(subEl.offsetHeight, subEl.scrollHeight + 2);
+        if (sw > 0 && sh > 0) {
+          contextSubmenuSize = [sw, sh];
+          contextSubFirstItemOffset = firstMenuItemOffset(subEl);
+        }
+      }
+      if (sub2El) {
+        const sw = Math.ceil(sub2El.getBoundingClientRect().width) || sub2El.offsetWidth;
+        const sh = Math.max(sub2El.offsetHeight, sub2El.scrollHeight + 2);
+        if (sw > 0 && sh > 0) {
+          contextSubmenu2Size = [sw, sh];
+          contextSub2FirstItemOffset = firstMenuItemOffset(sub2El);
+        }
       }
     };
     update();
     if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(update);
     ro.observe(el);
+    if (subEl) ro.observe(subEl);
+    if (sub2El) ro.observe(sub2El);
     return () => ro.disconnect();
   });
 
@@ -970,11 +1073,16 @@
         const w = dropEl.offsetWidth;
         const h = dropEl.offsetHeight;
         if (w > 0 && h > 0) mainDropdownSize = [w, h];
+        const activeRow = dropEl.querySelector<HTMLElement>('.miref-btn.is-selected');
+        mainSubAnchorTop = activeRow ? activeRow.getBoundingClientRect().top - vvOffsetTop : null;
       }
       if (subEl) {
         const w = subEl.offsetWidth;
-        const h = subEl.offsetHeight;
-        if (w > 0 && h > 0) mainSubmenuSize = [w, h];
+        const h = subEl.scrollHeight || subEl.offsetHeight;
+        if (w > 0 && h > 0) {
+          mainSubmenuSize = [w, h + 2];
+          mainSubFirstItemOffset = firstMenuItemOffset(subEl);
+        }
       }
     };
     update();
@@ -1092,20 +1200,67 @@
     };
   });
 
+  const contextSubmenuPos = $derived.by(() => {
+    const [menuW] = contextMenuSize;
+    const [subW, subH] = contextSubmenuSize;
+    const minLeft = safeInsets.left + MENU_MARGIN;
+    const maxRight = viewportWidth - safeInsets.right - MENU_MARGIN;
+    const parentLeft = contextMenuPos.left;
+    // Leave room for Organize's next column before the user hovers a nested row.
+    const hasNestedTrigger = contextMenu?.children.find((child) => child.id === 'ctx:submenu')
+      ?.children.some((child) => child.id.startsWith('ctx:sub:'));
+    const preferLeft = hasNestedTrigger && parentLeft - minLeft > maxRight - parentLeft - menuW;
+    return placeSubmenu({
+      parentLeft,
+      parentWidth: menuW,
+      rowTop: contextMenuPos.top + (contextSubAnchorOffset ?? 6),
+      firstItemOffset: contextSubFirstItemOffset,
+      subWidth: subW,
+      subHeight: subH,
+      minLeft,
+      maxRight,
+      minTop: safeInsets.top + MENU_MARGIN,
+      maxBottom: viewportHeight - safeInsets.bottom - MENU_MARGIN,
+      gap: POPOVER_GAP,
+      preferredSide: preferLeft ? 'left' : 'right',
+    });
+  });
+
+  const contextSubmenu2Pos = $derived.by(() => {
+    const [subW] = contextSubmenuSize;
+    const [sub2W, sub2H] = contextSubmenu2Size;
+    return placeSubmenu({
+      parentLeft: contextSubmenuPos.left,
+      parentWidth: subW,
+      rowTop: contextSubmenuPos.top + (contextSub2AnchorOffset ?? 6),
+      firstItemOffset: contextSub2FirstItemOffset,
+      subWidth: sub2W,
+      subHeight: sub2H,
+      minLeft: safeInsets.left + MENU_MARGIN,
+      maxRight: viewportWidth - safeInsets.right - MENU_MARGIN,
+      minTop: safeInsets.top + MENU_MARGIN,
+      maxBottom: viewportHeight - safeInsets.bottom - MENU_MARGIN,
+      gap: POPOVER_GAP,
+      preferredSide: contextSubmenuPos.flipped ? 'left' : 'right',
+    });
+  });
+
   const mainSubmenuPos = $derived.by(() => {
     const [dropW] = mainDropdownSize;
     const [subW, subH] = mainSubmenuSize;
-    const minLeft = safeInsets.left + PANEL_MARGIN;
-    const maxRight = viewportWidth - safeInsets.right - PANEL_MARGIN;
-    const rightSide = mainDropdownPos.left + dropW + POPOVER_GAP;
-    const leftSide = mainDropdownPos.left - subW - POPOVER_GAP;
-    const rawLeft = rightSide + subW <= maxRight ? rightSide : leftSide;
-    const left = clamp(rawLeft, minLeft, Math.max(minLeft, maxRight - subW));
-    const minTop = mainDropdownPos.top;
-    const maxTop = Math.max(minTop, viewportHeight - safeInsets.bottom - PANEL_MARGIN - subH);
-    const top = clamp(mainDropdownPos.top, minTop, maxTop);
-    const maxHeight = Math.max(120, viewportHeight - safeInsets.bottom - PANEL_MARGIN - top);
-    return { left: Math.round(left), top: Math.round(top), maxHeight: Math.floor(maxHeight) };
+    return placeSubmenu({
+      parentLeft: mainDropdownPos.left,
+      parentWidth: dropW,
+      rowTop: mainSubAnchorTop ?? mainDropdownPos.top + 6,
+      firstItemOffset: mainSubFirstItemOffset,
+      subWidth: subW,
+      subHeight: subH,
+      minLeft: safeInsets.left + POPOVER_MARGIN,
+      maxRight: viewportWidth - safeInsets.right - POPOVER_MARGIN,
+      minTop: mainDropdownPos.top,
+      maxBottom: viewportHeight - safeInsets.bottom - POPOVER_MARGIN,
+      gap: POPOVER_GAP,
+    });
   });
 
   function childById(root: UiNode | null, id: string): UiNode | null {
@@ -1450,7 +1605,7 @@
           <NodeRenderer node={searchNode} panel="layers" />
         </div>
       {/if}
-      <div class="miref-side-panel-body miref-layers-list">
+      <div class="miref-side-panel-body miref-layers-list" use:layerDrag={{ emit: emitUi }}>
         {#if listNode}
           <NodeRenderer node={listNode} panel="layers" />
         {/if}
@@ -1575,7 +1730,16 @@
   {/if}
 
   {#if player}
-    <div class="miref-slot-player" data-panel="player">
+    <div
+      class="miref-slot-player"
+      data-panel="player"
+      data-anchored={app.playerPosition ? '' : undefined}
+      bind:offsetWidth={playerWidth}
+      bind:offsetHeight={playerHeight}
+      style:left={playerPosition ? `${playerPosition[0]}px` : undefined}
+      style:top={playerPosition ? `${playerPosition[1]}px` : undefined}
+      style:visibility={app.playerPosition && !playerPosition ? 'hidden' : undefined}
+    >
       <NodeRenderer node={player} panel="player" />
     </div>
   {/if}
@@ -1733,7 +1897,6 @@
           bind:this={mainDropdownEl}
           style:left={`${mainDropdownPos.left}px`}
           style:top={`${mainDropdownPos.top}px`}
-          style:max-height={`${mainDropdownPos.maxHeight}px`}
           onpointerdown={stopCanvasEvent}
           ontouchstart={stopCanvasEvent}
         >
@@ -1747,7 +1910,6 @@
           bind:this={mainSubmenuEl}
           style:left={`${mainSubmenuPos.left}px`}
           style:top={`${mainSubmenuPos.top}px`}
-          style:max-height={`${mainSubmenuPos.maxHeight}px`}
           onpointerdown={stopCanvasEvent}
           ontouchstart={stopCanvasEvent}
         >
@@ -1806,6 +1968,7 @@
         </div>
       </div>
     {:else}
+      {@const ctxParts = splitContextMenu(contextMenu)}
       <div
         class="miref-menu-backdrop"
         role="presentation"
@@ -1827,8 +1990,34 @@
           onpointerdown={stopCanvasEvent}
           ontouchstart={stopCanvasEvent}
         >
-          <NodeRenderer node={contextMenu} panel="contextMenu" />
+          <NodeRenderer node={ctxParts.primary} panel="contextMenu" />
         </div>
+        {#if ctxParts.submenu}
+          <div
+            class="miref-menu-surface miref-slot-context-submenu"
+            role="presentation"
+            bind:this={contextSubmenuEl}
+            style:left={`${contextSubmenuPos.left}px`}
+            style:top={`${contextSubmenuPos.top}px`}
+            onpointerdown={stopCanvasEvent}
+            ontouchstart={stopCanvasEvent}
+          >
+            <NodeRenderer node={ctxParts.submenu} panel="contextMenu" />
+          </div>
+        {/if}
+        {#if ctxParts.submenu2}
+          <div
+            class="miref-menu-surface miref-slot-context-submenu"
+            role="presentation"
+            bind:this={contextSubmenu2El}
+            style:left={`${contextSubmenu2Pos.left}px`}
+            style:top={`${contextSubmenu2Pos.top}px`}
+            onpointerdown={stopCanvasEvent}
+            ontouchstart={stopCanvasEvent}
+          >
+            <NodeRenderer node={ctxParts.submenu2} panel="contextMenu" />
+          </div>
+        {/if}
       </div>
     {/if}
   {/if}

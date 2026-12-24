@@ -21,7 +21,6 @@ pub fn position(core: &Core) -> Option<([f32; 2], bool)> {
     }
 }
 
-/// The submenu key opened beside the context menu (canvas-first chrome only).
 /// Id of the second cascade column (a submenu nested in the first submenu).
 pub const SUBMENU2: &str = "ctx:submenu2";
 
@@ -48,16 +47,21 @@ fn active_sub(core: &Core) -> Option<&str> {
     core.popover.as_deref()?.split_once(":sub:").map(|(_, key)| key)
 }
 
-/// Group key of a context row that moves into a submenu in canvas-first chrome.
+/// Group key of a context row that moves into a submenu.
 fn sub_of(id: &str) -> Option<&'static str> {
+    if id.starts_with("ctx:tag-shape:") { return Some("tag-shape"); }
     Some(match id {
         "ctx:raw-size" | "ctx:ratio" | "ctx:crop" | "ctx:reset-crop" | "ctx:grayscale" | "ctx:pixel-sharp"
         | "ctx:save-image" | "ctx:copy-image" | "ctx:save-original" | "ctx:attach-link" | "ctx:annotate" => "image",
         "ctx:flip-h" | "ctx:flip-v" | "ctx:rotate-left" | "ctx:rotate-right" | "ctx:reset-rotation"
         | "ctx:reset-transform" => "transform",
-        "ctx:front" | "ctx:back" | "ctx:wrap-frame" | "ctx:detach-ink" | "ctx:match-width" | "ctx:match-height" | "ctx:match-area" | "ctx:eq-scale"
-        | "ctx:normalize-from-first" | "ctx:arr:fit" | "ctx:justify" | "ctx:pack" | "ctx:stack"
-        | "ctx:sort:color" | "ctx:sort:name" | "ctx:sort:addition" | "ctx:sort:random" | "ctx:sort:reverse" => "arrange",
+        // Organize folds Arrange, Align, Normalize, Layout and Order into a one-column submenu with nested groups.
+        "ctx:pack" | "ctx:stack" | "ctx:sort:color" | "ctx:sort:name" | "ctx:sort:addition" | "ctx:sort:random"
+        | "ctx:sort:reverse" | "ctx:align:left" | "ctx:align:right" | "ctx:align:top" | "ctx:align:bottom"
+        | "ctx:align:center-h" | "ctx:align:center-v" | "ctx:align:dist-h" | "ctx:align:dist-v"
+        | "ctx:match-width" | "ctx:match-height" | "ctx:match-area" | "ctx:eq-scale" | "ctx:normalize-from-first"
+        | "ctx:arr:fit" | "ctx:justify" | "ctx:front" | "ctx:back" => "organize",
+        "ctx:copy-as-image" | "ctx:export-each" | "ctx:export-png" => "export",
         "ctx:import" | "ctx:add-url" | "ctx:capture" | "ctx:add:text" | "ctx:add:note" | "ctx:add:swatch"
         | "ctx:add:chip" | "ctx:add:table" | "ctx:add:sticker" | "ctx:add:eyedropper" | "ctx:add:frame"
         | "ctx:add:page" => "add",
@@ -70,16 +74,101 @@ fn sub_label(key: &str) -> (std::borrow::Cow<'static, str>, &'static str) {
     match key {
         "image" => (tr("Image"), "crop.svg"),
         "transform" => (tr("Transform"), "rotate-right.svg"),
-        "arrange" => (tr("Arrange"), "arrange-fit.svg"),
+        "organize" => (tr("Organize"), "arrange-pack.svg"),
+        "export" => (tr("Export"), "download.svg"),
+        "tag-shape" => (tr("Shape"), "tag-pill.svg"),
         "add" => (tr("Add"), "tool-note.svg"),
         _ => (tr("View"), "fit-all.svg"),
     }
 }
 
-/// Canvas-first chrome: fold the flat rows into top-level rows plus `ctx:sub:<key>` triggers, and append
-/// the open submenu as a trailing `ctx:submenu` child that shells paint beside the primary menu.
+/// Build the one-column `Organize` submenu and optional nested `Arrange`/`Align`/`Normalize` column.
+fn build_organize_submenu(members: Vec<Node>, open_sub: Option<&str>) -> (Vec<Node>, Option<Node>) {
+    let take_ids = |ids: &[&str]| -> Vec<Node> {
+        ids.iter()
+            .filter_map(|id| members.iter().find(|n| n.id == *id).cloned())
+            .collect()
+    };
+    let join_groups = |groups: Vec<Vec<Node>>, sep_prefix: &str| -> Vec<Node> {
+        let mut out = Vec::new();
+        for (idx, group) in groups.into_iter().filter(|g| !g.is_empty()).enumerate() {
+            if !out.is_empty() {
+                out.push(Node::leaf(format!("ctx:sep-{sep_prefix}-{idx}"), Widget::Divider));
+            }
+            out.extend(group);
+        }
+        out
+    };
+
+    let arrange = join_groups(
+        vec![
+            take_ids(&["ctx:pack", "ctx:stack"]),
+            take_ids(&["ctx:sort:color", "ctx:sort:name", "ctx:sort:addition", "ctx:sort:random", "ctx:sort:reverse"]),
+        ],
+        "org-arrange",
+    );
+    let align = join_groups(
+        vec![
+            take_ids(&["ctx:align:left", "ctx:align:right", "ctx:align:top", "ctx:align:bottom"]),
+            take_ids(&["ctx:align:center-h", "ctx:align:center-v"]),
+            take_ids(&["ctx:align:dist-h", "ctx:align:dist-v"]),
+        ],
+        "org-align",
+    );
+    let normalize = join_groups(
+        vec![
+            take_ids(&["ctx:match-width", "ctx:match-height", "ctx:match-area", "ctx:eq-scale"]),
+            take_ids(&["ctx:normalize-from-first"]),
+        ],
+        "org-normalize",
+    );
+    let layout = take_ids(&["ctx:arr:fit", "ctx:justify"]);
+    let order = take_ids(&["ctx:front", "ctx:back"]);
+
+    let mut triggers = Vec::new();
+    let mut push_trigger = |sub_key: &str, label: &str, items: &[Node]| {
+        if items.is_empty() {
+            return;
+        }
+        let disabled = items.iter().all(|m| matches!(m.widget, Widget::Button { disabled: true, .. }));
+        triggers.push(row(
+            &format!("ctx:sub:organize/{sub_key}"),
+            label,
+            "",
+            Some(">"),
+            open_sub == Some(sub_key),
+            disabled,
+            false,
+        ));
+    };
+    push_trigger("arrange", &tr("Arrange"), &arrange);
+    push_trigger("align", &tr("Align"), &align);
+    push_trigger("normalize", &tr("Normalize"), &normalize);
+
+    let body = without_icons(join_groups(vec![triggers, layout, order], "org"));
+    let nested = match open_sub {
+        Some("arrange") if !arrange.is_empty() => Some(("arrange", arrange)),
+        Some("align") if !align.is_empty() => Some(("align", align)),
+        Some("normalize") if !normalize.is_empty() => Some(("normalize", normalize)),
+        _ => None,
+    }
+    .map(|(key, items)| {
+        let mut col = Node::with(SUBMENU2, Widget::Menu, without_icons(items));
+        col.anchor = Some(format!("ctx:sub:organize/{key}"));
+        col
+    });
+    (body, nested)
+}
+
+/// Fold the flat rows into top-level rows plus `ctx:sub:<key>` triggers, and append
+/// open submenu columns (`ctx:submenu`, optional `ctx:submenu2`) that shells paint beside their parent.
 fn with_submenus(core: &Core, id: &str, rows: Vec<Node>) -> Node {
     let open = active_sub(core);
+    let (open_group, open_sub) = match open.map(|k| k.split_once('/')) {
+        Some(Some((g, s))) => (Some(g), Some(s)),
+        Some(None) => (open, None),
+        None => (None, None),
+    };
     let mut top: Vec<Node> = Vec::new();
     let mut subs: Vec<(&'static str, Vec<Node>)> = Vec::new();
     for node in rows {
@@ -102,13 +191,23 @@ fn with_submenus(core: &Core, id: &str, rows: Vec<Node>) -> Node {
         let Some((key, members)) = subs.iter().find(|(k, _)| *k == key) else { continue };
         let (label, icon) = sub_label(key);
         let disabled = members.iter().all(|m| matches!(m.widget, Widget::Button { disabled: true, .. }));
-        *node = row(&node.id, &label, icon, Some(">"), open == Some(*key), disabled, false);
+        *node = row(&node.id, &label, icon, Some(">"), open_group == Some(*key), disabled, false);
     }
     let mut children = trim_dividers(top);
-    if let Some((key, members)) = subs.into_iter().find(|(k, _)| Some(*k) == open) {
-        let mut submenu = Node::with("ctx:submenu", Widget::Menu, without_icons(members));
+    if let Some((key, members)) = subs.into_iter().find(|(k, _)| Some(*k) == open_group) {
+        let (body, nested) = if key == "organize" {
+            build_organize_submenu(members, open_sub)
+        } else if key == "tag-shape" {
+            (members, None)
+        } else {
+            (without_icons(members), None)
+        };
+        let mut submenu = Node::with("ctx:submenu", Widget::Menu, body);
         submenu.anchor = Some(format!("ctx:sub:{key}"));
         children.push(submenu);
+        if let Some(col2) = nested {
+            children.push(col2);
+        }
     }
     Node::with(id, Widget::Menu, children)
 }
@@ -177,6 +276,20 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     core.popover = None;
     let state = core.ui_state(false, false);
     let mut effects = match id {
+        "ctx:tag-colour" if core.selection.len() == 1 && !sync::read_only(core)
+            && core.board.as_ref().and_then(|board| board.get(&core.selection[0]))
+                .is_some_and(|item| item.kind == Kind::Chip && !item.locked) => {
+            if core.dialog.is_some_and(|panel| crate::SIDE_PANELS.contains(&panel)) { core.dialog = None; }
+            core.popover = Some(super::selection::TAG_COLOUR_POPOVER.into());
+            vec![Effect::View]
+        }
+        choice if choice.starts_with("ctx:tag-shape:") => {
+            super::selection::set_tag_shape(core, &choice["ctx:tag-shape:".len()..])
+        }
+        "ctx:pick-color" if core.selection.len() == 1 && core.board.as_ref().and_then(|board| board.get(&core.selection[0]))
+            .is_some_and(|item| item.kind == Kind::Swatch && !item.locked) => {
+            core.pick_screen_color_for_ui(crate::ui::Panel::Selection, "sel:color:swatch")
+        }
         "ctx:paste" => {
             let cam = core.shown_camera();
             let at = click_pos.map(|[x, y]| cam.to_world([f64::from(x), f64::from(y)]));
@@ -215,9 +328,23 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         "ctx:view:top" => run(core, Action::AlwaysOnTop, &state),
         "ctx:view:bottom" => run(core, Action::AlwaysOnBottom, &state),
         "ctx:view:top-of" => run(core, Action::AlwaysOnTopOf, &state),
+        "ctx:frame-fit" => match core.selection.as_slice() {
+            [id] => { let id = id.clone(); let mut fx = crate::arrange::fit_frame_to_contents(core, &id); fx.push(Effect::View); fx }
+            _ => Vec::new(),
+        },
+        "ctx:frame-arrange" => run(core, Action::Arrange(crate::arrange::Layout::Inside), &state),
+        "ctx:frame-export" => run(core, Action::ExportSelection, &state),
         "ctx:arr:fit" => run(core, Action::Arrange(crate::arrange::Layout::Fit), &state),
         "ctx:justify" => run(core, Action::Arrange(crate::arrange::Layout::Justify), &state),
         "ctx:pack" => run(core, Action::Arrange(crate::arrange::Layout::Pack), &state),
+        "ctx:align:left" => run(core, Action::Arrange(crate::arrange::Layout::Left), &state),
+        "ctx:align:right" => run(core, Action::Arrange(crate::arrange::Layout::Right), &state),
+        "ctx:align:top" => run(core, Action::Arrange(crate::arrange::Layout::Top), &state),
+        "ctx:align:bottom" => run(core, Action::Arrange(crate::arrange::Layout::Bottom), &state),
+        "ctx:align:center-h" => run(core, Action::Arrange(crate::arrange::Layout::CenterH), &state),
+        "ctx:align:center-v" => run(core, Action::Arrange(crate::arrange::Layout::CenterV), &state),
+        "ctx:align:dist-h" => run(core, Action::Arrange(crate::arrange::Layout::DistributeH), &state),
+        "ctx:align:dist-v" => run(core, Action::Arrange(crate::arrange::Layout::DistributeV), &state),
         "ctx:stack" => run(core, Action::Arrange(crate::arrange::Layout::Stack), &state),
         "ctx:sort:color" => run(core, Action::Arrange(crate::arrange::Layout::Color), &state),
         "ctx:sort:name" => run(core, Action::Arrange(crate::arrange::Layout::Name), &state),
@@ -309,6 +436,56 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     effects
 }
 
+fn point_in_rect(p: [f64; 2], rect: [f64; 4], margin: f64) -> bool {
+    p[0] >= rect[0] - margin
+        && p[0] <= rect[0] + rect[2] + margin
+        && p[1] >= rect[1] - margin
+        && p[1] <= rect[1] + rect[3] + margin
+}
+
+fn point_in_node_box(node: &BoardNode, world: [f64; 2], margin_world: f64) -> bool {
+    let local = select::to_local(node, world);
+    point_in_rect(local, crate::markup::ink_bounds(node), margin_world)
+}
+
+/// Whether `screen`/`world` falls inside the selection's drawn bounding box, including the
+/// resize-handle margin when handles are shown for it.
+fn in_selection_box(core: &Core, screen: [f64; 2], world: [f64; 2]) -> bool {
+    if core.selection.is_empty() || core.waiting_for_access() || core.crop_mode || core.editing_text {
+        return false;
+    }
+    let cam = core.shown_camera();
+    let metrics = core.handle_metrics();
+    let handle_margin = if core.gizmo_hit_scale() > 0. {
+        metrics.hit_radius.max(f64::from(metrics.drawn_size) * 0.5)
+    } else {
+        0.
+    };
+    let margin_world = handle_margin / cam.zoom.max(0.05);
+    if core.selection.len() >= 2 {
+        if let Some(frame) = core.selected_group_frame(cam.zoom) {
+            let pad = if core.caps.edit && !frame.locked && !sync::read_only(core) { margin_world } else { 0. };
+            return point_in_node_box(&frame, world, pad);
+        }
+        if let Some((rect, handles)) = core.multi_selection_overlay() {
+            let pad = if !handles.is_empty() { handle_margin } else { 0. };
+            return point_in_rect(screen, rect.map(f64::from), pad);
+        }
+        if let Some(rect) = core.multi_selection_box() {
+            return point_in_rect(screen, rect.map(f64::from), 0.);
+        }
+        let Some((rect, _)) = super::selection::selection_anchor(core) else { return false };
+        return point_in_rect(screen, rect.map(f64::from), 0.);
+    }
+    let Some(item) = core.render_item_by_id(&core.selection[0]) else { return false };
+    if !core.modes.shows(&item) {
+        return false;
+    }
+    let has_handles = core.caps.edit && !item.locked && !core.item_group_locked(&item) && !sync::read_only(core);
+    let pad = if has_handles { margin_world } else { 0. };
+    point_in_node_box(&item, world, pad)
+}
+
 fn open_at(core: &mut Core, coords: &str) -> Vec<Effect> {
     let Some([sx, sy]) = parse_coords(coords) else { return Vec::new() };
     let Some(board) = core.board.as_ref() else { return Vec::new() };
@@ -346,6 +523,10 @@ fn open_at(core: &mut Core, coords: &str) -> Vec<Effect> {
     } else {
         crate::group_fill::fill_target(&fills, &items, board.groups(), world, hit.map(|idx| items[idx]))
     };
+    let in_sel_box = hit.is_none()
+        && !keep_selection
+        && fill_ids.is_none()
+        && in_selection_box(core, [f64::from(sx), f64::from(sy)], world);
     if let Some(ids) = fill_ids {
         if core.selection.len() != ids.len() || !ids.iter().all(|id| core.selection.contains(id)) {
             core.selection = ids;
@@ -359,7 +540,7 @@ fn open_at(core: &mut Core, coords: &str) -> Vec<Effect> {
             effects.push(Effect::Selection);
         }
         core.popover = Some(format!("ctx:item:{sx:.0},{sy:.0}"));
-    } else if keep_selection {
+    } else if keep_selection || in_sel_box {
         core.popover = Some(format!("ctx:item:{sx:.0},{sy:.0}"));
     } else {
         core.popover = Some(format!("ctx:canvas:{sx:.0},{sy:.0}"));
@@ -369,6 +550,7 @@ fn open_at(core: &mut Core, coords: &str) -> Vec<Effect> {
 }
 
 fn build_item_menu(core: &Core, board: &crate::doc::Board, state: &action::State) -> Option<Node> {
+    let submenus = core.canvas_first() || core.caps.item_menu_submenus;
     let caps = core.caps;
     let selected: Vec<&BoardNode> = core
         .selection
@@ -431,6 +613,15 @@ fn build_item_menu(core: &Core, board: &crate::doc::Board, state: &action::State
             row("ctx:item-settings", &settings_label, "sliders.svg", sc(Action::OpenProperties).as_deref(), false,
                 !state.has_selection || !action::enabled(Action::OpenProperties, state), false),
         ]);
+        if single.is_some_and(|item| item.kind == Kind::Swatch) {
+            rows.push(row("ctx:pick-color", &tr("Pick colour"), "tool-eyedropper.svg", None, false,
+                locked || sync::read_only(core), false));
+        }
+        if let Some(tag) = single.filter(|item| item.kind == Kind::Chip) {
+            let disabled = locked || sync::read_only(core);
+            rows.extend(super::selection::tag_shape_rows("ctx:tag-shape:", tag, disabled));
+            rows.push(row("ctx:tag-colour", &tr("Colour…"), "tool-swatch.svg", None, false, disabled, false));
+        }
         if core.canvas_first() && core.selection.len() >= 2 && !selection_is_one_group(core, board) {
             rows.push(row("ctx:group", &tr("Group selection"), "group.svg", sc(Action::Group).as_deref(), false,
                 !action::enabled(Action::Group, state), false));
@@ -455,7 +646,7 @@ fn build_item_menu(core: &Core, board: &crate::doc::Board, state: &action::State
                 "ctx:play",
                 &play_label,
                 if playing { "pause.svg" } else { "play.svg" },
-                None,
+                sc(Action::ToggleMediaPlay).as_deref(),
                 playing,
                 false,
                 false,
@@ -464,7 +655,7 @@ fn build_item_menu(core: &Core, board: &crate::doc::Board, state: &action::State
         if caps.edit {
             rows.extend([
                 row("ctx:raw-size", &tr("Reset to raw size"), "fit-all.svg", sc(Action::RawSize).as_deref().or(Some("1:1")), false, !can_raw, false),
-                row("ctx:ratio", &tr("Keep aspect ratio"), "aspect-ratio.svg", None, !item.free_ratio, locked, false),
+                row("ctx:ratio", &tr("Keep aspect ratio"), "aspect-ratio.svg", sc(Action::ToggleRatio).as_deref(), !item.free_ratio, locked, false),
                 row(
                     "ctx:crop",
                     &tr("Crop image"),
@@ -514,23 +705,31 @@ fn build_item_menu(core: &Core, board: &crate::doc::Board, state: &action::State
                 rows.extend([
                     row("ctx:rotate-left", &tr("Rotate 90° left"), "rotate-left.svg", sc(Action::RotateLeft).as_deref(), false, locked, false),
                     row("ctx:rotate-right", &tr("Rotate 90° right"), "rotate-right.svg", sc(Action::RotateRight).as_deref(), false, locked, false),
-                    row("ctx:reset-rotation", &tr("Reset rotation"), "reset.svg", None, false, locked || item.rotation == 0.0, false),
+                    row("ctx:reset-rotation", &tr("Reset rotation"), "reset.svg", sc(Action::ResetRotation).as_deref(), false, locked || item.rotation == 0.0, false),
                 ]);
             }
             if caps.allows(Action::SaveImageAs) {
-                rows.push(row("ctx:save-image", &tr("Save image as…"), "download.svg", None, false, !has_blob, false));
+                rows.push(row("ctx:save-image", &tr("Save image as…"), "download.svg", sc(Action::SaveImageAs).as_deref(), false, !has_blob, false));
             }
             if caps.allows(Action::CopyImage) {
-                rows.push(row("ctx:copy-image", &tr("Copy image"), "duplicate.svg", None, false, !has_blob, false));
+                rows.push(row("ctx:copy-image", &tr("Copy image"), "duplicate.svg", sc(Action::CopyImage).as_deref(), false, !has_blob, false));
             }
             if caps.allows(Action::SaveOriginal) {
-                rows.push(row("ctx:save-original", &tr("Save original…"), "save.svg", None, false, !has_blob, false));
+                rows.push(row("ctx:save-original", &tr("Save original…"), "save.svg", sc(Action::SaveOriginal).as_deref(), false, !has_blob, false));
             }
         }
         if core.canvas_first() && caps.edit {
             rows.push(row("ctx:attach-link", &tr("Source link…"), "attach-link.svg", None, item.url.is_some(), false, false));
             if is_raster {
                 rows.push(row("ctx:annotate", &tr("Annotate image"), "tool-draw.svg", sc(Action::Tool(Tool::Draw)).as_deref(), core.tool == Tool::Draw, locked || sync::read_only(core), false));
+            }
+        }
+        if item.kind == Kind::Frame {
+            let off = locked || sync::read_only(core);
+            rows.push(row("ctx:frame-fit", &tr("Fit to contents"), "fit-all.svg", None, false, off, false));
+            rows.push(row("ctx:frame-arrange", &tr("Arrange inside"), "arrange-grid.svg", sc(Action::Arrange(crate::arrange::Layout::Inside)).as_deref(), false, off, false));
+            if caps.allows(Action::ExportSelection) {
+                rows.push(row("ctx:frame-export", &tr("Export"), "download.svg", sc(Action::ExportSelection).as_deref(), false, false, false));
             }
         }
         rows.push(Node::leaf("ctx:sep-3", Widget::Divider));
@@ -559,7 +758,7 @@ fn build_item_menu(core: &Core, board: &crate::doc::Board, state: &action::State
                 rows.extend([
                     row("ctx:rotate-left", &tr("Rotate 90° left"), "rotate-left.svg", sc(Action::RotateLeft).as_deref(), false, !can_rotate, false),
                     row("ctx:rotate-right", &tr("Rotate 90° right"), "rotate-right.svg", sc(Action::RotateRight).as_deref(), false, !can_rotate, false),
-                    row("ctx:reset-rotation", &tr("Reset rotation"), "reset.svg", None, false, !can_rotate || !any_rotated, false),
+                    row("ctx:reset-rotation", &tr("Reset rotation"), "reset.svg", sc(Action::ResetRotation).as_deref(), false, !can_rotate || !any_rotated, false),
                 ]);
             }
             if let Some(group_locked) = state.group_locked {
@@ -581,38 +780,70 @@ fn build_item_menu(core: &Core, board: &crate::doc::Board, state: &action::State
                 row("ctx:reset-crop", &tr("Reset crop"), "crop.svg", sc(Action::ResetCrop).as_deref(), false, media_locked || !any_cropped, false),
                 row("ctx:raw-size", &tr("Reset to raw size"), "fit-all.svg", sc(Action::RawSize).as_deref().or(Some("1:1")), false, media_locked || !any_raw, false),
             ]);
-            if images.len() >= 2 {
-                let can_match = images[1..].iter().any(|n| !n.locked);
-                rows.extend([
-                    Node::leaf("ctx:sep-match", Widget::Divider),
-                    Node::leaf("ctx:sec:match", Widget::Text { text: tr("Normalize size").into_owned(), tone: Tone::Muted }),
-                    row("ctx:match-width", &tr("Match width"), "arrange-row.svg", None, false, !can_match, false),
-                    row("ctx:match-height", &tr("Match height"), "arrange-column.svg", None, false, !can_match, false),
-                    row("ctx:match-area", &tr("Match area"), "equal-size.svg", None, false, !can_match, false),
-                    row("ctx:eq-scale", &tr("Equal scale"), "fit-all.svg", sc(Action::Arrange(crate::arrange::Layout::Scale)).as_deref(), false, locked, false),
-                    row("ctx:normalize-from-first", &tr("From first"), "check.svg", None, crate::modes::setting(core, "normalizeFromFirst"), false, false).with_checked(crate::modes::setting(core, "normalizeFromFirst")),
-                    Node::leaf("ctx:sep-arr", Widget::Divider),
-                    Node::leaf("ctx:sec:arrange", Widget::Text { text: tr("Arrange").into_owned(), tone: Tone::Muted }),
-                    row("ctx:arr:fit", &tr("Smart fit"), "arrange-fit.svg", None, false, locked, false),
-                    row("ctx:justify", &tr("Justified rows"), "arrange-justify.svg", None, false, locked, false),
-                    row("ctx:pack", &tr("Pack selection"), "arrange-pack.svg", None, false, locked, false),
-                    row("ctx:stack", &tr("Stack"), "layers.svg", None, false, locked, false),
-                ]);
-            }
         }
+        let multi_images = images.len() >= 2;
         let sort_disabled = locked || sync::read_only(core);
-        rows.push(Node::leaf("ctx:sep-sort", Widget::Divider));
-        rows.push(Node::leaf("ctx:sec:sort", Widget::Text { text: "Sort".into(), tone: Tone::Muted }));
+        rows.push(Node::leaf("ctx:sep-match", Widget::Divider));
+        // Arrange: positions only, sizes untouched.
+        rows.push(Node::leaf("ctx:sec:arrange", Widget::Text { text: tr("Arrange").into_owned(), tone: Tone::Muted }));
+        if multi_images {
+            rows.extend([
+                row("ctx:pack", &tr("Pack selection"), "arrange-pack.svg", sc(Action::Arrange(crate::arrange::Layout::Pack)).as_deref(), false, locked, false),
+                row("ctx:stack", &tr("Stack"), "layers.svg", sc(Action::Arrange(crate::arrange::Layout::Stack)).as_deref(), false, locked, false),
+            ]);
+        }
         if caps.allows(Action::Arrange(crate::arrange::Layout::Color)) {
-            rows.push(row("ctx:sort:color", "Sort by colour", "tool-swatch.svg", None, false, sort_disabled, false));
+            rows.push(row("ctx:sort:color", &tr("Sort by colour"), "tool-swatch.svg", sc(Action::Arrange(crate::arrange::Layout::Color)).as_deref(), false, sort_disabled, false));
         }
         rows.extend([
-            row("ctx:sort:name", "Sort by name", "tool-text.svg", None, false, sort_disabled, false),
-            row("ctx:sort:addition", "Sort by date added", "history.svg", None, false, sort_disabled, false),
-            row("ctx:sort:random", "Shuffle", "refresh.svg", None, false, sort_disabled, false),
-            row("ctx:sort:reverse", "Reverse order", "switch-type.svg", None, false, sort_disabled, false),
-            Node::leaf("ctx:sep-3", Widget::Divider),
+            row("ctx:sort:name", &tr("Sort by name"), "tool-text.svg", sc(Action::Arrange(crate::arrange::Layout::Name)).as_deref(), false, sort_disabled, false),
+            row("ctx:sort:addition", &tr("Sort by date added"), "history.svg", sc(Action::Arrange(crate::arrange::Layout::Addition)).as_deref(), false, sort_disabled, false),
+            row("ctx:sort:random", &tr("Shuffle"), "refresh.svg", sc(Action::Arrange(crate::arrange::Layout::Random)).as_deref(), false, sort_disabled, false),
+            row("ctx:sort:reverse", &tr("Reverse order"), "switch-type.svg", sc(Action::Arrange(crate::arrange::Layout::Reverse)).as_deref(), false, sort_disabled, false),
         ]);
+        // Align: positions on one axis only.
+        if !submenus {
+            rows.push(Node::leaf("ctx:sep-align", Widget::Divider));
+        }
+        rows.extend([
+            Node::leaf("ctx:sec:align", Widget::Text { text: tr("Align").into_owned(), tone: Tone::Muted }),
+            row("ctx:align:left", &tr("Left"), "align-left.svg", sc(Action::Arrange(crate::arrange::Layout::Left)).as_deref(), false, sort_disabled, false),
+            row("ctx:align:right", &tr("Right"), "align-right.svg", sc(Action::Arrange(crate::arrange::Layout::Right)).as_deref(), false, sort_disabled, false),
+            row("ctx:align:top", &tr("Top"), "align-top.svg", sc(Action::Arrange(crate::arrange::Layout::Top)).as_deref(), false, sort_disabled, false),
+            row("ctx:align:bottom", &tr("Bottom"), "align-bottom.svg", sc(Action::Arrange(crate::arrange::Layout::Bottom)).as_deref(), false, sort_disabled, false),
+            row("ctx:align:center-h", &tr("Centre horizontally"), "align-center-h.svg", sc(Action::Arrange(crate::arrange::Layout::CenterH)).as_deref(), false, sort_disabled, false),
+            row("ctx:align:center-v", &tr("Centre vertically"), "align-center-v.svg", sc(Action::Arrange(crate::arrange::Layout::CenterV)).as_deref(), false, sort_disabled, false),
+            Node::leaf("ctx:sep-dist", Widget::Divider),
+            row("ctx:align:dist-h", &tr("Distribute horizontally"), "distribute-h.svg", sc(Action::Arrange(crate::arrange::Layout::DistributeH)).as_deref(), false, sort_disabled, false),
+            row("ctx:align:dist-v", &tr("Distribute vertically"), "distribute-v.svg", sc(Action::Arrange(crate::arrange::Layout::DistributeV)).as_deref(), false, sort_disabled, false),
+        ]);
+        if multi_images {
+            let can_match = images[1..].iter().any(|n| !n.locked);
+            let from_first = crate::modes::setting(core, "normalizeFromFirst");
+            if !submenus {
+                rows.push(Node::leaf("ctx:sep-arr", Widget::Divider));
+            }
+            // Normalize: sizes only; each item scales about its own centre.
+            rows.extend([
+                Node::leaf("ctx:sec:match", Widget::Text { text: tr("Normalize").into_owned(), tone: Tone::Muted }),
+                row("ctx:match-width", &tr("Match width"), "arrange-row.svg", sc(Action::Arrange(crate::arrange::Layout::Width)).as_deref(), false, !can_match, false),
+                row("ctx:match-height", &tr("Match height"), "arrange-column.svg", sc(Action::Arrange(crate::arrange::Layout::Height)).as_deref(), false, !can_match, false),
+                row("ctx:match-area", &tr("Match area"), "equal-size.svg", sc(Action::Arrange(crate::arrange::Layout::Area)).as_deref(), false, !can_match, false),
+                row("ctx:eq-scale", &tr("Equal scale"), "fit-all.svg", sc(Action::Arrange(crate::arrange::Layout::Scale)).as_deref(), false, locked, false),
+                Node::leaf("ctx:sep-norm", Widget::Divider),
+                row("ctx:normalize-from-first", &tr("From first"), "check.svg", sc(Action::NormalizeFromFirst).as_deref(), from_first, false, false).with_checked(from_first),
+            ]);
+            // Layout: special presets that mix size and position.
+            if !submenus {
+                rows.push(Node::leaf("ctx:sep-layout", Widget::Divider));
+            }
+            rows.extend([
+                Node::leaf("ctx:sec:layout", Widget::Text { text: tr("Layout").into_owned(), tone: Tone::Muted }),
+                row("ctx:arr:fit", &tr("Smart fit"), "arrange-fit.svg", sc(Action::Arrange(crate::arrange::Layout::Fit)).as_deref(), false, locked, false),
+                row("ctx:justify", &tr("Justified rows"), "arrange-justify.svg", sc(Action::Arrange(crate::arrange::Layout::Justify)).as_deref(), false, locked, false),
+            ]);
+        }
+        rows.push(Node::leaf("ctx:sep-3", Widget::Divider));
     }
 
     if caps.edit {
@@ -624,6 +855,17 @@ fn build_item_menu(core: &Core, board: &crate::doc::Board, state: &action::State
             row("ctx:lock", &lock_label, lock_icon, sc(Action::ToggleLock).as_deref(), false, false, false),
             row("ctx:rename", &tr("Rename…"), "tool-text.svg", sc(Action::RenameSelection).as_deref(), false, false, false),
         ]);
+        // Canvas-first: Wrap in frame / Detach ink are not arrange operations; they sit at the top level.
+        if core.canvas_first() {
+            let ro = sync::read_only(core);
+            rows.push(row("ctx:wrap-frame", &tr("Wrap in frame"), "tool-frame.svg", None, false, ro || locked, false));
+            if action::enabled(Action::DetachInk, state) {
+                rows.push(row("ctx:detach-ink", &tr("Detach ink"), "tool-draw.svg", sc(Action::DetachInk).as_deref(), false, false, false));
+            }
+        }
+    }
+    if caps.allows(Action::CopyAsImage) || caps.allows(Action::ExportEachImage) || caps.allows(Action::ExportPng) {
+        rows.push(Node::leaf("ctx:sep-export", Widget::Divider));
     }
     if caps.allows(Action::CopyAsImage) {
         rows.push(row(
@@ -641,7 +883,7 @@ fn build_item_menu(core: &Core, board: &crate::doc::Board, state: &action::State
             "ctx:export-each",
             &tr("Export each image…"),
             "download.svg",
-            None,
+            sc(Action::ExportEachImage).as_deref(),
             false,
             false,
             false,
@@ -671,20 +913,11 @@ fn build_item_menu(core: &Core, board: &crate::doc::Board, state: &action::State
         ));
     }
 
-    // Canvas-first: Wrap in frame / Detach ink fold into the Arrange submenu.
-    let mut rows = rows;
-    if core.canvas_first() && caps.edit {
-        let ro = sync::read_only(core);
-        rows.push(row("ctx:wrap-frame", &tr("Wrap in frame"), "tool-frame.svg", None, false, ro || locked, false));
-        if action::enabled(Action::DetachInk, state) {
-            rows.push(row("ctx:detach-ink", &tr("Detach ink"), "tool-draw.svg", sc(Action::DetachInk).as_deref(), false, false, false));
-        }
-    }
     let rows = trim_dividers(rows);
     if rows.len() <= 1 {
         return None;
     }
-    if core.canvas_first() {
+    if submenus || single.is_some_and(|item| item.kind == Kind::Chip) {
         return Some(with_submenus(core, "ctx:item", rows));
     }
     Some(Node::with("ctx:item", Widget::Menu, rows))
@@ -1046,6 +1279,19 @@ mod tests {
     }
 
     #[test]
+    fn swatch_context_menu_starts_the_shared_screen_picker() {
+        let mut swatch = crate::tool::place(Tool::Swatch, [150., 150.], 1., 0).unwrap();
+        swatch.id = "swatch".into();
+        let mut core = Core::new(Box::new(NullStore), 1);
+        core.dispatch(Event::Open(Board::from_items("Board", vec![swatch], 1).unwrap()), &Default::default());
+        core.selection = vec!["swatch".into()];
+        let menu = build_item_menu(&core, core.board().unwrap(), &core.ui_state(false, false)).unwrap();
+        assert!(menu.find("ctx:pick-color").is_some());
+        let effects = handle(&mut core, "ctx:pick-color", Value::Click);
+        assert!(effects.iter().any(|effect| matches!(effect, Effect::PickScreenColor { .. })));
+    }
+
+    #[test]
     fn reaction_drops_its_sticker_in_one_undo_step() {
         let mut core = Core::new(Box::new(NullStore), 1);
         let board = Board::from_items("Board", vec![image_item("img1")], 1).unwrap();
@@ -1120,11 +1366,15 @@ mod tests {
         let mut core = canvas_first_core("image");
         let tree = core.panel(Panel::ContextMenu).unwrap();
         assert!(tree.find("ctx:sub:transform").is_some() && tree.find("ctx:sub:image").is_some());
+        assert!(tree.find("ctx:sub:organize").is_some() && tree.find("ctx:sub:export").is_some());
         assert!(tree.find("ctx:flip-h").is_none() && tree.find("ctx:submenu").is_none());
         assert!(tree.find("ctx:delete").is_some(), "plain rows stay in the primary menu");
         assert!(tree.find("ctx:sub:group").is_none(), "no Group submenu");
         assert!(tree.find("ctx:group").is_none() && tree.find("ctx:ungroup").is_none(), "one item: no group rows");
-        assert!(tree.find("ctx:wrap-frame").is_none(), "Wrap in frame lives in Arrange");
+        assert!(tree.find("ctx:wrap-frame").is_some(), "Wrap in frame is top level");
+        assert!(tree.find("ctx:front").is_none() && tree.find("ctx:sub:order").is_none(), "front/back fold into Organize");
+        assert!(tree.find("ctx:sub:arrange").is_none() && tree.find("ctx:sub:align").is_none(), "no split Organize submenus");
+        assert!(tree.find("ctx:copy-as-image").is_none() && tree.find("ctx:export-png").is_none(), "exports fold into Export");
 
         let state = core.ui_state(false, false);
         core.dispatch(Event::Ui(Panel::ContextMenu, "ctx:sub:transform".into(), Value::Click), &state);
@@ -1140,6 +1390,113 @@ mod tests {
     }
 
     #[test]
+    fn multi_selection_uses_nested_submenus_on_desktop_and_web() {
+        use crate::Capabilities;
+        for caps in [Capabilities::all().with_canvas_first(), Capabilities::web_editor()] {
+            assert_multi_selection_submenus(caps);
+        }
+    }
+
+    fn assert_multi_selection_submenus(caps: crate::Capabilities) {
+        let mut core = Core::new(Box::new(NullStore), 1);
+        core.set_capabilities(caps);
+        let board = Board::from_items("Board", vec![image_item("a"), image_item("b")], 1).unwrap();
+        core.dispatch(Event::Open(board), &Default::default());
+        core.selection = vec!["a".into(), "b".into()];
+        let state = core.ui_state(false, false);
+        let ui = |core: &mut Core, id: &str| core.dispatch(Event::Ui(Panel::ContextMenu, id.into(), Value::Click), &state);
+        ui(&mut core, "ctx:open:150,150");
+        let tree = core.panel(Panel::ContextMenu).unwrap();
+        for id in ["ctx:sec:arrange", "ctx:sec:align", "ctx:align:left", "ctx:front", "ctx:copy-as-image"] {
+            assert!(tree.find(id).is_none(), "{id} must be off the root menu");
+        }
+        assert_eq!(tree.find("ctx:wrap-frame").is_some(), caps.canvas_first);
+        ui(&mut core, "ctx:sub:export");
+        let tree = core.panel(Panel::ContextMenu).unwrap();
+        let export = tree.find("ctx:submenu").unwrap();
+        assert_eq!(export.anchor.as_deref(), Some("ctx:sub:export"));
+        assert!(export.find("ctx:copy-as-image").is_some());
+        ui(&mut core, "ctx:sub:organize");
+        let tree = core.panel(Panel::ContextMenu).unwrap();
+        let sub = tree.find("ctx:submenu").unwrap();
+        assert!(sub.find("ctx:org:cols").is_none(), "no two-column table");
+        assert_eq!(sub.anchor.as_deref(), Some("ctx:sub:organize"));
+        let ids = |n: &Node| -> Vec<String> {
+            n.children
+                .iter()
+                .map(|c| if matches!(c.widget, Widget::Divider) { "-".into() } else { c.id.clone() })
+                .collect()
+        };
+        assert_eq!(
+            ids(sub),
+            vec![
+                "ctx:sub:organize/arrange",
+                "ctx:sub:organize/align",
+                "ctx:sub:organize/normalize",
+                "-",
+                "ctx:arr:fit",
+                "ctx:justify",
+                "-",
+                "ctx:front",
+                "ctx:back",
+            ]
+        );
+
+        ui(&mut core, "ctx:sub:organize/arrange");
+        let tree = core.panel(Panel::ContextMenu).unwrap();
+        let sub2 = tree.find(SUBMENU2).unwrap();
+        assert_eq!(sub2.anchor.as_deref(), Some("ctx:sub:organize/arrange"));
+        let expected = [
+            "ctx:pack",
+            "ctx:stack",
+            "-",
+            "ctx:sort:color",
+            "ctx:sort:name",
+            "ctx:sort:addition",
+            "ctx:sort:random",
+            "ctx:sort:reverse",
+        ];
+        let expected: Vec<_> = expected.into_iter().filter(|id| *id != "ctx:sort:color" || caps.media_bytes).collect();
+        assert_eq!(ids(sub2), expected);
+
+        ui(&mut core, "ctx:sub:organize/align");
+        let tree = core.panel(Panel::ContextMenu).unwrap();
+        let sub2 = tree.find(SUBMENU2).unwrap();
+        assert_eq!(sub2.anchor.as_deref(), Some("ctx:sub:organize/align"));
+        assert_eq!(
+            ids(sub2),
+            vec![
+                "ctx:align:left",
+                "ctx:align:right",
+                "ctx:align:top",
+                "ctx:align:bottom",
+                "-",
+                "ctx:align:center-h",
+                "ctx:align:center-v",
+                "-",
+                "ctx:align:dist-h",
+                "ctx:align:dist-v",
+            ]
+        );
+
+        ui(&mut core, "ctx:sub:organize/normalize");
+        let tree = core.panel(Panel::ContextMenu).unwrap();
+        let sub2 = tree.find(SUBMENU2).unwrap();
+        assert_eq!(sub2.anchor.as_deref(), Some("ctx:sub:organize/normalize"));
+        assert_eq!(
+            ids(sub2),
+            vec![
+                "ctx:match-width",
+                "ctx:match-height",
+                "ctx:match-area",
+                "ctx:eq-scale",
+                "-",
+                "ctx:normalize-from-first",
+            ]
+        );
+    }
+
+    #[test]
     fn canvas_first_group_selection_row_only_for_an_ungrouped_multi_selection() {
         let mut core = canvas_first_core("image");
         let state = core.ui_state(false, false);
@@ -1151,22 +1508,44 @@ mod tests {
         core.dispatch(Event::Ui(Panel::ContextMenu, "ctx:open:150,150".into(), Value::Click), &state);
         let tree = core.panel(Panel::ContextMenu).unwrap();
         assert!(tree.find("ctx:group").is_some() && tree.find("ctx:sub:group").is_none() && tree.find("ctx:ungroup").is_none());
-        core.dispatch(Event::Ui(Panel::ContextMenu, "ctx:sub:arrange".into(), Value::Click), &state);
-        let tree = core.panel(Panel::ContextMenu).unwrap();
-        assert!(tree.find("ctx:wrap-frame").is_some(), "Wrap in frame sits in Arrange");
+        assert!(tree.find("ctx:wrap-frame").is_some(), "Wrap in frame sits at the top level");
     }
 
     #[test]
-    fn canvas_first_floating_bar_only_for_text_and_topbar_has_no_board_chip() {
-        let mut image = canvas_first_core("image");
-        let mut text = canvas_first_core("text");
-        for core in [&mut image, &mut text] {
+    fn canvas_first_selection_shows_object_controls() {
+        let items = [
+            (Tool::Table, "sel:table:add-row"),
+            (Tool::Swatch, "sel:color:swatch:trigger"),
+            (Tool::Chip, "sel:chip-text"),
+            (Tool::Text, "sel:font-size"),
+        ]
+        .map(|(tool, control)| {
+            let mut item = crate::tool::place(tool, [0., 0.], 1., 0).unwrap();
+            // Placement returns a draft. Board insertion requires a valid item ID.
+            item.id = "object".into();
+            (item, control)
+        });
+
+        for (item, control) in items.into_iter().chain([(image_item("a"), "sel:ratio")]) {
+            let mut core = Core::new(Box::new(NullStore), 1);
+            core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+            let kind = item.kind;
+            let board = Board::from_items("Board", vec![item], 1)
+                .unwrap_or_else(|err| panic!("invalid selection fixture for {kind:?}: {err}"));
+            core.dispatch(Event::Open(board), &Default::default());
             let state = core.ui_state(false, false);
-            core.dispatch(Event::Run(Action::ClosePopover), &state);
+            core.dispatch(Event::Run(Action::SelectAll), &state);
+            let bar = core.panel(Panel::Selection).unwrap_or_else(|| panic!("missing selection bar for {kind:?}"));
+            assert!(bar.find(control).is_some(), "missing {control} for {kind:?}");
         }
-        assert!(image.panel(Panel::Selection).is_none());
-        assert!(text.panel(Panel::Selection).is_some());
-        let top = image.panel(Panel::TopBar).unwrap();
+    }
+
+    #[test]
+    fn canvas_first_topbar_has_no_board_chip() {
+        let mut desktop = canvas_first_core("image");
+        let state = desktop.ui_state(false, false);
+        desktop.dispatch(Event::Run(Action::ClosePopover), &state);
+        let top = desktop.panel(Panel::TopBar).unwrap();
         assert!(["topbar:brand", "topbar:boards", "topbar:title"].iter().all(|id| top.find(id).is_none()));
 
         // The web profile keeps today's bar and top bar.
@@ -1271,5 +1650,209 @@ mod tests {
         // Annotate is raster-only; the stand-in image has no decoded asset, so only assert it is never on the web menu.
         core.dispatch(Event::Ui(Panel::ContextMenu, "ctx:attach-link".into(), Value::Click), &state);
         assert_eq!(core.dialog, Some(Panel::Properties));
+    }
+
+    fn positioned_image(id: &str, x: f64, y: f64, z: f64) -> BoardNode {
+        let mut item = image_item(id);
+        item.x = x;
+        item.y = y;
+        item.z = z;
+        item
+    }
+
+    #[test]
+    fn right_click_inside_multi_selection_gap_and_handle_margin_opens_item_menu() {
+        let mut core = Core::new(Box::new(NullStore), 1);
+        let board = Board::from_items(
+            "Board",
+            vec![
+                positioned_image("a", 100., 100., 1.),
+                positioned_image("b", 300., 100., 2.),
+            ],
+            1,
+        )
+        .unwrap();
+        core.dispatch(Event::Open(board), &Default::default());
+        core.selection = vec!["a".into(), "b".into()];
+        let state = core.ui_state(false, false);
+
+        // Gap between a (100..200) and b (300..400), and handle margin just outside the box (fine hit_radius = 8 px).
+        let (box_rect, _) = core.multi_selection_overlay().expect("multi-selection overlay");
+        let margin = core.handle_metrics().hit_radius;
+        for (label, sx, sy) in [
+            ("gap between items", 250., 150.),
+            ("top handle margin", f64::from(box_rect[0]) + 150., f64::from(box_rect[1]) - margin + 1.),
+            ("corner handle margin", f64::from(box_rect[0]) - margin + 1., f64::from(box_rect[1]) - margin + 1.),
+        ] {
+            let fx = core.dispatch(
+                Event::Ui(Panel::ContextMenu, format!("ctx:open:{sx:.0},{sy:.0}"), Value::Click),
+                &state,
+            );
+            assert!(!fx.contains(&Effect::Selection), "{label}: must keep selection without Effect::Selection");
+            assert_eq!(core.selection(), &["a".to_string(), "b".to_string()], "{label}: selection kept");
+            let tree = core.panel(Panel::ContextMenu).expect("context menu open");
+            assert_eq!(tree.id, "ctx:item", "{label}: expected selection menu");
+        }
+    }
+
+    #[test]
+    fn right_click_outside_multi_selection_box_opens_canvas_menu_and_keeps_selection() {
+        let mut core = Core::new(Box::new(NullStore), 1);
+        let board = Board::from_items(
+            "Board",
+            vec![
+                positioned_image("a", 100., 100., 1.),
+                positioned_image("b", 300., 100., 2.),
+            ],
+            1,
+        )
+        .unwrap();
+        core.dispatch(Event::Open(board), &Default::default());
+        core.selection = vec!["a".into(), "b".into()];
+        let state = core.ui_state(false, false);
+
+        let (box_rect, _) = core.multi_selection_overlay().expect("multi-selection overlay");
+        let margin = core.handle_metrics().hit_radius;
+        for (label, sx, sy) in [
+            ("just outside handle margin", f64::from(box_rect[0]) + 150., f64::from(box_rect[1]) - margin - 2.),
+            ("far empty canvas", 600., 600.),
+        ] {
+            let fx = core.dispatch(
+                Event::Ui(Panel::ContextMenu, format!("ctx:open:{sx:.0},{sy:.0}"), Value::Click),
+                &state,
+            );
+            assert!(!fx.contains(&Effect::Selection), "{label}: must not deselect");
+            assert_eq!(core.selection(), &["a".to_string(), "b".to_string()], "{label}: selection kept");
+            let tree = core.panel(Panel::ContextMenu).expect("context menu open");
+            assert_eq!(tree.id, "ctx:canvas", "{label}: expected canvas menu");
+        }
+    }
+
+    #[test]
+    fn right_click_on_unselected_item_inside_gap_or_outside_selects_it_and_shows_item_menu() {
+        let mut mid = positioned_image("mid", 220., 110., 3.);
+        mid.width = 60.;
+        mid.height = 60.;
+        let mut core = Core::new(Box::new(NullStore), 1);
+        let board = Board::from_items(
+            "Board",
+            vec![
+                positioned_image("a", 100., 100., 1.),
+                positioned_image("b", 300., 100., 2.),
+                mid,
+                positioned_image("out", 550., 550., 4.),
+            ],
+            1,
+        )
+        .unwrap();
+        core.dispatch(Event::Open(board), &Default::default());
+        core.selection = vec!["a".into(), "b".into()];
+        let state = core.ui_state(false, false);
+
+        // Unselected item sitting inside the gap between selected items.
+        let fx = core.dispatch(Event::Ui(Panel::ContextMenu, "ctx:open:250,140".into(), Value::Click), &state);
+        assert!(fx.contains(&Effect::Selection));
+        assert_eq!(core.selection(), &["mid".to_string()]);
+        assert_eq!(core.panel(Panel::ContextMenu).unwrap().id, "ctx:item");
+
+        // Restore multi-selection and right-click an unselected item outside the box.
+        core.selection = vec!["a".into(), "b".into()];
+        let fx = core.dispatch(Event::Ui(Panel::ContextMenu, "ctx:open:600,600".into(), Value::Click), &state);
+        assert!(fx.contains(&Effect::Selection));
+        assert_eq!(core.selection(), &["out".to_string()]);
+        assert_eq!(core.panel(Panel::ContextMenu).unwrap().id, "ctx:item");
+    }
+
+    #[test]
+    fn context_menu_order_and_distribute_chords_are_distinct_and_match_pureref() {
+        use std::collections::BTreeMap;
+        let expected_by_platform = [
+            (crate::Platform::Mac, "↑", "↓", "⌥⇧⌘↑", "⌥⇧⌘↓"),
+            (crate::Platform::Windows, "↑", "↓", "Ctrl+Alt+Shift+↑", "Ctrl+Alt+Shift+↓"),
+        ];
+        for (platform, front, back, dist_h, dist_v) in expected_by_platform {
+            let mut core = canvas_first_core("image");
+            core.platform = platform;
+            let state = core.ui_state(false, false);
+            core.dispatch(Event::Run(Action::ClosePopover), &state);
+            let board = Board::from_items("Board", vec![image_item("a"), image_item("b")], 1).unwrap();
+            core.dispatch(Event::Open(board), &Default::default());
+            core.selection = vec!["a".into(), "b".into()];
+            let state = core.ui_state(false, false);
+            let ui = |core: &mut Core, id: &str| core.dispatch(Event::Ui(Panel::ContextMenu, id.into(), Value::Click), &state);
+
+            let mut seen: BTreeMap<String, String> = BTreeMap::new();
+            let mut shortcuts: BTreeMap<String, Option<String>> = BTreeMap::new();
+            let mut record = |node: &Node| {
+                for child in &node.children {
+                    if let Widget::Button { shortcut, .. } = &child.widget
+                        && shortcut.as_deref() != Some(">")
+                    {
+                        if let Some(sc) = shortcut.as_deref().filter(|s| !s.is_empty()) {
+                            if let Some(prev) = seen.insert(sc.to_owned(), child.id.clone()) {
+                                assert_eq!(
+                                    prev, child.id,
+                                    "duplicate shortcut `{sc}` on {platform:?}: `{prev}` vs `{}`",
+                                    child.id
+                                );
+                            }
+                        }
+                        shortcuts.insert(child.id.clone(), shortcut.clone());
+                    }
+                }
+            };
+
+            ui(&mut core, "ctx:open:150,150");
+            record(&core.panel(Panel::ContextMenu).unwrap());
+            for sub in [
+                "transform",
+                "image",
+                "organize",
+                "organize/arrange",
+                "organize/align",
+                "organize/normalize",
+                "organize/layout",
+                "export",
+            ] {
+                ui(&mut core, &format!("ctx:sub:{sub}"));
+                let tree = core.panel(Panel::ContextMenu).unwrap();
+                if let Some(col) = tree.find("ctx:submenu") {
+                    record(col);
+                }
+                if let Some(col2) = tree.find(SUBMENU2) {
+                    record(col2);
+                }
+            }
+
+            assert_eq!(shortcuts.get("ctx:front").and_then(|s| s.as_deref()), Some(front), "{platform:?}");
+            assert_eq!(shortcuts.get("ctx:back").and_then(|s| s.as_deref()), Some(back), "{platform:?}");
+            assert_eq!(shortcuts.get("ctx:align:dist-h").and_then(|s| s.as_deref()), Some(dist_h), "{platform:?}");
+            assert_eq!(shortcuts.get("ctx:align:dist-v").and_then(|s| s.as_deref()), Some(dist_v), "{platform:?}");
+            for id in [
+                "ctx:pack",
+                "ctx:stack",
+                "ctx:sort:color",
+                "ctx:sort:name",
+                "ctx:sort:addition",
+                "ctx:sort:random",
+                "ctx:sort:reverse",
+                "ctx:align:left",
+                "ctx:align:right",
+                "ctx:align:top",
+                "ctx:align:bottom",
+                "ctx:align:center-h",
+                "ctx:align:center-v",
+                "ctx:match-width",
+                "ctx:match-height",
+                "ctx:match-area",
+                "ctx:eq-scale",
+                "ctx:normalize-from-first",
+                "ctx:arr:fit",
+                "ctx:justify",
+            ] {
+                let sc = shortcuts.get(id).and_then(|s| s.as_deref());
+                assert!(sc.is_some_and(|s| !s.is_empty()), "{id} missing shortcut on {platform:?}");
+            }
+        }
     }
 }

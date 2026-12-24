@@ -36,6 +36,17 @@ impl Default for SelectionUi {
     }
 }
 
+/// Only prepaint a toolbar at a position computed for its current layout.
+fn measured_position(
+    size: &Cell<[f32; 2]>,
+    positioned_size: [f32; 2],
+    measured_size: [f32; 2],
+    position: [f32; 2],
+) -> Option<[f32; 2]> {
+    size.set(measured_size);
+    (positioned_size == measured_size).then_some(position)
+}
+
 impl Studio {
     /// Render the floating Selection Bar, or the top-centred Tool Options Bar when nothing is selected,
     /// from `core.panel(Panel::Selection)`, plus any detached floating Adjust Color popover.
@@ -66,9 +77,6 @@ impl Studio {
         );
         if self.selection_ui.last_key.as_deref() != Some(key.as_str()) {
             self.selection_ui.last_key = Some(key);
-            // Keep the last measured size as the first-frame guess: resetting it to the estimate placed the bar at a
-            // different x for one frame on every tool/sub-mode change (a visible jump, 25/11). The measure below
-            // corrects any real width change on the next frame.
             self.selection_ui.adjust_trigger_x.set(None);
         }
         let measured = self.selection_ui.bar_size.get();
@@ -145,62 +153,52 @@ impl Studio {
         };
         let content = ui_view::render_anchored(self, &node, Panel::Selection, anchor, window, cx);
         let size_cell = self.selection_ui.bar_size.clone();
-        let measure = canvas(
-            move |bounds, window, _| {
-                let w = f32::from(bounds.size.width);
-                let h = f32::from(bounds.size.height);
-                let prev = size_cell.get();
-                if w > 0.
-                    && h > 0.
-                    && ((w - prev[0]).abs() > 1. || (h - prev[1]).abs() > 1.)
-                {
-                    size_cell.set([w, h]);
+        let mut bar_el = div()
+            .id("selection-bar")
+            .max_w(px(area[2]))
+            .p(px(theme::TOOLBAR_PAD))
+            .flex()
+            .items_center()
+            .rounded(px(theme::TOOLBAR_R))
+            .bg(col(theme::TOOLBAR_BG))
+            .border_1()
+            .border_color(col(theme::TOOLBAR_LINE))
+            .shadow(ui_view::shadows_with_spec(&theme::SHADOW_POPOVER))
+            .block_mouse_except_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(content)
+            .into_any_element();
+        // Placement and the popover anchor depend on both dimensions. If layout changes either,
+        // let the next render place the bar before it contributes hit targets or pixels.
+        let placed = canvas(
+            move |bounds, window, cx| {
+                let size = bar_el.layout_as_root(
+                    gpui_kit::size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                    window,
+                    cx,
+                );
+                let Some([x, y]) = measured_position(
+                    &size_cell,
+                    measured,
+                    [size.width.into(), size.height.into()],
+                    pos,
+                ) else {
                     window.request_animation_frame();
+                    return None;
+                };
+                bar_el.prepaint_at(bounds.origin + point(px(x), px(y)), window, cx);
+                Some(bar_el)
+            },
+            |_, bar, window, cx| {
+                if let Some(mut bar) = bar {
+                    bar.paint(window, cx);
                 }
             },
-            |_, _, _, _| {},
         )
         .absolute()
         .inset_0()
-        .size_full();
-        // While the bar is not pushed against an edge, centre it by layout around the selection's
-        // centre: its new width is laid out in the same frame, so a selection change that makes it
-        // wider or narrower no longer shows one frame at the old width's x (a jump, 26/11).
-        let moved = ref_core::bars::selection_panel_kind(&self.core).is_some_and(|kind| self.core.bar_moved(kind));
-        let clamped = moved
-            || pos[0] <= area[0] + 0.5
-            || pos[0] + measured[0] >= area[0] + area[2] - 0.5;
-        let centre = pos[0] + measured[0] / 2.;
-        let half = (centre - area[0]).min(area[0] + area[2] - centre).max(0.);
-        let bar_el = div()
-                .id("selection-bar")
-                .max_w(px(area[2]))
-                .p(px(theme::TOOLBAR_PAD))
-                .flex()
-                .items_center()
-                .rounded(px(theme::TOOLBAR_R))
-                .bg(col(theme::TOOLBAR_BG))
-                .border_1()
-                .border_color(col(theme::TOOLBAR_LINE))
-                .shadow(ui_view::shadows_with_spec(&theme::SHADOW_POPOVER))
-                .block_mouse_except_scroll()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .child(content)
-                .child(measure);
-        let placed = if self.core.canvas_first() || clamped {
-            bar_el.absolute().left(px(pos[0])).top(px(pos[1])).into_any_element()
-        } else {
-            div()
-                .absolute()
-                .left(px(centre - half))
-                .top(px(pos[1]))
-                .w(px(half * 2.))
-                .flex()
-                .justify_center()
-                .child(bar_el.flex_none())
-                .into_any_element()
-        };
+        .into_any_element();
         let mut out = Vec::new();
         let more_open = node
             .find("sel:more:popover")
@@ -292,9 +290,28 @@ pub(crate) fn more_menu_layout(
 
 #[cfg(test)]
 mod tests {
-    use super::more_menu_layout;
+    use super::{SelectionUi, measured_position, more_menu_layout, selection};
 
     const WIN: [f32; 2] = [900., 700.];
+
+    #[test]
+    fn selection_bar_first_paint_uses_the_settled_position() {
+        let bar = SelectionUi::default();
+        let place = |size| {
+            selection::place_left_aligned([620., 240., 100., 100.], 0., size, [14., 60., 872., 580.])
+        };
+        let frame = |actual| {
+            let size = bar.bar_size.get();
+            measured_position(&bar.bar_size, size, actual, place(size))
+        };
+        for actual in [[500., 40.], [430., 42.]] {
+            assert_ne!(place(bar.bar_size.get()), place(actual));
+            assert_eq!(frame(actual), None);
+            let first_visible = frame(actual).expect("bar is ready to paint");
+            assert_eq!(first_visible, place(actual));
+            assert_eq!(frame(actual), Some(first_visible));
+        }
+    }
 
     #[test]
     fn the_parent_menu_rect_is_the_same_with_and_without_a_submenu() {

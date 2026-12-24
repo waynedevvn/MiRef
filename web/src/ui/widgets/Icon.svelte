@@ -13,6 +13,14 @@
   class="miref-icon"
   class:is-sm={size === 'sm'}
   class:is-xs={size === 'xs'}
+  class:is-spinning={asset === 'spinner.svg'}
   aria-hidden="true"
   {style}
 ></span>
+
+<style>
+  /* The busy spinner (checking, downloading, verifying, progress toasts) turns, as on desktop. */
+  .is-spinning { animation: miref-icon-spin 0.9s linear infinite; }
+  @keyframes miref-icon-spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .is-spinning { animation: none; } }
+</style>

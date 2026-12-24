@@ -61,6 +61,9 @@ pub struct Metrics {
     connections_open: AtomicU64,
     connections_accepted_total: AtomicU64,
     appends_total: AtomicU64,
+    key_reg_total: AtomicU64,
+    device_asks_total: AtomicU64,
+    device_answers_total: AtomicU64,
     refusals: [AtomicU64; REASON_SLOTS],
 }
 
@@ -71,6 +74,9 @@ impl Metrics {
             connections_open: AtomicU64::new(0),
             connections_accepted_total: AtomicU64::new(0),
             appends_total: AtomicU64::new(0),
+            key_reg_total: AtomicU64::new(0),
+            device_asks_total: AtomicU64::new(0),
+            device_answers_total: AtomicU64::new(0),
             refusals: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -88,6 +94,18 @@ impl Metrics {
 
     pub fn inc_append(&self) {
         self.appends_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_key_reg(&self) {
+        self.key_reg_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_device_ask(&self) {
+        self.device_asks_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_device_answer(&self) {
+        self.device_answers_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn inc_refusal(&self, why: u8) {
@@ -160,6 +178,15 @@ impl Metrics {
         let _ = writeln!(out, "# HELP miref_keeper_appends_total Total accepted append entries.");
         let _ = writeln!(out, "# TYPE miref_keeper_appends_total counter");
         let _ = writeln!(out, "miref_keeper_appends_total {}", self.appends_total());
+        let _ = writeln!(out, "# HELP miref_keeper_key_reg_total Account key register calls.");
+        let _ = writeln!(out, "# TYPE miref_keeper_key_reg_total counter");
+        let _ = writeln!(out, "miref_keeper_key_reg_total {}", self.key_reg_total.load(Ordering::Relaxed));
+        let _ = writeln!(out, "# HELP miref_keeper_device_asks_total Add-device requests started.");
+        let _ = writeln!(out, "# TYPE miref_keeper_device_asks_total counter");
+        let _ = writeln!(out, "miref_keeper_device_asks_total {}", self.device_asks_total.load(Ordering::Relaxed));
+        let _ = writeln!(out, "# HELP miref_keeper_device_answers_total Add-device answers passed on.");
+        let _ = writeln!(out, "# TYPE miref_keeper_device_answers_total counter");
+        let _ = writeln!(out, "miref_keeper_device_answers_total {}", self.device_answers_total.load(Ordering::Relaxed));
 
         let _ = writeln!(out, "# HELP miref_keeper_refusals_total Total refused or nacked requests by reason.");
         let _ = writeln!(out, "# TYPE miref_keeper_refusals_total counter");

@@ -21,7 +21,7 @@ describe('lodSide (same as ref_canvas::assets::lod_side)', () => {
 describe('budgets (spec section 8)', () => {
   it('phone and desktop', () => {
     expect(budgetsFor(true, 16384)).toEqual({ textureBytes: 96 << 20, pendingBytes: 48 << 20, maxSide: 4096 });
-    expect(budgetsFor(false, 16384)).toEqual({ textureBytes: 256 << 20, pendingBytes: 128 << 20, maxSide: 8192 });
+    expect(budgetsFor(false, 16384)).toEqual({ textureBytes: 512 << 20, pendingBytes: 128 << 20, maxSide: 8192 });
     expect(budgetsFor(false, 4096).maxSide).toBe(4096);
   });
 });

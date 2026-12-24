@@ -144,8 +144,8 @@ describe('E11 PanelHost anchors, synchronous effects, uiKey, focusUi & keepTextF
     await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))); // next frame
     const ctxRect = await page.locator('.miref-slot-contextmenu').boundingBox();
     expect(ctxRect).not.toBeNull();
-    expect(ctxRect!.x + ctxRect!.width).toBeLessThanOrEqual(1280 - 11);
-    expect(ctxRect!.y + ctxRect!.height).toBeLessThanOrEqual(800 - 11);
+    expect(ctxRect!.x + ctxRect!.width).toBeLessThanOrEqual(1280 - 8);
+    expect(ctxRect!.y + ctxRect!.height).toBeLessThanOrEqual(800 - 8);
   });
 
   it('forwards ALL drained effects synchronously after app.ui and app.uiKey and runs focusUiNode', async () => {

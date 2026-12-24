@@ -19,6 +19,7 @@ use crate::board_policy::{self, BoardRelay, RelayBook, RelayPlan};
 use crate::keeper::{self, KeeperClient};
 use crate::mesh::{self, PeerEntry};
 use crate::rt::{self, Instant, MissedTickBehavior};
+use crate::PeerPath;
 use crate::wire::{self, Ctrl, LiveFrame, WirePresence};
 use crate::{
     BlobPolicy, Command, EpSlot, Events, KeptBlob, MAX_KEEPER_BLOBS, MAX_LIVE_PRESENCE_BYTES, MAX_PARALLEL_BLOBS, Presence, SyncEvent, UserInfo,
@@ -37,6 +38,9 @@ use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::watch;
 use tokio::sync::{Semaphore, mpsc, oneshot};
+
+pub(crate) mod rtc;
+pub(crate) mod upgrade;
 
 type Tag = [u8; 16];
 
@@ -108,8 +112,10 @@ pub enum Msg {
         ep_gen: u64,
         bound_n0: bool,
         bound_custom: Option<iroh::RelayUrl>,
-        result: anyhow::Result<Endpoint>,
+        result: anyhow::Result<(Endpoint, Option<rtc::Setup>)>,
     },
+    /// A WebRTC backend callback for the attempt with `event.nonce`.
+    Rtc { id: EndpointId, event: crate::webrtc::Event },
     /// Serialized relay-map insertion finished on `ep_gen`.
     RelayAdded { ep_gen: u64, custom: Vec<iroh::RelayUrl>, n0: bool },
     /// Serialized relay-map removal finished on `ep_gen`.
@@ -190,6 +196,8 @@ struct Peer {
     live_cap: bool,
     /// The selected path has a local-network remote address.
     lan: bool,
+    /// The path last reported per joined board (`SyncEvent::PeerPath`).
+    path_sent: HashMap<String, PeerPath>,
 }
 
 /// Mesh state of one connection (spec 6.1, 6.5).
@@ -633,6 +641,8 @@ struct Node {
     /// blobs that so far had only non-preferred sources (rule L1), since when
     blob_held: HashMap<(String, String), Instant>,
     keeper: KeeperClient,
+    /// WebRTC upgrade state (inert unless the startup switch is on).
+    rtc: rtc::Rtc,
 }
 
 enum RelayOp {
@@ -684,7 +694,7 @@ fn spawn_relay_worker(ep: Endpoint, ep_gen: u64, tx: mpsc::UnboundedSender<Msg>)
     op_tx
 }
 
-fn spawn_endpoint_tasks(ep: Endpoint, ep_gen: u64, tx: mpsc::UnboundedSender<Msg>, watch_relay: bool) {
+fn spawn_endpoint_tasks(ep: Endpoint, slot: &Arc<EpSlot>, ep_gen: u64, tx: mpsc::UnboundedSender<Msg>, watch_relay: bool) {
     {
         let (ep, tx) = (ep.clone(), tx.clone());
         rt::spawn(async move {
@@ -702,12 +712,16 @@ fn spawn_endpoint_tasks(ep: Endpoint, ep_gen: u64, tx: mpsc::UnboundedSender<Msg
         });
     }
     if watch_relay {
-        spawn_relay_watch(ep, ep_gen, tx);
+        spawn_relay_watch(ep, slot, ep_gen, tx);
     }
 }
 
 /// Watch the endpoint's home relay (also started when a LAN-only endpoint expands to a relay).
-fn spawn_relay_watch(ep: Endpoint, ep_gen: u64, tx: mpsc::UnboundedSender<Msg>) {
+fn spawn_relay_watch(ep: Endpoint, slot: &Arc<EpSlot>, ep_gen: u64, tx: mpsc::UnboundedSender<Msg>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::wan::spawn(ep.clone(), slot.clone());
+    #[cfg(target_arch = "wasm32")]
+    let _ = slot;
     rt::spawn(async move {
         let mut stream = ep.home_relay_status().stream();
         let closed = ep.closed();
@@ -755,6 +769,7 @@ pub(crate) async fn run(
     events: Events,
     tx: mpsc::UnboundedSender<Msg>,
     mut rx: mpsc::UnboundedReceiver<Msg>,
+    rtc_setup: Option<rtc::Setup>,
     #[cfg(not(target_arch = "wasm32"))] use_beacon: bool,
 ) {
     let _stopped = StopFlag(ep_slot.clone());
@@ -775,7 +790,7 @@ pub(crate) async fn run(
     let relay_online = watch_relay && ep.home_relay_status().get().iter().any(|r| r.is_connected());
     let relays = RelayBook::from_default(&cfg.default_relay);
     let relay_ops = spawn_relay_worker(ep.clone(), 0, tx.clone());
-    spawn_endpoint_tasks(ep.clone(), 0, tx.clone(), watch_relay);
+    spawn_endpoint_tasks(ep.clone(), &ep_slot, 0, tx.clone(), watch_relay);
     remember_home_relay(&ep, &ep_slot, |url| relays.allows_relay(url));
     #[cfg(not(target_arch = "wasm32"))]
     if watch_relay && !relay_online {
@@ -824,6 +839,7 @@ pub(crate) async fn run(
         mesh_waiting: HashMap::new(),
         blob_held: HashMap::new(),
         keeper: KeeperClient::default(),
+        rtc: rtc::Rtc::new(rtc_setup),
     };
     node.serve_limit = node.cfg.max_serves.map(|n| Arc::new(Semaphore::new(n)));
     let mut presence_tick = rt::interval(PRESENCE_EVERY);
@@ -901,7 +917,7 @@ impl Node {
             }
             Msg::Rebound { ep_gen, bound_n0, bound_custom, result } => {
                 self.rebinding = false;
-                let Ok(new_ep) = result else {
+                let Ok((new_ep, new_rtc)) = result else {
                     return;
                 };
                 if ep_gen != self.ep_gen || self.relay_online || !self.peers.is_empty() || self.keeper.is_connected() {
@@ -911,6 +927,8 @@ impl Node {
                     return;
                 }
                 let old_ep = std::mem::replace(&mut self.ep, new_ep);
+                // No peer is connected, so no channel is open: the new endpoint brings its own carrier.
+                self.set_rtc(new_rtc);
                 *self.ep_slot.ep.lock().expect("ep lock") = self.ep.clone();
                 self.ep_gen = self.ep_gen.wrapping_add(1);
                 self.relay_ops = spawn_relay_worker(self.ep.clone(), self.ep_gen, self.tx.clone());
@@ -925,7 +943,7 @@ impl Node {
                 });
                 let plan = self.relay_plan();
                 let watch_relay = !plan.is_empty() || bound_n0 || bound_custom.is_some();
-                spawn_endpoint_tasks(self.ep.clone(), self.ep_gen, self.tx.clone(), watch_relay);
+                spawn_endpoint_tasks(self.ep.clone(), &self.ep_slot, self.ep_gen, self.tx.clone(), watch_relay);
                 // Reset the installed relay set to what `new_ep` was bound with while preserving
                 // verified custom relays so `maintain_relays()` immediately re-inserts and warms them.
                 self.reset_relays_after_rebind(bound_n0, bound_custom.clone(), watch_relay);
@@ -999,6 +1017,7 @@ impl Node {
                     self.stopping = true;
                 }
             }
+            Msg::Rtc { id, event } => self.rtc_event(id, event),
             Msg::Frame { id, sid, ctrl } => {
                 if self.peers.get(&id).is_some_and(|p| p.sid == sid) {
                     self.frame(id, ctrl);
@@ -1264,7 +1283,7 @@ impl Node {
                     && !self.relay_online
                     && self.peers.is_empty()
                     && !self.keeper.is_connected()
-                    && (!self.boards.is_empty() || self.keeper.has_open_boards())
+                    && (!self.boards.is_empty() || self.keeper.wants_keeper())
                     && !self.rebinding
                     && endpoint_settled(
                         Instant::now(),
@@ -1289,6 +1308,14 @@ impl Node {
                 if needs_dial {
                     self.maintain_keeper();
                 }
+            }
+            Command::KeeperAccount(addr) => {
+                if self.keeper.set_account(addr, &self.events) {
+                    self.maintain_keeper();
+                }
+            }
+            Command::KeeperAccountSend(frame) => {
+                self.keeper.send_account(frame);
             }
             Command::KeeperOpen { board, keep, proof, after } => {
                 if !valid_board_id(&board) {
@@ -1379,7 +1406,7 @@ impl Node {
         } else {
             self.ep_slot.policies.lock().expect("board policy lock").relay_plan(self.boards.keys().map(String::as_str))
         };
-        if self.keeper.has_open_boards()
+        if self.keeper.wants_keeper()
             && let Some(url) = self.keeper.relay()
         {
             if board_policy::is_n0_relay(url) {
@@ -1444,7 +1471,7 @@ impl Node {
     /// once), or the n0 set, and start watching the relay status of a LAN-only endpoint.
     fn apply_relay_additions(&mut self, added: &RelayPlan, was_minimal: bool) {
         if !self.relay_watched {
-            spawn_relay_watch(self.ep.clone(), self.ep_gen, self.tx.clone());
+            spawn_relay_watch(self.ep.clone(), &self.ep_slot, self.ep_gen, self.tx.clone());
             self.relay_watched = true;
         }
         if was_minimal && !self.relay_online {
@@ -1610,6 +1637,16 @@ impl Node {
         for (id, lan) in changes {
             self.set_lan(id, lan);
         }
+        for (id, p) in &mut self.peers {
+            p.path_sent.retain(|board, _| p.boards.contains(board));
+            let Some(path) = selected_path(&p.conn.paths()) else { continue };
+            for board in &p.boards {
+                if p.path_sent.get(board) != Some(&path) {
+                    p.path_sent.insert(board.clone(), path);
+                    self.events.send(SyncEvent::PeerPath { board: board.clone(), node: id.to_string(), path });
+                }
+            }
+        }
     }
 
     /// LAN-only boards follow the selected path.
@@ -1712,7 +1749,7 @@ impl Node {
         let key = self.ep.secret_key().clone();
         let tx = self.tx.clone();
         rt::spawn(async move {
-            let result = crate::bind_endpoint(bind_relay.as_deref(), key).await;
+            let result = crate::bind_endpoint_rtc(bind_relay.as_deref(), key).await;
             let _ = tx.send(Msg::Rebound { ep_gen, bound_n0, bound_custom, result });
         });
     }
@@ -1834,6 +1871,10 @@ impl Node {
         self.publish_beacon();
         self.hello_all();
         self.maintain_relays();
+        let ids: Vec<EndpointId> = self.peers.keys().copied().collect();
+        for id in ids {
+            self.rtc_recheck(id);
+        }
     }
 
     fn set_allowed(&mut self, board: String, ids: Option<Vec<String>>) {
@@ -1883,6 +1924,7 @@ impl Node {
         let ids: Vec<EndpointId> = self.peers.keys().copied().collect();
         for id in ids {
             self.send_joins(id);
+            self.rtc_recheck(id);
         }
         // Stored lists are filtered at dial time: a newly allowed id may be a candidate now.
         self.maintain_dials();
@@ -1905,7 +1947,9 @@ impl Node {
     fn hello(&self, lan: bool) -> Ctrl {
         let policies = self.ep_slot.policies.lock().expect("board policy lock");
         let boards = self.boards.iter().filter(|(name, _)| lan || !policies.is_lan_only(name)).map(|(_, b)| b.tag);
-        Ctrl::Hello { user: self.cfg.user.clone(), tags: hello_tags(boards, &self.policy) }
+        let mut tags = hello_tags(boards, &self.policy);
+        tags.extend(self.rtc_tag(lan));
+        Ctrl::Hello { user: self.cfg.user.clone(), tags }
     }
 
     fn hello_all(&mut self) {
@@ -1965,6 +2009,7 @@ impl Node {
             }
             let old = self.peers.remove(&id).expect("peer");
             old.conn.close(0u32.into(), b"duplicate");
+            self.rtc_base_down(id, old.sid);
             // The new connection starts unconfirmed: its lists come again after it is.
             self.mesh.drop_advertiser(None, id.as_bytes());
             for board in old.boards.union(&old.seen_boards) {
@@ -2006,9 +2051,11 @@ impl Node {
             share2_cap: false,
             live_cap: false,
             lan,
+            path_sent: HashMap::new(),
         };
         peer.send(self.hello(lan));
         self.peers.insert(id, peer);
+        self.rtc_base_up(id);
     }
 
     fn drop_peer(&mut self, id: EndpointId) {
@@ -2016,6 +2063,7 @@ impl Node {
             return;
         };
         p.conn.close(0u32.into(), b"bye");
+        self.rtc_base_down(id, p.sid);
         for board in p.boards.union(&p.seen_boards) {
             self.events.send(SyncEvent::PeerDown { board: board.clone(), node: id.to_string() });
         }
@@ -2034,7 +2082,7 @@ impl Node {
             && !self.relay_online
             && self.peers.is_empty()
             && !self.keeper.is_connected()
-            && (!self.boards.is_empty() || self.keeper.has_open_boards())
+            && (!self.boards.is_empty() || self.keeper.wants_keeper())
             && !self.rebinding
             && let Some(since) = self.relay_disconnected_since
             && rebind_due(now, since, self.last_rebind, self.ep_bound_at, cfg!(target_arch = "wasm32"))
@@ -2362,6 +2410,7 @@ impl Node {
     fn maintain(&mut self) {
         let now = Instant::now();
         self.refresh_paths();
+        self.rtc_tick();
         self.maintain_relays();
         self.maybe_rebind_relay(now);
         self.publish_beacon();
@@ -2396,6 +2445,15 @@ impl Node {
     // ------------------------------------------------------------ frames
 
     fn frame(&mut self, id: EndpointId, ctrl: Ctrl) {
+        // `Hello` carries the capability tag, `Join` / `Leave` change which boards are confirmed.
+        let touches_boards = matches!(ctrl, Ctrl::Hello { .. } | Ctrl::Join { .. } | Ctrl::Leave { .. });
+        self.frame_inner(id, ctrl);
+        if touches_boards {
+            self.rtc_recheck(id);
+        }
+    }
+
+    fn frame_inner(&mut self, id: EndpointId, ctrl: Ctrl) {
         let node = id.to_string();
         match ctrl {
             Ctrl::Hello { user, tags } => {
@@ -2510,6 +2568,7 @@ impl Node {
                             p.send(Ctrl::CommentsJoin { board: board.clone(), version: cv });
                         }
                     }
+                    p.path_sent.remove(&board);
                     self.events.send(SyncEvent::PeerUp { board: board.clone(), node: node.clone(), user });
                     self.events.send(SyncEvent::PeerCaps { board: board.clone(), node: node.clone(), share2: p.share2_cap });
                 }
@@ -2608,6 +2667,7 @@ impl Node {
                     self.schedule();
                 }
             }
+            Ctrl::Rtc(env) => self.rtc_frame(id, env),
             Ctrl::Keep { board, bytes } => {
                 if accepts_keep(self.confirmed(&id, &board) && self.board_path_ok(&id, &board), bytes.len()) {
                     self.events.send(SyncEvent::KeepRecord { board, node, bytes });
@@ -3038,6 +3098,20 @@ fn candidate_blobs(
         }
     }
     out
+}
+
+/// `None` until a path is selected.
+fn selected_path(paths: &PathList<'_>) -> Option<PeerPath> {
+    let path = paths.iter().find(|path| path.is_selected())?;
+    Some(if path.is_relay() {
+        PeerPath::Relay
+    } else if matches!(path.remote_addr(), iroh::TransportAddr::Custom(a) if a.id() == crate::webrtc::carrier::TRANSPORT_ID) {
+        PeerPath::WebRtc
+    } else if board_policy::is_lan_addr(path.remote_addr()) {
+        PeerPath::Lan
+    } else {
+        PeerPath::Direct
+    })
 }
 
 fn paths_use_lan(paths: &PathList<'_>) -> bool {
@@ -3513,7 +3587,7 @@ mod tests {
         let (owner, demoted) = (id(1), id(2));
         let before: HashSet<EndpointId> = [owner, demoted].into();
         // a record demoted the second member device: the core's next join lists only the owner
-        assert_eq!(next_ticket_peers(&before, [owner].into()), [owner].into());
+        assert_eq!(next_ticket_peers(&before, [owner].into()), HashSet::from([owner])); // typed: rkyv (via webrtc) adds a second PartialEq impl
         // a version refresh (no peers) keeps the set
         assert_eq!(next_ticket_peers(&before, HashSet::new()), before);
     }
@@ -3740,6 +3814,12 @@ mod tests {
         wait_for(&rx_b, "B confirms A", |e| {
             matches!(e, SyncEvent::PeerUp { board: bd, node, .. } if bd == board && node == &a.node_id()).then_some(())
         });
+        // Both run on this machine: the reported path is a local one, never the relay.
+        let path = wait_for(&rx_b, "B learns the path to A", |e| match e {
+            SyncEvent::PeerPath { board: bd, node, path } if bd == board && node == &a.node_id() => Some(*path),
+            _ => None,
+        });
+        assert_eq!(path, PeerPath::Lan);
 
         // Oversized Keep is dropped on send; valid Keep reaches B (and NOT legacy); marker finishes legacy.
         a.send_keep(board, vec![0xee; ref_keep::MAX_RECORD_BYTES + 1]);
@@ -3881,6 +3961,7 @@ mod tests {
                 mesh_waiting: HashMap::new(),
                 blob_held: HashMap::new(),
                 keeper: KeeperClient::default(),
+                rtc: rtc::Rtc::new(None),
             };
             let peer_id = conn_a.remote_id();
             let peer_sid = conn_a.stable_id();
@@ -3906,6 +3987,7 @@ mod tests {
                     share2_cap: true,
                     live_cap: true,
                     lan,
+                    path_sent: HashMap::new(),
                 },
             );
             Self { rt, node, events_rx, relay_ops_rx, wakes, peer_ep: ep_b, _peer_conn: conn_b, peer_id, peer_sid, peer_out_rx }
@@ -4411,6 +4493,7 @@ mod tests {
                 share2_cap: false,
                 live_cap: false,
                 lan: true,
+                path_sent: HashMap::new(),
             },
         );
 
@@ -4500,6 +4583,7 @@ mod tests {
         h.shutdown();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn node_comments_gating_and_legacy_peer_isolation() {
         let mut h = NodeHarness::new(None, true);
@@ -4530,6 +4614,7 @@ mod tests {
                 share2_cap: false,
                 live_cap: true,
                 lan: true,
+                path_sent: HashMap::new(),
             },
         );
 
@@ -4595,6 +4680,422 @@ mod tests {
         h.node.frame(legacy_id, Ctrl::CommentsDoc { board: board.into(), bytes: vec![99] });
         assert!(h.drain_events().is_empty());
 
+        h.shutdown();
+    }
+
+    // ------------------------------------------------------------ WebRTC session (fake backend)
+
+    #[cfg(not(target_arch = "wasm32"))]
+    const RTC_SDP: &str = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=fingerprint:sha-256 AA:BB\r\n";
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rtc_setup() -> rtc::Setup {
+        rtc::Setup {
+            transport: crate::webrtc::WebRtcTransport::new(),
+            lookup: iroh::address_lookup::memory::MemoryLookup::new(),
+            stun_urls: Vec::new(),
+        }
+    }
+
+    /// A harness whose node is the offerer (smaller id) or the answerer, with the switch on or off, a fake
+    /// backend (no peer connection) and a relay base path (the harness connection is loopback).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rtc_harness(offerer: bool, on: bool) -> NodeHarness {
+        loop {
+            let mut h = NodeHarness::new(None, false);
+            if (h.node.me < h.peer_id) != offerer {
+                h.shutdown();
+                continue;
+            }
+            h.node.rtc = rtc::Rtc::new(on.then(rtc_setup));
+            h.node.rtc.fake = Some(Vec::new());
+            h.node.rtc.path = Some(PeerPath::Relay);
+            return h;
+        }
+    }
+
+    /// Join `boards` (Internet, the peer on the explicit allow list), then the peer's `Hello` with the web
+    /// RTC tag and its `Join`s confirm them.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rtc_join(h: &mut NodeHarness, boards: &[&str], peer_tag: bool) {
+        let (id, sid) = (h.peer_id, h.peer_sid);
+        for b in boards {
+            h.node.ep_slot.policies.lock().unwrap().set(b, BoardRelay::N0);
+            h.node.handle(Msg::Cmd(Command::Allowed((*b).into(), Some(vec![id.to_string()]))));
+            h.node.handle(Msg::Cmd(Command::Join { board: (*b).into(), version: vec![1], peers: vec![] }));
+        }
+        let mut tags: Vec<Tag> = boards.iter().map(|b| board_tag(b)).collect();
+        tags.extend(peer_tag.then(mesh::cap_rtc_web));
+        let user = UserInfo { user_id: "p".into(), name: "Peer".into(), color: [4, 5, 6] };
+        h.node.handle(Msg::Frame { id, sid, ctrl: Ctrl::Hello { user, tags } });
+        for b in boards {
+            h.node.handle(Msg::Frame { id, sid, ctrl: Ctrl::Join { board: (*b).into(), version: vec![1] } });
+        }
+        h.drain_ctrl();
+        h.drain_events();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rtc_env(board: &str, nonce: [u8; 16], msg: wire::RtcMsg) -> Ctrl {
+        Ctrl::Rtc(wire::RtcEnvelope { version: wire::RTC_VERSION, board: board.into(), nonce, msg })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rtc_event(h: &mut NodeHarness, nonce: [u8; 16], kind: crate::webrtc::EventKind) {
+        h.node.handle(Msg::Rtc { id: h.peer_id, event: crate::webrtc::Event { nonce, kind } });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rtc_sent(h: &mut NodeHarness) -> Vec<wire::RtcEnvelope> {
+        h.drain_ctrl().into_iter().filter_map(|c| if let Ctrl::Rtc(e) = c { Some(e) } else { None }).collect()
+    }
+
+    /// Offerer: drives the attempt up to an open channel; returns (nonce, board).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rtc_open_as_offerer(h: &mut NodeHarness) -> ([u8; 16], String) {
+        use crate::webrtc::{EventKind, Role};
+        let (id, sid) = (h.peer_id, h.peer_sid);
+        let nonce = h.node.rtc.fake.as_ref().expect("fake")[0].nonce;
+        rtc_event(h, nonce, EventKind::LocalSdp(RTC_SDP.into()));
+        let offer = rtc_sent(h).into_iter().find(|e| matches!(e.msg, wire::RtcMsg::Offer { .. })).expect("offer sent");
+        assert_eq!(offer.nonce, nonce);
+        let board = offer.board;
+        h.node.handle(Msg::Frame { id, sid, ctrl: rtc_env(&board, nonce, wire::RtcMsg::Answer { sdp: RTC_SDP.into() }) });
+        rtc_event(h, nonce, EventKind::RemoteInstalled);
+        let addr = crate::webrtc::carrier::directional_addr(nonce, Role::Answerer);
+        rtc_event(h, nonce, EventKind::Opened { addr, max_message: 1200 });
+        assert_eq!(h.node.rtc.phase(&id), Some(upgrade::Phase::Open));
+        (nonce, board)
+    }
+
+    /// A second base connection to the peer (dialled by the smaller id), installed as the redial would.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rtc_swap_base(h: &mut NodeHarness) -> (usize, Connection) {
+        let id = h.peer_id;
+        let node_dials = h.node.me < id;
+        let (conn, keep) = h.rt.block_on(async {
+            let (dialer, acceptor, target) = if node_dials {
+                (h.node.ep.clone(), h.peer_ep.clone(), id)
+            } else {
+                (h.peer_ep.clone(), h.node.ep.clone(), h.node.me)
+            };
+            let port = acceptor.bound_sockets()[0].port();
+            let addr = EndpointAddr::new(target).with_ip_addr(SocketAddr::from(([127, 0, 0, 1], port)));
+            let accept = tokio::spawn(async move { acceptor.accept().await.unwrap().accept().unwrap().await.unwrap() });
+            let dialled = dialer.connect(addr, crate::ALPN).await.unwrap();
+            let accepted = accept.await.unwrap();
+            if node_dials { (dialled, accepted) } else { (accepted, dialled) }
+        });
+        let sid = conn.stable_id();
+        h.node.handle(Msg::Conn { conn, outgoing: node_dials, ep_gen: 0 });
+        // The real redial goes over {relay, custom}; the loopback test connection must not count as LAN.
+        h.node.peers.get_mut(&id).expect("installed").lan = false;
+        (sid, keep)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rtc_pending_guest_and_open_boards_get_no_attempt() {
+        let mut h = rtc_harness(true, true);
+        let _rt = h.rt.handle().clone().enter();
+        // On the allow list but not confirmed yet (no `Join`): nothing starts.
+        let (id, sid) = (h.peer_id, h.peer_sid);
+        h.node.ep_slot.policies.lock().unwrap().set("b_net", BoardRelay::N0);
+        h.node.handle(Msg::Cmd(Command::Allowed("b_net".into(), Some(vec![id.to_string()]))));
+        h.node.handle(Msg::Cmd(Command::Join { board: "b_net".into(), version: vec![1], peers: vec![] }));
+        let user = UserInfo { user_id: "p".into(), name: "Peer".into(), color: [4, 5, 6] };
+        h.node.handle(Msg::Frame { id, sid, ctrl: Ctrl::Hello { user, tags: vec![board_tag("b_net"), mesh::cap_rtc_web()] } });
+        assert!(h.node.rtc.fake.as_ref().unwrap().is_empty(), "unconfirmed guest");
+        // A pending guest (not on the explicit list) that joins is never confirmed and never upgraded.
+        h.node.handle(Msg::Cmd(Command::Allowed("b_net".into(), Some(vec![]))));
+        h.node.handle(Msg::Frame { id, sid, ctrl: Ctrl::Join { board: "b_net".into(), version: vec![1] } });
+        h.node.rtc_tick();
+        assert!(h.node.rtc.fake.as_ref().unwrap().is_empty(), "guest off the allow list");
+        // An open board (no explicit list) is not enough either.
+        h.node.handle(Msg::Cmd(Command::Allowed("b_net".into(), None)));
+        h.node.handle(Msg::Frame { id, sid, ctrl: Ctrl::Join { board: "b_net".into(), version: vec![1] } });
+        assert!(h.node.confirmed(&id, "b_net"));
+        h.node.rtc_tick();
+        assert!(h.node.rtc.fake.as_ref().unwrap().is_empty(), "open board");
+        assert!(h.node.rtc.phase(&id).is_none());
+        h.shutdown();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rtc_flag_off_sends_no_tag_and_ignores_signalling() {
+        let mut h = rtc_harness(true, false);
+        let _rt = h.rt.handle().clone().enter();
+        let tags = |h: &NodeHarness, lan: bool| match h.node.hello(lan) {
+            Ctrl::Hello { tags, .. } => tags,
+            _ => unreachable!(),
+        };
+        assert!(!tags(&h, false).iter().any(|t| *t == mesh::cap_rtc_native() || *t == mesh::cap_rtc_web()));
+        rtc_join(&mut h, &["b_net"], true);
+        h.node.rtc_tick();
+        assert!(h.node.rtc.fake.as_ref().unwrap().is_empty());
+        let (id, sid) = (h.peer_id, h.peer_sid);
+        h.node.handle(Msg::Frame { id, sid, ctrl: rtc_env("b_net", [3; 16], wire::RtcMsg::Offer { sdp: RTC_SDP.into() }) });
+        assert!(h.node.rtc.phase(&id).is_none());
+        // On: the native tag, and never on a LAN path.
+        h.node.rtc = rtc::Rtc::new(Some(rtc_setup()));
+        assert!(tags(&h, false).contains(&mesh::cap_rtc_native()));
+        assert!(!tags(&h, true).contains(&mesh::cap_rtc_native()));
+        h.shutdown();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rtc_rebind_replaces_the_endpoint_carrier_counters() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut h = rtc_harness(true, true);
+        h.node.set_rtc(Some(rtc_setup()));
+        let first = h.node.ep_slot.rtc_carrier().expect("carrier after bind");
+        first.stats().sent_bytes.fetch_add(7, Relaxed);
+        // A relay rebind builds a new endpoint with a new carrier: the shared handle must follow it.
+        h.node.set_rtc(Some(rtc_setup()));
+        let second = h.node.ep_slot.rtc_carrier().expect("carrier after rebind");
+        assert_eq!(second.stats().sent_bytes.load(Relaxed), 0, "counters of the new carrier, not the stale one");
+        second.stats().sent_bytes.fetch_add(3, Relaxed);
+        assert_eq!(h.node.ep_slot.rtc_carrier().unwrap().stats().sent_bytes.load(Relaxed), 3);
+        h.node.set_rtc(None);
+        assert!(h.node.ep_slot.rtc_carrier().is_none(), "flag off after the rebind: no counters");
+        h.shutdown();
+    }
+
+    #[test]
+    fn rtc_redial_retries_while_the_relay_wins_the_race() {
+        use rtc::redial_retry;
+        assert!(redial_retry(Some(PeerPath::Relay), 1));
+        assert!(redial_retry(None, 1));
+        assert!(!redial_retry(Some(PeerPath::WebRtc), 1));
+        // The last try is kept whatever it ended on: the relay stays the fallback.
+        assert!(!redial_retry(Some(PeerPath::Relay), rtc::REDIAL_TRIES));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rtc_offerer_negotiates_opens_and_redials_once() {
+        use crate::webrtc::Role;
+        let mut h = rtc_harness(true, true);
+        let _rt = h.rt.handle().clone().enter();
+        rtc_join(&mut h, &["b_net"], true);
+        let id = h.peer_id;
+        {
+            let started = h.node.rtc.fake.as_ref().unwrap();
+            assert_eq!(started.len(), 1);
+            assert_eq!(started[0].role, Role::Offerer);
+        }
+        // The relay is known: it must not end up in the redial address.
+        let relay: iroh::RelayUrl = "https://relay.test".parse().unwrap();
+        h.node.known.entry(h.peer_id).or_default().addr = Some(EndpointAddr::new(h.peer_id).with_relay_url(relay));
+        h.node.dialing.insert(id);
+        let (nonce, board) = rtc_open_as_offerer(&mut h);
+        assert_eq!(board, "b_net");
+        assert!(h.node.rtc.redial_to.is_none(), "another dial is in flight");
+        h.node.handle(Msg::DialFailed { id, ep_gen: 0 });
+        h.node.rtc_tick();
+        // The answer reached the backend.
+        let started = &mut h.node.rtc.fake.as_mut().unwrap()[0];
+        assert!(matches!(started.inputs.try_recv(), Ok(rtc::Cmd::Input(crate::webrtc::Input::RemoteSdp(_)))));
+        // Plan B: the offerer redials the registered address alone. A relay in the address would race the
+        // channel and, when the relay answers first, pin the new connection to it (e2e: 3 of 4 runs).
+        let addr = h.node.rtc.redial_to.clone().expect("redial");
+        assert_eq!(addr.addrs.len(), 1, "custom address only: {addr:?}");
+        assert!(addr.addrs.iter().any(|a| matches!(a, iroh::TransportAddr::Custom(c) if *c == crate::webrtc::carrier::directional_addr(nonce, Role::Answerer))));
+        // Further ticks and rechecks neither re-offer nor redial again.
+        h.node.rtc.redial_to = None;
+        for _ in 0..3 {
+            h.node.rtc_tick();
+        }
+        assert_eq!(h.node.rtc.fake.as_ref().unwrap().len(), 1);
+        assert!(h.node.rtc.redial_to.is_none());
+        assert!(h.node.rtc.attempts_used(&id));
+        h.shutdown();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rtc_redial_replaces_the_base_peers_rejoin_and_no_second_attempt_starts() {
+        let mut h = rtc_harness(true, true);
+        let _rt = h.rt.handle().clone().enter();
+        let id = h.peer_id;
+        h.node.ep_slot.policies.lock().unwrap().set("b_open", BoardRelay::N0);
+        h.node.handle(Msg::Cmd(Command::Join { board: "b_open".into(), version: vec![1], peers: vec![] }));
+        rtc_join(&mut h, &["b_net"], true);
+        h.node.handle(Msg::Frame { id, sid: h.peer_sid, ctrl: Ctrl::Join { board: "b_open".into(), version: vec![1] } });
+        assert!(h.node.confirmed(&id, "b_open"));
+        let (nonce, _) = rtc_open_as_offerer(&mut h);
+        let old_sid = h.peer_sid;
+        let (new_sid, _keep) = rtc_swap_base(&mut h);
+        assert_ne!(new_sid, old_sid);
+        // The new base replaced the old one; its handshake starts over, the channel carries on.
+        assert_eq!(h.node.peers[&id].sid, new_sid);
+        assert!(h.node.peers[&id].boards.is_empty(), "peers re-Join on the new base");
+        assert_eq!(h.node.rtc.phase(&id), Some(upgrade::Phase::Open));
+        assert!(h.node.rtc.has_handle(&id));
+        h.node.handle(Msg::Closed { id, sid: old_sid });
+        assert!(h.node.peers.contains_key(&id), "the old base's close is stale");
+        h.node.rtc_tick();
+        assert_eq!(h.node.rtc.phase(&id), Some(upgrade::Phase::Open), "unconfirmed boards do not end the channel while the peers re-Join");
+        // The open board confirms first, so only the later allow-listed Join qualifies for RTC.
+        let user = UserInfo { user_id: "p".into(), name: "Peer".into(), color: [4, 5, 6] };
+        let tags = vec![board_tag("b_open"), board_tag("b_net"), mesh::cap_rtc_web()];
+        h.node.handle(Msg::Frame { id, sid: new_sid, ctrl: Ctrl::Hello { user, tags } });
+        h.node.handle(Msg::Frame { id, sid: new_sid, ctrl: Ctrl::Join { board: "b_open".into(), version: vec![1] } });
+        assert!(h.node.confirmed(&id, "b_open"));
+        assert!(!h.node.confirmed(&id, "b_net"));
+        assert_eq!(h.node.rtc.phase(&id), Some(upgrade::Phase::Open), "still waiting for the eligible board");
+        assert!(h.node.rtc.has_handle(&id));
+        h.node.handle(Msg::Frame { id, sid: new_sid, ctrl: Ctrl::Join { board: "b_net".into(), version: vec![1] } });
+        assert!(h.node.confirmed(&id, "b_net"));
+        for _ in 0..3 {
+            h.node.rtc_tick();
+        }
+        assert_eq!(h.node.rtc.phase(&id), Some(upgrade::Phase::Open));
+        assert_eq!(h.node.rtc.fake.as_ref().unwrap().len(), 1, "one attempt per remote: no loop");
+        assert_eq!(h.node.rtc.fake.as_ref().unwrap()[0].nonce, nonce);
+        // The channel dies: the attempt ends and no new one starts for this remote.
+        rtc_event(&mut h, nonce, crate::webrtc::EventKind::Failed(crate::webrtc::Failure::ChannelClosed));
+        h.node.rtc_tick();
+        assert_eq!(h.node.rtc.phase(&id), Some(upgrade::Phase::Closed));
+        assert_eq!(h.node.rtc.fake.as_ref().unwrap().len(), 1);
+        h.shutdown();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rtc_redial_keeps_the_channel_while_dialing_past_the_base_wait() {
+        let mut h = rtc_harness(true, true);
+        let _rt = h.rt.handle().clone().enter();
+        rtc_join(&mut h, &["b_net"], true);
+        let id = h.peer_id;
+        rtc_open_as_offerer(&mut h);
+        h.node.dialing.insert(id);
+        h.node.handle(Msg::Closed { id, sid: h.peer_sid });
+        assert!(!h.node.peers.contains_key(&id));
+
+        let after_deadline = Instant::now() + Duration::from_secs(11);
+        h.node.rtc_tick_at(after_deadline);
+        assert_eq!(h.node.rtc.phase(&id), Some(upgrade::Phase::Open));
+        assert!(h.node.rtc_open_addr(&id).is_some());
+
+        h.node.handle(Msg::DialFailed { id, ep_gen: 0 });
+        h.node.rtc_tick_at(after_deadline);
+        assert_eq!(h.node.rtc.phase(&id), None);
+        assert!(h.node.rtc_open_addr(&id).is_none());
+        h.shutdown();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rtc_answerer_channel_survives_the_redialed_base() {
+        use crate::webrtc::{EventKind, Role};
+        let mut h = rtc_harness(false, true);
+        let _rt = h.rt.handle().clone().enter();
+        rtc_join(&mut h, &["b_net"], true);
+        let (id, sid) = (h.peer_id, h.peer_sid);
+        assert!(h.node.rtc.fake.as_ref().unwrap().is_empty(), "the larger id never offers");
+        let nonce = [9u8; 16];
+        h.node.handle(Msg::Frame { id, sid, ctrl: rtc_env("b_net", nonce, wire::RtcMsg::Offer { sdp: RTC_SDP.into() }) });
+        {
+            let started = &mut h.node.rtc.fake.as_mut().unwrap()[0];
+            assert_eq!((started.role, started.nonce), (Role::Answerer, nonce));
+            assert!(matches!(started.inputs.try_recv(), Ok(rtc::Cmd::Input(crate::webrtc::Input::RemoteSdp(_)))));
+        }
+        rtc_event(&mut h, nonce, EventKind::RemoteInstalled);
+        rtc_event(&mut h, nonce, EventKind::LocalSdp(RTC_SDP.into()));
+        assert!(rtc_sent(&mut h).iter().any(|e| matches!(e.msg, wire::RtcMsg::Answer { .. })));
+        rtc_event(&mut h, nonce, EventKind::Opened { addr: crate::webrtc::carrier::directional_addr(nonce, Role::Offerer), max_message: 1200 });
+        assert_eq!(h.node.rtc.phase(&id), Some(upgrade::Phase::Open));
+        // The smaller id redials: its connection replaces ours and the channel stays.
+        let (new_sid, _keep) = rtc_swap_base(&mut h);
+        assert_eq!(h.node.peers[&id].sid, new_sid);
+        assert_eq!(h.node.rtc.phase(&id), Some(upgrade::Phase::Open));
+        // A second offer from the same remote is never answered (one attempt per remote).
+        rtc_event(&mut h, nonce, EventKind::Closed);
+        h.node.handle(Msg::Frame { id, sid: new_sid, ctrl: rtc_env("b_net", [10; 16], wire::RtcMsg::Offer { sdp: RTC_SDP.into() }) });
+        assert_eq!(h.node.rtc.fake.as_ref().unwrap().len(), 1);
+        h.shutdown();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rtc_interrupted_fetch_may_retry_at_once_on_the_new_base() {
+        let mut h = rtc_harness(true, true);
+        let _rt = h.rt.handle().clone().enter();
+        rtc_join(&mut h, &["b_net"], true);
+        let id = h.peer_id;
+        rtc_open_as_offerer(&mut h);
+        // The redial cut a transfer: the fetch failed and the source is on its retry backoff.
+        let hash = self::h('c');
+        h.node.failed.insert((BlobFrom::Peer(id), hash.clone()), Instant::now() + RETRY_AFTER);
+        h.node.failed.insert((BlobFrom::Keeper, hash.clone()), Instant::now() + RETRY_AFTER);
+        let (_sid, _keep) = rtc_swap_base(&mut h);
+        assert!(!h.node.failed.contains_key(&(BlobFrom::Peer(id), hash.clone())), "the new base is a source again");
+        assert!(h.node.failed.contains_key(&(BlobFrom::Keeper, hash)), "other sources keep their backoff");
+        h.shutdown();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rtc_revocation_and_leave_close_the_channel() {
+        for revoke in [true, false] {
+            let mut h = rtc_harness(true, true);
+            let _rt = h.rt.handle().clone().enter();
+            rtc_join(&mut h, &["b_net"], true);
+            let id = h.peer_id;
+            let (nonce, board) = rtc_open_as_offerer(&mut h);
+            h.drain_ctrl();
+            if revoke {
+                h.node.handle(Msg::Cmd(Command::Allowed("b_net".into(), Some(vec![]))));
+            } else {
+                h.node.handle(Msg::Cmd(Command::Leave("b_net".into())));
+            }
+            assert_eq!(h.node.rtc.phase(&id), Some(upgrade::Phase::Closed), "revoke={revoke}");
+            assert!(!h.node.rtc.has_handle(&id));
+            let sent = rtc_sent(&mut h);
+            assert!(sent.iter().any(|e| e.board == board && e.nonce == nonce && matches!(&e.msg, wire::RtcMsg::Abort { reason } if reason == wire::RTC_ABORT_NOT_ELIGIBLE)));
+            h.shutdown();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rtc_mixed_boards_keep_the_channel_while_one_eligible_board_remains() {
+        let mut h = rtc_harness(true, true);
+        let _rt = h.rt.handle().clone().enter();
+        rtc_join(&mut h, &["b_one", "b_two"], true);
+        let id = h.peer_id;
+        rtc_open_as_offerer(&mut h);
+        h.node.handle(Msg::Cmd(Command::Allowed("b_one".into(), Some(vec![]))));
+        assert_eq!(h.node.rtc.phase(&id), Some(upgrade::Phase::Open), "b_two still qualifies");
+        h.node.handle(Msg::Cmd(Command::Leave("b_two".into())));
+        assert_eq!(h.node.rtc.phase(&id), Some(upgrade::Phase::Closed));
+        h.shutdown();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rtc_stale_callbacks_cannot_touch_the_live_peer() {
+        use crate::webrtc::{EventKind, Failure};
+        let mut h = rtc_harness(true, true);
+        let _rt = h.rt.handle().clone().enter();
+        rtc_join(&mut h, &["b_net"], true);
+        let id = h.peer_id;
+        let (nonce, _) = rtc_open_as_offerer(&mut h);
+        // Another nonce (an earlier attempt) and an unknown peer change nothing.
+        rtc_event(&mut h, [0xee; 16], EventKind::Failed(Failure::Connection));
+        rtc_event(&mut h, [0xee; 16], EventKind::Closed);
+        h.node.handle(Msg::Rtc { id: iroh::SecretKey::generate().public(), event: crate::webrtc::Event { nonce, kind: EventKind::Closed } });
+        assert_eq!(h.node.rtc.phase(&id), Some(upgrade::Phase::Open));
+        assert!(h.node.rtc.has_handle(&id));
+        // The current one ends it; a late callback of the same nonce afterwards is ignored.
+        rtc_event(&mut h, nonce, EventKind::Failed(Failure::Connection));
+        assert_eq!(h.node.rtc.phase(&id), Some(upgrade::Phase::Closed));
+        rtc_event(&mut h, nonce, EventKind::Opened { addr: crate::webrtc::carrier::directional_addr(nonce, crate::webrtc::Role::Answerer), max_message: 1200 });
+        assert_eq!(h.node.rtc.phase(&id), Some(upgrade::Phase::Closed));
+        assert!(h.node.rtc_open_addr(&id).is_none());
         h.shutdown();
     }
 }

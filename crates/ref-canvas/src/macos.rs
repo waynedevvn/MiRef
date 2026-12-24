@@ -10,6 +10,7 @@ pub use crate::types::{
 };
 
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use objc2::rc::Retained;
@@ -42,6 +43,8 @@ pub struct Renderer {
     mailbox: Arc<Mailbox>,
     shared: Arc<Mutex<Shared>>,
     thread: Option<JoinHandle<()>>,
+    /// The system's id of the display the window is on; 0 until known.
+    display: Arc<AtomicU32>,
 }
 // CALayer is thread safe for rendering and retained until the surface is dropped.
 // This wrapper never touches AppKit. All view hierarchy changes stay in the host.
@@ -75,6 +78,8 @@ impl Renderer {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let worker_mailbox = mailbox.clone();
         let worker_shared = shared.clone();
+        let display = Arc::new(AtomicU32::new(0));
+        let worker_display = display.clone();
         let layer = MetalLayer(layer);
         let thread = std::thread::Builder::new().name("ref-canvas-render".into()).spawn(move || {
             objc2::rc::autoreleasepool(|_| {
@@ -91,8 +96,9 @@ impl Renderer {
                 let mut active = false;
                 let mut retry = false;
                 loop {
+                    gpu.follow_display(active && !is_suspended, worker_display.load(Ordering::Relaxed));
                     let timeout = if is_suspended { None }
-                        else if active { Some(Duration::from_millis(if gpu.animating() { 8 } else { 16 })) }
+                        else if active { Some(gpu.nap()) }
                         else if !released { Some(Duration::from_secs(1).saturating_sub(last_draw.elapsed())) } else { None };
                     let incoming = worker_mailbox.receive(timeout);
                     if matches!(incoming, Receive::Closed) { break; }
@@ -229,7 +235,7 @@ impl Renderer {
             });
         }).map_err(|e| e.to_string())?;
         match ready_rx.recv().map_err(|e| e.to_string())? {
-            Ok(()) => Ok(Self { renderer_id, mailbox, shared, thread: Some(thread) }),
+            Ok(()) => Ok(Self { renderer_id, mailbox, shared, thread: Some(thread), display }),
             Err(error) => { let _ = thread.join(); Err(error) }
         }
     }
@@ -307,6 +313,8 @@ impl Renderer {
         self.shared.lock().unwrap().exports.push(Export { frame, board, reply: Box::new(reply) });
         self.mailbox.wake();
     }
+    /// The display the window is on now: animations keep its beat.
+    pub fn display(&self, id: u32) { self.display.store(id, Ordering::Relaxed); }
     pub fn bounds(&self, bounds: Bounds) { self.shared.lock().unwrap().bounds = bounds; self.mailbox.wake(); }
     pub fn board(&self, mut board: Board) {
         let mut shared = self.shared.lock().unwrap();

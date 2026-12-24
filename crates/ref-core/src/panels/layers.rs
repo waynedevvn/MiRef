@@ -686,6 +686,18 @@ fn layer_row(core: &Core, item: &BoardNode, indented: bool, has_children: bool, 
             },
         ));
     }
+    if let Some(status) = crate::linked_images::display::hierarchy_status(core, item) {
+        let tone = match crate::linked_images::storage_of(core, item) {
+            crate::linked_images::ItemStorage::Linked(
+                crate::linked_images::LinkStatus::Missing | crate::linked_images::LinkStatus::Changed,
+            ) => Tone::Error,
+            _ => Tone::Muted,
+        };
+        children.push(Node::leaf(
+            format!("layers:status:image:{}", item.id),
+            Widget::Text { text: status, tone },
+        ));
+    }
     if item.parent_id.is_some()
         || item.url.is_some()
         || item.start_binding.is_some()
@@ -1865,6 +1877,14 @@ mod tests {
         );
         assert!(tree.find("layers:status:linked:note").is_some());
         assert!(tree.find("layers:status:comment:img").is_some());
+        assert!(matches!(
+            &tree.find("layers:lock:note").unwrap().widget,
+            Widget::IconButton { icon, selected: true, .. } if icon == "lock.svg"
+        ));
+        assert!(matches!(
+            &tree.find("layers:lock:img").unwrap().widget,
+            Widget::IconButton { icon, selected: false, .. } if icon == "unlock.svg"
+        ));
         let Widget::IconButton { tooltip, .. } = &tree.find("layers:info:img").unwrap().widget else {
             panic!("expected info icon");
         };
@@ -1890,5 +1910,56 @@ mod tests {
         let before_x = core.board().unwrap().get("note").unwrap().x;
         core.dispatch(Event::Ui(Panel::Layers, "layers:nudge:25:0".into(), Value::Click), &Default::default());
         assert_eq!(core.board().unwrap().get("note").unwrap().x, before_x + 25.0);
+    }
+
+    #[test]
+    fn linked_image_status_uses_error_tone_for_missing_and_stays_separate_from_url_link() {
+        let (mut core, _, _) = crate::library::tests::setup();
+        core.caps.media_bytes = true;
+        core.caps.folder_picker = true;
+        crate::library::tests::successful(crate::library::create(&mut core, "LayersLink", ""));
+        core.settings.set(crate::linked_images::SETTING_KEY, crate::settings::Value::Text("link".into())).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("miref-layers-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([5, 60, 120, 255]));
+        let mut cur = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+        let src_path = dir.join("ref.png");
+        std::fs::write(&src_path, cur.into_inner()).unwrap();
+
+        let job = crate::linked_images::import::start_import(
+            &mut core,
+            vec![crate::linked_images::ImportInput { index: 0, path: src_path.clone(), name: "ref.png".into() }],
+            None,
+        ).unwrap().into_iter().find_map(|e| match e { Effect::ImportLinkedImages(j) => Some(j), _ => None }).unwrap();
+        let done = crate::linked_images::import::prepare_links_job(&job, || false, || ()).unwrap();
+        crate::library::tests::successful(crate::linked_images::on_event_imported(&mut core, done));
+
+        let id = core.selection()[0].clone();
+        let mut node = core.board().unwrap().get(&id).unwrap().clone();
+        node.url = Some("https://example.com".into());
+        crate::library::tests::successful(core.commit_board(Command::Put { items: vec![node] }));
+
+        core.dialog = Some(Panel::Layers);
+        let tree = core.panel(Panel::Layers).unwrap();
+        assert!(tree.find(&format!("layers:status:linked:{id}")).is_some(), "URL link stays separate");
+        assert!(matches!(
+            &tree.find(&format!("layers:status:image:{id}")).unwrap().widget,
+            Widget::Text { text, tone: Tone::Muted } if text == "On disk"
+        ));
+
+        std::fs::remove_file(&src_path).unwrap();
+        let check = crate::linked_images::check_effects(&mut core).into_iter().find_map(|e| match e {
+            Effect::CheckLinkedImages(j) => Some(j),
+            _ => None,
+        }).unwrap();
+        crate::linked_images::on_event_checked(&mut core, crate::linked_images::run_check(&check));
+        let tree = core.panel(Panel::Layers).unwrap();
+        assert!(matches!(
+            &tree.find(&format!("layers:status:image:{id}")).unwrap().widget,
+            Widget::Text { text, tone: Tone::Error } if text == "File missing"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

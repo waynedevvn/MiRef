@@ -22,7 +22,7 @@ pub struct User {
 }
 
 /// What the shell's sign-in flow reports.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum In {
     /// Current account after start-up, sign-in or sign-out.
     Status {
@@ -38,10 +38,90 @@ pub enum In {
         /// The raw JWT.
         token: String,
     },
+    /// No token without opening the browser (answer to `Out::TokenQuiet`).
+    NoToken,
     /// Google's signing keys (the JSON body of `https://www.googleapis.com/oauth2/v3/certs`).
     Certs(Vec<u8>),
     /// Sign-in or a token request failed; shown to the user.
     Failed(String),
+    /// Answer to `Out::AccountKey`: the account key this device stores for `sub`.
+    AccountKey {
+        /// Google account id the entry belongs to.
+        sub: String,
+        /// The key, `None` when this device has none.
+        key: Option<[u8; 32]>,
+        /// Generation of the key.
+        key_gen: u32,
+        /// The store failed.
+        problem: Option<StoreProblem>,
+    },
+}
+
+impl std::fmt::Debug for In {
+    /// Never prints a token or a key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            In::Status { user, .. } => write!(f, "Status(signed in: {})", user.is_some()),
+            In::Token { .. } => f.write_str("Token(..)"),
+            In::NoToken => f.write_str("NoToken"),
+            In::Certs(bytes) => write!(f, "Certs({} bytes)", bytes.len()),
+            In::Failed(error) => f.debug_tuple("Failed").field(error).finish(),
+            In::AccountKey { key, key_gen, problem, .. } => {
+                write!(f, "AccountKey(found: {}, gen {key_gen}, {problem:?})", key.is_some())
+            }
+        }
+    }
+}
+
+/// Why the account key could not be read or stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreProblem {
+    /// This build has no key store (web).
+    Unsupported,
+    /// Anything else, without secrets.
+    Other(String),
+}
+
+/// What to do with the stored account key of the signed-in account.
+#[derive(Clone, PartialEq, Eq)]
+pub enum KeyOp {
+    /// Read it.
+    Load,
+    /// Answer with the stored key; make and store 32 random bytes only when there is none. The store does this as one
+    /// step: two tabs that ask at once must get the same key.
+    Create,
+    /// Store this key.
+    Store {
+        /// The key.
+        key: [u8; 32],
+        /// Its generation.
+        key_gen: u32,
+    },
+}
+
+impl std::fmt::Debug for KeyOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            KeyOp::Load => "Load",
+            KeyOp::Create => "Create",
+            KeyOp::Store { .. } => "Store(..)",
+        })
+    }
+}
+
+/// The account key (AK) of the signed-in account.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccountKey {
+    /// 32 random bytes.
+    pub key: [u8; 32],
+    /// Generation, 1 in this version.
+    pub key_gen: u32,
+}
+
+impl std::fmt::Debug for AccountKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AccountKey(gen {})", self.key_gen)
+    }
 }
 
 /// What the core asks the shell's sign-in flow to do.
@@ -58,10 +138,21 @@ pub enum Out {
         /// Nonce Google signs into the token.
         nonce: String,
     },
+    /// The same, only when the shell still has one: never opens the browser (`In::Token` or `In::NoToken`). For
+    /// everything the user did not click.
+    TokenQuiet {
+        /// Nonce Google signs into the token.
+        nonce: String,
+    },
     /// Download Google's signing keys (`In::Certs`).
     FetchCerts,
     /// Cancel an in-progress browser sign-in flow and invalidate any pending state.
     CancelSignIn,
+    /// Read, create or store this account's key on this device (`In::AccountKey`).
+    AccountKey {
+        /// What to do.
+        op: KeyOp,
+    },
 }
 
 /// Action to resume when the user explicitly clicks Retry after a sign-in failure.
@@ -69,6 +160,8 @@ pub enum Out {
 pub(crate) enum RetryAction {
     Host(String),
     Link(String),
+    /// Joins in the background that wait for a sign-in.
+    Joins,
     SignIn,
 }
 
@@ -90,6 +183,8 @@ pub struct State {
     pub(crate) error_dismissed: bool,
     /// Pending user action to re-run when the user clicks Retry.
     pub(crate) retry: Option<RetryAction>,
+    /// The account key; `Some` only while `akey` is `Ready` for the signed-in account.
+    pub(crate) account_key: Option<AccountKey>,
 }
 
 fn same_account(a: &Option<User>, b: &Option<User>) -> bool {
@@ -112,6 +207,7 @@ pub fn client_id(core: &Core) -> &str {
 
 /// Start Google sign-in, optionally resuming board hosting once verified.
 pub fn sign_in(core: &mut Core, resume_host: Option<String>) -> Vec<Effect> {
+    cut!();
     if core.auth.busy {
         return vec![];
     }
@@ -132,7 +228,8 @@ pub fn sign_in(core: &mut Core, resume_host: Option<String>) -> Vec<Effect> {
     core.auth.error_dismissed = false;
     core.auth.retry = None;
     let node = core.device.node_id();
-    let out = if core.access.resume_host.is_some() && !node.is_empty() {
+    core.access.token_asked = core.access.resume_host.is_some() && !node.is_empty();
+    let out = if core.access.token_asked {
         Out::Token { nonce: crate::access::identity_nonce(&node) }
     } else {
         Out::SignIn
@@ -152,7 +249,10 @@ pub fn sign_in(core: &mut Core, resume_host: Option<String>) -> Vec<Effect> {
 fn clear_signed_out_session(core: &mut Core) -> (Vec<Effect>, bool) {
     let was_waiting = core.waiting_for_access();
     let active_boards: Vec<String> = core.sync.sessions.keys().cloned().collect();
-    core.auth.user = None;
+    // A tab that never had an account (just opened) has nothing of one to forget.
+    if core.auth.user.take().is_some() {
+        crate::access::forget_all_waiting(core);
+    }
     core.auth.busy = false;
     core.auth.error.clear();
     core.auth.error_dismissed = false;
@@ -160,6 +260,9 @@ fn clear_signed_out_session(core: &mut Core) -> (Vec<Effect>, bool) {
     core.avatars.clear();
     core.avatar_requested.clear();
     core.access.token = None;
+    core.access.token_asked = false;
+    core.access.token_refused = false;
+    core.access.sign_in.clear();
     core.access.pending_token = None;
     core.access.certs_in_flight = false;
     core.access.resume_host = None;
@@ -182,6 +285,7 @@ fn clear_signed_out_session(core: &mut Core) -> (Vec<Effect>, bool) {
         }
         effects.push(Effect::Net(crate::net::Out::Leave { board }));
     }
+    effects.extend(crate::akey::on_account(core));
     if was_waiting {
         if let Some(board) = core.board_id.clone() {
             crate::library::release_writer(core, &board);
@@ -199,6 +303,7 @@ fn clear_signed_out_session(core: &mut Core) -> (Vec<Effect>, bool) {
 
 /// Cancel an in-progress Google sign-in so the user can retry (e.g. after dismissing a popup).
 pub fn cancel_sign_in(core: &mut Core) -> Vec<Effect> {
+    cut!();
     if !core.auth.busy {
         return vec![];
     }
@@ -206,13 +311,17 @@ pub fn cancel_sign_in(core: &mut Core) -> Vec<Effect> {
     core.auth.error.clear();
     core.auth.error_dismissed = false;
     core.auth.retry = None;
+    core.access.token_asked = false;
     core.access.pending_token = None;
     core.access.certs_in_flight = false;
-    vec![Effect::Auth(Out::CancelSignIn), Effect::View]
+    let mut effects = crate::akey::on_token_failed(core);
+    effects.extend([Effect::Auth(Out::CancelSignIn), Effect::View]);
+    effects
 }
 
 /// Sign out of the current Google account, clearing local tokens, active sessions, and pending share flows.
 pub fn sign_out(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let mut effects = clear_signed_out_session(core).0;
     crate::access::clear_local_hd(core, true);
     crate::panels::toasts::push_notice(
@@ -227,6 +336,7 @@ pub fn sign_out(core: &mut Core) -> Vec<Effect> {
 
 /// Explicitly retry the sign-in or LAN sharing step that previously failed.
 pub fn retry(core: &mut Core) -> Vec<Effect> {
+    cut!();
     if core.auth.busy {
         return vec![];
     }
@@ -238,6 +348,7 @@ pub fn retry(core: &mut Core) -> Vec<Effect> {
             crate::sync::host(core, &board)
         }
         Some(RetryAction::Link(link)) => crate::sync::open_link(core, &link),
+        Some(RetryAction::Joins) => crate::access::require_token(core),
         Some(RetryAction::SignIn) | None => {
             if let Some(board) = core.board_id.clone()
                 && core.sync.auto_host_failed.remove(&board)
@@ -257,8 +368,21 @@ pub fn retry(core: &mut Core) -> Vec<Effect> {
 
 /// Apply what the sign-in flow reported.
 pub fn on_auth(core: &mut Core, incoming: In) -> Vec<Effect> {
+    cut!();
+    let mut key_fx = Vec::new();
     let result = match incoming {
+        In::AccountKey { sub, key, key_gen, problem } => {
+            return crate::akey::on_key(core, &sub, key, key_gen, problem);
+        }
         In::Status { user, client_id } => {
+            // Someone else, or nobody, is signed in now: nothing the last account started may go on.
+            let mut left = Vec::new();
+            // Only the end of a sign-in started here goes on with what waits for it; the status every new tab asks
+            // for must not open Google's page.
+            let signing_in = core.auth.busy;
+            if core.auth.user.is_some() && !same_account(&core.auth.user, &user) {
+                left = clear_signed_out_session(core).0;
+            }
             if !same_account(&core.auth.user, &user) || core.access.client_id != client_id {
                 core.access.token = None;
                 core.access.pending_token = None;
@@ -266,20 +390,29 @@ pub fn on_auth(core: &mut Core, incoming: In) -> Vec<Effect> {
             core.auth.configured = Some(!client_id.is_empty());
             core.auth.user = user;
             core.access.client_id = client_id;
-            core.auth.busy = false;
+            // A token is on its way (a board link opened in a new tab): its answer continues the join.
+            let asked = core.access.token_asked && core.auth.busy;
+            core.auth.busy = asked;
             core.auth.error.clear();
             core.auth.error_dismissed = false;
+            if signing_in { core.access.token_refused = false; }
+            let mut key_fx = left;
+            key_fx.extend(crate::akey::on_account(core));
             if core.auth.user.is_none() {
                 core.avatars.clear();
                 core.avatar_requested.clear();
-                core.access.resume_host = None;
-                core.access.resume_link = None;
+                if !asked {
+                    core.access.resume_host = None;
+                    core.access.resume_link = None;
+                }
                 core.auth.retry = None;
                 crate::access::clear_local_hd(core, true);
-                return vec![Effect::View];
+                let mut effects = key_fx;
+                effects.push(Effect::View);
+                return effects;
             }
             crate::access::load_local_hd(core);
-            let mut extra = Vec::new();
+            let mut extra = key_fx;
             if let Some(u) = &core.auth.user {
                 let pic = u.picture.clone();
                 core.queue_avatar_fetch(&pic, &mut extra);
@@ -292,15 +425,26 @@ pub fn on_auth(core: &mut Core, incoming: In) -> Vec<Effect> {
                 effects.extend(extra);
                 return effects;
             }
-            if core.access.resume_host.is_some() || core.access.resume_link.is_some() {
+            if !asked && (core.access.resume_host.is_some() || core.access.resume_link.is_some()
+                || (signing_in && crate::access::joins_wait_for_sign_in(core)))
+            {
                 let mut effects = crate::access::require_token(core);
                 effects.extend(extra);
                 return effects;
+            }
+            // Signed in elsewhere: a token the shell still holds continues the joins here, without any page.
+            if !asked && !core.access.token_refused && core.access.token.is_none()
+                && crate::access::joins_wait_for_sign_in(core)
+            {
+                let nonce = crate::access::identity_nonce(&core.device.node_id());
+                extra.push(Effect::Auth(Out::TokenQuiet { nonce }));
             }
             extra.push(Effect::View);
             Ok(extra)
         }
         In::Token { nonce, token } => {
+            core.access.token_asked = false;
+            core.access.token_refused = false;
             if nonce != crate::access::identity_nonce(&core.device.node_id()) {
                 Err(anyhow::anyhow!("{}", tr("Token belongs to another device")))
             } else {
@@ -310,14 +454,18 @@ pub fn on_auth(core: &mut Core, incoming: In) -> Vec<Effect> {
         }
         In::Certs(bytes) => crate::access::receive_certs(core, &bytes).and_then(|mut effects| {
             if core.access.pending_token.is_some() { effects.extend(finish_token(core)?); }
+            effects.extend(crate::akey::on_certs(core));
             Ok(effects)
         }),
+        In::NoToken => return crate::akey::on_token_failed(core),
         In::Failed(error) => {
+            core.access.token_asked = false;
             if core.access.certs_in_flight || core.access.pending_token.is_some() {
                 core.access.certs_in_flight = false;
                 core.access.certs_fetch_failed = true;
             }
             core.access.pending_token = None;
+            key_fx = crate::akey::on_token_failed(core);
             Err(anyhow::anyhow!(error))
         }
     };
@@ -332,6 +480,8 @@ pub fn on_auth(core: &mut Core, incoming: In) -> Vec<Effect> {
                 core.auth.retry = Some(RetryAction::Host(board));
             } else if let Some(link) = core.access.resume_link.take() {
                 core.auth.retry = Some(RetryAction::Link(link));
+            } else if crate::access::joins_wait_for_sign_in(core) {
+                core.auth.retry = Some(RetryAction::Joins);
             } else if let Some(board) = core.board_id.clone()
                 && !core.sync.sessions.contains_key(&board)
                 && crate::sync::config(core, &board).lan
@@ -341,7 +491,8 @@ pub fn on_auth(core: &mut Core, incoming: In) -> Vec<Effect> {
             } else {
                 core.auth.retry = Some(RetryAction::SignIn);
             }
-            vec![Effect::Error(core.auth.error.clone()), Effect::View]
+            key_fx.extend([Effect::Error(core.auth.error.clone()), Effect::View]);
+            key_fx
         }
     }
 }
@@ -357,6 +508,7 @@ pub fn on_auth(core: &mut Core, incoming: In) -> Vec<Effect> {
 /// Returns no effects when the session already shows that account and client id, so one mutation is
 /// applied once.
 pub fn apply_shared(core: &mut Core, user: Option<User>, client_id: &str) -> Vec<Effect> {
+    cut!();
     let configured = Some(!client_id.is_empty());
     if core.auth.user == user && core.access.client_id == client_id && core.auth.configured == configured {
         return vec![];
@@ -373,6 +525,7 @@ pub fn apply_shared(core: &mut Core, user: Option<User>, client_id: &str) -> Vec
         } else {
             crate::access::load_local_hd(core);
         }
+        effects.extend(crate::akey::on_account(core));
         effects.push(Effect::View);
         return effects;
     }
@@ -414,6 +567,10 @@ fn finish_token(core: &mut Core) -> anyhow::Result<Vec<Effect>> {
             core.auth.retry = None;
             let mut effects = vec![Effect::View];
             core.queue_avatar_fetch(&pic, &mut effects);
+            // Signing in from Share brings a token and no `Status`.
+            effects.extend(crate::akey::on_account(core));
+            effects.extend(crate::akey::on_token(core));
+            effects.extend(crate::access::continue_joins(core));
             if let Some(link) = core.access.resume_link.take() {
                 core.access.resume_host = None;
                 effects.extend(crate::sync::open_link(core, &link));
@@ -446,6 +603,8 @@ mod tests {
     #[test]
     fn applying_a_shared_account_updates_a_sibling_once_without_a_second_flow() {
         let (mut core, _store, _now) = crate::library::tests::setup();
+        // A sibling tab: the lead runs the account key.
+        crate::hub::on_in(&mut core, crate::hub::In::Role { lead: false, others: false, open: vec![] });
         let user = User { sub: "1".into(), email: "a@b.c".into(), name: "A".into(), picture: String::new() };
 
         let effects = apply_shared(&mut core, Some(user.clone()), "client");
@@ -506,6 +665,8 @@ mod tests {
         use std::collections::BTreeMap;
 
         let (mut core, _store, _now) = crate::library::tests::setup();
+        // A sibling tab: the lead runs the account key.
+        crate::hub::on_in(&mut core, crate::hub::In::Role { lead: false, others: false, open: vec![] });
         let user = User { sub: "1".into(), email: "a@b.c".into(), name: "A".into(), picture: String::new() };
         assert_eq!(apply_shared(&mut core, Some(user.clone()), "client"), vec![Effect::View]);
 
@@ -517,7 +678,7 @@ mod tests {
         core.access.resume_host = Some("board-a".into());
         core.access.resume_link = Some("miref://join/secret".into());
         core.access.share_board = Some("board-a".into());
-        core.access.request_roles.insert("board-a".into(), crate::access::Role::Editor);
+        core.access.request_roles.insert("board-a/node".into(), crate::access::Role::Editor);
         core.access.requests.insert(
             "board-a".into(),
             BTreeMap::from([(

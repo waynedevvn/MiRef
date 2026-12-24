@@ -1059,10 +1059,7 @@ pub fn hide_for_overlay(window: &Window) -> bool {
     }
 }
 
-pub fn restore_from_overlay(window: &Window, was_hidden: bool) {
-    if !was_hidden {
-        return;
-    }
+pub fn restore_from_overlay(window: &Window, activate: bool) {
     use x11rb::connection::Connection as _;
     use x11rb::protocol::xproto::ConnectionExt as _;
     if let Some(xid) = x11_window_id(window)
@@ -1072,7 +1069,9 @@ pub fn restore_from_overlay(window: &Window, was_hidden: bool) {
         let _ = conn.flush();
         // Round-trip sync so the X server processes MapWindow before EWMH _NET_WM_STATE messages.
         let _ = conn.get_input_focus().ok().and_then(|c| c.reply().ok());
-        let _ = x11_activate_window(xid);
+        if activate {
+            let _ = x11_activate_window(xid);
+        }
     }
 }
 
@@ -1081,6 +1080,26 @@ pub fn hide_for_capture(_window: &Window) -> bool {
 }
 
 pub fn restore_after_capture(_window: &Window, _was_hidden: bool) {}
+
+/// Use the desktop portal's interactive colour picker on Wayland and X11.
+pub fn pick_screen_color() -> async_channel::Receiver<Result<Option<[u8; 4]>, ()>> {
+    let (tx, rx) = async_channel::bounded(1);
+    let _ = std::thread::Builder::new().name("miref-color-picker".into()).spawn(move || {
+        let result = async_io::block_on(async {
+            ashpd::desktop::Color::pick().send().await?.response()
+        });
+        let result = match result {
+            Ok(color) => {
+                let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                Ok(Some([channel(color.red()), channel(color.green()), channel(color.blue()), 255]))
+            }
+            Err(ashpd::Error::Response(ResponseError::Cancelled)) => Ok(None),
+            Err(_) => Err(()),
+        };
+        let _ = tx.try_send(result);
+    });
+    rx
+}
 
 pub fn capture_screen_region() -> std::result::Result<Option<Vec<u8>>, String> {
     let response = async_io::block_on(async {

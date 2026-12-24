@@ -51,6 +51,24 @@ pub struct Renderer {
     thread: Option<JoinHandle<()>>,
 }
 
+/// Windows wakes sleeping threads every 15.6 ms unless a program asks for more. Asked for only while a GIF plays.
+struct FineTimer(bool);
+
+impl FineTimer {
+    fn set(&mut self, on: bool) {
+        if self.0 == on { return; }
+        self.0 = on;
+        // SAFETY: plain calls without pointers; every begin is paired with one end, on drop at the latest.
+        unsafe {
+            if on { windows::Win32::Media::timeBeginPeriod(1); } else { windows::Win32::Media::timeEndPeriod(1); }
+        }
+    }
+}
+
+impl Drop for FineTimer {
+    fn drop(&mut self) { self.set(false); }
+}
+
 impl Renderer {
     pub fn start(
         surface: Surface,
@@ -103,10 +121,13 @@ impl Renderer {
             let mut released = false;
             let mut active = false;
             let mut retry = false;
+            let mut fine_timer = FineTimer(false);
             loop {
+                gpu.follow_display(active && !is_suspended, 0);
                 let timeout = if is_suspended { None }
-                    else if active { Some(Duration::from_millis(if gpu.animating() { 8 } else { 16 })) }
+                    else if active { Some(gpu.nap()) }
                     else if !released { Some(Duration::from_secs(1).saturating_sub(last_draw.elapsed())) } else { None };
+                fine_timer.set(!is_suspended && gpu.plays_gif());
                 let incoming = worker_mailbox.receive(timeout);
                 if matches!(incoming, Receive::Closed) { break; }
                 let (binding_gen, bounds, board, rebound, suspended, detach, purge, budget, text_mode, perf_mode, screen_color_profile, media_cmds, exports, frame_extracts) = {

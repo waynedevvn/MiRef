@@ -136,6 +136,12 @@ pub enum Layout {
 }
 
 impl Layout {
+    /// Align, distribute, stack and normalize act on every loose image when nothing is selected (PureRef).
+    pub fn all_when_empty(self) -> bool {
+        matches!(self, Self::Left | Self::Right | Self::Top | Self::Bottom | Self::CenterH | Self::CenterV | Self::Stack
+            | Self::DistributeH | Self::DistributeV | Self::Size | Self::Width | Self::Height | Self::Area | Self::Scale)
+    }
+
     /// Whether a layout falls back to loose board items for a small selection.
     pub fn fallback(self) -> bool {
         matches!(self, Self::Fit | Self::Justify | Self::Pack | Self::Grid | Self::Row | Self::Column | Self::Color | Self::Name
@@ -158,28 +164,38 @@ pub fn specs() -> Vec<Spec> {
         .collect()
 }
 
-/// PureRef 2.1 default chords for the layouts it shares with MiRef.
+/// PureRef 2.1 default chords plus MiRef cluster-pattern chords for every unbound Organize mode.
 fn keys(layout: Layout) -> &'static [&'static str] {
     use Layout::*;
     match layout {
         Fit => &["mod+p"],
+        Justify => &["alt+mod+j"],
+        Pack => &["alt+mod+k"],
+        Grid => &["alt+mod+m"],
+        Row => &["alt+mod+x"],
+        Column => &["alt+mod+y"],
+        Inside => &["alt+mod+f"],
+        Color => &["alt+mod+c"],
         Name => &["alt+mod+n"],
         Path => &["alt+mod+d"],
         Order => &["alt+mod+o"],
         Addition => &["alt+mod+a"],
         Random => &["alt+mod+r"],
+        Reverse => &["alt+mod+v"],
         Stack => &["alt+mod+s"],
         Left => &["mod+arrowleft", "mod+left"],
         Right => &["mod+arrowright", "mod+right"],
         Top => &["mod+arrowup", "mod+up"],
         Bottom => &["mod+arrowdown", "mod+down"],
+        CenterH => &["shift+mod+h"],
+        CenterV => &["shift+mod+v"],
         DistributeH => &["shift+alt+mod+arrowup", "shift+alt+mod+up"],
         DistributeV => &["shift+alt+mod+arrowdown", "shift+alt+mod+down"],
         Size => &["alt+mod+arrowup", "alt+mod+up"],
         Width => &["alt+mod+arrowright", "alt+mod+right"],
         Height => &["alt+mod+arrowleft", "alt+mod+left"],
+        Area => &["alt+mod+e"],
         Scale => &["alt+mod+arrowdown", "alt+mod+down"],
-        _ => &[],
     }
 }
 
@@ -428,11 +444,12 @@ fn pool_fit_nodes(core: &Core) -> (Vec<Node>, bool) {
 
 fn commit_ordered(core: &mut Core, nodes: &[Node], order: &[usize], mode: ArrangeMode) -> Vec<Effect> {
     if nodes.len() < 2 { return Vec::new(); }
-    if mode == ArrangeMode::Fit {
+    // Sorting only moves items: after Smart fit / Justified rows the order is re-flowed at the items' current
+    // sizes (Arrange never rescales; Normalize owns sizes).
+    if matches!(mode, ArrangeMode::Fit | ArrangeMode::Justify) {
         let has_selection = core.selection.len() >= 2;
-        return commit_fit(core, nodes, Some(order), has_selection);
+        return commit_fit(core, nodes, Some(order), has_selection, true);
     }
-    if mode == ArrangeMode::Justify { return commit_justify(core, nodes, Some(order)); }
     let boxes: Vec<_> = nodes.iter().map(bounds).collect();
     let sizes: Vec<_> = boxes.iter().map(|b| [b[2], b[3]]).collect();
     let x = boxes.iter().map(|b| b[0]).fold(f64::INFINITY, f64::min);
@@ -600,8 +617,23 @@ fn from_first_has_none(nodes: &[&Node], metric: &dyn Fn(&Node) -> Option<f64>) -
     nodes.iter().all(|n| metric(n).is_none())
 }
 
-/// Execute a complete layout as a single undoable board command.
+/// Execute a complete layout as a single undoable board command. With no selection, align, distribute,
+/// stack and normalize act on every loose image, as in PureRef; the selection stays empty afterwards.
 pub fn run(core: &mut Core, layout: Layout) -> Vec<Effect> {
+    if !core.selection.is_empty() || !layout.all_when_empty() { return run_selected(core, layout); }
+    let Some(board) = &core.board else { return Vec::new() };
+    let all = board.items();
+    let ids: Vec<String> = all.iter().copied()
+        .filter(|n| core.modes.shows(n) && !container(n) && n.kind != Kind::Connector && !n.locked)
+        .filter(|n| !all.iter().any(|f| container(f) && contains(f, n)))
+        .map(|n| n.id.clone()).collect();
+    core.selection = ids;
+    let fx = run_selected(core, layout);
+    core.selection.clear();
+    fx
+}
+
+fn run_selected(core: &mut Core, layout: Layout) -> Vec<Effect> {
     if core.board.is_none() { return Vec::new(); }
     if crate::sync::read_only(core) {
         return vec![Effect::Error("You can view this board but not edit it.".into())];
@@ -635,7 +667,7 @@ pub fn run(core: &mut Core, layout: Layout) -> Vec<Effect> {
             core.arrange.mode = ArrangeMode::Fit;
             core.setting_drafts.insert(":props:arrange".into(), "fit".into());
             let (nodes, has_selection) = pool_fit_nodes(core);
-            return commit_fit(core, &nodes, None, has_selection);
+            return commit_fit(core, &nodes, None, has_selection, false);
         }
         Layout::Justify => {
             core.arrange.mode = ArrangeMode::Justify;
@@ -801,6 +833,32 @@ pub fn run(core: &mut Core, layout: Layout) -> Vec<Effect> {
     }
     crate::follow_connectors_at(board, &mut updated, core.camera.zoom);
     core.commit_board(Command::Put { items: updated })
+}
+
+/// World padding kept around the contents when a frame shrinks to fit them.
+const FRAME_FIT_PAD: f64 = 24.;
+
+/// Shrink (or grow) the selected frame around the items fully inside it, one undo step.
+/// Contents stay put; an empty frame or a locked one is left alone.
+pub(crate) fn fit_frame_to_contents(core: &mut Core, frame_id: &str) -> Vec<Effect> {
+    let Some(board) = &core.board else { return Vec::new() };
+    let Some(frame) = board.get(frame_id).filter(|n| n.kind == Kind::Frame && !n.locked) else { return Vec::new() };
+    let boxes: Vec<[f64; 4]> = board.items().into_iter()
+        .filter(|n| !n.hidden && n.kind != Kind::Connector && contains(frame, n))
+        .map(bounds)
+        .collect();
+    if boxes.is_empty() { return vec![Effect::Notice(tr("Nothing inside this frame.").into_owned()), Effect::View]; }
+    let x0 = boxes.iter().map(|b| b[0]).fold(f64::INFINITY, f64::min) - FRAME_FIT_PAD;
+    let y0 = boxes.iter().map(|b| b[1]).fold(f64::INFINITY, f64::min) - FRAME_FIT_PAD;
+    let x1 = boxes.iter().map(|b| b[0] + b[2]).fold(f64::NEG_INFINITY, f64::max) + FRAME_FIT_PAD;
+    let y1 = boxes.iter().map(|b| b[1] + b[3]).fold(f64::NEG_INFINITY, f64::max) + FRAME_FIT_PAD;
+    let mut next = frame.clone();
+    next.x = x0;
+    next.y = y0;
+    next.width = x1 - x0;
+    next.height = y1 - y0;
+    if &next == frame { return Vec::new(); }
+    core.commit_board(Command::Put { items: vec![next] })
 }
 
 fn scale(node: &Node, factor: f64) -> Node {
@@ -2033,6 +2091,7 @@ fn fit_nodes(
     order: Option<&[usize]>,
     gap: f64,
     target_aspect: f64,
+    keep_sizes: bool,
 ) -> Vec<Node> {
     let sizes: Vec<[f64; 2]> = boxes.iter().map(|b| [b[2], b[3]]).collect();
     let x = boxes.iter().map(|b| b[0]).fold(f64::INFINITY, f64::min);
@@ -2048,7 +2107,7 @@ fn fit_nodes(
         }
     }
 
-    let placed: Vec<([f64; 2], f64)> = if scalable_idx.is_empty() {
+    let placed: Vec<([f64; 2], f64)> = if scalable_idx.is_empty() || keep_sizes {
         fit_fixed(&sizes, order, gap, target_aspect).into_iter().map(|p| (p, 1.)).collect()
     } else if fixed_idx.is_empty() {
         smart_fit(&sizes, order, gap, target_aspect)
@@ -2075,13 +2134,14 @@ fn fit_nodes(
 }
 
 /// Lay `nodes` out with smart fit at their top-left corner as one undo step without moving the camera.
-fn commit_fit(core: &mut Core, nodes: &[Node], order: Option<&[usize]>, has_selection: bool) -> Vec<Effect> {
+/// `keep_sizes`: place the items in `order` without scaling any of them (sorts only move things).
+fn commit_fit(core: &mut Core, nodes: &[Node], order: Option<&[usize]>, has_selection: bool, keep_sizes: bool) -> Vec<Effect> {
     if nodes.len() < 2 { return Vec::new(); }
     let boxes: Vec<_> = nodes.iter().map(bounds).collect();
     let aspect = fit_target_aspect(Some(core), &boxes, has_selection);
     let gap = gap_of(core);
     let refs: Vec<&Node> = nodes.iter().collect();
-    let arranged = fit_nodes(&refs, &boxes, order, gap, aspect);
+    let arranged = fit_nodes(&refs, &boxes, order, gap, aspect, keep_sizes);
     let Some(board) = &core.board else { return Vec::new() };
     let arranged_ids: BTreeSet<&str> = arranged.iter().map(|n| n.id.as_str()).collect();
     let mut updated: Vec<Node> = arranged.iter().filter(|n| board.get(&n.id) != Some(*n)).cloned().collect();
@@ -2714,7 +2774,7 @@ fn apply_spaced(items: &[&Node], mode: Layout, frame: Option<&Node>, mut seed: u
     if mode == Inside { return frame.map_or_else(Vec::new, |f| inside(&nodes, &sizes, f)) }
     if mode == Fit {
         let aspect = fit_target_aspect(None, &boxes, nodes.len() >= 2);
-        return fit_nodes(&nodes, &boxes, None, gap, aspect);
+        return fit_nodes(&nodes, &boxes, None, gap, aspect, false);
     }
     if mode == Justify {
         let placed = justify(&justify_sizes(&nodes, &boxes), None, gap, 16. / 9.);
@@ -3591,10 +3651,10 @@ mod tests {
         core.dispatch(Event::Open(Board::from_items("Board", items, 1).unwrap()), &Default::default());
         core.arrange.mode = ArrangeMode::Row;
 
-        // Open Object -> Sort submenu and verify entries exist.
+        // Open Object -> Arrange submenu (positions only) and verify the sort entries exist.
         let state = core.ui_state(false, false);
         core.dispatch(Event::Ui(Panel::MainMenu, "menu:top:object".into(), Value::Click), &state);
-        core.dispatch(Event::Ui(Panel::MainMenu, "menu:sub:object:sort".into(), Value::Click), &state);
+        core.dispatch(Event::Ui(Panel::MainMenu, "menu:sub:object:arrange".into(), Value::Click), &state);
         let tree = core.panel(Panel::MainMenu).unwrap();
         for id in ["menu:sort:color", "menu:sort:name", "menu:sort:addition", "menu:sort:random", "menu:sort:reverse"] {
             assert!(tree.find(id).is_some(), "missing {id}");
@@ -3643,6 +3703,25 @@ mod tests {
         assert_eq!(order_by_x(&core, &["a", "b", "c"]), vec!["a", "c", "b"], "second identical sort reverses");
         core.dispatch(Event::Run(Action::Arrange(Layout::Name)), &state);
         assert_eq!(order_by_x(&core, &["a", "b", "c"]), vec!["b", "c", "a"], "third flips back");
+    }
+
+    #[test]
+    fn align_and_normalize_with_no_selection_act_on_every_loose_image() {
+        let mut core = Core::new(Box::new(MemStore::default()), 1);
+        let items = vec![
+            make_node("a", Kind::Rectangle, 100., 50., 1., "a", "#ff0000", None),
+            make_node("b", Kind::Rectangle, 250., 90., 2., "b", "#00ff00", None),
+            make_node("c", Kind::Rectangle, 400., 20., 3., "c", "#0000ff", None),
+        ];
+        core.dispatch(Event::Open(Board::from_items("Board", items, 1).unwrap()), &Default::default());
+        core.selection.clear();
+        let state = core.ui_state(false, false);
+        assert!(crate::action::enabled(Action::Arrange(Layout::Left), &state), "enabled with items and no selection");
+        core.dispatch(Event::Run(Action::Arrange(Layout::Left)), &state);
+        let board = core.board().unwrap();
+        let xs: Vec<f64> = ["a", "b", "c"].iter().map(|id| board.get(id).unwrap().x).collect();
+        assert!(xs.iter().all(|x| (x - xs[0]).abs() < 1e-9), "all three share one left edge: {xs:?}");
+        assert!(core.selection.is_empty(), "the selection stays empty");
     }
 
     #[test]
@@ -3787,6 +3866,24 @@ mod tests {
             })
             .fold(0., f64::max);
         assert!(max_diff > 20., "Smart fit should differ from justify() on 1-big+4-small (diff={max_diff:.2})");
+    }
+
+    #[test]
+    fn fit_frame_shrinks_around_contents_and_keeps_them_in_place() {
+        let mut core = Core::new(Box::new(MemStore::default()), 1);
+        let items = vec![
+            typed_node("f", "frame", 0., 0., 800., 600., 0.),
+            typed_node("a", "image", 100., 100., 100., 80., 1.),
+            typed_node("b", "image", 300., 200., 100., 100., 2.),
+            typed_node("o", "image", 900., 900., 50., 50., 3.),
+        ];
+        core.dispatch(Event::Open(Board::from_items("Board", items, 1).unwrap()), &Default::default());
+        let fx = fit_frame_to_contents(&mut core, "f");
+        assert!(!fx.is_empty());
+        let board = core.board().unwrap();
+        let f = board.get("f").unwrap();
+        assert_eq!((f.x, f.y, f.width, f.height), (100. - FRAME_FIT_PAD, 100. - FRAME_FIT_PAD, 300. + 2. * FRAME_FIT_PAD, 200. + 2. * FRAME_FIT_PAD));
+        assert_eq!((board.get("a").unwrap().x, board.get("o").unwrap().x), (100., 900.));
     }
 
     #[test]
@@ -4030,6 +4127,57 @@ mod tests {
             let ob = bounds(b.get(id).unwrap());
             let apart = ob[0] >= fb[0] + fb[2] || fb[0] >= ob[0] + ob[2] || ob[1] >= fb[1] + fb[3] || fb[1] >= ob[1] + ob[3];
             assert!(apart, "{id} overlaps the frame after a Fit-mode sort: the frame was dropped from the layout");
+        }
+    }
+
+    fn sizes_of(core: &Core) -> Vec<(String, [f64; 2])> {
+        let mut v: Vec<_> = core.board().unwrap().items().into_iter().map(|n| (n.id.clone(), [n.width, n.height])).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    fn mix_core() -> Core {
+        let mut core = Core::new(Box::new(MemStore::default()), 1);
+        let items: Vec<Node> = mixed_sizes().iter().enumerate()
+            .map(|(i, s)| sized_img(&format!("n{i}"), i as f64 * 900., 0., s[0], s[1], i as f64)).collect();
+        core.dispatch(Event::Open(Board::from_items("Board", items, 1).unwrap()), &Default::default());
+        core.dispatch(Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        core
+    }
+
+    #[test]
+    fn arrange_and_align_modes_never_rescale_items() {
+        let layouts = [
+            Layout::Pack, Layout::Stack, Layout::Name, Layout::Addition, Layout::Random, Layout::Reverse,
+            Layout::Left, Layout::Right, Layout::Top, Layout::Bottom, Layout::CenterH, Layout::CenterV,
+            Layout::DistributeH, Layout::DistributeV,
+        ];
+        for layout in layouts {
+            let mut core = mix_core();
+            let state = core.ui_state(false, false);
+            core.dispatch(Event::Run(Action::SelectAll), &state);
+            let state = core.ui_state(false, false);
+            // Normalize first, then the positions-only mode: the earlier sizes must survive.
+            core.dispatch(Event::Run(Action::Arrange(Layout::Width)), &state);
+            let normalized = sizes_of(&core);
+            core.dispatch(Event::Run(Action::Arrange(layout)), &state);
+            assert_eq!(sizes_of(&core), normalized, "{layout:?} changed item sizes");
+        }
+    }
+
+    #[test]
+    fn sorting_after_smart_fit_or_justify_keeps_sizes() {
+        for first in [Layout::Fit, Layout::Justify] {
+            for sort in [Layout::Name, Layout::Reverse, Layout::Random] {
+                let mut core = mix_core();
+                let state = core.ui_state(false, false);
+                let original = sizes_of(&core);
+                core.dispatch(Event::Run(Action::Arrange(first)), &state);
+                let fitted = sizes_of(&core);
+                assert_ne!(fitted, original, "{first:?} should rescale for this test to mean anything");
+                core.dispatch(Event::Run(Action::Arrange(sort)), &state);
+                assert_eq!(sizes_of(&core), fitted, "{sort:?} after {first:?} rescaled items");
+            }
         }
     }
 }

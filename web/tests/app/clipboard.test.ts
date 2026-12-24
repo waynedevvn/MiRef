@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ImageOutput } from '../../src/api';
 import {
-  copyOutput, downloadOutputs, writeRichClipboard, clipboardPlainText, MIREF_CLIPBOARD_TYPE,
+  copyOutput, downloadOutputs, parseSaveAsName, writeRichClipboard, clipboardPlainText, MIREF_CLIPBOARD_TYPE,
   type ClipboardItemClass, type OutputSources,
 } from '../../src/app/clipboard';
 import { editRgba, IDENTITY_EDIT } from '../../src/canvas/edit-output';
@@ -154,12 +154,19 @@ describe('copyOutput', () => {
   it('puts the exact original next to a PNG rendition only when ClipboardItem.supports accepts its type', async () => {
     const yes = promiseHarness([MIREF_CLIPBOARD_TYPE, 'web image/webp']);
     const s = sources({ h1: webp });
-    expect(await copyOutput(payload, item(), null, s.src, yes.deps)).toBe('rich');
+    const imagePayload = 'miref-items:v2:' + JSON.stringify({
+      items: [{ kind: 'image', asset: 'h1', linkedImage: { forAsset: 'h1' } }],
+    });
+    expect(await copyOutput(imagePayload, item(), null, s.src, yes.deps)).toBe('rich');
     expect(Object.keys(yes.entries[0])).toEqual([MIREF_CLIPBOARD_TYPE, 'web image/webp', 'image/png']);
     expect(new Uint8Array(await (await yes.entries[0]['web image/webp']).arrayBuffer())).toEqual(webp);
     expect(await (await yes.entries[0]['image/png']).text()).toBe('compat');
+    const rich = await (await yes.entries[0][MIREF_CLIPBOARD_TYPE]).text();
+    const bundle = JSON.parse(rich.slice('miref-items:v2:'.length));
+    expect(bundle.items).toEqual([{ kind: 'image', asset: 'h1' }]);
+    expect(Uint8Array.from(atob(bundle.originals.h1), (byte) => byte.charCodeAt(0))).toEqual(webp);
 
-    expect(s.log).not.toContain('copiedAsPng'); // the exact type went along
+    expect(s.log).toEqual(['read:h1', 'toPng']);
 
     // Without the original's type, "Copy image" writes the PNG rendition and says so.
     const no = promiseHarness([]);
@@ -235,5 +242,15 @@ describe('editRgba', () => {
       sepia: 0, sharpness: 0 };
     const out = editRgba({ width: 1, height: 1, data }, { ...IDENTITY_EDIT, adjust });
     expect([...out.data]).toEqual([128, 128, 128, 255]);
+  });
+});
+
+describe('parseSaveAsName', () => {
+  it('normalizes extension, trims whitespace, rejects blanks, and sanitizes filename chars', () => {
+    expect(parseSaveAsName('My Board', 'Old.mir')).toEqual({ fileName: 'My Board.mir', stem: 'My Board' });
+    expect(parseSaveAsName('  New.MIR  ', 'Old.mir')).toEqual({ fileName: 'New.mir', stem: 'New' });
+    expect(parseSaveAsName('Art/Draft:1?', 'Old.mir')).toEqual({ fileName: 'ArtDraft1.mir', stem: 'Art/Draft:1?' });
+    expect(parseSaveAsName('   ', 'Old.mir')).toBeNull();
+    expect(parseSaveAsName('.mir', 'Old.mir')).toBeNull();
   });
 });

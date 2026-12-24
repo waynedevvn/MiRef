@@ -127,7 +127,7 @@ describe('panel host & widgets', () => {
     await page.evaluate((share) => {
       const api = (window as unknown as { __mirefUiTest: HarnessApi }).__mirefUiTest;
       api.mountPanels({ share }, { touch: false });
-    }, loadFixture('share'));
+    }, { id: 'share', widget: { type: 'dialog', title: 'Share' }, children: [] });
     await page.click('[data-dialog-close="share"]');
 
     const shareCalls = await page.evaluate(() => {
@@ -210,6 +210,27 @@ describe('panel host & widgets', () => {
     // player:seek range is [0, 18]; 75% is ~13.5
     expect(lastVal).toBeGreaterThan(12);
     expect(lastVal).toBeLessThan(15);
+  });
+
+  it('steps frames with arrows on the focused player timeline', async () => {
+    await page.evaluate((player) => {
+      const api = (window as unknown as { __mirefUiTest: HarnessApi }).__mirefUiTest;
+      api.mountPanels({ player }, { touch: false });
+      api.clearCalls();
+    }, loadFixture('player'));
+
+    await page.locator('[data-node-id="player:seek"] input').focus();
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.press('ArrowRight');
+
+    const calls = await page.evaluate(() => {
+      const api = (window as unknown as { __mirefUiTest: HarnessApi }).__mirefUiTest;
+      return api.getCalls();
+    });
+    expect(calls.filter((c) => c.panel === 'player')).toEqual([
+      { panel: 'player', id: 'player:prev-frame', value: null },
+      { panel: 'player', id: 'player:next-frame', value: null },
+    ]);
   });
 
   it('dispatches field edit on Enter with updated string value', async () => {
@@ -360,5 +381,146 @@ describe('panel host & widgets', () => {
     expect(check.u2).toBeNull();
     expect(check.minimap).toBeNull();
     expect(check.warnings.filter((w) => w.includes('mysteryWidget'))).toHaveLength(1);
+  });
+
+  it('supports hierarchy row drag to reorder, reparent into group, outdent to root, Esc cancel, and touch long-press', async () => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const layersTree = {
+      id: 'layers',
+      widget: { type: 'stack', gap: 8 },
+      children: [
+        { id: 'layers:title', widget: { type: 'text', text: 'Layers', tone: 'normal' }, children: [] },
+        {
+          id: 'layers:list',
+          widget: { type: 'stack', gap: 2 },
+          children: [
+            {
+              id: 'layers:row:group:g1',
+              widget: { type: 'row', gap: 2 },
+              children: [
+                {
+                  id: 'layers:item:group:g1',
+                  widget: { type: 'button', label: 'Group 1', icon: 'group.svg', shortcut: null, selected: false, disabled: false, danger: false, swatch: null },
+                  children: [],
+                },
+              ],
+            },
+            {
+              id: 'layers:row:indent:c1',
+              widget: { type: 'row', gap: 2 },
+              children: [
+                {
+                  id: 'layers:item:c1',
+                  widget: { type: 'button', label: 'Child 1', icon: 'import-media.svg', shortcut: null, selected: false, disabled: false, danger: false, swatch: null },
+                  children: [],
+                },
+              ],
+            },
+            {
+              id: 'layers:row:a1',
+              widget: { type: 'row', gap: 2 },
+              children: [
+                {
+                  id: 'layers:item:a1',
+                  widget: { type: 'button', label: 'Top A', icon: 'import-media.svg', shortcut: null, selected: false, disabled: false, danger: false, swatch: null },
+                  children: [],
+                },
+              ],
+            },
+            {
+              id: 'layers:row:b1',
+              widget: { type: 'row', gap: 2 },
+              children: [
+                {
+                  id: 'layers:item:b1',
+                  widget: { type: 'button', label: 'Top B', icon: 'import-media.svg', shortcut: null, selected: false, disabled: false, danger: false, swatch: null },
+                  children: [],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    await page.evaluate((tree) => {
+      const api = (window as unknown as { __mirefUiTest: HarnessApi }).__mirefUiTest;
+      api.clearCalls();
+      api.mountPanels({ layers: tree }, { touch: false });
+    }, layersTree);
+
+    const box = async (sel: string) => {
+      const r = await page.locator(sel).boundingBox();
+      if (!r) throw new Error(`missing ${sel}`);
+      return r;
+    };
+
+    const g1 = await box('[data-node-id="layers:row:group:g1"]');
+    const c1 = await box('[data-node-id="layers:row:indent:c1"]');
+    const a1 = await box('[data-node-id="layers:row:a1"]');
+    const b1 = await box('[data-node-id="layers:row:b1"]');
+    const list = await box('.miref-layers-list');
+
+    // 1. Drag b1 onto top half of a1 -> layers:reorder:b1:a1 (and no click emitted).
+    await page.mouse.move(b1.x + 80, b1.y + b1.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(a1.x + 80, a1.y + 4, { steps: 4 });
+    await expect.poll(() =>
+      page.locator('[data-node-id="layers:row:a1"]').evaluate((el) => el.classList.contains('is-drop-before')),
+    ).toBe(true);
+    await expect.poll(() => page.locator('.miref-layer-drag-ghost').count()).toBe(1);
+    await page.mouse.up();
+
+    // 2. Drag a1 onto group row g1 -> layers:reparent:a1:group:g1.
+    await page.mouse.move(a1.x + 80, a1.y + a1.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(g1.x + 80, g1.y + g1.height / 2, { steps: 4 });
+    await expect.poll(() =>
+      page.locator('[data-node-id="layers:row:group:g1"]').evaluate((el) => el.classList.contains('is-drop-into')),
+    ).toBe(true);
+    await page.mouse.up();
+
+    // 3. Drag indented c1 to left gutter -> layers:reparent:c1:root.
+    await page.mouse.move(c1.x + 80, c1.y + c1.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(list.x + 6, c1.y + c1.height / 2, { steps: 4 });
+    await expect.poll(() =>
+      page.locator('.miref-layers-list').evaluate((el) => el.getAttribute('data-drop-root')),
+    ).toBe('true');
+    await page.mouse.up();
+
+    // 4. Esc cancels an active drag without emitting.
+    await page.mouse.move(b1.x + 80, b1.y + b1.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(a1.x + 80, a1.y + 4, { steps: 4 });
+    await page.keyboard.press('Escape');
+    await expect.poll(() => page.locator('.miref-layer-drag-ghost').count()).toBe(0);
+    await page.mouse.up();
+
+    // 5. Touch long-press activates drag after 500 ms and emits reorder on pointerup.
+    await page.evaluate(
+      ({ sx, sy, ex, ey }) => {
+        const src = document.querySelector('[data-node-id="layers:item:b1"]') as HTMLElement;
+        src.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerId: 7, pointerType: 'touch', button: 0, buttons: 1, clientX: sx, clientY: sy }));
+        window.setTimeout(() => {
+          window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, pointerId: 7, pointerType: 'touch', button: 0, buttons: 1, clientX: ex, clientY: ey }));
+          window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerId: 7, pointerType: 'touch', button: 0, buttons: 0, clientX: ex, clientY: ey }));
+        }, 560);
+      },
+      { sx: b1.x + 80, sy: b1.y + b1.height / 2, ex: a1.x + 80, ey: a1.y + 4 },
+    );
+
+    await expect.poll(async () => {
+      const calls = await page.evaluate(() => (window as unknown as { __mirefUiTest: HarnessApi }).__mirefUiTest.getCalls());
+      return calls.length;
+    }).toBe(4);
+
+    const calls = await page.evaluate(() => (window as unknown as { __mirefUiTest: HarnessApi }).__mirefUiTest.getCalls());
+    expect(calls).toEqual([
+      { panel: 'layers', id: 'layers:reorder:b1:a1', value: null },
+      { panel: 'layers', id: 'layers:reparent:a1:group:g1', value: null },
+      { panel: 'layers', id: 'layers:reparent:c1:root', value: null },
+      { panel: 'layers', id: 'layers:reorder:b1:a1', value: null },
+    ]);
   });
 });

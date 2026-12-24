@@ -48,6 +48,9 @@
 .miref-viewer[data-state='offline'] .miref-banner { display: block; }
 .miref-viewer[data-state='connecting'][data-painted='true'] .miref-banner { display: block; opacity: 0.5; }
 
+/* Inside another app's page there is nothing to connect to. */
+.miref-viewer[data-embed] .miref-banner { display: none; }
+
 /* Denied or expired: the board stays behind the core's message, dimmed. */
 .miref-viewer[data-state='denied'] .miref-canvas { opacity: 0.35; filter: grayscale(1); }
 

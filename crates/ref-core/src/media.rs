@@ -12,7 +12,7 @@ pub const MEDIA_EXTENSIONS: &[&str] = &[
 ];
 
 /// Playback rates cycled by the media player speed button.
-pub const SPEEDS: [f64; 4] = [0.5, 1.0, 1.5, 2.0];
+pub const SPEEDS: [f64; 6] = [0.25, 0.5, 1.0, 1.5, 2.0, 4.0];
 
 /// Per-item playback state for a GIF or video on the board.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,7 +29,7 @@ pub struct Playback {
     pub muted: bool,
     /// Audio output volume in `0.0..=1.0`.
     pub volume: f64,
-    /// Playback speed multiplier (`0.5`, `1.0`, `1.5`, or `2.0`).
+    /// Playback speed multiplier from `SPEEDS`.
     pub speed: f64,
     /// True while the mute comes from board autoplay rather than the user; opening the
     /// player for a video then turns audio on.
@@ -268,6 +268,8 @@ pub struct State {
     pub playback: BTreeMap<String, Playback>,
     /// Item ID currently open in the floating media player bar.
     pub active: Option<String>,
+    /// True when selecting the GIF opened the player.
+    selection_opened: bool,
     /// Unlocked selected media IDs waiting for `Event::File { purpose: "replace", .. }`.
     pub replace_targets: Vec<String>,
     /// In-flight URL downloads keyed by their `Effect::Fetch` purpose token.
@@ -314,30 +316,14 @@ pub fn format_time(seconds: f64) -> String {
     }
 }
 
-/// Format a playback speed multiplier as `"0.5×"`, `"1×"`, `"1.5×"`, or `"2×"`.
+/// Format a playback speed multiplier for the player button.
 pub fn format_speed(speed: f64) -> String {
-    if (speed - 0.5).abs() < 0.01 {
-        "0.5×".into()
-    } else if (speed - 1.5).abs() < 0.01 {
-        "1.5×".into()
-    } else if (speed - 2.0).abs() < 0.01 {
-        "2×".into()
-    } else {
-        "1×".into()
-    }
+    format!("{speed}×")
 }
 
-/// Return the next playback rate in the `0.5 → 1 → 1.5 → 2 → 0.5` cycle.
+/// Return the next playback rate, wrapping back to the slowest rate.
 pub fn next_speed(speed: f64) -> f64 {
-    if (speed - 0.5).abs() < 0.01 {
-        1.0
-    } else if (speed - 1.0).abs() < 0.01 {
-        1.5
-    } else if (speed - 1.5).abs() < 0.01 {
-        2.0
-    } else {
-        0.5
-    }
+    SPEEDS.iter().copied().find(|rate| *rate > speed).unwrap_or(SPEEDS[0])
 }
 
 /// Extract the host portion of an `http://` or `https://` URL (without port).
@@ -599,6 +585,32 @@ pub fn apply_autoplay_setting(core: &mut Core) -> Vec<Effect> {
     effects
 }
 
+/// Return the single selected GIF or animated WebP.
+pub(crate) fn selected_gif(core: &Core) -> Option<&str> {
+    let [id] = core.selection() else { return None };
+    core.board.as_ref()?.get(id).filter(|item| item.kind == Kind::Gif)?;
+    Some(id)
+}
+
+/// Show the shared player for a newly selected GIF, preserving its playback state.
+pub(crate) fn sync_player_selection(core: &mut Core, previous: Option<&str>, effects: &mut Vec<Effect>) {
+    let selected = selected_gif(core);
+    if selected == previous || selected.is_some() && selected == core.media.active.as_deref() {
+        return;
+    }
+    if let Some(id) = selected.map(str::to_owned) {
+        let playback = core.media.playback.entry(id.clone()).or_default();
+        effects.push(playback.effect(&id));
+        core.media.active = Some(id);
+        core.media.selection_opened = true;
+        effects.push(Effect::View);
+    } else if core.media.selection_opened {
+        core.media.active = None;
+        core.media.selection_opened = false;
+        effects.push(Effect::View);
+    }
+}
+
 /// Open `id` in the floating media player bar and start playback.
 pub fn open(core: &mut Core, id: &str) -> Vec<Effect> {
     let Some(item) = core.board.as_ref().and_then(|b| b.get(id)).cloned() else {
@@ -638,6 +650,7 @@ pub fn open(core: &mut Core, id: &str) -> Vec<Effect> {
         pb.duration = dur;
     }
     core.media.active = Some(id.to_owned());
+    core.media.selection_opened = false;
     effects.push(pb.effect(id));
     effects.push(Effect::View);
     effects
@@ -667,13 +680,16 @@ pub fn toggle(core: &mut Core, id: &str) -> Vec<Effect> {
     vec![effect, Effect::View]
 }
 
-/// Seek `id` to `time` (seconds for video, frame index for GIF), clamped to `[0, duration]`.
+/// Seek in seconds for a video, or pause a GIF on the nearest frame.
 pub fn seek(core: &mut Core, id: &str, time: f64) -> Vec<Effect> {
     if !time.is_finite() {
         return Vec::new();
     }
     let is_gif = core.board.as_ref().and_then(|b| b.get(id)).is_some_and(|it| it.kind == Kind::Gif);
     let pb = core.media.playback.entry(id.to_owned()).or_default();
+    if is_gif {
+        pb.playing = false;
+    }
     let limit = if is_gif && pb.duration > 0.0 { (pb.duration - 1.0).max(0.0) } else { pb.duration };
     let target = if is_gif { time.round() } else { time };
     pb.time = if pb.duration > 0.0 { target.clamp(0.0, limit) } else { target.max(0.0) };
@@ -717,7 +733,7 @@ pub fn set_volume(core: &mut Core, id: &str, volume: f64) -> Vec<Effect> {
     vec![pb.effect(id), Effect::View]
 }
 
-/// Cycle playback speed for `id` through `0.5× → 1× → 1.5× → 2×`.
+/// Cycle playback speed for `id` through the supported rates.
 pub fn cycle_speed(core: &mut Core, id: &str) -> Vec<Effect> {
     let pb = core.media.playback.entry(id.to_owned()).or_default();
     pb.speed = next_speed(pb.speed);
@@ -726,6 +742,7 @@ pub fn cycle_speed(core: &mut Core, id: &str) -> Vec<Effect> {
 
 /// Stop the active media item and dismiss the floating player bar.
 pub fn stop(core: &mut Core) -> Vec<Effect> {
+    core.media.selection_opened = false;
     let Some(id) = core.media.active.take() else {
         return Vec::new();
     };
@@ -765,6 +782,7 @@ pub fn reset(core: &mut Core) -> Vec<Effect> {
     }).collect();
     core.media.playback.clear();
     core.media.active = None;
+    core.media.selection_opened = false;
     core.media.replace_targets.clear();
     core.media.pending_fetches.clear();
     core.media.drop_batches.clear();
@@ -798,6 +816,7 @@ pub fn prune(core: &mut Core) -> Vec<Effect> {
     }
     if core.media.active.as_deref().is_some_and(|id| !core.media.playback.contains_key(id)) {
         core.media.active = None;
+        core.media.selection_opened = false;
         effects.push(Effect::View);
     }
     effects
@@ -880,6 +899,7 @@ fn replace_with(
                     it.kind = kind;
                     it.name = name.into();
                     it.asset = Some(asset.id.clone());
+                    it.linked_image = None;
                     it.url = None;
                     it.crop = None;
                     it.x = cx - w / 2.0;
@@ -2618,6 +2638,7 @@ pub fn sample_items(board: &mut crate::doc::Board, center: [f64; 2], dark: bool)
 
 /// Insert the old Studio app's sample board items into the open board in one undo step and fit camera.
 pub fn insert_sample_board(core: &mut Core) -> Vec<Effect> {
+    cut!();
     if sync::read_only(core) {
         return vec![Effect::Error(tr("You have view access to this board.").into_owned())];
     }
@@ -2652,6 +2673,16 @@ mod tests {
     use crate::action::Action;
     use crate::library::tests::setup;
     use crate::Event;
+
+    #[test]
+    fn playback_speed_cycle_and_labels() {
+        let mut speed = 4.0;
+        for (rate, label) in [(0.25, "0.25×"), (0.5, "0.5×"), (1.0, "1×"), (1.5, "1.5×"), (2.0, "2×"), (4.0, "4×")] {
+            speed = next_speed(speed);
+            assert_eq!(speed, rate);
+            assert_eq!(format_speed(speed), label);
+        }
+    }
 
     #[test]
     fn split_png_honours_the_board_file_limit() {
@@ -2943,11 +2974,16 @@ mod tests {
         let first = tiny_png(20, 10, [200, 10, 10, 255]);
         let second = tiny_png(10, 20, [10, 200, 10, 255]);
         core.dispatch(
-            Event::File { purpose: "add-media".into(), name: "before.png".into(), bytes: first },
+            Event::File { purpose: "add-media".into(), name: "before.png".into(), bytes: first.clone() },
             &Default::default(),
         );
         let id = core.selection()[0].clone();
-        let orig = core.board().unwrap().get(&id).unwrap().clone();
+        let mut orig = core.board().unwrap().get(&id).unwrap().clone();
+        let hash = orig.asset.clone().unwrap();
+        orig.linked_image = Some(ref_editor::LinkedImage {
+            for_asset: hash.clone(), preview: hash, binding: core.board.as_mut().unwrap().new_id(),
+        });
+        library::tests::successful(core.commit_board(Command::Put { items: vec![orig.clone()] }));
         let state = core.ui_state(false, false);
         let pick = core.dispatch(Event::Run(Action::ReplaceMedia), &state);
         assert!(pick.iter().any(|e| matches!(e, Effect::PickFile { purpose, .. } if purpose == "replace")));
@@ -2960,6 +2996,7 @@ mod tests {
         let now = core.board().unwrap().get(&id).unwrap();
         assert_eq!(now.name, "after.png");
         assert_ne!(now.asset, orig.asset);
+        assert!(now.linked_image.is_none());
         assert!((now.height - orig.width * 2.0).abs() < 1e-6);
 
         let state = core.ui_state(false, false);
@@ -2967,7 +3004,21 @@ mod tests {
         let undone = core.board().unwrap().get(&id).unwrap();
         assert_eq!(undone.name, "before.png");
         assert_eq!(undone.asset, orig.asset);
+        assert_eq!(undone.linked_image, orig.linked_image);
         assert_eq!((undone.width, undone.height), (orig.width, orig.height));
+
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Run(Action::ReplaceMedia), &state);
+        let replaced = core.dispatch(
+            Event::File { purpose: "replace".into(), name: "same.png".into(), bytes: first },
+            &state,
+        );
+        assert!(replaced.iter().any(|e| matches!(e, Effect::Notice(m) if m == "Media replaced")));
+        let same = core.board().unwrap().get(&id).unwrap();
+        assert_eq!(same.asset, orig.asset);
+        assert!(same.linked_image.is_none());
+        core.dispatch(Event::Run(Action::Undo), &state);
+        assert_eq!(core.board().unwrap().get(&id).unwrap().linked_image, orig.linked_image);
 
         // A pick the shell already stored and primed replaces by hash, with no bytes crossing over.
         let board = core.board_id().unwrap().to_owned();
@@ -2983,6 +3034,7 @@ mod tests {
         assert!(replaced.iter().any(|e| matches!(e, Effect::Notice(m) if m == "Media replaced")), "{replaced:?}");
         let now = core.board().unwrap().get(&id).unwrap();
         assert_eq!((now.name.as_str(), now.asset.as_deref()), ("third.png", Some(hash.as_str())));
+        assert!(now.linked_image.is_none());
         assert_eq!(MEDIA_ACCEPT_HEADER, "*/*", "desktop downloads negotiate nothing away from the original");
     }
 
@@ -3130,22 +3182,49 @@ mod tests {
         // A valid selection still caps at 90% of the viewport.
         assert_eq!(transfer_scale(1.0, [200.0, 150.0], [0.0, 0.0, 100.0, 80.0], 0.5), 0.9);
     }
+
+    #[test]
+    fn capture_always_embeds_even_when_default_storage_is_link() {
+        use crate::Store as _;
+        let (mut core, store, _now) = library::tests::setup();
+        library::tests::successful(library::create(&mut core, "Cap", ""));
+        let board = core.board_id().unwrap().to_owned();
+        let _ = core.settings.set(
+            crate::linked_images::SETTING_KEY,
+            settings::Value::Text("link".into()),
+        );
+        assert_eq!(crate::linked_images::storage_for_import(&core), crate::linked_images::Storage::Link);
+
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([40, 50, 60, 255]));
+        let mut cur = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+        let bytes = cur.into_inner();
+        let h = blake3::hash(&bytes).to_hex().to_string();
+        core.dispatch(
+            crate::Event::File { purpose: "capture".into(), name: "shot.png".into(), bytes },
+            &Default::default(),
+        );
+        let node = core.board().unwrap().items()[0].clone();
+        assert!(node.linked_image.is_none(), "capture must embed");
+        assert!(store.read(&library::blob_path(Some(&board), &h).unwrap()).is_some());
+        assert_eq!(crate::linked_images::read_links(&store, &board).0.links.len(), 0);
+    }
 }
 
-/// A playback readout drawn on a GIF or video item (`23-media-player.html`: `.video-badge`, `.gif-badge`).
+/// A playback readout drawn on a video item (`23-media-player.html`: `.video-badge`).
 pub struct Badge {
     /// Screen rect of the item.
     pub rect: [f64; 4],
-    /// A video's state word ("Playing" or "Paused"); `None` for a GIF.
-    pub state: Option<&'static str>,
+    /// "Playing" or "Paused".
+    pub state: &'static str,
     /// Whether the item is actively playing (drives the status dot colour).
     pub playing: bool,
-    /// "0:08 / 0:18" for a video, "GIF Frame 14/24" for a GIF.
+    /// "0:08 / 0:18".
     pub text: String,
 }
 
 impl Core {
-    /// Playback readouts for GIF and video items whose decoder has reported progress.
+    /// Playback readouts for video items whose decoder has reported progress. A GIF carries none: it would cover the art.
     pub fn media_badges(&self) -> Vec<Badge> {
         if self.waiting_for_access() { return Vec::new(); }
         if self.board.is_none() { return Vec::new(); }
@@ -3155,17 +3234,12 @@ impl Core {
             if pb.duration <= 0.0 || !self.modes().shows(&item) { continue }
             let rect = self.screen_rect(&item);
             if rect[2] < 120. || rect[3] < 60. { continue }
-            match item.kind {
-                Kind::Video => out.push(Badge {
-                    rect, state: Some(if pb.playing { "Playing" } else { "Paused" }),
+            if item.kind == Kind::Video {
+                out.push(Badge {
+                    rect, state: if pb.playing { "Playing" } else { "Paused" },
                     playing: pb.playing,
                     text: format!("{} / {}", format_time(pb.time), format_time(pb.duration)),
-                }),
-                Kind::Gif => out.push(Badge {
-                    rect, state: None, playing: pb.playing,
-                    text: format!("GIF Frame {}/{}", (pb.time as u64 + 1).min(pb.duration as u64), pb.duration as u64),
-                }),
-                _ => {}
+                });
             }
         }
         out.sort_by(|a, b| a.rect[1].total_cmp(&b.rect[1]).then(a.rect[0].total_cmp(&b.rect[0])));

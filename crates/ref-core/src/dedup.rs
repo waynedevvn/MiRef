@@ -52,7 +52,7 @@ pub fn dhash_decode_count() -> u64 {
 /// Decode encoded image bytes and compute their 64-bit perceptual dHash.
 pub fn dhash_from_bytes(bytes: &[u8]) -> Option<u64> {
     DHASH_DECODE_COUNT.with(|c| c.set(c.get().wrapping_add(1)));
-    let img = image::load_from_memory(bytes).ok()?;
+    let img = ref_pur::probe::load(bytes).ok()?;
     dhash_image(&img)
 }
 

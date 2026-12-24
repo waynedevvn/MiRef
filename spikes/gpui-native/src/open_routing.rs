@@ -329,7 +329,7 @@ pub(crate) fn validate_open_source(
                         .ok()
                         .map(|s| s.trim().to_owned())
                         .filter(|s| ref_core::sync::parse_board_link(s).is_ok())
-                        .ok_or_else(|| tr("Ask the board owner for a new invite link.").into_owned())?;
+                        .ok_or_else(|| tr("Ask the board owner for a new link.").into_owned())?;
                     Ok(ValidatedOpen {
                         key: OpenKey::Board(BoardKey::new(canon, id.clone())),
                         title: None,
@@ -340,7 +340,7 @@ pub(crate) fn validate_open_source(
                     })
                 }
                 LocalAccessCheck::Revoked => {
-                    Err(tr("Ask the board owner for a new invite link.").into_owned())
+                    Err(tr("Ask the board owner for a new link.").into_owned())
                 }
             }
         }
@@ -396,7 +396,7 @@ pub(crate) fn validate_open_source(
                                 == LocalAccessCheck::Revoked
                         {
                             return Err(
-                                tr("Ask the board owner for a new invite link.").into_owned()
+                                tr("Ask the board owner for a new link.").into_owned()
                             );
                         }
                         return Ok(ValidatedOpen {
@@ -433,7 +433,7 @@ pub(crate) fn validate_open_source(
             // `.pur` file: resolve existing imported board through `import-hashes.json` if present.
             if let Some(id) = imported_pur_board_id(library_root, bytes) {
                 if restore::check_local_access(library_root, &id, node_id) == LocalAccessCheck::Revoked {
-                    return Err(tr("Ask the board owner for a new invite link.").into_owned());
+                    return Err(tr("Ask the board owner for a new link.").into_owned());
                 }
                 return Ok(ValidatedOpen {
                     key: OpenKey::Board(BoardKey::new(canon, id.clone())),

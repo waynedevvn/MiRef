@@ -158,6 +158,8 @@ pub enum Edit {
     Align(u8),
     /// Toggle bullet prefixes.
     Bullets,
+    /// Toggle numbered list prefixes (`"1. "`, `"2. "`, ...).
+    Numbered,
     /// Toggle checklist prefixes (`"☐ "` / `"☑ "`).
     Checklist,
     /// Switch between comfortable (`false`) and compact (`true`) note padding.
@@ -273,15 +275,15 @@ pub fn is_compatible(item: &Node, edit: &Edit) -> bool {
                 | Kind::Table
         ),
         Edit::CornerRadius(_) => {
-            item.kind == Kind::Rectangle
+            matches!(item.kind, Kind::Rectangle | Kind::Ellipse)
                 && crate::markup::resolved_shape(item) == ShapeKind::RoundedRect
         }
         Edit::ShapePoints(_) => {
-            item.kind == Kind::Rectangle
+            matches!(item.kind, Kind::Rectangle | Kind::Ellipse)
                 && matches!(crate::markup::resolved_shape(item), ShapeKind::Star | ShapeKind::Polygon)
         }
         Edit::ShapeRatio(_) => {
-            item.kind == Kind::Rectangle && crate::markup::resolved_shape(item) == ShapeKind::Star
+            matches!(item.kind, Kind::Rectangle | Kind::Ellipse) && crate::markup::resolved_shape(item) == ShapeKind::Star
         }
         Edit::Color(ColorTarget::ShapeFill, _) => {
             matches!(item.kind, Kind::Rectangle | Kind::Ellipse | Kind::Chip | Kind::Frame | Kind::Page)
@@ -318,6 +320,7 @@ pub fn is_compatible(item: &Node, edit: &Edit) -> bool {
         | Edit::FontFamily(_)
         | Edit::Align(_)
         | Edit::Bullets
+        | Edit::Numbered
         | Edit::Checklist
         | Edit::Bold(_)
         | Edit::Italic(_)
@@ -351,6 +354,7 @@ pub fn apply(item: &mut Node, edit: &Edit) {
         Edit::BoxFill(fill) => set_box_fill(item, fill.clone()),
         Edit::Align(align) => set_align(item, *align),
         Edit::Bullets => toggle_bullets(item),
+        Edit::Numbered => toggle_numbered(item),
         Edit::Checklist => toggle_checklist(item),
         Edit::Compact(compact) => set_compact(item, *compact),
         Edit::AutoSize(auto) => set_auto_size(item, *auto),
@@ -386,6 +390,17 @@ pub fn apply(item: &mut Node, edit: &Edit) {
         Edit::Color(target, color) => apply_color_target(item, *target, color.clone()),
         Edit::SyncTableSize => sync_table_size(item),
         Edit::Name(name) => {
+            if item.kind == Kind::Swatch && item.name.trim().is_empty() != name.trim().is_empty() {
+                // Preserve the old two-line band's proportions and the user's resized width.
+                // The compact foot has just enough room for the centred hex line.
+                let foot = 23.9 * item.font_size / 9.5;
+                let band_ratio = crate::theme::CANVAS_SWATCH_BAND;
+                item.height = if name.trim().is_empty() {
+                    item.height * band_ratio + foot
+                } else {
+                    (item.height - foot).max(0.) / band_ratio
+                }.clamp(1., 1e8);
+            }
             item.name = name.clone();
             if item.kind == Kind::Table {
                 sync_table_size(item);
@@ -620,6 +635,7 @@ pub fn color_for_target(item: &Node, target: ColorTarget) -> String {
     match target {
         ColorTarget::TextColor => summarize_text(item).color,
         ColorTarget::BoxFill => summarize_text(item).box_fill,
+        ColorTarget::ShapeFill if item.kind == Kind::Frame && item.fill.len() < 7 => item.stroke.clone(),
         ColorTarget::ShapeFill | ColorTarget::SwatchFill | ColorTarget::TableFill => item.fill.clone(),
         ColorTarget::StrokeColor => item.stroke.clone(),
     }
@@ -633,6 +649,12 @@ pub fn apply_color_target(item: &mut Node, target: ColorTarget, color: String) {
     match target {
         ColorTarget::TextColor => set_text_color(item, normalize_clearable_color(&color)),
         ColorTarget::BoxFill => set_box_fill(item, normalize_clearable_color(&color)),
+        ColorTarget::ShapeFill if item.kind == Kind::Frame => {
+            // One pick colours the section: tint and border together.
+            item.fill = normalize_clearable_color(&color);
+            item.stroke = if item.fill.len() >= 7 { item.fill.clone() } else { "#a3aebe".into() };
+            item.stroke_width = item.stroke_width.max(2.);
+        }
         ColorTarget::ShapeFill => item.fill = normalize_clearable_color(&color),
         ColorTarget::SwatchFill => item.fill = color,
         ColorTarget::TableFill => {
@@ -738,13 +760,85 @@ pub fn set_align(item: &mut Node, align: u8) {
     }
 }
 
-fn replace_text_preserving_runs(item: &mut Node, next: String) {
+pub(crate) fn replace_text_preserving_runs(item: &mut Node, next: String) {
     if next != item.text {
         if let Some(format) = item.text_format.take() {
             item.text_format = Some(text::retext(format, &item.text, &next));
         }
         item.text = next;
     }
+}
+
+/// Split a leading numbered list prefix (`"1. "`, `"12. "`, ...) from `line`.
+/// Returns `(number, body)` when `line` starts with one or more ASCII digits followed by `". "`.
+pub fn parse_numbered_prefix(line: &str) -> Option<(usize, &str)> {
+    let digits = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let body = line[digits..].strip_prefix(". ")?;
+    let num = line[..digits].parse::<usize>().ok()?;
+    Some((num, body))
+}
+
+fn strip_list_prefix(line: &str) -> &str {
+    line.strip_prefix("• ")
+        .or_else(|| line.strip_prefix("☐ "))
+        .or_else(|| line.strip_prefix("☑ "))
+        .or_else(|| parse_numbered_prefix(line).map(|(_, body)| body))
+        .unwrap_or(line)
+}
+
+fn renumber_lines_tracking_offsets(lines: &[String], offsets: &[usize]) -> (String, Vec<usize>) {
+    let mut out = String::new();
+    let mut mapped = offsets.to_vec();
+    let mut next_num = 1usize;
+    let mut raw_pos = 0usize;
+    let mut out_pos = 0usize;
+    let mut updated = vec![false; offsets.len()];
+    for (idx, line) in lines.iter().enumerate() {
+        let raw_len = line.chars().count();
+        let (emitted, old_prefix_len, new_prefix_len) = if let Some((_, body)) = parse_numbered_prefix(line) {
+            let prefix = format!("{next_num}. ");
+            let p_len = prefix.chars().count();
+            let old_p_len = raw_len - body.chars().count();
+            next_num += 1;
+            (format!("{prefix}{body}"), old_p_len, p_len)
+        } else {
+            next_num = 1;
+            (line.clone(), 0, 0)
+        };
+        let emitted_len = emitted.chars().count();
+        let line_end = raw_pos + raw_len;
+        for (i, &off) in offsets.iter().enumerate() {
+            if !updated[i] && off <= line_end {
+                let in_line = off.saturating_sub(raw_pos);
+                mapped[i] = if old_prefix_len > 0 || new_prefix_len > 0 {
+                    if in_line <= old_prefix_len {
+                        out_pos + in_line.min(new_prefix_len)
+                    } else {
+                        out_pos + new_prefix_len + (in_line - old_prefix_len)
+                    }
+                } else {
+                    out_pos + in_line
+                };
+                updated[i] = true;
+            }
+        }
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&emitted);
+        raw_pos = line_end + 1;
+        out_pos += emitted_len + 1;
+    }
+    let final_len = out.chars().count();
+    for (i, u) in updated.iter().enumerate() {
+        if !u {
+            mapped[i] = final_len;
+        }
+    }
+    (out, mapped)
 }
 
 /// Toggle bullet prefixes and preserve text formatting spans.
@@ -759,13 +853,156 @@ pub fn toggle_bullets(item: &mut Node) {
             } else if all_bulleted {
                 line.strip_prefix("• ").unwrap_or(line).to_owned()
             } else {
-                let body = line.strip_prefix("☐ ").or_else(|| line.strip_prefix("☑ ")).unwrap_or(line);
-                format!("• {body}")
+                format!("• {}", strip_list_prefix(line))
             }
         })
         .collect::<Vec<_>>()
         .join("\n");
     replace_text_preserving_runs(item, next);
+}
+
+/// Toggle numbered list prefixes (`"1. "`, `"2. "`, ...) on all lines and preserve text formatting spans.
+pub fn toggle_numbered(item: &mut Node) {
+    let _ = toggle_numbered_range(item, None, None);
+}
+
+/// Toggle numbered list prefixes on `para_range` (0-based line indices `start..end`, or all lines
+/// when `None`), renumbering every run of consecutive numbered lines. When `selection` (char
+/// offsets) is provided, returns the updated selection shifted for prefix edits and renumbering.
+pub fn toggle_numbered_range(
+    item: &mut Node,
+    para_range: Option<(usize, usize)>,
+    selection: Option<std::ops::Range<usize>>,
+) -> Option<std::ops::Range<usize>> {
+    let orig_lines: Vec<&str> = item.text.split('\n').collect();
+    let line_count = orig_lines.len();
+    let (lo, hi) = match para_range {
+        Some((s, e)) => (s.min(line_count), e.min(line_count)),
+        None => (0, line_count),
+    };
+    if lo >= hi {
+        return selection;
+    }
+    let slice = &orig_lines[lo..hi];
+    let has_content = slice.iter().any(|line| !line.trim().is_empty());
+    let all_numbered = has_content
+        && slice.iter().all(|line| line.trim().is_empty() || parse_numbered_prefix(line).is_some());
+
+    let mut offsets = match selection.clone() {
+        Some(r) => vec![r.start, r.end],
+        None => Vec::new(),
+    };
+
+    let mut next_lines: Vec<String> = Vec::with_capacity(line_count);
+    let mut raw_pos = 0usize;
+    let mut stage_pos = 0usize;
+    let mut stage_offsets = offsets.clone();
+    let mut mapped_stage = vec![false; offsets.len()];
+
+    if !has_content && line_count == 1 && lo == 0 {
+        next_lines.push("1. ".to_owned());
+        for off in &mut stage_offsets {
+            *off = 3;
+        }
+        mapped_stage.fill(true);
+    } else {
+        for (idx, line) in orig_lines.iter().enumerate() {
+            let raw_len = line.chars().count();
+            let (next_line, delta_prefix, old_p_len, new_p_len) = if idx >= lo && idx < hi && !line.trim().is_empty() {
+                if all_numbered {
+                    let body = parse_numbered_prefix(line).map_or(*line, |(_, b)| b);
+                    let old_p = raw_len - body.chars().count();
+                    (body.to_owned(), true, old_p, 0)
+                } else if parse_numbered_prefix(line).is_some() {
+                    ((*line).to_owned(), false, 0, 0)
+                } else {
+                    let body = strip_list_prefix(line);
+                    let old_p = raw_len - body.chars().count();
+                    (format!("1. {body}"), true, old_p, 3)
+                }
+            } else {
+                ((*line).to_owned(), false, 0, 0)
+            };
+            let next_len = next_line.chars().count();
+            let line_end = raw_pos + raw_len;
+            for (i, &off) in offsets.iter().enumerate() {
+                if !mapped_stage[i] && off <= line_end {
+                    let in_line = off.saturating_sub(raw_pos);
+                    stage_offsets[i] = if delta_prefix {
+                        if old_p_len == 0 && new_p_len > 0 {
+                            stage_pos + new_p_len + in_line
+                        } else if in_line <= old_p_len {
+                            stage_pos + in_line.min(new_p_len)
+                        } else {
+                            stage_pos + new_p_len + (in_line - old_p_len)
+                        }
+                    } else {
+                        stage_pos + in_line
+                    };
+                    mapped_stage[i] = true;
+                }
+            }
+            next_lines.push(next_line);
+            raw_pos = line_end + 1;
+            stage_pos += next_len + 1;
+        }
+        let stage_total = next_lines.iter().map(|l| l.chars().count()).sum::<usize>() + line_count.saturating_sub(1);
+        for (i, m) in mapped_stage.iter().enumerate() {
+            if !m {
+                stage_offsets[i] = stage_total;
+            }
+        }
+    }
+
+    offsets = stage_offsets;
+    let (renumbered, final_offsets) = renumber_lines_tracking_offsets(&next_lines, &offsets);
+    replace_text_preserving_runs(item, renumbered);
+    selection.map(|_| final_offsets[0]..final_offsets[1])
+}
+
+/// Handle plain `Enter` on a numbered list line (`text` with Unicode char offsets `range`).
+/// Returns `Some((next_text, next_caret))` when handled:
+/// - On a non-empty numbered item (with caret at or after the prefix), inserts `"\n{n+1}. "` and
+///   renumbers consecutive numbered lines.
+/// - On an empty numbered item (whitespace-only body), strips the item prefix to end the list.
+/// Returns `None` for non-numbered lines so the shell inserts a normal newline.
+pub fn continue_numbered_on_enter(text: &str, range: std::ops::Range<usize>) -> Option<(String, usize)> {
+    let total_chars = text.chars().count();
+    let sel_start = range.start.min(range.end).min(total_chars);
+    let sel_end = range.start.max(range.end).min(total_chars);
+
+    let char_to_byte = |pos: usize| text.char_indices().nth(pos).map_or(text.len(), |(i, _)| i);
+    let line_start = text[..char_to_byte(sel_start)]
+        .rfind('\n')
+        .map_or(0, |b| text[..=b].chars().count());
+    let line_end = text[char_to_byte(sel_start)..]
+        .find('\n')
+        .map_or(total_chars, |rel| sel_start + text[char_to_byte(sel_start)..char_to_byte(sel_start) + rel].chars().count());
+
+    let line = &text[char_to_byte(line_start)..char_to_byte(line_end)];
+    let (num, body) = parse_numbered_prefix(line)?;
+    let prefix_len = line.chars().count() - body.chars().count();
+
+    let (staged, caret) = if body.trim().is_empty() {
+        let mut s = String::with_capacity(text.len());
+        s.push_str(&text[..char_to_byte(line_start)]);
+        s.push_str(&text[char_to_byte(line_end)..]);
+        (s, line_start)
+    } else if sel_start < line_start + prefix_len && sel_start == sel_end {
+        return None;
+    } else {
+        let insert = format!("\n{}. ", num + 1);
+        let insert_len = insert.chars().count();
+        let mut s = String::with_capacity(text.len() + insert.len());
+        s.push_str(&text[..char_to_byte(sel_start)]);
+        s.push_str(&insert);
+        s.push_str(&text[char_to_byte(sel_end)..]);
+        (s, sel_start + insert_len)
+    };
+
+    let lines: Vec<String> = staged.split('\n').map(str::to_owned).collect();
+    let (renumbered, mapped) = renumber_lines_tracking_offsets(&lines, &[caret]);
+    Some((renumbered, mapped[0]))
 }
 
 /// Toggle `"☐ "` / `"☑ "` checklist prefixes and preserve text formatting spans.
@@ -792,8 +1029,7 @@ pub fn toggle_checklist(item: &mut Node) {
                 } else if line.starts_with("☐ ") || line.starts_with("☑ ") {
                     (*line).to_owned()
                 } else {
-                    let body = line.strip_prefix("• ").unwrap_or(line);
-                    format!("☐ {body}")
+                    format!("☐ {}", strip_list_prefix(line))
                 }
             })
             .collect::<Vec<_>>()
@@ -910,6 +1146,42 @@ mod tests {
             "fontSize": 24, "points": [], "asset": null, "url": null, "comment": ""
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn swatch_name_and_height_undo_and_sync_together() {
+        use crate::doc::Board;
+        use ref_editor::Command;
+
+        let mut swatch = sample(Kind::Swatch);
+        swatch.name = "Sky".into();
+        swatch.width = 275.; // A manually resized swatch keeps this width.
+        swatch.height = 240.;
+        swatch.font_size = 19.;
+        let mut board = Board::from_items("Swatches", vec![swatch.clone()], 1).unwrap();
+        let mut remote = Board::from_snapshot(&board.snapshot().unwrap(), 2).unwrap();
+        let id = vec![swatch.id.clone()];
+
+        let remove = crate::ops::edit(&board, &id, &Edit::Name(String::new())).unwrap();
+        board.commit(remove).unwrap();
+        let compact = board.get(&swatch.id).unwrap();
+        assert_eq!((compact.name.as_str(), compact.width), ("", 275.));
+        assert!((compact.height - (240. * crate::theme::CANVAS_SWATCH_BAND + 47.8)).abs() < 1e-9);
+        remote.import(&board.updates_since(&remote.version()).unwrap()).unwrap();
+        assert_eq!(remote.get(&swatch.id), Some(compact));
+
+        board.commit(Command::Undo).unwrap();
+        assert_eq!(board.get(&swatch.id), Some(&swatch));
+        assert!(!board.can_undo(), "the label and its size are one undo step");
+        remote.import(&board.updates_since(&remote.version()).unwrap()).unwrap();
+        assert_eq!(remote.get(&swatch.id), Some(&swatch));
+
+        board.commit(Command::Redo).unwrap();
+        let restore = crate::ops::edit(&board, &id, &Edit::Name("Sky".into())).unwrap();
+        board.commit(restore).unwrap();
+        let restored = board.get(&swatch.id).unwrap();
+        assert_eq!((restored.name.as_str(), restored.width), (swatch.name.as_str(), swatch.width));
+        assert!((restored.height - swatch.height).abs() < 1e-9);
     }
 
     #[test]

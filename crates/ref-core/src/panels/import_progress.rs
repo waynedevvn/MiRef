@@ -82,6 +82,7 @@ pub fn reading_label(file_name: &str) -> String {
 
 /// Begin tracking a board import and open the Import progress dialog.
 pub fn start(core: &mut Core, file_name: impl Into<String>, total_bytes: u64) {
+    cut!();
     start_job(core, 0, "", file_name, total_bytes);
 }
 
@@ -93,6 +94,7 @@ pub fn start_job(
     file_name: impl Into<String>,
     total_bytes: u64,
 ) {
+    cut!();
     let now = core.device.now_ms();
     core.sync.import_progress = Some(Progress {
         job_id,
@@ -116,6 +118,7 @@ pub fn on_step(
     dropped_images: usize,
     warnings: Vec<String>,
 ) -> Vec<Effect> {
+    cut!();
     let now = core.device.now_ms();
     let Some(progress) = core.sync.import_progress.as_mut() else {
         return Vec::new();
@@ -150,6 +153,7 @@ pub fn on_finish(
     job_id: u64,
     result: Result<crate::library::PreparedBoardImport, String>,
 ) -> Vec<Effect> {
+    cut!();
     let Some(progress) = core.sync.import_progress.clone() else {
         crate::pur_page::sweep(core, job_id);
         return Vec::new();
@@ -231,6 +235,7 @@ pub fn update(
     dropped_images: usize,
     warnings: Vec<String>,
 ) {
+    cut!();
     let now = core.device.now_ms();
     if let Some(progress) = core.sync.import_progress.as_mut() {
         progress.media_done = media_done;
@@ -244,6 +249,7 @@ pub fn update(
 
 /// Mark the running import as finished.
 pub fn finish(core: &mut Core) {
+    cut!();
     let now = core.device.now_ms();
     if let Some(progress) = core.sync.import_progress.as_mut() {
         progress.finished = true;
@@ -254,6 +260,7 @@ pub fn finish(core: &mut Core) {
 
 /// Clear any active import progress state.
 pub fn clear(core: &mut Core) {
+    cut!();
     core.sync.import_progress = None;
     if core.dialog == Some(Panel::ImportProgress) {
         core.dialog = None;
@@ -262,6 +269,7 @@ pub fn clear(core: &mut Core) {
 
 /// Update elapsed time on `Event::Tick` while an import is running.
 pub fn tick(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let now = core.device.now_ms();
     let Some(progress) = core.sync.import_progress.as_mut() else {
         return Vec::new();
@@ -329,6 +337,7 @@ fn stat_box(id: &str, label: &str, value: String) -> Node {
 
 /// Build the Import progress dialog tree when open and an import is tracked.
 pub fn build(core: &Core) -> Option<Node> {
+    cut!();
     if core.dialog != Some(Panel::ImportProgress) {
         return None;
     }
@@ -563,6 +572,7 @@ pub fn build(core: &Core) -> Option<Node> {
 
 /// Handle Cancel, Continue in background, or dialog close on the Import progress dialog.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    cut!();
     if core.dialog != Some(Panel::ImportProgress) || value != Value::Click {
         return Vec::new();
     }

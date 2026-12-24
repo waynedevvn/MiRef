@@ -59,11 +59,45 @@ pub fn pureref_format(mime: &str) -> Option<&'static str> {
     })
 }
 
+/// The decoder of a picture, within 32768 px a side and 256 MiB. An embedded board knows the formats a browser hands
+/// over (PNG, JPEG, WebP, GIF); every other build knows all of them.
+fn decoder(bytes: &[u8]) -> image::ImageResult<Box<dyn image::ImageDecoder + '_>> {
+    let input = std::io::Cursor::new(bytes);
+    #[cfg(feature = "embed")]
+    {
+        use image::{ImageDecoder as _, ImageFormat as F, codecs::{gif::GifDecoder, jpeg::JpegDecoder, png::PngDecoder, webp::WebPDecoder}};
+        let format = image::guess_format(bytes)?;
+        let mut decoder: Box<dyn image::ImageDecoder + '_> = match format {
+            F::Png => Box::new(PngDecoder::new(input)?),
+            F::Jpeg => Box::new(JpegDecoder::new(input)?),
+            F::WebP => Box::new(WebPDecoder::new(input)?),
+            F::Gif => Box::new(GifDecoder::new(input)?),
+            other => return Err(image::ImageError::Unsupported(image::error::ImageFormatHint::Exact(other).into())),
+        };
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(32768);
+        limits.max_image_height = Some(32768);
+        limits.max_alloc = Some(256 * 1024 * 1024);
+        decoder.set_limits(limits)?;
+        Ok(decoder)
+    }
+    #[cfg(not(feature = "embed"))]
+    Ok(Box::new(image::ImageReader::new(input).with_guessed_format()?.into_decoder()?))
+}
+
+/// Decode a picture as stored (no orientation applied). Like `image::load_from_memory`, a picture whose pixels need
+/// more than the default allocation limit (512 MiB) is refused before the buffer is made.
+pub fn load(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    use image::ImageDecoder as _;
+    let decoder = decoder(bytes)?;
+    image::Limits::default().reserve(decoder.total_bytes())?;
+    image::DynamicImage::from_decoder(decoder)
+}
+
 /// Decode a raster with its EXIF orientation applied once (PNG re-encodes, 1.x streams).
 pub fn decode_upright(bytes: &[u8]) -> anyhow::Result<image::DynamicImage> {
     use image::ImageDecoder as _;
-    let mut decoder =
-        image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?.into_decoder()?;
+    let mut decoder = decoder(bytes)?;
     let orientation = decoder.orientation()?;
     let mut img = image::DynamicImage::from_decoder(decoder)?;
     img.apply_orientation(orientation);
@@ -91,8 +125,7 @@ pub fn bmff_image_mime(bytes: &[u8]) -> Option<&'static str> {
 
 fn raster(bytes: &[u8]) -> Option<Probe> {
     use image::ImageDecoder as _;
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
-    let format = reader.format()?;
+    let format = image::guess_format(bytes).ok()?;
     let mime: &'static str = match format {
         image::ImageFormat::Png => "image/png",
         image::ImageFormat::Jpeg => "image/jpeg",
@@ -104,7 +137,7 @@ fn raster(bytes: &[u8]) -> Option<Probe> {
         image::ImageFormat::Ico => return ico(bytes),
         _ => return None,
     };
-    let mut decoder = reader.into_decoder().ok()?;
+    let mut decoder = decoder(bytes).ok()?;
     let (width, height) = decoder.dimensions();
     if width == 0 || height == 0 {
         return None;
@@ -414,6 +447,17 @@ fn svg(bytes: &[u8]) -> Option<Probe> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 54-byte BMP header that claims 20000×20000 px (1.2 GB of pixels).
+    #[cfg(not(feature = "embed"))]
+    #[test]
+    fn load_refuses_a_picture_too_big_for_memory() {
+        let mut bmp = b"BM".to_vec();
+        for v in [54u32, 0, 54, 40, 20_000, 20_000] { bmp.extend_from_slice(&v.to_le_bytes()); }
+        for v in [1u16, 24] { bmp.extend_from_slice(&v.to_le_bytes()); }
+        bmp.extend_from_slice(&[0; 24]);
+        assert!(matches!(load(&bmp), Err(image::ImageError::Limits(_))));
+    }
 
     fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();

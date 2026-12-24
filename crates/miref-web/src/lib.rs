@@ -34,6 +34,18 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+#[cfg(any(target_arch = "wasm32", test))]
+async fn deliver_screen_color(
+    inner: std::rc::Weak<RefCell<AppCore>>,
+    request: u32,
+    color: Option<String>,
+    available: bool,
+) -> Option<Rc<RefCell<AppCore>>> {
+    let inner = inner.upgrade()?;
+    inner.borrow_mut().screen_color(request, color.as_deref(), available);
+    Some(inner)
+}
+
 /// Panels a viewer shell draws (spec 6.3); `overlay` carries the focus-mode exit button.
 const VIEWER_PANELS: [Panel; 14] = [
     Panel::TopBar,
@@ -54,6 +66,10 @@ const VIEWER_PANELS: [Panel; 14] = [
 
 /// Panels an editor shell draws (spec 6.2). Not in step 2: library, versions, LAN, gallery,
 /// shortcuts, about and tables.
+const EMBED_HIDDEN: [Panel; 8] = [
+    Panel::TopBar, Panel::MainMenu, Panel::Share, Panel::Comments, Panel::ItemComments, Panel::Pages, Panel::Slideshow,
+    Panel::Empty,
+];
 const EDITOR_PANELS: [Panel; 26] = [
     Panel::TopBar,
     Panel::Dock,
@@ -119,6 +135,7 @@ pub enum ShellEffect {
     /// The core moved the caret or selection (UTF-16 offsets into the text area's value).
     TextSelection { start: usize, end: usize },
     EndEdit,
+    PickScreenColor { request: u32 },
     PickFile { purpose: String, extensions: Vec<String>, multiple: bool },
     ReadClipboard,
     Fetch { url: String, purpose: String },
@@ -149,6 +166,8 @@ pub enum ShellEffect {
     RenderPng { name: String, render: PngRender },
     /// `Effect::SaveFile`: offer the bytes to the browser as one download.
     Download { name: String, bytes: Vec<u8> },
+    /// `Effect::SaveFileAs`: ask for a file name, download under that name, and rename the board to its stem.
+    DownloadAs { name: String, bytes: Vec<u8>, prompt: String },
     /// `Effect::SaveFiles`: download each file (web has no folder picker and no zip dependency).
     DownloadFiles { files: Vec<(String, Vec<u8>)> },
     /// `Effect::ImageOutputs`: per-image downloads or one clipboard image the shell reads from its blob store
@@ -337,10 +356,16 @@ pub struct AppCore {
     editing: Option<String>,
     /// The text selection `(characters, backward)` the shell's text area holds, as last sent either way.
     shell_selection: Option<(std::ops::Range<usize>, bool)>,
+    /// The text value the shell's text area holds, as last sent either way.
+    shell_text: Option<String>,
     /// Last hover position of a mouse or pen (for the overlay's cursor), `None` for touch.
     hover: Option<[f64; 2]>,
     /// Pending async sync startups requested during the latest dispatch (consumed by wasm `App`).
+    /// Set in embed mode ([`AppCore::embed_open`]): whether the page lets this person edit.
+    embed: Option<bool>,
     pending_spawns: Vec<SpawnRequest>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    pending_clipboards: Vec<(ref_core::ops::BrowserClipboard, Option<PngRender>)>,
     #[cfg(any(target_arch = "wasm32", test))]
     pending_adjust_pick: Option<AdjustPixelRead>,
     #[cfg(any(target_arch = "wasm32", test))]
@@ -460,6 +485,11 @@ struct AdjustPixelRead {
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
+fn load_pixels(bytes: &[u8]) -> Option<image::DynamicImage> {
+    if cfg!(feature = "embed") { ref_core::embed::decode(bytes) } else { image::load_from_memory(bytes).ok() }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
 fn sample_rgba_image(image: &image::RgbaImage, uv: [f64; 2]) -> Option<[u8; 4]> {
     let w = image.width();
     let h = image.height();
@@ -527,8 +557,12 @@ impl AppCore {
             serve_scope: if opts.touch { ServeScope::Own } else { ServeScope::All },
             editing: None,
             shell_selection: None,
+            shell_text: None,
             hover: None,
             pending_spawns: Vec::new(),
+            embed: None,
+            #[cfg(any(target_arch = "wasm32", test))]
+            pending_clipboards: Vec::new(),
             #[cfg(any(target_arch = "wasm32", test))]
             pending_adjust_pick: None,
             #[cfg(any(target_arch = "wasm32", test))]
@@ -590,6 +624,47 @@ impl AppCore {
         self.host.wake();
     }
 
+    /// Open the items of a page that embeds MiRef: no link, no sync, no library. `can_edit` false shows them only.
+    pub fn embed_open(&mut self, payload: &str, can_edit: bool) -> Result<(), String> {
+        self.embed = Some(can_edit);
+        self.core.set_capabilities(Capabilities::embed_editor());
+        let effects = ref_core::embed::open(&mut self.core, payload).map_err(|e| e.to_string());
+        if !can_edit {
+            self.core.set_capabilities(Capabilities::viewer());
+        }
+        self.fitted_board = None;
+        self.sent = false;
+        self.apply_effects(effects?, false);
+        self.host.wake();
+        Ok(())
+    }
+
+    /// Insert items, selected, as one undo step.
+    pub fn embed_insert(&mut self, payload: &str, place: ref_core::embed::Place) -> Result<(), String> {
+        let effects = ref_core::embed::insert(&mut self.core, payload, place).map_err(|e| e.to_string())?;
+        self.apply_effects(effects, false);
+        self.host.wake();
+        Ok(())
+    }
+
+    /// Set a preference of the embedded board for this visit (theme, language, grid).
+    pub fn embed_set(&mut self, key: &str, value: &str) {
+        let value = match value {
+            "true" | "false" => ref_core::settings::Value::Bool(value == "true"),
+            _ => ref_core::settings::Value::Text(value.to_owned()),
+        };
+        self.dispatch_event(Event::Set(key.to_owned(), value));
+        self.host.wake();
+    }
+
+    /// Change fields of items (`[{"id","fields"}]`) and delete items (`[{"id","delete":true}]`) as one undo step.
+    pub fn embed_patch(&mut self, changes: &str) -> Result<(), String> {
+        let effects = ref_core::embed::patch(&mut self.core, changes).map_err(|e| e.to_string())?;
+        self.apply_effects(effects, false);
+        self.host.wake();
+        Ok(())
+    }
+
     pub fn open_link(&mut self, href: &str, guest_name: &str) {
         self.auth.member_link = ref_core::sync::parse_board_link(href).ok()
             .filter(|link| link.grant.is_none() && link.peer.is_some())
@@ -611,7 +686,12 @@ impl AppCore {
             ));
         }
         self.denied = false;
-        self.dispatch_event(Event::OpenLink(href.to_owned()));
+        if ref_core::sync::is_boards_page(href) {
+            let effects = self.core.show_shared_boards();
+            self.apply_effects(effects, false);
+        } else {
+            self.dispatch_event(Event::OpenLink(href.to_owned()));
+        }
         if !ref_core::identity::author_id(&self.core).starts_with("google:") {
             let nonce = ref_core::access::identity_nonce(&self.node_id);
             if let Some(session) = self.cached_auth(&nonce) {
@@ -707,6 +787,14 @@ impl AppCore {
                 let _ = self.session_store().remove(WEB_SESSION);
                 Vec::new()
             }
+            auth::Out::TokenQuiet { .. } => self.dispatch_auth(auth::In::NoToken),
+            // No key store in a browser.
+            auth::Out::AccountKey { .. } => self.dispatch_auth(auth::In::AccountKey {
+                sub: String::new(),
+                key: None,
+                key_gen: 0,
+                problem: Some(auth::StoreProblem::Unsupported),
+            }),
             auth::Out::CancelSignIn => {
                 self.auth.popup_state = None;
                 self.auth.verifying = None;
@@ -725,11 +813,13 @@ impl AppCore {
                     return self.auth_failure(auth::UNCONFIGURED_MSG);
                 }
                 let mut effects = self.rearm_member_link();
+                let cached = matches!(out, auth::Out::Token { .. });
                 let nonce = match out {
                     auth::Out::Token { nonce } => nonce,
                     _ => ref_core::access::identity_nonce(&self.node_id),
                 };
-                if let Some(session) = self.cached_auth(&nonce) {
+                // A plain sign-in wants Google's answer: the core asks for it when an owner refused the cached token.
+                if let Some(session) = cached.then(|| self.cached_auth(&nonce)).flatten() {
                     let incoming = auth::In::Token { nonce, token: session.token.clone() };
                     self.auth.verifying = Some(session);
                     effects.extend(self.dispatch_auth(incoming));
@@ -1123,11 +1213,30 @@ impl AppCore {
         self.dispatch_event(Event::Ui(panel, id.to_owned(), value));
     }
 
+    pub fn screen_color(&mut self, request: u32, color: Option<&str>, available: bool) {
+        let event = if available {
+            let rgba = color.and_then(|hex| {
+                let hex = hex.strip_prefix('#')?;
+                if hex.len() != 6 || !hex.is_ascii() { return None; }
+                Some([
+                    u8::from_str_radix(&hex[0..2], 16).ok()?,
+                    u8::from_str_radix(&hex[2..4], 16).ok()?,
+                    u8::from_str_radix(&hex[4..6], 16).ok()?,
+                    255,
+                ])
+            });
+            Event::ScreenColor { request, rgba }
+        } else {
+            Event::ScreenColorUnavailable { request }
+        };
+        self.dispatch_event(event);
+    }
+
     #[cfg(any(target_arch = "wasm32", test))]
     fn finish_adjust_pick(&mut self, pick: AdjustPixelRead, bytes: &[u8]) {
         self.reading_pixel_pick = false;
         if self.core.board_id().unwrap_or("") == pick.board
-            && let Some(image) = image::load_from_memory(bytes).ok().map(|img| img.to_rgba8())
+            && let Some(image) = load_pixels(bytes).map(|img| img.to_rgba8())
         {
             self.pixel_image_cache = Some(CachedPixelImage {
                 board: pick.board.clone(),
@@ -1183,6 +1292,7 @@ impl AppCore {
     /// The text area's whole value after an `input` event (also during composition).
     pub fn text_input(&mut self, value: &str) {
         let Some(id) = self.editing.clone() else { return };
+        self.shell_text = Some(value.to_owned());
         self.dispatch_event(Event::Text(id, value.to_owned()));
     }
 
@@ -1374,6 +1484,12 @@ impl AppCore {
         self.apply_effects(effects, false);
     }
 
+    /// The page was hidden or shown again.
+    pub fn set_away(&mut self, away: bool) {
+        let effects = self.core.set_away(away);
+        self.apply_effects(effects, false);
+    }
+
     /// The shell's blob store lost an original an output needs (`BlobStore.readOriginal`): fetch it now.
     pub fn request_blob(&mut self, board: &str, hash: &str) {
         let effects = self.core.request_blob(board, hash);
@@ -1415,6 +1531,10 @@ impl AppCore {
     /// Whether this shell draws `panel`: the editor panels for an editor, else only the step-1 viewer panels
     /// (spec 6.2, 6.3). The core also builds panels the web has no use for (library, versions, gallery).
     fn shows(&self, panel: Panel) -> bool {
+        // The embedding page has its own title, save, share and menus.
+        if self.embed.is_some() && EMBED_HIDDEN.contains(&panel) {
+            return false;
+        }
         if self.core.capabilities().edit {
             EDITOR_PANELS.contains(&panel)
         } else {
@@ -1438,6 +1558,15 @@ impl AppCore {
 
     pub fn take_effects(&mut self) -> Vec<ShellEffect> {
         std::mem::take(&mut self.effects)
+    }
+
+    fn queue_rich_clipboard(&mut self, text: String, render: Option<PngRender>) {
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some(request) = ref_core::ops::BrowserClipboard::from_copy(&self.core, &text) {
+            self.pending_clipboards.push((request, render));
+            return;
+        }
+        self.effects.push(ShellEffect::CopyRich { text, render });
     }
 
     pub fn theme_css(&self) -> String {
@@ -1553,6 +1682,8 @@ impl AppCore {
         match &event {
             ref_sync::SyncEvent::PeerUp { board, node, .. } => self.sync.note_peer_up(board, node),
             ref_sync::SyncEvent::PeerDown { board, node } => self.sync.note_peer_down(board, node),
+            #[cfg(debug_assertions)]
+            ref_sync::SyncEvent::PeerPath { board, node, path } => self.sync.note_peer_path(board, node, *path),
             _ => {}
         }
         let peers_changed = self.sync.peer_count(self.core.board_id()) != peers_before;
@@ -1594,7 +1725,20 @@ impl AppCore {
         }
         let is_access = matches!(input, net::In::Access { .. });
         let role = role_input(&input);
-        let effects = self.dispatch_raw(Event::Net(input));
+        let arrived = match &input {
+            net::In::BlobReady { hash, .. } => Some(hash.clone()),
+            _ => None,
+        };
+        let mut effects = self.dispatch_raw(Event::Net(input));
+        if let Some(hash) = arrived {
+            // One picture came: redraw the items that show it, not the whole board (every other picture would be
+            // set up again, once per file, for as long as the board loads).
+            for effect in &mut effects {
+                if matches!(effect, Effect::BoardChanged) {
+                    *effect = Effect::Items { changed: self.core.items_showing(&hash), deleted: Vec::new() };
+                }
+            }
+        }
         self.apply_effects_with(effects, is_access, role);
     }
 
@@ -1602,7 +1746,7 @@ impl AppCore {
     pub fn on_sync_boot_ready(
         &mut self,
         boot_gen: u64,
-        handle: ref_sync::SyncHandle,
+        handle: crate::sync_bridge::SyncHandle,
         user: ref_sync::UserInfo,
         relay_url: String,
     ) -> bool {
@@ -1628,13 +1772,16 @@ impl AppCore {
 
     /// Text of an unlocked item (the text area's value while it is edited).
     fn item_text(&self, id: &str) -> Option<String> {
-        self.core.board()?.get(id).filter(|i| !i.locked).map(|i| i.text.clone())
+        self.core.edit_text(id)
     }
 
     /// Set the capabilities, the panels, writing and serving from this device's role on the open board
     /// (spec 6.1, 6.2). Called after a dispatch that handled an access message or opened a board.
     /// Returns the effects of ending a text edit when the device lost write access.
     fn update_role(&mut self) -> (bool, Vec<Effect>) {
+        if self.embed.is_some() {
+            return (false, Vec::new()); // the embedding page decides, no board record does
+        }
         let mut caps = Capabilities::viewer();
         if let Some(board) = self.core.board_id() {
             let link_role = ref_core::keep::link_role(&self.core, board);
@@ -1684,6 +1831,7 @@ impl AppCore {
         effects.extend(self.dispatch_raw(Event::TextSelection(chars.clone())));
         let backward = self.core.text_selection_backward();
         self.shell_selection = Some((chars.clone(), backward));
+        self.shell_text = Some(text.clone());
         let lo = chars_to_utf16(&text, chars.start);
         let hi = chars_to_utf16(&text, chars.end);
         let (sel_start, sel_end) = if backward { (hi, lo) } else { (lo, hi) };
@@ -1702,6 +1850,7 @@ impl AppCore {
             return Vec::new();
         };
         self.shell_selection = None;
+        self.shell_text = None;
         self.effects.push(ShellEffect::EndEdit);
         let mut effects = self.dispatch_raw(Event::TextEnd);
         // The last keystrokes may be behind an in-flight append. Give the keeper transport time to
@@ -1872,7 +2021,7 @@ impl AppCore {
                     Effect::CopyRich { text, render } => {
                         let render = render.and_then(|request| self.map_png_request(request));
                         if !text.is_empty() || render.is_some() {
-                            self.effects.push(ShellEffect::CopyRich { text, render });
+                            self.queue_rich_clipboard(text, render);
                         }
                     }
                     Effect::CopyImage { bytes, .. } => {
@@ -1894,6 +2043,13 @@ impl AppCore {
                     }
                     Effect::SaveFile { name, bytes } => {
                         self.effects.push(ShellEffect::Download { name, bytes });
+                    }
+                    Effect::SaveFileAs { name, bytes } => {
+                        self.effects.push(ShellEffect::DownloadAs {
+                            name,
+                            bytes,
+                            prompt: ref_core::i18n::tr("Save As…").into_owned(),
+                        });
                     }
                     Effect::SaveFiles { files, .. } => {
                         self.effects.push(ShellEffect::DownloadFiles { files });
@@ -1919,6 +2075,9 @@ impl AppCore {
                     }
                     Effect::FocusUi(id) => {
                         self.effects.push(ShellEffect::FocusUi { id });
+                    }
+                    Effect::PickScreenColor { request } => {
+                        self.effects.push(ShellEffect::PickScreenColor { request });
                     }
                     #[cfg(any(target_arch = "wasm32", test))]
                     Effect::PickPixel { asset, uv } => {
@@ -2097,16 +2256,39 @@ impl AppCore {
             self.apply_effects(fit_later, false);
         }
 
-        // The core moved the caret or selection (pointer in the text, Up/Down/Home/End): tell the text area.
+        // The core changed the edited item's text or moved the caret/selection: tell the text area.
         if let Some(id) = self.editing.clone() {
             let selection = self.core.text_selection().map(|range| {
                 let backward = self.core.text_selection_backward();
                 (range, backward)
             });
-            if selection != self.shell_selection {
-                if let (Some((range, backward)), Some(text)) = (&selection, self.item_text(&id)) {
-                    let lo = chars_to_utf16(&text, range.start);
-                    let hi = chars_to_utf16(&text, range.end);
+            let text = self.item_text(&id);
+            if let Some(text) = text.as_ref()
+                && self.shell_text.as_deref() != Some(text.as_str())
+            {
+                let (sel_start, sel_end) = match &selection {
+                    Some((range, backward)) => {
+                        let lo = chars_to_utf16(text, range.start);
+                        let hi = chars_to_utf16(text, range.end);
+                        if *backward { (hi, lo) } else { (lo, hi) }
+                    }
+                    None => {
+                        let end = text.encode_utf16().count();
+                        (end, end)
+                    }
+                };
+                self.shell_text = Some(text.clone());
+                self.shell_selection = selection;
+                self.effects.push(ShellEffect::BeginEdit {
+                    id,
+                    text: text.clone(),
+                    sel_start,
+                    sel_end,
+                });
+            } else if selection != self.shell_selection {
+                if let (Some((range, backward)), Some(text)) = (&selection, text.as_ref()) {
+                    let lo = chars_to_utf16(text, range.start);
+                    let hi = chars_to_utf16(text, range.end);
                     // Anchor first: `start > end` matches the text sink's `ordered(a, b)` contract.
                     let (start, end) = if *backward { (hi, lo) } else { (lo, hi) };
                     self.effects.push(ShellEffect::TextSelection { start, end });
@@ -2194,6 +2376,7 @@ fn effect_variant_name(effect: &Effect) -> &'static str {
         Effect::BoardChanged => "BoardChanged",
         Effect::PickFile { .. } => "PickFile",
         Effect::SaveFile { .. } => "SaveFile",
+        Effect::SaveFileAs { .. } => "SaveFileAs",
         Effect::SaveFiles { .. } => "SaveFiles",
         Effect::OpenUrl(_) => "OpenUrl",
         Effect::RevealBoard(_) => "RevealBoard",
@@ -2204,7 +2387,9 @@ fn effect_variant_name(effect: &Effect) -> &'static str {
         Effect::ReadClipboard => "ReadClipboard",
         Effect::Net(_) => "Net",
         Effect::Auth(_) => "Auth",
+        Effect::Account(_) => "Account",
         Effect::PickPixel { .. } => "PickPixel",
+        Effect::PickScreenColor { .. } => "PickScreenColor",
         Effect::Media { .. } => "Media",
         Effect::Fetch { .. } => "Fetch",
         Effect::FetchAvatar { .. } => "FetchAvatar",
@@ -2231,6 +2416,12 @@ fn effect_variant_name(effect: &Effect) -> &'static str {
         Effect::SyncPurAssoc { .. } => "SyncPurAssoc",
         Effect::ConfigurePerf { .. } => "ConfigurePerf",
         Effect::ReadLog => "ReadLog",
+        // Linked images are native only: the web never offers Link or reads local paths.
+        Effect::ImportLinkedImages(_) => "ImportLinkedImages",
+        Effect::CheckLinkedImages(_) => "CheckLinkedImages",
+        Effect::ScanLinkedFolder(_) => "ScanLinkedFolder",
+        Effect::ReadLinkedOriginals(_) => "ReadLinkedOriginals",
+        Effect::CancelLinkedJob(_) => "CancelLinkedJob",
     }
 }
 
@@ -2255,9 +2446,12 @@ mod wasm_api {
     use super::*;
     use crate::host::js::{JsHost, parse_start_options};
     use crate::input::decode_ui_value;
+    #[cfg(not(feature = "embed"))]
     use crate::sync_bridge::WebBlobIo;
     use js_sys::{Array, Object, Reflect, Uint8Array};
+    #[cfg(not(feature = "embed"))]
     use std::rc::Weak;
+    #[cfg(not(feature = "embed"))]
     use std::sync::Arc;
     use wasm_bindgen::prelude::*;
 
@@ -2284,6 +2478,10 @@ mod wasm_api {
     fn shell_effect_to_js(effect: ShellEffect) -> JsValue {
         let obj = Object::new();
         match effect {
+            ShellEffect::PickScreenColor { request } => {
+                set_prop(&obj, "kind", JsValue::from_str("pickScreenColor"));
+                set_prop(&obj, "request", JsValue::from_f64(f64::from(request)));
+            }
             ShellEffect::OpenUrl { url } => {
                 set_prop(&obj, "kind", JsValue::from_str("openUrl"));
                 set_prop(&obj, "url", JsValue::from_str(&url));
@@ -2317,6 +2515,12 @@ mod wasm_api {
                 set_prop(&obj, "kind", JsValue::from_str("download"));
                 set_prop(&obj, "name", JsValue::from_str(&name));
                 set_prop(&obj, "bytes", Uint8Array::from(bytes.as_slice()).into());
+            }
+            ShellEffect::DownloadAs { name, bytes, prompt } => {
+                set_prop(&obj, "kind", JsValue::from_str("downloadAs"));
+                set_prop(&obj, "name", JsValue::from_str(&name));
+                set_prop(&obj, "bytes", Uint8Array::from(bytes.as_slice()).into());
+                set_prop(&obj, "prompt", JsValue::from_str(&prompt));
             }
             ShellEffect::ExtractFrame { id, asset, drag_out } => {
                 set_prop(&obj, "kind", JsValue::from_str("extractFrame"));
@@ -2511,6 +2715,82 @@ mod wasm_api {
         host.blob_read(board, asset, 0, size).await
     }
 
+    #[wasm_bindgen(inline_js = "
+        export async function writeMediaCut(payload) {
+            const mime = 'application/x-miref+json';
+            const blob = payload.then(text => new Blob([text], { type: mime }));
+            blob.catch(() => {});
+            await navigator.clipboard.write([new ClipboardItem({ ['web ' + mime]: blob })]);
+        }
+    ")]
+    extern "C" {
+        #[wasm_bindgen(js_name = writeMediaCut)]
+        fn write_media_cut(payload: &js_sys::Promise) -> js_sys::Promise;
+    }
+
+    async fn checked_clipboard_text(
+        host: &dyn HostPort, request: &ref_core::ops::BrowserClipboard, max: u64,
+    ) -> Option<String> {
+        let mut originals = std::collections::BTreeMap::new();
+        for hash in &request.hashes {
+            let (board, size) = adjust_blob_location(host, &request.board, hash)?;
+            if size > max { return None; }
+            let bytes = host.blob_read(board, hash, 0, size).await?;
+            originals.insert(hash.clone(), bytes);
+        }
+        request.checked_payload(originals, max)
+    }
+
+    fn spawn_clipboard_reads(rc: &Rc<RefCell<AppCore>>) {
+        let (host, pending, max) = {
+            let Ok(mut inner) = rc.try_borrow_mut() else { return };
+            (inner.host(), std::mem::take(&mut inner.pending_clipboards), inner.core.media_limits().max_file_bytes)
+        };
+        for (request, render) in pending {
+            let weak = Rc::downgrade(rc);
+            let host = host.clone();
+            if request.is_cut() {
+                let request = Rc::new(request);
+                let read = request.clone();
+                let read_host = host.clone();
+                let payload = wasm_bindgen_futures::future_to_promise(async move {
+                    checked_clipboard_text(&*read_host, &read, max).await
+                        .map(|text| JsValue::from_str(&text)).ok_or(JsValue::NULL)
+                });
+                // Begin the write inside the Cut gesture and await the private clipboard flavour.
+                let write = write_media_cut(&payload);
+                wasm_bindgen_futures::spawn_local(async move {
+                    let ready = wasm_bindgen_futures::JsFuture::from(write).await.is_ok();
+                    let Some(rc) = weak.upgrade() else { return };
+                    let mut inner = rc.borrow_mut();
+                    let effects = if ready {
+                        request.finish_cut(&mut inner.core)
+                    } else {
+                        vec![Effect::Error(ref_core::i18n::tr("Could not finish copying items. Try again.").into_owned())]
+                    };
+                    inner.apply_effects(effects, false);
+                    host.wake();
+                });
+            } else {
+                wasm_bindgen_futures::spawn_local(async move {
+                    let checked = checked_clipboard_text(&*host, &request, max).await;
+                    let Some(rc) = weak.upgrade() else { return };
+                    let mut inner = rc.borrow_mut();
+                    match checked {
+                        Some(text) => {
+                            let render = render.filter(|_| inner.core.board_id() == Some(&request.board));
+                            inner.effects.push(ShellEffect::CopyRich { text, render });
+                        }
+                        None => inner.apply_effects(vec![Effect::Error(
+                            ref_core::i18n::tr("Original image file is unavailable.").into_owned(),
+                        )], false),
+                    }
+                    host.wake();
+                });
+            }
+        }
+    }
+
     fn spawn_adjust_reads(rc: &Rc<RefCell<AppCore>>) {
         let (host, histogram, pixel) = {
             let Ok(mut inner) = rc.try_borrow_mut() else { return };
@@ -2575,6 +2855,7 @@ mod wasm_api {
     }
 
     fn drain_and_spawn(rc: &Rc<RefCell<AppCore>>) {
+        spawn_clipboard_reads(rc);
         spawn_adjust_reads(rc);
         let (spawns, host, store_state, node_key) = {
             let Ok(mut inner) = rc.try_borrow_mut() else {
@@ -2586,11 +2867,15 @@ mod wasm_api {
             }
             (spawns, inner.host(), inner.store_state(), inner.node_key())
         };
+        #[cfg(feature = "embed")]
+        let _ = (spawns, host, store_state, node_key); // an embedded board has nobody to sync with
+        #[cfg(not(feature = "embed"))]
         for (boot_gen, relay_url, user, serve) in spawns {
             spawn_web_sync(Rc::downgrade(rc), host.clone(), store_state.clone(), node_key, boot_gen, relay_url, user, serve);
         }
     }
 
+    #[cfg(not(feature = "embed"))]
     #[allow(clippy::too_many_arguments)]
     fn spawn_web_sync(
         weak: Weak<RefCell<AppCore>>,
@@ -2765,6 +3050,54 @@ mod wasm_api {
             }
         }
 
+        /// Open items supplied by the embedding page (`ref_core::embed`).
+        #[wasm_bindgen(js_name = embedOpen)]
+        pub fn embed_open(&self, payload: &str, can_edit: bool) -> Result<(), JsValue> {
+            let result = self.inner.borrow_mut().embed_open(payload, can_edit);
+            drain_and_spawn(&self.inner);
+            result.map_err(|e| JsValue::from_str(&e))
+        }
+
+        /// Insert items centred at a point: of the board (`world`), of the canvas in CSS pixels, or in the middle of the view.
+        #[wasm_bindgen(js_name = embedInsert)]
+        pub fn embed_insert(&self, payload: &str, x: Option<f64>, y: Option<f64>, world: Option<bool>) -> Result<(), JsValue> {
+            use ref_core::embed::Place;
+            let place = x.zip(y).map_or(Place::View, |(x, y)| if world == Some(true) { Place::World([x, y]) } else { Place::Screen([x, y]) });
+            let result = self.inner.borrow_mut().embed_insert(payload, place);
+            drain_and_spawn(&self.inner);
+            result.map_err(|e| JsValue::from_str(&e))
+        }
+
+        #[wasm_bindgen(js_name = embedPatch)]
+        pub fn embed_patch(&self, changes: &str) -> Result<(), JsValue> {
+            let result = self.inner.borrow_mut().embed_patch(changes);
+            drain_and_spawn(&self.inner);
+            result.map_err(|e| JsValue::from_str(&e))
+        }
+
+        #[wasm_bindgen(js_name = embedSet)]
+        pub fn embed_set(&self, key: &str, value: &str) {
+            self.inner.borrow_mut().embed_set(key, value);
+            drain_and_spawn(&self.inner);
+        }
+
+        /// The board as `{items, groups, assets, svg}` JSON.
+        #[wasm_bindgen(js_name = embedExport)]
+        pub fn embed_export(&self) -> String {
+            ref_core::embed::export(self.inner.borrow().core())
+        }
+
+        #[wasm_bindgen(js_name = embedSelection)]
+        pub fn embed_selection(&self) -> Vec<String> {
+            self.inner.borrow().core().selection().to_vec()
+        }
+
+        /// Counts up with every change of the board.
+        #[wasm_bindgen(js_name = embedRevision)]
+        pub fn embed_revision(&self) -> f64 {
+            ref_core::embed::revision(self.inner.borrow().core()) as f64
+        }
+
         /// Dev/e2e-only local editable board fixture (compiled out of release builds).
         #[cfg(feature = "dev-links")]
         #[wasm_bindgen(js_name = openLocalFixture)]
@@ -2861,6 +3194,18 @@ mod wasm_api {
             drain_and_spawn(&self.inner);
         }
 
+        #[wasm_bindgen(js_name = screenColor)]
+        pub fn screen_color(&self, request: u32, color: Option<String>, available: bool) {
+            let inner = Rc::downgrade(&self.inner);
+            // The host may answer synchronously while another App call holds the mutable borrow.
+            wasm_bindgen_futures::spawn_local(async move {
+                let Some(inner) = deliver_screen_color(inner, request, color, available).await else { return };
+                drain_and_spawn(&inner);
+                let host = inner.borrow().host();
+                host.wake();
+            });
+        }
+
         #[wasm_bindgen(js_name = takeFrames)]
         pub fn take_frames(&self) -> Array {
             let frames = self
@@ -2891,6 +3236,18 @@ mod wasm_api {
         pub fn panel(&self, name: &str) -> JsValue {
             match self.inner.try_borrow().ok().and_then(|inner| inner.panel_json(name)) {
                 Some(json) => JsValue::from_str(&json),
+                None => JsValue::NULL,
+            }
+        }
+
+        /// Place the measured media bar in the visible canvas rectangle (CSS pixels).
+        #[wasm_bindgen(js_name = playerPosition)]
+        pub fn player_position(&self, width: f32, height: f32, x: f32, y: f32, w: f32, h: f32) -> JsValue {
+            let Ok(inner) = self.inner.try_borrow() else {
+                return JsValue::NULL;
+            };
+            match ref_core::panels::player::position(&inner.core, [width, height], [x, y, w, h]) {
+                Some([left, top]) => Array::of2(&left.into(), &top.into()).into(),
                 None => JsValue::NULL,
             }
         }
@@ -3204,6 +3561,12 @@ mod wasm_api {
             self.with(AppCore::flush);
         }
 
+        /// The page was hidden (`true`) or shown again.
+        #[wasm_bindgen(js_name = setAway)]
+        pub fn set_away(&self, away: bool) {
+            self.with(|app| app.set_away(away));
+        }
+
         /// `{ unsent, uploads }`: unsent local edits and the hashes of own blobs no peer has yet.
         pub fn pending(&self) -> JsValue {
             let pending = self.inner.try_borrow().map(|inner| inner.pending()).unwrap_or_default();
@@ -3219,6 +3582,29 @@ mod wasm_api {
                 pins.push(&JsValue::from_str(&hash));
             }
             set_prop(&obj, "pins", pins.into());
+            obj.into()
+        }
+
+        /// Selected peer paths and WebRTC carrier byte counts for debug/e2e builds.
+        #[cfg(debug_assertions)]
+        #[wasm_bindgen(js_name = rtcDiagnostics)]
+        pub fn rtc_diagnostics(&self) -> JsValue {
+            let Ok(inner) = self.inner.try_borrow() else { return JsValue::NULL };
+            let obj = Object::new();
+            let paths = Object::new();
+            if let Some(peers) = inner.core.board_id().and_then(|board| inner.sync.peer_paths(board)) {
+                for (node, path) in peers {
+                    set_prop(&paths, node, JsValue::from_str(path.as_str()));
+                }
+            }
+            set_prop(&obj, "paths", paths.into());
+            if let Some((sent, recv)) = inner.sync.webrtc_bytes() {
+                set_prop(&obj, "sentBytes", JsValue::from_f64(sent as f64));
+                set_prop(&obj, "recvBytes", JsValue::from_f64(recv as f64));
+                set_prop(&obj, "statsAvailable", JsValue::TRUE);
+            } else {
+                set_prop(&obj, "statsAvailable", JsValue::FALSE);
+            }
             obj.into()
         }
 
@@ -3555,6 +3941,59 @@ mod tests {
         assert_eq!(render.node_ids.len(), 1);
     }
 
+    fn linked_clipboard_source() -> (AppCore, String, Vec<u8>) {
+        let original = png_bytes(40, 24);
+        let hash = blake3::hash(&original).to_hex().to_string();
+        let mut img = make_image_node("linked_img", 0.0, 0.0, 200.0, 200.0, &hash);
+        img.linked_image = Some(ref_editor::LinkedImage {
+            for_asset: hash.clone(),
+            preview: "a".repeat(64),
+            binding: "0123456789abcdef-1".into(),
+        });
+        let note = make_note_node("note", 240.0, 0.0, "Alongside the image");
+        let (mut app, host) = app_with_role("linked_source", vec![img, note], Role::Editor, false);
+        host.blob_put("linked_source", &hash, &original);
+        app.dispatch_event(Event::Run(Action::SelectAll));
+        app.take_effects();
+        (app, hash, original)
+    }
+
+    #[test]
+    fn browser_linked_clipboard_pastes_the_original_into_another_library() {
+        let (mut source, hash, original) = linked_clipboard_source();
+        source.dispatch_event(Event::Run(Action::Copy));
+        let (request, _) = source.pending_clipboards.pop().unwrap();
+        assert!(!request.is_cut());
+        let payload = request.checked_payload(BTreeMap::from([(hash.clone(), original.clone())]), 1024 * 1024).unwrap();
+
+        let (mut target, host) = app_with_role("linked_target", vec![], Role::Editor, false);
+        let effects = ref_core::ops::paste(&mut target.core, &payload);
+        assert!(!effects.iter().any(|effect| matches!(effect, Effect::Error(_))), "{effects:?}");
+        let items = target.core.board().unwrap().items();
+        assert_eq!(items.len(), 2);
+        let image = items.iter().find(|item| item.kind == ref_editor::Kind::Image).unwrap();
+        assert!(image.linked_image.is_none());
+        assert_eq!(image.asset.as_deref(), Some(hash.as_str()));
+        assert_eq!(&*host.puts.borrow(), &[("linked_target".into(), hash, original.len())]);
+    }
+
+    #[test]
+    fn browser_linked_cut_waits_for_a_checked_clipboard_write() {
+        let (mut source, hash, original) = linked_clipboard_source();
+        source.dispatch_event(Event::Run(Action::Cut));
+        assert!(source.core.board().unwrap().get("linked_img").is_some());
+        let (request, _) = source.pending_clipboards.pop().unwrap();
+        assert!(request.is_cut());
+        assert!(request.checked_payload(BTreeMap::from([(hash.clone(), vec![0])]), 1024 * 1024).is_none());
+        assert!(source.core.board().unwrap().get("linked_img").is_some());
+        let payload = request.checked_payload(BTreeMap::from([(hash, original)]), 1024 * 1024).unwrap();
+        assert!(!payload.contains("pendingCut"));
+        assert!(source.core.board().unwrap().get("linked_img").is_some());
+        let effects = request.finish_cut(&mut source.core);
+        assert!(!effects.iter().any(|effect| matches!(effect, Effect::Error(_))), "{effects:?}");
+        assert!(source.core.board().unwrap().get("linked_img").is_none());
+    }
+
     #[test]
     fn image_copy_and_save_actions_hand_blob_references_to_the_shell() {
         let bytes = png_bytes(40, 24);
@@ -3586,6 +4025,31 @@ mod tests {
                     if items.len() == 1 && items[0].name == "hero.png" && items[0].hash == hash && items[0].edit.is_none()
             )), "{action:?} on web downloads the original by reference: {save_fx:?}");
         }
+    }
+
+    #[test]
+    fn save_file_as_maps_to_download_as_with_translated_prompt() {
+        let (mut app, _) = app_with_role("save_as", Vec::new(), Role::Editor, false);
+        app.apply_effects(
+            vec![Effect::SaveFileAs { name: "Board.mir".into(), bytes: vec![1, 2, 3] }],
+            false,
+        );
+        let fx = app.take_effects();
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            ShellEffect::DownloadAs { name, bytes, prompt }
+                if name == "Board.mir" && bytes == &[1, 2, 3] && !prompt.is_empty()
+        )), "SaveFileAs must map to DownloadAs with a prompt: {fx:?}");
+
+        app.apply_effects(
+            vec![Effect::SaveFile { name: "Board copy.mir".into(), bytes: vec![4, 5] }],
+            false,
+        );
+        let copy_fx = app.take_effects();
+        assert!(copy_fx.iter().any(|e| matches!(
+            e,
+            ShellEffect::Download { name, bytes } if name == "Board copy.mir" && bytes == &[4, 5]
+        )), "SaveFile must stay Download: {copy_fx:?}");
     }
 
     fn make_image_node(id: &str, x: f64, y: f64, w: f64, h: f64, asset: &str) -> ref_editor::Node {
@@ -3725,6 +4189,10 @@ mod tests {
         assert_eq!(count(&fx, &ShellEffect::Fullscreen { on: false }), 1, "{fx:?}");
     }
 
+    fn resets(frame: &[u8]) -> bool {
+        ref_canvas::protocol::decode(frame).unwrap().ops.iter().any(|op| matches!(op, ref_canvas::protocol::Op::Reset))
+    }
+
     #[test]
     fn b3_blob_ready_wakes_the_shell() {
         let hash = "4".repeat(64);
@@ -3736,7 +4204,9 @@ mod tests {
         let wakes = host.wakes.get();
         host.blobs.borrow_mut().insert(("b3_board".into(), hash.clone()));
         app.blob_ready("b3_board", &hash);
-        assert!(!app.take_frames().is_empty(), "a stored image redraws its item");
+        let frames = app.take_frames();
+        assert!(!frames.is_empty(), "a stored image redraws its item");
+        assert!(frames.iter().all(|f| !resets(f)), "and leaves the rest of the board alone");
         assert!(host.wakes.get() > wakes, "blobReady must wake the shell");
     }
 
@@ -3938,6 +4408,11 @@ mod tests {
         click(&mut app, 1);
         app.ui("selection", "sel:adjust", UiValue::Click);
         app.ui("selection", "sel:adjust:eyedropper", UiValue::Click);
+        let request = app.take_effects().into_iter().find_map(|effect| match effect {
+            ShellEffect::PickScreenColor { request } => Some(request),
+            _ => None,
+        }).expect("system picker request");
+        app.screen_color(request, None, false);
         click(&mut app, 2);
         let stale = app.pending_adjust_pick.take().expect("first pixel read");
         click(&mut app, 3);
@@ -3949,6 +4424,32 @@ mod tests {
         let adjust = app.core.board().unwrap().committed("img").unwrap().adjust.unwrap();
         assert_eq!((adjust.temperature, adjust.tint), ref_core::color::white_balance_from_sample(0, 0, 90));
         assert_eq!(app.core.tool(), ref_core::tool::Tool::Select);
+    }
+
+    #[test]
+    fn screen_color_result_waits_for_a_busy_app() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        for color in [Some("#abcdef"), None] {
+            let (mut app, _) = app_with_role("screen_picker", vec![], Role::Editor, false);
+            app.dispatch_event(Event::Run(Action::Tool(ref_core::tool::Tool::Eyedropper)));
+            let request = app.take_effects().into_iter().find_map(|e| match e {
+                ShellEffect::PickScreenColor { request } => Some(request),
+                _ => None,
+            }).expect("picker request");
+            let app = Rc::new(RefCell::new(app));
+            let busy = app.borrow_mut();
+            let task = deliver_screen_color(Rc::downgrade(&app), request, color.map(str::to_owned), true);
+            drop(busy);
+            let mut task = std::pin::pin!(task);
+            assert!(matches!(task.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Ready(Some(_))));
+            if color.is_some() {
+                assert!(app.borrow_mut().take_effects().iter().any(|e| matches!(e, ShellEffect::Copy { text } if text == "#abcdef")));
+            } else {
+                assert_eq!(app.borrow().core.tool(), ref_core::tool::Tool::Select);
+            }
+        }
     }
 
     /// Screen centre of an item under the current camera.
@@ -4752,7 +5253,7 @@ mod tests {
             assert_eq!(ref_core::identity::author_id(&web.core), "google:web-test-sub");
             if role == Role::Editor {
                 web.dispatch_event(Event::Run(Action::OpenSettings));
-                web.ui("settings", "settings:nav", UiValue::Text("system".into()));
+                web.ui("settings", "settings:nav", UiValue::Text("account".into()));
                 assert!(web.panel_json("settings").expect("settings").contains("\"settings:sign-out\""));
                 web.ui("settings", "settings:sign-out", UiValue::Click);
             } else {
@@ -5358,5 +5859,30 @@ mod tests {
         assert!(!app.chrome_pinned());
         app.ui("topBar", "topbar:pin", UiValue::Click);
         assert!(app.chrome_pinned());
+    }
+
+    #[test]
+    fn settings_hides_auto_optimize_and_rules_on_web() {
+        let (mut app, _host) = app_with_role("opt_hidden", Vec::new(), Role::Owner, false);
+        app.dispatch_event(Event::Set(
+            "autoOptimizeImages".into(),
+            ref_core::settings::Value::Bool(true),
+        ));
+        app.dispatch_event(Event::Run(Action::OpenSettings));
+        app.ui("settings", "settings:nav", UiValue::Text("images".into()));
+        let json = app.panel_json("settings").expect("settings panel");
+        for hidden in [
+            "group:OptimizeRules",
+            "settings:optrule:add",
+            "setting:autoOptimizeImages",
+            "setting:autoOptimizeMaxSize",
+            "setting:autoOptimizeFormat",
+            "setting:autoOptimizeJpgQuality",
+            "setting:autoOptimizeRules",
+        ] {
+            assert!(!json.contains(hidden), "unexpected {hidden} in web settings");
+        }
+        app.ui("settings", "settings:optrule:add", UiValue::Click);
+        assert!(ref_core::optimize_rules::load(&app.core).is_empty());
     }
 }

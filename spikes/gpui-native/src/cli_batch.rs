@@ -326,8 +326,10 @@ mod tests {
 
     #[test]
     fn batch_loads_packs_saves_and_exports_a_fixture_pur() {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/note-styles.pur");
+        // Embedded, so the test binary also runs on a machine without the source tree (Windows VM).
         let out = tempfile::tempdir().unwrap();
+        let fixture = out.path().join("note-styles.pur");
+        std::fs::write(&fixture, include_bytes!("../../../fixtures/note-styles.pur")).unwrap();
         let (pur, png) = (out.path().join("saved.pur"), out.path().join("scene.png"));
         let ini = out.path().join("p.ini");
         std::fs::write(&ini, "[General]\ngenerateSceneThumbnails=false\n").unwrap();

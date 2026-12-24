@@ -66,6 +66,7 @@ pub fn board_items() -> Vec<Node> {
     for (n, (hex, name)) in [("#18364a", "Deep sea"), ("#4cc390", "Ghost teal"), ("#e4a145", "Old gold"),
         ("#c94552", "Kraken red"), ("#2d213d", "Abyss")].into_iter().enumerate() {
         let mut swatch = rect(&format!("swatch-{n}"), Kind::Swatch, [56. + 70. * n as f64, 121.1, 62., 82.9], name, hex, hex);
+        swatch.font_size = at(9.5);
         swatch.shadow = true;
         items.push(swatch);
     }
@@ -537,8 +538,8 @@ pub fn share_owner(core: &mut Core) {
         &state,
     );
     core.access.invite_email = "tuan@example.com".into();
-    core.access.request_roles.insert("kien-node".into(), crate::access::Role::Editor);
-    core.access.request_roles.insert("sofia-node".into(), crate::access::Role::Viewer);
+    core.access.request_roles.insert(crate::access::role_key(&board, "kien-node"), crate::access::Role::Editor);
+    core.access.request_roles.insert(crate::access::role_key(&board, "sofia-node"), crate::access::Role::Viewer);
     core.access.requests.entry(board).or_default().extend([
         ("kien-node".into(), crate::access::Request { node: "kien-node".into(), link: None, verified: true, user: crate::auth::User {
             sub: "kien".into(), email: "kien@example.com".into(), name: "Kien Pham".into(), picture: String::new(),
@@ -585,6 +586,28 @@ pub fn share_guest_waiting(core: &mut Core) {
     core.sync.sessions.entry(board).or_default().peers.insert("4f8a9c1b7e2d6f0a".into(), crate::net::PeerUser {
         name: "Mai Tran".into(), email: "mai@example.com".into(), color: String::new(), picture: String::new(),
     });
+}
+
+/// The Shared tab of Your boards, over the demo library.
+pub fn shared_boards(core: &mut Core) {
+    let boards: Vec<String> = crate::library::list(core).into_iter().map(|b| b.id).take(2).collect();
+    let [first, second] = boards.as_slice() else { return };
+    crate::access::fixture_shared(core, [first, second]).expect("fixture shared boards");
+}
+
+/// The trash with two boards in it.
+pub fn trash(core: &mut Core) {
+    let boards: Vec<String> = crate::library::list(core).into_iter().map(|b| b.id).skip(2).take(2).collect();
+    for id in &boards { crate::library::trash(core, id, Default::default()); }
+    core.library.show_trash = true;
+}
+
+/// The question before a shared board is deleted, over the demo library.
+pub fn delete_shared_board(core: &mut Core) {
+    let Some(first) = crate::library::list(core).into_iter().next().map(|b| b.id) else { return };
+    shared_boards(core);
+    core.access.list_shared = false;
+    crate::panels::devices::ask_delete(core, &first);
 }
 
 /// Seed the board and both access alerts while leaving the canvas visible.

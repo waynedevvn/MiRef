@@ -6,6 +6,8 @@ license.workspace = true
 
 [features]
 default = ["native"]
+# See ref-core: only the picture formats a browser hands over are decoded.
+embed = []
 native = ["dep:rusqlite", "dep:tempfile", "dep:resvg", "dep:avif-parse", "dep:rav1d", "dep:libc"]
 
 [dependencies]

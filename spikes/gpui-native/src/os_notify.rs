@@ -24,6 +24,8 @@ pub(crate) enum OsNoteEvent {
 pub(crate) enum ClickAction {
     ActivateOnly,
     ActivateAndShowUpdate(Event),
+    /// A join request's notification: the board it is about.
+    ShowRequest(String),
 }
 
 pub(crate) fn init(cx: &mut App, mut on_event: impl FnMut(OsNoteEvent, &mut App) + 'static) {
@@ -84,7 +86,10 @@ pub(crate) fn handle_event(
                 {
                     ClickAction::ActivateAndShowUpdate(Event::ShowUpdate(status))
                 }
-                _ => ClickAction::ActivateOnly,
+                _ => match crate::access_alerts::board_of(&key) {
+                    Some(board) => ClickAction::ShowRequest(board.to_owned()),
+                    None => ClickAction::ActivateOnly,
+                },
             };
             Some(action)
         }
@@ -140,6 +145,12 @@ mod tests {
         assert!(matches!(
             handle_event(OsNoteEvent::Clicked("notice:test".into()), &c),
             Some(ClickAction::ActivateOnly)
+        ));
+
+        // A join request names its board.
+        assert!(matches!(
+            handle_event(OsNoteEvent::Clicked("join:board-1|an@example.com".into()), &c),
+            Some(ClickAction::ShowRequest(board)) if board == "board-1"
         ));
 
         // Non-actionable update status only activates.

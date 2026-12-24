@@ -9,6 +9,10 @@ mod pkce;
 mod refresh;
 mod store;
 
+#[cfg(debug_assertions)]
+pub use store::use_account_key_file;
+pub use store::{AccountKey, account_key_create, account_key_load, account_key_store};
+
 use anyhow::{anyhow, bail, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -157,11 +161,27 @@ impl Auth {
     pub fn access_token(&self) -> anyhow::Result<String> {
         self.rt.block_on(self.inner.access_token())
     }
+
+    /// The account key (devsync) stored for the Google account `sub` on this device.
+    pub fn account_key_load(&self, sub: &str) -> anyhow::Result<Option<AccountKey>> {
+        store::account_key_load(&self.inner.store_dir, sub)
+    }
+
+    /// Make an account key for `sub` and store it before returning (32 OS random bytes, generation 1).
+    pub fn account_key_create(&self, sub: &str) -> anyhow::Result<AccountKey> {
+        store::account_key_create(&self.inner.store_dir, sub)
+    }
+
+    /// Store `key` as the account key of `sub`.
+    pub fn account_key_store(&self, sub: &str, key: &AccountKey) -> anyhow::Result<()> {
+        store::account_key_store(&self.inner.store_dir, sub, key)
+    }
 }
 
 impl Inner {
     fn sign_out(&self) -> anyhow::Result<()> {
         *self.session.lock().unwrap() = None;
+        // The account key is per Google account and stays: signing out does not delete it.
         store::delete(&self.store_dir, &self.client_id)
     }
 

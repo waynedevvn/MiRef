@@ -26,17 +26,98 @@ describe('FileStore', () => {
     expect(again.get('doc')).toEqual(new Uint8Array([1, 2, 3]));
   });
 
-  it('flush hands every pending write to IndexedDB at once (pagehide)', async () => {
+  it('flush hands every pending write to IndexedDB at once (pagehide) and keeps dirty until oncomplete', async () => {
     let db = await openDb(factory);
+    let txs = 0;
+    const realTx = db.transaction.bind(db);
+    db.transaction = ((names: string | string[], mode?: IDBTransactionMode) => {
+      if (mode === 'readwrite') txs++;
+      return realTx(names, mode);
+    }) as typeof db.transaction;
     const fs = await FileStore.load(db);
     for (let i = 0; i < 20; i++) fs.write(`f${i}`, new Uint8Array([i]));
     expect(fs.pendingWrites).toBe(20);
-    const stored = fs.flush(); // synchronous hand-off: nothing is left waiting on a promise chain
-    expect(fs.pendingWrites).toBe(0);
+    const stored = fs.flush(); // synchronous hand-off, but dirty stays until oncomplete
+    expect(txs).toBe(1);
+    expect(fs.pendingWrites).toBe(20);
     await stored;
+    expect(fs.pendingWrites).toBe(0);
     db.close();
     db = await openDb(factory);
     expect((await FileStore.load(db)).snapshot().size).toBe(20);
+  });
+
+  it('keeps dirty entries on transaction abort and retries them on the next flush', async () => {
+    let db = await openDb(factory);
+    const realTx = db.transaction.bind(db);
+    let failNext = true;
+    db.transaction = ((names: string | string[], mode?: IDBTransactionMode) => {
+      const tx = realTx(names, mode);
+      if (mode === 'readwrite' && failNext) {
+        failNext = false;
+        const os = tx.objectStore.bind(tx);
+        tx.objectStore = ((n: string) => {
+          const o = os(n);
+          const put = o.put.bind(o);
+          o.put = (v: unknown, k?: IDBValidKey) => {
+            const req = put(v, k);
+            tx.abort();
+            return req;
+          };
+          return o;
+        }) as typeof tx.objectStore;
+      }
+      return tx;
+    }) as typeof db.transaction;
+    const fs = await FileStore.load(db);
+    fs.write('keep', new Uint8Array([42]));
+    fs.write('gone', new Uint8Array([7]));
+    fs.write('gone', null);
+    await fs.flush();
+    expect(fs.lastError).toBeTruthy();
+    expect(fs.pendingWrites).toBe(2);
+
+    // Retry on the next flush commits both the put and the delete.
+    await fs.flush();
+    expect(fs.pendingWrites).toBe(0);
+    db.close();
+    db = await openDb(factory);
+    const again = await FileStore.load(db);
+    expect(again.get('keep')).toEqual(new Uint8Array([42]));
+    expect(again.get('gone')).toBeUndefined();
+  });
+
+  it('keeps dirty entries on synchronous throw and preserves newer writes during an abort', async () => {
+    let db = await openDb(factory);
+    const realTx = db.transaction.bind(db);
+    let modeFail: 'throw' | 'abort' | 'ok' = 'throw';
+    db.transaction = ((names: string | string[], mode?: IDBTransactionMode) => {
+      if (mode === 'readwrite' && modeFail === 'throw') {
+        throw new DOMException('closed', 'InvalidStateError');
+      }
+      const tx = realTx(names, mode);
+      if (mode === 'readwrite' && modeFail === 'abort') {
+        modeFail = 'ok';
+        queueMicrotask(() => { try { tx.abort(); } catch { /* already done */ } });
+      }
+      return tx;
+    }) as typeof db.transaction;
+    const fs = await FileStore.load(db);
+    fs.write('doc', new Uint8Array([1]));
+    await fs.flush(); // also lets the scheduled microtask from write() hit 'throw'
+    expect(fs.pendingWrites).toBe(1);
+
+    // Start an aborting flush for v1, then overwrite with v2 before it settles.
+    modeFail = 'abort';
+    const first = fs.flush();
+    fs.write('doc', new Uint8Array([2]));
+    await first;
+    expect(fs.pendingWrites).toBe(1);
+    await fs.flush();
+    expect(fs.pendingWrites).toBe(0);
+    db.close();
+    db = await openDb(factory);
+    expect((await FileStore.load(db)).get('doc')).toEqual(new Uint8Array([2]));
   });
 
   it('writes behind on its own, latest value wins', async () => {

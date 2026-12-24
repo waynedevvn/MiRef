@@ -29,6 +29,14 @@ export interface Viewer {
   input: InputController;
   root: HTMLElement;
   platform: Platform;
+  rtcDiagnostics(): RtcDiagnostics | null;
+}
+
+export interface RtcDiagnostics {
+  paths: Record<string, string>;
+  statsAvailable: boolean;
+  sentBytes?: number;
+  recvBytes?: number;
 }
 
 export function osName(ua = navigator.userAgent): StartOptions['platform'] {
@@ -82,13 +90,15 @@ export async function startViewer(): Promise<Viewer | null> {
   }
 }
 
-async function mountViewer(
+export async function mountViewer(
   platform: Platform,
   start: (host: ReturnType<typeof createHost>, options: StartOptions) => App,
   wasmModule: WebAssembly.Module | null,
   nodeKey: Uint8Array,
   name: string,
   base: string,
+  /** A page that embeds MiRef opens its own items instead of the address bar's link (`../embed`). */
+  embed?: (app: App) => void,
 ): Promise<Viewer> {
   const root = el('miref-viewer');
   root.dataset.state = 'idle';
@@ -133,7 +143,7 @@ async function mountViewer(
   player = await FramePlayer.create({
     host: surface,
     app: core,
-    assets: blobStoreSource(platform.blobs, host.board),
+    assets: blobStoreSource(platform.blobs, embed ? () => '' : host.board),
     phone: platform.phone,
   });
   const frames = player;
@@ -259,9 +269,11 @@ async function mountViewer(
   vv?.addEventListener('resize', fit);
 
   // The whole href goes to the core, which parses it (spec 5); TS never reads the fragment.
-  core.openLink(document.URL, name);
+  if (embed) embed(core);
+  else core.openLink(document.URL, name);
   if (wokeEarly) input.wake();
   input.wake();
   updateStatus();
-  return { app: core, player: frames, input, root, platform };
+  const debugCore = core as App & { rtcDiagnostics?: () => RtcDiagnostics | null };
+  return { app: core, player: frames, input, root, platform, rtcDiagnostics: () => debugCore.rtcDiagnostics?.() ?? null };
 }

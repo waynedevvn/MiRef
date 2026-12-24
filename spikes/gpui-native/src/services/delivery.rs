@@ -25,7 +25,7 @@ use crate::session::{BoardSession, OrderedDrop, SendSlot};
 use crate::workspace::{SessionId, WindowId};
 use gpui_kit::{App, Window};
 use ref_core::last_dirs::Slot;
-use ref_core::{Effect, Event, auth, net};
+use ref_core::{Effect, Event, auth, hub, net};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -396,6 +396,9 @@ impl<W> DeliveryHub<W> {
                     out.push(match ev {
                         BrokerEvent::Net(incoming) => SessionEvent::Core(Event::Net(incoming)),
                         BrokerEvent::Auth(incoming) => SessionEvent::Core(Event::Auth(incoming)),
+                        BrokerEvent::Account(incoming) => {
+                            SessionEvent::Core(Event::Account(incoming))
+                        }
                         BrokerEvent::Update(status) => {
                             SessionEvent::Core(Event::UpdateStatus(status))
                         }
@@ -417,6 +420,8 @@ pub enum BackgroundEffect {
     RevealBoard(String),
     Net(net::Out),
     Auth(auth::Out),
+    /// Lead selection, a click for the lead, or the lead's view (`ref_core::hub`).
+    Account(hub::Out),
     Fetch { url: String, purpose: String, board: Option<String> },
     FetchAvatar { url: String },
     RunBoardImport { job_id: u64, board_id: String, name: String, bytes: Vec<u8> },
@@ -443,6 +448,11 @@ pub enum BackgroundEffect {
     SyncPurAssoc { file_assoc: bool, thumbnails: bool },
     ConfigurePerf { mode: String, cpu_pct: u8, screen_profile: bool },
     ReadLog,
+    ImportLinkedImages(ref_core::linked_images::ImportJob),
+    CheckLinkedImages(ref_core::linked_images::CheckJob),
+    ScanLinkedFolder(ref_core::linked_images::RelinkScanJob),
+    ReadLinkedOriginals(ref_core::linked_images::OriginalsJob),
+    CancelLinkedJob(u64),
 }
 
 /// Window-only and presentation effects routed strictly to the session's current mounted `WindowHost`.
@@ -472,10 +482,12 @@ pub enum WindowEffect {
     EndEdit,
     EditSelected,
     FocusUi(Option<String>),
+    PickScreenColor { request: u32 },
     PickPixel { asset: String, uv: [f64; 2] },
     PickFile { purpose: String, extensions: Vec<String> },
     PickFolder { purpose: String },
     SaveFile { name: String, bytes: Vec<u8> },
+    SaveFileAs { name: String, bytes: Vec<u8> },
     RenderPng { name: String, rect: [f64; 4], scale: f64, items: Vec<String> },
     CopyRich { text: String, render: Option<ref_core::PngRequest> },
     CaptureRegion,
@@ -618,6 +630,7 @@ pub fn route_effects<W: Copy>(
             // --- Always-run background / session-scoped effects ---
             Effect::Net(out) => routed.background.push(BackgroundEffect::Net(out)),
             Effect::Auth(out) => routed.background.push(BackgroundEffect::Auth(out)),
+            Effect::Account(out) => routed.background.push(BackgroundEffect::Account(out)),
             Effect::Fetch { url, purpose } => routed.background.push(BackgroundEffect::Fetch {
                 url,
                 purpose,
@@ -679,9 +692,29 @@ pub fn route_effects<W: Copy>(
                 routed.background.push(BackgroundEffect::ConfigurePerf { mode, cpu_pct, screen_profile })
             }
             Effect::ReadLog => routed.background.push(BackgroundEffect::ReadLog),
+            Effect::ImportLinkedImages(job) => {
+                routed.background.push(BackgroundEffect::ImportLinkedImages(job))
+            }
+            Effect::CheckLinkedImages(job) => {
+                routed.background.push(BackgroundEffect::CheckLinkedImages(job))
+            }
+            Effect::ScanLinkedFolder(job) => {
+                routed.background.push(BackgroundEffect::ScanLinkedFolder(job))
+            }
+            Effect::ReadLinkedOriginals(job) => {
+                routed.background.push(BackgroundEffect::ReadLinkedOriginals(job))
+            }
+            Effect::CancelLinkedJob(job_id) => {
+                routed.background.push(BackgroundEffect::CancelLinkedJob(job_id))
+            }
             Effect::SampleScreenPixel(at) => {
                 if target_window.is_some() {
                     win_effects.push(WindowEffect::SampleScreenPixel(at));
+                }
+            }
+            Effect::PickScreenColor { request } => {
+                if target_window.is_some() {
+                    win_effects.push(WindowEffect::PickScreenColor { request });
                 }
             }
             Effect::ExtractMediaFrame { id, drag_out } => {
@@ -834,6 +867,11 @@ pub fn route_effects<W: Copy>(
             Effect::SaveFile { name, bytes } => {
                 if target_window.is_some() {
                     win_effects.push(WindowEffect::SaveFile { name, bytes });
+                }
+            }
+            Effect::SaveFileAs { name, bytes } => {
+                if target_window.is_some() {
+                    win_effects.push(WindowEffect::SaveFileAs { name, bytes });
                 }
             }
             Effect::RenderPng { name, rect, scale, items } => {
@@ -1592,7 +1630,15 @@ mod tests {
         assert!(sender.send(SessionEvent::Tick));
         assert_eq!(hub.wake_receiver().try_recv().ok(), Some(sid));
         let drained = hub.drain_for_session(&session, Some(&broker));
-        assert_eq!(drained.len(), 1);
+        // The shell also names the lead core when the subscription is made.
+        assert_eq!(drained.len(), 2);
+        assert!(drained.iter().any(|event| matches!(event, SessionEvent::Tick)));
+        assert!(
+            drained.iter().any(|event| matches!(
+                event,
+                SessionEvent::Core(Event::Account(hub::In::Role { lead: true, .. }))
+            )),
+        );
 
         // Unregistering closes the session's broker subscription and drops future sends.
         session.close_final();

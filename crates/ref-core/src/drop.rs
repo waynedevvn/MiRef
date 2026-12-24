@@ -5016,6 +5016,37 @@ mod tests {
         let next_added = core.selection.iter().map(|id| board.get(id).unwrap()).find(|n| n.name == "first.png").unwrap();
         assert!((first_added.y, first_added.x) < (next_added.y, next_added.x), "packNewBy=order preserves drop order");
     }
+
+    #[test]
+    fn paste_and_url_drops_always_embed_even_when_default_storage_is_link() {
+        use crate::Store as _;
+        let (mut core, store, _now) = library::tests::setup();
+        library::tests::successful(library::create(&mut core, "LinkOff", ""));
+        let board = core.board_id().unwrap().to_owned();
+        let _ = core.settings.set(
+            crate::linked_images::SETTING_KEY,
+            crate::settings::Value::Text("link".into()),
+        );
+        assert_eq!(crate::linked_images::storage_for_import(&core), crate::linked_images::Storage::Link);
+
+        let png = tiny_png(12, 10, [10, 20, 30, 255]);
+        let h = blake3::hash(&png).to_hex().to_string();
+        core.dispatch(
+            Event::Drop(DropPayload {
+                items: vec![DropItem {
+                    local_files: vec![DropFile { name: "pasted.png".into(), bytes: png }],
+                    ..Default::default()
+                }],
+                from_paste: true,
+                ..Default::default()
+            }),
+            &Default::default(),
+        );
+        let node = core.board().unwrap().items()[0].clone();
+        assert!(node.linked_image.is_none(), "paste must embed");
+        assert!(store.read(&library::blob_path(Some(&board), &h).unwrap()).is_some());
+        assert_eq!(crate::linked_images::read_links(&store, &board).0.links.len(), 0);
+    }
 }
 
 // ---- v2 entry points (stubs from `v2-contracts`; docs/plans/2026-12-02-v2.md §2.1). The owning Wave 2/3 task fills them in. ----

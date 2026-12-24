@@ -1,8 +1,9 @@
 // MediaPool rules that do not need a GPU: players that started before their blob, poster sizes, controls.
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Renderer } from 'pixi.js';
-import { MediaPool, mediaLimits, posterSize, type MediaCandidate } from '../../src/canvas/media';
-import { animType, parseAnimatedWebP } from '../../src/canvas/webp-anim';
+import { Refresh } from '../../src/canvas/beat';
+import { MediaPool, frameDelay, mediaLimits, nextDue, posterSize, type MediaCandidate } from '../../src/canvas/media';
+import { animDelays, steadyDelay, animType, parseAnimatedGif, parseAnimatedWebP } from '../../src/canvas/webp-anim';
 import { isSvgHead, svgSize, withSize } from '../../src/canvas/svg';
 
 class FakeVideo {
@@ -158,6 +159,80 @@ describe('animated WebP', () => {
     // A canvas over Safari's 16 MP limit is refused (each side alone is allowed).
     const huge = chunk('VP8X', [0x12, 0, 0, 0, ...le(16383, 3), ...le(16383, 3)]);
     expect(parseAnimatedWebP(riff([...huge, ...anmf(0, 0, 10, 6, 80, 0, chunk('VP8L', [0x2f]))]))).toBeNull();
+  });
+
+  it('splits an animated GIF into frames a browser can decode one by one', async () => {
+    const table = [255, 0, 0, 0, 0, 255]; // two colours
+    const control = (disposal: number, cs: number) => [0x21, 0xf9, 4, disposal << 2, ...le(cs, 2), 0, 0];
+    const image = (x: number, y: number, w: number, h: number, own: number[] = []) =>
+      [0x2c, ...le(x, 2), ...le(y, 2), ...le(w, 2), ...le(h, 2), own.length ? 0x80 : 0, ...own, 2, 2, 0x4c, 1, 0];
+    const head = [...new TextEncoder().encode('GIF89a'), ...le(10, 2), ...le(6, 2), 0x80, 0, 0, ...table];
+    const loop = [0x21, 0xff, 11, ...new TextEncoder().encode('NETSCAPE2.0'), 3, 1, 0, 0, 0];
+    const file = new Uint8Array([...head, ...loop, ...control(1, 3), ...image(0, 0, 10, 6), ...control(3, 1), ...image(4, 2, 3, 2, table), 0x3b]);
+    const info = parseAnimatedGif(file)!;
+    expect([info.width, info.height, info.frames.length]).toEqual([10, 6, 2]);
+    const [a, b] = info.frames;
+    expect([a.w, a.h, a.duration, a.dispose, a.restore]).toEqual([10, 6, 30_000, false, false]);
+    expect([b.x, b.y, b.w, b.h, b.duration, b.dispose, b.restore]).toEqual([4, 2, 3, 2, 100_000, false, true]);
+    // Each still is a whole one-frame GIF at the frame's own size.
+    const still = new Uint8Array(await b.still.arrayBuffer());
+    expect([still[6], still[8], still[still.length - 1]]).toEqual([3, 2, 0x3b]);
+    expect(parseAnimatedGif(still as Uint8Array<ArrayBuffer>)).toBeNull();
+    expect(animDelays(file)).toEqual([30, 10]);
+    expect(animDelays(file.slice(0, 40))).toEqual([]);
+    // Cut inside the second frame: nothing left to animate.
+    expect(parseAnimatedGif(file.slice(0, file.length - 4))).toBeNull();
+  });
+
+  it('keeps the speed of the file when timers are late', () => {
+    expect([frameDelay(0), frameDelay(10_000), frameDelay(20_000), frameDelay(null)]).toEqual([100, 100, 20, 100]);
+    let due = 0, shown = 0;
+    while (due < 1000) { due = nextDue(due, 20, due + 5); shown++; }
+    expect(shown).toBe(50);
+    expect(nextDue(0, 20, 3000), 'a stall is not raced through').toBe(3020);
+  });
+
+  it('plays a rate rounded to hundredths evenly', () => {
+    expect(steadyDelay([30, 30, 40])).toBeCloseTo(100 / 3);
+    expect(steadyDelay([10, 20, 20])).toBeCloseTo(50 / 3);
+    for (const meant of [[30, 30, 30], [30, 30, 500], [0, 10, 10], [100, 150], [40]]) expect(steadyDelay(meant)).toBeNull();
+    const webp = riff([...chunk('VP8X', [0x12, 0, 0, 0, ...le(9, 3), ...le(5, 3)]), ...anmf(0, 0, 10, 6, 33, 0, chunk('VP8L', [0x2f])), ...anmf(0, 0, 10, 6, 34, 0, chunk('VP8L', [0x2f]))]);
+    expect(animDelays(webp)).toEqual([33, 34]);
+  });
+
+  it.each([60, 120])('shows a 30 fps file on evenly spaced refreshes at %i Hz', async (hz) => {
+    vi.useFakeTimers();
+    const period = 1000 / hz;
+    let now = 1000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    // Refreshes arrive on the display's grid, wherever the file started.
+    vi.stubGlobal('requestAnimationFrame', (cb: (at: number) => void) => {
+      now = (Math.floor(now / period + 1e-6) + 1) * period;
+      queueMicrotask(() => cb(now));
+      return 1;
+    });
+    vi.stubGlobal('cancelAnimationFrame', () => {});
+    try {
+      const refresh = new Refresh();
+      const step = 100 / 3;
+      let due = now + 3.1, at = 0;
+      const shown: number[] = [];
+      for (let i = 0; i < 90; i++) {
+        due = nextDue(at && refresh.whole(step) ? at : due, step, now);
+        now += 5; // drawing
+        const waiting = refresh.near(due);
+        now = Math.max(now, due - 40);
+        await vi.advanceTimersByTimeAsync(40);
+        at = await waiting;
+        shown.push(Math.round(at / period));
+      }
+      const gaps = new Set(shown.slice(1).map((v, i) => v - shown[i]).slice(30));
+      expect([...gaps]).toEqual([hz / 30]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
   });
 
   it('routes by the header, not the stored type', () => {

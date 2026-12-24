@@ -924,7 +924,7 @@ pub fn media_caption(item: &Node, camera: &Camera) -> Option<([f64; 4], String)>
     Some(([min_x, min_y, sw, sh], text.to_owned()))
 }
 
-fn to_local(item: &Node, world: [f64; 2]) -> [f64; 2] {
+pub(crate) fn to_local(item: &Node, world: [f64; 2]) -> [f64; 2] {
     if item.rotation == 0. {
         [world[0] - item.x, world[1] - item.y]
     } else {

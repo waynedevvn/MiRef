@@ -41,6 +41,7 @@ fn reply_draft_id(key: &str) -> String {
 /// focus on the canvas, so the first keys ran canvas hotkeys instead of writing a comment
 /// (QA 28/11). Replies take the same route through [`Effect::FocusUi`].
 pub fn composer_focus(core: &Core) -> Option<String> {
+    cut!();
     if !core.caps.comments || core.dialog != Some(Panel::Comments) || !is_item_mode(core) {
         return None;
     }
@@ -655,6 +656,7 @@ fn composer(core: &Core, target_id: Option<&str>, locked: bool) -> Node {
 /// Effective comment thread for `target_id` (`"@board"` or an item id): live `CommentsDoc` entries
 /// unioned with any unmigrated, non-tombstoned legacy entries from `Board`.
 pub fn effective_thread(core: &Core, target_id: &str) -> Option<Thread> {
+    cut!();
     let board = core.board.as_ref()?;
     let legacy = if target_id == BOARD {
         board.comment()
@@ -732,6 +734,7 @@ const BOARD: &str = BOARD_TARGET;
 
 /// Build the floating card with the selected item's thread (`21-comments`: beside the item).
 pub fn build_item(core: &Core) -> Option<Node> {
+    cut!();
     if !core.caps.comments || core.dialog != Some(Panel::Comments) || !is_item_mode(core) {
         return None;
     }
@@ -776,6 +779,7 @@ pub fn build_item(core: &Core) -> Option<Node> {
 /// Build the docked panel with the board's own thread (`Board::comment`) and items that have comments,
 /// grouped by item so clicking an item focuses it (`21-comments`).
 pub fn build(core: &Core) -> Option<Node> {
+    cut!();
     if !core.caps.comments || core.dialog != Some(Panel::Comments) {
         return None;
     }
@@ -859,6 +863,7 @@ pub fn build(core: &Core) -> Option<Node> {
 
 /// Handle a key press inside a Comments composer, reply, or edit field (`⌘Enter` submits, `Esc` cancels).
 pub fn handle_key(core: &mut Core, id: &str, chord: &crate::keys::Chord, text: String) -> Vec<Effect> {
+    cut!();
     if let Some(target_id) = id.strip_prefix("comments:draft:")
         && crate::keys::is_submit_chord(chord)
     {
@@ -913,6 +918,7 @@ pub fn handle_key(core: &mut Core, id: &str, chord: &crate::keys::Chord, text: S
 
 /// Commit an item comment, reply, edit, highlight toggle, priority selection, resolve/reopen, delete, or item focus.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    cut!();
     if matches!(id, "comments" | "comments:close") && matches!(value, Value::Click) {
         if core.dialog == Some(Panel::Comments) {
             core.dialog = None;

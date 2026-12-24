@@ -283,6 +283,5 @@ mod tests {
         assert_eq!(above_slot(true, false, true), Slot::NotTopmost);
         assert_eq!(above_slot(true, false, false), Slot::Keep, "MiRef itself keeps its slot");
         assert_eq!(above_slot(false, true, true), Slot::NotTopmost, "gone target falls back to normal");
-        let _ = WindowLevel::Normal;
     }
 }

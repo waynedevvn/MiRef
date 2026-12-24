@@ -2,6 +2,7 @@
 //! every field this person changed. A field goes back only while it still holds
 //! this person's value, so undo never erases what someone else did later.
 use super::{DEFAULT_UNDO_LIMIT, Editor, GROUP_FILLS, GROUP_LOCKS, GROUPS, GroupRecord, PARENTS, visible_group_fill};
+use super::{TAG_SHAPE_KEY, TAG_SHAPES};
 use anyhow::Result;
 use loro::{LoroMap, LoroValue, ToJson, ValueOrContainer};
 use serde_json::Value;
@@ -201,6 +202,7 @@ impl History {
 impl Editor {
     fn target_map(&self, target: &Target) -> LoroMap {
         match target {
+            Target::Item { key, .. } if key == TAG_SHAPE_KEY => self.doc.get_map(TAG_SHAPES),
             Target::Item { id, .. } => self.doc.get_map(format!("studio:item:{id}")),
             Target::Exists { .. } => self.doc.get_map("studio:items"),
             Target::Group { .. } => self.doc.get_map(GROUPS),
@@ -213,6 +215,7 @@ impl Editor {
     fn read_target(&self, target: &Target) -> Option<String> {
         let map = self.target_map(target);
         let key = match target {
+            Target::Item { id, key } if key == TAG_SHAPE_KEY => id.as_str(),
             Target::Item { key, .. } => key.as_str(),
             Target::Exists { id }
             | Target::Group { id }
@@ -238,6 +241,8 @@ impl Editor {
         let map = self.target_map(target);
         match (target, value) {
             (Target::Exists { id }, value) => map.insert(id, value.is_some())?,
+            (Target::Item { id, key }, Some(value)) if key == TAG_SHAPE_KEY => map.insert(id, value)?,
+            (Target::Item { id, key }, None) if key == TAG_SHAPE_KEY => map.delete(id)?,
             (Target::Item { key, .. }, Some(value)) => map.insert(key, value)?,
             (
                 Target::Group { id }
@@ -303,6 +308,9 @@ impl Editor {
                     stamp = stamp.wrapping_add(field_hash(key, text));
                 }
             });
+        if let Some(ValueOrContainer::Value(LoroValue::String(raw))) = self.doc.get_map(TAG_SHAPES).get(id) {
+            stamp = stamp.wrapping_add(field_hash(TAG_SHAPE_KEY, raw.as_str()));
+        }
         stamp
     }
     /// Writes a brand-new item as one history entry. Returns false when the id
@@ -320,7 +328,11 @@ impl Editor {
         let mut stamp = 0u64;
         for (key, value) in fields {
             let text = serde_json::to_string(value)?;
-            map.insert(key, text.as_str())?;
+            if key == TAG_SHAPE_KEY {
+                self.doc.get_map(TAG_SHAPES).insert(id, text.as_str())?;
+            } else {
+                map.insert(key, text.as_str())?;
+            }
             stamp = stamp.wrapping_add(field_hash(key, &text));
         }
         let after = Some(EXISTS.to_string());
@@ -577,6 +589,10 @@ impl Editor {
             let Target::Item { key, .. } = &change.target else {
                 continue;
             };
+            // Tag shapes live in a side map. Unknown values there use the pill fallback on read.
+            if key == TAG_SHAPE_KEY {
+                continue;
+            }
             match change.ends(redo).1 {
                 Some(next) => fields.insert(key.clone(), Value::String(next.clone())),
                 None => fields.remove(key),
@@ -585,9 +601,121 @@ impl Editor {
         Self::parse_item(value).is_ok()
     }
 
-    /// Return every asset hash referenced by the in-memory undo/redo/open history window.
-    pub fn history_assets(&self) -> std::collections::BTreeSet<String> {
+    /// Every link descriptor still reachable from the undo/redo window or a listed item's current fields.
+    pub fn history_links(&self) -> Vec<super::LinkedImage> {
+        self.history_link_items().unwrap_or_default().into_iter().map(|(_, link)| link).collect()
+    }
+
+    /// Link descriptors and their item IDs in the undo/redo window. The item is part of local authority.
+    pub fn history_link_items(&self) -> Result<Vec<(String, super::LinkedImage)>> {
+        let mut out = Vec::new();
+        let mut add = |id: &str, raw: &str| -> Result<()> {
+            if let Some(link) = serde_json::from_str::<Option<super::LinkedImage>>(raw)? {
+                link.validate_fields()?;
+                out.push((id.to_owned(), link));
+            }
+            Ok(())
+        };
+        let mut item_ids = HashSet::new();
+        for change in self.history.all_changes() {
+            if let Target::Exists { id } = &change.target {
+                item_ids.insert(id.as_str());
+            }
+            if let Target::Item { id, key } = &change.target {
+                item_ids.insert(id.as_str());
+                if key == "linkedImage" {
+                    for raw in [&change.before, &change.after].into_iter().flatten() {
+                        add(id, raw)?;
+                    }
+                }
+            }
+        }
+        for id in item_ids {
+            let map = self.doc.get_map(format!("studio:item:{id}"));
+            if let Some(val) = map.get("linkedImage") {
+                let value = val.get_deep_value().to_json_value();
+                add(id, value.as_str().ok_or_else(|| anyhow::anyhow!("Invalid history descriptor"))?)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The subset of [`Self::history_assets`] whose original bytes an undo/redo step may still need
+    /// locally: hashes of items that may have been embedded at some point in the window. A hash
+    /// used only by items that are linked now and never lost or gained a descriptor in the window
+    /// is left out (its preview, from `history_links`, is kept instead). Deleted items, items with
+    /// any embed/link transition and replaced hashes stay required (conservative).
+    pub fn history_embedded_assets(&self) -> std::collections::BTreeSet<String> {
         let mut out = std::collections::BTreeSet::new();
+        let mut hashes: std::collections::BTreeMap<&str, std::collections::BTreeSet<String>> =
+            std::collections::BTreeMap::new();
+        let mut transitions: HashSet<&str> = HashSet::new();
+        for change in self.history.all_changes() {
+            match &change.target {
+                Target::Exists { id } => {
+                    hashes.entry(id.as_str()).or_default();
+                }
+                Target::Item { id, key } => {
+                    let set = hashes.entry(id.as_str()).or_default();
+                    if key == "asset" {
+                        for raw in [&change.before, &change.after].into_iter().flatten() {
+                            if let Ok(Some(hash)) = serde_json::from_str::<Option<String>>(raw)
+                                && !hash.is_empty()
+                            {
+                                set.insert(hash);
+                            }
+                        }
+                    } else if key == "linkedImage" {
+                        let side = |raw: &Option<String>| {
+                            raw.as_deref()
+                                .and_then(|r| serde_json::from_str::<Option<super::LinkedImage>>(r).ok())
+                                .flatten()
+                                .is_some()
+                        };
+                        if !(side(&change.before) && side(&change.after)) {
+                            transitions.insert(id.as_str());
+                        }
+                    }
+                }
+                Target::Meta { key: "sources" } => {
+                    for raw in [&change.before, &change.after].into_iter().flatten() {
+                        if let Ok(sources) = serde_json::from_str::<Vec<super::Source>>(raw) {
+                            out.extend(sources.into_iter().map(|s| s.asset).filter(|a| !a.is_empty()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (id, mut set) in hashes {
+            let map = self.doc.get_map(format!("studio:item:{id}"));
+            let live = |key: &str| {
+                map.get(key)
+                    .and_then(|v| v.get_deep_value().to_json_value().as_str().map(str::to_owned))
+            };
+            if let Some(hash) = live("asset").and_then(|r| serde_json::from_str::<Option<String>>(&r).ok()).flatten()
+                && !hash.is_empty()
+            {
+                set.insert(hash);
+            }
+            let link = live("linkedImage")
+                .and_then(|r| serde_json::from_str::<Option<super::LinkedImage>>(&r).ok())
+                .flatten();
+            if let Some(link) = link
+                && !transitions.contains(id)
+            {
+                set.remove(&link.for_asset);
+            }
+            out.extend(set);
+        }
+        out
+    }
+
+    /// Return every asset hash referenced by the in-memory undo/redo/open history window.
+    /// Includes the preview hash of every link descriptor in that window.
+    pub fn history_assets(&self) -> std::collections::BTreeSet<String> {
+        let mut out: std::collections::BTreeSet<String> =
+            self.history_links().into_iter().map(|l| l.preview).collect();
         let mut item_ids = HashSet::new();
         for change in self.history.all_changes() {
             match &change.target {

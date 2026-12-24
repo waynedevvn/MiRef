@@ -31,6 +31,19 @@ pub struct Presence {
     pub live: Vec<u8>,
 }
 
+/// How traffic with one peer travels right now, fastest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PeerPath {
+    /// A local-network address.
+    Lan,
+    /// Straight over the Internet.
+    Direct,
+    /// Direct over a WebRTC data channel.
+    WebRtc,
+    /// Forwarded by a relay server.
+    Relay,
+}
+
 /// Something the transport reports to the core.
 #[derive(Clone, Debug, PartialEq)]
 pub enum In {
@@ -158,6 +171,13 @@ pub enum In {
         /// Postcard `ref_keep::wire::FromKeeper`.
         bytes: Vec<u8>,
     },
+    /// The keeper connection kept for the signed-in account (no board) is up.
+    KeeperAccountUp,
+    /// One `FromKeeper` frame that belongs to no board, still postcard encoded.
+    KeeperAccountFrame {
+        /// Postcard `ref_keep::wire::FromKeeper`.
+        bytes: Vec<u8>,
+    },
     /// A keep record a peer sent in `Ctrl::Keep`.
     KeepRecord {
         /// Board id.
@@ -186,6 +206,15 @@ pub enum In {
         node: String,
         /// The peer advertises `CAP_SHARE2`.
         share2: bool,
+    },
+    /// How traffic with a joined peer travels now.
+    PeerPath {
+        /// Board id.
+        board: String,
+        /// Peer node id.
+        node: String,
+        /// The selected path.
+        path: PeerPath,
     },
     /// A peer sent its comments-document version vector.
     CommentsHello {
@@ -329,6 +358,17 @@ pub enum Out {
     KeepSend {
         /// Board id.
         board: String,
+        /// Postcard `ref_keep::wire::ToKeeper`.
+        frame: Vec<u8>,
+    },
+    /// Keep a connection to this keeper for the signed-in account, with or without boards (starting the transport when
+    /// no board did), or stop keeping it (`None`, sign-out). Each connect reports `In::KeeperAccountUp`.
+    KeepAccount {
+        /// Keeper address.
+        addr: Option<String>,
+    },
+    /// Send one frame that belongs to no board on the connection of `KeepAccount`. Dropped when it is down.
+    KeepAccountSend {
         /// Postcard `ref_keep::wire::ToKeeper`.
         frame: Vec<u8>,
     },

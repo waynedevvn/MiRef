@@ -18,8 +18,10 @@ use crate::services;
 use crate::services::delivery::SessionStamp;
 use ref_canvas::{Board, Bounds, Renderer};
 use ref_core::{Effect, Event, action::Action};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// What a submitted drop produced, applied in submission order (legacy single-window path).
@@ -105,6 +107,8 @@ pub(crate) struct BoardSession {
     pub(crate) generation: u64,
     /// Renderer binding generation, incremented on every mount.
     pub(crate) binding_gen: u64,
+    /// Last verified path map sent to the current renderer.
+    canvas_paths: RefCell<Arc<BTreeMap<String, PathBuf>>>,
     /// The first-view `FitAll` already ran for this board; a remount must not run it again.
     pub(crate) fitted: bool,
     /// A full scene (not only a view) was sent to the renderer currently bound.
@@ -200,6 +204,7 @@ impl BoardSession {
             session_id,
             generation: 1,
             binding_gen: 0,
+            canvas_paths: RefCell::default(),
             fitted: false,
             sent: false,
             mounted: false,
@@ -243,6 +248,12 @@ impl BoardSession {
     /// board (ignored) or when the export fails (the error is pushed to the toast stack, the old file stays).
     pub(crate) fn external_pur_save_job(&mut self) -> Option<PurSaveJob> {
         let path = self.external_pur_path.clone()?;
+        let mut backup = path.as_os_str().to_os_string();
+        backup.push(".bak");
+        if let Err(error) = self.core.check_export_destinations(&[path.clone(), PathBuf::from(backup)]) {
+            self.core.push_error(error.to_string(), "");
+            return None;
+        }
         let effects = ref_core::library::export_pur(&mut self.core);
         let mut bytes = None;
         for effect in effects {
@@ -411,7 +422,16 @@ impl BoardSession {
 
     pub(crate) fn canvas_board(&self, root: PathBuf, binding_gen: u64) -> Board {
         let board = self.core.board_id().map(str::to_owned);
-        Board { root, board: board.clone(), active: board, binding_gen }
+        let paths = ref_core::linked_images::display::source_paths(&self.core);
+        let mut canvas_paths = self.canvas_paths.borrow_mut();
+        if canvas_paths.as_ref() != paths {
+            *canvas_paths = Arc::new(paths.clone());
+        }
+        Board { root, board: board.clone(), active: board, binding_gen, linked_paths: canvas_paths.clone() }
+    }
+
+    pub(crate) fn canvas_sources_changed(&self) -> bool {
+        self.canvas_paths.borrow().as_ref() != ref_core::linked_images::display::source_paths(&self.core)
     }
 
     /// Whether the desktop tab strip currently occupies the top `TITLEBAR_H` row of this window.

@@ -204,19 +204,20 @@ fn matches(action: Action, expected: &Chord, chord: &Chord) -> bool {
         && (tool_any_shift || shifted_symbol(expected) || expected.shift == chord.shift)
 }
 
-/// Chords an open text/note editor keeps for itself (PureRef formatting, link, align, macOS Ctrl+H,
-/// font size `⇧⌘.`/`⇧⌘,`, next/previous font `⌥⌘.`/`⌥⌘,`, indent `⌘⇥`/`⇧⌘⇥`, paste plain `⇧⌘V`; `#75,77,79`).
+/// Chords an open text/note editor keeps for itself (PureRef formatting, link, align, lists,
+/// auto-size, format copy/paste, clear formatting, macOS Ctrl+H, font size `⇧⌘.`/`⇧⌘,`,
+/// next/previous font `⌥⌘.`/`⌥⌘,`, indent `⌘⇥`/`⇧⌘⇥`, paste plain `⇧⌘V`; `#75,77,79`).
 pub fn text_editor_owns(chord: &Chord) -> bool {
     let primary = chord.cmd || chord.ctrl;
     let key = chord.key.as_str();
-    let plain_fmt = !chord.alt && !chord.shift && primary && matches!(key, "b" | "i" | "u" | "h" | "k");
-    let strike = chord.alt && chord.shift && !chord.cmd && !chord.ctrl && key == "s";
-    let align = !chord.alt && chord.shift && primary && matches!(key, "l" | "e" | "r" | "j");
+    let plain_fmt = !chord.alt && !chord.shift && primary && matches!(key, "b" | "i" | "u" | "h" | "k" | "\\");
+    let alt_shift = chord.alt && chord.shift && !chord.cmd && !chord.ctrl && matches!(key, "s" | "c" | "v");
+    let shift_primary = !chord.alt && chord.shift && primary && matches!(key, "l" | "e" | "r" | "j" | "c" | "b" | "n" | "a" | "h" | "y");
     // Shift turns `.`/`,` into `>`/`<` on most layouts and macOS Option into `≥`/`≤`, so every spelling counts.
     let size_or_font = primary && (chord.shift != chord.alt) && matches!(key, "." | "," | ">" | "<" | "≥" | "≤");
     let indent = primary && !chord.alt && key == "tab";
     let paste_plain = primary && chord.shift && !chord.alt && key == "v";
-    plain_fmt || strike || align || size_or_font || indent || paste_plain
+    plain_fmt || alt_shift || shift_primary || size_or_font || indent || paste_plain
 }
 
 /// Whether `chord` is the primary submit chord (`⌘Enter` / `Ctrl+Enter`) for text and comment composers.
@@ -646,6 +647,7 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
                 ShortcutEntry { label: "Focus canvas", keys: &[K("⌘Space"), S("/"), K("Home")] },
                 ShortcutEntry { label: tr_key("Fit selection / board"), keys: &[K("0")] },
                 ShortcutEntry { label: "Reset camera zoom (100%)", keys: &[K("⌘0")] },
+                ShortcutEntry { label: tr_key("Reset camera"), keys: &[K("⇧⌘0")] },
                 ShortcutEntry { label: tr_key("Zoom in / out"), keys: &[K("⌘+"), S("/"), K("⌘−")] },
                 ShortcutEntry { label: tr_key("Move 1 / 10 pixels"), keys: &[K("⌥Arrow"), S("/"), K("⌥⇧Arrow")] },
                 ShortcutEntry { label: "Rotate / snapped 15°", keys: &[K("LMB+⌘"), S("/"), K("LMB+⇧⌘")] },
@@ -666,9 +668,13 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
                 ShortcutEntry { label: "Focus mode", keys: &[K("Tab")] },
                 ShortcutEntry { label: "Overlay mode (assets only)", keys: &[K("⌘Y")] },
                 ShortcutEntry { label: "Slideshow", keys: &[K("⌥S")] },
+                ShortcutEntry { label: "Slideshow next / prev / play", keys: &[K("→"), S("/"), K("←"), S("/"), K("Space")] },
                 ShortcutEntry { label: "Toggle grid", keys: &[K("G")] },
-                ShortcutEntry { label: "Grid: none / dots / lines", keys: &[K("Menu")] },
+                ShortcutEntry { label: tr_key("Snap to grid"), keys: &[K("⇧G")] },
+                ShortcutEntry { label: "Grid: none / dots / lines", keys: &[K("⌘1"), S("/"), K("⌘2"), S("/"), K("⌘3")] },
                 ShortcutEntry { label: "Layers & pages", keys: &[K("⌘J")] },
+                ShortcutEntry { label: tr_key("Properties"), keys: &[K("⌥I")] },
+                ShortcutEntry { label: tr_key("Board comments"), keys: &[K("⌥⇧B")] },
                 ShortcutEntry { label: crate::i18n::tr_key("Show minimap"), keys: &[K("M")] },
                 ShortcutEntry { label: "Canvas grayscale", keys: &[K("⌥⌘G")] },
                 ShortcutEntry { label: tr_key("Flip view horizontally"), keys: &[K("⌥H")] },
@@ -694,17 +700,32 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
             entries: &[
                 ShortcutEntry { label: tr_key("New text"), keys: &[K("⌘N")] },
                 ShortcutEntry { label: tr_key("New board"), keys: &[K("⌘K")] },
+                ShortcutEntry { label: tr_key("Rename board…"), keys: &[K("⇧F2")] },
                 ShortcutEntry { label: "New tab / window", keys: &[K("⇧⌘N"), S("/"), K("⌥⇧⌘N")] },
+                ShortcutEntry { label: tr_key("Move tab to new window"), keys: &[K("⌥⇧⌘T")] },
                 ShortcutEntry { label: "Close tab / quit", keys: &[K("⌘W"), S("/"), K("⌘Q")] },
                 ShortcutEntry { label: "Open board / images", keys: &[K("⌘L"), S("/"), K("⌘I")] },
+                ShortcutEntry { label: tr_key("Add media URL…"), keys: &[K("⇧⌘U")] },
+                ShortcutEntry { label: tr_key("Replace media…"), keys: &[K("⌥⇧⌘I")] },
                 ShortcutEntry { label: "Open recent / location", keys: &[K("⇧⌘L"), S("/"), K("⌥⌘L")] },
                 ShortcutEntry { label: tr_key("Open source URL"), keys: &[K("⇧⌘O")] },
                 ShortcutEntry { label: tr_key("Your boards"), keys: &[K("⌥⌘B")] },
-                ShortcutEntry { label: "Save / save as", keys: &[K("⌘S"), S("/"), K("⇧⌘S")] },
+                ShortcutEntry { label: "Save / save a copy", keys: &[K("⌘S"), S("/"), K("⇧⌘S")] },
+                ShortcutEntry { label: tr_key("Save image as…"), keys: &[K("⌥⇧⌘Z")] },
+                ShortcutEntry { label: tr_key("Save original…"), keys: &[K("⌥⇧⌘O")] },
                 ShortcutEntry { label: "Export scene / selection", keys: &[K("⌘E"), S("/"), K("⇧⌘E")] },
+                ShortcutEntry { label: tr_key("Export SVG…"), keys: &[K("⌥⇧⌘E")] },
+                ShortcutEntry { label: tr_key("Export PureRef (.pur)…"), keys: &[K("⌥⇧⌘P")] },
+                ShortcutEntry { label: "Export PureRef 1.x scene…", keys: &[K("⌥⇧⌘L")] },
+                ShortcutEntry { label: tr_key("Export board folder…"), keys: &[K("⌥⇧⌘F")] },
+                ShortcutEntry { label: "Export scene / images dialog", keys: &[K("⌥⇧⌘W"), S("/"), K("⌥⇧⌘G")] },
                 ShortcutEntry { label: "Export all / selected images", keys: &[K("⌥⌘I"), S("/"), K("⇧⌘I")] },
                 ShortcutEntry { label: "Optimize canvas / pack all", keys: &[K("⌘O"), S("/"), K("⌥⌘P")] },
+                ShortcutEntry { label: tr_key("Release image cache"), keys: &[K("⇧⌘K")] },
+                ShortcutEntry { label: tr_key("Clean up unused media"), keys: &[K("⌥⇧⌘U")] },
                 ShortcutEntry { label: "Manage / relink images", keys: &[K("⇧⌘J"), S("/"), K("⌥⇧⌘R")] },
+                ShortcutEntry { label: tr_key("Share…"), keys: &[K("⌥⇧⌘S")] },
+                ShortcutEntry { label: tr_key("Join a board…"), keys: &[K("⌥⇧⌘J")] },
                 ShortcutEntry { label: tr_key("Capture screen region"), keys: &[K("⇧⌘X")] },
                 ShortcutEntry { label: tr_key("Settings"), keys: &[K("⌘U"), S("/"), K("⌘,")] },
             ],
@@ -716,20 +737,71 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
             entries: &[
                 ShortcutEntry { label: tr_key("Undo / redo"), keys: &[K("⌘Z"), S("/"), K("⇧⌘Z")] },
                 ShortcutEntry { label: tr_key("Cut / copy / paste"), keys: &[K("⌘X"), K("⌘C"), K("⌘V")] },
+                ShortcutEntry { label: tr_key("Copy as image"), keys: &[K("⌥⇧⌘M")] },
+                ShortcutEntry { label: tr_key("Copy image"), keys: &[K("⌥⇧⌘K")] },
+                ShortcutEntry { label: "Copy as file", keys: &[K("⌥⇧⌘X")] },
                 ShortcutEntry { label: tr_key("Duplicate / select all"), keys: &[K("⌘D"), S("/"), K("⌘A")] },
+                ShortcutEntry { label: tr_key("Select duplicates"), keys: &[K("⌥⇧⌘D")] },
+                ShortcutEntry { label: "Select rect / ellipse / lasso", keys: &[K("⇧1"), S("/"), K("⇧2"), S("/"), K("⇧3")] },
                 ShortcutEntry { label: "Rename…", keys: &[K("F2")] },
                 ShortcutEntry { label: tr_key("Group / ungroup"), keys: &[K("⌘G"), S("/"), K("⇧⌘G")] },
                 ShortcutEntry { label: "Parent items", keys: &[K("P")] },
+                ShortcutEntry { label: "Attach / detach ink", keys: &[K("⌥⇧P"), S("/"), K("⌥⇧D")] },
+                ShortcutEntry { label: "Attach note", keys: &[K("⌥⇧J")] },
                 ShortcutEntry { label: "Send to front / back", keys: &[K("↑"), S("/"), K("↓")] },
                 ShortcutEntry { label: tr_key("Bring forward / back"), keys: &[K("⌘]"), S("/"), K("⌘[")] },
                 ShortcutEntry { label: tr_key("Comments & highlights"), keys: &[K("⌥C")] },
                 ShortcutEntry { label: tr_key("Lock / unlock"), keys: &[K("⌥L")] },
+                ShortcutEntry { label: "Lock group", keys: &[K("⌥⇧L")] },
                 ShortcutEntry { label: tr_key("Grayscale / pixel-art sharp"), keys: &[K("⌥G"), S("/"), K("⌥T")] },
+                ShortcutEntry { label: tr_key("Auto Levels"), keys: &[K("⌥⇧A")] },
+                ShortcutEntry { label: tr_key("Reset adjustments"), keys: &[K("⌥⇧R")] },
+                ShortcutEntry { label: tr_key("White balance eyedropper"), keys: &[K("⌥⇧W")] },
                 ShortcutEntry { label: tr_key("Flip horizontal / vertical"), keys: &[K("⌥⇧H"), S("/"), K("⌥⇧V")] },
                 ShortcutEntry { label: tr_key("Rotate 90° left / right"), keys: &[K("⌥["), S("/"), K("⌥]")] },
+                ShortcutEntry { label: tr_key("Reset rotation"), keys: &[K("⌥R")] },
+                ShortcutEntry { label: tr_key("Reset to raw size"), keys: &[K("⌥0")] },
+                ShortcutEntry { label: tr_key("Keep aspect ratio"), keys: &[K("⌥A")] },
+                ShortcutEntry { label: "Match width / height / area", keys: &[K("⌥⇧⌘→"), S("/"), K("⌥⇧⌘←"), S("/"), K("⌥⇧⌘H")] },
                 ShortcutEntry { label: tr_key("Crop image / reset crop"), keys: &[K("⌥⇧⌘C"), S("/"), K("⇧⌘C")] },
+                ShortcutEntry { label: "Crop rect / ellipse / lasso", keys: &[K("⌥⇧⌘1"), S("/"), K("⌥⇧⌘2"), S("/"), K("⌥⇧⌘3")] },
                 ShortcutEntry { label: tr_key("Reset transform"), keys: &[K("⇧⌘T")] },
+            ],
+        },
+        ShortcutSection {
+            id: "organize",
+            column: 2,
+            title: tr_key("Arrange"),
+            entries: &[
+                ShortcutEntry { label: tr_key("Smart fit"), keys: &[K("⌘P")] },
+                ShortcutEntry { label: tr_key("Justified rows"), keys: &[K("⌥⌘J")] },
+                ShortcutEntry { label: tr_key("Pack selection"), keys: &[K("⌥⌘K")] },
+                ShortcutEntry { label: tr_key("Stack"), keys: &[K("⌥⌘S")] },
+                ShortcutEntry { label: tr_key("Grid"), keys: &[K("⌥⌘M")] },
+                ShortcutEntry { label: tr_key("Row"), keys: &[K("⌥⌘X")] },
+                ShortcutEntry { label: tr_key("Column"), keys: &[K("⌥⌘Y")] },
+                ShortcutEntry { label: tr_key("Inside frame"), keys: &[K("⌥⌘F")] },
+                ShortcutEntry { label: tr_key("Sort by colour"), keys: &[K("⌥⌘C")] },
+                ShortcutEntry { label: tr_key("Sort by name"), keys: &[K("⌥⌘N")] },
+                ShortcutEntry { label: tr_key("Sort by path"), keys: &[K("⌥⌘D")] },
+                ShortcutEntry { label: tr_key("Sort by order"), keys: &[K("⌥⌘O")] },
+                ShortcutEntry { label: tr_key("Sort by date added"), keys: &[K("⌥⌘A")] },
+                ShortcutEntry { label: tr_key("Shuffle"), keys: &[K("⌥⌘R")] },
+                ShortcutEntry { label: tr_key("Reverse order"), keys: &[K("⌥⌘V")] },
+                ShortcutEntry { label: tr_key("Align left"), keys: &[K("⌘←")] },
+                ShortcutEntry { label: tr_key("Align right"), keys: &[K("⌘→")] },
+                ShortcutEntry { label: tr_key("Align top"), keys: &[K("⌘↑")] },
+                ShortcutEntry { label: tr_key("Align bottom"), keys: &[K("⌘↓")] },
+                ShortcutEntry { label: tr_key("Centre horizontally"), keys: &[K("⇧⌘H")] },
+                ShortcutEntry { label: tr_key("Centre vertically"), keys: &[K("⇧⌘V")] },
+                ShortcutEntry { label: tr_key("Distribute horizontally"), keys: &[K("⌥⇧⌘↑")] },
+                ShortcutEntry { label: tr_key("Distribute vertically"), keys: &[K("⌥⇧⌘↓")] },
+                ShortcutEntry { label: tr_key("Equal height"), keys: &[K("⌥⌘←")] },
+                ShortcutEntry { label: tr_key("Equal width"), keys: &[K("⌥⌘→")] },
+                ShortcutEntry { label: tr_key("Equal size"), keys: &[K("⌥⌘↑")] },
+                ShortcutEntry { label: tr_key("Equal area"), keys: &[K("⌥⌘E")] },
                 ShortcutEntry { label: tr_key("Equal scale"), keys: &[K("⌥⌘↓")] },
+                ShortcutEntry { label: tr_key("Normalize from first"), keys: &[K("⌥⌘T")] },
             ],
         },
         ShortcutSection {
@@ -762,13 +834,22 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
                 ShortcutEntry { label: "Draw / cancel", keys: &[K("⇧⌘D"), S("/"), K("Esc")] },
                 ShortcutEntry { label: tr_key("Pen color"), keys: &[K("⌘T")] },
                 ShortcutEntry { label: tr_key("Pen"), keys: &[K("D")] },
+                ShortcutEntry { label: tr_key("Sketch"), keys: &[K("S")] },
+                ShortcutEntry { label: tr_key("Highlighter"), keys: &[K("Y")] },
                 ShortcutEntry { label: tr_key("Eraser"), keys: &[K("E")] },
                 ShortcutEntry { label: tr_key("Line"), keys: &[K("L")] },
+                ShortcutEntry { label: tr_key("Arrow"), keys: &[K("A")] },
                 ShortcutEntry { label: tr_key("Rectangle"), keys: &[K("R")] },
+                ShortcutEntry { label: tr_key("Rounded rectangle"), keys: &[K("U")] },
                 ShortcutEntry { label: tr_key("Ellipse"), keys: &[K("C")] },
+                ShortcutEntry { label: tr_key("Speech bubble"), keys: &[K("B")] },
+                ShortcutEntry { label: tr_key("Star"), keys: &[K("T")] },
+                ShortcutEntry { label: tr_key("Polygon"), keys: &[K("P")] },
                 ShortcutEntry { label: tr_key("Solid pen"), keys: &[K("1")] },
                 ShortcutEntry { label: tr_key("Dotted pen"), keys: &[K("2")] },
                 ShortcutEntry { label: tr_key("Arrow pen"), keys: &[K("3")] },
+                ShortcutEntry { label: "Fine liner / brush / marker", keys: &[K("4"), S("/"), K("5"), S("/"), K("6")] },
+                ShortcutEntry { label: "Small / medium / large pen", keys: &[K("7"), S("/"), K("8"), S("/"), K("9")] },
             ],
         },
         ShortcutSection {
@@ -783,8 +864,16 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
                 ShortcutEntry { label: "Font size up / down", keys: &[K("⇧⌘."), S("/"), K("⇧⌘,")] },
                 ShortcutEntry { label: "Next / previous font", keys: &[K("⌥⌘."), S("/"), K("⌥⌘,")] },
                 ShortcutEntry { label: "Indent / outdent", keys: &[K("⌘⇥"), S("/"), K("⇧⌘⇥")] },
+                ShortcutEntry { label: "Checklist / bulleted / numbered list", keys: &[K("⇧⌘C"), S("/"), K("⇧⌘B"), S("/"), K("⇧⌘N")] },
+                ShortcutEntry { label: "Highlight / note style", keys: &[K("⇧⌘H"), S("/"), K("⇧⌘Y")] },
+                ShortcutEntry { label: "Auto-size note", keys: &[K("⇧⌘A")] },
+                ShortcutEntry { label: "Copy / paste formatting", keys: &[K("⌥⇧C"), S("/"), K("⌥⇧V")] },
+                ShortcutEntry { label: "Clear formatting", keys: &[K("⌘\\")] },
                 ShortcutEntry { label: "Paste without formatting", keys: &[K("⇧⌘V")] },
-                ShortcutEntry { label: tr_key("Open media player"), keys: &[K("Double-click")] },
+                ShortcutEntry { label: tr_key("Open media player"), keys: &[K("⇧P"), S("/"), K("Double-click")] },
+                ShortcutEntry { label: "Media play / pause", keys: &[K("⇧Space")] },
+                ShortcutEntry { label: "Prev / next frame", keys: &[K("⇧←"), S("/"), K("⇧→")] },
+                ShortcutEntry { label: "Copy frame", keys: &[K("⌥⇧⌘Y")] },
                 ShortcutEntry { label: tr_key("Delete selected"), keys: &[K("⌫")] },
             ],
         },
@@ -806,6 +895,7 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
                 ShortcutEntry { label: "Focus canvas", keys: &[K("Ctrl+Space"), S("/"), K("Home")] },
                 ShortcutEntry { label: tr_key("Fit selection / board"), keys: &[K("0")] },
                 ShortcutEntry { label: "Reset camera zoom (100%)", keys: &[K("Ctrl+0")] },
+                ShortcutEntry { label: tr_key("Reset camera"), keys: &[K("Ctrl+Shift+0")] },
                 ShortcutEntry { label: tr_key("Zoom in / out"), keys: &[K("Ctrl++"), S("/"), K("Ctrl+-")] },
                 ShortcutEntry { label: tr_key("Move 1 / 10 pixels"), keys: &[K("Alt+Arrow"), S("/"), K("Alt+Shift+Arrow")] },
                 ShortcutEntry { label: "Rotate / snapped 15°", keys: &[K("LMB+Ctrl"), S("/"), K("LMB+Ctrl+Shift")] },
@@ -828,9 +918,13 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
                 ShortcutEntry { label: tr_key("Previous tab"), keys: &[K("Ctrl+Shift+Tab"), S("/"), K("Ctrl+PgUp")] },
                 ShortcutEntry { label: "Overlay mode (assets only)", keys: &[K("Ctrl+Y")] },
                 ShortcutEntry { label: "Slideshow", keys: &[K("Alt+S")] },
+                ShortcutEntry { label: "Slideshow next / prev / play", keys: &[K("→"), S("/"), K("←"), S("/"), K("Space")] },
                 ShortcutEntry { label: "Toggle grid", keys: &[K("G")] },
-                ShortcutEntry { label: "Grid: none / dots / lines", keys: &[K("Menu")] },
+                ShortcutEntry { label: tr_key("Snap to grid"), keys: &[K("Shift+G")] },
+                ShortcutEntry { label: "Grid: none / dots / lines", keys: &[K("Ctrl+1"), S("/"), K("Ctrl+2"), S("/"), K("Ctrl+3")] },
                 ShortcutEntry { label: "Layers & pages", keys: &[K("Ctrl+J")] },
+                ShortcutEntry { label: tr_key("Properties"), keys: &[K("Alt+I")] },
+                ShortcutEntry { label: tr_key("Board comments"), keys: &[K("Alt+Shift+B")] },
                 ShortcutEntry { label: crate::i18n::tr_key("Show minimap"), keys: &[K("M")] },
                 ShortcutEntry { label: "Canvas grayscale", keys: &[K("Ctrl+Alt+G")] },
                 ShortcutEntry { label: tr_key("Flip view horizontally"), keys: &[K("Alt+H")] },
@@ -854,17 +948,32 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
             entries: &[
                 ShortcutEntry { label: tr_key("New text"), keys: &[K("Ctrl+N")] },
                 ShortcutEntry { label: tr_key("New board"), keys: &[K("Ctrl+K")] },
+                ShortcutEntry { label: tr_key("Rename board…"), keys: &[K("Shift+F2")] },
                 ShortcutEntry { label: "New tab / window", keys: &[K("Ctrl+Shift+N"), S("/"), K("Ctrl+Alt+Shift+N")] },
+                ShortcutEntry { label: tr_key("Move tab to new window"), keys: &[K("Ctrl+Alt+Shift+T")] },
                 ShortcutEntry { label: "Close tab / quit", keys: &[K("Ctrl+W"), S("/"), K("Ctrl+Q")] },
                 ShortcutEntry { label: "Open board / images", keys: &[K("Ctrl+L"), S("/"), K("Ctrl+I")] },
+                ShortcutEntry { label: tr_key("Add media URL…"), keys: &[K("Ctrl+Shift+U")] },
+                ShortcutEntry { label: tr_key("Replace media…"), keys: &[K("Ctrl+Alt+Shift+I")] },
                 ShortcutEntry { label: "Open recent / location", keys: &[K("Ctrl+Shift+L"), S("/"), K("Ctrl+Alt+L")] },
                 ShortcutEntry { label: tr_key("Open source URL"), keys: &[K("Ctrl+Shift+O")] },
                 ShortcutEntry { label: tr_key("Your boards"), keys: &[K("Ctrl+Alt+B")] },
-                ShortcutEntry { label: "Save / save as", keys: &[K("Ctrl+S"), S("/"), K("Ctrl+Shift+S")] },
+                ShortcutEntry { label: "Save / save a copy", keys: &[K("Ctrl+S"), S("/"), K("Ctrl+Shift+S")] },
+                ShortcutEntry { label: tr_key("Save image as…"), keys: &[K("Ctrl+Alt+Shift+Z")] },
+                ShortcutEntry { label: tr_key("Save original…"), keys: &[K("Ctrl+Alt+Shift+O")] },
                 ShortcutEntry { label: "Export scene / selection", keys: &[K("Ctrl+E"), S("/"), K("Ctrl+Shift+E")] },
+                ShortcutEntry { label: tr_key("Export SVG…"), keys: &[K("Ctrl+Alt+Shift+E")] },
+                ShortcutEntry { label: tr_key("Export PureRef (.pur)…"), keys: &[K("Ctrl+Alt+Shift+P")] },
+                ShortcutEntry { label: "Export PureRef 1.x scene…", keys: &[K("Ctrl+Alt+Shift+L")] },
+                ShortcutEntry { label: tr_key("Export board folder…"), keys: &[K("Ctrl+Alt+Shift+F")] },
+                ShortcutEntry { label: "Export scene / images dialog", keys: &[K("Ctrl+Alt+Shift+W"), S("/"), K("Ctrl+Alt+Shift+G")] },
                 ShortcutEntry { label: "Export all / selected images", keys: &[K("Ctrl+Alt+I"), S("/"), K("Ctrl+Shift+I")] },
                 ShortcutEntry { label: "Optimize canvas / pack all", keys: &[K("Ctrl+O"), S("/"), K("Ctrl+Alt+P")] },
+                ShortcutEntry { label: tr_key("Release image cache"), keys: &[K("Ctrl+Shift+K")] },
+                ShortcutEntry { label: tr_key("Clean up unused media"), keys: &[K("Ctrl+Alt+Shift+U")] },
                 ShortcutEntry { label: "Manage / relink images", keys: &[K("Ctrl+Shift+J"), S("/"), K("Ctrl+Alt+Shift+R")] },
+                ShortcutEntry { label: tr_key("Share…"), keys: &[K("Ctrl+Alt+Shift+S")] },
+                ShortcutEntry { label: tr_key("Join a board…"), keys: &[K("Ctrl+Alt+Shift+J")] },
                 ShortcutEntry { label: tr_key("Capture screen region"), keys: &[K("Ctrl+Shift+X")] },
                 ShortcutEntry { label: tr_key("Settings"), keys: &[K("Ctrl+U"), S("/"), K("Ctrl+,")] },
             ],
@@ -876,20 +985,71 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
             entries: &[
                 ShortcutEntry { label: tr_key("Undo / redo"), keys: &[K("Ctrl+Z"), S("/"), K("Ctrl+Shift+Z")] },
                 ShortcutEntry { label: tr_key("Cut / copy / paste"), keys: &[K("Ctrl+X"), K("Ctrl+C"), K("Ctrl+V")] },
+                ShortcutEntry { label: tr_key("Copy as image"), keys: &[K("Ctrl+Alt+Shift+M")] },
+                ShortcutEntry { label: tr_key("Copy image"), keys: &[K("Ctrl+Alt+Shift+K")] },
+                ShortcutEntry { label: "Copy as file", keys: &[K("Ctrl+Alt+Shift+X")] },
                 ShortcutEntry { label: tr_key("Duplicate / select all"), keys: &[K("Ctrl+D"), S("/"), K("Ctrl+A")] },
+                ShortcutEntry { label: tr_key("Select duplicates"), keys: &[K("Ctrl+Alt+Shift+D")] },
+                ShortcutEntry { label: "Select rect / ellipse / lasso", keys: &[K("Shift+1"), S("/"), K("Shift+2"), S("/"), K("Shift+3")] },
                 ShortcutEntry { label: "Rename…", keys: &[K("F2")] },
                 ShortcutEntry { label: tr_key("Group / ungroup"), keys: &[K("Ctrl+G"), S("/"), K("Ctrl+Shift+G")] },
                 ShortcutEntry { label: "Parent items", keys: &[K("P")] },
+                ShortcutEntry { label: "Attach / detach ink", keys: &[K("Alt+Shift+P"), S("/"), K("Alt+Shift+D")] },
+                ShortcutEntry { label: "Attach note", keys: &[K("Alt+Shift+J")] },
                 ShortcutEntry { label: "Send to front / back", keys: &[K("↑"), S("/"), K("↓")] },
                 ShortcutEntry { label: tr_key("Bring forward / back"), keys: &[K("Ctrl+]"), S("/"), K("Ctrl+[")] },
                 ShortcutEntry { label: tr_key("Comments & highlights"), keys: &[K("Alt+C")] },
                 ShortcutEntry { label: tr_key("Lock / unlock"), keys: &[K("Alt+L")] },
+                ShortcutEntry { label: "Lock group", keys: &[K("Alt+Shift+L")] },
                 ShortcutEntry { label: tr_key("Grayscale / pixel-art sharp"), keys: &[K("Alt+G"), S("/"), K("Alt+T")] },
+                ShortcutEntry { label: tr_key("Auto Levels"), keys: &[K("Alt+Shift+A")] },
+                ShortcutEntry { label: tr_key("Reset adjustments"), keys: &[K("Alt+Shift+R")] },
+                ShortcutEntry { label: tr_key("White balance eyedropper"), keys: &[K("Alt+Shift+W")] },
                 ShortcutEntry { label: tr_key("Flip horizontal / vertical"), keys: &[K("Alt+Shift+H"), S("/"), K("Alt+Shift+V")] },
                 ShortcutEntry { label: tr_key("Rotate 90° left / right"), keys: &[K("Alt+["), S("/"), K("Alt+]")] },
+                ShortcutEntry { label: tr_key("Reset rotation"), keys: &[K("Alt+R")] },
+                ShortcutEntry { label: tr_key("Reset to raw size"), keys: &[K("Alt+0")] },
+                ShortcutEntry { label: tr_key("Keep aspect ratio"), keys: &[K("Alt+A")] },
+                ShortcutEntry { label: "Match width / height / area", keys: &[K("Ctrl+Alt+Shift+→"), S("/"), K("Ctrl+Alt+Shift+←"), S("/"), K("Ctrl+Alt+Shift+H")] },
                 ShortcutEntry { label: tr_key("Crop image / reset crop"), keys: &[K("Ctrl+Alt+Shift+C"), S("/"), K("Ctrl+Shift+C")] },
+                ShortcutEntry { label: "Crop rect / ellipse / lasso", keys: &[K("Ctrl+Alt+Shift+1"), S("/"), K("Ctrl+Alt+Shift+2"), S("/"), K("Ctrl+Alt+Shift+3")] },
                 ShortcutEntry { label: tr_key("Reset transform"), keys: &[K("Ctrl+Shift+T")] },
+            ],
+        },
+        ShortcutSection {
+            id: "organize",
+            column: 2,
+            title: tr_key("Arrange"),
+            entries: &[
+                ShortcutEntry { label: tr_key("Smart fit"), keys: &[K("Ctrl+P")] },
+                ShortcutEntry { label: tr_key("Justified rows"), keys: &[K("Ctrl+Alt+J")] },
+                ShortcutEntry { label: tr_key("Pack selection"), keys: &[K("Ctrl+Alt+K")] },
+                ShortcutEntry { label: tr_key("Stack"), keys: &[K("Ctrl+Alt+S")] },
+                ShortcutEntry { label: tr_key("Grid"), keys: &[K("Ctrl+Alt+M")] },
+                ShortcutEntry { label: tr_key("Row"), keys: &[K("Ctrl+Alt+X")] },
+                ShortcutEntry { label: tr_key("Column"), keys: &[K("Ctrl+Alt+Y")] },
+                ShortcutEntry { label: tr_key("Inside frame"), keys: &[K("Ctrl+Alt+F")] },
+                ShortcutEntry { label: tr_key("Sort by colour"), keys: &[K("Ctrl+Alt+C")] },
+                ShortcutEntry { label: tr_key("Sort by name"), keys: &[K("Ctrl+Alt+N")] },
+                ShortcutEntry { label: tr_key("Sort by path"), keys: &[K("Ctrl+Alt+D")] },
+                ShortcutEntry { label: tr_key("Sort by order"), keys: &[K("Ctrl+Alt+O")] },
+                ShortcutEntry { label: tr_key("Sort by date added"), keys: &[K("Ctrl+Alt+A")] },
+                ShortcutEntry { label: tr_key("Shuffle"), keys: &[K("Ctrl+Alt+R")] },
+                ShortcutEntry { label: tr_key("Reverse order"), keys: &[K("Ctrl+Alt+V")] },
+                ShortcutEntry { label: tr_key("Align left"), keys: &[K("Ctrl+←")] },
+                ShortcutEntry { label: tr_key("Align right"), keys: &[K("Ctrl+→")] },
+                ShortcutEntry { label: tr_key("Align top"), keys: &[K("Ctrl+↑")] },
+                ShortcutEntry { label: tr_key("Align bottom"), keys: &[K("Ctrl+↓")] },
+                ShortcutEntry { label: tr_key("Centre horizontally"), keys: &[K("Ctrl+Shift+H")] },
+                ShortcutEntry { label: tr_key("Centre vertically"), keys: &[K("Ctrl+Shift+V")] },
+                ShortcutEntry { label: tr_key("Distribute horizontally"), keys: &[K("Ctrl+Alt+Shift+↑")] },
+                ShortcutEntry { label: tr_key("Distribute vertically"), keys: &[K("Ctrl+Alt+Shift+↓")] },
+                ShortcutEntry { label: tr_key("Equal height"), keys: &[K("Ctrl+Alt+←")] },
+                ShortcutEntry { label: tr_key("Equal width"), keys: &[K("Ctrl+Alt+→")] },
+                ShortcutEntry { label: tr_key("Equal size"), keys: &[K("Ctrl+Alt+↑")] },
+                ShortcutEntry { label: tr_key("Equal area"), keys: &[K("Ctrl+Alt+E")] },
                 ShortcutEntry { label: tr_key("Equal scale"), keys: &[K("Ctrl+Alt+↓")] },
+                ShortcutEntry { label: tr_key("Normalize from first"), keys: &[K("Ctrl+Alt+T")] },
             ],
         },
         ShortcutSection {
@@ -922,13 +1082,22 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
                 ShortcutEntry { label: "Draw / cancel", keys: &[K("Ctrl+Shift+D"), S("/"), K("Esc")] },
                 ShortcutEntry { label: tr_key("Pen color"), keys: &[K("Ctrl+T")] },
                 ShortcutEntry { label: tr_key("Pen"), keys: &[K("D")] },
+                ShortcutEntry { label: tr_key("Sketch"), keys: &[K("S")] },
+                ShortcutEntry { label: tr_key("Highlighter"), keys: &[K("Y")] },
                 ShortcutEntry { label: tr_key("Eraser"), keys: &[K("E")] },
                 ShortcutEntry { label: tr_key("Line"), keys: &[K("L")] },
+                ShortcutEntry { label: tr_key("Arrow"), keys: &[K("A")] },
                 ShortcutEntry { label: tr_key("Rectangle"), keys: &[K("R")] },
+                ShortcutEntry { label: tr_key("Rounded rectangle"), keys: &[K("U")] },
                 ShortcutEntry { label: tr_key("Ellipse"), keys: &[K("C")] },
+                ShortcutEntry { label: tr_key("Speech bubble"), keys: &[K("B")] },
+                ShortcutEntry { label: tr_key("Star"), keys: &[K("T")] },
+                ShortcutEntry { label: tr_key("Polygon"), keys: &[K("P")] },
                 ShortcutEntry { label: tr_key("Solid pen"), keys: &[K("1")] },
                 ShortcutEntry { label: tr_key("Dotted pen"), keys: &[K("2")] },
                 ShortcutEntry { label: tr_key("Arrow pen"), keys: &[K("3")] },
+                ShortcutEntry { label: "Fine liner / brush / marker", keys: &[K("4"), S("/"), K("5"), S("/"), K("6")] },
+                ShortcutEntry { label: "Small / medium / large pen", keys: &[K("7"), S("/"), K("8"), S("/"), K("9")] },
             ],
         },
         ShortcutSection {
@@ -943,8 +1112,16 @@ pub fn catalog_for(platform: Platform) -> &'static [ShortcutSection] {
                 ShortcutEntry { label: "Font size up / down", keys: &[K("Ctrl+Shift+."), S("/"), K("Ctrl+Shift+,")] },
                 ShortcutEntry { label: "Next / previous font", keys: &[K("Ctrl+Alt+."), S("/"), K("Ctrl+Alt+,")] },
                 ShortcutEntry { label: "Indent / outdent", keys: &[K("Ctrl+Tab"), S("/"), K("Ctrl+Shift+Tab")] },
+                ShortcutEntry { label: "Checklist / bulleted / numbered list", keys: &[K("Ctrl+Shift+C"), S("/"), K("Ctrl+Shift+B"), S("/"), K("Ctrl+Shift+N")] },
+                ShortcutEntry { label: "Highlight / note style", keys: &[K("Ctrl+Shift+H"), S("/"), K("Ctrl+Shift+Y")] },
+                ShortcutEntry { label: "Auto-size note", keys: &[K("Ctrl+Shift+A")] },
+                ShortcutEntry { label: "Copy / paste formatting", keys: &[K("Alt+Shift+C"), S("/"), K("Alt+Shift+V")] },
+                ShortcutEntry { label: "Clear formatting", keys: &[K("Ctrl+\\")] },
                 ShortcutEntry { label: "Paste without formatting", keys: &[K("Ctrl+Shift+V")] },
-                ShortcutEntry { label: tr_key("Open media player"), keys: &[K("Double-click")] },
+                ShortcutEntry { label: tr_key("Open media player"), keys: &[K("Shift+P"), S("/"), K("Double-click")] },
+                ShortcutEntry { label: "Media play / pause", keys: &[K("Shift+Space")] },
+                ShortcutEntry { label: "Prev / next frame", keys: &[K("Shift+←"), S("/"), K("Shift+→")] },
+                ShortcutEntry { label: "Copy frame", keys: &[K("Ctrl+Alt+Shift+Y")] },
                 ShortcutEntry { label: tr_key("Delete selected"), keys: &[K("Del")] },
             ],
         },
@@ -998,6 +1175,8 @@ mod tests {
         assert_eq!(resolve_key("alt+s", &selection), Some(Action::Slideshow));
         assert_eq!(resolve_key("mod+space", &selection), Some(Action::FitAll));
         assert_eq!(resolve_key("home", &selection), Some(Action::FitAll));
+        assert_eq!(resolve_key("shift+mod+s", &selection), Some(Action::SaveBoardAs));
+        assert_eq!(resolve_key("shift+alt+mod+b", &selection), Some(Action::SaveBoardCopy));
         for key in ["+", "=", "shift+=", "mod++", "mod+="] {
             assert_eq!(resolve_key(key, &selection), Some(Action::ZoomIn), "{key}");
         }
@@ -1220,9 +1399,9 @@ mod tests {
         overrides.insert(Action::Copy.id().into(), Vec::new());
         assert_eq!(find_conflict(Action::NewBoard, "mod+c", Platform::Mac, &overrides), None);
         // Custom override on another action is also detected.
-        overrides.insert(Action::Share.id().into(), vec!["alt+mod+k".into()]);
+        overrides.insert(Action::Share.id().into(), vec!["alt+mod+z".into()]);
         assert_eq!(
-            find_conflict(Action::NewBoard, "alt+mod+k", Platform::Windows, &overrides),
+            find_conflict(Action::NewBoard, "alt+mod+z", Platform::Windows, &overrides),
             Some(Action::Share),
         );
     }
@@ -1233,8 +1412,8 @@ mod tests {
         use crate::tool::{DrawMode, PenStyle};
         let overrides = BTreeMap::new();
         let eraser = Action::DrawMode(DrawMode::Eraser);
-        assert_eq!(find_conflict(eraser, "t", Platform::Mac, &overrides), None);
-        assert_eq!(find_shadowed(eraser, "t", Platform::Mac, &overrides), vec![Action::Tool(Tool::Text)]);
+        assert_eq!(find_conflict(eraser, "f", Platform::Mac, &overrides), None);
+        assert_eq!(find_shadowed(eraser, "f", Platform::Mac, &overrides), vec![Action::Tool(Tool::Frame)]);
         // Same in reverse: a Canvas binding on a draw key is hidden while drawing.
         assert_eq!(find_shadowed(Action::NewBoard, "2", Platform::Windows, &overrides), vec![Action::PenStyle(PenStyle::Dotted)]);
         assert!(find_shadowed(eraser, "shift+mod+9", Platform::Mac, &overrides).is_empty());
@@ -1359,7 +1538,8 @@ mod tests {
             ("Undo", "mod+z", Action::Undo),
             ("Redo", "shift+mod+z", Action::Redo),
             ("Save", "mod+s", Action::SaveBoardFile),
-            ("Save as", "shift+mod+s", Action::SaveBoardFile),
+            ("Save As", "shift+mod+s", Action::SaveBoardAs),
+            ("Save a copy", "shift+alt+mod+b", Action::SaveBoardCopy),
             ("Relink missing images", "shift+alt+mod+r", Action::RelinkMissingImages),
             ("Manage images", "shift+mod+j", Action::ManageImages),
             ("Stack", "alt+mod+s", Action::Arrange(Layout::Stack)),
@@ -1396,12 +1576,81 @@ mod tests {
             ("Close tab (owner)", "mod+w", Action::CloseTab),
             ("New tab (owner)", "shift+mod+n", Action::NewTab),
             ("Fit selection (free key)", "0", Action::FitSelection),
+            // MiRef cluster-pattern bindings for Organize modes without PureRef keys.
+            ("Justified rows", "alt+mod+j", Action::Arrange(Layout::Justify)),
+            ("Pack selection", "alt+mod+k", Action::Arrange(Layout::Pack)),
+            ("Grid", "alt+mod+m", Action::Arrange(Layout::Grid)),
+            ("Row", "alt+mod+x", Action::Arrange(Layout::Row)),
+            ("Column", "alt+mod+y", Action::Arrange(Layout::Column)),
+            ("Inside frame", "alt+mod+f", Action::Arrange(Layout::Inside)),
+            ("Sort by colour", "alt+mod+c", Action::Arrange(Layout::Color)),
+            ("Reverse order", "alt+mod+v", Action::Arrange(Layout::Reverse)),
+            ("Centre horizontally", "shift+mod+h", Action::Arrange(Layout::CenterH)),
+            ("Centre vertically", "shift+mod+v", Action::Arrange(Layout::CenterV)),
+            ("Equal area", "alt+mod+e", Action::Arrange(Layout::Area)),
+            // MiRef cluster-pattern bindings for remaining features.
+            ("Reset camera", "shift+mod+0", Action::ResetCamera),
+            ("Snap to grid", "shift+g", Action::SnapToGrid),
+            ("Grid none", "mod+1", Action::SetGrid(crate::action::GridMode::None)),
+            ("Grid dots", "mod+2", Action::SetGrid(crate::action::GridMode::Dots)),
+            ("Grid lines", "mod+3", Action::SetGrid(crate::action::GridMode::Lines)),
+            ("Reset rotation", "alt+r", Action::ResetRotation),
+            ("Raw size", "alt+0", Action::RawSize),
+            ("Keep aspect ratio", "alt+a", Action::ToggleRatio),
+            ("Auto Levels", "alt+shift+a", Action::AutoLevels),
+            ("Reset adjustments", "alt+shift+r", Action::ResetAdjust),
+            ("White balance eyedropper", "alt+shift+w", Action::AdjustEyedropper),
+            ("Match width", "shift+alt+mod+right", Action::MatchWidth),
+            ("Match height", "shift+alt+mod+left", Action::MatchHeight),
+            ("Match area", "shift+alt+mod+h", Action::MatchArea),
+            ("Crop rect", "shift+alt+mod+1", Action::CropShape(ref_editor::CropShape::Rect)),
+            ("Crop ellipse", "shift+alt+mod+2", Action::CropShape(ref_editor::CropShape::Ellipse)),
+            ("Crop lasso", "shift+alt+mod+3", Action::CropShape(ref_editor::CropShape::Lasso)),
+            ("Replace media", "shift+alt+mod+i", Action::ReplaceMedia),
+            ("Add media URL", "shift+mod+u", Action::AddMediaUrl),
+            ("Export SVG", "shift+alt+mod+e", Action::ExportSvg),
+            ("Export PureRef", "shift+alt+mod+p", Action::ExportPur),
+            ("Export PureRef 1.x", "shift+alt+mod+l", Action::ExportPurLegacy),
+            ("Export board folder", "shift+alt+mod+f", Action::ExportBoardFolder),
+            ("Export images dialog", "shift+alt+mod+g", Action::ExportImagesDialog),
+            ("Export scene dialog", "shift+alt+mod+w", Action::ExportSceneDialog),
+            ("Save image as", "shift+alt+mod+z", Action::SaveImageAs),
+            ("Save original", "shift+alt+mod+o", Action::SaveOriginal),
+            ("Copy as image", "shift+alt+mod+m", Action::CopyAsImage),
+            ("Copy image", "shift+alt+mod+k", Action::CopyImage),
+            ("Copy as file", "shift+alt+mod+x", Action::CopyAsFile),
+            ("Copy frame", "shift+alt+mod+y", Action::CopyFrame),
+            ("Play / pause media", "shift+space", Action::ToggleMediaPlay),
+            ("Open player", "shift+p", Action::OpenPlayer),
+            ("Previous frame", "shift+left", Action::PrevFrame),
+            ("Next frame", "shift+right", Action::NextFrame),
+            ("Move tab to new window", "shift+alt+mod+t", Action::MoveTabToNewWindow),
+            ("Properties", "alt+i", Action::OpenProperties),
+            ("Board comments", "alt+shift+b", Action::BoardComments),
+            ("Join a board", "shift+alt+mod+j", Action::LanSync),
+            ("Select duplicates", "shift+alt+mod+d", Action::SelectDuplicates),
+            ("Lock group", "alt+shift+l", Action::ToggleGroupLock),
+            ("Select rect", "shift+1", Action::SelectMode(crate::tool::SelectMode::Rect)),
+            ("Select ellipse", "shift+2", Action::SelectMode(crate::tool::SelectMode::Ellipse)),
+            ("Select lasso", "shift+3", Action::SelectMode(crate::tool::SelectMode::Lasso)),
+            ("Attach ink", "alt+shift+p", Action::ToggleAttachInk),
+            ("Detach ink", "alt+shift+d", Action::DetachInk),
+            ("Attach note", "alt+shift+j", Action::ToggleAttachNote),
+            ("Rename board", "shift+f2", Action::RenameBoard),
+            ("Release image cache", "shift+mod+k", Action::ReleaseImageCache),
+            ("Clean unused media", "shift+alt+mod+u", Action::CleanUnusedMedia),
+            ("Normalize from first", "alt+mod+t", Action::NormalizeFromFirst),
         ];
         let draw_state = State { draw_active: true, ..state };
         for platform in [Platform::Mac, Platform::Windows] {
             for (name, spec, action) in rows {
                 let chord = parse_for(spec, platform).unwrap();
-                assert_eq!(resolve_for(&chord, &state, platform), Some(*action), "{name} ({spec}) on {platform:?}");
+                let target_state = if *action == Action::ToggleGroupLock {
+                    State { group_locked: Some(false), ..state }
+                } else {
+                    state
+                };
+                assert_eq!(resolve_for(&chord, &target_state, platform), Some(*action), "{name} ({spec}) on {platform:?}");
             }
             // PureRef Help is Control+H on both platforms, not Cmd+H on macOS.
             let ctrl_h = Chord { key: "h".into(), cmd: false, ctrl: true, alt: false, shift: false };
@@ -1439,14 +1688,39 @@ mod tests {
         }
     }
 
-    /// No two actions in the same [`action::KeyScope`] share a default chord on either platform,
+    /// Note-edit chords override overlapping canvas chords only while editing a note.
+    #[test]
+    fn note_edit_chords_stay_scoped_to_editing() {
+        let canvas = State { has_selection: true, is_media: true, is_text: true, has_items: true, ..State::default() };
+        let editing = State { editing_text: true, ..canvas };
+        let pairs = [
+            ("shift+mod+c", Action::ResetCrop),
+            ("shift+mod+b", Action::AlwaysOnBottom),
+            ("shift+mod+a", Action::AlwaysOnTop),
+            ("mod+\\", Action::PinToolbars),
+        ];
+        for platform in [Platform::Mac, Platform::Windows] {
+            for (spec, canvas_action) in pairs {
+                let chord = parse_for(spec, platform).unwrap();
+                assert_eq!(resolve_for(&chord, &canvas, platform), Some(canvas_action), "{spec} on {platform:?}");
+                assert_eq!(resolve_for(&chord, &editing, platform), None, "{spec} while editing on {platform:?}");
+                assert!(text_editor_owns(&chord), "text_editor_owns({spec}) on {platform:?}");
+            }
+            for spec in ["alt+shift+c", "alt+shift+v", "shift+mod+v", "shift+mod+.", "shift+mod+,", "shift+mod+h", "shift+mod+y", "shift+mod+n"] {
+                let chord = parse_for(spec, platform).unwrap();
+                assert!(text_editor_owns(&chord), "text_editor_owns({spec}) on {platform:?}");
+            }
+        }
+    }
+
+    /// No two actions in the same [`action::KeyScope`] share a default chord on any platform,
     /// except deliberate context pairs.
     #[test]
     fn default_chords_are_unique_per_platform() {
         let specs = action::specs();
         // Escape: Close menu / Clear selection are ordered by `enabled`, not by key.
         let allowed = |a: Action, b: Action| matches!((a, b), (Action::ClosePopover, Action::ClearSelection));
-        for platform in [Platform::Mac, Platform::Windows] {
+        for platform in [Platform::Mac, Platform::Windows, Platform::Linux] {
             for scope in [action::KeyScope::Canvas, action::KeyScope::Draw] {
                 let mut seen: Vec<(Chord, Action)> = Vec::new();
                 for spec in &specs {
@@ -1488,13 +1762,26 @@ mod tests {
         // Inside draw mode: Draw-scope bindings win; Canvas bindings still fall through.
         for (key, expected) in [
             ("d", Action::DrawMode(DrawMode::Pen)),
+            ("s", Action::DrawMode(DrawMode::Sketch)),
+            ("y", Action::DrawMode(DrawMode::Highlighter)),
             ("e", Action::DrawMode(DrawMode::Eraser)),
             ("l", Action::ShapeTool(ShapeTool::Line)),
+            ("a", Action::ShapeTool(ShapeTool::Arrow)),
             ("r", Action::ShapeTool(ShapeTool::Rectangle)),
+            ("u", Action::ShapeTool(ShapeTool::RoundedRect)),
             ("c", Action::ShapeTool(ShapeTool::Ellipse)),
+            ("b", Action::ShapeTool(ShapeTool::SpeechBubble)),
+            ("t", Action::ShapeTool(ShapeTool::Star)),
+            ("p", Action::ShapeTool(ShapeTool::Polygon)),
             ("1", Action::PenStyle(PenStyle::Solid)),
             ("2", Action::PenStyle(PenStyle::Dotted)),
             ("3", Action::PenStyle(PenStyle::Arrow)),
+            ("4", Action::PenPreset(crate::ink::PenPreset::FineLiner)),
+            ("5", Action::PenPreset(crate::ink::PenPreset::Brush)),
+            ("6", Action::PenPreset(crate::ink::PenPreset::Marker)),
+            ("7", Action::PenWidth(crate::tool::PenWidth::Small)),
+            ("8", Action::PenWidth(crate::tool::PenWidth::Medium)),
+            ("9", Action::PenWidth(crate::tool::PenWidth::Large)),
             ("mod+t", Action::PenColor),
             ("mod+z", Action::Undo),
             ("escape", Action::ClearSelection),

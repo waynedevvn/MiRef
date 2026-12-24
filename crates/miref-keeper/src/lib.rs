@@ -9,8 +9,10 @@ pub mod admin;
 pub mod blob_r2;
 pub mod blobs;
 pub mod board;
+pub mod devices;
 pub mod limits;
 pub mod metrics;
+pub mod relay;
 pub mod server;
 pub mod store;
 
@@ -19,13 +21,14 @@ use crate::board::{Board, Caller, Target};
 use crate::limits::{AccountsMode, Bans, Limits, RateLimiter, StorageStatus, TrafficMeter, disk_free_bytes};
 use crate::store::BoardStore;
 use anyhow::Result;
+use ref_keep::account::cap_account;
 use ref_keep::entry::{KIND_COMMENT_SNAPSHOT, KIND_SNAPSHOT, verify_entry};
 use ref_keep::record::{verify, verify_first};
 use ref_keep::wire::{
-    BlobGet, BlobGetResp, BlobPut, BlobPutResp, FromKeeper, REASON_BAD_REQUEST,
+    BlobGet, BlobGetResp, BlobPut, BlobPutResp, CardRow, FromKeeper, REASON_BAD_REQUEST,
     REASON_BAD_SIGNATURE, REASON_BANNED, REASON_BUSY, REASON_NO_WRITE, REASON_NOT_ALLOWED,
-    REASON_NOT_KEPT, REASON_OVER_LIMIT, REASON_SIGN_IN_NEEDED, REASON_STALE_EPOCH,
-    REASON_TURNED_OFF, State, ToKeeper,
+    REASON_NOT_KEPT, REASON_OVER_LIMIT, REASON_RATE_LIMITED, REASON_SIGN_IN_NEEDED,
+    REASON_STALE_EPOCH, REASON_TURNED_OFF, State, ToKeeper,
 };
 use ref_keep::PROTOCOL_VERSION;
 use std::collections::HashMap;
@@ -38,6 +41,12 @@ use std::sync::{Arc, Mutex};
 const STALE_PART_MS: u64 = 7 * 86_400_000;
 /// Unfinished uploads one board may hold at a time.
 const MAX_PARTS_PER_BOARD: usize = 16;
+/// Card bytes put into one `FromKeeper::Mine` frame (lower when the control-frame limit is).
+const MINE_FRAME_CARD_BYTES: usize = 256 * 1024;
+/// Room for a card row's own fields in a `Mine` frame.
+const CARD_ROW_OVERHEAD: usize = 64;
+/// `Mine` calls one account may make per minute: each one can read 20 cards under the global lock.
+const MINE_PER_MINUTE: usize = 30;
 
 /// Result of starting a [`BlobPut`] stream.
 pub enum BlobPutStart {
@@ -77,6 +86,8 @@ pub struct Keeper {
     boards: HashMap<[u8; 16], Board>,
     total_stored_bytes: u64,
     disk_free_override: Option<u64>,
+    relay: relay::Relay,
+    mine_calls: HashMap<[u8; 16], Vec<u64>>,
 }
 
 impl Keeper {
@@ -143,6 +154,8 @@ impl Keeper {
             boards,
             total_stored_bytes,
             disk_free_override: None,
+            relay: relay::Relay::default(),
+            mine_calls: HashMap::new(),
         })
     }
 
@@ -366,7 +379,6 @@ impl Keeper {
             .count()
     }
 
-    /// Consume one rate-limit token for `node` at `now_ms`.
     /// Binds the caller's open closed-test boards to its account once Account arrives after Open.
     pub fn bind_account_on_boards(&mut self, node: [u8; 32], keeps: &[[u8; 16]], account: [u8; 16]) {
         for keep in keeps {
@@ -376,6 +388,23 @@ impl Keeper {
         }
     }
 
+    /// A connection of `node` with `keeps` open is now signed in to `account` (or to none). Returns the boards it
+    /// had open only through the account entry of another account and may no longer use.
+    pub fn account_changed(
+        &mut self,
+        node: &[u8; 32],
+        keeps: &[[u8; 16]],
+        account: Option<[u8; 16]>,
+        now_ms: u64,
+    ) -> Vec<[u8; 16]> {
+        keeps
+            .iter()
+            .filter(|keep| self.boards.get_mut(*keep).is_some_and(|b| b.account_changed(node, account, now_ms)))
+            .copied()
+            .collect()
+    }
+
+    /// Consume one rate-limit token for `node` at `now_ms`.
     pub fn check_rate_limit(&self, node: [u8; 32], now_ms: u64) -> bool {
         self.rate_limiter
             .lock()
@@ -427,6 +456,7 @@ impl Keeper {
     /// Purge boards past their `off` retention window (30 d / 180 d with `moved`)
     /// or idle active boards with no signer open for 180 days (spec §14.4, §15).
     pub fn purge_expired(&mut self, now_ms: u64) -> Result<usize> {
+        devices::purge(&self.root, now_ms);
         let to_remove: Vec<[u8; 16]> = self
             .boards
             .values()
@@ -467,16 +497,35 @@ impl Keeper {
                     Target::Caller,
                     FromKeeper::Hello {
                         v: PROTOCOL_VERSION,
-                        caps: vec![ref_keep::cap_keep_comments()],
+                        caps: vec![ref_keep::cap_keep_comments(), cap_account(), ref_keep::cap_device_add()],
                         limits: self.limits.to_wire(),
                     },
                 )];
             }
-            ToKeeper::Account { .. } => {
+            ToKeeper::Account { .. } | ToKeeper::AccountResume { .. } => {
                 return vec![(
                     Target::Caller,
                     FromKeeper::Account { ok: false, why: REASON_NOT_ALLOWED },
                 )];
+            }
+            ToKeeper::Mine => return self.handle_mine(caller, now_ms),
+            ToKeeper::KeyReg { base, r#gen, kid } => {
+                return match self.device_caller(&caller, now_ms) {
+                    Ok(account) => vec![(Target::Caller, relay::key_reg(&self.root, account, *base, *r#gen, *kid))],
+                    Err(why) => vec![(Target::Caller, FromKeeper::KeyReg { why, r#gen: 0, kid: [0; 8] })],
+                };
+            }
+            ToKeeper::DeviceAsk { id, req } => {
+                return match self.device_caller(&caller, now_ms) {
+                    Ok(account) => self.relay.ask(account, caller.node, *id, req.clone(), now_ms),
+                    Err(why) => vec![(Target::Caller, FromKeeper::DeviceAck { id: *id, why, left_ms: 0 })],
+                };
+            }
+            ToKeeper::DeviceAnswer { id, ans } => {
+                return match self.device_caller(&caller, now_ms) {
+                    Ok(account) => self.relay.answer(account, caller.node, *id, ans.clone(), now_ms),
+                    Err(why) => vec![(Target::Caller, FromKeeper::DeviceAck { id: *id, why, left_ms: 0 })],
+                };
             }
             _ => {}
         }
@@ -489,8 +538,16 @@ impl Keeper {
             | ToKeeper::Append { keep, .. }
             | ToKeeper::Compact { keep, .. }
             | ToKeeper::Heads { keep, .. }
-            | ToKeeper::Blobs { keep } => *keep,
-            ToKeeper::Hello { .. } | ToKeeper::Account { .. } => unreachable!(),
+            | ToKeeper::Blobs { keep }
+            | ToKeeper::CardPut { keep, .. }
+            | ToKeeper::CardGet { keep } => *keep,
+            ToKeeper::Hello { .. }
+            | ToKeeper::Account { .. }
+            | ToKeeper::AccountResume { .. }
+            | ToKeeper::Mine
+            | ToKeeper::KeyReg { .. }
+            | ToKeeper::DeviceAsk { .. }
+            | ToKeeper::DeviceAnswer { .. } => unreachable!(),
         };
         self.evict_if_removed(&keep);
 
@@ -502,6 +559,9 @@ impl Keeper {
                 | ToKeeper::Append { tag, .. }
                 | ToKeeper::Compact { tag, .. } => {
                     vec![(Target::Caller, FromKeeper::Nack { tag, why: REASON_BANNED })]
+                }
+                ToKeeper::CardPut { .. } | ToKeeper::CardGet { .. } => {
+                    vec![(Target::Caller, FromKeeper::CardAck { keep, why: REASON_BANNED, rev: 0 })]
                 }
                 _ => vec![(Target::Caller, FromKeeper::Refused { keep, why: REASON_BANNED })],
             };
@@ -532,8 +592,105 @@ impl Keeper {
             | ToKeeper::Blobs { keep } => {
                 vec![(Target::Caller, FromKeeper::Refused { keep, why: REASON_NOT_KEPT })]
             }
-            ToKeeper::Hello { .. } | ToKeeper::Account { .. } => unreachable!(),
+            ToKeeper::CardPut { keep, .. } | ToKeeper::CardGet { keep } => {
+                vec![(Target::Caller, FromKeeper::CardAck { keep, why: REASON_NOT_KEPT, rev: 0 })]
+            }
+            ToKeeper::Hello { .. }
+            | ToKeeper::Account { .. }
+            | ToKeeper::AccountResume { .. }
+            | ToKeeper::Mine
+            | ToKeeper::KeyReg { .. }
+            | ToKeeper::DeviceAsk { .. }
+            | ToKeeper::DeviceAnswer { .. } => unreachable!(),
         }
+    }
+
+    /// What every key-register and add-device call needs: not banned, signed in, under the per-node limiter.
+    fn device_caller(&self, caller: &Caller, now_ms: u64) -> Result<[u8; 16], u8> {
+        if self.bans.is_node_banned(&caller.node) {
+            return Err(REASON_BANNED);
+        }
+        let Some(account) = caller.account else {
+            return Err(match self.limits.accounts {
+                AccountsMode::Off => REASON_NOT_ALLOWED,
+                AccountsMode::Required => REASON_SIGN_IN_NEEDED,
+            });
+        };
+        if !self.check_rate_limit(caller.node, now_ms) {
+            return Err(REASON_RATE_LIMITED);
+        }
+        Ok(account)
+    }
+
+    /// A connection of `account` was verified: the open add-device requests of its other devices, and its own
+    /// answer if one came while it was away. All for `Target::Caller`.
+    pub fn device_account_verified(&mut self, account: [u8; 16], node: [u8; 32], now_ms: u64) -> Vec<(Target, FromKeeper)> {
+        if self.bans.is_node_banned(&node) {
+            return Vec::new();
+        }
+        self.relay.on_account(account, node, now_ms)
+    }
+
+    /// End add-device requests past their time (`DeviceGone` to the account's devices).
+    pub fn expire_device_requests(&mut self, now_ms: u64) -> Vec<(Target, FromKeeper)> {
+        self.relay.expire(now_ms)
+    }
+
+    /// List the cards of the caller's account in as many frames as needed, and count it as use of its boards.
+    fn handle_mine(&mut self, caller: Caller, now_ms: u64) -> Vec<(Target, FromKeeper)> {
+        let refused = |why| vec![(Target::Caller, FromKeeper::CardAck { keep: [0; 16], why, rev: 0 })];
+        if self.bans.is_node_banned(&caller.node) {
+            return refused(REASON_BANNED);
+        }
+        let Some(account) = caller.account else {
+            return refused(match self.limits.accounts {
+                AccountsMode::Off => REASON_NOT_ALLOWED,
+                AccountsMode::Required => REASON_SIGN_IN_NEEDED,
+            });
+        };
+        let calls = self.mine_calls.entry(account).or_default();
+        calls.retain(|t| now_ms.saturating_sub(*t) < 60_000);
+        if calls.len() >= MINE_PER_MINUTE {
+            return refused(REASON_RATE_LIMITED);
+        }
+        calls.push(now_ms);
+
+        let mut keeps: Vec<[u8; 16]> = self
+            .boards
+            .values()
+            .filter(|b| b.meta().account == Some(account))
+            .map(Board::keep_id)
+            .collect();
+        keeps.sort_unstable();
+        keeps.retain(|keep| !self.evict_if_removed(keep));
+        let active = self.active_board_count_for_account(&account) as u32;
+        let off = self.off_board_count_for_account(&account) as u32;
+        let limit = self.limits.max_boards_per_founder;
+
+        let frame_bytes = MINE_FRAME_CARD_BYTES.min((self.limits.max_control_frame() as usize).saturating_sub(CARD_ROW_OVERHEAD));
+        let mut frames: Vec<Vec<CardRow>> = vec![Vec::new()];
+        let mut used = 0;
+        for keep in keeps {
+            let Some(board) = self.boards.get_mut(&keep).filter(|b| !b.is_off()) else {
+                continue;
+            };
+            let Some(row) = board.list_card(now_ms).filter(|_| !self.bans.is_board_banned(&keep)) else {
+                continue;
+            };
+            let size = row.card.len() + CARD_ROW_OVERHEAD;
+            if used > 0 && used + size > frame_bytes {
+                frames.push(Vec::new());
+                used = 0;
+            }
+            used += size;
+            frames.last_mut().expect("never empty").push(row);
+        }
+        let last = frames.len() - 1;
+        frames
+            .into_iter()
+            .enumerate()
+            .map(|(i, cards)| (Target::Caller, FromKeeper::Mine { cards, more: i < last, active, off, limit }))
+            .collect()
     }
 
     fn handle_found(
@@ -920,8 +1077,8 @@ mod tests {
         Entry, KIND_COMMENT_SNAPSHOT, KIND_COMMENT_UPDATE, KIND_SNAPSHOT, KIND_UPDATE, Payload, seal_entry,
     };
     use ref_keep::keys::{keep_id, keep_salt, link_id_hash, link_key, seal};
-    use ref_keep::record::{Acl, Head, KeeperAddr, LinkEntry, NodeEntry, SignedKeep, sign};
-    use ref_keep::wire::{ACCOUNT_OFF, REASON_LINK_EXPIRED, REASON_RATE_LIMITED, REASON_STALE_REV, link_proof};
+    use ref_keep::record::{AccountEntry, Acl, Head, KeeperAddr, LinkEntry, NodeEntry, SignedKeep, sign};
+    use ref_keep::wire::{ACCOUNT_OFF, REASON_LINK_EXPIRED, REASON_OK, REASON_STALE_REV, link_proof};
     use tempfile::tempdir;
 
     const T0: u64 = 1_795_000_000_000; // 2026-11-18 UTC
@@ -997,12 +1154,14 @@ mod tests {
             acl_hash: [0u8; 32],
             off,
             moved,
+            deleted: false,
         };
         let acl = Acl {
             nodes: node_entries,
             links: link_entries,
             prev_keys: Vec::new(),
             seal_vv: Vec::new(),
+            account: None,
         };
         (kid, sign(&head, &acl, signer).unwrap())
     }
@@ -2126,7 +2285,7 @@ mod tests {
                 keeper: dummy_addr(keeper_node),
                 acl_hash: [0u8; 32],
                 off: false,
-                moved: None,
+                moved: None, deleted: false,
             };
             let acl = Acl {
                 nodes: vec![
@@ -2145,6 +2304,7 @@ mod tests {
                 }],
                 prev_keys: vec![],
                 seal_vv: vec![],
+                account: None,
             };
             sign(&head, &acl, &owner).unwrap()
         };
@@ -2311,7 +2471,7 @@ mod tests {
             keeper: dummy_addr(keeper_node),
             acl_hash: [0u8; 32],
             off: false,
-            moved: None,
+            moved: None, deleted: false,
         };
         let acl = Acl {
             nodes: vec![
@@ -2329,6 +2489,7 @@ mod tests {
             }],
             prev_keys: vec![],
             seal_vv: vec![],
+            account: None,
         };
         let rec = sign(&head, &acl, &owner).unwrap();
         let snap = make_snap(&kid, 1, 0, &bck, &owner, b"s");
@@ -2503,5 +2664,367 @@ mod tests {
         }).collect();
         assert_eq!(seqs, vec![0, 1, 2]);
         assert!(keeper.is_subscribed(&kid, &pubkey(&joiner)));
+    }
+
+    // ---------- devsync: account proof, cards, card list ----------
+
+    const ALICE: [u8; 16] = [0xA1; 16];
+    const BOB: [u8; 16] = [0xB0; 16];
+    const DAY: u64 = 86_400_000;
+
+    fn signed_in(sk: &SigningKey, account: [u8; 16]) -> Caller {
+        Caller { account: Some(account), ..caller_node(sk) }
+    }
+
+    fn account_limits() -> Limits {
+        Limits { accounts: AccountsMode::Required, append_burst: 10_000, ..test_limits() }
+    }
+
+    /// A record of `founder`'s board whose owners and signers include the account key `abk`.
+    fn account_record(
+        board: &str,
+        founder: &SigningKey,
+        signer: &SigningKey,
+        abk: &SigningKey,
+        rev: u64,
+        owners: &[&SigningKey],
+        others: &[&SigningKey],
+    ) -> ([u8; 16], SignedKeep) {
+        let (bck, salt) = ([0x5A; 32], keep_salt(board));
+        let kid = keep_id(&salt, &pubkey(founder));
+        let owner_keys: Vec<_> = owners.iter().map(|k| pubkey(k)).chain([pubkey(abk)]).collect();
+        let head = Head {
+            v: 1,
+            keep_id: kid,
+            salt,
+            founder: pubkey(founder),
+            rev,
+            access_rev: rev,
+            epoch: 1,
+            signer: pubkey(signer),
+            signers: owner_keys.iter().copied().chain(others.iter().map(|k| pubkey(k))).collect(),
+            owners: owner_keys,
+            keeper: dummy_addr([99; 32]),
+            acl_hash: [0; 32],
+            off: false,
+            moved: None, deleted: false,
+        };
+        let wrap = |k: &SigningKey| seal(&pubkey(k), &kid, 1, &bck).unwrap();
+        let link = account_test_link(board);
+        let acl = Acl {
+            nodes: owners
+                .iter()
+                .chain(others)
+                .map(|k| NodeEntry { key: pubkey(k), write: true, comment: false, expires_ms: None, wrap: wrap(k) })
+                .collect(),
+            links: vec![LinkEntry {
+                key: pubkey(&link),
+                id_hash: link_id_hash(&salt, "l"),
+                write: true,
+                comment: false,
+                expires_ms: None,
+                wrap: wrap(&link),
+            }],
+            account: Some(AccountEntry { key: pubkey(abk), wrap: wrap(abk) }),
+            ..Acl::default()
+        };
+        (kid, sign(&head, &acl, signer).unwrap())
+    }
+
+    fn account_test_link(board: &str) -> SigningKey {
+        link_key(board, "l", "secret")
+    }
+
+    fn reply(keeper: &mut Keeper, caller: Caller, msg: ToKeeper, now: u64) -> FromKeeper {
+        let (target, msg) = keeper.handle(caller, msg, now).into_iter().next().expect("a reply");
+        assert_eq!(target, Target::Caller);
+        msg
+    }
+
+    /// Found `board` by `founder` (one of `owners`) signed in to `account`.
+    fn found_account_board(
+        keeper: &mut Keeper,
+        board: &str,
+        founder: &SigningKey,
+        abk: &SigningKey,
+        others: &[&SigningKey],
+        account: [u8; 16],
+        now: u64,
+    ) -> [u8; 16] {
+        let (kid, record) = account_record(board, founder, founder, abk, 1, &[founder], others);
+        let snapshot = Some(make_snap(&kid, 1, 0, &[0x5A; 32], founder, b"snap"));
+        let out = reply(keeper, signed_in(founder, account), ToKeeper::Put { keep: kid, tag: 1, record, snapshot }, now);
+        assert!(matches!(out, FromKeeper::Ack { .. }), "got {out:?}");
+        kid
+    }
+
+    fn open_with(keeper: &mut Keeper, caller: Caller, keep: [u8; 16], key: Option<&SigningKey>) -> Option<u8> {
+        let proof = key.map(|k| link_proof(k, &keep, &caller.node, &[99; 32]));
+        open_refusal(reply(keeper, caller, ToKeeper::Open { keep, proof, after: 0 }, T0))
+    }
+
+    fn open_refusal(msg: FromKeeper) -> Option<u8> {
+        match msg {
+            FromKeeper::Opened { .. } => None,
+            FromKeeper::Refused { why, .. } => Some(why),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn card_put(keeper: &mut Keeper, caller: Caller, keep: [u8; 16], base: u64, rev: u64, card: &[u8]) -> (u8, u64) {
+        match reply(keeper, caller, ToKeeper::CardPut { keep, base, rev, card: card.to_vec() }, T0) {
+            FromKeeper::CardAck { keep: k, why, rev } if k == keep => (why, rev),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn account_proof_opens_only_for_the_bound_account() {
+        let dir = tempdir().unwrap();
+        let (a, b, abk, wrong) = (key(1), key(2), key(50), key(51));
+        // Founded before accounts were on: no bound account.
+        let unbound = {
+            let mut k = Keeper::open(dir.path(), [99; 32], test_limits(), T0).unwrap();
+            found_account_board(&mut k, "unbound", &a, &abk, &[], ALICE, T0)
+        };
+        let mut k = Keeper::open(dir.path(), [99; 32], account_limits(), T0).unwrap();
+        let kid = found_account_board(&mut k, "acct", &a, &abk, &[], ALICE, T0);
+        let (b_alice, b_bob) = (signed_in(&b, ALICE), signed_in(&b, BOB));
+
+        assert_eq!(open_with(&mut k, b_alice, kid, None), Some(REASON_NOT_ALLOWED));
+        assert_eq!(open_with(&mut k, caller_node(&b), kid, Some(&abk)), Some(REASON_SIGN_IN_NEEDED));
+        assert_eq!(open_with(&mut k, b_bob, kid, Some(&abk)), Some(REASON_NOT_ALLOWED));
+        assert_eq!(open_with(&mut k, b_alice, unbound, Some(&abk)), Some(REASON_NOT_ALLOWED));
+        assert_eq!(open_with(&mut k, b_alice, kid, Some(&wrong)), Some(REASON_NOT_ALLOWED));
+        let stolen = link_proof(&abk, &kid, &pubkey(&a), &[99; 32]);
+        let out = reply(&mut k, b_alice, ToKeeper::Open { keep: kid, proof: Some(stolen), after: 0 }, T0);
+        assert_eq!(open_refusal(out), Some(REASON_NOT_ALLOWED));
+        assert!(!k.is_subscribed(&kid, &b_alice.node));
+
+        assert_eq!(open_with(&mut k, b_alice, kid, Some(&abk)), None);
+        // The session is worth nothing on a connection without the account.
+        let blobs = ToKeeper::Blobs { keep: kid };
+        assert!(matches!(reply(&mut k, b_alice, blobs.clone(), T0), FromKeeper::Blobs { .. }));
+        assert_eq!(reply(&mut k, b_bob, blobs, T0), FromKeeper::Refused { keep: kid, why: REASON_NOT_ALLOWED });
+        assert_eq!(k.account_changed(&b_alice.node, &[kid], Some(BOB), T0), vec![kid]);
+        assert!(k.account_changed(&b_alice.node, &[kid], Some(ALICE), T0).is_empty());
+    }
+
+    #[test]
+    fn account_session_is_read_only_until_the_device_is_listed() {
+        let dir = tempdir().unwrap();
+        let (a, b, abk) = (key(1), key(2), key(50));
+        let mut k = Keeper::open(dir.path(), [99; 32], account_limits(), T0).unwrap();
+        let kid = found_account_board(&mut k, "join", &a, &abk, &[], ALICE, T0);
+        let caller = signed_in(&b, ALICE);
+        assert_eq!(open_with(&mut k, caller, kid, Some(&abk)), None);
+
+        let append = || ToKeeper::Append { keep: kid, tag: 7, entry: make_update(&kid, 1, &[0x5A; 32], &b, b"u") };
+        let blob = BlobPut { keep: kid, id: [1; 16], total: 4, hash: [2; 32] };
+        for _ in 0..2 {
+            // Twice: the refusal must not end the session.
+            assert_eq!(reply(&mut k, caller, append(), T0), FromKeeper::Nack { tag: 7, why: REASON_NO_WRITE });
+            assert!(matches!(k.begin_blob_put(caller, blob, T0), BlobPutStart::Refused { why: REASON_NO_WRITE }));
+        }
+
+        // Signed by the account key, which is in `head.signers`.
+        let (_, record) = account_record("join", &a, &abk, &abk, 2, &[&a, &b], &[]);
+        let out = reply(&mut k, caller, ToKeeper::Put { keep: kid, tag: 8, record, snapshot: None }, T0);
+        assert!(matches!(out, FromKeeper::Ack { tag: 8, .. }), "got {out:?}");
+        assert!(matches!(reply(&mut k, caller, append(), T0), FromKeeper::Ack { tag: 7, .. }));
+        assert!(matches!(k.begin_blob_put(caller, blob, T0), BlobPutStart::Send { .. }));
+
+        // Signed in to another account, B goes on as a listed device only: removing it ends the session although
+        // the account entry is still there.
+        let caller = signed_in(&b, BOB);
+        assert!(k.account_changed(&caller.node, &[kid], Some(BOB), T0).is_empty());
+        assert!(matches!(reply(&mut k, caller, append(), T0), FromKeeper::Ack { .. }));
+        let (_, record) = account_record("join", &a, &a, &abk, 3, &[&a], &[]);
+        k.handle(caller_node(&a), ToKeeper::Put { keep: kid, tag: 9, record, snapshot: None }, T0);
+        assert!(!k.is_subscribed(&kid, &caller.node));
+
+        // An older build re-seals without the account entry: an account session ends.
+        let caller = signed_in(&b, ALICE);
+        assert_eq!(open_with(&mut k, caller, kid, Some(&abk)), None);
+        let (_, record) = make_record("join", &a, &a, [99; 32], 4, 4, 1, &[0x5A; 32], &[(&a, true)], &[], false, None);
+        let out = k.handle(caller_node(&a), ToKeeper::Put { keep: kid, tag: 10, record, snapshot: None }, T0);
+        assert!(out.contains(&(Target::Node(caller.node), FromKeeper::Refused { keep: kid, why: REASON_NOT_ALLOWED })));
+        assert!(!k.is_subscribed(&kid, &caller.node));
+    }
+
+    #[test]
+    fn card_put_is_a_compare_and_swap() {
+        let dir = tempdir().unwrap();
+        let (a, b, abk) = (key(1), key(2), key(50));
+        let mut k = Keeper::open(dir.path(), [99; 32], account_limits(), T0).unwrap();
+        let kid = found_account_board(&mut k, "cas", &a, &abk, &[], ALICE, T0);
+        let (ca, cb) = (signed_in(&a, ALICE), signed_in(&b, ALICE));
+        assert_eq!(open_with(&mut k, ca, kid, None), None);
+        assert_eq!(open_with(&mut k, cb, kid, Some(&abk)), None);
+        let get = |k: &mut Keeper, c| reply(k, c, ToKeeper::CardGet { keep: kid }, T0);
+        let card = |rev, card: &[u8]| FromKeeper::Card { keep: kid, rev, card: card.to_vec() };
+
+        assert_eq!(get(&mut k, ca), card(0, b""));
+        let before = k.storage_status().stored_bytes;
+        assert_eq!(card_put(&mut k, ca, kid, 0, 5, b"first"), (REASON_OK, 5));
+        assert!(k.storage_status().stored_bytes > before);
+        assert_eq!(card_put(&mut k, cb, kid, 0, 5, b"second"), (REASON_STALE_REV, 5));
+        assert_eq!(get(&mut k, cb), card(5, b"first"));
+        assert_eq!(card_put(&mut k, cb, kid, 5, 5, b"title"), (REASON_OK, 5));
+        assert_eq!(card_put(&mut k, ca, kid, 5, 4, b"older"), (REASON_STALE_REV, 5));
+        let max = ref_keep::account::MAX_CARD_BYTES;
+        assert_eq!(card_put(&mut k, ca, kid, 5, 6, &vec![1; max + 1]), (REASON_OVER_LIMIT, 0));
+        assert_eq!(card_put(&mut k, ca, kid, 5, 6, &vec![1; max]), (REASON_OK, 6));
+
+        // Deleting keeps the revision, also across a restart.
+        assert_eq!(card_put(&mut k, ca, kid, 6, 6, b""), (REASON_OK, 6));
+        assert_eq!(card_put(&mut k, ca, kid, 0, 7, b"x"), (REASON_STALE_REV, 6));
+        assert_eq!(card_put(&mut k, ca, kid, 6, 7, b"kept"), (REASON_OK, 7));
+        drop(k);
+        let mut k = Keeper::open(dir.path(), [99; 32], account_limits(), T0).unwrap();
+        assert_eq!(open_with(&mut k, ca, kid, None), None);
+        assert_eq!(get(&mut k, ca), card(7, b"kept"));
+
+        // Off and `rm` remove the card.
+        let file = BoardStore::board_dir(dir.path(), &kid).join("card.bin");
+        assert!(file.exists());
+        turn_off(&mut k, "cas", &a, &[0x5A; 32], None, T0);
+        assert!(!file.exists());
+        assert_eq!(get(&mut k, ca), FromKeeper::CardAck { keep: kid, why: REASON_TURNED_OFF, rev: 0 });
+        k.remove_board(&kid).unwrap();
+        assert_eq!(card_put(&mut k, ca, kid, 0, 1, b"x"), (REASON_NOT_KEPT, 0));
+        let kid = found_account_board(&mut k, "cas", &a, &abk, &[], ALICE, T0);
+        assert_eq!(open_with(&mut k, ca, kid, None), None);
+        assert_eq!(card_put(&mut k, ca, kid, 0, 1, b"x"), (REASON_OK, 1));
+    }
+
+    #[test]
+    fn card_is_only_for_owner_devices_of_the_account() {
+        let dir = tempdir().unwrap();
+        let (a, manager, guest, abk) = (key(1), key(3), key(4), key(50));
+        let mut k = Keeper::open(dir.path(), [99; 32], account_limits(), T0).unwrap();
+        let kid = found_account_board(&mut k, "who", &a, &abk, &[&manager], ALICE, T0);
+        let owner = signed_in(&a, ALICE);
+        assert_eq!(card_put(&mut k, owner, kid, 0, 1, b"c"), (REASON_NOT_ALLOWED, 0), "not open");
+        assert_eq!(open_with(&mut k, owner, kid, None), None);
+        assert_eq!(card_put(&mut k, owner, kid, 0, 1, b"c"), (REASON_OK, 1));
+
+        assert_eq!(open_with(&mut k, signed_in(&manager, ALICE), kid, None), None);
+        assert_eq!(open_with(&mut k, signed_in(&guest, ALICE), kid, Some(&account_test_link("who"))), None);
+        for (name, caller, why) in [
+            ("owner device, no account", caller_node(&a), REASON_SIGN_IN_NEEDED),
+            ("owner device, another account", signed_in(&a, BOB), REASON_NOT_ALLOWED),
+            ("manager device", signed_in(&manager, ALICE), REASON_NOT_ALLOWED),
+            ("link session", signed_in(&guest, ALICE), REASON_NOT_ALLOWED),
+        ] {
+            assert_eq!(card_put(&mut k, caller, kid, 1, 2, b"d"), (why, 0), "{name}");
+            let got = reply(&mut k, caller, ToKeeper::CardGet { keep: kid }, T0);
+            assert_eq!(got, FromKeeper::CardAck { keep: kid, why, rev: 0 }, "{name}");
+        }
+
+        // A listed device that is not an owner yet reaches the card with the account proof and keeps its rights.
+        let listed = signed_in(&manager, ALICE);
+        assert_eq!(open_with(&mut k, listed, kid, Some(&abk)), None);
+        assert_eq!(card_put(&mut k, listed, kid, 1, 2, b"d"), (REASON_OK, 2));
+        let entry = make_update(&kid, 1, &[0x5A; 32], &manager, b"u");
+        assert!(matches!(reply(&mut k, listed, ToKeeper::Append { keep: kid, tag: 1, entry }, T0), FromKeeper::Ack { .. }));
+    }
+
+    /// All frames of a `Mine`: the rows, the number of frames, and the counts.
+    fn mine(k: &mut Keeper, caller: Caller, now: u64) -> (Vec<CardRow>, usize, (u32, u32, u32)) {
+        let out = k.handle(caller, ToKeeper::Mine, now);
+        let (mut rows, mut counts) = (Vec::new(), None);
+        for (i, (target, msg)) in out.iter().enumerate() {
+            let bytes = ref_keep::wire::encode(msg).unwrap().len();
+            assert!(bytes <= k.limits().max_control_frame() as usize, "frame of {bytes} bytes");
+            let FromKeeper::Mine { cards, more, active, off, limit } = msg else { panic!("unexpected {msg:?}") };
+            assert_eq!((*target, *more), (Target::Caller, i + 1 < out.len()));
+            assert!(counts.replace((*active, *off, *limit)).is_none_or(|c| c == (*active, *off, *limit)));
+            rows.extend(cards.iter().cloned());
+        }
+        (rows, out.len(), counts.unwrap())
+    }
+
+    #[test]
+    fn mine_lists_the_accounts_cards_and_counts() {
+        let dir = tempdir().unwrap();
+        let (a, b, bob, abk) = (key(1), key(2), key(5), key(50));
+        // A small control-frame limit, so the split is checked against it.
+        let limits = Limits { max_snapshot_bytes: 4096, max_record_bytes: 64 * 1024, ..account_limits() };
+        let mut k = Keeper::open(dir.path(), [99; 32], limits, T0).unwrap();
+        let refused = |why| FromKeeper::CardAck { keep: [0; 16], why, rev: 0 };
+        assert_eq!(reply(&mut k, caller_node(&a), ToKeeper::Mine, T0), refused(REASON_SIGN_IN_NEEDED));
+        assert_eq!(mine(&mut k, signed_in(&b, ALICE), T0), (vec![], 1, (0, 0, 20)));
+
+        found_account_board(&mut k, "bobs", &bob, &abk, &[], BOB, T0);
+        let max = ref_keep::account::MAX_CARD_BYTES;
+        let mut want = Vec::new();
+        for i in 0..20u8 {
+            let kid = found_account_board(&mut k, &format!("m{i}"), &a, &abk, &[], ALICE, T0);
+            assert_eq!(open_with(&mut k, signed_in(&a, ALICE), kid, None), None);
+            if i > 0 {
+                assert_eq!(card_put(&mut k, signed_in(&a, ALICE), kid, 0, 3, &vec![i; max]), (REASON_OK, 3));
+                want.push(CardRow { keep: kid, rev: 3, card: vec![i; max] });
+            }
+        }
+        want.sort_by_key(|r| r.keep);
+        let (rows, frames, counts) = mine(&mut k, signed_in(&b, ALICE), T0);
+        assert_eq!(rows, want);
+        assert!(frames > 1);
+        assert_eq!(counts, (20, 0, 20));
+
+        // The counts say why founding is refused: 20 active, then 20 turned off.
+        let found_one_more = |k: &mut Keeper| {
+            let (kid, record) = account_record("more", &a, &a, &abk, 1, &[&a], &[]);
+            let snapshot = Some(make_snap(&kid, 1, 0, &[0x5A; 32], &a, b"s"));
+            reply(k, signed_in(&a, ALICE), ToKeeper::Put { keep: kid, tag: 1, record, snapshot }, T0)
+        };
+        assert_eq!(found_one_more(&mut k), FromKeeper::Nack { tag: 1, why: REASON_OVER_LIMIT });
+        for i in 0..20 {
+            turn_off(&mut k, &format!("m{i}"), &a, &[0x5A; 32], None, T0);
+        }
+        assert_eq!(mine(&mut k, signed_in(&b, ALICE), T0), (vec![], 1, (0, 20, 20)));
+        assert_eq!(found_one_more(&mut k), FromKeeper::Nack { tag: 1, why: REASON_OVER_LIMIT });
+    }
+
+    #[test]
+    fn mine_has_its_own_budget_and_cards_keep_the_append_limit() {
+        let dir = tempdir().unwrap();
+        let (a, abk) = (key(1), key(50));
+        let limits = Limits { append_burst: 4, append_rate_per_sec: 1, ..account_limits() };
+        let mut k = Keeper::open(dir.path(), [99; 32], limits, T0).unwrap();
+        let kid = found_account_board(&mut k, "rate", &a, &abk, &[], ALICE, T0);
+        let caller = signed_in(&a, ALICE);
+        assert_eq!(open_with(&mut k, caller, kid, None), None);
+        assert_eq!(card_put(&mut k, caller, kid, 0, 1, b"c"), (REASON_OK, 1));
+        // Listing does not use the append tokens, so cards are still written after the list limit.
+        for _ in 0..MINE_PER_MINUTE {
+            mine(&mut k, caller, T0);
+        }
+        let refused = FromKeeper::CardAck { keep: [0; 16], why: REASON_RATE_LIMITED, rev: 0 };
+        assert_eq!(reply(&mut k, caller, ToKeeper::Mine, T0), refused);
+        assert_eq!(card_put(&mut k, caller, kid, 1, 2, b"d"), (REASON_OK, 2));
+        mine(&mut k, caller, T0 + 60_000);
+    }
+
+    #[test]
+    fn mine_keeps_the_accounts_boards_from_the_idle_clean_up() {
+        let dir = tempdir().unwrap();
+        let (a, b, bob, abk) = (key(1), key(2), key(5), key(50));
+        let mut k = Keeper::open(dir.path(), [99; 32], account_limits(), T0).unwrap();
+        let used = found_account_board(&mut k, "used", &a, &abk, &[], ALICE, T0);
+        let idle = found_account_board(&mut k, "idle", &bob, &abk, &[], BOB, T0);
+        let last_use = |k: &Keeper| k.board(&used).unwrap().meta().last_signer_open_ms;
+
+        mine(&mut k, signed_in(&b, ALICE), T0 + DAY - 1);
+        assert_eq!(last_use(&k), T0, "at most once a day");
+        mine(&mut k, signed_in(&b, ALICE), T0 + 100 * DAY);
+        assert_eq!(last_use(&k), T0 + 100 * DAY);
+        // The new time survives a restart.
+        k.flush().unwrap();
+        drop(k);
+        let mut k = Keeper::open(dir.path(), [99; 32], account_limits(), T0 + 180 * DAY).unwrap();
+        assert_eq!(k.purge_expired(T0 + 180 * DAY).unwrap(), 1);
+        assert!(k.board(&used).is_some() && k.board(&idle).is_none());
     }
 }

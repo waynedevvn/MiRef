@@ -768,8 +768,34 @@ mod tests {
     }
 
     #[test]
+    fn table_cell_hit_includes_corners_padding_and_empty_space() {
+        let core = fresh_table_core();
+        let item = core.board().unwrap().get("tbl").unwrap();
+        let table = item.table.as_ref().unwrap();
+        assert!(table.rows[1][1].text.is_empty());
+        let [left, top] = [item.x + table.columns[0], item.y + table.heights[0]];
+        let [width, height] = [table.columns[1], table.heights[1]];
+        for [x, y] in [
+            [1., 1.],
+            [width - 1., 1.],
+            [1., height - 1.],
+            [width - 1., height - 1.],
+            [4., height / 2.],
+            [width / 2., 4.],
+            [width / 2., height - 4.],
+        ] {
+            assert_eq!(
+                crate::table_style::hit_cell(item, [left + x, top + y]),
+                Some((1, 1)),
+                "cell offset ({x}, {y})",
+            );
+        }
+    }
+
+    #[test]
     fn table_double_click_enters_in_place_edit_with_same_geometry() {
         let mut core = fresh_table_core();
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
         core.camera.zoom = 1.5;
         let item = core.board().unwrap().get("tbl").unwrap().clone();
         let box_before = crate::panels::selection::screen_box(&item, core.camera());
@@ -777,12 +803,24 @@ mod tests {
         let world_pt = [item.x + 180. * 2. + 40., item.y + 48. * 1. + 20.];
         let screen_pt = core.camera().to_screen(world_pt);
 
-        let fx = core.dispatch(Event::PointerDown(ptr(screen_pt, 2)), &Default::default());
-        core.dispatch(Event::PointerUp(ptr(screen_pt, 2)), &Default::default());
+        let mut transitions = 0;
+        for clicks in [1, 2, 1, 2] {
+            // Include another click pair delivered to the canvas while the editor is open.
+            // The native editor normally owns these presses once mounted.
+            for event in [Event::PointerDown(ptr(screen_pt, clicks)), Event::PointerUp(ptr(screen_pt, clicks))] {
+                let was_editing = core.editing_table().is_some();
+                let effects = core.dispatch(event, &Default::default());
+                let is_editing = core.editing_table().is_some();
+                if !was_editing && is_editing {
+                    assert!(effects.contains(&Effect::FocusUi(Some("table:cell:tbl:1:2".into()))));
+                }
+                transitions += usize::from(was_editing != is_editing);
+            }
+        }
 
+        assert_eq!(transitions, 1, "cell presses must keep the inline editor mounted");
         assert_eq!(core.editing_table(), Some("tbl"));
         assert!(!core.gesture_active(), "double-click edit must not arm a move drag");
-        assert!(fx.contains(&Effect::FocusUi(Some("table:cell:tbl:1:2".into()))));
         let tree = core.panel(Panel::Table).expect("in-place table panel opens on double click");
         assert!(tree.find("table:titlebar").is_none(), "untitled table must not add separate header bar");
         assert!(tree.find("table:dims").is_none(), "separate 'Table 3x3' header must be removed");

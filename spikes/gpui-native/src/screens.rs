@@ -10,7 +10,7 @@ use ref_core::{Event, Effect};
 use std::io::Write;
 
 const SCREEN_NAMES: &[&str] = &[
-    "01-home", "02-home-empty", "03-settings", "04-shortcuts", "05-about", "10-board",
+    "01-home", "02-home-empty", "03-settings", "04-shortcuts", "05-about", "05-about-checking", "10-board",
     "11-board-working", "12-focus-mode", "13-overlay-mode", "14-slideshow", "15-selection-image",
     "16-selection-text", "17-properties", "18-context-menu", "19-main-menu", "20-table",
     "21-markup", "21-markup-options", "21-markup-line", "21-markup-shapes", "21-comments",
@@ -19,6 +19,9 @@ const SCREEN_NAMES: &[&str] = &[
     "24-crop-rotate", "24-rotate", "25-arrange", "26-empty-board",
     "27-busy-update", "30-versions", "31-share-signed-out", "32-share-owner", "33-share-guest-waiting",
     "34-access-alerts", "35-lan", "36-import-media", "37-import-pur", "38-toasts", "39-share-guest-link",
+    "40-shared-boards",
+    "41-trash",
+    "42-delete-board",
 ];
 
 fn ui_state(studio: &Studio) -> ref_core::action::State { studio.core.ui_state(false, false) }
@@ -188,6 +191,19 @@ pub(crate) fn apply(studio: &mut Studio, screen: &str, window: &mut Window, cx: 
             ref_core::fixtures::home_library(&mut studio.core);
             import_home_thumbnails(studio);
         }
+        "40-shared-boards" => {
+            ref_core::fixtures::sign_in_demo(&mut studio.core);
+            ref_core::fixtures::home_library(&mut studio.core);
+            import_home_thumbnails(studio);
+            ref_core::fixtures::shared_boards(&mut studio.core);
+        }
+        "41-trash" | "42-delete-board" => {
+            ref_core::fixtures::sign_in_demo(&mut studio.core);
+            ref_core::fixtures::home_library(&mut studio.core);
+            import_home_thumbnails(studio);
+            if screen == "41-trash" { ref_core::fixtures::trash(&mut studio.core); }
+            else { ref_core::fixtures::delete_shared_board(&mut studio.core); }
+        }
         "02-home-empty" => {
             ref_core::fixtures::sign_in_demo(&mut studio.core);
         }
@@ -210,6 +226,12 @@ pub(crate) fn apply(studio: &mut Studio, screen: &str, window: &mut Window, cx: 
             ref_core::fixtures::demo_camera(&mut studio.core);
             run(studio, Action::OpenAbout);
             ref_core::fixtures::about_update(&mut studio.core);
+        }
+        "05-about-checking" => {
+            let _ = ref_core::fixtures::open_board(&mut studio.core);
+            run(studio, Action::OpenAbout);
+            let state = ui_state(studio);
+            let _ = studio.core.dispatch(Event::UpdateStatus(UpdateStatus::Checking), &state);
         }
         "36-import-media" => {
             let _ = ref_core::fixtures::open_board(&mut studio.core);
@@ -500,7 +522,7 @@ pub(crate) fn apply(studio: &mut Studio, screen: &str, window: &mut Window, cx: 
     let state = ui_state(studio);
     let effects = studio.core.dispatch(Event::Tick, &state);
     if effects.iter().any(|effect| matches!(effect, Effect::Error(_))) {
-        studio.core.push_error("fixture autosave failed", "");
+        studio.core.push_error(ref_core::i18n::tr("Save failed"), "");
     }
     // After the autosave above, so the title island keeps the failed save.
     if screen == "27-busy-update" { ref_core::fixtures::save_failed(&mut studio.core); }

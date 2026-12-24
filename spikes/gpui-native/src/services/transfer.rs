@@ -428,6 +428,13 @@ pub fn stage_request(
     mut request: TransferRequest,
     cancelled: &AtomicBool,
 ) -> Result<PreparedTransfer, TransferFailure> {
+    let store = crate::store::FileStore::with_root(request.source.library_root.clone());
+    let originals = request.snapshot.read_linked_originals(&store, || cancelled.load(std::sync::atomic::Ordering::Relaxed))
+        .map_err(|error| if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            TransferFailure::Cancelled
+        } else {
+            TransferFailure::SourceUnavailable(error.to_string())
+        })?;
     let required = resolve_source_catalog(
         &request.source.library_root,
         request.source.board.as_deref(),
@@ -439,12 +446,13 @@ pub fn stage_request(
         .collect();
     let hashes: Vec<String> = required.iter().map(|(hash, _)| hash.clone()).collect();
 
-    let spec = TransferSpec::same_library(
+    let mut spec = TransferSpec::same_library(
         request.source.library_root.clone(),
         request.source.board.clone(),
         request.target.board.clone(),
         hashes,
     );
+    spec.originals = originals;
     let staged = stage_blobs_cancellable(&spec, cancelled)
         .map_err(|err| map_transfer_error(err, &poster_set))?;
 
@@ -1793,22 +1801,27 @@ mod tests {
         coord.finish_migration(mig, Ok(())).unwrap();
 
         // --- Case 3: Storage failure (target board directory removed before publish) ---
+        // Windows cannot remove a board folder while the open session holds its files, so the
+        // failure is staged only where the folder can disappear underneath the session.
         let mut coord3 = LibraryCoordinator::new(tmp.path());
-        let (mut dst3, dst3_board) = make_session(tmp.path(), lib_root.clone(), 4, "Target3", vec![]);
-        let req3 = prepare_request(&src, [15., 15.], &mut dst3, 1.0, VIEW, [100., 100.], &coord3).unwrap();
-        let prepared3 = stage_request(req3, &cancel).unwrap();
-        // Remove the target board folder on disk to trigger storage failure during publish!
-        std::fs::remove_dir_all(tmp.path().join("boards").join(&dst3_board)).unwrap();
-        let err3 = commit_prepared(
-            prepared3,
-            &mut dst3,
-            |s| check_live_source(Some(&src), s, &our_node),
-            &mut coord3,
-        )
-        .expect_err("removed target folder must fail publish cleanly");
-        assert!(matches!(err3, TransferFailure::Storage(_)));
-        assert!(dst3.core.board().unwrap().items().is_empty());
-        assert!(!dst3.core.board().unwrap().can_undo());
+        #[cfg(not(target_os = "windows"))]
+        {
+            let (mut dst3, dst3_board) = make_session(tmp.path(), lib_root.clone(), 4, "Target3", vec![]);
+            let req3 = prepare_request(&src, [15., 15.], &mut dst3, 1.0, VIEW, [100., 100.], &coord3).unwrap();
+            let prepared3 = stage_request(req3, &cancel).unwrap();
+            // Remove the target board folder on disk to trigger storage failure during publish!
+            std::fs::remove_dir_all(tmp.path().join("boards").join(&dst3_board)).unwrap();
+            let err3 = commit_prepared(
+                prepared3,
+                &mut dst3,
+                |s| check_live_source(Some(&src), s, &our_node),
+                &mut coord3,
+            )
+            .expect_err("removed target folder must fail publish cleanly");
+            assert!(matches!(err3, TransferFailure::Storage(_)));
+            assert!(dst3.core.board().unwrap().items().is_empty());
+            assert!(!dst3.core.board().unwrap().can_undo());
+        }
 
         // --- Case 4: Target session generation invalidated (closed/replaced) ---
         let (mut dst4, dst4_board) = make_session(tmp.path(), lib_root.clone(), 5, "Target4", vec![]);

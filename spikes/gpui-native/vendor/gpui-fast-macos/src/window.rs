@@ -899,6 +899,10 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
             yes as extern "C" fn(_, Sel) -> Bool,
         );
         decl.add_method(
+            sel!(toggleFullScreen:),
+            toggle_full_screen as extern "C" fn(_, Sel, *mut AnyObject),
+        );
+        decl.add_method(
             sel!(canBecomeKeyWindow),
             yes as extern "C" fn(_, Sel) -> Bool,
         );
@@ -1155,6 +1159,7 @@ pub(crate) struct MacWindowState {
     // `None` until a callback is registered, so notifications during
     // construction are not queued for delivery to a callback registered later.
     last_visibility: Option<WindowVisibility>,
+    render_while_occluded: bool,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     moved_callback: Option<Box<dyn FnMut()>>,
     display_changed_callback: Option<Box<dyn FnMut()>>,
@@ -1323,11 +1328,7 @@ impl MacWindowState {
         self.stop_display_link();
         self.frame_demand.parked.store(false, Ordering::Release);
         self.idle_steps = 0;
-        if !self
-            .native_window()
-            .occlusionState()
-            .contains(NSWindowOcclusionState::Visible)
-        {
+        if !visibility(self).is_visible() {
             return;
         }
         let screen: *mut AnyObject = unsafe { msg_send![self.native_window, screen] };
@@ -1465,8 +1466,14 @@ impl MacWindowState {
 
     /// Whether AppKit currently has this window in its zoomed (maximized) state.
     fn is_zoomed(&self) -> bool {
+        // MiRef: `isZoomed` is always YES for a window without the Resizable mask (a locked one) and
+        // while a temporary Titled mask is on, so the frame has to fill the screen as well.
         let zoomed: Bool = unsafe { msg_send![self.native_window, isZoomed] };
         zoomed.as_bool()
+            && self
+                .native_window()
+                .screen()
+                .is_some_and(|s| frame_fills_work_area(self.native_window().frame(), s.visibleFrame()))
     }
 
     /// Remember the current frame as the geometry to restore while the window is not maximized.
@@ -1485,6 +1492,15 @@ impl MacWindowState {
         }
         self.restore_bounds = self.bounds();
     }
+}
+
+/// Whether `frame` covers `work` within the 5 pt per side that AppKit's own `isZoomed` allows.
+fn frame_fills_work_area(frame: NSRect, work: NSRect) -> bool {
+    const TOL: f64 = 5.0;
+    frame.origin.x <= work.origin.x + TOL
+        && frame.origin.y <= work.origin.y + TOL
+        && frame.origin.x + frame.size.width >= work.origin.x + work.size.width - TOL
+        && frame.origin.y + frame.size.height >= work.origin.y + work.size.height - TOL
 }
 
 unsafe impl Send for MacWindowState {}
@@ -1676,6 +1692,7 @@ impl MacWindow {
                 activate_callback: None,
                 visibility_callback: None,
                 last_visibility: None,
+                render_while_occluded: false,
                 resize_callback: None,
                 moved_callback: None,
                 display_changed_callback: None,
@@ -3618,16 +3635,53 @@ pub(crate) extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_even
     }
 }
 
+/// Keep presenting an ordered-in window when another app covers it during click-through.
+///
+/// # Safety
+/// Call on the AppKit main thread with a live NSWindow pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_macos_set_render_while_occluded(window: *mut AnyObject, enabled: bool) {
+    if window.is_null() || !unsafe { is_gpui_window(window) } {
+        return;
+    }
+    let state = unsafe { get_window_state(&*window) };
+    let mut lock = state.lock();
+    if lock.render_while_occluded == enabled {
+        return;
+    }
+    let was_visible = visibility(&lock);
+    lock.render_while_occluded = enabled;
+    let visible = visibility(&lock);
+    if visible == was_visible {
+        return;
+    }
+    if visible.is_visible() {
+        lock.start_display_link();
+    } else {
+        lock.stop_display_link();
+    }
+    drop(lock);
+    report_visibility(&state);
+}
+
 fn visibility(state: &MacWindowState) -> WindowVisibility {
-    let is_visible = state
-        .native_window()
-        .occlusionState()
-        .contains(NSWindowOcclusionState::Visible);
+    let window = state.native_window();
+    let is_visible = if state.render_while_occluded {
+        window.isVisible() && !window.isMiniaturized() && !app_is_hidden()
+    } else {
+        window.occlusionState().contains(NSWindowOcclusionState::Visible)
+    };
     if is_visible {
         WindowVisibility::Visible
     } else {
         WindowVisibility::Hidden
     }
+}
+
+fn app_is_hidden() -> bool {
+    let app: *mut AnyObject = unsafe { msg_send![class!(NSApplication), sharedApplication] };
+    let hidden: Bool = unsafe { msg_send![app, isHidden] };
+    hidden.as_bool()
 }
 
 fn report_visibility(window_state: &Arc<Mutex<MacWindowState>>) {
@@ -3665,11 +3719,7 @@ fn report_visibility(window_state: &Arc<Mutex<MacWindowState>>) {
 extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
-    if lock
-        .native_window()
-        .occlusionState()
-        .contains(NSWindowOcclusionState::Visible)
-    {
+    if visibility(&lock).is_visible() {
         lock.move_traffic_light();
         lock.start_display_link();
     } else {
@@ -3736,6 +3786,27 @@ extern "C" fn window_did_fail_to_exit_fullscreen(this: &AnyObject, _: Sel, _: *m
     let mut lock = window_state.as_ref().lock();
     lock.is_exiting_fullscreen = false;
     lock.restore_traffic_light();
+}
+
+/// `toggleFullScreen:` from AppKit itself (the green button's tile menu, the Window menu): a
+/// borderless window cannot enter fullscreen, so give it the same temporary titled mask as
+/// `PlatformWindow::toggle_fullscreen`; `windowDidExitFullScreen:` / the failure path restore it.
+extern "C" fn toggle_full_screen(this: &AnyObject, _: Sel, sender: *mut AnyObject) {
+    unsafe {
+        let window = (this as *const AnyObject).cast_mut();
+        let mask = (&*window.cast::<NSWindow>()).styleMask();
+        if !mask.contains(NSWindowStyleMask::FullScreen) && !mask.contains(NSWindowStyleMask::Titled) {
+            let window_state = get_window_state(this);
+            window_state.lock().pre_fullscreen_borderless_style_mask.get_or_insert(mask);
+            let temp = mask
+                | NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Closable
+                | NSWindowStyleMask::Miniaturizable
+                | NSWindowStyleMask::FullSizeContentView;
+            let _: () = msg_send![window, setStyleMask: temp];
+        }
+        let _: () = msg_send![super(this, class!(NSWindow)), toggleFullScreen: sender];
+    }
 }
 
 extern "C" fn window_did_fail_to_enter_fullscreen(

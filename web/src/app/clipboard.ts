@@ -138,6 +138,19 @@ export async function writeRichClipboard(
 
 export interface DownloadFile { name: string; bytes: Uint8Array }
 
+/** Parse a Save As prompt answer into a download file name and board title stem. */
+export function parseSaveAsName(input: string, suggested: string): { fileName: string; stem: string } | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  const dot = suggested.lastIndexOf('.');
+  const ext = dot > 0 ? suggested.slice(dot) : '';
+  const hasExt = ext !== '' && trimmed.toLowerCase().endsWith(ext.toLowerCase());
+  const rawStem = hasExt ? trimmed.slice(0, -ext.length).trim() : trimmed;
+  if (!rawStem) return null;
+  const safeStem = rawStem.replace(/[/\\:*?"<>|]/g, '').trim() || 'Board';
+  return { fileName: `${safeStem}${ext}`, stem: rawStem };
+}
+
 /** Start one browser download for a Blob; the object URL is revoked once the click has been handled. */
 export function downloadBlob(name: string, data: Blob, revoke: (url: string) => void = defaultRevoke): void {
   if (typeof document === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) return;
@@ -200,6 +213,25 @@ async function outputBlob(item: ImageOutput, src: OutputSources): Promise<Blob> 
   return item.edit ? src.edit(original, item) : original;
 }
 
+async function clipboardWithOriginal(text: string, hash: string, source: Blob): Promise<string> {
+  const prefix = 'miref-items:v2:';
+  if (!text.startsWith(prefix)) return text;
+  const bundle = JSON.parse(text.slice(prefix.length)) as {
+    items?: Array<{ asset?: string; linkedImage?: unknown }>; originals?: Record<string, string>;
+  };
+  if (!bundle.items?.some((item) => item.asset === hash)) return text;
+  const bytes = new Uint8Array(await source.arrayBuffer());
+  const chunks: string[] = [];
+  for (let offset = 0; offset < bytes.length; offset += 16_384) {
+    chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 16_384)));
+  }
+  bundle.originals = { ...bundle.originals, [hash]: btoa(chunks.join('')) };
+  for (const item of bundle.items) {
+    if (item.asset === hash) delete item.linkedImage;
+  }
+  return prefix + JSON.stringify(bundle);
+}
+
 /**
  * Download each output in order, one at a time (one decoded edit surface alive at once). Failures are counted and
  * reported once with the batch size, after every blob was read; the rest still download.
@@ -250,17 +282,25 @@ export async function copyOutput(
   const Item = deps.ClipboardItem ?? (typeof globalThis === 'undefined' ? undefined : globalThis.ClipboardItem);
   const blob = deps.blob ?? ((parts, type) => new Blob(parts, { type }));
   const local = src.has(item.board, item.hash);
+  const original = text && local ? src.read(item.board, item.hash, item.mime) : null;
   const entries: Record<string, Blob | Promise<Blob>> = {};
   let converted = false;
   if (text && supportsCustomClipboardType(Item, MIREF_CLIPBOARD_TYPE)) {
-    entries[MIREF_CLIPBOARD_TYPE] = blob([text], 'application/x-miref+json');
+    const type = 'application/x-miref+json';
+    const payload = original
+      ? original.then((source) => clipboardWithOriginal(text, item.hash, source)).then((checked) => blob([checked], type))
+      : blob([text], type);
+    if (payload instanceof Promise) void payload.catch(() => {});
+    entries[MIREF_CLIPBOARD_TYPE] = payload;
   }
   const rendered = () => (fallback && src.render ? src.render(fallback) : Promise.resolve(null))
     .then((png) => png ?? Promise.reject(new Error('no image')));
   if (text && !local) {
     if (fallback && src.render) entries['image/png'] = rendered();
   } else {
-    const bytes = outputBlob(item, src);
+    const bytes = original
+      ? original.then((source) => item.edit ? src.edit(source, item) : source)
+      : outputBlob(item, src);
     bytes.catch(() => {});
     const exact = item.edit ? null : exactClipboardType(item.mime, Item);
     if (exact) entries[exact] = bytes.then((b) => (b.type === item.mime ? b : b.slice(0, b.size, item.mime)));

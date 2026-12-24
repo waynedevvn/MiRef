@@ -35,7 +35,7 @@ fn rgba_color([r, g, b, a]: [u8; 4]) -> String {
 /// Limit both dimensions and allocation before decoding untrusted legacy media.
 pub fn normalize_image(bytes: &[u8]) -> Result<Vec<u8>> {
     let format = image::guess_format(bytes)?;
-    if !matches!(format, image::ImageFormat::Tiff | image::ImageFormat::Qoi) {
+    if cfg!(feature = "embed") || !matches!(format, image::ImageFormat::Tiff | image::ImageFormat::Qoi) {
         return Ok(bytes.to_vec());
     }
     let (mut rgba, premultiplied) = decode_rgba(bytes)?;
@@ -52,6 +52,13 @@ pub fn normalize_image(bytes: &[u8]) -> Result<Vec<u8>> {
 /// associated alpha (macOS PureRef's `public.tiff`), which the decoder returns as stored.
 pub fn decode_rgba(bytes: &[u8]) -> Result<(image::RgbaImage, bool)> {
     let format = image::guess_format(bytes)?;
+    #[cfg(feature = "embed")]
+    {
+        let image = ref_pur::probe::load(bytes)?;
+        return Ok((image.into_rgba8(), false));
+    }
+    #[cfg(not(feature = "embed"))]
+    {
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(32768);
@@ -65,6 +72,7 @@ pub fn decode_rgba(bytes: &[u8]) -> Result<(image::RgbaImage, bool)> {
     );
     let premultiplied = format == image::ImageFormat::Tiff && tiff_has_associated_alpha(bytes);
     Ok((image.into_rgba8(), premultiplied))
+    }
 }
 
 /// Premultiplied RGBA8 to straight alpha in place (a transparent pixel becomes transparent black).
@@ -497,7 +505,7 @@ mod tests {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "embed")))]
 mod wasm {
     use super::*;
     use wasm_bindgen::prelude::*;

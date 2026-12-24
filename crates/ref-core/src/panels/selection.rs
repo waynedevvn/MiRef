@@ -8,10 +8,10 @@ use crate::keys;
 use crate::markup;
 use crate::panels::context::raw_dims;
 use crate::ink::PenPreset;
-use crate::tool::{DrawMode, LINE_WIDTH_PRESETS, PenStyle, PenWidth, ShapeTool, Tool, ToolStyleDefaults, spawn_scale};
+use crate::tool::{DrawMode, LINE_WIDTH_PRESETS, ShapeTool, Tool, ToolStyleDefaults, spawn_scale};
 use crate::ui::{AdjustHistogram, ButtonKind, Choice, Node, Panel, SwatchStyle, Tone, Value, Widget};
 use crate::{Core, Effect, Event, theme};
-use ref_editor::{Command, CropShape, ImageAdjust, Kind, LineEnd, Node as BoardNode, ShapeKind, StrokeStyle};
+use ref_editor::{Command, CropShape, ImageAdjust, Kind, LineEnd, Node as BoardNode, ShapeKind, StrokeStyle, TagShape};
 use std::borrow::Cow;
 
 /// The 16 Studio palette swatches shared by colour pickers (`16-selection-text.html`).
@@ -30,7 +30,46 @@ pub const HIGHLIGHTS: [(&str, &str); 5] = [
 ];
 
 pub(crate) const CHIP_HIGHLIGHT: &str = "#ffd64f";
-const CHIP_DEFAULT: &str = "#e2eaff";
+const TAG_COLOUR: &str = "sel:color:tag";
+pub(super) const TAG_COLOUR_POPOVER: &str = "sel:color:tag:popover";
+const TAG_SHAPE_POPOVER: &str = "sel:tag-shape";
+const SHAPE_POPOVER: &str = "sel:shape-kind";
+/// The shapes a drawn shape can turn into; its words, colours and size stay.
+const SHAPE_KINDS: [(ShapeKind, &str, &str, &str); 6] = [
+    (ShapeKind::Rectangle, "rectangle", tr_key("Rectangle"), "shape-rect.svg"),
+    (ShapeKind::RoundedRect, "rounded-rect", tr_key("Rounded rectangle"), "shape-rounded-rect.svg"),
+    (ShapeKind::Ellipse, "ellipse", tr_key("Ellipse"), "shape-ellipse.svg"),
+    (ShapeKind::SpeechBubble, "speech-bubble", tr_key("Speech bubble"), "shape-speech-bubble.svg"),
+    (ShapeKind::Star, "star", tr_key("Star"), "shape-star.svg"),
+    (ShapeKind::Polygon, "polygon", tr_key("Polygon"), "shape-polygon.svg"),
+];
+
+fn shape_kind_control(core: &Core, item: &BoardNode) -> Node {
+    let open = !item.locked && core.popover.as_deref() == Some(SHAPE_POPOVER);
+    let now = markup::resolved_shape(item);
+    let icon = SHAPE_KINDS.iter().find(|(kind, ..)| *kind == now).unwrap_or(&SHAPE_KINDS[0]).3;
+    let trigger = icon_button("sel:shape-kind:trigger", icon, &tr("Shape"), open, item.locked);
+    let rows = SHAPE_KINDS.into_iter().map(|(kind, key, label, icon)| Node::leaf(format!("sel:shape-kind:{key}"), Widget::Button {
+        label: tr_str(label).into_owned(), icon: Some(icon.into()), shortcut: None, selected: kind == now, disabled: item.locked, danger: false, swatch: None,
+    })).collect();
+    Node::with(SHAPE_POPOVER, Widget::Popover { trigger: Box::new(trigger), open, width: None },
+        vec![Node::with("sel:shape-kind:menu", Widget::Menu, rows)])
+}
+
+fn set_shape_kind(core: &mut Core, item: &BoardNode, key: &str) -> Vec<Effect> {
+    if item.locked || crate::sync::read_only(core) { return Vec::new(); }
+    let Some((kind, ..)) = SHAPE_KINDS.iter().find(|(_, name, ..)| *name == key) else { return Vec::new() };
+    let mut effects = if markup::resolved_shape(item) == *kind { Vec::new() } else {
+        core.commit_board(Command::Patch {
+            ids: vec![item.id.clone()],
+            fields: [("shape".into(), serde_json::Value::from(key)),
+                ("rounded".into(), serde_json::Value::from(*kind == ShapeKind::RoundedRect)),
+                ("shapePoints".into(), serde_json::Value::Null)].into_iter().collect(),
+        })
+    };
+    if close_popover(core) { push_view(&mut effects); }
+    effects
+}
 const TEXT_FONT_MIN: f64 = 1.;
 const TEXT_FONT_MAX: f64 = 4096.;
 const TABLE_FONT_MIN: f64 = 8.;
@@ -596,12 +635,13 @@ fn lead_with_done(mut tree: Node) -> Node {
     tree
 }
 
-/// Canvas-first chrome keeps a floating bar only for one text/note item or an active crop; every
-/// other selection is reached through the context menu, Properties panel, shortcuts and palette.
+/// Canvas-first chrome keeps floating controls for single objects with their own selection bar
+/// and for active crops. Whole groups use their own bar.
 fn canvas_first_bar_item(core: &Core) -> bool {
     let [id] = core.selection.as_slice() else { return false };
     let Some(item) = core.board.as_ref().and_then(|board| board.get(id)) else { return false };
-    matches!(item.kind, Kind::Text | Kind::Note) || (core.crop_mode && crate::transform::crop_capable(item))
+    matches!(item.kind, Kind::Text | Kind::Note | Kind::Table | Kind::Swatch | Kind::Chip | Kind::Image | Kind::Frame)
+        || (core.crop_mode && crate::transform::crop_capable(item))
 }
 
 fn toolbar_gap(core: &Core) -> f32 {
@@ -643,7 +683,7 @@ fn group_more_menu(core: &Core) -> Node {
         row("sel:drag-out-of-groups", &tr("Remove items dragged out of a group"), "dragOutOfGroups"),
     ];
     let trigger = icon_button("sel:group-more:trigger", "more.svg", &tr("More actions"), open, false);
-    Node::with(pop_id, Widget::Popover { trigger: Box::new(trigger), open }, vec![Node::with("sel:group-more:menu", Widget::Menu, rows)])
+    Node::with(pop_id, Widget::Popover { trigger: Box::new(trigger), open, width: None }, vec![Node::with("sel:group-more:menu", Widget::Menu, rows)])
 }
 
 fn build_bar(core: &Core) -> Option<Node> {
@@ -683,11 +723,12 @@ fn build_bar(core: &Core) -> Option<Node> {
         Kind::Table if core.caps.tables => table_controls(core, item),
         Kind::Table => Vec::new(),
         Kind::Swatch => swatch_controls(core, item),
-        Kind::Chip => chip_controls(item),
+        Kind::Chip => chip_controls(core, item),
         Kind::Rectangle | Kind::Ellipse => shape_controls(core, item),
         Kind::Path | Kind::Connector => path_controls(core, item),
         Kind::Sticker => sticker_controls(item),
-        Kind::Frame | Kind::Page => Vec::new(),
+        Kind::Frame => frame_controls(core, item),
+        Kind::Page => Vec::new(),
     };
     if !children.is_empty() {
         children.push(Node::leaf("sel:divider", Widget::Divider));
@@ -759,6 +800,23 @@ pub fn handle_key(core: &mut Core, id: &str, chord: &keys::Chord, text: String) 
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     if !core.caps.edit && id != "sel:comments" {
         return Vec::new();
+    }
+    if matches!(value, Value::Click) {
+        let target = if id == "sel:swatch:sample" {
+            Some("sel:color:swatch")
+        } else if id.starts_with("sel:color:") || id == "sel:highlight:sample" {
+            id.strip_suffix(":sample")
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            let locked = core.selection.iter().any(|id| core.board.as_ref()
+                .and_then(|board| board.get(id)).is_none_or(|item| item.locked));
+            if !locked {
+                return core.pick_screen_color_for_ui(Panel::Selection, target);
+            }
+            return Vec::new();
+        }
     }
     if id == crate::bars::GRIP_ID {
         return match crate::bars::selection_panel_kind(core) {
@@ -1033,6 +1091,9 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         ("sel:bullets", Value::Click) if is_text(item.kind) => {
             apply_edit(core, item_id, Edit::Bullets)
         }
+        ("sel:numbered", Value::Click) if is_text(item.kind) => {
+            apply_edit(core, item_id, Edit::Numbered)
+        }
         ("sel:checklist", Value::Click) if is_text(item.kind) => {
             apply_edit(core, item_id, Edit::Checklist)
         }
@@ -1146,7 +1207,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             handle_line_popover(core, Some(&item), other, val)
         }
         ("sel:corner-radius", Value::Number(delta))
-            if item.kind == Kind::Rectangle && markup::resolved_shape(&item) == ShapeKind::RoundedRect =>
+            if matches!(item.kind, Kind::Rectangle | Kind::Ellipse) && markup::resolved_shape(&item) == ShapeKind::RoundedRect =>
         {
             if !delta.is_finite() || delta == 0. {
                 return Vec::new();
@@ -1159,7 +1220,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             apply_edit(core, item_id, Edit::CornerRadius(next))
         }
         ("sel:corner-radius", Value::Text(raw))
-            if item.kind == Kind::Rectangle && markup::resolved_shape(&item) == ShapeKind::RoundedRect =>
+            if matches!(item.kind, Kind::Rectangle | Kind::Ellipse) && markup::resolved_shape(&item) == ShapeKind::RoundedRect =>
         {
             let Ok(parsed) = raw.trim().trim_end_matches("px").trim().parse::<f64>() else {
                 return Vec::new();
@@ -1170,7 +1231,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             apply_edit(core, item_id, Edit::CornerRadius(parsed.clamp(0., 2048.)))
         }
         ("sel:shape-points", Value::Number(delta))
-            if item.kind == Kind::Rectangle
+            if matches!(item.kind, Kind::Rectangle | Kind::Ellipse)
                 && matches!(markup::resolved_shape(&item), ShapeKind::Star | ShapeKind::Polygon) =>
         {
             if !delta.is_finite() || delta == 0. {
@@ -1189,7 +1250,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             apply_edit(core, item_id, Edit::ShapePoints(next))
         }
         ("sel:shape-points", Value::Text(raw))
-            if item.kind == Kind::Rectangle
+            if matches!(item.kind, Kind::Rectangle | Kind::Ellipse)
                 && matches!(markup::resolved_shape(&item), ShapeKind::Star | ShapeKind::Polygon) =>
         {
             let Ok(parsed) = raw.trim().parse::<f64>() else { return Vec::new() };
@@ -1304,7 +1365,18 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         (other, val) if item.kind == Kind::Table && core.caps.tables && other.starts_with("sel:table-style:") => {
             handle_table_style(core, &item, other, val)
         }
-        ("sel:name", Value::Text(next)) if item.kind == Kind::Swatch => {
+        ("sel:frame:fit", Value::Click) if item.kind == Kind::Frame => {
+            let mut effects = crate::arrange::fit_frame_to_contents(core, &item_id);
+            push_view(&mut effects);
+            effects
+        }
+        ("sel:frame:arrange", Value::Click) if item.kind == Kind::Frame => {
+            core.dispatch(Event::Run(Action::Arrange(crate::arrange::Layout::Inside)), &core.ui_state(false, false))
+        }
+        ("sel:frame:export", Value::Click) if item.kind == Kind::Frame => {
+            core.dispatch(Event::Run(Action::ExportSelection), &core.ui_state(false, false))
+        }
+        ("sel:name", Value::Text(next)) if matches!(item.kind, Kind::Swatch | Kind::Frame) => {
             if next == item.name {
                 Vec::new()
             } else {
@@ -1315,10 +1387,14 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             let state = core.ui_state(false, false);
             core.dispatch(Event::Text(item_id, next), &state)
         }
-        ("sel:chip-highlight", Value::Click) if item.kind == Kind::Chip => {
-            let highlighted = item.fill.eq_ignore_ascii_case(CHIP_HIGHLIGHT);
-            let next = if highlighted { CHIP_DEFAULT } else { CHIP_HIGHLIGHT };
-            apply_edit(core, item_id, Edit::Color(ColorTarget::ShapeFill, next.into()))
+        ("sel:shape-kind:trigger", Value::Click) if core.caps.shape_switch => toggle_popover(core, SHAPE_POPOVER),
+        (choice, Value::Click) if core.caps.shape_switch && matches!(item.kind, Kind::Rectangle | Kind::Ellipse)
+            && choice.starts_with("sel:shape-kind:") => set_shape_kind(core, &item, &choice["sel:shape-kind:".len()..]),
+        ("sel:tag-shape:trigger", Value::Click) if item.kind == Kind::Chip => {
+            toggle_popover(core, TAG_SHAPE_POPOVER)
+        }
+        (choice, Value::Click) if item.kind == Kind::Chip && choice.starts_with("sel:tag-shape:") => {
+            set_tag_shape(core, &choice["sel:tag-shape:".len()..])
         }
         (other, val) => handle_color(core, &item, other, val),
     }
@@ -1341,10 +1417,13 @@ fn text_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
                 locked,
             )),
             open: hi_open,
+            width: None,
         },
         vec![color_panel(core, "sel:highlight", tr("Text highlight"), &hi_value, true)],
     );
 
+    let all_numbered = !item.text.trim().is_empty()
+        && item.text.split('\n').all(|l| l.trim().is_empty() || edit::parse_numbered_prefix(l).is_some());
     if core.canvas_first() {
         let default_font = crate::text::base_run(item).font;
         let font = item
@@ -1362,6 +1441,7 @@ fn text_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
             icon_button("sel:underline", "text-underline.svg", &tr("Underline"), summary.underline, locked),
             icon_button("sel:strike-btn", "text-strike.svg", &tr("Strikethrough"), summary.strike, locked),
             icon_button("sel:bullets", "text-list.svg", &tr("Bullet list"), false, locked),
+            icon_button("sel:numbered", "text-list-ordered.svg", &tr("Numbered list"), all_numbered, locked),
             icon_button("sel:align", align_icon(summary.align), &align_label(summary.align), false, locked),
             Node::leaf("sel:text-sep-2", Widget::Divider),
             Node::leaf(
@@ -1543,6 +1623,7 @@ fn text_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
                 locked,
             )),
             open: typo_open,
+            width: None,
         },
         vec![Node::with(
             "sel:typography:panel",
@@ -1571,6 +1652,7 @@ fn text_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
         icon_button("sel:strike-btn", "text-strike.svg", &tr("Strikethrough"), summary.strike, locked),
         highlight,
         icon_button("sel:bullets", "text-list.svg", &tr("Bullet list"), false, locked),
+        icon_button("sel:numbered", "text-list-ordered.svg", &tr("Numbered list"), all_numbered, locked),
         icon_button("sel:checklist", "check.svg", &tr("Checklist"), all_checklist, locked),
         icon_button("sel:align", align_icon(summary.align), &align_label(summary.align), false, locked),
         typography,
@@ -1861,7 +1943,7 @@ pub(super) fn adjust_control(core: &Core, item: &BoardNode, base: &str) -> Node 
         ]);
         children = vec![Node::with(id("controls"), Widget::Stack { gap: theme::SPACE_5 }, children)];
     }
-    Node::with(popover_id, Widget::Popover { trigger: Box::new(trigger), open }, children)
+    Node::with(popover_id, Widget::Popover { trigger: Box::new(trigger), open, width: None }, children)
 }
 
 pub(super) fn handle_adjust(core: &mut Core, item: &BoardNode, base: &str, id: &str, value: Value) -> Vec<Effect> {
@@ -2037,7 +2119,7 @@ fn table_style_control(core: &Core, item: &BoardNode) -> Node {
             "sel:table-style:presets-lbl",
             Widget::Text { text: tr("Default styles").into_owned(), tone: Tone::Muted },
         ),
-        Node::with("sel:table-style:presets", Widget::Grid { min_width: 48. }, preset_nodes),
+        Node::with("sel:table-style:presets", Widget::Grid { min_width: 48., max_rows: None }, preset_nodes),
     ];
 
     let saved = core.settings.table_styles();
@@ -2156,7 +2238,7 @@ fn table_style_control(core: &Core, item: &BoardNode) -> Node {
     );
     Node::with(
         TABLE_STYLE_POPOVER_ID,
-        Widget::Popover { trigger: Box::new(trigger), open },
+        Widget::Popover { trigger: Box::new(trigger), open, width: None },
         vec![panel],
     )
 }
@@ -2251,6 +2333,7 @@ fn handle_table_style(core: &mut Core, item: &BoardNode, id: &str, value: Value)
 fn swatch_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
     vec![
         color_control(core, item, ColorTarget::SwatchFill),
+        icon_button("sel:swatch:sample", "tool-eyedropper.svg", &tr("Pick colour"), false, item.locked),
         Node::leaf(
             "sel:name",
             Widget::Field {
@@ -2262,6 +2345,30 @@ fn swatch_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
                 disabled: item.locked,
             },
         ),
+    ]
+}
+
+/// A frame's bar: name, colour | fit to contents, arrange inside, export.
+fn frame_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
+    let read_only = crate::sync::read_only(core);
+    let off = item.locked || read_only;
+    vec![
+        Node::leaf(
+            "sel:name",
+            Widget::Field {
+                label: String::new(),
+                value: item.name.clone(),
+                placeholder: tr("Frame").into_owned(),
+                max_len: FIELD_MAX_LEN,
+                error: String::new(),
+                disabled: off,
+            },
+        ),
+        color_control(core, item, ColorTarget::ShapeFill),
+        Node::leaf("sel:frame:divider", Widget::Divider),
+        icon_button("sel:frame:fit", "fit-all.svg", &tr("Fit to contents"), false, off),
+        icon_button("sel:frame:arrange", "arrange-grid.svg", &core.shortcut_tooltip("Arrange inside", Action::Arrange(crate::arrange::Layout::Inside)), false, off),
+        icon_button("sel:frame:export", "download.svg", &tr("Export"), false, false),
     ]
 }
 
@@ -2284,8 +2391,48 @@ fn sticker_controls(item: &BoardNode) -> Vec<Node> {
         .collect()
 }
 
-fn chip_controls(item: &BoardNode) -> Vec<Node> {
-    let highlighted = item.fill.eq_ignore_ascii_case(CHIP_HIGHLIGHT);
+const TAG_SHAPES: [(TagShape, &str, &str, &str); 5] = [
+    (TagShape::Pill, "pill", tr_key("Pill"), "tag-pill.svg"),
+    (TagShape::Label, "label", tr_key("Label"), "tag-label.svg"),
+    (TagShape::Flag, "flag", tr_key("Flag"), "tag-flag.svg"),
+    (TagShape::Dot, "dot", tr_key("Dot"), "tag-dot.svg"),
+    (TagShape::Outline, "outline", tr_key("Outline"), "tag-outline.svg"),
+];
+
+pub(super) fn tag_shape_rows(prefix: &str, item: &BoardNode, disabled: bool) -> Vec<Node> {
+    TAG_SHAPES.into_iter().map(|(shape, key, label, icon)| Node::leaf(
+        format!("{prefix}{key}"),
+        Widget::Button {
+            label: tr_str(label).into_owned(), icon: Some(icon.into()), shortcut: None,
+            selected: item.tag_shape == shape, disabled, danger: false, swatch: None,
+        },
+    )).collect()
+}
+
+pub(super) fn set_tag_shape(core: &mut Core, key: &str) -> Vec<Effect> {
+    let [id] = core.selection.as_slice() else { return Vec::new() };
+    let Some(item) = core.board.as_ref().and_then(|board| board.get(id)) else { return Vec::new() };
+    if item.kind != Kind::Chip || item.locked || crate::sync::read_only(core) { return Vec::new(); }
+    let Some((shape, ..)) = TAG_SHAPES.iter().find(|(_, name, ..)| *name == key) else { return Vec::new() };
+    let mut effects = if item.tag_shape == *shape { Vec::new() } else {
+        let width = crate::text::fitted_tag_width(item, *shape, &item.text);
+        core.commit_board(Command::Patch {
+            ids: vec![id.clone()],
+            fields: [
+                ("tagShape".into(), serde_json::Value::from(key)),
+                ("width".into(), serde_json::Value::from(width)),
+            ].into_iter().collect(),
+        })
+    };
+    if close_popover(core) { push_view(&mut effects); }
+    effects
+}
+
+fn chip_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
+    let open = !item.locked && core.popover.as_deref() == Some(TAG_SHAPE_POPOVER);
+    let icon = TAG_SHAPES.iter().find(|(shape, ..)| *shape == item.tag_shape).unwrap_or(&TAG_SHAPES[0]).3;
+    let trigger = icon_button("sel:tag-shape:trigger", icon, &tr("Shape"), open, item.locked);
+    let menu = Node::with("sel:tag-shape:menu", Widget::Menu, tag_shape_rows("sel:tag-shape:", item, item.locked));
     vec![
         Node::leaf(
             "sel:chip-text",
@@ -2298,18 +2445,8 @@ fn chip_controls(item: &BoardNode) -> Vec<Node> {
                 disabled: item.locked,
             },
         ),
-        Node::leaf(
-            "sel:chip-highlight",
-            Widget::Button {
-                label: tr("Highlight").into_owned(),
-                icon: None,
-                shortcut: None,
-                selected: highlighted,
-                disabled: item.locked,
-                danger: false,
-                swatch: None,
-            },
-        ),
+        Node::with(TAG_SHAPE_POPOVER, Widget::Popover { trigger: Box::new(trigger), open, width: None }, vec![menu]),
+        color_picker_node(core, "tag", tr("Colour"), tr("Colour"), &item.fill, false, item.locked, SwatchStyle::Fill, false),
     ]
 }
 
@@ -2367,49 +2504,42 @@ fn pen_preset_icon(preset: PenPreset) -> &'static str {
     }
 }
 
-/// Pen style: three icon buttons (Fine liner, Brush, Marker), always present; disabled outside Pen mode.
-fn pen_style_control(active: PenPreset, enabled: bool) -> Node {
-    let buttons = [PenPreset::FineLiner, PenPreset::Brush, PenPreset::Marker]
+const PEN_BRUSH_POPOVER_ID: &str = "sel:pen-brush:popover";
+
+/// Pen brush (Fine liner, Brush, Marker): one icon button showing the current brush that opens a short list.
+/// Always present, disabled outside Pen mode, so the bar keeps its size.
+fn pen_brush_control(core: &Core, active: PenPreset, enabled: bool) -> Node {
+    let open = enabled && core.popover.as_deref() == Some(PEN_BRUSH_POPOVER_ID);
+    let trigger = icon_button(
+        "sel:pen-brush:trigger",
+        pen_preset_icon(active),
+        &format!("{}: {}", tr("Pen style"), pen_preset_label(active)),
+        open,
+        !enabled,
+    );
+    let rows = [PenPreset::FineLiner, PenPreset::Brush, PenPreset::Marker]
         .into_iter()
         .map(|preset| {
-            icon_button(
-                &format!("sel:pen-style:{}", preset.key()),
-                pen_preset_icon(preset),
-                &format!("{}: {}", tr("Pen style"), pen_preset_label(preset)),
-                preset == active,
-                !enabled,
+            Node::leaf(
+                format!("sel:pen-style:{}", preset.key()),
+                Widget::Button {
+                    label: pen_preset_label(preset).into_owned(),
+                    icon: Some(pen_preset_icon(preset).into()),
+                    shortcut: None,
+                    selected: preset == active,
+                    disabled: !enabled,
+                    danger: false,
+                    swatch: None,
+                },
             )
         })
         .collect();
-    Node::with("sel:pen-style", Widget::Row { gap: theme::SPACE_4 }, buttons)
-}
-
-/// Pen line style (Solid / Dotted / Arrow, keys 1–2–3) and width (Small / Medium / Large) buttons.
-fn pen_line_controls(style: PenStyle, width: Option<PenWidth>, enabled: bool) -> Node {
-    let button = |id: String, label: &'static str, selected: bool| {
-        Node::leaf(
-            id,
-            Widget::Button {
-                label: tr(label).into_owned(),
-                icon: None,
-                shortcut: None,
-                selected,
-                disabled: !enabled,
-                danger: false,
-                swatch: None,
-            },
-        )
-    };
-    let mut buttons: Vec<Node> = PenStyle::ALL
-        .into_iter()
-        .map(|s| button(format!("sel:pen-line:{}", s.key()), s.label(), s == style))
-        .collect();
-    buttons.extend(
-        PenWidth::ALL
-            .into_iter()
-            .map(|w| button(format!("sel:pen-width:{}", w.key()), w.label(), Some(w) == width)),
-    );
-    Node::with("sel:pen-line", Widget::Row { gap: theme::SPACE_4 }, buttons)
+    let list = Node::with("sel:pen-style", Widget::Stack { gap: theme::SPACE_2 }, rows);
+    Node::with(
+        PEN_BRUSH_POPOVER_ID,
+        Widget::Popover { trigger: Box::new(trigger), open, width: None },
+        vec![list],
+    )
 }
 
 /// "Attach to image" switch; shows the saved setting, disabled in Eraser mode.
@@ -2540,14 +2670,8 @@ fn tool_options_bar(core: &Core, slot: &str) -> Option<Node> {
             let pen_preset = pen_defaults.pen_preset;
             vec![
             draw_mode_pills(mode),
+            pen_brush_control(core, pen_preset, mode == DrawMode::Pen),
             Node::leaf("sel:tool-divider-mode", Widget::Divider),
-            pen_style_control(pen_preset, mode == DrawMode::Pen),
-            pen_line_controls(
-                PenStyle::from_defaults(&pen_defaults),
-                PenWidth::from_stroke_width(pen_defaults.stroke_width),
-                !erasing,
-            ),
-            Node::leaf("sel:tool-divider-pen", Widget::Divider),
             line_popover_control(
                 core,
                 defaults.stroke_width,
@@ -2618,7 +2742,10 @@ fn shape_controls(core: &Core, item: &BoardNode) -> Vec<Node> {
         Node::leaf("sel:tool-divider-style", Widget::Divider),
         text_style_popover_item(core, item),
     ];
-    if item.kind == Kind::Rectangle {
+    if core.caps.shape_switch {
+        row.insert(0, shape_kind_control(core, item));
+    }
+    if matches!(item.kind, Kind::Rectangle | Kind::Ellipse) {
         match markup::resolved_shape(item) {
             ShapeKind::RoundedRect => {
                 row.push(corner_radius_stepper(
@@ -2865,8 +2992,9 @@ fn line_popover_control(
 ) -> Node {
     let open = !locked && core.popover.as_deref() == Some(LINE_POPOVER_ID);
     let shown_width = stroke_width_pt(stroke_width, pt_scale);
-    let row_h = toolbar_ctl_h(core);
-    let trigger = line_trigger_node(shown_width, stroke_style, heads, stroke_color, open, locked, row_h);
+    let ctl_h = toolbar_ctl_h(core);
+    let row_h = theme::LINE_ROW_H;
+    let trigger = line_trigger_node(shown_width, stroke_style, heads, stroke_color, open, locked, ctl_h);
 
     // Preview-style menu: one full-width row per width, drawn at that width's real thickness (capped 12 px).
     let nearest_width = LINE_WIDTH_PRESETS
@@ -2880,8 +3008,8 @@ fn line_popover_control(
             line_preview_row(
                 &format!("sel:line:width:{}", w as u32),
                 &text,
-                "",
                 &text,
+                "",
                 w as f32,
                 StrokeStyle::Solid,
                 None,
@@ -2973,8 +3101,8 @@ fn line_popover_control(
         },
     ));
 
-    let panel = Node::with("sel:line:panel", Widget::Stack { gap: theme::SPACE_8 }, panel_children);
-    Node::with(LINE_POPOVER_ID, Widget::Popover { trigger: Box::new(trigger), open }, vec![panel])
+    let panel = Node::with("sel:line:panel", Widget::Stack { gap: theme::SPACE_4 }, panel_children);
+    Node::with(LINE_POPOVER_ID, Widget::Popover { trigger: Box::new(trigger), open, width: None }, vec![panel])
 }
 
 /// Font dropdown rows: the bundled families, then every installed family by name (desktop; the
@@ -3172,6 +3300,7 @@ fn text_style_popover_raw(
         children.push(Node::leaf(
             "sel:color:text",
             Widget::Colors {
+                compact: false,
                 label: tr("Text colour").into_owned(),
                 swatches: palette_choices(),
                 value: tc,
@@ -3186,6 +3315,7 @@ fn text_style_popover_raw(
     children.push(Node::leaf(
         "sel:highlight",
         Widget::Colors {
+            compact: false,
             label: tr("Text highlight").into_owned(),
             swatches: highlight_choices(),
             value: hi_value,
@@ -3208,7 +3338,7 @@ fn text_style_popover_raw(
         },
     ));
     let panel = Node::with("sel:text-style:panel", Widget::Stack { gap: theme::SPACE_8 }, children);
-    Node::with(TEXT_STYLE_POPOVER_ID, Widget::Popover { trigger: Box::new(trigger), open }, vec![panel])
+    Node::with(TEXT_STYLE_POPOVER_ID, Widget::Popover { trigger: Box::new(trigger), open, width: None }, vec![panel])
 }
 
 /// Sizes the font-size list offers, in points.
@@ -3299,7 +3429,7 @@ fn color_picker_node(
         },
     );
     let panel = color_panel(core, &format!("sel:color:{key}"), header_title, &value, clearable);
-    Node::with(pop_id, Widget::Popover { trigger: Box::new(trigger), open }, vec![panel])
+    Node::with(pop_id, Widget::Popover { trigger: Box::new(trigger), open, width: None }, vec![panel])
 }
 
 /// The shared colour picker panel (title + close, palette grid, sliders, hex, footer), ids `<base>:*`.
@@ -3313,6 +3443,7 @@ fn color_panel(core: &Core, base_id: &str, header_title: Cow<'static, str>, valu
                 format!("{base_id}:title"),
                 Widget::Text { text: header_title.into_owned(), tone: Tone::Normal },
             ),
+            icon_button(&format!("{base_id}:sample"), "tool-eyedropper.svg", &tr("Pick colour"), false, false),
             icon_button(&format!("{base_id}:close"), "close.svg", &tr("Close colour picker"), false, false),
         ],
     );
@@ -3321,8 +3452,13 @@ fn color_panel(core: &Core, base_id: &str, header_title: Cow<'static, str>, valu
     let picker = Node::leaf(
         base_id.to_owned(),
         Widget::Colors {
+            compact: false,
             label: String::new(),
-            swatches: palette_choices(),
+            swatches: if base_id == TAG_COLOUR {
+                let mut presets = highlight_choices();
+                presets.insert(0, Choice { value: "#e2eaff".into(), label: tr("Default").into_owned(), icon: None });
+                presets
+            } else { palette_choices() },
             value,
             clearable,
             hex_input: true,
@@ -3494,7 +3630,7 @@ fn attach_link_control(core: &Core, item: &BoardNode, read_only: bool) -> Node {
             Node::with("sel:attach-link:actions", Widget::Row { gap: theme::SPACE_6 }, actions),
         ],
     );
-    Node::with(LINK_POPOVER_ID, Widget::Popover { trigger: Box::new(trigger), open }, vec![panel])
+    Node::with(LINK_POPOVER_ID, Widget::Popover { trigger: Box::new(trigger), open, width: None }, vec![panel])
 }
 
 pub(crate) fn save_attach_link(core: &mut Core, item: &BoardNode, raw: &str) -> Vec<Effect> {
@@ -3726,7 +3862,7 @@ fn more_menu(core: &Core, locked: bool, extra: Vec<Node>, submenu: Option<Node>)
     }
     Node::with(
         pop_id,
-        Widget::Popover { trigger: Box::new(trigger), open },
+        Widget::Popover { trigger: Box::new(trigger), open, width: None },
         pop_children,
     )
 }
@@ -3758,20 +3894,17 @@ fn handle_tool_options(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         let state = core.ui_state(false, false);
         return core.dispatch(Event::Run(Action::DrawMode(mode)), &state);
     }
+    if matches!(id, "sel:pen-brush:popover" | "sel:pen-brush:trigger") && matches!(value, Value::Click) {
+        return toggle_popover(core, PEN_BRUSH_POPOVER_ID);
+    }
     if let Some(key) = id.strip_prefix("sel:pen-style:") {
         let (Value::Click, Some(preset)) = (value, PenPreset::from_key(key)) else { return Vec::new() };
         let state = core.ui_state(false, false);
-        return core.dispatch(Event::Run(Action::PenPreset(preset)), &state);
-    }
-    if let Some(key) = id.strip_prefix("sel:pen-line:") {
-        let (Value::Click, Some(style)) = (value, PenStyle::ALL.into_iter().find(|s| s.key() == key)) else { return Vec::new() };
-        let state = core.ui_state(false, false);
-        return core.dispatch(Event::Run(Action::PenStyle(style)), &state);
-    }
-    if let Some(key) = id.strip_prefix("sel:pen-width:") {
-        let (Value::Click, Some(width)) = (value, PenWidth::ALL.into_iter().find(|w| w.key() == key)) else { return Vec::new() };
-        let state = core.ui_state(false, false);
-        return core.dispatch(Event::Run(Action::PenWidth(width)), &state);
+        let mut effects = core.dispatch(Event::Run(Action::PenPreset(preset)), &state);
+        if close_popover(core) {
+            push_view(&mut effects);
+        }
+        return effects;
     }
     if id == "sel:attach-ink" {
         if !matches!(value, Value::Click) {
@@ -4039,6 +4172,7 @@ fn handle_multi_markup(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             apply_edits(core, ids, Edit::Strike(!edit::summarize_text(item).strike))
         }
         ("sel:bullets", Value::Click) if first_text.is_some() => apply_edits(core, ids, Edit::Bullets),
+        ("sel:numbered", Value::Click) if first_text.is_some() => apply_edits(core, ids, Edit::Numbered),
         ("sel:checklist", Value::Click) if first_text.is_some() => apply_edits(core, ids, Edit::Checklist),
         ("sel:auto-size", Value::Click) if first_text.is_some() => {
             crate::text::note_action(core, Action::ToggleNoteAutoSize)
@@ -4330,14 +4464,15 @@ fn handle_color(core: &mut Core, item: &BoardNode, id: &str, value: Value) -> Ve
         None => (rest, None),
     };
     let Some(target) = target_for_key(key) else { return Vec::new() };
-    if !target_allowed(item.kind, target) {
+    if key == "tag" && item.kind != Kind::Chip || key != "tag" && !target_allowed(item.kind, target) {
         return Vec::new();
     }
+    let clearable = key != "tag" && target.clearable();
     let base_id = format!("sel:color:{key}");
     let pop_id = format!("sel:color:{key}:popover");
     let current = edit::color_for_target(item, target);
     let current_hex = if current == "transparent" { "" } else { current.as_str() };
-    if let Some(action) = core.color_pickers.handle_event(&base_id, id, &value, current_hex, target.clearable()) {
+    if let Some(action) = core.color_pickers.handle_event(&base_id, id, &value, current_hex, clearable) {
         return match action {
             PickerAction::Preview(hex) => preview_edit(core, item, Edit::Color(target, hex)),
             PickerAction::Commit(hex) => {
@@ -4364,10 +4499,10 @@ fn handle_color(core: &mut Core, item: &BoardNode, id: &str, value: Value) -> Ve
         }
         (None | Some("palette"), Value::Text(raw)) => {
             let trimmed = raw.trim();
-            let color = if trimmed.is_empty() && target.clearable() {
+            let color = if trimmed.is_empty() && clearable {
                 core.color_pickers.sync_external(&base_id, "");
                 "transparent".into()
-            } else if let Some(parsed) = edit::parse_hex_color(trimmed, target.clearable(), true) {
+            } else if let Some(parsed) = edit::parse_hex_color(trimmed, clearable, true) {
                 core.color_pickers.sync_external(&base_id, if parsed == "transparent" { "" } else { &parsed });
                 parsed
             } else {
@@ -4584,7 +4719,7 @@ fn target_for_key(key: &str) -> Option<ColorTarget> {
     match key {
         "text" => Some(ColorTarget::TextColor),
         "box" => Some(ColorTarget::BoxFill),
-        "fill" | "shape" => Some(ColorTarget::ShapeFill),
+        "fill" | "shape" | "tag" => Some(ColorTarget::ShapeFill),
         "swatch" => Some(ColorTarget::SwatchFill),
         "table" => Some(ColorTarget::TableFill),
         "stroke" => Some(ColorTarget::StrokeColor),
@@ -4596,7 +4731,7 @@ fn target_allowed(kind: Kind, target: ColorTarget) -> bool {
     match target {
         ColorTarget::TextColor => is_text(kind),
         ColorTarget::BoxFill => matches!(kind, Kind::Text | Kind::Note),
-        ColorTarget::ShapeFill => matches!(kind, Kind::Rectangle | Kind::Ellipse),
+        ColorTarget::ShapeFill => matches!(kind, Kind::Rectangle | Kind::Ellipse | Kind::Chip),
         ColorTarget::SwatchFill => matches!(kind, Kind::Swatch),
         ColorTarget::TableFill => matches!(kind, Kind::Table),
         ColorTarget::StrokeColor => {
@@ -4636,7 +4771,7 @@ fn parse_px(raw: &str) -> Option<f64> {
 mod tests {
     use super::*;
     use crate::doc::Board;
-    use crate::tool::{self, Tool};
+    use crate::tool::{self, PenStyle, PenWidth, Tool};
     use crate::ui::Panel;
     use crate::Store;
     use ref_editor::{Cell, Table};
@@ -4723,6 +4858,103 @@ mod tests {
     fn send(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         let state = core.ui_state(false, false);
         core.dispatch(Event::Ui(Panel::Selection, id.into(), value), &state)
+    }
+
+    #[test]
+    fn screen_colour_sampler_applies_once_and_cancel_or_stale_response_do_nothing() {
+        let mut item = make_item(Tool::Swatch, "swatch");
+        item.fill = "#123456".into();
+        let mut core = core_with(item);
+        assert!(core.panel(Panel::Selection).unwrap().find("sel:swatch:sample").is_some());
+        let pick = |core: &mut Core| {
+            send(core, "sel:color:swatch:sample", Value::Click).into_iter().find_map(|effect| match effect {
+                Effect::PickScreenColor { request } => Some(request),
+                _ => None,
+            }).expect("the shell is asked to pick a screen colour")
+        };
+        let request = pick(&mut core);
+        core.dispatch(Event::ScreenColor { request, rgba: Some([0xab, 0xcd, 0xef, 255]) }, &Default::default());
+        assert_eq!(core.board().unwrap().get("swatch").unwrap().fill, "#abcdef");
+        core.dispatch(Event::Run(Action::Undo), &core.ui_state(false, false));
+        assert_eq!(core.board().unwrap().get("swatch").unwrap().fill, "#123456");
+        let old = pick(&mut core);
+        assert!(send(&mut core, "sel:color:swatch:sample", Value::Click).is_empty());
+        core.dispatch(Event::Key(keys::parse("escape").unwrap()), &Default::default());
+        core.dispatch(Event::ScreenColor { request: old, rgba: None }, &Default::default());
+        let current = pick(&mut core);
+        core.dispatch(Event::ScreenColor { request: old, rgba: Some([1, 2, 3, 255]) }, &Default::default());
+        core.dispatch(Event::ScreenColor { request: current, rgba: None }, &Default::default());
+        assert_eq!(core.board().unwrap().get("swatch").unwrap().fill, "#123456");
+    }
+
+    #[test]
+    fn screen_colour_sampler_falls_back_to_canvas_and_restores_tool() {
+        let mut item = make_item(Tool::Swatch, "swatch");
+        item.fill = "#123456".into();
+        let mut core = core_with(item);
+        let request = send(&mut core, "sel:swatch:sample", Value::Click).into_iter().find_map(|effect| match effect {
+            Effect::PickScreenColor { request } => Some(request),
+            _ => None,
+        }).unwrap();
+        core.dispatch(Event::ScreenColorUnavailable { request }, &Default::default());
+        assert_eq!(core.tool(), Tool::Eyedropper);
+        assert!(core.dispatch(Event::Pixel([0, 0, 0, 0]), &Default::default()).is_empty());
+        assert_eq!(core.tool(), Tool::Eyedropper);
+        core.dispatch(Event::Pixel([16, 32, 48, 255]), &Default::default());
+        assert_eq!(core.board().unwrap().get("swatch").unwrap().fill, "#102030");
+        assert_eq!(core.tool(), Tool::Select);
+        core.dispatch(Event::Run(Action::Undo), &core.ui_state(false, false));
+        assert_eq!(core.board().unwrap().get("swatch").unwrap().fill, "#123456");
+
+        let request = send(&mut core, "sel:swatch:sample", Value::Click).into_iter().find_map(|effect| match effect {
+            Effect::PickScreenColor { request } => Some(request),
+            _ => None,
+        }).unwrap();
+        core.dispatch(Event::ScreenColorUnavailable { request }, &Default::default());
+        core.dispatch(Event::Key(keys::parse("escape").unwrap()), &Default::default());
+        assert_eq!(core.tool(), Tool::Select);
+        core.dispatch(Event::ScreenColor { request, rgba: Some([1, 2, 3, 255]) }, &Default::default());
+        assert_eq!(core.board().unwrap().get("swatch").unwrap().fill, "#123456");
+    }
+
+    #[test]
+    fn changing_tag_shape_fits_the_label_and_undoes_width_with_shape() {
+        for (key, shape, height) in [("dot", TagShape::Dot, 56.), ("flag", TagShape::Flag, 56.), ("flag", TagShape::Flag, 500.)] {
+            let mut tag = make_item(Tool::Chip, "tag");
+            tag.text = "Quarterly review".into();
+            tag.height = height;
+            let label_width = crate::text::measure_tag(&tag.text, &crate::text::tag_run(&tag));
+            let [left, right] = crate::text::tag_insets(&tag);
+            tag.width = label_width + left + right + 1.;
+            let mut core = core_with(tag.clone());
+
+            send(&mut core, &format!("sel:tag-shape:{key}"), Value::Click);
+            let saved = core.board().unwrap().committed("tag").unwrap();
+            let [left, right] = crate::text::tag_insets(saved);
+            assert_eq!(saved.tag_shape, shape);
+            assert!(saved.width > tag.width);
+            assert!(saved.width - left - right >= label_width);
+
+            core.dispatch(Event::Run(Action::Undo), &core.ui_state(false, false));
+            let board = core.board().unwrap();
+            assert_eq!(board.committed("tag"), Some(&tag));
+            assert!(!board.can_undo());
+        }
+    }
+
+    #[test]
+    fn tag_colour_uses_the_shared_screen_sampler() {
+        let mut tag = make_item(Tool::Chip, "tag");
+        tag.fill = "#123456".into();
+        let mut core = core_with(tag);
+        let request = send(&mut core, "sel:color:tag:sample", Value::Click).into_iter().find_map(|effect| match effect {
+            Effect::PickScreenColor { request } => Some(request),
+            _ => None,
+        }).unwrap();
+        core.dispatch(Event::ScreenColor { request, rgba: Some([10, 20, 30, 255]) }, &Default::default());
+        assert_eq!(core.board().unwrap().get("tag").unwrap().fill, "#0a141e");
+        core.dispatch(Event::Run(Action::Undo), &core.ui_state(false, false));
+        assert_eq!(core.board().unwrap().get("tag").unwrap().fill, "#123456");
     }
 
     fn grip_kind_ids(tree: &Node) -> Vec<String> {
@@ -4994,6 +5226,7 @@ mod tests {
             "sel:italic",
             "sel:underline",
             "sel:bullets",
+            "sel:numbered",
             "sel:align",
             "sel:highlight:trigger",
             "sel:typography:trigger",
@@ -6132,9 +6365,7 @@ mod tests {
             assert_eq!(bar_shape(tree.find("selection").unwrap()), pen_shape, "{raw}: the bar keeps its size");
             let pen = mode == DrawMode::Pen;
             let erasing = mode == DrawMode::Eraser;
-            for key in ["fine-liner", "brush", "marker"] {
-                assert_eq!(is_disabled(&tree, &format!("sel:pen-style:{key}")), !pen, "{raw}: pen style only in Pen");
-            }
+            assert_eq!(is_disabled(&tree, "sel:pen-brush:trigger"), !pen, "{raw}: brush only in Pen");
             assert_eq!(is_disabled(&tree, "sel:line:trigger"), erasing, "{raw}: line");
             assert_eq!(is_disabled(&tree, "sel:color:stroke:trigger"), erasing, "{raw}: colour");
             assert_eq!(is_disabled(&tree, "sel:attach-ink"), erasing, "{raw}: attach");
@@ -6142,20 +6373,35 @@ mod tests {
     }
 
     #[test]
-    fn options_bar_shows_and_sets_the_active_pen_line_style_and_width() {
+    fn pen_line_style_and_width_live_in_the_stroke_popover_not_in_text_chips() {
         let mut core = Core::new(Box::new(NullStore), 1);
         core.dispatch(Event::Open(Board::from_items("Board", vec![], 1).unwrap()), &Default::default());
         core.dispatch(Event::Run(Action::Tool(Tool::Draw)), &Default::default());
-        let selected = |core: &Core, id: &str| match &core.panel(Panel::Selection).unwrap().find(id).unwrap().widget {
-            Widget::Button { selected, .. } => *selected,
-            other => panic!("{other:?}"),
+        let tree = core.panel(Panel::Selection).unwrap();
+        for gone in ["sel:pen-line", "sel:pen-width:small", "sel:pen-line:dotted", "sel:tool-divider-pen"] {
+            assert!(tree.find(gone).is_none(), "{gone} repeated the popover and is gone");
+        }
+        let checked = |core: &Core, group: &str| -> Vec<String> {
+            let tree = core.panel(Panel::Selection).unwrap();
+            tree.find(group)
+                .unwrap()
+                .children
+                .iter()
+                .filter_map(|n| match &n.widget {
+                    Widget::StrokeRow { selected: true, .. } => Some(n.id.clone()),
+                    _ => None,
+                })
+                .collect()
         };
-        assert!(selected(&core, "sel:pen-line:solid") && !selected(&core, "sel:pen-line:arrow"));
-        send(&mut core, "sel:pen-line:arrow", Value::Click);
-        assert!(selected(&core, "sel:pen-line:arrow") && !selected(&core, "sel:pen-line:solid"));
-        send(&mut core, "sel:pen-width:large", Value::Click);
-        assert!(selected(&core, "sel:pen-width:large") && !selected(&core, "sel:pen-width:medium"));
-        assert_eq!(core.pen_width(), 14.0);
+        // The keys (1-3, width keys) still set the same defaults, and the popover shows them.
+        assert_eq!(checked(&core, "sel:line:styles"), ["sel:line:style:solid"]);
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Run(Action::PenStyle(PenStyle::Dotted)), &state);
+        assert_eq!(checked(&core, "sel:line:styles"), ["sel:line:style:dotted"]);
+        core.dispatch(Event::Run(Action::PenStyle(PenStyle::Arrow)), &state);
+        assert_eq!(checked(&core, "sel:line:heads"), ["sel:line:heads:end"]);
+        core.dispatch(Event::Run(Action::PenWidth(PenWidth::Large)), &state);
+        assert_eq!(checked(&core, "sel:line:widths"), ["sel:line:width:14"]);
     }
 
     #[test]
@@ -6164,13 +6410,16 @@ mod tests {
         core.dispatch(Event::Open(Board::from_items("Board", vec![], 1).unwrap()), &Default::default());
         core.dispatch(Event::Run(Action::Tool(Tool::Draw)), &Default::default());
         let selected = |core: &Core, id: &str| match &core.panel(Panel::Selection).unwrap().find(id).unwrap().widget {
-            Widget::IconButton { selected, .. } => *selected,
+            Widget::IconButton { selected, .. } | Widget::Button { selected, .. } => *selected,
             other => panic!("{other:?}"),
         };
         assert!(selected(&core, "sel:attach-ink"), "attach is on by default");
         assert!(selected(&core, "sel:pen-style:fine-liner"));
+        send(&mut core, "sel:pen-brush:trigger", Value::Click);
+        assert_eq!(core.popover.as_deref(), Some(PEN_BRUSH_POPOVER_ID), "the brush trigger opens the list");
         send(&mut core, "sel:pen-style:brush", Value::Click);
         assert_eq!(core.defaults_for_slot(DrawMode::Pen.slot()).pen_preset, PenPreset::Brush);
+        assert!(core.popover.is_none(), "picking a brush closes the list");
         assert!(selected(&core, "sel:pen-style:brush") && !selected(&core, "sel:pen-style:fine-liner"));
         send(&mut core, "sel:attach-ink", Value::Click);
         assert!(!core.attach_to_image());
@@ -6459,11 +6708,11 @@ mod tests {
             let Widget::StrokeRow { text, value, width, paths, height, color, selected, .. } = row else {
                 panic!("width rows must be stroke previews")
             };
-            assert!(text.is_empty(), "width rows show only the right-aligned value");
-            assert_eq!(value, &format!("{preset:.0} pt"));
+            assert!(value.is_empty(), "every row keeps its label in the one left-aligned slot");
+            assert_eq!(text, &format!("{preset:.0} pt"));
             assert!((f64::from(*width) - preset.min(f64::from(theme::LINE_PREVIEW_MAX_W))).abs() < 0.01);
             assert!(!paths.is_empty(), "no preview geometry for {preset} pt");
-            assert_eq!(*height, theme::WEB_TOOLBAR_CTL_H, "every web row is 32 px tall");
+            assert_eq!(*height, theme::LINE_ROW_H, "every popover row has the same height");
             assert_eq!(color, "#cc3344", "previews use the current stroke colour");
             assert_eq!(*selected, (preset - 6.).abs() < 0.01, "check mark on the wrong width");
         }
@@ -6563,10 +6812,8 @@ mod tests {
             [
                 "sel:bar-grip",
                 "sel:draw-mode",
+                "sel:pen-brush:popover",
                 "sel:tool-divider-mode",
-                "sel:pen-style",
-                "sel:pen-line",
-                "sel:tool-divider-pen",
                 "sel:line:popover",
                 "sel:tool-divider-line",
                 "sel:color:stroke:popover",
@@ -6609,7 +6856,7 @@ mod tests {
         let checked: Vec<&str> = stroke_rows(&tree, "sel:line:widths")
             .into_iter()
             .filter_map(|row| match row {
-                Widget::StrokeRow { selected: true, value, .. } => Some(value.as_str()),
+                Widget::StrokeRow { selected: true, text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect();
@@ -7125,7 +7372,7 @@ fn multi_controls(core: &Core) -> Node {
     }
     children.push(Node::with("sel:arrange:popover", Widget::Popover {
         trigger: Box::new(Node::leaf("sel:arrange:trigger", Widget::Button { label: tr("Arrange").into_owned(), icon: Some("arrange-grid.svg".into()),
-            shortcut: None, selected: open, disabled: false, danger: false, swatch: None })), open,
+            shortcut: None, selected: open, disabled: false, danger: false, swatch: None })), open, width: None,
     }, vec![Node::with("sel:arrange:menu", Widget::Menu, menu)]));
     let mut extra_more = Vec::new();
     let mut more_gray_pixel: Vec<Node> = Vec::new();

@@ -25,6 +25,43 @@ const MAX_SVG_MEDIA_BYTES: usize = 64 * 1024 * 1024;
 /// Fixed uniform world-space padding around exported PNG content.
 pub const PNG_PADDING: f64 = 8.0;
 
+// Check each binding, including same-hash twins, before any output is emitted.
+#[cfg(feature = "cpu-export")]
+pub(crate) fn linked_originals<'a>(
+    core: &Core, board: Option<&str>, items: impl IntoIterator<Item = &'a Node>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut originals = BTreeMap::new();
+    let mut errors = Vec::new();
+    for item in items {
+        let Some(link) = item.linked_image.as_ref().filter(|link| {
+            item.asset.as_deref() == Some(link.for_asset.as_str())
+        }) else { continue };
+        match crate::linked_images::require_original(core, board.unwrap_or_default(), item) {
+            Ok(bytes) => { originals.entry(link.for_asset.clone()).or_insert(bytes); }
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+    ensure!(errors.is_empty(), "{}", errors.join("\n"));
+    Ok(originals)
+}
+
+fn read_output_original(core: &Core, item: &Node) -> Result<Vec<u8>> {
+    let hash = item.asset.as_deref().context(tr("Original image file is unavailable."))?;
+    if !core.caps.media_bytes {
+        anyhow::bail!("{}", tr("Original image file is unavailable."));
+    }
+    if let Some(board) = core.board_id.as_deref() {
+        let result = crate::linked_images::require_original(core, board, item);
+        if item.linked_image.as_ref().is_some_and(|link| link.for_asset == hash) {
+            return result;
+        }
+        return result.map_err(|_| anyhow::anyhow!(tr("Original image file is unavailable.").into_owned()));
+    }
+    let bytes = library::blob(core, hash).context(tr("Original image file is unavailable."))?;
+    ensure!(blake3::hash(&bytes).to_hex().as_str() == hash, "{}", tr("Original image file is unavailable."));
+    Ok(bytes)
+}
+
 /// Decode an original for CPU export: the `image` formats as before, plus AVIF and SVG through
 /// `ref-pur`'s pure-Rust decoders on desktop (upright, bounded).
 #[cfg(feature = "cpu-export")]
@@ -178,7 +215,6 @@ pub fn target_items(board: &Board, selection: &[String]) -> Vec<Node> {
     out
 }
 
-#[cfg(feature = "cpu-export")]
 fn escape_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -194,7 +230,7 @@ fn escape_xml(s: &str) -> String {
     out
 }
 
-fn resolve_connectors(items: &[Node]) -> Vec<Node> {
+pub(crate) fn resolve_connectors(items: &[Node]) -> Vec<Node> {
     let by_id: BTreeMap<&str, &Node> = items.iter().map(|it| (it.id.as_str(), it)).collect();
     items
         .iter()
@@ -209,12 +245,14 @@ fn resolve_connectors(items: &[Node]) -> Vec<Node> {
         .collect()
 }
 
-#[cfg(feature = "cpu-export")]
 const SHADOW_OFFSET: [f64; 2] = [6.0, 8.0];
 
-#[cfg(feature = "cpu-export")]
-mod cpu_svg {
+/// One item as an SVG `<g>`: string work only, so shells without the CPU rasterizer (the web embed) have it too.
+pub(crate) mod svg_item {
 use super::*;
+use crate::text;
+use ref_editor::{ShapeKind, StrokeStyle};
+use std::fmt::Write as _;
 const SVG_SHADOW_COLOR: &str = "rgba(0,0,0,0.15)";
 
 fn svg_paths_d(paths: &[Vec<[f32; 2]>], closed: bool, offset: [f64; 2]) -> String {
@@ -265,7 +303,7 @@ fn svg_heads(body: &mut String, heads: &[crate::heads::HeadShape], stroke: &str,
     }
 }
 
-fn svg_rich_text(body: &mut String, it: &Node) {
+fn svg_rich_text(body: &mut String, it: &Node, fit: bool) {
     let laid = text::layout(it);
     let mut inner = String::new();
     for frag in &laid.fragments {
@@ -290,11 +328,12 @@ fn svg_rich_text(body: &mut String, it: &Node) {
             (false, false) => "none",
         };
         let font = if run.font.is_empty() { "Open Sans" } else { run.font.as_str() };
+        let length = if fit && frag.width > 0.0 { format!(" textLength=\"{:.2}\" lengthAdjust=\"spacingAndGlyphs\"", frag.width) } else { String::new() };
         let _ = write!(
             inner,
             "<text x=\"{}\" y=\"{}\" font-family=\"{}, sans-serif\" font-size=\"{}\" \
              font-weight=\"{weight}\" font-style=\"{font_style}\" letter-spacing=\"{}\" \
-             text-decoration=\"{deco}\" fill=\"{}\" xml:space=\"preserve\">{}</text>",
+             text-decoration=\"{deco}\" fill=\"{}\"{length} xml:space=\"preserve\">{}</text>",
             frag.x,
             frag.baseline,
             escape_xml(font),
@@ -308,7 +347,12 @@ fn svg_rich_text(body: &mut String, it: &Node) {
     let _ = write!(body, "<g transform=\"scale({scale})\">{inner}</g>");
 }
 
-pub(super) fn svg_node(it: &Node, href: Option<&str>) -> String {
+pub(crate) fn svg_node(it: &Node, href: Option<&str>) -> String {
+    svg_node_fitted(it, href, false)
+}
+
+/// `fit`: every run states its width (`textLength`), so a reader without the board's fonts keeps the layout.
+pub(crate) fn svg_node_fitted(it: &Node, href: Option<&str>, fit: bool) -> String {
     let text_bg = it.kind == Kind::Note || (it.kind == Kind::Text && it.text_color.is_some());
     let fill = if it.fill == "transparent" || (it.kind == Kind::Text && !text_bg) {
         "none"
@@ -395,7 +439,7 @@ pub(super) fn svg_node(it: &Node, href: Option<&str>) -> String {
                 }
             }
             if !it.text.is_empty() {
-                svg_rich_text(&mut body, it);
+                svg_rich_text(&mut body, it, fit);
             }
         }
         Kind::Path | Kind::Connector => {
@@ -481,7 +525,7 @@ pub(super) fn svg_node(it: &Node, href: Option<&str>) -> String {
                 let rx = if it.compact { 4.0 * it.text_scale.max(1e-6) } else { 0.0 };
                 let _ = write!(body, "<rect width=\"{}\" height=\"{}\" rx=\"{rx}\" {style}/>", it.width, it.height);
             }
-            svg_rich_text(&mut body, it);
+            svg_rich_text(&mut body, it, fit);
         }
         Kind::Table => {
             if let Some(tbl) = &it.table {
@@ -574,12 +618,14 @@ pub(super) fn svg_node(it: &Node, href: Option<&str>) -> String {
             _ => it.name.clone(),
         };
         if !label.trim().is_empty() {
+            // a screen of a layout (compact) carries its title at the size it has on the canvas
+            let title = if it.kind == Kind::Frame && it.compact { it.text_scale.max(1e-6) } else { 1.0 };
             let y = match it.kind {
-                Kind::Frame | Kind::Page => -8.0,
+                Kind::Frame | Kind::Page => -8.0 * title,
                 Kind::Swatch => it.height - 40.0,
                 _ => 28.0,
             };
-            let size = if it.kind == Kind::Chip { it.font_size } else { 14.0 };
+            let size = if it.kind == Kind::Chip { it.font_size } else { 14.0 * title };
             let color = it.text_color.as_deref().unwrap_or("#202936");
             let _ = write!(
                 body,
@@ -614,7 +660,12 @@ pub(super) fn svg_node(it: &Node, href: Option<&str>) -> String {
         escape_xml(&it.name)
     )
 }
+}
 
+#[cfg(feature = "cpu-export")]
+mod cpu_svg {
+use super::*;
+pub(super) use super::svg_item::svg_node;
 pub(super) fn adjust_source(image: &mut image::RgbaImage, adjust: &ImageAdjust, crop: Option<[f64; 4]>) {
     let (width, height) = image.dimensions();
     if let Some(crop) = crop.filter(|_| adjust.sharpness.abs() > 1e-4) {
@@ -632,6 +683,14 @@ pub(super) fn svg_sharpen_crop_key(it: &Node) -> Option<[u64; 4]> {
 
 /// Build standalone SVG XML text for visible `items`, embedding local raster blobs as data URLs.
 pub fn build_svg(core: &Core, items: &[Node]) -> Result<String> {
+    let originals = linked_originals(core, core.board_id.as_deref(), items.iter().filter(|item| !item.hidden))?;
+    build_svg_with_originals(core, items, &originals)
+}
+
+#[cfg(feature = "cpu-export")]
+pub(super) fn build_svg_with_originals(
+    core: &Core, items: &[Node], originals: &BTreeMap<String, Vec<u8>>,
+) -> Result<String> {
     let visible: Vec<Node> = items.iter().filter(|it| !it.hidden).cloned().collect();
     ensure!(!visible.is_empty(), "{}", tr("Add something to the board before exporting."));
     let resolved = resolve_connectors(&visible);
@@ -666,7 +725,7 @@ pub fn build_svg(core: &Core, items: &[Node]) -> Result<String> {
                 let adjust = it.adjust.filter(|adjust| !adjust.is_identity());
                 let key = (id.to_owned(), it.adjust_key(), svg_sharpen_crop_key(it));
                 if let std::collections::btree_map::Entry::Vacant(entry) = data_urls.entry(key.clone())
-                    && let Some(mut bytes) = library::blob(core, id)
+                    && let Some(mut bytes) = originals.get(id).cloned().or_else(|| library::blob(core, id))
                 {
                     let original_mime = super::output_mime(core.library.assets.get(id), Some(&bytes));
                     // The SVG `<image>` stretches its href to the upright item size: an EXIF-turned original
@@ -817,6 +876,13 @@ pub fn export_png(core: &Core) -> Vec<Effect> {
     } else {
         format!("{} selection.png", safe_title(board.title(), 90))
     };
+    #[cfg(feature = "cpu-export")]
+    if let Some(result) = linked_selection_png(core, &crate::PngRequest { rect, scale, items: ids.clone() }) {
+        return match result {
+            Ok(bytes) => vec![Effect::SaveFile { name, bytes }],
+            Err(error) => vec![Effect::Error(error.to_string())],
+        };
+    }
     vec![Effect::RenderPng {
         name,
         rect,
@@ -1123,7 +1189,7 @@ pub fn image_output_bytes(core: &Core, item: &Node) -> Result<(String, String, V
     let asset = item.asset.as_deref().and_then(|id| core.library.assets.get(id));
     match out.edit {
         None => {
-            let bytes = library::blob(core, &out.hash).context(tr("Original image file is unavailable."))?;
+            let bytes = read_output_original(core, item)?;
             let mime = output_mime(asset, Some(&bytes));
             Ok((image_save_name(item, asset, &mime), mime, bytes))
         }
@@ -1194,8 +1260,7 @@ pub fn save_original(core: &Core) -> Vec<Effect> {
                 target: OutputTarget::Download, text: String::new(), items: vec![out], fallback: None,
             });
         }
-        let asset_id = item.asset.as_deref().unwrap_or_default();
-        let bytes = library::blob(core, asset_id).context(tr("Original image file is unavailable."))?;
+        let bytes = read_output_original(core, item)?;
         let name = image_save_name(item, asset, &output_mime(asset, Some(&bytes)));
         Ok(Effect::SaveFile { name, bytes })
     });
@@ -1236,7 +1301,11 @@ pub fn copy_image(core: &Core) -> Vec<Effect> {
 
 /// `Cmd/Ctrl+C` of one image: the same identity-vs-edited image as Copy image plus the `miref-items:v2` payload
 /// in ONE clipboard item. `None` when the selection is not one image (groups and mixed selections keep their render).
-pub(crate) fn copy_single_image(core: &Core, items: &[Node], text: &str) -> Option<Effect> {
+pub(crate) fn copy_single_image(
+    core: &Core, items: &[Node], text: &str,
+    #[cfg_attr(not(feature = "cpu-export"), allow(unused_variables))]
+    originals: &BTreeMap<String, Vec<u8>>,
+) -> Option<Effect> {
     let [item] = items else { return None };
     if !crate::transform::is_image(item) || item.asset.is_none() {
         return None;
@@ -1247,7 +1316,19 @@ pub(crate) fn copy_single_image(core: &Core, items: &[Node], text: &str) -> Opti
     }
     #[cfg(feature = "cpu-export")]
     {
-        let (_, mime, bytes) = image_output_bytes(core, item).ok()?;
+        let (mime, bytes) = if let Some(bytes) = item.asset.as_ref().and_then(|hash| originals.get(hash)) {
+            if edit_snapshot(item).is_some() {
+                let src = decode_source(bytes).ok()?.to_rgba8();
+                let image = cpu_raster::process_image_pixels(item, src).ok()?;
+                ("image/png".to_owned(), png_bytes(&image).ok()?)
+            } else {
+                let asset = item.asset.as_ref().and_then(|hash| core.library.assets.get(hash));
+                (output_mime(asset, Some(bytes)), bytes.clone())
+            }
+        } else {
+            let (_, mime, bytes) = image_output_bytes(core, item).ok()?;
+            (mime, bytes)
+        };
         Some(Effect::CopyImage { bytes, mime, text: text.to_owned() })
     }
     #[cfg(not(feature = "cpu-export"))]
@@ -1262,10 +1343,34 @@ pub(crate) fn copy_single_image(core: &Core, items: &[Node], text: &str) -> Opti
     }
 }
 
+#[cfg(feature = "cpu-export")]
+fn linked_selection_png(core: &Core, request: &crate::PngRequest) -> Option<Result<Vec<u8>>> {
+    let items = core.board.as_ref()?.items();
+    let targets = items.into_iter().filter(|item| {
+        !item.hidden && (request.items.is_empty() || request.items.contains(&item.id))
+    });
+    if !targets.clone().any(|item| item.linked_image.is_some()) {
+        return None;
+    }
+    Some(linked_originals(core, core.board_id.as_deref(), targets).and_then(|originals| {
+        cpu_raster::render_request_with_originals(core, request, &originals)
+            .context(tr("No images could be exported."))
+    }))
+}
+
 /// Copy any selection (one item, many, or a group) to the clipboard as a PNG only.
 pub fn copy_as_image(core: &Core) -> Vec<Effect> {
     match selection_render(core) {
-        Some(render) => vec![Effect::CopyRich { text: String::new(), render: Some(render) }],
+        Some(render) => {
+            #[cfg(feature = "cpu-export")]
+            if let Some(result) = linked_selection_png(core, &render) {
+                return match result {
+                    Ok(bytes) => vec![Effect::CopyImage { bytes, mime: "image/png".into(), text: String::new() }],
+                    Err(error) => vec![Effect::Error(error.to_string())],
+                };
+            }
+            vec![Effect::CopyRich { text: String::new(), render: Some(render) }]
+        }
         None => vec![Effect::Error(tr("Add something to the board before exporting.").into_owned())],
     }
 }
@@ -1319,6 +1424,7 @@ fn export_each_files(core: &Core, folder: String) -> Vec<Effect> {
                 let ext = name.rsplit_once('.').map_or("png", |(_, ext)| ext);
                 files.push((dedup_file_name(&image_original_stem(item, asset), ext, &mut used), bytes));
             }
+            Err(error) if item.linked_image.is_some() => return vec![Effect::Error(error.to_string()), Effect::View],
             Err(_) => failed += 1,
         }
     }
@@ -1417,7 +1523,11 @@ fn decode_item_source(core: &Core, item: &Node) -> Result<image::RgbaImage> {
     } else {
         asset_id
     };
-    let bytes = library::blob(core, blob_id).context(tr("Original image file is unavailable."))?;
+    let bytes = if item.linked_image.is_some() || blob_id == asset_id {
+        read_output_original(core, item)?
+    } else {
+        library::blob(core, blob_id).context(tr("Original image file is unavailable."))?
+    };
     let decoded = decode_source(&bytes).context(tr("This image format can't be opened"))?;
     Ok(decoded.to_rgba8())
 }
@@ -1427,7 +1537,10 @@ fn decode_item_source(core: &Core, item: &Node) -> Result<image::RgbaImage> {
 /// Rotation stays live on the board, like SVG export: the saved pixels are never rotated.
 pub fn processed_image(core: &Core, item: &Node) -> Result<image::RgbaImage> {
     ensure!(crate::transform::is_image(item), "{}", tr("Select a single image or GIF."));
-    let mut src = decode_item_source(core, item)?;
+    process_image_pixels(item, decode_item_source(core, item)?)
+}
+
+pub(super) fn process_image_pixels(item: &Node, mut src: image::RgbaImage) -> Result<image::RgbaImage> {
     if let Some(adjust) = item.adjust.filter(|adjust| !adjust.is_identity()) {
         adjust_source(&mut src, &adjust, item.crop);
     }
@@ -1933,6 +2046,12 @@ fn draw_text_item(canvas: &mut image::RgbaImage, it: &Node, origin: [f64; 2], sc
 
 /// Rasterize the visible items tight to content into a PNG thumbnail with longest side <= 512 px.
 pub fn render_thumbnail_png(core: &Core, items: &[Node]) -> Option<Vec<u8>> {
+    render_thumbnail_with_originals(core, items, &BTreeMap::new())
+}
+
+fn render_thumbnail_with_originals(
+    core: &Core, items: &[Node], originals: &BTreeMap<String, Vec<u8>>,
+) -> Option<Vec<u8>> {
     let mut visible: Vec<Node> = items.iter().filter(|it| !it.hidden).cloned().collect();
     if visible.is_empty() { return None; }
     visible.sort_by(|a, b| a.z.total_cmp(&b.z).then(a.id.cmp(&b.id)));
@@ -1953,7 +2072,7 @@ pub fn render_thumbnail_png(core: &Core, items: &[Node]) -> Option<Vec<u8>> {
     let mut bg = rgba_from_u32(core.canvas_style().void_color);
     bg[3] = 255;
     let mut canvas = image::RgbaImage::from_pixel(width, height, image::Rgba(bg));
-    rasterize_items(core, &resolved, [rect[0], rect[1]], scale, 1024.0, &mut canvas);
+    rasterize_items(core, &resolved, [rect[0], rect[1]], scale, 1024.0, &mut canvas, originals);
     encode_png(&canvas)
 }
 
@@ -1962,6 +2081,12 @@ pub fn render_thumbnail_png(core: &Core, items: &[Node]) -> Option<Vec<u8>> {
 /// Shells without a canvas export path (web) use this for the clipboard PNG; desktop renders with its
 /// own GPU path instead. Images are decoded at full size, so a big source stays sharp at export scale.
 pub fn render_request_png(core: &Core, request: &crate::PngRequest) -> Option<Vec<u8>> {
+    render_request_with_originals(core, request, &BTreeMap::new())
+}
+
+pub(crate) fn render_request_with_originals(
+    core: &Core, request: &crate::PngRequest, originals: &BTreeMap<String, Vec<u8>>,
+) -> Option<Vec<u8>> {
     let rect = request.rect;
     let scale = request.scale;
     if !scale.is_finite() || scale <= 0.0 || rect.iter().any(|v| !v.is_finite()) { return None; }
@@ -1978,7 +2103,7 @@ pub fn render_request_png(core: &Core, request: &crate::PngRequest) -> Option<Ve
     items.sort_by(|a, b| a.z.total_cmp(&b.z).then(a.id.cmp(&b.id)));
     let resolved = resolve_connectors(&items);
     let mut canvas = image::RgbaImage::new(width, height);
-    rasterize_items(core, &resolved, [rect[0], rect[1]], scale, f64::INFINITY, &mut canvas);
+    rasterize_items(core, &resolved, [rect[0], rect[1]], scale, f64::INFINITY, &mut canvas, originals);
     encode_png(&canvas)
 }
 
@@ -1991,6 +2116,7 @@ fn encode_png(canvas: &image::RgbaImage) -> Option<Vec<u8>> {
 /// Draw `resolved` bottom-to-top; `origin`/`scale` map world to canvas pixels.
 fn rasterize_items(
     core: &Core, resolved: &[Node], origin: [f64; 2], scale: f64, max_source: f64, canvas: &mut image::RgbaImage,
+    originals: &BTreeMap<String, Vec<u8>>,
 ) {
     let mut decoded_blobs: BTreeMap<String, Option<image::RgbaImage>> = BTreeMap::new();
 
@@ -2006,8 +2132,12 @@ fn rasterize_items(
                 });
                 let decoded = blob_id.and_then(|id| {
                     decoded_blobs.entry(id.to_owned()).or_insert_with(|| {
-                        let bytes = library::blob(core, id)?;
-                        let img = decode_source(&bytes).ok()?;
+                        let local;
+                        let bytes = if let Some(bytes) = originals.get(id) { bytes } else {
+                            local = library::blob(core, id)?;
+                            &local
+                        };
+                        let img = decode_source(bytes).ok()?;
                         // Pre-downsample huge sources so bilinear sampling stays crisp and fast.
                         let img = if img.width() as f64 > max_source || img.height() as f64 > max_source {
                             img.resize(1024, 1024, image::imageops::FilterType::Triangle)
@@ -2187,6 +2317,7 @@ fn rasterize_items(
 
 fn build_bundle(
     core: &Core, id: &str, title: &str, items: &[Node], snapshot: &[u8],
+    mut originals: BTreeMap<String, Vec<u8>>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let mut item_names: BTreeMap<&str, &str> = BTreeMap::new();
     for it in items {
@@ -2196,13 +2327,14 @@ fn build_bundle(
     }
     let mut asset_ids: BTreeSet<String> = items
         .iter()
-        .filter_map(|it| it.asset.clone())
+        .flat_map(|it| it.asset.iter().chain(it.linked_image.iter().map(|link| &link.preview)).cloned())
         .collect();
+    let thumbnail = render_thumbnail_with_originals(core, items, &originals);
     let mut queue: Vec<String> = asset_ids.iter().cloned().collect();
     let mut assets = Vec::new();
     let mut warnings = Vec::new();
     while let Some(aid) = queue.pop() {
-        let Some(bytes) = library::blob(core, &aid) else {
+        let Some(bytes) = originals.remove(&aid).or_else(|| library::blob(core, &aid)) else {
             let label = core
                 .library
                 .assets
@@ -2242,7 +2374,6 @@ fn build_bundle(
         "title": title,
         "assets": assets.iter().map(|(a, _)| a).collect::<Vec<_>>(),
     });
-    let thumbnail = render_thumbnail_png(core, items);
     let mut buf = Cursor::new(Vec::new());
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     {
@@ -2266,14 +2397,41 @@ fn build_bundle(
 
 /// Save the open board as a portable `.mir` bundle (`<title>.mir`) via [`Effect::SaveFile`].
 pub fn save_board_file(core: &Core) -> Vec<Effect> {
+    save_board_file_with_suffix(core, "", false)
+}
+
+/// Save the open board under a new name via [`Effect::SaveFileAs`]; the shell renames the board to
+/// the chosen file stem once the file is saved.
+pub fn save_board_as(core: &Core) -> Vec<Effect> {
+    save_board_file_with_suffix(core, "", true)
+}
+
+/// Save a portable copy (`<title> copy.mir`) of the open board via [`Effect::SaveFile`],
+/// leaving the open board untouched (MiRef boards auto-save locally without a file path).
+pub fn save_board_copy(core: &Core) -> Vec<Effect> {
+    save_board_file_with_suffix(core, " copy", false)
+}
+
+fn save_board_file_with_suffix(core: &Core, suffix: &str, rename_on_save: bool) -> Vec<Effect> {
     let result = (|| -> Result<Vec<Effect>> {
         let board = core.board.as_ref().context(tr("No board is open."))?;
         let snapshot = board.snapshot()?;
         let view = Editor::from_snapshot(&snapshot)?.view()?;
-        let items: Vec<Node> = board.items().into_iter().cloned().collect();
-        let (bytes, warnings) = build_bundle(core, &view.id, board.title(), &items, &snapshot)?;
-        let name = format!("{}.mir", safe_title(board.title(), 100));
-        let mut effects = vec![Effect::SaveFile { name, bytes }];
+        let items = view.items;
+        let originals = linked_originals(core, core.board_id.as_deref(), &items)?;
+        let (bytes, warnings) = build_bundle(core, &view.id, board.title(), &items, &snapshot, originals)?;
+        let stem = if suffix.is_empty() {
+            safe_title(board.title(), 100)
+        } else {
+            format!("{}{suffix}", safe_title(board.title(), 100 - suffix.len()))
+        };
+        let name = format!("{stem}.mir");
+        let save = if rename_on_save {
+            Effect::SaveFileAs { name, bytes }
+        } else {
+            Effect::SaveFile { name, bytes }
+        };
+        let mut effects = vec![save];
         if let Some(notice) = missing_blob_notice(&warnings) {
             effects.push(notice);
         }
@@ -2289,6 +2447,7 @@ pub fn export_selection(core: &Core) -> Vec<Effect> {
         ensure!(!core.selection.is_empty(), "{}", tr("Select what to export"));
         let raw = target_items(board, &core.selection);
         ensure!(!raw.is_empty(), "{}", tr("Select what to export"));
+        let originals = linked_originals(core, core.board_id.as_deref(), &raw)?;
         let kept_ids: BTreeSet<&str> = raw.iter().map(|it| it.id.as_str()).collect();
         let mut group_counts: BTreeMap<&str, usize> = BTreeMap::new();
         for it in &raw {
@@ -2301,6 +2460,7 @@ pub fn export_selection(core: &Core) -> Vec<Effect> {
             .iter()
             .cloned()
             .map(|mut it| {
+                it.linked_image = None;
                 if it.group.as_deref().is_some_and(|g| {
                     !board_groups.contains_key(g) && group_counts.get(g).copied().unwrap_or(0) < 2
                 }) {
@@ -2337,7 +2497,7 @@ pub fn export_selection(core: &Core) -> Vec<Effect> {
             staged.execute(Command::PutGroups { groups: kept_groups })?;
         }
         let snapshot = staged.snapshot()?;
-        let (bytes, warnings) = build_bundle(core, &sub_id, &sub_title, &cleaned, &snapshot)?;
+        let (bytes, warnings) = build_bundle(core, &sub_id, &sub_title, &cleaned, &snapshot, originals)?;
         let name = format!("{}.mir", safe_title(&sub_title, 100));
         let mut effects = vec![Effect::SaveFile { name, bytes }];
         if let Some(notice) = missing_blob_notice(&warnings) {
@@ -2353,6 +2513,7 @@ pub fn export_board_folder(core: &Core) -> Vec<Effect> {
     let result = (|| -> Result<Vec<Effect>> {
         let board = core.board.as_ref().context(tr("No board is open."))?;
         let items: Vec<Node> = board.items().into_iter().cloned().collect();
+        let mut originals = linked_originals(core, core.board_id.as_deref(), &items)?;
         let safe = safe_title(board.title(), 80);
         let snapshot = board.snapshot()?;
         let mut buf = Cursor::new(Vec::new());
@@ -2363,7 +2524,7 @@ pub fn export_board_folder(core: &Core) -> Vec<Effect> {
             let mut zip = ZipWriter::new(&mut buf);
             zip.start_file(format!("{safe}/board.loro"), opts)?;
             zip.write_all(&snapshot)?;
-            if let Ok(svg) = build_svg(core, &items) {
+            if let Ok(svg) = super::cpu_svg::build_svg_with_originals(core, &items, &originals) {
                 let ext = "svg";
                 zip.start_file(format!("{safe}/board.{ext}"), opts)?;
                 zip.write_all(svg.as_bytes())?;
@@ -2382,7 +2543,7 @@ pub fn export_board_folder(core: &Core) -> Vec<Effect> {
                     .map(|a| a.name.as_str())
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&it.name);
-                let Some(bytes) = library::blob(core, aid) else {
+                let Some(bytes) = originals.remove(aid).or_else(|| library::blob(core, aid)) else {
                     warnings.push(if label.trim().is_empty() { aid.to_owned() } else { label.to_owned() });
                     continue;
                 };
@@ -2406,6 +2567,7 @@ pub fn export_original_media(core: &Core) -> Vec<Effect> {
     let result = (|| -> Result<Vec<Effect>> {
         let board = core.board.as_ref().context(tr("No board is open."))?;
         let items = target_items(board, &core.selection);
+        let mut originals = linked_originals(core, core.board_id.as_deref(), &items)?;
         let safe = safe_title(board.title(), 80);
         let mut buf = Cursor::new(Vec::new());
         let raw_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
@@ -2426,7 +2588,7 @@ pub fn export_original_media(core: &Core) -> Vec<Effect> {
                     .map(|a| a.name.as_str())
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&it.name);
-                let Some(bytes) = library::blob(core, aid) else {
+                let Some(bytes) = originals.remove(aid).or_else(|| library::blob(core, aid)) else {
                     warnings.push(if label.trim().is_empty() { aid.to_owned() } else { label.to_owned() });
                     continue;
                 };
@@ -2451,13 +2613,19 @@ pub fn export_original_media(core: &Core) -> Vec<Effect> {
 #[cfg(feature = "cpu-export")]
 pub use cpu_raster::{
     export_board_folder, export_original_media, export_selection, processed_image, render_request_png,
-    render_thumbnail_png, save_board_file,
+    render_thumbnail_png, save_board_as, save_board_copy, save_board_file,
 };
 #[cfg(feature = "cpu-export")]
 use cpu_raster::png_bytes;
+#[cfg(feature = "cpu-export")]
+pub(crate) use cpu_raster::render_request_with_originals;
 
 #[cfg(not(feature = "cpu-export"))]
 pub fn save_board_file(_core: &Core) -> Vec<Effect> { Vec::new() }
+#[cfg(not(feature = "cpu-export"))]
+pub fn save_board_as(_core: &Core) -> Vec<Effect> { Vec::new() }
+#[cfg(not(feature = "cpu-export"))]
+pub fn save_board_copy(_core: &Core) -> Vec<Effect> { Vec::new() }
 #[cfg(not(feature = "cpu-export"))]
 pub fn export_selection(_core: &Core) -> Vec<Effect> { Vec::new() }
 #[cfg(not(feature = "cpu-export"))]
@@ -2674,6 +2842,18 @@ mod tests {
                 "{effects:?}"
             );
         }
+        let copy = save_board_copy(&core);
+        assert!(
+            copy.iter().any(|e| matches!(e, Effect::SaveFile { name, .. } if name == "ShipArtDraft copy.mir")),
+            "{copy:?}"
+        );
+        let save_as = save_board_as(&core);
+        assert!(
+            save_as.iter().any(|e| matches!(e, Effect::SaveFileAs { name, .. } if name == "ShipArtDraft.mir")),
+            "{save_as:?}"
+        );
+        assert!(!save_as.iter().any(|e| matches!(e, Effect::SaveFile { .. })), "{save_as:?}");
+        assert_eq!(core.board().unwrap().title(), "Ship/Art:Draft?");
     }
 
     #[test]
@@ -2691,8 +2871,11 @@ mod tests {
         cropped.crop = Some([0.1, 0.2, 0.5, 0.6]);
         let mut note = library::item("n1", Kind::Note, 320.0, 40.0);
         note.text = "Keep warm lantern light".into();
-        src.commit_board(Command::Put { items: vec![cropped, note] });
-        src.selection = vec![img_id.clone()];
+        let mut tag = library::item("tag", Kind::Chip, 320.0, 160.0);
+        tag.text = "#lighting".into();
+        tag.tag_shape = crate::TagShape::Flag;
+        src.commit_board(Command::Put { items: vec![cropped, note, tag] });
+        src.selection = vec![img_id.clone(), "tag".into()];
 
         // Full board `.mir` export -> re-open in a completely fresh core.
         let full_bytes = save_board_file(&src)
@@ -2711,13 +2894,14 @@ mod tests {
         assert!(effects.contains(&Effect::BoardChanged));
         let board = dst.board().unwrap();
         assert_eq!(board.title(), "Ship Pack");
-        assert_eq!(board.items().len(), 2);
+        assert_eq!(board.items().len(), 3);
         let imported_img = board.items().into_iter().find(|n| n.kind == Kind::Image).unwrap();
         assert_eq!(imported_img.asset.as_deref(), Some(img_hash.as_str()));
         assert_eq!(imported_img.crop, Some([0.1, 0.2, 0.5, 0.6]));
         assert_eq!(library::blob(&dst, &img_hash).as_deref(), Some(png.as_slice()));
         assert_eq!(dst.library.assets.get(&img_hash).map(|a| a.name.as_str()), Some("galleon.png"));
         assert!(board.items().into_iter().any(|n| n.text == "Keep warm lantern light"));
+        assert_eq!(board.get("tag").unwrap().tag_shape, crate::TagShape::Flag);
 
         // Export selection `.mir` -> re-open via drop in a fresh core.
         let sel_bytes = export_selection(&src)
@@ -2734,7 +2918,8 @@ mod tests {
         );
         assert!(!effects.iter().any(|e| matches!(e, Effect::Error(_))), "{effects:?}");
         let sel_board = dst2.board().unwrap();
-        assert_eq!(sel_board.items().len(), 1);
+        assert_eq!(sel_board.items().len(), 2);
+        assert!(sel_board.items().iter().any(|item| item.tag_shape == crate::TagShape::Flag));
         assert_eq!(library::blob(&dst2, &img_hash).as_deref(), Some(png.as_slice()));
     }
 
@@ -3556,7 +3741,7 @@ fn export_image_bytes(core: &Core, item: &Node, opts: &ImagesOptions) -> Result<
         return encode_as(&image, opts.format);
     }
     let hash = item.asset.as_deref().context(tr("Original image file is unavailable."))?;
-    let bytes = library::blob(core, hash).context(tr("Original image file is unavailable."))?;
+    let bytes = read_output_original(core, item)?;
     let mime = output_mime(core.library.assets.get(hash), Some(&bytes));
     match opts.format.mime() {
         None => Ok(bytes),
@@ -3582,6 +3767,7 @@ pub fn export_images_to(core: &Core, folder: String, opts: &ImagesOptions) -> Ve
         for (item, name) in items.iter().zip(names) {
             match export_image_bytes(core, item, opts) {
                 Ok(bytes) => files.push((name, bytes)),
+                Err(error) if item.linked_image.is_some() => return vec![Effect::Error(error.to_string()), Effect::View],
                 Err(_) => failed += 1,
             }
         }
@@ -3691,12 +3877,18 @@ fn canvas_rgba(core: &Core) -> [u8; 4] {
 #[cfg(all(feature = "cpu-export", not(target_arch = "wasm32")))]
 fn render_items_png(
     core: &Core, items: &[Node], width: u32, height: u32, background: Option<[u8; 4]>, border: u32, letterbox: bool,
+    prechecked: Option<&BTreeMap<String, Vec<u8>>>,
 ) -> Result<Vec<u8>> {
     const CHUNK_MEDIA_BYTES: usize = 16 * 1024 * 1024;
     let (width, height) = (width.clamp(1, MAX_SCENE_SIDE), height.clamp(1, MAX_SCENE_SIDE));
     let border = border.min(width.min(height).saturating_sub(1) / 2);
     let visible: Vec<Node> = items.iter().filter(|it| !it.hidden).cloned().collect();
     ensure!(!visible.is_empty(), "{}", tr("Add something to the board before exporting."));
+    let checked;
+    let originals = if let Some(prechecked) = prechecked { prechecked } else {
+        checked = linked_originals(core, core.board_id.as_deref(), &visible)?;
+        &checked
+    };
     let resolved = resolve_connectors(&visible);
     let refs: Vec<&Node> = resolved.iter().collect();
     let ext = camera::extent(&refs).context(tr("Add something to the board before exporting."))?;
@@ -3763,7 +3955,7 @@ fn render_items_png(
                 if let Some((cached_url, cached_cropped)) = chunk_urls.get(&key) {
                     href = Some(cached_url.clone());
                     pre_cropped = *cached_cropped;
-                } else if let Some(bytes) = library::blob(core, id) {
+                } else if let Some(bytes) = originals.get(id).cloned().or_else(|| library::blob(core, id)) {
                     let original_mime = output_mime(core.library.assets.get(id), Some(&bytes));
                     let svg_safe = matches!(
                         original_mime.as_str(),
@@ -3863,7 +4055,7 @@ fn render_items_png(
 pub fn render_board_png_cpu(core: &Core, width: u32, height: u32) -> Result<Vec<u8>> {
     let board = core.board.as_ref().context(tr("No board is open."))?;
     let items = target_items(board, &[]);
-    render_items_png(core, &items, width, height, Some(canvas_rgba(core)), 0, true)
+    render_items_png(core, &items, width, height, Some(canvas_rgba(core)), 0, true, None)
 }
 
 /// CPU board rendering needs `resvg`, which only native builds carry.
@@ -3877,12 +4069,20 @@ pub const SCENE_THUMB_SIDE: u32 = 256;
 
 /// The `.pur` scene thumbnail (`generateSceneThumbnails`, `#155`): the board fitted in 256 px, or `None`.
 #[cfg(all(feature = "cpu-export", not(target_arch = "wasm32")))]
+#[cfg(test)]
 pub(crate) fn scene_thumbnail_png(core: &Core, items: &[Node]) -> Option<Vec<u8>> {
+    scene_thumbnail_with_originals(core, items, &BTreeMap::new())
+}
+
+#[cfg(all(feature = "cpu-export", not(target_arch = "wasm32")))]
+pub(crate) fn scene_thumbnail_with_originals(
+    core: &Core, items: &[Node], originals: &BTreeMap<String, Vec<u8>>,
+) -> Option<Vec<u8>> {
     if !setting_bool(core, "generateSceneThumbnails", true) {
         return None;
     }
     let visible: Vec<Node> = items.iter().filter(|it| !it.hidden).cloned().collect();
-    render_items_png(core, &visible, SCENE_THUMB_SIDE, SCENE_THUMB_SIDE, Some(canvas_rgba(core)), 0, false).ok()
+    render_items_png(core, &visible, SCENE_THUMB_SIDE, SCENE_THUMB_SIDE, Some(canvas_rgba(core)), 0, false, Some(originals)).ok()
 }
 
 /// Export scene: a PNG of the board or selection at the dialog's size.
@@ -3898,7 +4098,7 @@ pub fn export_scene(core: &Core, opts: &SceneOptions) -> Vec<Effect> {
     #[cfg(all(feature = "cpu-export", not(target_arch = "wasm32")))]
     {
         let background = opts.background.then(|| canvas_rgba(core));
-        match render_items_png(core, &items, opts.width, opts.height, background, opts.border, true) {
+        match render_items_png(core, &items, opts.width, opts.height, background, opts.border, true, None) {
             Ok(bytes) => vec![Effect::SaveFile { name, bytes }, Effect::View],
             Err(err) => vec![Effect::Error(err.to_string()), Effect::View],
         }
@@ -3953,7 +4153,11 @@ pub fn copy_as_file(core: &mut Core) -> Vec<Effect> {
     let mut used = BTreeSet::new();
     let mut files = Vec::new();
     for item in images {
-        let Ok((name, _, bytes)) = image_output_bytes(core, item) else { continue };
+        let (name, _, bytes) = match image_output_bytes(core, item) {
+            Ok(output) => output,
+            Err(error) if item.linked_image.is_some() => return vec![Effect::Error(error.to_string())],
+            Err(_) => continue,
+        };
         let bytes = if edit_snapshot(item).is_some() { cap_render(bytes, max_px) } else { bytes };
         let asset = item.asset.as_deref().and_then(|id| core.library.assets.get(id));
         let ext = name.rsplit_once('.').map_or("png", |(_, ext)| ext).to_owned();

@@ -12,7 +12,20 @@ use crate::host::HostPort;
 #[cfg(target_arch = "wasm32")]
 use crate::store::StoreState;
 use ref_core::net;
-use ref_sync::{SyncEvent, SyncHandle, UserInfo};
+#[cfg(not(feature = "embed"))]
+pub use ref_sync::SyncHandle;
+use ref_sync::{SyncEvent, UserInfo};
+
+/// An embedded board never has an endpoint: the running state cannot be built, and no network code is linked.
+#[cfg(feature = "embed")]
+pub enum SyncHandle {}
+#[cfg(feature = "embed")]
+impl std::ops::Deref for SyncHandle {
+    type Target = ref_sync::SyncHandle;
+    fn deref(&self) -> &Self::Target {
+        match *self {}
+    }
+}
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,6 +65,7 @@ pub fn apply_net_out(handle: &SyncHandle, user: &UserInfo, out: net::Out) {
         net::Out::KeepOpen { board, keep, proof, after } => handle.keeper_open(&board, keep, proof, after),
         net::Out::KeepClose { board } => handle.keeper_close(&board),
         net::Out::KeepSend { board, frame } => handle.keeper_send(&board, frame),
+        net::Out::KeepAccount { .. } | net::Out::KeepAccountSend { .. } => {}
         net::Out::KeepBlobs { board, blobs } => handle.keeper_blobs(
             &board,
             blobs
@@ -101,11 +115,23 @@ pub fn map_sync_event(event: SyncEvent) -> Option<net::In> {
         SyncEvent::Error(msg) => net::In::Error(msg),
         SyncEvent::LiveFrame { .. } => return None,
         SyncEvent::PeerCaps { board, node, share2 } => net::In::PeerCaps { board, node, share2 },
+        SyncEvent::PeerPath { board, node, path } => net::In::PeerPath {
+            board,
+            node,
+            path: match path {
+                ref_sync::PeerPath::Lan => net::PeerPath::Lan,
+                ref_sync::PeerPath::Direct => net::PeerPath::Direct,
+                ref_sync::PeerPath::WebRtc => net::PeerPath::WebRtc,
+                ref_sync::PeerPath::Relay => net::PeerPath::Relay,
+            },
+        },
         SyncEvent::CommentsHello { board, node, version } => net::In::CommentsHello { board, node, version },
         SyncEvent::CommentsUpdate { board, node, bytes } => net::In::CommentsUpdate { board, node, bytes },
         SyncEvent::KeeperUp { board } => net::In::KeeperUp { board },
         SyncEvent::KeeperDown { board } => net::In::KeeperDown { board },
         SyncEvent::KeeperFrame { board, bytes } => net::In::KeeperFrame { board, bytes },
+        // The web build keeps no account connection (devsync is desktop-only).
+        SyncEvent::KeeperAccountUp | SyncEvent::KeeperAccountFrame { .. } => return None,
         SyncEvent::KeepRecord { board, node, bytes } => net::In::KeepRecord { board, node, bytes },
         SyncEvent::KeptBlob { board, hash, ok, ct_hash } => net::In::KeptBlob { board, hash, ok, ct_hash },
     })
@@ -205,6 +231,8 @@ pub struct SyncBridge {
     state: SyncState,
     boot_gen: u64,
     connected_peers: BTreeMap<String, BTreeSet<String>>,
+    #[cfg(debug_assertions)]
+    peer_paths: BTreeMap<String, BTreeMap<String, ref_sync::PeerPath>>,
     had_error: bool,
     prioritize_history: Vec<(String, Vec<String>)>,
     /// This device may write the open board (an editor): it sends the document and serves blobs.
@@ -220,6 +248,8 @@ impl SyncBridge {
             state: SyncState::Idle,
             boot_gen: 0,
             connected_peers: BTreeMap::new(),
+            #[cfg(debug_assertions)]
+            peer_paths: BTreeMap::new(),
             had_error: false,
             prioritize_history: Vec::new(),
             can_write: false,
@@ -279,6 +309,24 @@ impl SyncBridge {
             .map_or(0, BTreeSet::len)
     }
 
+    #[cfg(debug_assertions)]
+    pub fn webrtc_bytes(&self) -> Option<(u64, u64)> {
+        match &self.state {
+            SyncState::Running { handle, .. } => handle.webrtc_bytes(),
+            _ => None,
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn peer_paths(&self, board: &str) -> Option<&BTreeMap<String, ref_sync::PeerPath>> {
+        self.peer_paths.get(board)
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn note_peer_path(&mut self, board: &str, node: &str, path: ref_sync::PeerPath) {
+        self.peer_paths.entry(board.to_owned()).or_default().insert(node.to_owned(), path);
+    }
+
     pub fn last_prioritized(&self) -> Option<&(String, Vec<String>)> {
         self.prioritize_history.last()
     }
@@ -294,6 +342,10 @@ impl SyncBridge {
     pub fn note_peer_down(&mut self, board: &str, node: &str) {
         if let Some(set) = self.connected_peers.get_mut(board) {
             set.remove(node);
+        }
+        #[cfg(debug_assertions)]
+        if let Some(paths) = self.peer_paths.get_mut(board) {
+            paths.remove(node);
         }
     }
 
@@ -361,6 +413,8 @@ impl SyncBridge {
             }
             net::Out::Leave { board } => {
                 self.connected_peers.remove(&board);
+                #[cfg(debug_assertions)]
+                self.peer_paths.remove(&board);
                 self.dispatch_or_queue(net::Out::Leave { board });
                 NetAction::None
             }
@@ -493,12 +547,16 @@ impl SyncBridge {
         }
         self.state = SyncState::Idle;
         self.connected_peers.clear();
+        #[cfg(debug_assertions)]
+        self.peer_paths.clear();
         self.had_error = true;
         true
     }
 
     pub fn shutdown(&mut self) {
         self.connected_peers.clear();
+        #[cfg(debug_assertions)]
+        self.peer_paths.clear();
         if let SyncState::Running { handle, .. } = std::mem::replace(&mut self.state, SyncState::Idle)
         {
             handle.shutdown();
@@ -696,6 +754,24 @@ impl Drop for WebBlobSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn diagnostic_paths_follow_the_board_and_remove_disconnected_peers() {
+        let mut bridge = SyncBridge::new([0; 32]);
+        bridge.note_peer_up("board-a", "node");
+        bridge.note_peer_path("board-a", "node", ref_sync::PeerPath::WebRtc);
+        bridge.note_peer_path("board-b", "node", ref_sync::PeerPath::Relay);
+        assert_eq!(bridge.peer_paths("board-a").unwrap().get("node"), Some(&ref_sync::PeerPath::WebRtc));
+        bridge.note_peer_down("board-a", "node");
+        assert!(bridge.peer_paths("board-a").unwrap().is_empty());
+        assert_eq!(bridge.peer_paths("board-b").unwrap().get("node"), Some(&ref_sync::PeerPath::Relay));
+        bridge.run_net(net::Out::Leave { board: "board-b".into() });
+        assert!(bridge.peer_paths("board-b").is_none());
+        bridge.note_peer_path("board-b", "node", ref_sync::PeerPath::Relay);
+        bridge.shutdown();
+        assert!(bridge.peer_paths("board-b").is_none());
+    }
 
     #[test]
     fn suppresses_blob_ready_and_maps_other_sync_events() {

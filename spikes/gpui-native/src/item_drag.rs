@@ -2381,8 +2381,39 @@ pub(crate) struct ContextMenuLayout {
     pub(crate) max_h: f32,
 }
 
+/// Exact height of a menu node's children inside `Widget::Menu` (`flex_col`, `gap(SPACE_1)`).
+pub(crate) fn estimate_menu_content_height(node: &ref_core::ui::Node) -> f32 {
+    let divider_h = theme::BORDER_W + theme::SPACE_4 * 2.0;
+    let row_h = theme::CTL_SM;
+    let head_h = 22.0;
+    let mut total = 0.0_f32;
+    for (i, child) in node.children.iter().enumerate() {
+        if i > 0 {
+            total += theme::SPACE_1;
+        }
+        total += match &child.widget {
+            ref_core::ui::Widget::Divider => divider_h,
+            ref_core::ui::Widget::Text { .. } if child.id == "ctx:head" || child.id.starts_with("ctx:sec:") => head_h,
+            ref_core::ui::Widget::Row { .. } if child.id == "ctx:reactions" => theme::CTL_SM + theme::SPACE_3 + theme::SPACE_5,
+            ref_core::ui::Widget::Row { .. } => child
+                .children
+                .iter()
+                .map(estimate_menu_content_height)
+                .fold(0.0_f32, f32::max),
+            ref_core::ui::Widget::Stack { .. } => estimate_menu_content_height(child),
+            _ => row_h,
+        };
+    }
+    total
+}
+
+/// Outer panel height of a menu surface: sum of its rows and gaps plus top/bottom padding and border.
+pub(crate) fn menu_panel_height(node: &ref_core::ui::Node) -> f32 {
+    estimate_menu_content_height(node) + 2.0 * (theme::SPACE_5 + theme::BORDER_W)
+}
+
 /// Compute context-menu screen placement and bounded height, including any appended
-/// `"Copy to {board}"` rows so the menu shifts upward near the bottom edge and scrolls cleanly.
+/// `"Copy to {board}"` rows so the menu shifts upward near the bottom edge within an 8px margin.
 pub(crate) fn context_menu_layout(
     pos: [f32; 2],
     window_size: [f32; 2],
@@ -2393,37 +2424,27 @@ pub(crate) fn context_menu_layout(
 ) -> ContextMenuLayout {
     let divider_h = theme::BORDER_W + theme::SPACE_4 * 2.0 + theme::SPACE_1;
     let row_h = theme::CTL_SM + theme::SPACE_1;
-    let core_h: f32 = tree
-        .children
-        .iter()
-        .map(|child| match child.widget {
-            ref_core::ui::Widget::Divider => divider_h,
-            _ => row_h,
-        })
-        .sum();
+    let core_h = estimate_menu_content_height(tree);
     let targets_h = if extra_targets > 0 {
         let visible_targets = extra_targets.min(MAX_VISIBLE_COPY_TARGETS) as f32;
         divider_h + visible_targets * row_h
     } else {
         0.0
     };
-    let padding = theme::SPACE_5 * 2.0 + theme::BORDER_W * 2.0 + theme::SPACE_4;
+    let padding = theme::SPACE_5 * 2.0 + theme::BORDER_W * 2.0;
     let raw_est_h = core_h + targets_h + padding;
 
-    let avail_h = (window_size[1] - min_top - theme::SPACE_12)
-        .max(row_h * 3.0)
-        .min(theme::DIALOG_MAX_H);
+    let margin = theme::SPACE_8;
+    let avail_h = (window_size[1] - min_top - margin).max(0.0);
     let est_h = raw_est_h.min(avail_h);
 
     let left = pos[0].clamp(
-        theme::SPACE_12,
-        (window_size[0] - width - theme::SPACE_12).max(theme::SPACE_12),
+        margin,
+        (window_size[0] - width - margin).max(margin),
     );
-    let max_top = (window_size[1] - est_h - theme::SPACE_12).max(min_top);
+    let max_top = (window_size[1] - est_h - margin).max(min_top);
     let top = pos[1].clamp(min_top, max_top);
-    let max_h = (window_size[1] - top - theme::SPACE_12)
-        .max(row_h * 3.0)
-        .min(theme::DIALOG_MAX_H);
+    let max_h = (window_size[1] - top - margin).max(0.0);
 
     ContextMenuLayout { left, top, max_h }
 }
@@ -3995,14 +4016,14 @@ mod tests {
             "added destination rows must shift context menu upward near bottom edge"
         );
         assert!(four_targets.top >= min_top);
-        assert!(four_targets.top + four_targets.max_h <= window_size[1] - theme::SPACE_12 + 0.01);
+        assert!(four_targets.top + four_targets.max_h <= window_size[1] - theme::SPACE_8 + 0.01);
 
-        // Many destinations (20) on a short window: bounded to available window height & scrollable.
+        // Many destinations (20) on a short window: bounded to available window height (8px margin).
         let short_window = [1280.0, 420.0];
         let many = context_menu_layout([600.0, 390.0], short_window, min_top, width, &tree, 20);
         assert!(many.top >= min_top);
         assert!(
-            many.top + many.max_h <= short_window[1] - theme::SPACE_12 + 0.01,
+            many.top + many.max_h <= short_window[1] - theme::SPACE_8 + 0.01,
             "menu max_h must stay within window bounds: {many:?}"
         );
         assert!(copy_targets_list_max_h() > theme::CTL_SM * 4.0);

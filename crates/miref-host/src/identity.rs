@@ -10,7 +10,7 @@ use anyhow::Result;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ref_core::{Device, auth};
-use rsa::traits::PublicKeyParts;
+use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -72,6 +72,34 @@ pub struct LocalSignIn {
 }
 
 impl LocalSignIn {
+    /// Several hosts of one account: the Google key lives in `<dir>/google-key.json` (made by the first that needs
+    /// it), so every host signs tokens the same keeper accepts, and `<dir>/certs.json` has the matching JWKS.
+    pub fn shared(dir: &std::path::Path, name: &str, email: &str) -> Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let file = dir.join("google-key.json");
+        let mut me = Self::new(name, email);
+        if let Ok(raw) = std::fs::read(&file) {
+            let v: serde_json::Value = serde_json::from_slice(&raw)?;
+            let big = |k: &str| -> Result<rsa::BigUint> {
+                let hex = v[k].as_str().ok_or_else(|| anyhow::anyhow!("google-key.json: no {k}"))?;
+                rsa::BigUint::parse_bytes(hex.as_bytes(), 16).ok_or_else(|| anyhow::anyhow!("google-key.json: bad {k}"))
+            };
+            let primes = v["primes"].as_array().map(|a| a.iter().filter_map(|p| rsa::BigUint::parse_bytes(p.as_str()?.as_bytes(), 16)).collect()).unwrap_or_default();
+            me.key = Some(rsa::RsaPrivateKey::from_components(big("n")?, big("e")?, big("d")?, primes)?);
+        } else {
+            let key = me.key()?.clone();
+            let v = serde_json::json!({
+                "n": key.n().to_str_radix(16), "e": key.e().to_str_radix(16), "d": key.d().to_str_radix(16),
+                "primes": key.primes().iter().map(|p| p.to_str_radix(16)).collect::<Vec<_>>(),
+            });
+            let tmp = dir.join(format!("google-key.{}.tmp", std::process::id()));
+            std::fs::write(&tmp, serde_json::to_vec(&v)?)?;
+            std::fs::rename(&tmp, &file)?;
+        }
+        std::fs::write(dir.join("certs.json"), me.certs()?)?;
+        Ok(me)
+    }
+
     pub fn new(name: &str, email: &str) -> Self {
         let user = auth::User { sub: format!("miref-host:{email}"), email: email.to_lowercase(), name: name.into(), picture: String::new() };
         Self { user, key: None }
@@ -131,4 +159,47 @@ mod tests {
         assert_eq!(Some(ab), b.dh(&pa));
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The account key of a host, in `<data>/account-key.json` (`{ <sub>: { key: hex, gen } }`): what the desktop keeps
+/// in the OS keyring. Test and dev host only.
+pub struct KeyFile(pub PathBuf);
+
+impl KeyFile {
+    fn read(&self) -> serde_json::Map<String, serde_json::Value> {
+        std::fs::read(&self.0).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn load(&self, sub: &str) -> Option<([u8; 32], u32)> {
+        let e = self.read().remove(sub)?;
+        let key = <[u8; 32]>::try_from(decode_hex(e["key"].as_str()?)?.as_slice()).ok()?;
+        Some((key, e["gen"].as_u64()? as u32))
+    }
+
+    pub fn store(&self, sub: &str, key: [u8; 32], key_gen: u32) -> Result<()> {
+        let mut map = self.read();
+        map.insert(sub.to_owned(), serde_json::json!({ "key": encode_hex(&key), "gen": key_gen }));
+        std::fs::write(&self.0, serde_json::to_vec(&map)?)?;
+        Ok(())
+    }
+
+    /// The stored key, or 32 new random bytes stored first.
+    pub fn create(&self, sub: &str) -> Result<([u8; 32], u32)> {
+        if let Some(found) = self.load(sub) {
+            return Ok(found);
+        }
+        let mut key = [0u8; 32];
+        rsa::rand_core::RngCore::fill_bytes(&mut rsa::rand_core::OsRng, &mut key);
+        self.store(sub, key, 1)?;
+        Ok((key, 1))
+    }
+}
+
+pub fn encode_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    (s.len() % 2 == 0).then_some(())?;
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
 }

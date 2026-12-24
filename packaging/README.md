@@ -24,6 +24,17 @@ MIREF_VERSION=0.2.0 MIREF_BUILD=12 MIREF_SECRETS=/path/to/secrets \
 The macOS script builds arm64 and x86_64 binaries, the `MiRefUpdater` helper, and the thumbnail extension, then produces `dist/<version>/MiRef-<version>-macos.dmg`. It signs and notarizes the app and disk image. Set `MIREF_LOCAL_TEST_APP=1` to stop after signing for local update testing.
 
 The Windows script cross-builds x86_64 and produces `dist/<version>/MiRef-<version>-windows-x86_64.zip` containing `MiRef.exe`, `MiRefUpdater.exe`, and `miref_thumbs_win.dll`.
+It then wraps the same three files in the NSIS installer `MiRef-<version>-windows-x86_64-setup.exe`
+(needs `brew install makensis`). The setup.exe is for first installs from the download page; the zip stays
+the signed update payload. To point the site at it, add `"installer_url"` (https) next to `"url"` in the
+`windows` entry of `beta.json`; without it the site links the zip.
+
+### Compiling elsewhere
+
+`scripts/build_desktop_parts.sh <target> <out>` compiles one target without any signing key. The public repository's
+"Release build" workflow runs it for all three targets. To package, sign and notarize the downloaded result, set
+`MIREF_PREBUILT=<out>` and `MIREF_PARTS_COMMIT=<commit it was built from>` for both release scripts; they check the
+version, build number, commit and file hashes first and then compile nothing but the small thumbnail extension.
 
 `sign_studio_release.cjs` retains its legacy name because the live update feeds use the Studio product and feed identifiers. It signs a generated archive manifest; it does not publish anything.
 
@@ -32,7 +43,10 @@ The Windows script cross-builds x86_64 and produces `dist/<version>/MiRef-<versi
 These package an already built app; they never build, sign or publish.
 
 Windows: stage `MiRef.exe`, `MiRefUpdater.exe` and `miref_thumbs_win.dll` in one folder, then
-`makensis -DVERSION=0.2.0 -DSTAGE=<folder> -DOUTFILE=MiRef-0.2.0-setup.exe packaging/windows/installer.nsi`.
+`LC_ALL=en_US.UTF-8 makensis -DVERSION=0.2.0 -DSTAGE=<folder> -DOUTFILE=MiRef-0.2.0-setup.exe packaging/windows/installer.nsi`
+(makensis aborts with `bad_alloc` when no locale is set; relative paths start at `packaging/windows/`).
+The installer is per user by default (`%LOCALAPPDATA%\Programs\MiRef`, no admin prompt, so the updater can
+replace files), asks to close a running MiRef, and offers "Open MiRef" and a Desktop shortcut on its last page.
 Silent install for IT deployment:
 
 ```bat

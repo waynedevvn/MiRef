@@ -6,6 +6,7 @@
 //!     heads.log         append-only (rev, head, sig) frames for chain walks
 //!     snap-<seq>.bin    current snapshot Entry
 //!     log-<seq>.bin     append-only entry segments
+//!     card.bin          account card (ciphertext) and its revision, one atomic file
 //!     meta.json         counters (head_seq, snap_seq, traffic), founder, account, last use
 //!     blobs/            managed by BlobBackend
 //! ```
@@ -28,6 +29,8 @@ use std::path::{Path, PathBuf};
 const MAX_SEGMENT_BYTES: u64 = 8 * 1024 * 1024;
 /// Hard ceiling for any single framed record in `log-*.bin` or `heads.log`.
 const MAX_FRAME_BYTES: usize = 68 * 1024 * 1024;
+/// A card list moves `last_signer_open_ms` at most this often per board.
+const ACCOUNT_USE_STEP_MS: u64 = 86_400_000;
 
 mod opt_hex16 {
     use super::*;
@@ -122,6 +125,14 @@ struct LogFrame {
     entry: Entry,
 }
 
+/// `card.bin`: the revision and the bytes change together, so a crash never separates them.
+#[derive(Serialize, Deserialize)]
+struct CardFile {
+    rev: u64,
+    /// Empty once deleted; the revision stays.
+    card: Vec<u8>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct HeadFrame {
     rev: u64,
@@ -167,6 +178,8 @@ pub struct BoardStore {
     meta: BoardMeta,
     log_bytes: u64,
     active_segment: Option<(PathBuf, u64)>,
+    /// Revision in `card.bin` (0 without one).
+    card_rev: u64,
     /// Counters (use, traffic, head_seq) changed in memory but not yet in `meta.json`.
     dirty: bool,
 }
@@ -281,7 +294,7 @@ impl BoardStore {
         };
         write_atomic(&dir.join("meta.json"), &serde_json::to_vec_pretty(&meta)?, true)?;
 
-        Ok(Self { dir, meta, log_bytes: 0, active_segment: None, dirty: false })
+        Ok(Self { dir, meta, log_bytes: 0, active_segment: None, card_rev: 0, dirty: false })
     }
 
     /// Open an existing board folder, completing any interrupted re-seal and
@@ -292,7 +305,7 @@ impl BoardStore {
             .with_context(|| format!("reading meta.json for {}", encode_hex(keep_id)))?;
         let meta: BoardMeta = serde_json::from_slice(&meta_raw)?;
 
-        let mut store = Self { dir, meta, log_bytes: 0, active_segment: None, dirty: false };
+        let mut store = Self { dir, meta, log_bytes: 0, active_segment: None, card_rev: 0, dirty: false };
 
         // Finish any re-seal that crossed its atomic meta.json commit point before a crash.
         if store.meta.pending_reseal.is_some() {
@@ -315,8 +328,10 @@ impl BoardStore {
         if store.meta.off {
             store.remove_all_snapshots()?;
             store.remove_all_logs()?;
+            store.remove_card()?;
             store.log_bytes = 0;
         } else {
+            store.card_rev = store.read_card()?.0;
             // Remove any obsolete snap-*.bin / csnap-*.bin files that do not match current seqs.
             store.cleanup_stale_snapshots(store.meta.snap_seq)?;
             store.cleanup_stale_csnapshots(store.meta.csnap_seq)?;
@@ -355,6 +370,52 @@ impl BoardStore {
             self.meta.last_signer_open_ms = now_ms;
         }
         self.dirty = true;
+    }
+
+    /// Count a card list of the bound account as use, so the idle clean-up keeps the board. In memory, at most
+    /// once a day; written by the next [`Self::flush_meta`] or durable commit.
+    pub fn note_account_use(&mut self, now_ms: u64) {
+        if now_ms.saturating_sub(self.meta.last_signer_open_ms) >= ACCOUNT_USE_STEP_MS {
+            self.meta.last_signer_open_ms = now_ms;
+            self.dirty = true;
+        }
+    }
+
+    /// Revision of the stored card (0 when none was ever stored).
+    pub fn card_rev(&self) -> u64 {
+        self.card_rev
+    }
+
+    fn card_path(&self) -> PathBuf {
+        self.dir.join("card.bin")
+    }
+
+    /// The stored card and its revision: `(0, empty)` without one. An unreadable file counts as none, so the
+    /// account's devices can write it again.
+    pub fn read_card(&self) -> Result<(u64, Vec<u8>)> {
+        let raw = match fs::read(self.card_path()) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, Vec::new())),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(decode::<CardFile>(&raw).map_or((0, Vec::new()), |f| (f.rev, f.card)))
+    }
+
+    /// Store `card` (empty: deleted) with its revision, atomically and fsynced.
+    pub fn write_card(&mut self, rev: u64, card: Vec<u8>) -> Result<()> {
+        // Never recreate a folder removed by `miref-keeper rm`.
+        ensure!(self.exists_on_disk(), "board folder {} was removed", self.dir.display());
+        write_atomic(&self.card_path(), &encode(&CardFile { rev, card })?, true)?;
+        self.card_rev = rev;
+        Ok(())
+    }
+
+    fn remove_card(&mut self) -> Result<()> {
+        self.card_rev = 0;
+        match fs::remove_file(self.card_path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
     }
 
     /// Count sent bytes in memory; written by the next [`Self::flush_meta`] or durable commit.
@@ -638,7 +699,7 @@ impl BoardStore {
         self.save_meta()
     }
 
-    /// Commit an `off` record: delete snapshot and logs, keep record and heads.log.
+    /// Commit an `off` record: delete snapshot, logs and card, keep record and heads.log.
     pub fn commit_off(&mut self, record: &SignedKeep, head: &Head, now_ms: u64) -> Result<()> {
         self.append_head(head.rev, &record.head, record.sig)?;
         write_atomic(&self.dir.join("record.bin"), &encode(record)?, true)?;
@@ -655,6 +716,7 @@ impl BoardStore {
 
         self.remove_all_snapshots()?;
         self.remove_all_logs()?;
+        self.remove_card()?;
         self.log_bytes = 0;
         self.active_segment = None;
         sync_dir(&self.dir)
@@ -1091,13 +1153,14 @@ mod tests {
             keeper: KeeperAddr { node: [1u8; 32], relay: "https://r.example".into() },
             acl_hash: [0u8; 32],
             off: false,
-            moved: None,
+            moved: None, deleted: false,
         };
         let acl = Acl {
             nodes: vec![NodeEntry { key: fpk, write: true, comment: false, expires_ms: None, wrap: seal(&fpk, &kid, epoch, bck).unwrap() }],
             links: vec![],
             prev_keys: vec![],
             seal_vv: vec![],
+            account: None,
         };
         let signed = sign(&head, &acl, founder).unwrap();
         (kid, head, signed)
@@ -1231,7 +1294,7 @@ mod tests {
         let (_, mut head2, _) = test_rec(&founder, 2, 1, &[1u8; 32]);
         head2.off = true;
         head2.moved = Some([9u8; 16]);
-        let acl = Acl { nodes: vec![], links: vec![], prev_keys: vec![], seal_vv: vec![] };
+        let acl = Acl { nodes: vec![], links: vec![], prev_keys: vec![], seal_vv: vec![], account: None };
         let rec2 = sign(&head2, &acl, &founder).unwrap();
         // Same steps as commit_off up to (not including) the meta.json write.
         store.append_head(2, &rec2.head, rec2.sig).unwrap();

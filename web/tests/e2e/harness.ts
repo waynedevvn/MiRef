@@ -1,7 +1,7 @@
 // e2e harness: a local `iroh-relay --dev` (one per Playwright worker, restartable), `miref-host` processes (one or more
 // per test, driven by their stdin JSON-line protocol, restartable on their data folder), a `miref-keeper` per test
 // that needs one, and helpers that read the viewer through `window.__miref`.
-import { test as base, expect, type Page } from '@playwright/test';
+import { test as base, expect, type BrowserContext, type Page } from '@playwright/test';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
@@ -16,6 +16,50 @@ const HOST_BIN = process.env.MIREF_HOST_BIN ?? '';
 const KEEPER_BIN = process.env.MIREF_KEEPER_BIN ?? '';
 export const configured = Boolean(RELAY_BIN && HOST_BIN);
 export const keeperConfigured = configured && Boolean(KEEPER_BIN);
+
+/** Chromium needs real host candidates for local WebRTC peers in the e2e environment. */
+export const WEBRTC_CHROMIUM_ARGS = ['--disable-features=LocalNetworkAccessChecks,WebRtcHideLocalIpsWithMdns'];
+
+declare global {
+  interface Window {
+    __rtcE2e?: { armClose(bytes: number): void; closed: boolean; sent: number; connections: number; events: string[] };
+  }
+}
+
+/** E2e-only page setup. The failure injection exists only in pages opened by Playwright. */
+export async function initWebRtc(context: BrowserContext, enabled: boolean, name: string): Promise<void> {
+  await context.addInitScript(({ enabled, name }) => {
+    localStorage.setItem('miref.webrtc', enabled ? '1' : '0');
+    localStorage.setItem('miref.webrtc.stun', '');
+    (window as any).mirefBoot = { base: '/', build: 'e2e', askName: async () => name, hide() {}, fail() {} };
+    let remaining = -1;
+    const state = { closed: false, sent: 0, connections: 0, events: [] as string[],
+      armClose(bytes: number) { remaining = bytes; state.sent = 0; state.closed = false; } };
+    window.__rtcE2e = state;
+    const PeerConnection = window.RTCPeerConnection;
+    window.RTCPeerConnection = class extends PeerConnection {
+      constructor(configuration?: RTCConfiguration) {
+        super(configuration);
+        state.connections++;
+        for (const event of ['connectionstatechange', 'iceconnectionstatechange', 'signalingstatechange']) {
+          this.addEventListener(event, () => state.events.push(`${event}:${this.connectionState}:${this.iceConnectionState}:${this.signalingState}`));
+        }
+        this.addEventListener('datachannel', () => state.events.push('datachannel'));
+      }
+    };
+    const proto = RTCDataChannel.prototype as unknown as { send(this: RTCDataChannel, data: string | ArrayBuffer | ArrayBufferView | Blob): void };
+    const send = proto.send;
+    proto.send = function(data) {
+      send.call(this, data);
+      if (remaining < 0 || this.label !== 'miref-quic-1') return;
+      const size = typeof data === 'string' ? new TextEncoder().encode(data).length :
+        data instanceof Blob ? data.size : data.byteLength;
+      state.sent += size;
+      remaining -= size;
+      if (remaining <= 0) { remaining = -1; state.closed = true; this.close(); }
+    };
+  }, { enabled, name });
+}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -93,6 +137,8 @@ export interface HostOptions {
   data?: string;
   /** Keeper address `<node id>@<relay url>` (`--keeper`). */
   keeper?: string;
+  /** Environment overrides for this host only. */
+  env?: Record<string, string>;
 }
 
 export class Host {
@@ -107,7 +153,7 @@ export class Host {
     const args = ['--data', this.data, '--relay', opts.relay, '--role', opts.role ?? 'view'];
     if (opts.approval) args.push('--approval');
     if (opts.keeper) args.push('--keeper', opts.keeper);
-    const proc = spawn(HOST_BIN, args, { stdio: 'pipe', env: { ...process.env, RUST_LOG: 'warn' } });
+    const proc = spawn(HOST_BIN, args, { stdio: 'pipe', env: { ...process.env, RUST_LOG: 'warn', ...opts.env } });
     this.proc = proc;
     let buf = '';
     proc.stdout.on('data', (chunk: Buffer) => {
@@ -137,7 +183,10 @@ export class Host {
     if (this.proc.exitCode === null && this.proc.signalCode === null) throw new Error('miref-host is still running');
     const from = this.lines.length;
     this.spawn();
-    await this.waitFor((l) => l.type === 'link', 30000, 'the restarted host\'s link', from);
+    // A host that finds sharing on already (a restart) prints no new link line (Simple sharing): ready = it has its board
+    // back, and its links are the ones in `lines` already.
+    this.proc.stdin.write('state\n');
+    await this.waitFor((l) => l.type === 'link' || (l.type === 'state' && l.hasBoard === true), 30000, 'the restarted host\'s board', from);
   }
 
   /** Waits for a line (seen from `from` on) matching `pred`. */

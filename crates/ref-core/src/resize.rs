@@ -24,10 +24,10 @@ pub(crate) fn rewraps_text(item: &Node, shift: bool) -> bool {
     !keeps_ratio(item, shift) && matches!(item.kind, Kind::Text | Kind::Note)
 }
 
-/// PureRef `canvas_first` note resize keeps ratio and scales `text_scale` uniformly when
-/// selected (`!editing_text`), and re-wraps text when actively being edited (`editing_text`).
+/// PureRef `canvas_first` plain text keeps its ratio when selected (`!editing_text`).
+/// Notes reflow on an ordinary drag in both shells.
 pub(crate) fn keeps_ratio_for(item: &Node, shift: bool, canvas_first: bool, editing_text: bool) -> bool {
-    if canvas_first && !editing_text && matches!(item.kind, Kind::Text | Kind::Note) {
+    if canvas_first && !editing_text && item.kind == Kind::Text {
         !item.free_ratio != shift
     } else {
         keeps_ratio(item, shift)
@@ -36,7 +36,7 @@ pub(crate) fn keeps_ratio_for(item: &Node, shift: bool, canvas_first: bool, edit
 
 /// Mode-aware counterpart to [`rewraps_text`].
 pub(crate) fn rewraps_text_for(item: &Node, shift: bool, canvas_first: bool, editing_text: bool) -> bool {
-    if canvas_first && !editing_text && matches!(item.kind, Kind::Text | Kind::Note) {
+    if canvas_first && !editing_text && item.kind == Kind::Text {
         false
     } else {
         rewraps_text(item, shift)
@@ -47,7 +47,7 @@ pub fn resize(item: &Node, handle: Handle, from: [f64; 2], to: [f64; 2], shift: 
     resize_for(item, handle, from, to, shift, false, false)
 }
 
-/// Resize one item with PureRef's two-mode note rule when `canvas_first` is enabled.
+/// Resize one item with PureRef's two-mode plain text rule when `canvas_first` is enabled.
 pub fn resize_for(
     item: &Node,
     handle: Handle,
@@ -354,7 +354,7 @@ fn apply_group_scale(frame: &Node, members: &[Node], scale: f64, [rx, ry]: [f64;
                 next.stroke_width = f64::from_bits(next.stroke_width.to_bits() - 1);
             }
             next.corner_radius = next.corner_radius.map(|r| r * scale);
-            if !matches!(item.kind, Kind::Text | Kind::Note) {
+            if !matches!(item.kind, Kind::Text | Kind::Note | Kind::Swatch | Kind::Chip) {
                 next.font_size = (item.font_size * scale).min(4096.);
             }
             scale_contents(&mut next, scale, scale, scale);
@@ -1346,8 +1346,8 @@ mod tests {
     }
 
     #[test]
-    fn two_mode_note_resize_scales_when_selected_and_reflows_when_editing() {
-        let mut note = wrapped_note(Tool::Note);
+    fn canvas_first_text_scales_when_selected_and_reflows_when_editing() {
+        let mut note = wrapped_note(Tool::Text);
         note.compact = false;
         let orig_ratio = note.width / note.height;
 
@@ -1385,20 +1385,24 @@ mod tests {
         assert!(rewraps_text_for(&note, false, false, false));
         assert!(!rewraps_text_for(&note, true, false, false));
 
-        // 4. Imported compact .pur note preserves compact flag and scales cleanly.
-        let mut imported = note.clone();
-        imported.compact = true;
-        imported.text_scale = 2.0;
-        let scaled_imp = resize_for(
-            &imported,
-            Handle::BottomRight,
-            [imported.x + imported.width, imported.y + imported.height],
-            [imported.x + imported.width * 1.5, imported.y + imported.height * 1.5],
-            false,
-            true,
-            false,
-        );
-        assert!(scaled_imp.compact);
-        assert!((scaled_imp.text_scale - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn notes_reflow_at_the_same_size_and_anchor_in_both_shells() {
+        for compact in [false, true] {
+            let mut note = wrapped_note(Tool::Note);
+            note.compact = compact;
+            crate::text::fit(&mut note);
+            for (canvas_first, editing_text) in [(false, false), (true, false), (true, true)] {
+                assert!(rewraps_text_for(&note, false, canvas_first, editing_text));
+                let start = [note.x + note.width, note.y + note.height / 2.];
+                let wide = resize_for(
+                    &note, Handle::Right, start, [start[0] + 180., start[1]], false, canvas_first, editing_text,
+                );
+                assert_eq!((wide.font_size, wide.text_scale, wide.compact), (note.font_size, note.text_scale, compact));
+                assert_eq!((wide.x, wide.y, wide.width), (note.x, note.y, note.width + 180.));
+                assert!(wide.height < note.height);
+            }
+        }
     }
 }

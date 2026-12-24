@@ -1,4 +1,4 @@
-//! The Settings dialog (`03-settings`), with category tabs and Advanced preferences.
+//! The Settings dialog (`03-settings`), with category tabs and topic sub-pages.
 use crate::color::PickerAction;
 use crate::i18n::{tr, tr_key, tr_str, trf};
 use crate::panels::selection::PALETTE;
@@ -8,35 +8,66 @@ use crate::ui::{ButtonKind, Choice, Node, Panel, TabStyle, Tone, Value, Widget};
 use crate::{Core, Effect};
 use std::borrow::Cow;
 
-/// Visible label for the custom accent colour picker trigger in Settings > Canvas.
+/// Visible label for the custom accent colour picker trigger in Settings > Look.
 pub const ACCENT_CUSTOM_LABEL: &str = tr_key("Custom");
 
 /// Draft key marking the open "Restore all defaults" confirmation.
 const RESTORE_KEY: &str = ":restore-confirm";
 
-/// PureRef's seven Settings pages: (id, title, icon), in sidebar order. `settings::PAGES` holds the titles.
-const SECTIONS: [(&str, &str, &str); 7] = [
-    ("performance", "Performance", "sliders.svg"),
-    ("appearance", "Appearance", "tool-select.svg"),
-    ("saving", "Saving", "settings.svg"),
-    ("window", "Window", "settings.svg"),
-    ("images", "Images", "tool-draw.svg"),
-    ("shortcuts", "Shortcuts", "settings.svg"),
-    ("system", "System", "profile.svg"),
+const SECTIONS: [(&str, &str, &str); 5] = [
+    ("general", tr_key("General"), "settings.svg"),
+    ("look", tr_key("Settings: Look"), "sliders.svg"),
+    ("canvas", tr_key("Canvas"), "tool-select.svg"),
+    ("images", tr_key("Images"), "tool-draw.svg"),
+    ("account", tr_key("Account"), "profile.svg"),
 ];
 
-/// Page shown when none was chosen yet.
-const DEFAULT_PAGE: &str = "appearance";
+const DEFAULT_PAGE: &str = "general";
+const LINK_PREFIX: &str = "settings:page:";
 
-/// Map a stored or requested page id (including the pre-v2 tab ids) to one of the seven pages.
-fn canonical_page(id: &str) -> &'static str {
+struct SubPage {
+    tab: &'static str,
+    id: &'static str,
+    title: &'static str,
+    rows: &'static [&'static str],
+}
+
+const SUB_PAGES: &[SubPage] = &[
+    SubPage { tab: "general", id: "updates", title: tr_key("Updates"),
+        rows: &["notifyUpdates", "notifyNews", "includeBetaUpdates"] },
+    SubPage { tab: "general", id: "windows", title: tr_key("Windows & files"),
+        rows: &["defaultWindowMode", "openFilesIn", "purFiles"] },
+    SubPage { tab: "general", id: "storage", title: tr_key("Storage"),
+        rows: &["undoHistorySize", "tempFolder", "unsavedSceneBehavior"] },
+    SubPage { tab: "look", id: "colours", title: tr_key("Colours"),
+        rows: &["roles"] },
+    SubPage { tab: "canvas", id: "behaviour", title: tr_key("Behaviour"),
+        rows: &["invertZoom", "autoplayMedia", "showComments", "normalizeFromFirst"] },
+    SubPage { tab: "canvas", id: "view-tools", title: tr_key("View tools"),
+        rows: &["canvasFlipX", "canvasGray", "viewFilter", "canvasLocked"] },
+    SubPage { tab: "images", id: "groups", title: tr_key("Groups"),
+        rows: &["groups", "groupsLockedByDefault", "autoParentPastedNotes"] },
+    SubPage { tab: "images", id: "editing", title: tr_key("Editing"),
+        rows: &["bringSelectedToFront", "gizmoEnabled", "alignmentPadding", "selectAllOnEdit"] },
+    SubPage { tab: "images", id: "display", title: tr_key("Display"),
+        rows: &["defaultImageSampling", "useScreenColorProfile", "slideshowOrder"] },
+    SubPage { tab: "account", id: "backup", title: tr_key("Backup & storage"),
+        rows: &["export", "import", "freeSpace", "restore"] },
+];
+
+fn canonical_page(id: &str) -> Option<&'static str> {
     match id {
-        "canvas" => "appearance",
-        "navigation" => "shortcuts",
-        "drawing" => "images",
-        "profile" | "advanced" => "system",
-        other => SECTIONS.iter().find(|(key, _, _)| *key == other).map_or(DEFAULT_PAGE, |(key, _, _)| key),
+        "appearance" => Some("look"),
+        "navigation" | "shortcuts" => Some("canvas"),
+        "drawing" => Some("images"),
+        "profile" | "advanced" | "system" => Some("account"),
+        "performance" | "saving" | "window" => Some("general"),
+        other => SECTIONS.iter().find(|(key, _, _)| *key == other).map(|(key, _, _)| *key),
     }
+}
+
+fn active_tab(core: &Core) -> &'static str {
+    core.settings.ui_section.as_deref().and_then(canonical_page).unwrap_or(DEFAULT_PAGE)
 }
 
 /// Whether a settings row places its control on its own line below the label and description
@@ -47,55 +78,55 @@ pub fn control_on_own_line(key: &str) -> bool {
 
 fn description_for(key: &str) -> Option<Cow<'static, str>> {
     match key {
-        "showComments" => Some(tr("Show highlighted feedback around references.")),
-        "snap" => Some(tr("Place objects on a consistent rhythm.")),
-        "smartGuides" => Some(tr("Align moving items to nearby edges and centres.")),
-        "canvasFlipX" => Some(tr("Mirror the whole canvas view without changing your images.")),
-        "canvasGray" => Some(tr("Compare values without the distraction of color.")),
-        "viewFilter" => Some(tr("Apply a view-only colour or value check to the whole canvas.")),
-        "canvasLocked" => Some(tr("Keep this view while reviewing your board.")),
-        "uiPinned" => Some(tr("Keep toolbars, title bar, and panels visible instead of auto-hiding.")),
-        "dragIntoGroups" => Some(tr("Dropping a loose item onto a group's frame adds it to that group.")),
-        "dragOutOfGroups" => Some(tr("Dragging a member so its centre leaves the group's frame removes it from the group.")),
-        "autoOptimizeImages" => Some(tr("Imported images are resized or converted when they are added. The original file is not kept in the board.")),
-        "minimap" => Some(tr("Show a bird's-eye navigator in the corner of large boards.")),
-        "autoplayMedia" => Some(tr("Automatically play GIFs and videos when visible.")),
-        "selectAllOnEdit" => Some(tr("Start with the whole note selected.")),
-        "textureBudget" => Some(tr("GPU texture budget for large boards.")),
-        "syncConnection" => Some(tr("Use your local network only, or connect across networks via a relay.")),
-        "keepDefault" => Some(tr("Whether newly shared boards with a guest link are kept online automatically.")),
-        "syncRelayUrl" => Some(tr("Custom relay server for Internet mode. Leave blank to use n0 public relays.")),
+        "autoOptimizeImages" => Some(tr("The board keeps the smaller copy.")),
+        crate::linked_images::SETTING_KEY => Some(tr(crate::linked_images::text::SETTING_HELP)),
         _ => None,
     }
 }
 
-fn memory_options(current: &str) -> Vec<Choice> {
-    let presets: [(&str, Cow<'static, str>); 5] = [
-        ("64", tr("Light (64 MiB)")),
-        ("96", tr("Balanced (96 MiB)")),
-        ("192", tr("Large boards (192 MiB)")),
-        ("256", tr("Default (256 MiB)")),
-        ("384", tr("Maximum (384 MiB)")),
-    ];
-    let mut out: Vec<Choice> = presets
-        .iter()
-        .map(|(value, label)| Choice {
-            value: (*value).into(),
-            label: label.clone().into_owned(),
-            icon: None,
-        })
-        .collect();
-    if !presets.iter().any(|(v, _)| *v == current)
-        && let Ok(n) = current.parse::<i64>()
-    {
-        let n_str = n.to_string();
-        out.push(Choice {
-            value: current.into(),
-            label: trf("Custom ({n} MiB)", &[("n", &n_str)]),
-            icon: None,
-        });
+fn setting_label(spec: &settings::Spec) -> String {
+    tr_str(match spec.key {
+        "themePreset" => tr_key("Theme"),
+        "canvasBackground" => tr_key("Background"),
+        "accentColor" => tr_key("Accent"),
+        "grid" => tr_key("Grid"),
+        "windowStyle" => tr_key("Window corners"),
+        "autoOpenLastScene" => tr_key("Open last board"),
+        "notifyUpdates" => tr_key("Tell me about updates"),
+        "notifyNews" => tr_key("News from MiRef"),
+        "includeBetaUpdates" => tr_key("Early versions"),
+        "undoHistorySize" => tr_key("Undo steps"),
+        "tempFolder" => tr_key("Scratch folder"),
+        "unsavedSceneBehavior" => tr_key("When closing unsaved"),
+        "minimap" => tr_key("Minimap"),
+        "wheel" => tr_key("Scroll wheel"),
+        "navPreset" => tr_key("Mouse buttons"),
+        "gizmoEnabled" => tr_key("Resize handles"),
+        "canvasFlipX" => tr_key("Flip view"),
+        "canvasGray" => tr_key("Grayscale"),
+        "canvasLocked" => tr_key("Lock camera"),
+        "bringSelectedToFront" => tr_key("Bring selected to front"),
+        "autoParentPastedNotes" => tr_key("Parent pasted notes"),
+        "useScreenColorProfile" => tr_key("Screen colour profile"),
+        "imageBorders" => tr_key("Borders"),
+        "autoOptimizeImages" => tr_key("Shrink big imports"),
+        "displayName" => tr_key("Name"),
+        _ => spec.label,
+    }).into_owned()
+}
+
+fn choice_label(key: &str, value: &str, fallback: &str) -> String {
+    match (key, value) {
+        ("windowStyle", "square") => tr("Square").into_owned(),
+        ("wheel", "zoom") => tr("Zoom").into_owned(),
+        ("wheel", "pan") => tr("Move").into_owned(),
+        ("navPreset", "miref") => "MiRef".into(),
+        ("navPreset", "pureref") => "PureRef".into(),
+        ("navPreset", "blender") => "Blender".into(),
+        ("navPreset", "maya") => "Maya".into(),
+        ("navPreset", "photoshop") => "Photoshop".into(),
+        _ => tr_str(fallback).into_owned(),
     }
-    out
 }
 
 fn setting_node(core: &Core, spec: &settings::Spec) -> Node {
@@ -104,16 +135,17 @@ fn setting_node(core: &Core, spec: &settings::Spec) -> Node {
         .get(spec.key)
         .cloned()
         .unwrap_or_else(|| display_value(core, spec.key));
+    let value = if spec.key == "themePreset" && matches!(value.as_str(), "dark" | "light") {
+        display_value(core, "theme")
+    } else {
+        value
+    };
     let error = core
         .setting_errors
         .get(spec.key)
         .cloned()
         .unwrap_or_default();
-    let label = if spec.key == "keepDefault" {
-        tr("Keep shared boards online").into_owned()
-    } else {
-        tr_str(spec.label).into_owned()
-    };
+    let label = setting_label(spec);
     let widget = match &spec.kind {
         Kind::Bool => Widget::Toggle {
             label,
@@ -121,36 +153,33 @@ fn setting_node(core: &Core, spec: &settings::Spec) -> Node {
             disabled: false,
         },
         Kind::Choice(options) => {
-            let choices: Vec<Choice> = if spec.key == "keepDefault" {
-                vec![
-                    Choice { value: "ask".into(), label: tr("Ask").into_owned(), icon: None },
-                    Choice { value: "always".into(), label: tr("Always").into_owned(), icon: None },
-                    Choice { value: "never".into(), label: tr("Never").into_owned(), icon: None },
-                ]
-            } else {
-                options
-                    .iter()
-                    .map(|(option_value, label)| Choice {
-                        value: (*option_value).into(),
-                        label: tr_str(label).into_owned(),
-                        icon: None,
-                    })
-                    .collect()
-            };
-            if spec.key == "theme" {
+            let choices: Vec<Choice> = options
+                .iter()
+                .filter(|(option, _)| spec.key != "themePreset" || matches!(*option, "dark" | "light") || *option == value)
+                .map(|(option_value, label)| Choice {
+                    value: (*option_value).into(),
+                    label: choice_label(spec.key, option_value, label),
+                    icon: None,
+                })
+                .collect();
+            if matches!(spec.key, "themePreset" | "grid" | "windowStyle" | "wheel" | crate::linked_images::SETTING_KEY) {
                 Widget::Segmented { label, options: choices, value, show_label: true }
             } else {
                 Widget::Select { label, options: choices, value }
             }
         }
-        Kind::Int { .. } if spec.key == "textureBudget" => {
-            let options = memory_options(&value);
-            Widget::Select { label, options, value }
-        }
-        Kind::Int { .. } => Widget::Field {
+        Kind::Int { min, max } if spec.key == "appOpacity" => Widget::Slider {
             label,
+            value: value.parse::<f32>().unwrap_or(*max as f32),
+            min: *min as f32,
+            max: *max as f32,
+            display: format!("{value}%"),
+            disabled: false,
+        },
+        Kind::Int { .. } => Widget::Field {
+            label: if spec.key == "penWidth" { String::new() } else { label },
             value,
-            placeholder: String::new(),
+            placeholder: if spec.key == "penWidth" { tr("Pen width").into_owned() } else { String::new() },
             max_len: 6,
             error,
             disabled: false,
@@ -165,7 +194,8 @@ fn setting_node(core: &Core, spec: &settings::Spec) -> Node {
             };
             let swatches = if spec.key == "accentColor" { accent_presets() } else { palette() };
             Widget::Colors {
-                label,
+                label: if spec.key == "penColor" { tr("Pen").into_owned() } else { label },
+                compact: spec.key == "penColor",
                 swatches,
                 value: value.clone(),
                 clearable: *allow_empty,
@@ -179,7 +209,6 @@ fn setting_node(core: &Core, spec: &settings::Spec) -> Node {
             value,
             placeholder: match spec.key {
                 "displayName" => tr("Your name").into_owned(),
-                "syncRelayUrl" => tr("n0 public relays, or https://relay…").into_owned(),
                 _ => String::new(),
             },
             max_len: *max_len,
@@ -206,20 +235,6 @@ fn setting_node(core: &Core, spec: &settings::Spec) -> Node {
                             core.settings.get("canvasBackground"),
                             Some(settings::Value::Text(v)) if v.is_empty()
                         ),
-                    },
-                ),
-            ],
-        ),
-        "textureBudget" => Node::with(
-            "settings:row:textureBudget",
-            Widget::Stack { gap: theme::SPACE_6 },
-            vec![
-                control,
-                Node::leaf(
-                    "settings:desc:textureBudget",
-                    Widget::Text {
-                        text: description_for("textureBudget").unwrap_or_default().into_owned(),
-                        tone: Tone::Muted,
                     },
                 ),
             ],
@@ -274,47 +289,6 @@ fn setting_node(core: &Core, spec: &settings::Spec) -> Node {
                 ],
             )
         }
-        "viewFilter" => {
-            let mut rows = vec![control];
-            if let Some(desc) = description_for("viewFilter") {
-                rows.push(Node::leaf(
-                    "settings:desc:viewFilter",
-                    Widget::Text { text: desc.into_owned(), tone: Tone::Muted },
-                ));
-            }
-            match core.view_filter() {
-                crate::modes::ViewFilter::Contrast => {
-                    let pct = core.view_contrast();
-                    rows.push(Node::leaf(
-                        "setting:viewContrast",
-                        Widget::Slider {
-                            label: tr("Contrast").into_owned(),
-                            value: pct as f32,
-                            min: 0.,
-                            max: 200.,
-                            display: format!("{pct}%"),
-                            disabled: false,
-                        },
-                    ));
-                }
-                crate::modes::ViewFilter::LineArt => {
-                    let thresh = core.view_line_threshold();
-                    rows.push(Node::leaf(
-                        "setting:viewLineThreshold",
-                        Widget::Slider {
-                            label: tr("Threshold").into_owned(),
-                            value: thresh as f32,
-                            min: 0.,
-                            max: 255.,
-                            display: format!("{thresh}"),
-                            disabled: false,
-                        },
-                    ));
-                }
-                _ => {}
-            }
-            Node::with("settings:row:viewFilter", Widget::Stack { gap: theme::SPACE_6 }, rows)
-        }
         _ => {
             if let Some(desc) = description_for(spec.key) {
                 Node::with(
@@ -338,126 +312,17 @@ fn setting_node(core: &Core, spec: &settings::Spec) -> Node {
 fn setting_visible(core: &Core, key: &str) -> bool {
     let caps = &core.caps;
     match key {
-        // Stored by their own editors (Shortcuts dialog, colour roles), never as a plain row.
-        "mouseBindings" | "globalShortcuts" | "themeOverrides" => false,
         "showComments" => caps.comments,
-        "uiPinned" => core.can_auto_hide_chrome(),
         "libraryFolder" => caps.library,
-        "syncConnection" | "syncRelayUrl" => caps.lan,
-        "autoOptimizeMaxSize" | "autoOptimizeFormat" | "autoOptimizeJpgQuality" => {
-            crate::export::setting_bool(core, "autoOptimizeImages", false)
-        }
-        "keepDefault" => caps.share_manage && crate::keep::keeper_available(core),
+        "autoOptimizeImages" => cfg!(feature = "cpu-export") && caps.library && caps.media_bytes,
+        crate::linked_images::SETTING_KEY => crate::linked_images::native_supported(core),
         "notifyUpdates" | "notifyNews" | "includeBetaUpdates" => caps.updates,
-        // Desktop file, cache and window-chrome settings.
-        "performanceMode" | "cpuAllocationPct" | "tempFolder" | "generateSceneThumbnails" | "useScreenColorProfile"
-        | "periodicSave" | "periodicSaveMinutes" | "unsavedSceneBehavior" | "autoOpenLastScene" | "recentFilesCount"
-        | "showRecentOnStart" | "doubleClickEmptyToOpen" | "associatePurFiles" | "explorerPurThumbnails" => caps.library,
-        "titleBarVisibility" | "windowStyle" | "defaultWindowMode" | "focusOnDrop"
-        | "lockWindowMaximized" | "maximizeOverTaskbar" | "doubleClickTitleMaximize" | "disableClickThroughOnActivate"
-        | "resizeBorderWidth" | "moveWindowThreshold" | "openFilesIn" | "trackpadGestures" | "overlayPerImageWindow" => {
-            caps.windows
-        }
-        // Canvas editing defaults.
-        "alignmentPadding" | "gizmoEnabled" | "gizmoHandleSize" | "gizmoFadeInactive" | "imageBorders"
-        | "bringSelectedToFront" | "selectNewImages" | "packNewImages" | "packNewBy" | "autoParentPastedNotes"
-        | "dragIntoGroups" | "dragOutOfGroups" | "groupsLockedByDefault" | "penColor" | "penWidth" | "selectAllOnEdit" => {
-            caps.edit
-        }
+        "tempFolder" | "useScreenColorProfile" | "unsavedSceneBehavior" | "autoOpenLastScene" => caps.library,
+        "appOpacity" | "windowStyle" | "defaultWindowMode" | "openFilesIn" => caps.windows,
+        "alignmentPadding" | "gizmoEnabled" | "imageBorders" | "bringSelectedToFront" | "selectNewImages"
+        | "autoParentPastedNotes" | "groupsLockedByDefault" | "penColor" | "penWidth" | "selectAllOnEdit"
+        | "snap" | "smartGuides" => caps.edit,
         _ => true,
-    }
-}
-
-fn section_group(core: &Core, id: &str, title: &str, subtitle: Cow<'static, str>, footer_hint: Option<Cow<'static, str>>) -> Option<Node> {
-    let mut children = vec![Node::leaf(
-        format!("settings:desc:{id}"),
-        Widget::Text { text: subtitle.into_owned(), tone: Tone::Muted },
-    )];
-    let before = children.len();
-    for spec in settings::specs() {
-        if spec.group == title && setting_visible(core, spec.key) {
-            children.push(setting_node(core, spec));
-        }
-    }
-    if children.len() == before {
-        return None;
-    }
-    if let Some(hint) = footer_hint {
-        children.push(Node::leaf(
-            format!("settings:hint:{id}"),
-            Widget::Text { text: hint.into_owned(), tone: Tone::Muted },
-        ));
-    }
-    Some(Node::with(format!("group:{title}"), Widget::Group { title: tr_str(title).into_owned() }, children))
-}
-
-fn maintenance_group(core: &Core) -> Node {
-    let mut rows = vec![Node::with(
-        "settings:row:releaseCache",
-        Widget::Stack { gap: theme::SPACE_6 },
-        vec![
-            Node::leaf(
-                "settings:release-cache:label",
-                Widget::Text { text: tr("Release image cache").into_owned(), tone: Tone::Normal },
-            ),
-            Node::leaf(
-                "settings:release-cache:desc",
-                Widget::Text {
-                    text: tr("Free decoded textures from memory without deleting your files.").into_owned(),
-                    tone: Tone::Muted,
-                },
-            ),
-            Node::leaf(
-                "settings:release-cache",
-                Widget::ActionButton {
-                    label: tr("Release image cache").into_owned(),
-                    icon: None,
-                    shortcut: None,
-                    kind: ButtonKind::Surface,
-                    disabled: false,
-                },
-            ),
-        ],
-    )];
-    if core.caps.library {
-        rows.push(Node::with(
-            "settings:row:cleanMedia",
-            Widget::Stack { gap: theme::SPACE_6 },
-            vec![
-                Node::leaf(
-                    "settings:clean-media:label",
-                    Widget::Text { text: tr("Clean up unused media").into_owned(), tone: Tone::Normal },
-                ),
-                Node::leaf(
-                    "settings:clean-media:desc",
-                    Widget::Text {
-                        text: tr("Remove orphaned media files that are no longer on any board.").into_owned(),
-                        tone: Tone::Muted,
-                    },
-                ),
-                Node::leaf(
-                    "settings:clean-media",
-                    Widget::ActionButton {
-                        label: tr("Clean up unused media").into_owned(),
-                        icon: None,
-                        shortcut: None,
-                        kind: ButtonKind::Surface,
-                        disabled: core.board_id.is_none(),
-                    },
-                ),
-            ],
-        ));
-    }
-    Node::with("group:Maintenance", Widget::Group { title: tr("Maintenance").into_owned() }, rows)
-}
-
-/// Whether a settings page has anything to show for the current capabilities.
-fn page_has_content(core: &Core, page: &str, title: &str) -> bool {
-    let has = |group: &str| settings::specs().iter().any(|s| s.group == group && setting_visible(core, s.key));
-    match page {
-        "appearance" | "shortcuts" | "system" => true,
-        "images" => has(title) || has("Drawing & text"),
-        _ => has(title),
     }
 }
 
@@ -469,34 +334,18 @@ fn text_row(id: &str, text: String, tone: Tone) -> Node {
     Node::leaf(id, Widget::Text { text, tone })
 }
 
-/// Shortcuts page extras: where the key, mouse and global bindings are edited.
-fn shortcuts_group(core: &Core) -> Node {
-    let mut rows = vec![text_row(
-        "settings:shortcuts:desc",
-        tr("Edit keyboard, mouse and global shortcuts in the Keyboard shortcuts dialog.").into_owned(),
-        Tone::Muted,
-    )];
-    if core.caps.help_dialogs {
-        rows.push(button("settings:open-shortcuts", &tr("Keyboard shortcuts…"), ButtonKind::Surface, false));
-    }
-    Node::with("group:Shortcuts", Widget::Group { title: tr("Shortcuts").into_owned() }, rows)
-}
-
 /// Application colour roles of the active preset (`#121`, `#122`): one colour picker per role.
 fn roles_group(core: &Core) -> Node {
     let preset = theme::current_preset(core);
     let roles = theme::roles_for(core, preset);
     let overridden = theme::role_overrides(core, preset);
-    let mut rows = vec![text_row(
-        "settings:roles:desc",
-        trf("Colours of the {preset} preset.", &[("preset", &tr_str(preset.label()))]),
-        Tone::Muted,
-    )];
+    let mut rows = Vec::new();
     for (role, hex) in roles.iter() {
         rows.push(Node::leaf(
             format!("settings:role:{role}"),
             Widget::Colors {
                 label: tr_str(theme::role_label(role)).into_owned(),
+                compact: true,
                 swatches: palette(),
                 value: hex.to_owned(),
                 clearable: false,
@@ -506,27 +355,8 @@ fn roles_group(core: &Core) -> Node {
             },
         ));
     }
-    rows.push(button("settings:roles:reset", &tr("Reset preset colours"), ButtonKind::Ghost, overridden.is_empty()));
+    rows.push(button("settings:roles:reset", &tr("Reset colours"), ButtonKind::Ghost, overridden.is_empty()));
     Node::with("group:Colours", Widget::Group { title: tr("Colours").into_owned() }, rows)
-}
-
-/// Settings export / import / restore, settings location and the language template.
-fn tools_group(core: &Core) -> Node {
-    let mut rows = vec![
-        text_row("settings:file:desc", match core.device.settings_path() {
-            path if path.is_empty() => tr("Settings are stored in settings.json in the MiRef data folder.").into_owned(),
-            path => path,
-        }, Tone::Muted),
-    ];
-    if core.caps.export {
-        rows.push(button("settings:export", &tr("Export settings…"), ButtonKind::Surface, false));
-        rows.push(button("settings:language-template", &tr("Export language template…"), ButtonKind::Surface, false));
-    }
-    if core.caps.import {
-        rows.push(button("settings:import", &tr("Import settings…"), ButtonKind::Surface, false));
-    }
-    rows.push(button("settings:restore-defaults", &tr("Restore all defaults…"), ButtonKind::DangerQuiet, false));
-    Node::with("group:Tools", Widget::Group { title: tr("Settings file").into_owned() }, rows)
 }
 
 fn restore_confirm() -> Node {
@@ -614,6 +444,7 @@ pub fn import_file(core: &mut Core, bytes: Vec<u8>) -> Vec<Effect> {
     let mut applied = 0usize;
     let mut saw_pur_assoc = false;
     for (key, raw) in &map {
+        if key == "onlineSavingMigrated" { continue; }
         let Some(spec) = settings::specs().iter().find(|s| s.key == key) else { continue };
         let Some(value) = candidate.get(spec.key).cloned() else { continue };
         // A rejected entry falls back to the default: skip it unless it really is what the file says.
@@ -640,14 +471,6 @@ pub fn import_file(core: &mut Core, bytes: Vec<u8>) -> Vec<Effect> {
     effects.push(Effect::Notice(trf("Imported {n} settings.", &[("n", &applied.to_string())])));
     effects.push(Effect::View);
     effects
-}
-
-/// A translation template: every interface string mapped to itself, for translators.
-fn language_template() -> String {
-    let keys: std::collections::BTreeMap<String, serde_json::Value> =
-        serde_json::from_str(include_str!("../../locales/vi.json")).unwrap_or_default();
-    let template: std::collections::BTreeMap<&str, &str> = keys.keys().map(|k| (k.as_str(), k.as_str())).collect();
-    serde_json::to_string_pretty(&template).unwrap_or_default()
 }
 
 /// Shell effects a setting change needs beyond persisting it (`on_setting_applied` covers the rest).
@@ -741,231 +564,35 @@ pub fn build(core: &Core) -> Option<Node> {
         ));
     }
 
-    let active = canonical_page(core.settings.ui_section.as_deref().unwrap_or(DEFAULT_PAGE));
-    let nav_options: Vec<Choice> = SECTIONS
-        .into_iter()
-        .filter(|(value, label, _)| page_has_content(core, value, label))
-        .map(|(value, label, icon)| Choice {
-            value: value.into(),
-            label: tr_str(label).into_owned(),
-            icon: Some(icon.into()),
-        })
-        .collect();
-
-    let mut children = vec![
-        Node::leaf(
-            "settings:subtitle",
-            Widget::Text { text: tr("Your workspace, your way.").into_owned(), tone: Tone::Muted },
-        ),
-        Node::leaf(
-            "settings:nav",
-            Widget::Tabs {
-                options: nav_options,
-                value: active.into(),
-                style: TabStyle::Sidebar,
-            },
-        ),
-    ];
-
-    let canvas = || section_group(core, "canvas", "Canvas", tr("A quiet backdrop for your references."), None);
-    let view_group = || {
-        section_group(
-            core,
-            "view",
-            "View",
-            tr("Adjust how the canvas looks without changing your board."),
-            None,
-        )
-    };
-    let advanced = || {
-        section_group(
-            core,
-            "advanced",
-            "Advanced",
-            tr("Memory, storage and network preferences."),
-            None,
-        )
-    };
-    // Both notification toggles live together, right after the network preferences; the whole group
-    // is absent in builds without software updates.
-    let notifications = || {
-        section_group(
-            core,
-            "notifications",
-            "Notifications",
-            tr("Choose how MiRef tells you about updates and news."),
-            None,
-        )
-    };
-    let navigation = || {
-        section_group(
-            core,
-            "navigation",
-            "Navigation",
-            tr("Keep your hand on your work."),
-            Some(tr(
-                "Space + drag or middle/right drag to pan. \
-                Scroll wheel zooms at the pointer; Shift + scroll pans.",
-            )),
-        )
-    };
-    let drawing = || {
-        section_group(
-            core,
-            "drawing",
-            "Drawing & text",
-            tr("Annotate, sketch and capture your thoughts."),
-            Some(if core.platform.uses_ctrl() {
-                tr("Double-click a note to edit it on the board. Press Esc to cancel, or Ctrl+Enter to finish.")
-            } else {
-                tr("Double-click a note to edit it on the board. Press Esc to cancel, or ⌘/Ctrl Enter to finish.")
-            }),
-        )
-    };
-    let profile = || {
-        let mut group = section_group(
-            core,
-            "profile",
-            "Profile",
-            tr("Your name and cursor color appear with comments and live sync."),
-            core.caps.export.then(|| {
-                tr(
-                    "Boards save automatically on this device. \
-                    Use File → Save board file to keep a portable copy with its media.",
-                )
-            }),
-        )
-        .unwrap_or_else(|| Node::with("group:Profile", Widget::Group { title: tr("Profile").into_owned() }, Vec::new()));
-        if core.caps.share_manage || core.auth.user.is_some() {
-            let account_row = if let Some(user) = &core.auth.user {
-                let desc = if !user.name.trim().is_empty() && !user.name.eq_ignore_ascii_case(&user.email) {
-                    format!("{} ({})", user.name.trim(), user.email)
-                } else {
-                    user.email.clone()
-                };
-                Node::with(
-                    "settings:row:account",
-                    Widget::Stack { gap: theme::SPACE_6 },
-                    vec![
-                        Node::with(
-                            "settings:account:identity",
-                            Widget::Row { gap: theme::SPACE_10 },
-                            vec![
-                                Node::leaf(
-                                    "settings:account:avatar",
-                                    Widget::Avatar {
-                                        initials: crate::access::initials(&user.name, &user.email),
-                                        peer_index: 4,
-                                        medium: true,
-                                        online: None,
-                                        image: core.avatar_image(&user.picture),
-                                    },
-                                ),
-                                Node::with(
-                                    "settings:account:copy",
-                                    Widget::Stack { gap: theme::SPACE_1 },
-                                    vec![
-                                        Node::leaf(
-                                            "settings:account:label",
-                                            Widget::Text { text: tr("Google account").into_owned(), tone: Tone::Normal },
-                                        ),
-                                        Node::leaf(
-                                            "settings:account:desc",
-                                            Widget::Text { text: desc, tone: Tone::Muted },
-                                        ),
-                                    ],
-                                ),
-                            ],
-                        ),
-                        Node::leaf(
-                            "settings:sign-out",
-                            Widget::ActionButton {
-                                label: tr("Sign out").into_owned(),
-                                icon: None,
-                                shortcut: None,
-                                kind: ButtonKind::Surface,
-                                disabled: core.auth.busy,
-                            },
-                        ),
-                    ],
-                )
-            } else {
-                let unconfigured = core.auth.configured == Some(false);
-                let desc = if unconfigured {
-                    tr(crate::auth::UNCONFIGURED_MSG)
-                } else {
-                    tr("Sign in to share or join boards.")
-                };
-                Node::with(
-                    "settings:row:account",
-                    Widget::Stack { gap: theme::SPACE_6 },
-                    vec![
-                        Node::leaf(
-                            "settings:account:label",
-                            Widget::Text { text: tr("Google account").into_owned(), tone: Tone::Normal },
-                        ),
-                        Node::leaf(
-                            "settings:account:desc",
-                            Widget::Text { text: desc.into_owned(), tone: Tone::Muted },
-                        ),
-                        Node::leaf(
-                            "settings:sign-in",
-                            Widget::ActionButton {
-                                label: tr("Sign in with Google").into_owned(),
-                                icon: None,
-                                shortcut: None,
-                                kind: ButtonKind::Surface,
-                                disabled: core.auth.busy || unconfigured,
-                            },
-                        ),
-                    ],
-                )
-            };
-            let insert_at = group
-                .children
-                .iter()
-                .position(|c| c.id.starts_with("settings:hint:"))
-                .unwrap_or(group.children.len());
-            group.children.insert(insert_at, account_row);
-        }
-        group
-    };
-
-    match active {
-        "performance" => children.extend(section_group(
-            core,
-            "performance",
-            "Performance",
-            tr("Memory, caching and undo history."),
-            None,
-        )),
-        "saving" => children.extend(section_group(core, "saving", "Saving", tr("When and how scenes are saved."), None)),
-        "window" => children.extend(section_group(core, "window", "Window", tr("Window modes, chrome and gestures."), None)),
-        "images" => {
-            children.extend(section_group(core, "images", "Images", tr("How images are placed, selected and shown."), None));
-            children.extend(drawing());
-        }
-        "shortcuts" => {
-            children.extend(navigation());
-            children.push(shortcuts_group(core));
-        }
-        "system" => {
-            children.push(profile());
-            children.extend(advanced());
-            if core.caps.updates {
-                children.extend(notifications());
-            }
-            children.extend(section_group(core, "system", "System", tr("Updates and file associations."), None));
-            children.push(maintenance_group(core));
-            children.push(tools_group(core));
-        }
-        _ => {
-            children.extend(canvas());
-            children.extend(view_group());
-            children.extend(section_group(core, "appearance", "Appearance", tr("Presets, opacity and window chrome."), None));
-            children.push(roles_group(core));
-        }
+    let active = active_tab(core);
+    let nav_options = SECTIONS.into_iter().map(|(value, _, icon)| Choice {
+        value: value.into(),
+        label: tab_title(value),
+        icon: Some(icon.into()),
+    }).collect();
+    let mut children = Vec::new();
+    let page = core.settings_sub_page.and_then(|id| available_page(core, id));
+    if page.is_some() {
+        children.push(navigation_button("settings:back", tab_title(active), "chevron-left.svg"));
     }
+    children.push(Node::leaf(
+        "settings:nav",
+        Widget::Tabs { options: nav_options, value: active.into(), style: TabStyle::Sidebar },
+    ));
+    let pane = if let Some(page) = page {
+        render_rows(core, page.rows)
+    } else {
+        let mut rows = render_rows(core, root_rows(active));
+        rows.extend(SUB_PAGES.iter().filter(|page| page.tab == active && page.rows.iter().any(|key| row_visible(core, key)))
+            .map(|page| navigation_button(
+                &format!("{LINK_PREFIX}{}", page.id),
+                tr_str(page.title).into_owned(),
+                "chevron-right.svg",
+            )));
+        rows
+    };
+    let pane_id = page.map_or(active, |page| page.id);
+    children.push(Node::with(format!("settings:content:{pane_id}"), Widget::Stack { gap: theme::SPACE_8 }, pane));
 
     children.push(Node::leaf("settings:footer:divider", Widget::Divider));
     children.push(Node::with(
@@ -975,7 +602,7 @@ pub fn build(core: &Core) -> Option<Node> {
             Node::leaf(
                 "settings:foot-note",
                 Widget::Text {
-                    text: tr("Changes apply immediately and save on this device.").into_owned(),
+                    text: tr("Changes save automatically.").into_owned(),
                     tone: Tone::Muted,
                 },
             ),
@@ -994,13 +621,395 @@ pub fn build(core: &Core) -> Option<Node> {
 
     Some(Node::with(
         "settings",
-        Widget::Dialog { title: tr("Settings").into_owned() },
+        Widget::Dialog { title: page.map_or_else(|| tr("Settings").into_owned(), |page| tr_str(page.title).into_owned()) },
         children,
     ))
 }
 
-/// Apply a change to one of the Settings dialog nodes.
+fn tab_title(tab: &str) -> String {
+    let title = SECTIONS.iter().find(|(id, _, _)| *id == tab).expect("known tab").1;
+    let translated = tr_str(title);
+    translated.strip_prefix("Settings: ").unwrap_or(&translated).to_owned()
+}
+
+fn root_rows(tab: &str) -> &'static [&'static str] {
+    match tab {
+        "general" => &["language", "libraryFolder", "autoOpenLastScene", "autosave", "recentBoards"],
+        "look" => &["themePreset", "accentColor", "canvasBackground", "grid", "appOpacity", "hideBars", "windowStyle"],
+        "canvas" => &["snap", "smartGuides", "minimap", "pen", "wheel", "navPreset", "shortcuts"],
+        "images" => &[crate::linked_images::SETTING_KEY, "autoOptimizeImages", "arrangeNewImages", "selectNewImages", "imageBorders"],
+        "account" => &["displayName", "userColor", "account", "recovery"],
+        _ => &[],
+    }
+}
+
+fn navigation_button(id: &str, label: String, icon: &str) -> Node {
+    Node::leaf(id, Widget::ActionButton {
+        label,
+        icon: Some(icon.into()),
+        shortcut: None,
+        kind: ButtonKind::Ghost,
+        disabled: false,
+    })
+}
+
+fn row_visible(core: &Core, key: &str) -> bool {
+    match key {
+        "export" => core.caps.library && core.caps.export,
+        "import" => core.caps.library && core.caps.import,
+        "account" => core.caps.share_manage || core.auth.user.is_some() || core.auth.configured == Some(true),
+        "recovery" => core.caps.library && (core.auth.account_key.is_some() || core.caps.share_manage),
+        "shortcuts" => core.caps.help_dialogs,
+        "pen" => core.caps.edit,
+        _ => Merge::find(key).map_or_else(|| setting_visible(core, key), |merge| merge.visible(core)),
+    }
+}
+
+fn available_page(core: &Core, id: &str) -> Option<&'static SubPage> {
+    SUB_PAGES.iter().find(|page| page.tab == active_tab(core) && page.id == id
+        && page.rows.iter().any(|key| row_visible(core, key)))
+}
+
+fn render_rows(core: &Core, keys: &[&str]) -> Vec<Node> {
+    keys.iter().filter(|key| row_visible(core, key)).filter_map(|key| {
+        Some(match *key {
+            "account" => account_row(core),
+            "recovery" => recovery_row(core).or_else(|| core.caps.share_manage.then(||
+                button("settings:recovery-key", &tr("Use recovery key…"), ButtonKind::Surface, false)))?,
+            "shortcuts" => button("settings:open-shortcuts", &tr("Keyboard shortcuts…"), ButtonKind::Surface, false),
+            "pen" => Node::with("settings:row:pen", Widget::Row { gap: theme::SPACE_8 }, vec![
+                setting_node(core, spec("penColor")?),
+                setting_node(core, spec("penWidth")?),
+            ]),
+            "roles" => roles_group(core),
+            "export" => button("settings:export", &tr("Export settings…"), ButtonKind::Surface, false),
+            "import" => button("settings:import", &tr("Import settings…"), ButtonKind::Surface, false),
+            "freeSpace" => button("settings:free-space", &tr("Free up space"), ButtonKind::Surface, false),
+            "restore" => button("settings:restore-defaults", &tr("Restore all defaults…"), ButtonKind::DangerQuiet, false),
+            key => {
+                if let Some(merge) = Merge::find(key) {
+                    merge.node(core, key)
+                } else {
+                    setting_node(core, spec(key)?)
+                }
+            }
+        })
+    }).collect()
+}
+
+fn spec(key: &str) -> Option<&'static settings::Spec> {
+    settings::specs().iter().find(|spec| spec.key == key)
+}
+
+#[derive(Clone, Copy)]
+enum Merge {
+    Autosave,
+    RecentBoards,
+    HideBars,
+    ArrangeImages,
+    Groups,
+    PurFiles,
+    AlwaysOnTop,
+    SharpPixels,
+}
+
+impl Merge {
+    const CONTROLS: [(&str, Self); 8] = [
+        ("autosave", Self::Autosave),
+        ("recentBoards", Self::RecentBoards),
+        ("hideBars", Self::HideBars),
+        ("arrangeNewImages", Self::ArrangeImages),
+        ("groups", Self::Groups),
+        ("purFiles", Self::PurFiles),
+        ("defaultWindowMode", Self::AlwaysOnTop),
+        ("defaultImageSampling", Self::SharpPixels),
+    ];
+
+    fn find(key: &str) -> Option<Self> {
+        Self::CONTROLS.iter().find(|(id, _)| *id == key).map(|(_, control)| *control)
+    }
+
+    fn visible(self, core: &Core) -> bool {
+        match self {
+            Self::Autosave | Self::RecentBoards | Self::PurFiles => core.caps.library,
+            Self::HideBars => core.caps.windows && core.can_auto_hide_chrome(),
+            Self::AlwaysOnTop => core.caps.windows,
+            Self::ArrangeImages | Self::Groups => core.caps.edit,
+            Self::SharpPixels => true,
+        }
+    }
+
+    fn node(self, core: &Core, key: &str) -> Node {
+        let read = |key: &str| display_value(core, key);
+        let flag = |key: &str| core.settings.get(key) == Some(&settings::Value::Bool(true));
+        let (label, value, options) = match self {
+            Self::Autosave => {
+                let value = if flag("periodicSave") { read("periodicSaveMinutes") } else { "0".into() };
+                let mut minutes = vec![1, 5, 10, 30];
+                if let Ok(current) = value.parse::<i64>()
+                    && current > 0 && !minutes.contains(&current)
+                {
+                    minutes.push(current);
+                    minutes.sort_unstable();
+                }
+                let mut options = vec![("0".into(), tr("Off").into_owned())];
+                options.extend(minutes.into_iter().map(|n| {
+                    let value = n.to_string();
+                    let label = if n == 1 { tr("Every minute").into_owned() }
+                        else { trf("Every {n} min", &[("n", &value)]) };
+                    (value, label)
+                }));
+                (tr("Autosave"), value, options)
+            }
+            Self::RecentBoards => {
+                let value = if flag("showRecentOnStart") { read("recentFilesCount") } else { "0".into() };
+                let mut options = choices(&[("0", tr("Off")), ("5", "5".into()), ("10", "10".into()), ("20", "20".into())]);
+                if !options.iter().any(|(option, _)| *option == value) {
+                    options.push((value.clone(), value.clone()));
+                }
+                (tr("Recent boards"), value, options)
+            }
+            Self::ArrangeImages => {
+                let value = if flag("packNewImages") { read("packNewBy") } else { "off".into() };
+                let mut options = choices(&[
+                    ("optimal", tr("Best fit")), ("name", tr("By name")),
+                    ("order", tr("By date added")), ("off", tr("Off")),
+                ]);
+                if value == "path" {
+                    options.push(("path".into(), tr("By folder").into_owned()));
+                }
+                (tr("Arrange new images"), value, options)
+            }
+            Self::Groups => {
+                let value = match (flag("dragIntoGroups"), flag("dragOutOfGroups")) {
+                    (false, false) => "manual",
+                    (true, false) => "add",
+                    (true, true) => "both",
+                    (false, true) => "remove",
+                };
+                let mut options = choices(&[("add", tr("Add on drop")), ("both", tr("Add and remove")), ("manual", tr("Manual"))]);
+                if value == "remove" {
+                    options.push(("remove".into(), tr("Remove on drag").into_owned()));
+                }
+                (tr("Groups"), value.into(), options)
+            }
+            other => {
+                let (label, value) = match other {
+                    Self::HideBars => (tr("Hide bars when idle"), !flag("uiPinned") || read("titleBarVisibility") == "never"),
+                    Self::PurFiles => (tr("Open .pur files"), flag("associatePurFiles")),
+                    Self::AlwaysOnTop => (tr("Always on top"), read("defaultWindowMode") == "alwaysOnTop"),
+                    Self::SharpPixels => (tr("Sharp pixels"), read("defaultImageSampling") == "nearest"),
+                    _ => unreachable!("select controls handled above"),
+                };
+                let control = Node::leaf(format!("setting:{key}"), Widget::Toggle {
+                    label: label.into_owned(), value, disabled: false,
+                });
+                if !matches!(self, Self::HideBars) {
+                    return control;
+                }
+                return Node::with("settings:row:hideBars", Widget::Stack { gap: theme::SPACE_2 }, vec![
+                    control,
+                    text_row("settings:desc:hideBars", tr("Toolbars show when you move the mouse.").into_owned(), Tone::Muted),
+                ]);
+            }
+        };
+        Node::leaf(format!("setting:{key}"), Widget::Select {
+            label: label.into_owned(),
+            value,
+            options: options.into_iter().map(|(value, label)| Choice { value, label, icon: None }).collect(),
+        })
+    }
+
+    fn update(self, core: &mut Core, value: Value) -> Vec<Effect> {
+        use settings::Value::{Bool, Int, Text};
+        if !self.visible(core) {
+            return Vec::new();
+        }
+        let changes = match (self, value) {
+            (Self::Autosave, Value::Text(value)) => {
+                let Ok(minutes @ 0..=120) = value.parse::<i64>() else { return Vec::new() };
+                if minutes == 0 {
+                    vec![("periodicSave", Bool(false))]
+                } else {
+                    vec![("periodicSave", Bool(true)), ("periodicSaveMinutes", Int(minutes))]
+                }
+            }
+            (Self::RecentBoards, Value::Text(value)) => {
+                let Ok(count @ 0..=30) = value.parse::<i64>() else { return Vec::new() };
+                vec![("showRecentOnStart", Bool(count > 0)), ("recentFilesCount", Int(count))]
+            }
+            (Self::HideBars, Value::Bool(on)) => vec![
+                ("titleBarVisibility", Text(if on { "cursorMove" } else { "hover" }.into())),
+                ("uiPinned", Bool(!on)),
+            ],
+            (Self::ArrangeImages, Value::Text(order)) => match order.as_str() {
+                "off" => vec![("packNewImages", Bool(false))],
+                "optimal" | "name" | "order" | "path" => vec![("packNewImages", Bool(true)), ("packNewBy", Text(order))],
+                _ => return Vec::new(),
+            },
+            (Self::Groups, Value::Text(value)) => {
+                let (add, remove) = match value.as_str() {
+                    "manual" => (false, false),
+                    "add" => (true, false),
+                    "remove" => (false, true),
+                    "both" => (true, true),
+                    _ => return Vec::new(),
+                };
+                vec![("dragIntoGroups", Bool(add)), ("dragOutOfGroups", Bool(remove))]
+            }
+            (Self::PurFiles, Value::Bool(on)) => vec![("associatePurFiles", Bool(on)), ("explorerPurThumbnails", Bool(on))],
+            (Self::AlwaysOnTop, Value::Bool(on)) => {
+                vec![("defaultWindowMode", Text(if on { "alwaysOnTop" } else { "normal" }.into()))]
+            }
+            (Self::SharpPixels, Value::Bool(on)) => {
+                vec![("defaultImageSampling", Text(if on { "nearest" } else { "bilinear" }.into()))]
+            }
+            _ => return Vec::new(),
+        };
+        if let Err(error) = settings::save_keys(&*core.store, &mut core.settings, &changes) {
+            return vec![Effect::Error(error.to_string())];
+        }
+        let mut effects = Vec::new();
+        for (key, _) in &changes {
+            effects.extend(core.on_setting_applied(key));
+        }
+        // The shell reads both association flags in one effect.
+        effects.extend(side_effects(core, changes[0].0));
+        effects.extend([Effect::SettingsChanged, Effect::View]);
+        effects
+    }
+}
+
+fn choices(options: &[(&str, Cow<'_, str>)]) -> Vec<(String, String)> {
+    options.iter().map(|(value, label)| ((*value).into(), label.to_string())).collect()
+}
+
+fn account_row(core: &Core) -> Node {
+    if let Some(user) = &core.auth.user {
+        let desc = if !user.name.trim().is_empty() && !user.name.eq_ignore_ascii_case(&user.email) {
+            format!("{} ({})", user.name.trim(), user.email)
+        } else {
+            user.email.clone()
+        };
+        let account_children = vec![
+                Node::with(
+                    "settings:account:identity",
+                    Widget::Row { gap: theme::SPACE_10 },
+                    vec![
+                        Node::leaf(
+                            "settings:account:avatar",
+                            Widget::Avatar {
+                                initials: crate::access::initials(&user.name, &user.email),
+                                peer_index: 4,
+                                medium: true,
+                                online: None,
+                                image: core.avatar_image(&user.picture),
+                            },
+                        ),
+                        Node::with(
+                            "settings:account:copy",
+                            Widget::Stack { gap: theme::SPACE_1 },
+                            vec![
+                                Node::leaf(
+                                    "settings:account:label",
+                                    Widget::Text { text: tr("Google account").into_owned(), tone: Tone::Normal },
+                                ),
+                                Node::leaf(
+                                    "settings:account:desc",
+                                    Widget::Text { text: desc, tone: Tone::Muted },
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                Node::leaf(
+                    "settings:sign-out",
+                    Widget::ActionButton {
+                        label: tr("Sign out").into_owned(),
+                        icon: None,
+                        shortcut: None,
+                        kind: ButtonKind::Surface,
+                        disabled: core.auth.busy,
+                    },
+                ),
+        ];
+        Node::with("settings:row:account", Widget::Stack { gap: theme::SPACE_6 }, account_children)
+    } else {
+        let unconfigured = core.auth.configured == Some(false);
+        let desc = if unconfigured {
+            tr("Sign-in unavailable")
+        } else {
+            tr("Sign in to share or join boards.")
+        };
+        Node::with(
+            "settings:row:account",
+            Widget::Stack { gap: theme::SPACE_6 },
+            vec![
+                Node::leaf(
+                    "settings:account:label",
+                    Widget::Text { text: tr("Google account").into_owned(), tone: Tone::Normal },
+                ),
+                Node::leaf(
+                    "settings:account:desc",
+                    Widget::Text { text: desc.into_owned(), tone: Tone::Muted },
+                ),
+                Node::leaf(
+                    "settings:sign-in",
+                    Widget::ActionButton {
+                        label: tr("Sign in with Google").into_owned(),
+                        icon: None,
+                        shortcut: None,
+                        kind: ButtonKind::Surface,
+                        disabled: core.auth.busy || unconfigured,
+                    },
+                ),
+            ],
+        )
+    }
+}
+
+/// Settings → Account → "Recovery code · Show", only while the account key is on this device.
+fn recovery_row(core: &Core) -> Option<Node> {
+    crate::akey::recovery_code(core)?;
+    Some(Node::with(
+        "settings:recovery",
+        Widget::Row { gap: theme::SPACE_8 },
+        vec![
+            Node::leaf(
+                "settings:recovery:label",
+                Widget::Text { text: tr("Recovery code").into_owned(), tone: Tone::Normal },
+            ),
+            Node::leaf(
+                "settings:recovery:show",
+                Widget::ActionButton {
+                    label: tr("Show").into_owned(),
+                    icon: None,
+                    shortcut: None,
+                    kind: ButtonKind::Surface,
+                    disabled: false,
+                },
+            ),
+        ],
+    ))
+}
+
+pub(crate) fn escape(core: &mut Core) -> Vec<Effect> {
+    if core.setting_drafts.contains_key(RESTORE_KEY) {
+        return handle(core, "settings:restore-confirm:cancel", Value::Click);
+    }
+    if core.library.pending_folder.is_none()
+        && let Some(page) = core.settings_sub_page.take()
+        && available_page(core, page).is_some()
+    {
+        return vec![Effect::View];
+    }
+    handle(core, "settings", Value::Click)
+}
+
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    if id == "settings:recovery:show" && value == Value::Click && core.caps.library {
+        return super::devices::show_recovery(core);
+    }
     if matches!(id, "settings:restore-confirm" | "settings:restore-confirm:cancel") && matches!(value, Value::Click) {
         core.setting_drafts.remove(RESTORE_KEY);
         return vec![Effect::View];
@@ -1015,16 +1024,17 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
                 core.setting_drafts.insert(RESTORE_KEY.into(), "1".into());
                 return vec![Effect::View];
             }
-            "settings:export" if core.caps.export => {
+            "settings:export" if row_visible(core, "export") => {
                 return vec![Effect::SaveFile { name: "miref-settings.json".into(), bytes: export_json(core).into_bytes() }];
             }
-            "settings:language-template" if core.caps.export => {
-                return vec![Effect::SaveFile { name: "miref-language-template.json".into(), bytes: language_template().into_bytes() }];
-            }
-            "settings:import" if core.caps.import => {
+            "settings:import" if row_visible(core, "import") => {
                 return vec![Effect::PickFile { purpose: "import-settings".into(), extensions: vec!["json".into()] }];
             }
-            "settings:open-shortcuts" if core.caps.help_dialogs => {
+            "settings:recovery-key" if core.caps.share_manage && core.caps.library => {
+                return vec![Effect::PickFile { purpose: "recovery-key".into(), extensions: vec!["txt".into()] }];
+            }
+            "settings:open-shortcuts" if row_visible(core, "shortcuts") => {
+                core.settings_sub_page = None;
                 core.dialog = Some(Panel::Shortcuts);
                 return vec![Effect::View];
             }
@@ -1035,7 +1045,8 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             _ => {}
         }
     }
-    if let Some(role) = id.strip_prefix("settings:role:")
+    if let Some(part) = id.strip_prefix("settings:role:")
+        && let role = part.strip_suffix(":hex").unwrap_or(part)
         && let Value::Text(hex) = &value
         && theme::ROLES.contains(&role)
     {
@@ -1073,6 +1084,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         core.setting_drafts.retain(|key, _| key.starts_with(':') && key != RESTORE_KEY);
         core.setting_errors.clear();
         core.settings.ui_section = None;
+        core.settings_sub_page = None;
         return vec![Effect::View];
     }
     if id == "settings:library-folder:change" && matches!(value, Value::Click) {
@@ -1087,27 +1099,36 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         }
         return crate::library::request_folder_reset(core);
     }
-    if id == "settings:nav"
-        && let Value::Text(section) = value
-    {
-        if SECTIONS.iter().any(|(key, _, _)| *key == section)
-            || matches!(section.as_str(), "canvas" | "navigation" | "drawing" | "profile" | "advanced")
-        {
-            core.settings.ui_section = Some(canonical_page(&section).to_owned());
+    if id == "settings:nav" && let Value::Text(section) = value {
+        if let Some(tab) = canonical_page(&section) {
+            core.settings.ui_section = Some(tab.into());
+            core.settings_sub_page = None;
         }
         return vec![Effect::View];
     }
-    if id == "settings:use-theme-color" && matches!(value, Value::Click) {
-        return handle(core, "setting:canvasBackground", Value::Text(String::new()));
-    }
-    if id == "settings:release-cache" && matches!(value, Value::Click) {
-        return vec![Effect::ReleaseImageCache, Effect::View];
-    }
-    if id == "settings:clean-media" && matches!(value, Value::Click) {
-        if !core.caps.library {
-            return Vec::new();
+    if value == Value::Click {
+        if id == "settings:back" {
+            core.settings_sub_page = None;
+            return vec![Effect::View];
         }
-        return crate::library::clean_unused_media(core);
+        if let Some(id) = id.strip_prefix(LINK_PREFIX)
+            && let Some(page) = available_page(core, id)
+        {
+            core.settings_sub_page = Some(page.id);
+            return vec![Effect::View];
+        }
+        if id == "settings:free-space" {
+            let mut effects = vec![Effect::ReleaseImageCache];
+            if core.caps.library && core.board_id.is_some() {
+                effects.extend(crate::library::clean_unused_media(core));
+            } else {
+                effects.push(Effect::View);
+            }
+            return effects;
+        }
+    }
+    if id == "settings:use-theme-color" && value == Value::Click {
+        return handle(core, "setting:canvasBackground", Value::Text(String::new()));
     }
     if id == "settings:sign-out" && matches!(value, Value::Click) {
         if !core.caps.share_manage && core.auth.user.is_none() {
@@ -1116,7 +1137,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         return crate::auth::sign_out(core);
     }
     if id == "settings:sign-in" && matches!(value, Value::Click) {
-        if !core.caps.share_manage {
+        if !row_visible(core, "account") {
             return Vec::new();
         }
         return crate::auth::sign_in(core, None);
@@ -1129,10 +1150,13 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         Some((k, s)) => (k, Some(s)),
         None => (rest, None),
     };
+    if sub.is_none() && let Some(merge) = Merge::find(key) {
+        return merge.update(core, value);
+    }
     if !setting_visible(core, key) {
         return Vec::new();
     }
-    let Some(spec) = settings::specs().iter().find(|spec| spec.key == key) else {
+    let Some(spec) = spec(key) else {
         return Vec::new();
     };
     if sub.is_some()
@@ -1246,11 +1270,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
 }
 
 fn invalid(core: &mut Core, key: &str, draft: String, spec: &settings::Spec) -> Vec<Effect> {
-    let message = if key == "syncRelayUrl" {
-        crate::sync::validate_relay_url(&draft).err().unwrap_or_else(|| error_text(&spec.kind))
-    } else {
-        error_text(&spec.kind)
-    };
+    let message = error_text(&spec.kind);
     core.setting_drafts.insert(key.into(), draft);
     core.setting_errors.insert(key.into(), message);
     vec![Effect::View]
@@ -1319,149 +1339,112 @@ mod tests {
     use super::*;
     use crate::library::tests::setup;
 
+    fn open_page(core: &mut Core, tab: &str, page: &str) {
+        handle(core, "settings:nav", Value::Text(tab.into()));
+        let link = format!("{LINK_PREFIX}{page}");
+        assert!(build(core).unwrap().find(&link).is_some(), "{tab}/{page}");
+        assert_eq!(handle(core, &link, Value::Click), [Effect::View]);
+    }
+
     #[test]
-    fn settings_tabs_and_actions_work() {
+    fn settings_tabs_and_navigation() {
         let (mut core, _, _) = setup();
         core.dialog = Some(Panel::Settings);
         let tree = build(&core).unwrap();
-        let Widget::Tabs { options: nav_tabs, .. } = &tree.find("settings:nav").unwrap().widget else {
-            panic!("expected settings:nav tabs");
-        };
-        let tab_ids: Vec<&str> = nav_tabs.iter().map(|t| t.value.as_str()).collect();
-        assert_eq!(tab_ids, ["performance", "appearance", "saving", "window", "images", "shortcuts", "system"]);
-        // No per-tab collapsible Advanced block on any tab.
-        for tab in tab_ids {
-            handle(&mut core, "settings:nav", Value::Text(tab.into()));
-            let t = build(&core).unwrap();
-            assert!(t.find("settings:advanced").is_none(), "tab {tab} should not have per-tab advanced");
-            assert!(t.find("settings:advanced:toggle").is_none());
-        }
-        handle(&mut core, "settings:nav", Value::Text("canvas".into()));
-        let canvas_tree = build(&core).unwrap();
-        assert!(canvas_tree.find("setting:theme").is_some());
-        assert!(canvas_tree.find("setting:snap").is_some());
-        assert!(canvas_tree.find("setting:viewFilter").is_some());
-        assert!(canvas_tree.find("setting:wheel").is_none());
-        assert!(canvas_tree.find("settings:use-theme-color").is_some());
-        assert!(canvas_tree.find("settings:done").is_some());
+        let Widget::Tabs { options, value, .. } = &tree.find("settings:nav").unwrap().widget else { panic!() };
+        assert!(options.iter().map(|t| t.value.as_str()).eq(["general", "look", "canvas", "images", "account"]));
+        assert_eq!(value, "general");
+        assert!(tree.find("settings:done").is_some());
 
-        handle(&mut core, "settings:nav", Value::Text("navigation".into()));
-        let nav_tree = build(&core).unwrap();
-        assert!(nav_tree.find("setting:wheel").is_some());
-        assert!(nav_tree.find("setting:theme").is_none());
-        assert!(nav_tree.find("setting:snap").is_none());
+        open_page(&mut core, "look", "colours");
+        let tree = build(&core).unwrap();
+        assert!(tree.find("settings:nav").is_some());
+        assert!(tree.find("settings:back").is_some());
+        assert!(tree.find("settings:content:colours").is_some());
+        assert!(tree.find("setting:themePreset").is_none());
+        handle(&mut core, "settings:back", Value::Click);
+        assert!(build(&core).unwrap().find("settings:content:look").is_some());
 
-        handle(&mut core, "settings:nav", Value::Text("drawing".into()));
-        let draw_tree = build(&core).unwrap();
-        assert!(draw_tree.find("setting:selectAllOnEdit").is_some());
+        open_page(&mut core, "look", "colours");
+        handle(&mut core, "settings:nav", Value::Text("look".into()));
+        assert!(build(&core).unwrap().find("settings:content:look").is_some());
 
-        handle(&mut core, "settings:nav", Value::Text("advanced".into()));
-        let adv_tree = build(&core).unwrap();
-        assert!(adv_tree.find("settings:release-cache").is_some());
-        // Default textureBudget 256 shows as its preset, not Custom.
-        let Widget::Select { options, value, .. } = &adv_tree.find("setting:textureBudget").unwrap().widget else {
-            panic!("expected textureBudget select");
-        };
-        assert_eq!(value, "256");
-        assert!(options.iter().any(|o| o.value == "256" && !o.label.contains("Custom")));
+        open_page(&mut core, "look", "colours");
+        let escape = crate::keys::parse("escape").unwrap();
+        core.popover = Some("sel:more:popover".into());
+        let state = core.ui_state(false, false);
+        core.dispatch(crate::Event::Key(escape.clone()), &state);
+        assert!(core.popover.is_none());
+        assert!(build(&core).unwrap().find("settings:content:colours").is_some());
 
-        // Esc closing Settings clears drafts/errors/section while keeping internal `:` drafts.
+        let state = core.ui_state(false, false);
+        core.dispatch(crate::Event::Key(escape.clone()), &state);
+        assert!(build(&core).unwrap().find("settings:content:look").is_some());
+
         core.setting_drafts.insert(":comments:mode".into(), "board".into());
         handle(&mut core, "setting:displayName", Value::Text("x".repeat(45)));
         assert!(core.setting_errors.contains_key("displayName"));
         let state = core.ui_state(false, false);
-        core.dispatch(crate::Event::Key(crate::keys::parse("escape").unwrap()), &state);
+        core.dispatch(crate::Event::Key(escape.clone()), &state);
         assert!(core.dialog.is_none());
         assert!(core.setting_errors.is_empty());
         assert!(!core.setting_drafts.contains_key("displayName"));
         assert_eq!(core.setting_drafts.get(":comments:mode").map(String::as_str), Some("board"));
         assert!(core.settings.ui_section.is_none());
 
-        // Esc closing Shortcuts clears its filter.
         core.dialog = Some(Panel::Shortcuts);
         crate::panels::shortcuts::handle(&mut core, "shortcuts:filter", Value::Text("zoom".into()));
         let state = core.ui_state(false, false);
-        core.dispatch(crate::Event::Key(crate::keys::parse("escape").unwrap()), &state);
+        core.dispatch(crate::Event::Key(escape), &state);
         assert!(core.dialog.is_none());
         assert!(core.settings.shortcuts_filter.is_empty());
     }
 
     #[test]
-    fn keep_default_row_offers_ask_always_never() {
+    fn transport_settings_are_hidden_and_saved_preferences_are_preserved() {
         let (mut core, _, _) = setup();
-        core.caps.share_manage = true;
-        crate::keep::set_keeper(&mut core, Some(format!("{}@https://relay.test", "ab".repeat(32))));
         core.dialog = Some(Panel::Settings);
-        handle(&mut core, "settings:nav", Value::Text("advanced".into()));
-        let tree = build(&core).unwrap();
-        let Widget::Select { label, options, value } = &tree.find("setting:keepDefault").unwrap().widget else {
-            panic!("expected keepDefault select");
-        };
-        assert_eq!(label, "Keep shared boards online");
-        assert_eq!(value, "ask");
-        let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
-        assert_eq!(labels, ["Ask", "Always", "Never"]);
-        handle(&mut core, "setting:keepDefault", Value::Text("always".into()));
-        assert_eq!(core.settings.get("keepDefault"), Some(&settings::Value::Text("always".into())));
+        core.settings.set("syncConnection", settings::Value::Text("lan".into())).unwrap();
+        for (tab, _, _) in SECTIONS {
+            let ids = page_ids(&mut core, tab);
+            for id in ["setting:syncConnection", "setting:syncRelayUrl", "setting:keepDefault"] {
+                assert!(!ids.contains(&id.to_owned()));
+            }
+        }
+        assert_eq!(core.settings.get("syncConnection"), Some(&settings::Value::Text("lan".into())));
     }
 
     #[test]
-    fn row_layout_rule_and_maintenance_group() {
-        assert!(control_on_own_line("navPreset"));
-        assert!(control_on_own_line("libraryFolder"));
-        assert!(!control_on_own_line("theme"));
-        assert!(!control_on_own_line("textureBudget"));
-
+    fn settings_free_space_releases_image_cache() {
         let (mut core, _, _) = setup();
-        core.caps.library = true;
         core.dialog = Some(Panel::Settings);
-        handle(&mut core, "settings:nav", Value::Text("advanced".into()));
+        open_page(&mut core, "account", "backup");
         let tree = build(&core).unwrap();
-        // Image memory row no longer crams buttons next to the select.
-        let mem_row = tree.find("settings:row:textureBudget").unwrap();
-        assert!(mem_row.find("settings:release-cache").is_none());
-        assert!(mem_row.find("settings:clean-media").is_none());
-        // Maintenance group holds separate rows with one button and one help line each.
-        let maint = tree.find("group:Maintenance").unwrap();
-        let rel_row = maint.find("settings:row:releaseCache").unwrap();
-        assert!(rel_row.find("settings:release-cache:desc").is_some());
-        assert!(rel_row.find("settings:release-cache").is_some());
-        let clean_row = maint.find("settings:row:cleanMedia").unwrap();
-        assert!(clean_row.find("settings:clean-media:desc").is_some());
-        assert!(clean_row.find("settings:clean-media").is_some());
+        assert!(tree.find("settings:free-space").is_some());
+        assert!(handle(&mut core, "settings:free-space", Value::Click).contains(&Effect::ReleaseImageCache));
     }
 
     #[test]
-    fn notifications_group_follows_the_update_capability() {
+    fn notifications_follow_the_update_capability() {
         let (mut core, _, _) = setup();
         core.dialog = Some(Panel::Settings);
-        handle(&mut core, "settings:nav", Value::Text("advanced".into()));
-        let group = build(&core).unwrap().find("group:Notifications").unwrap().clone();
+        open_page(&mut core, "general", "updates");
         assert!(matches!(
-            &group.find("setting:notifyUpdates").unwrap().widget,
+            &build(&core).unwrap().find("setting:notifyNews").unwrap().widget,
             Widget::Toggle { value: true, .. }
         ));
-        assert!(matches!(
-            &group.find("setting:notifyNews").unwrap().widget,
-            Widget::Toggle { value: true, .. }
-        ));
-
-        // The toggle redraws with the stored value; the CheckNotices effect is covered in notice.rs.
         core.dispatch(
-            crate::Event::Set("notifyNews".into(), crate::settings::Value::Bool(false)),
+            crate::Event::Set("notifyNews".into(), settings::Value::Bool(false)),
             &Default::default(),
         );
         assert!(matches!(
             &build(&core).unwrap().find("setting:notifyNews").unwrap().widget,
             Widget::Toggle { value: false, .. }
         ));
-
-        // A build without software updates has no notification toggles at all.
-        let (mut viewer, _, _) = setup();
-        viewer.set_capabilities(crate::Capabilities::viewer());
-        viewer.dialog = Some(Panel::Settings);
-        handle(&mut viewer, "settings:nav", Value::Text("advanced".into()));
-        assert!(build(&viewer).unwrap().find("group:Notifications").is_none());
+        core.set_capabilities(crate::Capabilities::viewer());
+        let tree = build(&core).unwrap();
+        assert!(tree.find("settings:page:updates").is_none());
+        assert!(tree.find("setting:notifyNews").is_none());
     }
 
     #[test]
@@ -1630,62 +1613,285 @@ mod tests {
     }
 
     #[test]
-    fn every_page_setting_renders_on_its_page_for_the_desktop_caps() {
+    fn settings_inventory_matches_the_approved_pages() {
         let (mut core, _, _) = setup();
-        core.caps = crate::Capabilities::all();
+        core.set_capabilities(crate::Capabilities::all());
         core.dialog = Some(Panel::Settings);
+        let before = core.settings.to_json();
+        // From settings-simplify.md and demo v2. An arrow identifies the node replacing an old key.
+        let inventory = [
+            ("general", "", 5, "language libraryFolder autoOpenLastScene periodicSave=autosave periodicSaveMinutes=autosave recentFilesCount=recentBoards showRecentOnStart=recentBoards"),
+            ("general", "updates", 3, "notifyUpdates notifyNews includeBetaUpdates"),
+            ("general", "windows", 3, "defaultWindowMode openFilesIn associatePurFiles=purFiles explorerPurThumbnails=purFiles"),
+            ("general", "storage", 3, "undoHistorySize tempFolder unsavedSceneBehavior"),
+            ("look", "", 7, "themePreset accentColor canvasBackground grid appOpacity titleBarVisibility=hideBars uiPinned=hideBars windowStyle"),
+            ("look", "colours", 1, "role:*=group:Colours roles:reset=settings:roles:reset"),
+            ("canvas", "", 7, "snap smartGuides minimap penColor penWidth wheel navPreset shortcuts:open=settings:open-shortcuts"),
+            ("canvas", "behaviour", 4, "invertZoom autoplayMedia showComments normalizeFromFirst"),
+            ("canvas", "view-tools", 4, "canvasFlipX canvasGray viewFilter canvasLocked"),
+            ("images", "", 5, "linkedImages=images.defaultStorage autoOptimizeImages selectNewImages imageBorders packNewImages=arrangeNewImages packNewBy=arrangeNewImages"),
+            ("images", "groups", 3, "dragIntoGroups=groups dragOutOfGroups=groups groupsLockedByDefault autoParentPastedNotes"),
+            ("images", "editing", 4, "bringSelectedToFront gizmoEnabled alignmentPadding selectAllOnEdit"),
+            ("images", "display", 3, "defaultImageSampling useScreenColorProfile slideshowOrder"),
+            ("account", "", 4, "displayName userColor account=settings:row:account recovery=settings:recovery-key"),
+            ("account", "backup", 4, "releaseCache=settings:free-space cleanMedia=settings:free-space settings:export settings:import settings:restore=settings:restore-defaults"),
+        ];
+        let removed = "performanceMode cpuAllocationPct generateSceneThumbnails doubleClickEmptyToOpen scaleSceneOnResize windowStatePopup focusOnDrop lockWindowMaximized maximizeOverTaskbar doubleClickTitleMaximize disableClickThroughOnActivate resizeBorderWidth moveWindowThreshold sceneStatusIcon trackpadGestures overlayPerImageWindow gizmoHandleSize gizmoFadeInactive clipboardMaxImagePx slideshowFadeMode textureBudget sharpText settings:path settings:template";
+        // The older tree also exposed these controls, which demo v2 folds into Theme or leaves stored only.
+        let previous_extras = ["theme", "viewContrast", "viewLineThreshold"];
+        let mut covered = std::collections::BTreeSet::new();
         let mut all = Vec::new();
-        for (page, title, _) in SECTIONS {
-            let page_ids = page_ids(&mut core, page);
-            for spec in settings::specs().iter().filter(|s| s.group == title) {
-                if spec.key.starts_with("autoOptimize") && spec.key != "autoOptimizeImages" {
-                    continue; // only shown while the toggle is on (own test below)
-                }
-                if matches!(spec.key, "mouseBindings" | "globalShortcuts" | "themeOverrides") {
-                    assert!(!page_ids.contains(&format!("setting:{}", spec.key)));
-                } else {
-                    assert!(page_ids.contains(&format!("setting:{}", spec.key)), "{page}: missing {}", spec.key);
-                }
+        for (tab, page, max_rows, entries) in inventory {
+            if page.is_empty() {
+                handle(&mut core, "settings:nav", Value::Text(tab.into()));
+            } else {
+                open_page(&mut core, tab, page);
             }
-            all.extend(page_ids);
+            let tree = build(&core).unwrap();
+            let content = tree.find(&format!("settings:content:{}", if page.is_empty() { tab } else { page })).unwrap();
+            let rows = content.children.iter().filter(|node| !node.id.starts_with(LINK_PREFIX)).count();
+            assert!(rows <= max_rows, "{tab}/{page} has {rows} visible controls");
+            for entry in entries.split_whitespace() {
+                let (legacy, node) = entry.split_once('=').unwrap_or((entry, entry));
+                assert!(covered.insert(if legacy == "linkedImages" { node } else { legacy }));
+                if legacy == "autoOptimizeImages" && !cfg!(feature = "cpu-export") {
+                    continue;
+                }
+                let id = if node.starts_with("settings:") || node.starts_with("group:") {
+                    node.to_owned()
+                } else {
+                    format!("setting:{node}")
+                };
+                assert!(content.find(&id).is_some(), "{tab}/{page} missing {legacy} ({id})");
+            }
+            ids(content, &mut all);
         }
-        // The 17 colour roles live on Appearance.
-        for role in theme::ROLES {
-            assert!(all.contains(&format!("settings:role:{role}")), "missing role {role}");
+        for key in removed.split_whitespace().chain(previous_extras) {
+            assert!(covered.insert(key));
+            let id = if key.starts_with("settings:") { key.to_owned() } else { format!("setting:{key}") };
+            assert!(!all.contains(&id), "removed control {key} still appears");
+        }
+        let stored_only = [
+            "syncConnection", "syncRelayUrl", "keepDefault", "onlineSavingMigrated",
+            "autoOptimizeMaxSize", "autoOptimizeFormat", "autoOptimizeJpgQuality", "autoOptimizeRules",
+        ];
+        for spec in settings::specs().iter().filter(|spec| spec.group != "Internal" && !spec.label.is_empty()) {
+            assert!(covered.contains(spec.key) || stored_only.contains(&spec.key), "unclassified {}", spec.key);
+        }
+        assert_eq!(core.settings.to_json(), before);
+    }
+
+    #[test]
+    fn merged_controls_preserve_legacy_values_and_save_existing_keys() {
+        use settings::Value::{Bool, Int, Text};
+        let text = |s: &str| Text(s.into());
+        let cases = [
+            ("autosave", "0", vec![("periodicSave", Bool(true)), ("periodicSaveMinutes", Int(13))], "13",
+                Value::Text("5".into()), vec![("periodicSave", Bool(true)), ("periodicSaveMinutes", Int(5))], "5"),
+            ("recentBoards", "5", vec![("showRecentOnStart", Bool(true)), ("recentFilesCount", Int(7))], "7",
+                Value::Text("0".into()), vec![("showRecentOnStart", Bool(false)), ("recentFilesCount", Int(0))], "0"),
+            ("hideBars", "false", vec![("titleBarVisibility", text("hover")), ("uiPinned", Bool(false))], "true",
+                Value::Bool(false), vec![("titleBarVisibility", text("hover")), ("uiPinned", Bool(true))], "false"),
+            ("arrangeNewImages", "optimal", vec![("packNewImages", Bool(true)), ("packNewBy", text("path"))], "path",
+                Value::Text("order".into()), vec![("packNewImages", Bool(true)), ("packNewBy", text("order"))], "order"),
+            ("groups", "add", vec![("dragIntoGroups", Bool(false)), ("dragOutOfGroups", Bool(true))], "remove",
+                Value::Text("both".into()), vec![("dragIntoGroups", Bool(true)), ("dragOutOfGroups", Bool(true))], "both"),
+            ("purFiles", "false", vec![("associatePurFiles", Bool(true)), ("explorerPurThumbnails", Bool(false))], "true",
+                Value::Bool(false), vec![("associatePurFiles", Bool(false)), ("explorerPurThumbnails", Bool(false))], "false"),
+            ("defaultWindowMode", "false", vec![("defaultWindowMode", text("overlay"))], "false",
+                Value::Bool(true), vec![("defaultWindowMode", text("alwaysOnTop"))], "true"),
+            ("defaultImageSampling", "false", vec![("defaultImageSampling", text("nearest"))], "true",
+                Value::Bool(false), vec![("defaultImageSampling", text("bilinear"))], "false"),
+        ];
+        for (key, default, legacy, shown, input, expected, updated) in cases {
+            let (mut core, _, _) = setup();
+            core.caps = crate::Capabilities::all();
+            let merge = Merge::find(key).unwrap();
+            let visible_value = |core: &Core| match merge.node(core, key).widget {
+                Widget::Select { value, options, .. } => {
+                    assert!(options.iter().any(|option| option.value == value), "{key}: {value}");
+                    value
+                }
+                Widget::Toggle { value, .. } => value.to_string(),
+                Widget::Stack { .. } => {
+                    let node = merge.node(core, key);
+                    let Widget::Toggle { value, .. } = node.children[0].widget else { panic!("{key}") };
+                    value.to_string()
+                }
+                _ => panic!("{key}"),
+            };
+            assert_eq!(visible_value(&core), default, "{key}");
+            settings::save_keys(&*core.store, &mut core.settings, &legacy).unwrap();
+            assert_eq!(visible_value(&core), shown, "{key}");
+            for (stored, expected) in legacy {
+                assert_eq!(core.settings.get(stored), Some(&expected));
+            }
+            let effects = handle(&mut core, &format!("setting:{key}"), input);
+            assert!(effects.contains(&Effect::SettingsChanged), "{key}: {effects:?}");
+            let bytes = core.store.read("settings.json").unwrap();
+            let stored = settings::Settings::from_json(std::str::from_utf8(&bytes).unwrap());
+            for (key, value) in expected {
+                assert_eq!(stored.get(key), Some(&value), "{key}");
+            }
+            core.settings = stored;
+            assert_eq!(visible_value(&core), updated, "{key}");
         }
     }
 
     #[test]
-    fn auto_optimize_sub_settings_show_only_while_the_toggle_is_on() {
+    fn hide_bars_round_trips_to_shipped_defaults() {
+        use settings::Value::{Bool, Text};
+
         let (mut core, _, _) = setup();
         core.caps = crate::Capabilities::all();
         core.dialog = Some(Panel::Settings);
-        let subs = ["setting:autoOptimizeMaxSize", "setting:autoOptimizeFormat", "setting:autoOptimizeJpgQuality"];
-        let off = page_ids(&mut core, "images");
-        assert!(off.contains(&"setting:autoOptimizeImages".to_string()));
-        assert!(off.contains(&"settings:desc:autoOptimizeImages".to_string()), "warning under the toggle");
-        assert!(subs.iter().all(|id| !off.contains(&id.to_string())));
-        core.settings.set("autoOptimizeImages", settings::Value::Bool(true)).unwrap();
-        let on = page_ids(&mut core, "images");
-        assert!(subs.iter().all(|id| on.contains(&id.to_string())));
+        handle(&mut core, "settings:nav", Value::Text("look".into()));
+
+        let id = "setting:hideBars";
+        let assert_value = |core: &Core, expected| {
+            let tree = build(core).unwrap();
+            assert!(matches!(tree.find(id).unwrap().widget, Widget::Toggle { value, .. } if value == expected));
+        };
+        let defaults = core.settings.to_json();
+        assert_value(&core, false);
+
+        for (on, title_bar) in [(true, "cursorMove"), (false, "hover")] {
+            assert!(handle(&mut core, id, Value::Bool(on)).contains(&Effect::SettingsChanged));
+            let bytes = core.store.read("settings.json").unwrap();
+            core.settings = settings::Settings::from_json(std::str::from_utf8(&bytes).unwrap());
+            handle(&mut core, "settings:nav", Value::Text("look".into()));
+            assert_eq!(core.settings.get("titleBarVisibility"), Some(&Text(title_bar.into())));
+            assert_eq!(core.settings.get("uiPinned"), Some(&Bool(!on)));
+            assert_value(&core, on);
+        }
+        assert_eq!(core.settings.to_json(), defaults);
     }
 
     #[test]
-    fn pages_follow_the_capability_set() {
+    fn merged_setting_retries_without_partial_changes() {
+        let (mut core, store, _) = setup();
+        core.caps = crate::Capabilities::all();
+        let initial = core.store.read("settings.json");
+        store.fail.set(true);
+        let select = |core: &mut Core| handle(core, "setting:autosave", Value::Text("5".into()));
+        assert!(matches!(select(&mut core).as_slice(), [Effect::Error(_)]));
+        assert_eq!(core.settings.get("periodicSave"), Some(&settings::Value::Bool(false)));
+        assert_eq!(core.settings.get("periodicSaveMinutes"), Some(&settings::Value::Int(10)));
+        assert_eq!(core.store.read("settings.json"), initial);
+
+        store.fail.set(false);
+        assert!(select(&mut core).contains(&Effect::SettingsChanged));
+        let bytes = core.store.read("settings.json").unwrap();
+        let stored = settings::Settings::from_json(std::str::from_utf8(&bytes).unwrap());
+        assert_eq!(stored.get("periodicSave"), Some(&settings::Value::Bool(true)));
+        assert_eq!(stored.get("periodicSaveMinutes"), Some(&settings::Value::Int(5)));
+    }
+
+    #[test]
+    fn pen_row_uses_the_saved_colour_and_width() {
         let (mut core, _, _) = setup();
-        core.set_capabilities(crate::Capabilities::viewer());
+        core.dialog = Some(Panel::Settings);
+        let read = |core: &mut Core| {
+            handle(core, "settings:nav", Value::Text("canvas".into()));
+            let tree = build(core).unwrap();
+            let row = tree.find("settings:row:pen").unwrap();
+            let Widget::Colors { value: colour, compact: true, .. } = &row.find("setting:penColor").unwrap().widget else { panic!() };
+            let Widget::Field { value: width, .. } = &row.find("setting:penWidth").unwrap().widget else { panic!() };
+            (colour.clone(), width.clone())
+        };
+        assert_eq!(read(&mut core), (theme::ACCENT_DEFAULT_HEX.into(), "3".into()));
+        core.settings = settings::Settings::from_json(r##"{"penColor":"#123456","penWidth":9}"##);
+        assert_eq!(read(&mut core), ("#123456".into(), "9".into()));
+        handle(&mut core, "setting:penColor:hex", Value::Text("#654321".into()));
+        handle(&mut core, "setting:penWidth", Value::Text("4".into()));
+        let bytes = core.store.read("settings.json").unwrap();
+        core.settings = settings::Settings::from_json(std::str::from_utf8(&bytes).unwrap());
+        assert_eq!(read(&mut core), ("#654321".into(), "4".into()));
+    }
+
+    #[cfg(feature = "cpu-export")]
+    #[test]
+    fn optimization_shows_only_the_import_toggle() {
+        let (mut core, _, _) = setup();
+        core.caps = crate::Capabilities::all();
+        core.dialog = Some(Panel::Settings);
+        for enabled in [false, true] {
+            core.settings.set("autoOptimizeImages", settings::Value::Bool(enabled)).unwrap();
+            let ids = page_ids(&mut core, "images");
+            assert!(ids.contains(&"setting:autoOptimizeImages".to_owned()));
+            for hidden in ["setting:autoOptimizeMaxSize", "setting:autoOptimizeFormat",
+                "setting:autoOptimizeJpgQuality", "setting:autoOptimizeRules", "group:OptimizeRules"] {
+                assert!(!ids.contains(&hidden.to_owned()), "unexpected {hidden}");
+            }
+        }
+    }
+
+    #[cfg(not(feature = "cpu-export"))]
+    #[test]
+    fn auto_optimize_hidden_without_cpu_export() {
+        for caps in [crate::Capabilities::web_editor(), crate::Capabilities::all()] {
+            let (mut core, _, _) = setup();
+            core.caps = caps;
+            core.settings.set("autoOptimizeImages", settings::Value::Bool(true)).unwrap();
+            core.dialog = Some(Panel::Settings);
+            let ids = page_ids(&mut core, "images");
+            assert!(build(&core).unwrap().find("group:OptimizeRules").is_none());
+            for hidden in [
+                "settings:optrule:add",
+                "setting:autoOptimizeImages",
+                "setting:autoOptimizeMaxSize",
+                "setting:autoOptimizeFormat",
+                "setting:autoOptimizeJpgQuality",
+                "setting:autoOptimizeRules",
+            ] {
+                assert!(!ids.contains(&hidden.to_string()), "unexpected {hidden}");
+            }
+            assert!(handle(&mut core, "settings:optrule:add", Value::Click).is_empty());
+            assert!(crate::optimize_rules::load(&core).is_empty());
+        }
+    }
+
+    #[test]
+    fn web_keeps_five_tabs_and_hides_desktop_rows_and_empty_pages() {
+        let (mut core, _, _) = setup();
+        core.set_capabilities(crate::Capabilities::web_editor());
         core.dialog = Some(Panel::Settings);
         let tree = build(&core).unwrap();
         let Widget::Tabs { options, .. } = &tree.find("settings:nav").unwrap().widget else { panic!() };
-        let pages: Vec<&str> = options.iter().map(|o| o.value.as_str()).collect();
-        assert!(!pages.contains(&"saving"), "desktop-only saving page is hidden: {pages:?}");
-        assert!(pages.contains(&"appearance") && pages.contains(&"system"));
-        let appearance = page_ids(&mut core, "appearance");
-        assert!(!appearance.contains(&"setting:titleBarVisibility".to_owned()), "window chrome is desktop only");
-        assert!(appearance.contains(&"setting:themePreset".to_owned()));
-        let system = page_ids(&mut core, "system");
-        assert!(!system.contains(&"settings:export".to_owned()) && !system.contains(&"settings:import".to_owned()));
-        assert!(system.contains(&"settings:restore-defaults".to_owned()));
+        assert!(options.iter().map(|o| o.value.as_str()).eq(["general", "look", "canvas", "images", "account"]));
+        for id in ["settings:row:libraryFolder", "setting:autoOpenLastScene", "setting:autosave",
+            "setting:recentBoards", "settings:page:updates", "settings:page:windows"]
+        {
+            assert!(tree.find(id).is_none(), "{id}");
+        }
+        assert!(handle(&mut core, "settings:page:windows", Value::Click).is_empty());
+
+        open_page(&mut core, "general", "storage");
+        let tree = build(&core).unwrap();
+        assert!(tree.find("setting:undoHistorySize").is_some());
+        assert!(tree.find("setting:tempFolder").is_none());
+        assert!(tree.find("setting:unsavedSceneBehavior").is_none());
+
+        let look = page_ids(&mut core, "look");
+        for id in ["setting:appOpacity", "setting:hideBars", "setting:windowStyle"] {
+            assert!(!look.iter().any(|node| node == id), "{id}");
+        }
+        open_page(&mut core, "images", "display");
+        let tree = build(&core).unwrap();
+        assert!(tree.find("setting:useScreenColorProfile").is_none());
+        assert!(tree.find("setting:slideshowOrder").is_some());
+
+        open_page(&mut core, "account", "backup");
+        let tree = build(&core).unwrap();
+        assert!(tree.find("settings:export").is_none());
+        assert!(tree.find("settings:import").is_none());
+        assert!(tree.find("settings:restore-defaults").is_some());
+
+        let state = core.ui_state(false, false);
+        core.dispatch(crate::Event::UiKey {
+            panel: Panel::Settings, id: "settings".into(), chord: crate::keys::parse("escape").unwrap(), text: String::new(),
+        }, &state);
+        assert!(build(&core).unwrap().find("settings:content:account").is_some());
     }
 
     #[test]
@@ -1729,29 +1935,42 @@ mod tests {
     }
 
     #[test]
-    fn language_template_lists_every_catalog_key() {
-        let template: std::collections::BTreeMap<String, String> = serde_json::from_str(&language_template()).unwrap();
-        assert!(template.len() > 100);
-        assert!(template.iter().all(|(k, v)| k == v));
+    fn colours_has_one_compact_row_per_role() {
+        let (mut core, _, _) = setup();
+        core.dialog = Some(Panel::Settings);
+        open_page(&mut core, "look", "colours");
+        let tree = core.panel(Panel::Settings).unwrap();
+        assert!(tree.find("settings:desc:appearance").is_none());
+        let colours = tree.find("group:Colours").unwrap();
+        assert_eq!(colours.children.len(), theme::ROLES.len() + 1);
+        for role in theme::ROLES {
+            let row = colours.children.iter().find(|row| row.id == format!("settings:role:{role}")).unwrap();
+            assert!(matches!(row.widget, Widget::Colors { compact: true, hex_input: true, .. }));
+            assert!(row.children.is_empty());
+        }
     }
 
     #[test]
     fn preset_choice_and_role_colours_apply_through_the_dialog() {
         let (mut core, _, _) = setup();
         core.dialog = Some(Panel::Settings);
+        open_page(&mut core, "look", "colours");
         let effects = handle(&mut core, "setting:themePreset", Value::Text("glass".into()));
         assert!(effects.contains(&Effect::View));
         assert_eq!(core.settings.get("appOpacity"), Some(&settings::Value::Int(80)), "Glass applies its opacity");
-        handle(&mut core, "settings:role:primary", Value::Text("#102030".into()));
+        handle(&mut core, "settings:role:primary:hex", Value::Text("#102030".into()));
         assert_eq!(core.settings.get("accentColor"), Some(&settings::Value::Text("#102030".into())));
         let tree = build(&core).unwrap();
         let Widget::Colors { value, .. } = &tree.find("settings:role:primary").unwrap().widget else { panic!() };
         assert_eq!(value, "#102030");
         assert!(matches!(&tree.find("settings:roles:reset").unwrap().widget, Widget::ActionButton { disabled: false, .. }));
-        handle(&mut core, "settings:role:text", Value::Text("zz".into()));
-        assert!(core.setting_errors.contains_key("role:text"));
+        handle(&mut core, "settings:role:text:hex", Value::Text("zz".into()));
+        let tree = build(&core).unwrap();
+        assert!(matches!(&tree.find("settings:role:text").unwrap().widget, Widget::Colors { error, .. } if !error.is_empty()));
         handle(&mut core, "settings:roles:reset", Value::Click);
         assert_eq!(core.settings.get("accentColor"), Some(&settings::Value::Text("#8fb8ff".into())));
+        assert!(matches!(&build(&core).unwrap().find("settings:roles:reset").unwrap().widget,
+            Widget::ActionButton { disabled: true, .. }));
     }
 
     #[test]
@@ -1761,7 +1980,7 @@ mod tests {
         core.dialog = Some(Panel::Settings);
         let effects = handle(&mut core, "setting:cpuAllocationPct", Value::Text("40".into()));
         assert!(effects.iter().any(|e| matches!(e, Effect::ConfigurePerf { cpu_pct: 40, .. })), "{effects:?}");
-        let effects = handle(&mut core, "setting:associatePurFiles", Value::Bool(true));
+        let effects = handle(&mut core, "setting:purFiles", Value::Bool(true));
         assert!(effects.contains(&Effect::SyncPurAssoc { file_assoc: true, thumbnails: true }), "{effects:?}");
     }
 
@@ -1798,5 +2017,36 @@ mod tests {
         assert!(!import_file(&mut core, br#"{"explorerPurThumbnails": true}"#.to_vec())
             .iter()
             .any(|e| matches!(e, Effect::SyncPurAssoc { .. })));
+    }
+
+    #[test]
+    fn settings_shows_the_recovery_code_only_while_the_key_is_here() {
+        let (mut core, _, _) = setup();
+        core.dialog = Some(Panel::Settings);
+        core.settings.ui_section = Some("system".into());
+        core.auth.user = Some(crate::auth::User { email: "me@example.com".into(), ..Default::default() });
+        assert!(build(&core).unwrap().find("settings:recovery:show").is_none(), "no key, nothing to show");
+
+        core.auth.account_key = Some(crate::auth::AccountKey { key: [4; 32], key_gen: 1 });
+        assert!(build(&core).unwrap().find("settings:recovery:show").is_some());
+        handle(&mut core, "settings:recovery:show", Value::Click);
+        assert_eq!(core.panel(Panel::Devices).unwrap().id, "devices:recovery");
+    }
+
+    #[test]
+    fn default_storage_setting_visible_on_native_and_hidden_on_web() {
+        let (mut core, _, _) = setup();
+        core.caps = crate::Capabilities::all();
+        core.dialog = Some(Panel::Settings);
+        let native_ids = page_ids(&mut core, "images");
+        let key = crate::linked_images::SETTING_KEY;
+        assert!(native_ids.contains(&format!("setting:{key}")));
+        assert!(native_ids.contains(&format!("settings:desc:{key}")));
+
+        core.caps = crate::Capabilities::web_editor();
+        let web_ids = page_ids(&mut core, "images");
+        assert!(!web_ids.contains(&format!("setting:{key}")));
+        assert!(handle(&mut core, &format!("setting:{key}"), Value::Text("link".into())).is_empty());
+        assert_eq!(crate::linked_images::default_storage(&core), crate::linked_images::Storage::Embed);
     }
 }

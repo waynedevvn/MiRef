@@ -50,7 +50,7 @@
                   "id": "share:waiting",
                   "widget": {
                     "type": "text",
-                    "text": "Waiting for the board owner to let you in",
+                    "text": "Waiting for Mai Tran to let you in",
                     "tone": "normal"
                   },
                   "children": []
@@ -59,41 +59,12 @@
                   "id": "share:waiting-detail",
                   "widget": {
                     "type": "text",
-                    "text": "The board opens here as soon as Mai Tran approves your request.",
+                    "text": "The board opens here by itself.",
                     "tone": "muted"
                   },
                   "children": []
                 }
               ]
-            }
-          ]
-        },
-        {
-          "id": "share:wait-status",
-          "widget": {
-            "type": "row",
-            "gap": 10.0
-          },
-          "children": [
-            {
-              "id": "share:wait-status:left",
-              "widget": {
-                "type": "badge",
-                "label": "Connected to owner on local network",
-                "tone": "live",
-                "icon": null,
-                "dot": true
-              },
-              "children": []
-            },
-            {
-              "id": "share:wait-status:right",
-              "widget": {
-                "type": "text",
-                "text": "Request sent",
-                "tone": "muted"
-              },
-              "children": []
             }
           ]
         }
@@ -143,28 +114,8 @@
               "children": []
             }
           ]
-        },
-        {
-          "id": "share:account:tag",
-          "widget": {
-            "type": "badge",
-            "label": "Signed in with Google",
-            "tone": "neutral",
-            "icon": null,
-            "dot": false
-          },
-          "children": []
         }
       ]
-    },
-    {
-      "id": "share:wait-hint",
-      "widget": {
-        "type": "text",
-        "text": "Only Mai Tran (mai@example.com) can invite people or change access for this board. You can keep working on another board while waiting.",
-        "tone": "muted"
-      },
-      "children": []
     },
     {
       "id": "share:foot-divider",
@@ -187,7 +138,7 @@
             "label": "Cancel request",
             "icon": null,
             "shortcut": null,
-            "kind": "dangerQuiet",
+            "kind": "ghost",
             "disabled": false
           },
           "children": []
@@ -196,7 +147,7 @@
           "id": "share:keep-waiting",
           "widget": {
             "type": "actionButton",
-            "label": "Keep waiting in background",
+            "label": "Wait in background",
             "icon": null,
             "shortcut": null,
             "kind": "gold",

@@ -7,6 +7,10 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# See ref-core: no exports of its own.
+embed = []
+
 [dependencies]
 anyhow = "1"
 loro = "1.18"

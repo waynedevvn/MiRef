@@ -1,10 +1,11 @@
 //! Generic renderer for trees produced by `ref-core`, styled strictly from `ref_core::theme`.
 use super::*;
 use gpui_kit::base::Selectable;
+use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::popover::Popover;
 use ref_core::theme::{self, Shadow, TextStyle};
 use ref_core::ui::{
-    AvatarItem, BadgeTone, BrandKind, ButtonKind, Choice, Node, Panel, SwatchStyle, TabStyle,
+    AvatarItem, BadgeTone, BoardMark, BrandKind, ButtonKind, Choice, Node, Panel, SwatchStyle, TabStyle,
     TextStyle as UiTextStyle, ToastTone, Tone, Value, Widget,
 };
 use std::rc::Rc;
@@ -81,6 +82,49 @@ pub(crate) fn focus_ring_shadow() -> Vec<BoxShadow> {
 
 static KIT_THEME_APPLIED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// Left edge (window px) of each main-menu title (`menu:top:*`), recorded while it paints.
+    static MENUBAR_TITLE_X: std::cell::RefCell<std::collections::HashMap<String, f32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// Last painted window rect `[x, y, w, h]` of context-menu surfaces and submenu trigger rows.
+    static CTX_RECTS: std::cell::RefCell<std::collections::HashMap<String, [f32; 4]>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Where the main-menu title `menu:top:{category}` was last painted, if it has been.
+pub(crate) fn menubar_title_x(category: &str) -> Option<f32> {
+    MENUBAR_TITLE_X.with(|m| m.borrow().get(&format!("menu:top:{category}")).copied())
+}
+
+/// Last painted window rect `[x, y, w, h]` for a context-menu surface or trigger row.
+pub(crate) fn ctx_rect(id: &str) -> Option<[f32; 4]> {
+    CTX_RECTS.with(|m| m.borrow().get(id).copied())
+}
+
+/// Record a context-menu surface or trigger row rect, refreshing only when it moves by >0.5 px.
+pub(crate) fn record_ctx_rect(id: String, rect: [f32; 4], window: &mut Window) {
+    let changed = CTX_RECTS.with(|m| {
+        let mut map = m.borrow_mut();
+        match map.get(&id).copied() {
+            Some(prev)
+                if (prev[0] - rect[0]).abs() <= 0.5
+                    && (prev[1] - rect[1]).abs() <= 0.5
+                    && (prev[2] - rect[2]).abs() <= 0.5
+                    && (prev[3] - rect[3]).abs() <= 0.5 =>
+            {
+                false
+            }
+            _ => {
+                map.insert(id, rect);
+                true
+            }
+        }
+    });
+    if changed {
+        window.refresh();
+    }
+}
 
 /// Configure `gpui-kit`'s global theme once at startup so kit defaults match Studio tokens.
 pub fn configure_kit_theme(cx: &mut App) {
@@ -238,8 +282,12 @@ pub fn render(
     render_anchored(studio, node, panel, Anchor::TopLeft, window, cx)
 }
 
-const HOME_MAX_W: f32 = 1376.0;
-const SETTINGS_NAV_W: f32 = 184.0;
+/// Home fills the window (owner 16/12: no empty bands on the sides); this only stops cards from
+/// spreading over a very wide display.
+const HOME_MAX_W: f32 = 3200.0;
+const SETTINGS_NAV_W: f32 = 170.0;
+const SETTINGS_PANE_TOP: f32 = theme::SPACE_6;
+const SETTINGS_ROW_H: f32 = 44.0;
 const VERSIONS_ASIDE_W: f32 = 298.0;
 const PINNED_THUMB_H: f32 = 174.0;
 const SEARCH_HOME_W: f32 = 264.0;
@@ -253,36 +301,142 @@ struct DialogSpec {
     top_offset: f32,
 }
 
-fn dialog_spec(panel: Panel, node: &Node, top_offset: f32, window: &Window) -> DialogSpec {
-    let vp = window.viewport_size();
-    let max_w = (f32::from(vp.width) - theme::SPACE_32).max(320.0);
-    let max_h_vp = (f32::from(vp.height) - top_offset - theme::SPACE_32).max(240.0);
-    let (w, fixed_h, min_h, max_h) = match panel {
+fn is_online_off_choices(node: &Node) -> bool {
+    node.id == "devices:online-off"
+        && (node.find("devices:online-off:keep-choice").is_some()
+            || node.find("devices:online-off:delete-choice").is_some())
+}
+
+fn dialog_size(panel: Panel, node: &Node) -> (f32, Option<f32>, Option<f32>, f32) {
+    match panel {
         Panel::About => (486.0, None, None, 760.0),
         Panel::Settings if node.id == "settings:library-confirm" => (480.0, None, None, 400.0),
-        Panel::Settings => (808.0, Some(760.0), None, 760.0),
-        Panel::Shortcuts => (940.0, None, Some(theme::SHORTCUTS_MIN_H), 824.0),
-        Panel::Versions => (940.0, Some(640.0), None, 640.0),
-        Panel::Share => {
-            let w = if node.find("share:wait-card").is_some() {
-                theme::SHARE_WAIT_DIALOG_W
-            } else if node.find("share:signin-card").is_some() {
-                theme::SHARE_SIGNED_OUT_DIALOG_W
-            } else {
-                628.0
-            };
-            (w, None, None, 760.0)
+        Panel::Overlay | Panel::Settings if matches!(node.id.as_str(), "transparent-to-mouse" | "settings:restore-confirm") => {
+            (theme::DIALOG_CONFIRM_W, None, None, 400.0)
         }
+        Panel::Settings => (760.0, Some(560.0), None, 560.0),
+        Panel::Shortcuts | Panel::Versions => (940.0, Some(640.0), None, 640.0),
+        Panel::Share if has_join_card(node) => (JOIN_CARD_W, None, None, 400.0),
+        Panel::Share => (560.0, Some(660.0), None, 660.0),
+        Panel::ExportImages | Panel::ExportScene => (theme::DIALOG_W, Some(420.0), None, 420.0),
+        Panel::ManageImages => (theme::DIALOG_W, Some(620.0), None, 620.0),
         Panel::Lan => (620.0, None, None, 840.0),
-        Panel::ImportMedia => {
-            let w = if node.find("import-media:url-input").is_some() { 492.0 } else { 446.0 };
-            (w, None, None, 680.0)
-        }
+        Panel::ImportMedia => (492.0, Some(600.0), None, 600.0),
         Panel::ImportProgress => (604.0, None, None, 720.0),
+        Panel::Devices if node.id == "devices:online-off" => {
+            if is_online_off_choices(node) {
+                (theme::DIALOG_W, Some(440.0), None, 440.0)
+            } else {
+                (theme::DIALOG_CONFIRM_W, None, None, 440.0)
+            }
+        }
+        Panel::Devices if node.id == "devices:add" => (460.0, Some(400.0), None, 400.0),
+        Panel::Devices => (520.0, None, None, 640.0),
         Panel::Library => (808.0, Some(theme::LIBRARY_DIALOG_FIXED_H), None, 720.0),
         // Command palette: 560 wide; head + field + 10 rows of 32 px, longer lists scroll.
         Panel::Palette => (560.0, None, None, 520.0),
         _ => (theme::DIALOG_W, None, None, theme::DIALOG_MAX_H),
+    }
+}
+
+/// Width of the card shown while a shared board opens or asks for a sign-in.
+const JOIN_CARD_W: f32 = 380.0;
+/// Its height without the account row: every state has the same lines.
+const JOIN_CARD_H: f32 = 244.0;
+const JOIN_ACCOUNT_H: f32 = 52.0;
+
+fn is_join_card(id: &str) -> bool {
+    matches!(id, "share:wait-card" | "share:signin-card")
+}
+
+fn has_join_card(node: &Node) -> bool {
+    node.children.iter().any(|child| is_join_card(&child.id))
+}
+
+/// Lines of fixed height, so nothing moves when the state changes; the password field makes the card taller below.
+fn render_join_card(
+    studio: &mut Studio,
+    node: &Node,
+    ctx: RenderCtx,
+    window: &mut Window,
+    cx: &mut Context<Studio>,
+) -> AnyElement {
+    let mut card = div().w_full().px(px(28.0)).pt(px(30.0)).pb(px(26.0)).flex().flex_col().items_center();
+    let has_field = node.find("share:password:input").is_some();
+    for child in &node.children {
+        let line = match (&child.widget, child.id.as_str()) {
+            (Widget::Text { text, .. }, "share:waiting" | "share:identity") => style_text(div(), theme::TYPE_SECTION_HEAD)
+                .mt(px(14.0)).h(px(24.0)).text_size(px(18.0)).line_height(px(24.0)).whitespace_nowrap()
+                .text_color(col(theme::INK_STRONG)).child(text.clone()).into_any_element(),
+            (Widget::Text { text, tone }, _) => style_text(div(), theme::TYPE_CONTROL_BODY)
+                .mt(px(6.0)).h(px(20.0)).line_height(px(20.0)).whitespace_nowrap()
+                .text_color(col(if *tone == Tone::Error { theme::DANGER } else { theme::MUTED })).child(text.clone()).into_any_element(),
+            (Widget::Field { .. }, _) => div().w_full().mt(px(14.0)).child(render_node(studio, child, ctx, window, cx)).into_any_element(),
+            (Widget::Row { .. }, _) => div().w_full().mt(px(if has_field { 10.0 } else { 18.0 }))
+                .child(render_node(studio, child, ctx, window, cx)).into_any_element(),
+            _ => render_node(studio, child, ctx, window, cx),
+        };
+        card = card.child(line);
+    }
+    card.into_any_element()
+}
+
+/// The small board of the join card: three tiles and a badge.
+fn render_board_mark(state: BoardMark) -> AnyElement {
+    let tile = |index: usize, x: f32, y: f32, w: f32, h: f32, color: u32| {
+        let base = div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).rounded(px(3.0));
+        match state {
+            BoardMark::Opening if !crate::platform::reduced_motion() => base.bg(col(color)).with_animation(
+                SharedString::from(format!("board-mark-{index}")),
+                Animation::new(std::time::Duration::from_millis(1600)).repeat(),
+                move |tile, delta| {
+                    let at = (delta - index as f32 * 0.125).rem_euclid(1.0);
+                    let lit = if at < 0.4 { at / 0.4 } else { 1.0 - (at - 0.4) / 0.6 };
+                    tile.opacity(0.25 + 0.75 * lit)
+                },
+            ).into_any_element(),
+            BoardMark::Opening => base.bg(col(color)).into_any_element(),
+            BoardMark::Ended => base.bg(col(theme::SUBTLE)).opacity(0.45).into_any_element(),
+            _ => base.bg(col(color)).opacity(0.55).into_any_element(),
+        }
+    };
+    let badge = match state {
+        BoardMark::Opening => None,
+        BoardMark::Locked => Some((theme::PEER_0, "lock.svg")),
+        BoardMark::Waiting => Some((theme::WARN, "clock.svg")),
+        BoardMark::Problem => Some((theme::WARN, "exclaim.svg")),
+        BoardMark::Ended => Some((theme::MUTED, "minus.svg")),
+    };
+    div()
+        .relative()
+        .flex_shrink_0()
+        .w(px(80.0))
+        .h(px(64.0))
+        .child(div().absolute().left(px(5.0)).top(px(3.0)).w(px(66.0)).h(px(50.0)).rounded(px(9.0))
+            .bg(col(theme::WELL_BG)).border_1().border_color(col(theme::LINE_STRONG)))
+        .child(tile(0, 13.0, 11.0, 22.0, 34.0, theme::PEER_2))
+        .child(tile(1, 39.0, 11.0, 24.0, 15.0, theme::PEER_1))
+        .child(tile(2, 39.0, 30.0, 24.0, 15.0, theme::PEER_4))
+        .when_some(badge, |mark, (color, icon)| mark.child(
+            div().absolute().left(px(54.5)).top(px(39.5)).size(px(25.0)).rounded_full().bg(col(theme::ISLAND_SOLID))
+                .flex().items_center().justify_center()
+                .child(div().size(px(20.0)).rounded_full().bg(col(color)).flex().items_center().justify_center()
+                    .child(svg().path(icon).size(px(12.0)).text_color(col(theme::AVATAR_INK)))),
+        ))
+        .into_any_element()
+}
+
+fn dialog_spec(panel: Panel, node: &Node, top_offset: f32, window: &Window) -> DialogSpec {
+    let vp = window.viewport_size();
+    clamp_dialog_size(panel, node, top_offset, f32::from(vp.width), f32::from(vp.height))
+}
+
+fn clamp_dialog_size(panel: Panel, node: &Node, top_offset: f32, viewport_w: f32, viewport_h: f32) -> DialogSpec {
+    let (w, fixed_h, min_h, max_h) = dialog_size(panel, node);
+    let (max_w, max_h_vp) = if fixed_h.is_some() {
+        ((viewport_w - 48.0).max(0.0), (viewport_h - 48.0_f32.max(top_offset)).max(0.0))
+    } else {
+        ((viewport_w - theme::SPACE_32).max(320.0), (viewport_h - top_offset - theme::SPACE_32).max(240.0))
     };
     DialogSpec {
         width: w.min(max_w),
@@ -459,7 +613,8 @@ pub fn render_page(
             .collect();
         let top_bar = top_node.map(|top| {
             let el = render_node(studio, top, ctx, window, cx);
-            let caption_w = studio.core.win_caption_clear_w();
+            // The caption buttons live in the tab strip when it is shown; only clear them without it.
+            let caption_w = if crate::shell::tab_strip::visible(studio) { 0.0 } else { studio.core.win_caption_clear_w() };
             let pr = if caption_w > 0.0 { theme::SPACE_16 + caption_w } else { theme::SPACE_32 };
             let bar = div()
                 .id("home-top")
@@ -488,7 +643,13 @@ pub fn render_page(
                 .child(el)
             }
         });
-        let strip_offset = crate::shell::tab_strip::offset(studio);
+        // Without the tab strip and the title bar the first line would sit under the window's own buttons: the title on
+        // macOS (left), the search field and New board on Windows (right). Both sets are as tall as the strip.
+        let window_buttons = studio.core.traffic_light_clear_w().max(studio.core.win_caption_clear_w());
+        let strip_offset = match crate::shell::tab_strip::offset(studio) {
+            0.0 if top_bar.is_none() && window_buttons > 0.0 => crate::shell::tab_strip::STRIP_H,
+            offset => offset,
+        };
         let body_els: Vec<AnyElement> = body_nodes
             .into_iter()
             .map(|c| render_node(studio, c, ctx, window, cx))
@@ -656,8 +817,10 @@ pub fn render_modal(
             bounds_state: Some(bounds_state),
         },
         None,
+        None,
         spec,
         panel,
+        window,
         cx,
     )
 }
@@ -698,7 +861,9 @@ fn render_node(
     match &node.widget {
         Widget::Stack { gap } => render_stack(studio, node, *gap, ctx, window, cx),
         Widget::Row { gap } => render_row(studio, node, *gap, ctx, window, cx),
-        Widget::Grid { min_width } => render_grid(studio, node, *min_width, ctx, window, cx),
+        Widget::Grid { min_width, max_rows } => {
+            render_grid(studio, node, *min_width, *max_rows, ctx, window, cx)
+        }
         Widget::Group { title } => render_group(studio, node, title, ctx, window, cx),
         Widget::Dialog { title } => render_dialog(studio, node, title, ctx, window, cx),
         Widget::Text { text, tone } if node.id == "shortcuts:subtitle" => {
@@ -782,7 +947,7 @@ fn render_node(
             render_stepper(&node.id, label, value, *can_decrease, *can_increase, options, ctx.panel, ctx.in_toolbar, cx)
         }
         Widget::Segmented { label, options, value, show_label } => {
-            render_segmented(&node.id, label, options, value, *show_label, ctx, cx)
+            render_segmented(&node.id, label, options, value, *show_label, ctx, window, cx)
         }
         Widget::Select { label, options, value }
             if ctx.in_toolbar && matches!(node.id.as_str(), "sel:font-size" | "sel:font-family") =>
@@ -792,7 +957,22 @@ fn render_node(
         Widget::Select { label, options, value } => {
             render_select(studio, &node.id, label, options, value, ctx, window, cx)
         }
-        Widget::Colors { label, swatches, value, clearable, hex_input, spectrum, error } => {
+        Widget::Colors { label, swatches, value, compact, clearable, hex_input, spectrum, error } => {
+            if *compact {
+                return div()
+                    .w_full()
+                    .min_h(px(if node.id.starts_with("settings:role:") { SETTINGS_ROW_H } else { theme::CTL_H }))
+                    .when(node.id.starts_with("settings:role:"), |row| {
+                        row.border_b_1().border_color(col(theme::LINE_SOFT))
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(theme::SPACE_8))
+                    .child(render_pref_copy(label, None))
+                    .child(render_color_well_popover(node, ctx, cx))
+                    .into_any_element();
+            }
             if ctx.panel == Panel::Settings && node.id == "setting:accentColor" && !ctx.in_row {
                 return render_accent_color_row(node, label, swatches, value, error, ctx, cx);
             }
@@ -838,7 +1018,8 @@ fn render_node(
                 cx,
             )
         }
-        Widget::Popover { trigger, open } => render_popover(studio, node, trigger, *open, ctx, cx),
+        Widget::Popover { trigger, open, width } => render_popover(studio, node, trigger, *open, *width, ctx, cx),
+        Widget::Spacer => div().flex_1().min_w_0().into_any_element(),
         Widget::Menu => {
             let child_ctx = RenderCtx { in_row: false, in_menu: true, in_vertical_dock: false, ..ctx };
             let mut children = render_children(studio, &node.children, child_ctx, window, cx);
@@ -933,6 +1114,7 @@ fn render_node(
         Widget::Slider { label, value, min, max, display, disabled } => {
             render_slider(studio, &node.id, label, *value, *min, *max, display, *disabled, ctx.panel, cx)
         }
+        Widget::BoardMark { state } => render_board_mark(*state),
         Widget::Kbd { keys, boxed } => {
             if matches!(
                 node.id.as_str(),
@@ -1175,7 +1357,7 @@ fn render_color_well_popover(
     ctx: RenderCtx,
     cx: &mut Context<Studio>,
 ) -> AnyElement {
-    let Widget::Colors { value, spectrum, .. } = &color_node.widget else {
+    let Widget::Colors { label, value, compact, spectrum, .. } = &color_node.widget else {
         return Empty.into_any_element();
     };
     let is_clear = value.trim().is_empty() || value.eq_ignore_ascii_case("transparent");
@@ -1204,6 +1386,28 @@ fn render_color_well_popover(
         },
     );
     let (mut pop_trigger, _) = build_popover_trigger(None, &synth_trigger, false, false, theme::ISLAND_HOVER);
+    if *compact {
+        pop_trigger.color_well = false;
+        pop_trigger.tooltip = Some(label.clone().into());
+        pop_trigger.child = div()
+            .flex()
+            .items_center()
+            .gap(px(theme::SPACE_6))
+            .child(
+                div()
+                    .size(px(theme::SPACE_18))
+                    .rounded(px(theme::R_CHIP))
+                    .bg(raw_col(frame::color(value)))
+                    .border_1()
+                    .border_color(col(theme::SWATCH_BORDER)),
+            )
+            .child(
+                style_text(div(), theme::TYPE_CAPTION)
+                    .text_color(col(theme::MUTED))
+                    .child(ref_core::color::display_hex(value)),
+            )
+            .into_any_element();
+    }
     if color_node.id == "properties:text:highlight" { pop_trigger.height = theme::HIGHLIGHT_CONTROL_H; }
     build_color_popover(color_node, pop_trigger, ctx, cx)
 }
@@ -1425,6 +1629,8 @@ fn render_settings_row(
     }
 }
 
+const SHARE_PERSON_ROW_H: f32 = 48.0;
+
 fn render_stack(
     studio: &mut Studio,
     node: &Node,
@@ -1434,90 +1640,103 @@ fn render_stack(
     cx: &mut Context<Studio>,
 ) -> AnyElement {
     let child_ctx = RenderCtx { in_row: false, in_menu: false, in_vertical_dock: false, ..ctx };
-    if node.id == "share:link-band"
-        && let Some((head_node, body_nodes)) = node.children.split_first()
-        && head_node.id == "share:link-head"
-    {
-        let head = render_node(studio, head_node, child_ctx, window, cx);
-        let body = render_children(studio, body_nodes, child_ctx, window, cx);
+    if matches!(node.id.as_str(), "library:shared:empty" | "library:trash:none") {
+        return div().w_full().py(px(theme::SPACE_40 * 3.)).flex().flex_col().items_center().gap(px(gap))
+            .children(render_children(studio, &node.children, child_ctx, window, cx))
+            .into_any_element();
+    }
+    if node.id == "devices:add:body" {
+        return div().w_full().flex().flex_col().items_center().gap(px(gap))
+            .children(render_children(studio, &node.children, child_ctx, window, cx))
+            .into_any_element();
+    }
+    if node.id == "share:people" {
+        let children = render_children(studio, &node.children, child_ctx, window, cx);
+        let last = children.len().saturating_sub(1);
         return div()
+            .id("share-people-scroll")
             .w_full()
+            .min_h_0()
+            .overflow_hidden()
+            .overflow_y_scroll()
+            .rounded(px(theme::R_MD))
+            .bg(col(theme::WELL_BG))
+            .border_1()
+            .border_color(col(theme::LINE))
             .flex()
             .flex_col()
-            .gap(px(theme::SPACE_7))
-            .child(head)
-            .child(
+            .children(children.into_iter().enumerate().map(|(index, row)| {
                 div()
-                    .w_full()
-                    .px(px(theme::SPACE_12))
-                    .py(px(theme::SPACE_10))
-                    .rounded(px(theme::R_MD))
-                    .bg(col(theme::WELL_BG))
-                    .border_1()
-                    .border_color(col(theme::LINE_SOFT))
-                    .flex()
-                    .flex_col()
-                    .children(body),
-            )
+                    .flex_shrink_0()
+                    .child(row)
+                    .when(index < last, |d| {
+                        d.child(div().h(px(theme::BORDER_W)).bg(col(theme::LINE_SOFT)))
+                    })
+            }))
             .into_any_element();
     }
-    if node.id == "share:wait-card" {
+    if node.id == "share:advanced:body" || node.id == "share:advanced:danger" {
+        let danger = node.id == "share:advanced:danger";
         let children = render_children(studio, &node.children, child_ctx, window, cx);
         return div()
             .w_full()
-            .p(px(theme::SPACE_18))
+            .p(px(theme::SPACE_12))
             .rounded(px(theme::R_MD))
             .bg(col(theme::WELL_BG))
             .border_1()
-            .border_color(col(theme::LINE))
+            .border_color(col(if danger { theme::DANGER_BORDER } else { theme::LINE }))
             .flex()
             .flex_col()
             .gap(px(gap))
             .children(children)
             .into_any_element();
     }
-    if node.id == "share:wait-copy" {
+    if node.id.ends_with(":expiry-pop") {
         let children = render_children(studio, &node.children, child_ctx, window, cx);
         return div()
-            .flex_1()
-            .min_w_0()
+            .w_full()
+            .p(px(theme::SPACE_12))
+            .rounded(px(theme::R_MD))
+            .bg(col(theme::LISTBOX_BG))
+            .border_1()
+            .border_color(col(theme::LINE_STRONG))
+            .shadow(shadows(&theme::SHADOW_POPOVER))
             .flex()
             .flex_col()
             .gap(px(gap))
             .children(children)
             .into_any_element();
     }
-    if node.id == "share:signin-card" {
+    if node.id == "share:confirm" {
         let children = render_children(studio, &node.children, child_ctx, window, cx);
         return div()
+            .id("share-confirm-card")
             .w_full()
-            .px(px(theme::SPACE_14))
-            .py(px(theme::SPACE_14))
-            .rounded(px(theme::R_MD))
-            .bg(col(theme::WELL_BG))
+            .max_w(px(460.0))
+            .p(px(theme::SPACE_20))
+            .rounded(px(theme::R_LG))
+            .bg(col(theme::ISLAND_SOLID))
             .border_1()
-            .border_color(col(theme::LINE))
+            .border_color(col(theme::LINE_STRONG))
+            .shadow(shadows_with_spec(&theme::SHADOW_DIALOG))
             .flex()
             .flex_col()
-            .items_start()
             .gap(px(gap))
             .children(children)
             .into_any_element();
     }
-    if node.id == "share:privacy" {
+    if node.id == "share:link-band" {
         let children = render_children(studio, &node.children, child_ctx, window, cx);
         return div()
             .w_full()
-            .px(px(theme::SPACE_12))
-            .py(px(theme::SPACE_4))
-            .rounded(px(theme::R_MD))
-            .bg(col(theme::WELL_BG))
-            .border_1()
-            .border_color(col(theme::LINE_SOFT))
             .flex()
             .flex_col()
+            .gap(px(gap))
             .children(children)
             .into_any_element();
+    }
+    if is_join_card(&node.id) {
+        return render_join_card(studio, node, child_ctx, window, cx);
     }
     if node.id == "about:hero" {
         // One left edge for the whole dialog: the wordmark leads, the version sits on the same line at the right.
@@ -2003,7 +2222,39 @@ fn render_stack(
             .into_any_element();
     }
     let children = render_children(studio, &node.children, child_ctx, window, cx);
+    if node.id.starts_with("settings:content:") {
+        return div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .children(node.children.iter().zip(children).map(|(child, row)| {
+                if child.id.starts_with("settings:page:") || child.id == "group:Colours" {
+                    return row;
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .min_h(px(SETTINGS_ROW_H))
+                    .py(px(theme::SPACE_6))
+                    .border_b_1()
+                    .border_color(col(theme::LINE_SOFT))
+                    .child(row)
+                    .into_any_element()
+            }))
+            .into_any_element();
+    }
     div()
+        .when(node.id == "share:people-section", |d| {
+            // The dialog scrolls as a fallback when its other sections leave less room.
+            if node.find("share:people").is_some_and(|list| list.children.len() >= 3) {
+                let heading_h = theme::TYPE_CAPTION.size * theme::TYPE_CAPTION.line_height;
+                d.min_h(px(heading_h + gap + 3.0 * (SHARE_PERSON_ROW_H + theme::BORDER_W) + 2.0 * theme::BORDER_W))
+            } else {
+                d.flex_shrink_0()
+            }
+        })
         .when(
             node.id == "versions:aside"
                 || node.id == "toasts:stack"
@@ -2019,6 +2270,11 @@ fn render_stack(
         .gap(px(gap))
         .children(children)
         .into_any_element()
+}
+
+/// Cards of boards, all drawn alike wherever they are listed.
+fn is_board_grid(id: &str) -> bool {
+    matches!(id, "library:all:grid" | "library:recent:grid") || (id.starts_with("library:shared:") && id.ends_with(":grid"))
 }
 
 fn is_space_between_row(id: &str, panel: Panel) -> bool {
@@ -2041,11 +2297,14 @@ fn is_space_between_row(id: &str, panel: Panel) -> bool {
             | "properties:metrics:pixels"
             | "properties:metrics:scale"
             | "properties:crop:head"
-            | "share:link-head"
-            | "lan:transfer:head"
-            | "lan:peers:head"
-            | "lan:join:head"
-            | "lan:advanced:head"
+            | "share:link-info"
+            | "share:link-row"
+            | "share:other-links"
+            | "share:status-row"
+            | "share:save-code"
+            | "share:invite-row"
+            | "library:trash:header"
+            | "devices:delete:who"
     ) {
         return true;
     }
@@ -2174,11 +2433,25 @@ fn render_row(
             .children(children)
             .into_any_element();
     }
-    if node.id == "library:header" && node.children.len() == 3 {
+    if (node.id.starts_with("library:shared:row:") || node.id.starts_with("library:trash:row:")) && node.children.len() >= 2 && !node.id.ends_with(":actions") {
+        return render_shared_row(studio, node, ctx, window, cx);
+    }
+    // Title (and the All / Shared switch beside it), count, actions.
+    if node.id == "library:header" && matches!(node.children.len(), 3 | 4) {
         let child_ctx = RenderCtx { in_row: true, in_menu: false, in_vertical_dock: false, ..ctx };
-        let title_el = render_node(studio, &node.children[0], child_ctx, window, cx);
-        let count_el = render_node(studio, &node.children[1], child_ctx, window, cx);
-        let actions_el = render_node(studio, &node.children[2], child_ctx, window, cx);
+        let (actions, lead) = node.children.split_last().expect("header children");
+        let tab_at = lead.iter().position(|c| c.id == "library:tab");
+        let lead: Vec<AnyElement> = lead
+            .iter()
+            .enumerate()
+            // The Shared list has its own section heads; a count of boards says nothing there.
+            .filter(|(_, c)| {
+                c.id != "library:count"
+                    || !tab_at.is_some_and(|i| matches!(&node.children[i].widget, Widget::Segmented { value, .. } if value == "shared"))
+            })
+            .map(|(_, c)| render_node(studio, c, child_ctx, window, cx))
+            .collect();
+        let actions_el = render_node(studio, actions, child_ctx, window, cx);
         return div()
             .w_full()
             .flex()
@@ -2186,14 +2459,7 @@ fn render_row(
             .items_center()
             .justify_between()
             .gap(px(theme::SPACE_20))
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(theme::SPACE_12))
-                    .child(title_el)
-                    .child(count_el),
-            )
+            .child(div().flex().items_center().gap(px(theme::SPACE_12)).children(lead))
             .child(actions_el)
             .into_any_element();
     }
@@ -2256,6 +2522,8 @@ fn render_row(
             .flex_wrap()
             .items_center()
             .justify_between()
+            // The Shared list has no templates: the account controls stay on the right.
+            .when(node.children.len() == 1 && node.children[0].id == "library:user", |d| d.justify_end())
             .gap(px(theme::SPACE_16))
             .children(children)
             .into_any_element();
@@ -2272,46 +2540,18 @@ fn render_row(
             .children(children)
             .into_any_element();
     }
-    if node.id == "share:wait-head" {
+    if node.id == "share:actions" {
         let children = render_children(studio, &node.children, RenderCtx { in_row: true, ..ctx }, window, cx);
-        return div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap(px(gap))
-            .children(children)
-            .into_any_element();
-    }
-    if node.id == "share:wait-status" {
-        let children = render_children(studio, &node.children, RenderCtx { in_row: true, ..ctx }, window, cx);
-        return div()
-            .w_full()
-            .min_w_0()
-            .mt(px(theme::SPACE_2))
-            .px(px(theme::SPACE_11))
-            .py(px(theme::SPACE_9))
-            .rounded(px(theme::R_SM))
-            .bg(col(theme::ISLAND_SOLID))
-            .border_1()
-            .border_color(col(theme::LINE_SOFT))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(gap))
-            .children(children)
-            .into_any_element();
+        return div().w_full().h(px(theme::SPACE_40)).flex().items_center().justify_center().gap(px(gap)).children(children).into_any_element();
     }
     if node.id == "share:account" {
         let children = render_children(studio, &node.children, RenderCtx { in_row: true, ..ctx }, window, cx);
         return div()
             .w_full()
             .min_w_0()
-            .px(px(theme::SPACE_14))
-            .py(px(theme::SPACE_11))
-            .rounded(px(theme::R_MD))
-            .bg(col(theme::WELL_BG))
-            .border_1()
+            .h(px(JOIN_ACCOUNT_H))
+            .px(px(theme::SPACE_20))
+            .border_t_1()
             .border_color(col(theme::LINE_SOFT))
             .flex()
             .items_center()
@@ -2361,9 +2601,8 @@ fn render_row(
                     || c.id.starts_with("layers:lock:")
                     || c.id.starts_with("layers:delete:")
                 {
-                    if c.id.starts_with("layers:lock:")
-                        || (c.id.starts_with("layers:vis:")
-                            && matches!(c.widget, Widget::IconButton { selected: true, .. }))
+                    if (c.id.starts_with("layers:lock:") || c.id.starts_with("layers:vis:"))
+                        && matches!(c.widget, Widget::IconButton { selected: true, .. })
                     {
                         active_badges.push(c.clone());
                     }
@@ -2686,24 +2925,46 @@ fn render_row(
     let is_wide_form = matches!(
         node.id.as_str(),
         "share:invite-form" | "share:link-row" | "share:status-row" | "lan:join-row" | "lan:link-row"
-    );
-    let is_share_status_row = node.id == "share:status-row";
-    let is_share_person_row = (node.id.starts_with("share:member:") || node.id.starts_with("share:request:"))
-        && !is_controls;
+    ) || node.id == "share:stop-error"
+        || ((node.id.starts_with("share:rlink:") || node.id.starts_with("share:link:"))
+            && (node.id.ends_with(":expiry-row") || node.id.ends_with(":password-row")));
+    let is_share_status_row = matches!(node.id.as_str(), "share:status-row" | "share:save-code" | "devices:delete:who");
+    let is_share_member_or_guest_row = (node.id.starts_with("share:member:")
+        || node.id.starts_with("share:guest:"))
+        && !is_controls
+        && !node.id.contains(":menu")
+        && !node.id.contains(":expiry-pop")
+        && !node.id.ends_with(":wrap");
+    let is_share_person_row = is_share_member_or_guest_row
+        || (node.id.starts_with("share:request:")
+            && !is_controls
+            && !node.id.contains(":menu")
+            && !node.id.contains(":expiry-pop")
+            && !node.id.ends_with(":wrap"));
     let tabs_enabled = studio.tabs_enabled();
     let row_el = div()
         .flex()
         .when(space_between || is_dl || is_wide_form, |d| d.w_full().min_w_0())
+        .when(
+            node.id == "share:stop-error"
+                || ((node.id.starts_with("share:rlink:") || node.id.starts_with("share:link:"))
+                    && (node.id.ends_with(":expiry-row") || node.id.ends_with(":password-row"))),
+            |d| d.justify_between(),
+        )
         .when(space_between, |d| d.justify_between())
         .when(is_share_status_row, |d| {
-            d.mt(px(theme::SPACE_9))
-                .pt(px(theme::SPACE_9))
-                .border_t_1()
+            d.px(px(theme::SPACE_12))
+                .py(px(theme::SPACE_8))
+                .rounded(px(theme::R_SM))
+                .bg(col(theme::WELL_BG))
+                .border_1()
                 .border_color(col(theme::LINE_SOFT))
         })
         .when(is_share_person_row, |d| {
-            d.p(px(theme::SPACE_6))
-                .rounded(px(theme::R_SM))
+            d.min_h(px(SHARE_PERSON_ROW_H))
+                .px(px(theme::SPACE_12))
+                .py(px(theme::SPACE_6))
+                .when(!is_share_member_or_guest_row, |d| d.border_b_1().border_color(col(theme::LINE_SOFT)))
                 .hover(|d| d.bg(col(theme::ROW_HOVER_BG)))
         })
         .when(is_save_form, |d| d.flex_1().min_w_0().max_w(px(440.0)))
@@ -2716,86 +2977,6 @@ fn render_row(
         .when(is_icon_copy_row, |d| d.items_start().py(px(theme::SPACE_10)))
         .gap(px(if is_legend { theme::SPACE_14 } else { gap }))
         .children(children);
-
-    if tabs_enabled && node.id == "lan:join-row" {
-        let link_text = node
-            .children
-            .iter()
-            .find_map(|c| match &c.widget {
-                Widget::Field { value, .. } if c.id == "lan:join-link" => Some(value.trim().to_owned()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let disabled = link_text.is_empty();
-        let tab_btn = |id: &'static str, label: String, disposition: ref_core::OpenDisposition| {
-            let link = link_text.clone();
-            let el = style_text(div(), theme::TYPE_CAPTION_MEDIUM)
-                .id(id)
-                .h(px(theme::CTL_SM))
-                .px(px(theme::SPACE_9))
-                .rounded(px(theme::R_SM))
-                .border_1()
-                .border_color(col(theme::LINE))
-                .bg(col(theme::ISLAND_RAISED))
-                .text_color(col(theme::INK))
-                .flex()
-                .items_center()
-                .whitespace_nowrap()
-                .child(label);
-            if disabled {
-                el.opacity(theme::OPACITY_DISABLED).cursor_default()
-            } else {
-                el.cursor_pointer()
-                    .hover(|d| d.bg(col(theme::ISLAND_HOVER)).border_color(col(theme::LINE_STRONG)))
-                    .active(|d| d.opacity(theme::OPACITY_PRESSED))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let tab = this.tab;
-                        // Clear the pasted secret link and close the LAN dialog before routing the open.
-                        this.dispatch_event(
-                            Event::Ui(Panel::Lan, "lan:join-link".into(), Value::Text(String::new())),
-                            window,
-                            cx,
-                        );
-                        this.dispatch_event(
-                            Event::Ui(Panel::Lan, "lan:done".into(), Value::Click),
-                            window,
-                            cx,
-                        );
-                        let intent = ref_core::OpenIntent {
-                            source: ref_core::OpenSource::Link(link.clone()),
-                            disposition,
-                        };
-                        cx.defer(move |cx| open_routing::route_open_intents(tab, vec![intent], cx));
-                    }))
-            }
-        };
-        return div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(theme::SPACE_6))
-            .child(row_el)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(theme::SPACE_6))
-                    .child(tab_btn(
-                        "lan:join-current",
-                        ref_core::i18n::tr("Open in current tab").into_owned(),
-                        ref_core::OpenDisposition::CurrentTab,
-                    ))
-                    .child(tab_btn(
-                        "lan:join-new-tab",
-                        ref_core::i18n::tr("Open in new tab").into_owned(),
-                        ref_core::OpenDisposition::NewTab,
-                    )),
-            )
-            .into_any_element();
-    }
 
     if tabs_enabled
         && node.id == "library:actions"
@@ -2881,10 +3062,16 @@ fn render_row(
     row_el.into_any_element()
 }
 
+fn library_board_grid_columns(width: f32) -> u16 {
+    let gap = theme::SPACE_16;
+    (((width + gap) / (240.0 + gap)).floor() as u16).clamp(1, 10)
+}
+
 fn render_grid(
     studio: &mut Studio,
     node: &Node,
     min_width: f32,
+    max_rows: Option<u16>,
     ctx: RenderCtx,
     window: &mut Window,
     cx: &mut Context<Studio>,
@@ -2892,17 +3079,15 @@ fn render_grid(
     let (gap, cols) = match node.id.as_str() {
         "library:pinned:grid" => {
             let g = theme::SPACE_18;
-            let c = (((ctx.container_width + g) / (280.0 + g)).floor() as u16).clamp(1, 3);
+            let c = (((ctx.container_width + g) / (280.0 + g)).floor() as u16).clamp(1, 8);
             (g, c)
         }
-        "library:all:grid" | "library:recent:grid" => {
-            let g = theme::SPACE_16;
-            let c = (((ctx.container_width + g) / (240.0 + g)).floor() as u16).clamp(1, 4);
-            (g, c)
+        id if is_board_grid(id) => {
+            (theme::SPACE_16, library_board_grid_columns(ctx.container_width))
         }
         "library:templates:grid" => {
             let g = theme::SPACE_14;
-            let c = (((ctx.container_width + g) / (196.0 + g)).floor() as u16).clamp(1, 4);
+            let c = (((ctx.container_width + g) / (196.0 + g)).floor() as u16).clamp(1, 12);
             (g, c)
         }
         "dock:shapes:grid" | "dock:select:grid" | "dock:draw:grid" | "dock:sticker:grid" => (theme::SPACE_4, 2),
@@ -2924,9 +3109,14 @@ fn render_grid(
             (g, c)
         }
     };
-    let flat_thumbs = matches!(node.id.as_str(), "library:all:grid" | "library:recent:grid");
+    let flat_thumbs = is_board_grid(&node.id);
     let child_ctx = RenderCtx { in_row: false, in_menu: false, in_vertical_dock: false, flat_thumbs, ..ctx };
-    let children = render_children(studio, &node.children, child_ctx, window, cx);
+    let mut children = node.children.as_slice();
+    if let Some(rows) = max_rows {
+        let limit = usize::from(rows) * usize::from(cols);
+        children = &children[..children.len().min(limit)];
+    }
+    let children = render_children(studio, children, child_ctx, window, cx);
     div()
         .w_full()
         .grid()
@@ -2945,7 +3135,24 @@ fn render_group(
     cx: &mut Context<Studio>,
 ) -> AnyElement {
     let child_ctx = RenderCtx { in_row: false, in_menu: false, in_vertical_dock: false, ..ctx };
+    if node.id.starts_with("devices:online-off:") && node.id.ends_with("-choice") {
+        let danger = node.id == "devices:online-off:delete-choice";
+        let (border, bg) = if danger {
+            (theme::DANGER_BORDER, theme::DANGER_BG)
+        } else {
+            (theme::LINE, theme::WELL_BG)
+        };
+        return div().w_full().p(px(theme::SPACE_14)).rounded(px(theme::R_MD))
+            .border_1().border_color(col(border)).bg(col(bg))
+            .flex().flex_col().gap(px(theme::SPACE_12))
+            .children(render_children(studio, &node.children, child_ctx, window, cx))
+            .into_any_element();
+    }
     if ctx.panel == Panel::Settings {
+        if node.id == "group:Colours" {
+            let rows = render_children(studio, &node.children, child_ctx, window, cx);
+            return div().w_full().flex().flex_col().children(rows).into_any_element();
+        }
         let mut slice = node.children.as_slice();
         let subtitle = if let Some((first, tail)) = slice.split_first()
             && first.id.starts_with("settings:desc:")
@@ -3020,12 +3227,13 @@ fn render_group(
             .into_any_element();
     }
     if ctx.panel == Panel::Library
-        && matches!(node.id.as_str(), "library:pinned" | "library:recent" | "library:all" | "library:templates")
+        && (matches!(node.id.as_str(), "library:pinned" | "library:recent" | "library:all" | "library:templates")
+            || node.id.starts_with("library:shared:"))
     {
         let mut slice = node.children.as_slice();
         let header_right: Option<AnyElement> = if let Some((first, tail)) = slice.split_first() {
             match first.id.as_str() {
-                "library:drop-hint" | "library:all:note" => match &first.widget {
+                "library:drop-hint" => match &first.widget {
                     Widget::Text { text, .. } => {
                         slice = tail;
                         Some(
@@ -3036,56 +3244,6 @@ fn render_group(
                                 .flex_shrink_0()
                                 .text_color(col(theme::SUBTLE))
                                 .child(text.clone())
-                                .into_any_element(),
-                        )
-                    }
-                    Widget::Row { gap } => {
-                        slice = tail;
-                        let count_text = first.children.first().and_then(|c| match &c.widget {
-                            Widget::Text { text, .. } => Some(text.clone()),
-                            _ => None,
-                        });
-                        let toggle_label = first.children.get(1).and_then(|c| match &c.widget {
-                            Widget::ActionButton { label, .. } => Some((c.id.clone(), label.clone())),
-                            _ => None,
-                        });
-                        let panel = ctx.panel;
-                        Some(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(*gap))
-                                .flex_shrink_0()
-                                .when_some(count_text, |d, text| {
-                                    d.child(
-                                        style_tnum(div(), theme::TYPE_CAPTION)
-                                            .min_w(px(theme::SHOWING_COUNT_W))
-                                            .text_right()
-                                            .whitespace_nowrap()
-                                            .text_color(col(theme::SUBTLE))
-                                            .child(text),
-                                    )
-                                })
-                                .when_some(toggle_label, |d, (toggle_id, label)| {
-                                    let event_id = toggle_id.clone();
-                                    d.child(
-                                        style_text(div(), theme::TYPE_CAPTION_MEDIUM)
-                                            .id(SharedString::from(format!("ui-lib-{toggle_id}")))
-                                            .px(px(theme::SPACE_6))
-                                            .py(px(theme::SPACE_2))
-                                            .rounded(px(theme::R_XS))
-                                            .whitespace_nowrap()
-                                            .text_color(col(theme::MUTED))
-                                            .cursor_pointer()
-                                            .hover(|h| h.bg(col(theme::ISLAND_RAISED)).text_color(col(theme::INK_STRONG)))
-                                            .active(|h| h.opacity(theme::OPACITY_PRESSED))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.dispatch_event(Event::Ui(panel, event_id.clone(), Value::Click), window, cx);
-                                            }))
-                                            .child(label),
-                                    )
-                                })
                                 .into_any_element(),
                         )
                     }
@@ -3120,10 +3278,16 @@ fn render_group(
                     }
                 }
                 "library:all:toggle" => {
-                    if let Widget::ActionButton { label, .. } = &first.widget {
-                        slice = tail;
+                    slice = tail;
+                    let columns = usize::from(library_board_grid_columns(ctx.container_width));
+                    if let Widget::ActionButton { label, .. } = &first.widget
+                        && tail.first().is_some_and(|grid| grid.children.len() > columns)
+                    {
                         let panel = ctx.panel;
                         let event_id = first.id.clone();
+                        let collapsed = tail.first().is_some_and(|grid| {
+                            matches!(grid.widget, Widget::Grid { max_rows: Some(1), .. })
+                        });
                         Some(
                             style_tnum(div(), theme::TYPE_CAPTION)
                                 .id("ui-lib-all-toggle")
@@ -3134,9 +3298,9 @@ fn render_group(
                                 .rounded(px(theme::R_XS))
                                 .text_color(col(theme::SUBTLE))
                                 .cursor_pointer()
-                                .tooltip(|_, cx| {
+                                .when(collapsed, |d| d.tooltip(|_, cx| {
                                     build_tooltip(ref_core::i18n::tr(ref_core::panels::library::SHOW_ALL_TOOLTIP), None, cx)
-                                })
+                                }))
                                 .hover(|h| h.text_color(col(theme::INK_STRONG)))
                                 .active(|h| h.opacity(theme::OPACITY_PRESSED))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3275,13 +3439,16 @@ fn render_group(
             .into_any_element();
     }
     let children = render_children(studio, &node.children, child_ctx, window, cx);
+    // Line-popover sections: tight rows, and the title starts at the rows' content edge (their padding).
+    let line_section = node.id.starts_with("sel:line:");
     div()
         .when(ctx.in_page, |d| d.w_full())
         .flex()
         .flex_col()
-        .gap(px(theme::SPACE_10))
+        .gap(px(if line_section { theme::SPACE_2 } else { theme::SPACE_10 }))
         .child(
             style_text(div(), theme::TYPE_CAPTION_STRONG)
+                .when(line_section, |d| d.px(px(theme::SPACE_8)).pt(px(theme::SPACE_4)))
                 .text_color(col(theme::MUTED))
                 .child(title.to_owned()),
         )
@@ -3345,12 +3512,10 @@ fn render_island(
     cx: &mut Context<Studio>,
 ) -> AnyElement {
     let child_ctx = RenderCtx { in_row: true, in_menu: false, in_vertical_dock: false, ..ctx };
-    if matches!(node.id.as_str(), "toasts:access-request" | "toasts:access-wait")
-        && let Some((first, rest)) = node.children.split_first()
-        && first.id.ends_with(":label")
-        && let Widget::Text { text, .. } = &first.widget
-    {
-        let body_els: Vec<AnyElement> = rest
+    let device_request = node.id.starts_with("devices:request:");
+    if device_request || matches!(node.id.as_str(), "toasts:access-request" | "toasts:access-wait" | "toasts:invite-ask" | "toasts:board-gone" | "toasts:board-offer") {
+        let body_els: Vec<AnyElement> = node
+            .children
             .iter()
             .map(|c| {
                 let el = render_node(studio, c, child_ctx, window, cx);
@@ -3362,35 +3527,50 @@ fn render_island(
             })
             .collect();
         return div()
+            .id(SharedString::from(format!("ui-island-{}", node.id)))
+            .when(device_request, |d| d.w(px(380.0)))
+            .when(!device_request, |d| d.min_w(px(500.0)).max_w(px(620.0)))
+            .pl(px(theme::SPACE_14))
+            .pr(px(theme::SPACE_11))
+            .py(px(theme::SPACE_9))
+            .rounded(px(theme::R_MD))
+            .bg(col(theme::ISLAND_SOLID))
+            .border_1()
+            .border_color(col(theme::LINE_STRONG))
+            .shadow(shadows_with_spec(&theme::SHADOW_POPOVER))
             .flex()
-            .flex_col()
             .items_center()
-            .gap(px(theme::SPACE_5))
-            .child(
-                style_text(div(), theme::TYPE_CHIP)
-                    .text_color(col(theme::SUBTLE))
-                    .child(text.clone()),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("ui-island-{}", node.id)))
-                    .min_w(px(500.0))
-                    .max_w(px(620.0))
-                    .pl(px(theme::SPACE_14))
-                    .pr(px(theme::SPACE_11))
-                    .py(px(theme::SPACE_9))
-                    .rounded(px(theme::R_MD))
-                    .bg(col(theme::ISLAND_SOLID))
-                    .border_1()
-                    .border_color(col(theme::LINE_STRONG))
-                    .shadow(shadows_with_spec(&theme::SHADOW_POPOVER))
-                    .flex()
-                    .items_center()
-                    .gap(px(gap))
-                    .block_mouse_except_scroll()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .children(body_els),
-            )
+            .gap(px(gap))
+            .block_mouse_except_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(body_els)
+            .into_any_element();
+    }
+    if node.id == "toasts:loading" {
+        // A fixed width, numbers in columns of their own, so nothing moves while they run.
+        let part = |i: usize| match node.children.get(i).map(|c| &c.widget) {
+            Some(Widget::Text { text, .. } | Widget::TextStyled { text, .. }) => text.clone(),
+            _ => String::new(),
+        };
+        let number = |text: String| style_tnum(div(), theme::TYPE_CONTROL).font_features(tabular_nums()).flex_shrink_0()
+            .flex().justify_end().whitespace_nowrap().text_color(col(theme::INK)).child(text);
+        return div()
+            .id("ui-island-toasts-loading")
+            .w(px(264.0))
+            .h(px(34.0))
+            .px(px(theme::SPACE_14))
+            .rounded(px(theme::R_MD))
+            .bg(col(theme::ISLAND_SOLID_FLOAT))
+            .border_1()
+            .border_color(col(theme::LINE_STRONG))
+            .shadow(shadows_with_spec(&theme::SHADOW_POPOVER))
+            .flex()
+            .items_center()
+            .gap(px(gap))
+            .child(style_text(div(), theme::TYPE_CONTROL).flex_1().min_w_0().overflow_hidden().text_ellipsis()
+                .whitespace_nowrap().text_color(col(theme::MUTED)).child(part(0)))
+            .child(number(part(1)))
+            .child(number(part(2)).w(px(36.0)))
             .into_any_element();
     }
     if node.id == "toasts:busy" {
@@ -3536,8 +3716,9 @@ fn render_island(
     let flat_strip = node.id == "topbar:right" && crate::shell::tab_strip::visible(studio);
     let is_slide_hud = node.id == "slideshow:hud";
     let is_player = node.id == "player";
+    let viewport_w = f32::from(window.viewport_size().width);
     let player_min_w = if is_player && node.find("player:volume").is_some() {
-        Some(688.0_f32.min((f32::from(window.viewport_size().width) - theme::SPACE_32).max(320.0)))
+        Some(688.0_f32.min((viewport_w - theme::SPACE_32).max(320.0)).min(viewport_w))
     } else {
         None
     };
@@ -3545,7 +3726,30 @@ fn render_island(
         .id(SharedString::from(format!("ui-island-{}", node.id)))
         .when(ctx.panel == Panel::Pages, |d| d.max_w(px(theme::PAGES_BAR_MAX_W)).overflow_hidden())
         .when(is_slide_hud, |d| d.px(px(theme::SPACE_10)).py(px(theme::SPACE_5)))
-        .when(is_player, |d| d.px(px(theme::SPACE_8)).py(px(theme::SPACE_5)))
+        .when(is_player, |d| {
+            d.max_w(px(viewport_w)).overflow_x_scroll().px(px(theme::SPACE_8)).py(px(theme::SPACE_5))
+        })
+        .when(is_player, |d| {
+            d.track_focus(&studio.player_focus)
+                .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                    if e.button == MouseButton::Left {
+                        this.player_focus.focus(window, cx);
+                    }
+                }))
+                .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                    let mods = e.keystroke.modifiers;
+                    if mods.shift || mods.control || mods.alt || mods.platform {
+                        return;
+                    }
+                    let id = match e.keystroke.key.as_str() {
+                        "left" => "player:prev-frame",
+                        "right" => "player:next-frame",
+                        _ => return,
+                    };
+                    cx.stop_propagation();
+                    this.dispatch_event(Event::Ui(Panel::Player, id.into(), Value::Click), window, cx);
+                }))
+        })
         .when(!is_slide_hud && !is_player && !flat_strip, |d| d.p(px(theme::SPACE_4)))
         .when_some(player_min_w, |d, mw| d.min_w(px(mw)))
         .when(!flat_strip, |d| d.rounded(px(theme::R_MD)).bg(col(bg)).border_1().border_color(col(border)).shadow(sh))
@@ -3639,8 +3843,15 @@ fn render_dialog(
     let mut slice = node.children.as_slice();
     let mut subtitle: Option<AnyElement> = None;
     let mut header_right: Option<AnyElement> = None;
+    let mut settings_sub_page = false;
     if let Some((first, tail)) = slice.split_first() {
-        if first.id == "shortcuts:header" {
+        if first.id == "settings:back" {
+            settings_sub_page = true;
+            header_right = Some(render_node(
+                studio, first, RenderCtx { in_row: true, ..child_ctx }, window, cx,
+            ));
+            slice = tail;
+        } else if first.id == "shortcuts:header" {
             if let Some(sub) = first.children.first()
                 && let Widget::Text { text, .. } = &sub.widget
             {
@@ -3688,6 +3899,9 @@ fn render_dialog(
         }
     }
 
+    let compact_confirm = ctx.panel == Panel::Devices
+        && node.id == "devices:online-off"
+        && spec.fixed_height.is_none();
     let mut footer: Option<AnyElement> = None;
     if let Some((last, init)) = slice.split_last()
         && (last.id.ends_with(":footer") || last.id.ends_with(":foot"))
@@ -3696,9 +3910,9 @@ fn render_dialog(
             .children
             .iter()
             .all(|c| matches!(c.widget, Widget::ActionButton { .. } | Widget::Button { .. }));
-        let split_footer = ctx.panel == Panel::Share && last.children.len() >= 2;
+        let split_footer = false;
         let foot_px = match ctx.panel {
-            Panel::Shortcuts | Panel::Share | Panel::Lan | Panel::ImportProgress => theme::SPACE_22,
+            Panel::Shortcuts | Panel::Lan | Panel::ImportProgress => theme::SPACE_22,
             _ => theme::SPACE_20,
         };
         let foot_ctx = RenderCtx { in_row: true, ..child_ctx };
@@ -3707,9 +3921,12 @@ fn render_dialog(
             div()
                 .w_full()
                 .px(px(foot_px))
-                .py(px(theme::SPACE_12))
-                .border_t_1()
-                .border_color(col(theme::LINE_SOFT))
+                .when(compact_confirm, |d| d.pt(px(0.0)).pb(px(theme::SPACE_20)))
+                .when(!compact_confirm, |d| {
+                    d.py(px(theme::SPACE_12))
+                        .border_t_1()
+                        .border_color(col(theme::LINE_SOFT))
+                })
                 .flex()
                 .items_center()
                 .when(all_buttons && !split_footer, |d| d.justify_end().gap(px(theme::SPACE_8)))
@@ -3736,15 +3953,47 @@ fn render_dialog(
         );
         let pane_ctx = RenderCtx {
             flat_thumbs: false,
-            container_width: (spec.width - SETTINGS_NAV_W - theme::SPACE_22 * 2.).max(200.0),
+            container_width: (spec.width - SETTINGS_NAV_W - theme::SPACE_20 * 2.).max(200.0),
             container_bounds: *pane_bounds.read(cx),
             ..child_ctx
         };
         let nav_el = nav_node.map(|n| render_node(studio, n, child_ctx, window, cx));
+        let pane_id = pane_nodes.first().map_or(node.id.as_str(), |pane| pane.id.as_str()).to_owned();
         let pane_els: Vec<AnyElement> = pane_nodes
             .into_iter()
             .map(|n| render_node(studio, n, pane_ctx, window, cx))
             .collect();
+        let navigation = window.use_keyed_state("settings-navigation", cx, |_, _| {
+            (String::new(), false, false)
+        });
+        let slide = if navigation.read(cx).0 == pane_id {
+            navigation.read(cx).2
+        } else {
+            navigation.update(cx, |(previous, was_sub_page, slide), _| {
+                *slide = !previous.is_empty()
+                    && (*was_sub_page || settings_sub_page)
+                    && cfg!(any(target_os = "macos", target_os = "windows"))
+                    && !crate::platform::reduced_motion();
+                *was_sub_page = settings_sub_page;
+                *previous = pane_id.clone();
+                *slide
+            })
+        };
+        let pane_content = div().relative().w_full().flex_shrink_0().children(pane_els);
+        let pane_content = if slide {
+            pane_content.with_animation(
+                SharedString::from(format!("settings-slide-{pane_id}")),
+                Animation::new(std::time::Duration::from_millis(180))
+                    .with_easing(|progress| 1.0 - (1.0 - progress).powi(3)),
+                |pane, progress| pane.left(px(24.0 * (1.0 - progress))).opacity(progress),
+            ).into_any_element()
+        } else {
+            pane_content.into_any_element()
+        };
+        let scroll_handle = window
+            .use_keyed_state(SharedString::from(format!("settings-scroll-{pane_id}")), cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
         let pane_bounds_writer = pane_bounds.clone();
         let split = div()
             .flex_1()
@@ -3755,9 +4004,7 @@ fn render_dialog(
                 div()
                     .w(px(SETTINGS_NAV_W))
                     .flex_shrink_0()
-                    .h_full()
-                    .p(px(theme::SPACE_12))
-                    .bg(col(theme::WELL_BG))
+                    .p(px(theme::SPACE_10))
                     .border_r_1()
                     .border_color(col(theme::LINE_SOFT))
                     .flex()
@@ -3770,34 +4017,35 @@ fn render_dialog(
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .child(
                         div()
-                            .id(SharedString::from(format!("settings-pane-{}", node.id)))
+                            .id(SharedString::from(pane_id))
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
                             .overflow_y_scroll()
-                            .px(px(theme::SPACE_22))
-                            .pt(px(theme::SPACE_14))
+                            .track_scroll(&scroll_handle)
+                            .px(px(theme::SPACE_20))
+                            .pt(px(SETTINGS_PANE_TOP))
                             .pb(px(theme::SPACE_16))
                             .flex()
                             .flex_col()
-                            .gap(px(theme::SPACE_10))
-                            .children(pane_els),
+                            .child(pane_content),
                     )
                     .child(
                         canvas(
                             move |bounds, window, cx| {
                                 let inner = Bounds::new(
                                     point(
-                                        bounds.origin.x + px(theme::SPACE_22),
-                                        bounds.origin.y + px(theme::SPACE_14),
+                                        bounds.origin.x + px(theme::SPACE_20),
+                                        bounds.origin.y + px(SETTINGS_PANE_TOP),
                                     ),
                                     size(
-                                        (bounds.size.width - px(theme::SPACE_22 * 2.0)).max(px(0.0)),
-                                        (bounds.size.height - px(theme::SPACE_14 + theme::SPACE_16))
+                                        (bounds.size.width - px(theme::SPACE_20 * 2.0)).max(px(0.0)),
+                                        (bounds.size.height - px(SETTINGS_PANE_TOP + theme::SPACE_16))
                                             .max(px(0.0)),
                                     ),
                                 );
@@ -3814,7 +4062,8 @@ fn render_dialog(
                         .absolute()
                         .inset_0()
                         .size_full(),
-                    ),
+                    )
+                    .child(dialog_scrollbar(&scroll_handle)),
             )
             .into_any_element();
         return render_dialog_frame(
@@ -3825,8 +4074,10 @@ fn render_dialog(
             None,
             DialogBody::Raw(split),
             footer,
+            None,
             spec,
             ctx.panel,
+            window,
             cx,
         );
     }
@@ -3847,7 +4098,16 @@ fn render_dialog(
             .iter()
             .find(|c| c.id == "versions:graph")
             .map(|g| render_node(studio, g, child_ctx, window, cx));
-        let aside_ctx = RenderCtx { container_width: VERSIONS_ASIDE_W - theme::SPACE_18 * 2., ..child_ctx };
+        let aside_w = VERSIONS_ASIDE_W.min(spec.width * 0.42);
+        let aside_ctx = RenderCtx { container_width: aside_w - theme::SPACE_18 * 2., ..child_ctx };
+        let aside_scroll = window
+            .use_keyed_state("versions-aside-scroll", cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        let graph_scroll = window
+            .use_keyed_state("versions-graph-scroll", cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
         let aside_el = slice
             .iter()
             .find(|c| c.id == "versions:aside")
@@ -3862,21 +4122,29 @@ fn render_dialog(
                     }
                 }
                 div()
-                    .id(SharedString::from(format!("versions-aside-scroll-{}", node.id)))
-                    .w(px(VERSIONS_ASIDE_W))
+                    .id("versions-aside-viewport")
+                    .relative()
+                    .w(px(aside_w))
                     .flex_shrink_0()
                     .h_full()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .p(px(theme::SPACE_18))
                     .bg(col(theme::WELL_BG))
                     .border_l_1()
                     .border_color(col(theme::LINE_SOFT))
-                    .flex()
-                    .flex_col()
-                    .gap(px(theme::SPACE_12))
-                    .children(els)
-                    .when_some(restore_btn, |d, btn| d.child(div().mt_auto().w_full().child(btn)))
+                    .child(
+                        div()
+                            .id("versions-aside-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&aside_scroll)
+                            .p(px(theme::SPACE_18))
+                            .flex()
+                            .flex_col()
+                            .gap(px(theme::SPACE_12))
+                            .children(els)
+                            .when_some(restore_btn, |d, btn| d.child(div().mt_auto().w_full().child(btn))),
+                    )
+                    .child(dialog_scrollbar(&aside_scroll))
             });
         let split = div()
             .flex_1()
@@ -3885,13 +4153,21 @@ fn render_dialog(
             .flex()
             .child(
                 div()
-                    .id(SharedString::from(format!("versions-graph-scroll-{}", node.id)))
+                    .id("versions-graph-viewport")
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .bg(col(theme::ISLAND_SOLID))
-                    .children(graph_el),
+                    .child(
+                        div()
+                            .id("versions-graph-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&graph_scroll)
+                            .children(graph_el),
+                    )
+                    .child(dialog_scrollbar(&graph_scroll)),
             )
             .children(aside_el)
             .into_any_element();
@@ -3903,8 +4179,10 @@ fn render_dialog(
             toolbar_el,
             DialogBody::Raw(split),
             footer,
+            None,
             spec,
             ctx.panel,
+            window,
             cx,
         );
     }
@@ -3913,10 +4191,10 @@ fn render_dialog(
         Panel::About => (theme::SPACE_22, theme::SPACE_22, theme::SPACE_20, theme::SPACE_18),
         Panel::Shortcuts => (theme::SPACE_20, theme::SPACE_14, theme::SPACE_16, theme::SPACE_14),
         Panel::Share => {
-            if node.find("share:wait-card").is_some() {
-                (theme::SPACE_22, theme::SPACE_20, theme::SPACE_20, theme::SPACE_14)
+            if has_join_card(node) {
+                (0.0, 0.0, 0.0, 0.0)
             } else {
-                (theme::SPACE_22, theme::SPACE_16, theme::SPACE_18, theme::SPACE_15)
+                (theme::SPACE_20, theme::SPACE_12, theme::SPACE_16, theme::SPACE_12)
             }
         }
         Panel::Lan => {
@@ -3926,6 +4204,7 @@ fn render_dialog(
             (theme::SPACE_22, theme::SPACE_16, theme::SPACE_18, theme::SPACE_14)
         }
         Panel::ImportMedia => (theme::SPACE_20, theme::SPACE_16, theme::SPACE_18, theme::SPACE_12),
+        Panel::Devices if compact_confirm => (theme::SPACE_20, 0.0, theme::SPACE_20, theme::SPACE_6),
         _ => (theme::SPACE_20, theme::SPACE_16, theme::SPACE_16, theme::SPACE_16),
     };
     let bounds_state = window.use_keyed_state(
@@ -3937,7 +4216,83 @@ fn render_dialog(
         container_bounds: *bounds_state.read(cx),
         ..child_ctx
     };
-    let children = render_children(studio, slice, body_ctx, window, cx);
+    let confirm_node = (ctx.panel == Panel::Share)
+        .then(|| slice.iter().find(|c| c.id == "share:confirm"))
+        .flatten();
+    let body_nodes: Vec<&Node> = if confirm_node.is_some() {
+        slice.iter().filter(|c| c.id != "share:confirm").collect()
+    } else {
+        slice.iter().collect()
+    };
+    let has_people = body_nodes.iter().any(|child| child.id == "share:people-section");
+    let children: Vec<AnyElement> = body_nodes
+        .into_iter()
+        .map(|child| {
+            let element = render_node(studio, child, body_ctx, window, cx);
+            if has_people && child.id != "share:people-section" {
+                div().flex_shrink_0().child(element).into_any_element()
+            } else {
+                element
+            }
+        })
+        .collect();
+    let overlay_el = if ctx.panel == Panel::Share {
+        let confirm_focus_state = window.use_keyed_state(
+            SharedString::from("share-confirm-focus"),
+            cx,
+            |_, cx| (cx.focus_handle(), None::<gpui_kit::FocusHandle>, false),
+        );
+        let (confirm_handle, prev_focus, was_open) = confirm_focus_state.read(cx).clone();
+        if let Some(cn) = confirm_node {
+            if !was_open {
+                let saved = window.focused(cx);
+                confirm_focus_state.update(cx, |slot, _| {
+                    slot.1 = saved;
+                    slot.2 = true;
+                });
+                confirm_handle.focus(window, cx);
+            }
+            let close_id = node.id.clone();
+            let panel = ctx.panel;
+            let card = render_node(studio, cn, body_ctx, window, cx);
+            Some(
+                div()
+                    .id("share-confirm-overlay")
+                    .track_focus(&confirm_handle)
+                    .absolute()
+                    .inset_0()
+                    .bg(col(theme::MODAL_SCRIM))
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(theme::SPACE_20))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            cx.stop_propagation();
+                            this.dispatch_event(Event::Ui(panel, close_id.clone(), Value::Click), window, cx);
+                        }
+                    }))
+                    .child(card)
+                    .into_any_element(),
+            )
+        } else {
+            if was_open {
+                confirm_focus_state.update(cx, |slot, _| {
+                    slot.1 = None;
+                    slot.2 = false;
+                });
+                if let Some(prev) = prev_focus {
+                    prev.focus(window, cx);
+                }
+            }
+            None
+        }
+    } else {
+        None
+    };
     render_dialog_frame(
         &node.id,
         title,
@@ -3946,8 +4301,10 @@ fn render_dialog(
         None,
         DialogBody::Scroll { pad_x, pad_top, pad_bot, gap, children, bounds_state: Some(bounds_state) },
         footer,
+        overlay_el,
         spec,
         ctx.panel,
+        window,
         cx,
     )
 }
@@ -4182,10 +4539,10 @@ fn render_card(
                         .justify_center()
                         .flex_shrink_0()
                         .child(
-                            svg()
+                            spin_icon(is_spinner(&path), svg()
                                 .path(path)
                                 .size(px(theme::ICO))
-                                .text_color(col(if selected { theme::ACCENT } else { theme::INK })),
+                                .text_color(col(if selected { theme::ACCENT } else { theme::INK }))),
                         ),
                 )
             })
@@ -4296,7 +4653,149 @@ fn render_card(
         .into_any_element()
 }
 
+fn saved_cloud(id: &str, tooltip: &str) -> AnyElement {
+    let tooltip = tooltip.to_owned();
+    div()
+        .id(SharedString::from(id.to_owned()))
+        .flex_shrink_0()
+        .tooltip(move |_, cx| build_tooltip(tooltip.clone(), None, cx))
+        .child(canvas(|_, _, _| {}, |bounds, _, window, _| {
+            let at = |x, y| bounds.origin + point(px(x), px(y));
+            let mut cloud = PathBuilder::stroke(px(1.4));
+            cloud.move_to(at(4.5, 12.5));
+            cloud.cubic_bezier_to(at(4.2, 6.5), at(0.8, 12.5), at(0.6, 7.0));
+            cloud.cubic_bezier_to(at(12.0, 6.8), at(5.4, 1.0), at(12.3, 2.3));
+            cloud.cubic_bezier_to(at(11.5, 12.5), at(15.9, 7.4), at(15.3, 12.5));
+            cloud.close();
+            if let Ok(path) = cloud.build() {
+                window.paint_path(path, col(theme::MUTED));
+            }
+        }).size(px(theme::SPACE_16)))
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
+const SHARED_THUMB_W: f32 = 68.0;
+const SHARED_THUMB_H: f32 = 44.0;
+const SHARED_ROW_H: f32 = 62.0;
+
+fn request_pill(count: String) -> gpui::Div {
+    style_tnum(div(), theme::TYPE_CHIP)
+        .h(px(theme::SPACE_18))
+        .min_w(px(theme::SPACE_18))
+        .px(px(theme::SPACE_5))
+        .rounded(px(theme::R_PILL))
+        .bg(col(theme::ACCENT_SOFT))
+        .border_1()
+        .border_color(col(theme::ACCENT_BORDER))
+        .text_color(col(theme::ACCENT))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .child(count)
+}
+
+/// A line of the Shared list: picture, name over a note, actions on the right.
+fn render_shared_row(
+    studio: &mut Studio,
+    node: &Node,
+    ctx: RenderCtx,
+    window: &mut Window,
+    cx: &mut Context<Studio>,
+) -> AnyElement {
+    let panel = ctx.panel;
+    let row_ctx = RenderCtx { in_row: true, in_menu: false, in_vertical_dock: false, ..ctx };
+    let mut thumb = None;
+    let mut name = None;
+    let mut note = String::new();
+    let mut actions: &[Node] = &[];
+    // A waiting join's name is a button: the whole line continues it.
+    let mut press = None;
+    for child in &node.children {
+        if let Widget::Custom { data, .. } = &child.widget {
+            thumb = ui_custom::render_board_thumbnail_collage(studio, data).map(|(art, _)| art);
+        } else if child.id.ends_with(":copy") {
+            for line in &child.children {
+                match &line.widget {
+                    Widget::Text { text, .. } if line.id.ends_with(":note") => note = text.clone(),
+                    Widget::Text { text, .. } => name = Some(text.clone()),
+                    Widget::ActionButton { label, .. } => {
+                        name = Some(label.clone());
+                        press = Some(line.id.clone());
+                    }
+                    _ => {}
+                }
+            }
+        } else if child.id.ends_with(":actions") {
+            actions = &child.children;
+        }
+    }
+    let actions = render_children(studio, actions, row_ctx, window, cx);
+    let picture = div()
+        .w(px(SHARED_THUMB_W))
+        .h(px(SHARED_THUMB_H))
+        .flex_shrink_0()
+        .relative()
+        .overflow_hidden()
+        .rounded(px(theme::R_XS))
+        .map(|d| match thumb {
+            Some(art) => d.bg(col(theme::CARD_FRAME_BG)).child(art),
+            None => d.border_1().border_dashed().border_color(col(theme::LINE_STRONG)),
+        });
+    div()
+        .id(SharedString::from(format!("ui-shared-{}", node.id)))
+        .w_full()
+        .min_h(px(SHARED_ROW_H))
+        .px(px(theme::SPACE_10))
+        .py(px(theme::SPACE_8))
+        .rounded(px(theme::R_MD))
+        .flex()
+        .items_center()
+        .gap(px(theme::SPACE_14))
+        .hover(|h| h.bg(col(theme::ISLAND_SOLID)))
+        .when_some(press, |d, event_id| {
+            d.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
+                this.dispatch_event(Event::Ui(panel, event_id.clone(), Value::Click), window, cx);
+            }))
+        })
+        .child(picture)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    style_text(div(), theme::TYPE_CONTROL_STRONG)
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_color(col(theme::INK_STRONG))
+                        .children(name),
+                )
+                .child(
+                    style_text(div(), theme::TYPE_CAPTION)
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_color(col(theme::MUTED))
+                        .child(note),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(theme::SPACE_8))
+                // A press on a button is not a press on the line.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(actions),
+        )
+        .into_any_element()
+}
+
 fn render_thumbnail_card(
     studio: &mut Studio,
     node: &Node,
@@ -4324,6 +4823,11 @@ fn render_thumbnail_card(
     let mut collage: Option<AnyElement> = None;
     let mut is_pinned_frame = pinned && !ctx.flat_thumbs;
     let mut actions = Vec::new();
+    let mut online_status = None;
+    let mut board_menu = None;
+    // How many people wait to be let in.
+    let mut requests: Option<String> = None;
+    let mut name_field = None;
     for child in &node.children {
         if let Widget::Custom { kind, data } = &child.widget
             && kind == "board-thumbnail"
@@ -4334,8 +4838,37 @@ fn render_thumbnail_card(
             }
             continue;
         }
+        if child.id.starts_with("board:") && child.id.ends_with(":keep") {
+            online_status = Some(match &child.widget {
+                Widget::IconButton { tooltip, .. } => saved_cloud(&child.id, tooltip),
+                _ => render_node(studio, child, action_ctx, window, cx),
+            });
+            continue;
+        }
+        if (child.id.starts_with("board:") || child.id.starts_with("library:shared:continue:")) && child.id.ends_with(":more") {
+            board_menu = Some(render_node(studio, child, action_ctx, window, cx));
+            continue;
+        }
+        if is_card_name(&child.id) {
+            name_field = Some(render_node(studio, child, RenderCtx { in_card: true, in_row: false, ..action_ctx }, window, cx));
+            continue;
+        }
+        if child.id.starts_with("board:")
+            && child.id.ends_with(":requests")
+            && let Widget::Badge { label, .. } = &child.widget
+        {
+            requests = Some(label.clone());
+            continue;
+        }
         actions.push(render_node(studio, child, action_ctx, window, cx));
     }
+    if name_field.is_none() {
+        // The next edit starts from the name it has then, not from what was typed and dropped.
+        let key = format!("{}:name", node.id);
+        studio.ui_inputs.remove(&key);
+        studio.ui_input_meta.remove(&key);
+    }
+    let renaming = name_field.is_some();
     // The board's main colour fills the frame only when there is no art to show.
     let frame_bg = preview_color.filter(|_| collage.is_none()).map(frame::color).unwrap_or(theme::CARD_FRAME_BG);
     let frame_h = if is_pinned_frame { PINNED_THUMB_H } else { theme::THUMB_H };
@@ -4498,8 +5031,14 @@ fn render_thumbnail_card(
                 .items_center()
                 .justify_between()
                 .gap(px(theme::SPACE_8))
+                .relative()
+                // Over the title, which keeps its place: nothing moves when the edit starts or ends.
+                .children(name_field.map(|field| {
+                    div().absolute().left(px(-theme::SPACE_8)).right_0().top(px(-theme::SPACE_6)).child(field)
+                }))
                 .child(
                     style_text(div(), theme::TYPE_BODY_STRONG)
+                        .when(renaming, |d| d.opacity(0.0))
                         .id(SharedString::from(format!("ui-thumb-title-{}", node.id)))
                         .tooltip({
                             let full = title.to_owned();
@@ -4549,11 +5088,23 @@ fn render_thumbnail_card(
         .flex_col()
         .gap(px(theme::SPACE_8))
         .child(preview)
-        .child(info)
+        .child(div().flex().items_center().gap(px(theme::SPACE_8))
+            .child(div().flex_1().min_w_0().child(info))
+            .children(requests.map(request_pill))
+            .children(online_status))
+        .when_some(board_menu, |d, menu| {
+            d.relative().child(div().absolute().right(px(theme::SPACE_8)).top(px(theme::SPACE_8)).child(menu))
+        })
         .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
+fn dialog_scrollbar(handle: &ScrollHandle) -> Scrollbar {
+    Scrollbar::vertical(handle)
+        .mode(ScrollbarMode::Always)
+        .styles(|styles| styles.thumb(|thumb| thumb.bg(col(theme::LINE_STRONG)).width(px(theme::SPACE_6))))
+}
+
 fn render_dialog_frame(
     id: &str,
     title: &str,
@@ -4562,10 +5113,15 @@ fn render_dialog_frame(
     toolbar: Option<AnyElement>,
     body_kind: DialogBody,
     footer: Option<AnyElement>,
+    overlay: Option<AnyElement>,
     spec: DialogSpec,
     panel: Panel,
+    window: &mut Window,
     cx: &mut Context<Studio>,
 ) -> AnyElement {
+    // The join card says everything itself: only the close button floats over its corner.
+    let bare = panel == Panel::Share && spec.width <= JOIN_CARD_W;
+    let title = if bare { "" } else { title };
     let close_id = id.to_owned();
     let backdrop_id = id.to_owned();
     let close_button = div()
@@ -4596,15 +5152,24 @@ fn render_dialog_frame(
                 .size(px(theme::ICO))
                 .text_color(col(theme::MUTED)),
         );
+    let compact_confirm = panel == Panel::Devices
+        && id == "devices:online-off"
+        && spec.fixed_height.is_none();
     let head_px = match panel {
-        Panel::Shortcuts | Panel::Share | Panel::Lan | Panel::ImportProgress => theme::SPACE_22,
+        Panel::Shortcuts | Panel::Lan | Panel::ImportProgress => theme::SPACE_22,
+        Panel::Settings if id == "settings" => theme::SPACE_18,
         _ => theme::SPACE_20,
     };
-    let (head_top, head_bottom) = if panel == Panel::Lan {
+    let (head_top, head_bottom) = if compact_confirm {
+        (theme::SPACE_20, theme::SPACE_8)
+    } else if id == "settings" {
+        (theme::SPACE_9, theme::SPACE_9)
+    } else if panel == Panel::Lan {
         (theme::SPACE_14 + theme::SPACE_1, theme::SPACE_12 + theme::SPACE_1)
     } else {
         (theme::SPACE_16, theme::SPACE_14)
     };
+    let (header_left, header_right) = if id == "settings" { (header_right, None) } else { (None, header_right) };
     let head_align_start = subtitle.is_some() && header_right.is_none();
     let header = div()
         .px(px(head_px))
@@ -4614,8 +5179,9 @@ fn render_dialog_frame(
         .when(head_align_start, |d| d.items_start())
         .when(!head_align_start, |d| d.items_center())
         .justify_between()
-        .gap(px(theme::SPACE_16))
+        .gap(px(if id == "settings" { theme::SPACE_10 } else { theme::SPACE_16 }))
         .flex_shrink_0()
+        .children(header_left)
         .child(
             div()
                 .flex_1()
@@ -4640,22 +5206,32 @@ fn render_dialog_frame(
                 .gap(px(theme::SPACE_10))
                 .flex_shrink_0()
                 .children(header_right)
-                .child(close_button),
+                .when(id != "devices:online-off", |d| d.child(close_button)),
         );
     let body_el = match body_kind {
         DialogBody::Scroll { pad_x, pad_top, pad_bot, gap, children, bounds_state } => {
+            let scroll_handle = spec.fixed_height.map(|_| {
+                window.use_keyed_state(
+                    SharedString::from(format!("dialog-scroll-{id}")), cx, |_, _| ScrollHandle::new(),
+                ).read(cx).clone()
+            });
             let scroll = div()
                 .id(SharedString::from(format!("dialog-body-{id}")))
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .when_some(scroll_handle.as_ref(), |d, handle| d.track_scroll(handle))
                 .px(px(pad_x))
                 .pt(px(pad_top))
                 .pb(px(pad_bot))
                 .flex()
                 .flex_col()
                 .gap(px(gap))
-                .children(children);
+                .children(if id == "devices:add" {
+                    vec![div().my_auto().w_full().flex().flex_col().items_center().children(children).into_any_element()]
+                } else {
+                    children
+                });
             if let Some(bounds_state) = bounds_state {
                 div()
                     .relative()
@@ -4688,6 +5264,7 @@ fn render_dialog_frame(
                         .inset_0()
                         .size_full(),
                     )
+                    .children(scroll_handle.as_ref().map(dialog_scrollbar))
                     .into_any_element()
             } else {
                 scroll.into_any_element()
@@ -4695,8 +5272,14 @@ fn render_dialog_frame(
         }
         DialogBody::Raw(el) => el,
     };
+    let (header, corner) = if bare {
+        (None, Some(div().absolute().top_0().right_0().child(header)))
+    } else {
+        (Some(header), None)
+    };
     let card = div()
         .id(SharedString::from(format!("dialog-card-{id}")))
+        .relative()
         .w(px(spec.width))
         .when_some(spec.fixed_height, |d, h| d.h(px(h)))
         .when_some(spec.min_height, |d, h| d.min_h(px(h)))
@@ -4712,18 +5295,28 @@ fn render_dialog_frame(
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .child(header)
-        .child(div().h(px(theme::BORDER_W)).w_full().bg(col(theme::LINE_SOFT)).flex_shrink_0())
+        .children(header)
+        .when(!compact_confirm && !bare, |d| {
+            d.child(div().h(px(theme::BORDER_W)).w_full().bg(col(theme::LINE_SOFT)).flex_shrink_0())
+        })
         .children(toolbar)
         .child(body_el)
-        .children(footer);
+        .children(footer)
+        .children(corner)
+        .children(overlay);
     div()
         .id(SharedString::from(format!("dialog-backdrop-{id}")))
         .absolute()
         .inset_0()
         .when(spec.top_offset > 0.0, |d| d.pt(px(spec.top_offset)))
         .flex()
-        .items_center()
+        .map(|d| if bare {
+            // It hangs from a fixed top, so a taller state grows downwards.
+            let room = f32::from(window.viewport_size().height) - spec.top_offset;
+            d.items_start().pt(px(spec.top_offset + ((room - JOIN_CARD_H - JOIN_ACCOUNT_H) / 2.0).max(theme::SPACE_16)))
+        } else {
+            d.items_center()
+        })
         .justify_center()
         .bg(col(theme::MODAL_SCRIM))
         .occlude()
@@ -4806,6 +5399,63 @@ fn render_brand(id: &str, kind: BrandKind) -> AnyElement {
 }
 
 fn render_text(id: &str, text: &str, tone: Tone, style: Option<UiTextStyle>, ctx: RenderCtx) -> AnyElement {
+    if id == "share:people:empty" {
+        return style_text(div(), theme::TYPE_CONTROL_BODY)
+            .min_h(px(theme::CTL_H))
+            .px(px(theme::SPACE_4 + theme::SPACE_7))
+            .flex()
+            .items_center()
+            .text_color(col(theme::MUTED))
+            .child(text.to_owned())
+            .into_any_element();
+    }
+    if id.starts_with("devices:request:") && id.ends_with(":title") {
+        return style_text(div(), theme::TYPE_CONTROL_STRONG)
+            .text_color(col(theme::INK_STRONG))
+            .child(text.to_owned())
+            .into_any_element();
+    }
+    if id == "devices:add:code" {
+        return style_text(div(), theme::TYPE_MONO_MEDIUM)
+            .mt(px(theme::SPACE_8))
+            .px(px(theme::SPACE_22))
+            .py(px(theme::SPACE_8))
+            .rounded(px(theme::R_MD))
+            .border_1()
+            .border_color(col(theme::LINE))
+            .bg(col(theme::WELL_BG))
+            .font_weight(FontWeight::SEMIBOLD)
+            .font_features(tabular_nums())
+            .text_size(px(28.0))
+            .text_color(col(theme::INK_STRONG))
+            .text_align(TextAlign::Center)
+            .child(text.to_owned())
+            .into_any_element();
+    }
+    if matches!(id, "devices:add:title" | "devices:add:problem" | "devices:add:left") {
+        let title = id == "devices:add:title";
+        let max_w = if title { 390.0 } else { 380.0 };
+        return style_text(div(), if title { theme::TYPE_DIALOG_TITLE } else { theme::TYPE_CONTROL_BODY })
+            .w_full()
+            .max_w(px(max_w))
+            .text_align(TextAlign::Center)
+            .when(title, |d| d.text_size(px(15.0)).font_weight(FontWeight::BOLD))
+            .text_color(col(if title { theme::INK_STRONG } else { theme::MUTED }))
+            .child(text.to_owned())
+            .into_any_element();
+    }
+    if id == "devices:online-off:offline" {
+        return style_text(div(), theme::TYPE_CAPTION)
+            .text_color(col(theme::WARN))
+            .child(text.to_owned())
+            .into_any_element();
+    }
+    if id == "devices:online-off:date" {
+        return style_text(div(), theme::TYPE_CAPTION)
+            .text_color(col(theme::MUTED))
+            .child(text.to_owned())
+            .into_any_element();
+    }
     if style == Some(UiTextStyle::CaptionWrap) {
         return style_text(div(), theme::TYPE_CAPTION)
             .flex_1()
@@ -4917,6 +5567,19 @@ fn render_text(id: &str, text: &str, tone: Tone, style: Option<UiTextStyle>, ctx
             .line_height(relative(1.46))
             .text_color(col(theme::INK))
             .child(text.to_owned())
+            .into_any_element();
+    }
+    if id == "ctx:head" || id.starts_with("ctx:sec:") {
+        let label = if id.starts_with("ctx:sec:") { text.to_uppercase() } else { text.to_owned() };
+        return style_text(div(), theme::TYPE_CAPTION_STRONG)
+            .h(px(22.0))
+            .px(px(theme::SPACE_9))
+            .flex()
+            .items_center()
+            .text_color(col(theme::MUTED))
+            .whitespace_nowrap()
+            .flex_shrink_0()
+            .child(label)
             .into_any_element();
     }
     if id == "comments:items:head" {
@@ -5061,7 +5724,7 @@ fn render_text(id: &str, text: &str, tone: Tone, style: Option<UiTextStyle>, ctx
             .child(text.to_owned())
             .into_any_element();
     }
-    if id == "library:title" {
+    if matches!(id, "library:title" | "library:trash:title") {
         let size = if ctx.in_row { 24.0 } else { 26.0 };
         let lh = if ctx.in_row { 1.1 } else { 1.15 };
         return style_text(div(), theme::TYPE_DISPLAY)
@@ -5305,13 +5968,6 @@ fn render_text(id: &str, text: &str, tone: Tone, style: Option<UiTextStyle>, ctx
             .child(text.to_owned())
             .into_any_element();
     }
-    if id == "share:waiting" {
-        return style_text(div(), theme::TYPE_SECTION_HEAD)
-            .text_size(px(14.5))
-            .text_color(col(theme::INK_STRONG))
-            .child(text.to_owned())
-            .into_any_element();
-    }
     if matches!(
         id,
         "share:account:name"
@@ -5319,10 +5975,15 @@ fn render_text(id: &str, text: &str, tone: Tone, style: Option<UiTextStyle>, ctx
             | "import-progress:phase"
             | "toasts:access-request:title"
             | "toasts:access-wait:title"
+            | "toasts:invite-ask:title"
+            | "toasts:board-gone:title"
+            | "toasts:board-offer:title"
+            | "share:save-code:title"
             | "versions:current:label"
             | "sel:typography:title"
-    ) || (id.starts_with("share:privacy:") && id.ends_with(":title"))
+    )
         || (id.starts_with("share:member:") && id.ends_with(":name"))
+        || (id.starts_with("share:guest:") && id.ends_with(":name"))
         || (id.starts_with("share:request:") && id.ends_with(":name"))
         || (id.starts_with("lan:peer:") && id.ends_with(":name"))
         || (id.starts_with("sel:color:") && id.ends_with(":title"))
@@ -5337,20 +5998,6 @@ fn render_text(id: &str, text: &str, tone: Tone, style: Option<UiTextStyle>, ctx
             .child(text.to_owned())
             .into_any_element();
     }
-    if id.starts_with("share:privacy:") && id.ends_with(":body") {
-        return style_text(div(), theme::TYPE_CAPTION)
-            .line_height(relative(1.45))
-            .text_color(col(theme::MUTED))
-            .child(text.to_owned())
-            .into_any_element();
-    }
-    if id == "share:wait-hint" {
-        return style_text(div(), theme::TYPE_CAPTION)
-            .line_height(relative(1.5))
-            .text_color(col(theme::SUBTLE))
-            .child(text.to_owned())
-            .into_any_element();
-    }
     if id == "import-media:url-note" {
         return style_text(div(), theme::TYPE_CAPTION)
             .line_height(relative(1.45))
@@ -5358,15 +6005,26 @@ fn render_text(id: &str, text: &str, tone: Tone, style: Option<UiTextStyle>, ctx
             .child(text.to_owned())
             .into_any_element();
     }
+    if matches!(id, "share:link-info:text" | "share:other-links:text") {
+        return style_text(div(), theme::TYPE_CAPTION)
+            .flex_1()
+            .min_w_0()
+            .line_height(relative(1.45))
+            .text_color(col(theme::MUTED))
+            .child(text.to_owned())
+            .into_any_element();
+    }
     // `.band-head h2` and `.band-head span`.
-    if matches!(id, "share:link-label" | "lan:peers:title" | "lan:join:title" | "lan:advanced:title") {
+    if matches!(id, "lan:peers:title" | "lan:join:title" | "lan:advanced:title") {
         return style_text(div(), theme::TYPE_CAPTION_STRONG).text_color(col(theme::MUTED)).whitespace_nowrap()
             .child(text.to_owned()).into_any_element();
     }
-    if id.starts_with("share:member:") && id.ends_with(":role") {
+    if (id.starts_with("share:member:") || id.starts_with("share:guest:")) && id.ends_with(":role") {
         return style_text(div(), theme::TYPE_CAPTION_MEDIUM)
-            .px(px(theme::SPACE_9))
-            .text_color(col(theme::SUBTLE))
+            .w(px(140.0))
+            .pr(px(theme::SPACE_9 + theme::SPACE_6 + theme::ICO_XS + theme::BORDER_W))
+            .text_right()
+            .text_color(col(theme::MUTED))
             .whitespace_nowrap()
             .flex_shrink_0()
             .child(text.to_owned())
@@ -5425,13 +6083,13 @@ fn render_text(id: &str, text: &str, tone: Tone, style: Option<UiTextStyle>, ctx
         "about:legal"
             | "settings:foot-note"
             | "share:foot-note"
-            | "share:wait-status:right"
             | "share:account:email"
             | "import-progress:warn-count"
             | "versions:current:meta"
     ) || id.starts_with("shortcuts:footer:")
         || id.starts_with("library:footer:")
         || (id.starts_with("share:member:") && id.ends_with(":email"))
+        || (id.starts_with("share:guest:") && id.ends_with(":kind"))
         || (id.starts_with("share:request:") && id.ends_with(":email"))
         || (id.starts_with("lan:peer:") && id.ends_with(":email"))
     {
@@ -5499,34 +6157,49 @@ fn render_action_button(
     in_toolbar: bool,
     cx: &mut Context<Studio>,
 ) -> AnyElement {
-    if id == "settings:advanced:toggle" || id == "properties:advanced:toggle" {
-        let is_prop = id == "properties:advanced:toggle";
+    let settings_link = id.starts_with("settings:page:");
+    let settings_back = id == "settings:back";
+    if settings_link || settings_back || id == "properties:advanced:toggle" {
         let event_id = id.to_owned();
-        let mut head = style_text(div(), theme::TYPE_CAPTION_STRONG)
+        let head = style_text(div(), if settings_link || settings_back { theme::TYPE_CONTROL } else { theme::TYPE_CAPTION_STRONG })
             .id(SharedString::from(format!("ui-abtn-{id}")))
-            .w_full()
-            .when(!is_prop, |d| d.px(px(theme::SPACE_2)).pt(px(theme::SPACE_4)))
+            .when(!settings_back, |d| d.w_full())
+            .when(settings_link, |d| {
+                d.min_h(px(SETTINGS_ROW_H))
+                    .flex_shrink_0()
+                    .py(px(theme::SPACE_6))
+                    .border_b_1()
+                    .border_color(col(theme::LINE_SOFT))
+            })
+            .when(settings_back, |d| d.max_w(relative(0.4)).h(px(theme::CTL_SM)))
             .flex()
             .items_center()
-            .justify_between()
-            .text_color(col(if is_prop { theme::INK } else { theme::MUTED }))
+            .gap(px(theme::SPACE_4))
+            .text_color(col(if settings_back { theme::ACCENT } else if settings_link { theme::INK_STRONG } else { theme::INK }))
             .cursor_pointer()
-            .hover(|d| d.text_color(col(theme::INK_STRONG)))
+            .hover(|d| d.text_color(col(if settings_link || settings_back { theme::ACCENT_HOVER } else { theme::INK_STRONG })))
             .active(|d| d.opacity(theme::OPACITY_PRESSED))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.dispatch_event(Event::Ui(panel, event_id.clone(), Value::Click), window, cx);
-            }))
-            .child(label.to_owned());
-        if let Some(path) = icon {
-            head = head.child(
-                svg()
-                    .path(path.to_owned())
-                    .size(px(theme::ICO_XS))
-                    .flex_shrink_0()
-                    .text_color(col(theme::MUTED)),
-            );
+            }));
+        let chevron = icon.map(|path| {
+            svg().path(path.to_owned()).size(px(theme::ICO_XS)).flex_shrink_0()
+                .when(!settings_back, |icon| icon.text_color(col(theme::MUTED)))
+        });
+        let mut head = head.child(
+            div().min_w_0().when(!settings_back, |d| d.flex_1())
+                .when(settings_back, |d| d.overflow_hidden().text_ellipsis().whitespace_nowrap())
+                .child(label.to_owned()),
+        );
+        if settings_back {
+            head = head.flex_row_reverse();
+        } else if settings_link {
+            head = head.children(shortcut.map(|hint| {
+                style_text(div(), theme::TYPE_CAPTION).text_color(col(theme::MUTED)).child(hint.to_owned())
+            }));
         }
+        head = head.children(chevron);
         return head.into_any_element();
     }
     if id == "focus:exit" {
@@ -5559,7 +6232,7 @@ fn render_action_button(
             }));
         if let Some(path) = icon {
             pill = pill.child(
-                svg().path(path.to_owned()).size(px(theme::ICO_SM)).flex_shrink_0().text_color(col(theme::MUTED)),
+                ui_icon(svg().path(path.to_owned()).size(px(theme::ICO_SM)).flex_shrink_0().text_color(col(theme::MUTED)), &path),
             );
         }
         pill = pill.child(label.to_owned());
@@ -5570,6 +6243,7 @@ fn render_action_button(
         }
         return pill.into_any_element();
     }
+    let is_invite = id == "share:invite";
     let (bg, hover_bg, border, hover_border, fg, hover_fg, ts, sh) = match kind {
         ButtonKind::Surface => (
             Some(theme::ISLAND_RAISED),
@@ -5590,6 +6264,26 @@ fn render_action_button(
             theme::INK_STRONG,
             theme::TYPE_CONTROL,
             Vec::new(),
+        ),
+        ButtonKind::Gold if is_invite && disabled => (
+            Some(theme::ISLAND_RAISED),
+            None,
+            Some(theme::LINE),
+            None,
+            theme::INK_STRONG,
+            theme::INK_STRONG,
+            theme::TYPE_CONTROL_STRONG,
+            Vec::new(),
+        ),
+        ButtonKind::Gold if is_invite => (
+            Some(theme::LIGHT_ACCENT),
+            Some(theme::LIGHT_ACCENT_HOVER),
+            None,
+            None,
+            theme::LIGHT_ACCENT_INK,
+            theme::LIGHT_ACCENT_INK,
+            theme::TYPE_CONTROL_STRONG,
+            shadows(&theme::SHADOW_BTN_ACCENT),
         ),
         ButtonKind::Gold => (
             Some(theme::ACCENT),
@@ -5688,7 +6382,13 @@ fn render_action_button(
     } else {
         bg
     };
-    let border = if is_recent_link || is_about_link { None } else { border };
+    let border = if is_recent_link || is_about_link {
+        None
+    } else if id == "devices:online-off:delete" {
+        Some(theme::DANGER_BORDER)
+    } else {
+        border
+    };
     let hover_bg = if is_recent_link || is_about_link { None } else { hover_bg };
     let event_id = id.to_owned();
     let tip_text = if is_zoom {
@@ -5752,6 +6452,7 @@ fn render_action_button(
                 && !is_compact_ghost,
             |d| d.px(px(if is_inline_clear { theme::SPACE_9 } else { theme::SPACE_12 })).rounded(px(theme::R_SM)),
         )
+        .when(matches!(id, "share:invite" | "share:copy"), |d| d.w(px(162.0)))
         .when(!is_recent_link && !is_about_link, |d| d.border_1())
         .when_some(border, |d, b| d.border_color(col(b)))
         .when_some(bg, |d, fill| d.bg(col(fill)))
@@ -5768,7 +6469,7 @@ fn render_action_button(
         el = el.tooltip(move |_, cx| build_tooltip(tip_text.clone(), tip_sc.clone(), cx));
     }
     if disabled {
-        el = el.opacity(theme::OPACITY_DISABLED).cursor_default();
+        el = el.when(!is_invite, |d| d.opacity(theme::OPACITY_DISABLED)).cursor_default();
     } else {
         let is_library_import = id == "library:import";
         let mid_event_id = event_id.clone();
@@ -5859,11 +6560,11 @@ fn render_action_button(
         && let Some(path) = icon
     {
         el = el.child(
-            svg()
+            spin_icon(is_spinner(&path), svg()
                 .path(path.to_owned())
                 .size(px(theme::ICO_SM))
                 .flex_shrink_0()
-                .text_color(col(fg)),
+                .text_color(col(fg))),
         );
     }
     el = el.child(
@@ -5879,11 +6580,11 @@ fn render_action_button(
         && let Some(path) = icon
     {
         el = el.child(
-            svg()
+            spin_icon(is_spinner(&path), svg()
                 .path(path.to_owned())
                 .size(px(theme::ICO_SM))
                 .flex_shrink_0()
-                .text_color(col(fg)),
+                .text_color(col(fg))),
         );
     }
     if let Some(sc) = shortcut
@@ -5958,8 +6659,9 @@ fn render_button(
     ctx: RenderCtx,
     cx: &mut Context<Studio>,
 ) -> AnyElement {
-    // A checkbox row (`Node::checked`) in a menu: left checkbox only, no icon, tint or right-hand tick.
-    let checkbox = if ctx.in_menu { checked } else { None };
+    // Reuse the square checkbox in menus and the mouse transparency confirmation.
+    let checkbox = if ctx.in_menu || ctx.panel == Panel::Overlay { checked } else { None };
+    let selected = selected && (ctx.in_menu || checkbox.is_none());
     let (icon, swatch) = if checkbox.is_some() { (None, None) } else { (icon, swatch) };
     if id.starts_with("comments:prio:")
         && let Some(hex) = swatch
@@ -6041,7 +6743,7 @@ fn render_button(
                     .child(label.to_owned()),
             )
             .when_some(icon, |d, path| {
-                d.child(svg().path(path.to_owned()).size(px(theme::ICO_XS)).text_color(col(theme::MUTED)))
+                d.child(ui_icon(svg().path(path.to_owned()).size(px(theme::ICO_XS)).text_color(col(theme::MUTED)), &path))
             })
             .into_any_element();
     }
@@ -6086,7 +6788,7 @@ fn render_button(
         }));
         if let Some(path) = icon {
             row = row.child(
-                svg().path(path.to_owned()).size(px(theme::ICO_SM)).flex_shrink_0().text_color(col(ico_fg)),
+                ui_icon(svg().path(path.to_owned()).size(px(theme::ICO_SM)).flex_shrink_0().text_color(col(ico_fg)), &path),
             );
         }
         row = row.child(
@@ -6123,7 +6825,7 @@ fn render_button(
     let row_active = selected && (!ctx.in_menu || is_submenu) && checkbox.is_none();
     // The table's row and column menus have no check marks, so their rows start at the edge (20-table.html).
     // Text-only rows in the right-click and main menus sit flush left (owner 02/12); ticks and checkboxes go right.
-    let flush_menu = matches!(ctx.panel, Panel::ContextMenu | Panel::MainMenu | Panel::Selection);
+    let flush_menu = matches!(ctx.panel, Panel::ContextMenu | Panel::MainMenu | Panel::Selection | Panel::Library);
     let has_left_gutter = ctx.in_menu
         && !flush_menu
         && ctx.panel != Panel::Table
@@ -6221,8 +6923,47 @@ fn render_button(
                 this.dispatch_event(Event::Ui(panel, event_id.clone(), Value::Click), window, cx);
             }));
         }
+        if is_submenu && panel == Panel::ContextMenu {
+            let row_key = id.to_owned();
+            el = el.relative().child(
+                canvas(
+                    move |bounds, window, _| {
+                        record_ctx_rect(
+                            row_key.clone(),
+                            [
+                                f32::from(bounds.origin.x),
+                                f32::from(bounds.origin.y),
+                                f32::from(bounds.size.width),
+                                f32::from(bounds.size.height),
+                            ],
+                            window,
+                        );
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            );
+        }
     } else if is_menubar_top {
+        // Remember where this title sits so its dropdown opens right under it (`menubar_title_x`).
+        let title_id = id.to_owned();
         el = el
+            .relative()
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        let x = f32::from(bounds.origin.x);
+                        let changed = MENUBAR_TITLE_X.with(|m| m.borrow_mut().insert(title_id.clone(), x) != Some(x));
+                        if changed {
+                            window.refresh();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .h(px(theme::CTL_H))
             .px(px(theme::SPACE_11))
             .rounded(px(theme::R_SM))
@@ -6302,11 +7043,11 @@ fn render_button(
         );
     } else if let Some(path) = icon {
         el = el.child(
-            svg()
+            spin_icon(is_spinner(&path), svg()
                 .path(path.to_owned())
                 .size(px(theme::ICO_SM))
                 .flex_shrink_0()
-                .text_color(col(icon_color)),
+                .text_color(col(icon_color))),
         );
     } else if has_left_gutter {
         let mut slot = div()
@@ -6354,7 +7095,7 @@ fn render_button(
             if let Some(sc) = shortcut
                 && !sc.is_empty()
             {
-                el = el.child(render_kbd_chip(sc, false));
+                el = el.child(render_menu_kbd(sc));
             }
             if let Some(on) = checkbox
                 && flush_menu
@@ -6468,11 +7209,11 @@ fn render_stroke_row(
         .id(SharedString::from(format!("ui-stroke-row-{id}")))
         .w_full()
         .h(px(height))
-        .px(px(theme::SPACE_12))
+        .px(px(theme::SPACE_8))
         .rounded(px(theme::R_SM))
         .flex()
         .items_center()
-        .gap(px(theme::SPACE_6))
+        .gap(px(theme::SPACE_8))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
     if !tip.is_empty() {
         el = el.tooltip(move |_, cx| build_tooltip(tip.clone(), None, cx));
@@ -6503,8 +7244,6 @@ fn render_stroke_row(
         .when(!value.is_empty(), |d| {
             d.child(
                 style_tnum(div(), theme::TYPE_CAPTION)
-                    .min_w(px(36.))
-                    .text_right()
                     .whitespace_nowrap()
                     .text_color(col(theme::INK))
                     .child(value.to_owned()),
@@ -6577,7 +7316,7 @@ fn render_stroke_button(
     let mut el = style_text(div(), theme::TYPE_CONTROL)
         .id(SharedString::from(format!("ui-stroke-btn-{id}")))
         .h(px(height))
-        .px(px(if ctx.in_toolbar { theme::SPACE_6 } else { theme::SPACE_8 }))
+        .px(px(theme::SPACE_8))
         .rounded(px(if ctx.in_toolbar { theme::TOOLBAR_CTL_R } else { theme::R_SM }))
         .border_1()
         .when(selected, |d| {
@@ -6596,7 +7335,7 @@ fn render_stroke_button(
         })
         .flex()
         .items_center()
-        .gap(px(if ctx.in_toolbar { theme::SPACE_4 } else { theme::SPACE_6 }))
+        .gap(px(theme::SPACE_8))
         .whitespace_nowrap()
         .flex_shrink_0()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -6804,6 +7543,29 @@ fn render_drag_handle(id: &str, tooltip: &str, dragging: bool, ctx: RenderCtx, c
     .into_any_element()
 }
 
+/// A panel icon; the busy `spinner.svg` (checking, downloading, verifying, restarting, progress
+/// toasts) turns continuously instead of standing still.
+fn ui_icon(icon: Svg, path: impl AsRef<str>) -> AnyElement {
+    spin_icon(is_spinner(path), icon)
+}
+
+/// The busy spinner (`spinner.svg`) turns once every 900 ms wherever an icon shows it.
+fn is_spinner(path: impl AsRef<str>) -> bool {
+    path.as_ref() == "spinner.svg"
+}
+
+fn spin_icon(spin: bool, icon: Svg) -> AnyElement {
+    if !spin {
+        return icon.into_any_element();
+    }
+    icon.with_animation(
+        "ui-icon-spin",
+        Animation::new(std::time::Duration::from_millis(900)).repeat(),
+        |icon, delta| icon.with_transformation(Transformation::rotate(percentage(delta))),
+    )
+    .into_any_element()
+}
+
 fn render_icon_button(
     id: &str,
     icon: &str,
@@ -6841,7 +7603,7 @@ fn render_icon_button(
             el = el.tooltip(move |_, cx| build_tooltip(tip.clone(), None, cx));
         }
         return el
-            .child(svg().path(icon.to_owned()).size(px(theme::ICO_SM)).text_color(col(theme::MUTED)))
+            .child(ui_icon(svg().path(icon.to_owned()).size(px(theme::ICO_SM)).text_color(col(theme::MUTED)), &icon))
             .into_any_element();
     }
     if matches!(id, "slideshow:prev" | "slideshow:next") {
@@ -6871,7 +7633,7 @@ fn render_icon_button(
             el = el.tooltip(move |_, cx| build_tooltip(tip.clone(), None, cx));
         }
         return el
-            .child(svg().path(icon.to_owned()).size(px(theme::ICO)).text_color(col(theme::INK)))
+            .child(ui_icon(svg().path(icon.to_owned()).size(px(theme::ICO)).text_color(col(theme::INK)), &icon))
             .into_any_element();
     }
     if id.starts_with("recent:") && id.ends_with(":pin") {
@@ -6898,7 +7660,7 @@ fn render_icon_button(
         }
         let fg = if selected { theme::INK_STRONG } else { theme::SUBTLE };
         return el
-            .child(svg().path(icon.to_owned()).size(px(theme::ICO_XS)).text_color(col(fg)))
+            .child(ui_icon(svg().path(icon.to_owned()).size(px(theme::ICO_XS)).text_color(col(fg)), &icon))
             .into_any_element();
     }
     if panel == Panel::Layers && id.starts_with("layers:toggle:") {
@@ -6925,7 +7687,7 @@ fn render_icon_button(
             el = el.tooltip(move |_, cx| build_tooltip(tip.clone(), None, cx));
         }
         return el
-            .child(svg().path(icon.to_owned()).size(px(theme::ICO_XS)).text_color(col(theme::MUTED)))
+            .child(ui_icon(svg().path(icon.to_owned()).size(px(theme::ICO_XS)).text_color(col(theme::MUTED)), &icon))
             .into_any_element();
     }
     if panel == Panel::Layers
@@ -6975,7 +7737,7 @@ fn render_icon_button(
                 }));
         }
         return el
-            .child(svg().path(icon.to_owned()).size(px(theme::ICO_XS)).text_color(col(fg)))
+            .child(ui_icon(svg().path(icon.to_owned()).size(px(theme::ICO_XS)).text_color(col(fg)), &icon))
             .into_any_element();
     }
     let is_react = ctx.in_menu && ctx.in_row;
@@ -7089,7 +7851,7 @@ fn render_icon_button(
     // `sticker:<key>` icons are reaction artwork the core draws from its own polylines, not an SVG asset.
     let art = match sticker {
         Some(key) => ui_custom::render_sticker(key, icon_size),
-        None => svg().path(icon.to_owned()).size(px(icon_size)).text_color(col(icon_color)).into_any_element(),
+        None => ui_icon(svg().path(icon.to_owned()).size(px(icon_size)).text_color(col(icon_color)), &icon).into_any_element(),
     };
     el.relative()
         .child(art)
@@ -7177,12 +7939,12 @@ fn render_toggle(
         .min_h(px(if is_flush {
             theme::AVATAR_SM
         } else if is_line_shadow {
-            theme::TOOLBAR_CTL_H
+            theme::LINE_ROW_H
         } else {
             theme::CTL_H
         }))
         .when(!is_flush, |d| {
-            d.px(px(if is_line_shadow { theme::SPACE_12 } else { theme::SPACE_6 }))
+            d.px(px(if is_line_shadow { theme::SPACE_8 } else { theme::SPACE_6 }))
                 .rounded(px(theme::R_SM))
         })
         .flex()
@@ -7408,12 +8170,12 @@ fn render_field(
     let is_layers_search = id == "layers:search";
     let is_layers_rename = id.starts_with("layers:rename:");
     let is_search = is_home_search || is_sc_filter || is_layers_search;
-    let is_readonly_link = id == "share:link";
-    let is_deep_input = matches!(id, "share:link" | "share:invite-email");
+    let is_deep_input = id == "share:invite-email";
+    let is_recovery_field = id == "devices:add:code-field";
     let is_mono_field = matches!(
         id,
-        "import-media:url-input" | "share:link" | "lan:join-link" | "sel:attach-link:url"
-    );
+        "import-media:url-input" | "lan:join-link" | "sel:attach-link:url"
+    ) || is_recovery_field;
     let is_flex_row = (ctx.in_row
         && matches!(ctx.panel, Panel::Versions | Panel::Share | Panel::Lan)
         && !is_search
@@ -7430,8 +8192,6 @@ fn render_field(
     };
     let text_style = if is_title {
         theme::TYPE_BODY_STRONG
-    } else if is_readonly_link {
-        theme::TYPE_MONO_LINK
     } else if is_mono_field {
         theme::TYPE_MONO
     } else {
@@ -7469,8 +8229,8 @@ fn render_field(
             .items_center()
             .overflow_hidden()
             .when(is_search, |d| d.child(search_icon()))
-            .when(!is_title && !is_readonly_link, |d| d.opacity(theme::OPACITY_DISABLED))
-            .text_color(col(if is_title || is_readonly_link { theme::INK_STRONG } else { theme::SUBTLE }))
+            .when(!is_title, |d| d.opacity(theme::OPACITY_DISABLED))
+            .text_color(col(if is_title { theme::INK_STRONG } else { theme::SUBTLE }))
             .child(
                 div()
                     .flex_1()
@@ -7499,7 +8259,7 @@ fn render_field(
             .child(box_el)
             .into_any_element();
     }
-    let live_change = ref_core::ui::field_is_live(id);
+    let live_change = is_recovery_field || ref_core::ui::field_is_live(id);
     let pending_title = if is_title {
         studio.pending_title_for_open_board().map(str::to_owned)
     } else {
@@ -7562,23 +8322,24 @@ fn render_field(
             cx.stop_propagation();
         })
     });
-    let forward_ui_key = is_layers_rename || id == "sel:attach-link:url";
+    let forward_ui_key = is_layers_rename || is_card_name(id) || id == "sel:attach-link:url";
     let key_panel = ctx.panel;
     let key_id = id.to_owned();
     let state_for_key = state.clone();
     let title_max = ref_core::panels::topbar::title_max_width(&studio.core, focused);
     let input_box = style_text(div(), text_style)
-        .h(px(theme::CTL_H))
+        .h(px(if is_recovery_field { 38.0 } else { theme::CTL_H }))
         .when(is_title, |d| d.w(px(title_width(display_value, focused, title_max))).px(px(theme::SPACE_4)))
         .when(is_home_search, |d| d.w(px(SEARCH_HOME_W)).px(px(theme::SPACE_4)))
         .when(is_sc_filter, |d| d.w(px(FILTER_SHORTCUTS_W)).px(px(theme::SPACE_4)))
         .when(is_layers_search, |d| d.w_full().px(px(theme::SPACE_4)))
         .when(is_settings_field, |d| d.w(px(200.0)).px(px(theme::SPACE_4)))
+        .when(is_recovery_field, |d| d.w(px(292.0)).mt(px(theme::SPACE_8)).px(px(theme::SPACE_4)))
         .when(is_flex_row, |d| d.w_full().min_w(px(80.0)).px(px(theme::SPACE_4)))
-        .when(!is_title && !is_search && !is_settings_field && !is_flex_row && ctx.in_row, |d| {
+        .when(!is_title && !is_search && !is_settings_field && !is_recovery_field && !is_flex_row && ctx.in_row, |d| {
             d.w(px(theme::FIELD_ROW_W)).px(px(theme::SPACE_4))
         })
-        .when(!is_title && !is_search && !is_settings_field && !ctx.in_row, |d| {
+        .when(!is_title && !is_search && !is_settings_field && !is_recovery_field && !ctx.in_row, |d| {
             d.w_full().px(px(theme::SPACE_4))
         })
         .rounded(px(theme::R_SM))
@@ -7637,7 +8398,7 @@ fn render_field(
                 .min_w_0()
                 .child(
                     style_input(Input::new(&state), text_style, theme::INK_STRONG)
-                        .px(px(if is_search { theme::SPACE_6 } else { 7.0 })),
+                        .px(px(if is_search { theme::SPACE_6 } else { theme::SPACE_7 })),
                 )
                 .into_any_element()
         });
@@ -8214,14 +8975,15 @@ fn stepper_button(
         el = el.opacity(theme::OPACITY_DISABLED).cursor_default();
     }
     el.child(
-        svg()
+        spin_icon(is_spinner(&icon), svg()
             .path(icon)
             .size(px(theme::ICO_XS))
-            .text_color(col(if in_toolbar { theme::TOOLBAR_INK } else { theme::MUTED })),
+            .text_color(col(if in_toolbar { theme::TOOLBAR_INK } else { theme::MUTED }))),
     )
     .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_segmented(
     id: &str,
     label: &str,
@@ -8229,21 +8991,35 @@ fn render_segmented(
     value: &str,
     show_label: bool,
     ctx: RenderCtx,
+    window: &Window,
     cx: &mut Context<Studio>,
 ) -> AnyElement {
     let panel = ctx.panel;
     let is_settings_row = (panel == Panel::Settings || id == "properties:text:align") && !label.is_empty() && !ctx.in_row;
+    let ts = theme::TYPE_CAPTION_MEDIUM;
+    let padding = if is_settings_row { theme::SPACE_11 } else { theme::SPACE_9 };
+    let content_w = options.iter().map(|choice| {
+        if choice.icon.is_some() {
+            theme::ICO_SM
+        } else {
+            measure_text_px(&choice.label, theme::FONT_SANS, ts.size, FontWeight(ts.weight as f32), window)
+        }
+    }).fold(0.0_f32, f32::max);
+    let segment_w = content_w.ceil() + 2.0 * (padding + theme::BORDER_W);
+    let track_w = segment_w * options.len() as f32
+        + theme::SPACE_2 * options.len().saturating_sub(1) as f32
+        + 2.0 * (theme::SPACE_2 + theme::BORDER_W);
     let buttons = options.iter().enumerate().map(|(index, choice)| {
         let selected = choice.value == value;
         let event_id = id.to_owned();
         let choice_value = choice.value.clone();
         let tip = choice.label.clone();
-        let ts = theme::TYPE_CAPTION_MEDIUM;
         let mut btn = style_text(div(), ts)
             .id(SharedString::from(format!("ui-seg-{id}-{index}")))
-            .when(!is_settings_row, |d| d.flex_1())
+            .w(px(segment_w))
+            .flex_shrink_0()
             .h(px(if ctx.in_toolbar { theme::TOOLBAR_CTL_H - 4. } else { theme::CTL_SM }))
-            .px(px(if is_settings_row { theme::SPACE_11 } else { theme::SPACE_9 }))
+            .px(px(padding))
             .rounded(px(if ctx.in_toolbar { theme::TOOLBAR_CTL_R - 1. } else { theme::R_XS }))
             .border_1()
             .flex()
@@ -8284,10 +9060,10 @@ fn render_segmented(
             btn = btn
                 .tooltip(move |_, cx| build_tooltip(tip.clone(), None, cx))
                 .child(
-                    svg()
+                    spin_icon(is_spinner(&icon), svg()
                         .path(icon.clone())
                         .size(px(theme::ICO_SM))
-                        .text_color(col(icon_fg)),
+                        .text_color(col(icon_fg))),
                 );
         } else {
             btn = btn.child(choice.label.clone());
@@ -8295,6 +9071,7 @@ fn render_segmented(
         btn
     });
     let track = div()
+        .w(px(track_w))
         .when(ctx.in_toolbar, |d| d.h(px(theme::TOOLBAR_CTL_H)))
         .p(px(theme::SPACE_2))
         .rounded(px(if ctx.in_toolbar { theme::TOOLBAR_CTL_R } else { theme::R_SM }))
@@ -8308,10 +9085,7 @@ fn render_segmented(
         .children(buttons);
     if is_settings_row {
         if panel == Panel::Settings {
-            let est_w = (options.iter().map(|o| o.label.chars().count()).max().unwrap_or(8) as f32 * 7.5
-                + options.len() as f32 * 24.0)
-                .max(180.0);
-            return render_settings_row(label, None, track.into_any_element(), est_w, ctx.container_width, false);
+            return render_settings_row(label, None, track.into_any_element(), track_w, ctx.container_width, false);
         }
         return div()
             .w_full()
@@ -8488,7 +9262,8 @@ fn render_table_cell(
             .into_any_element();
     }
     let state = ensure_input(studio, id, id, ctx.panel, value, "", max_len, true, false, window, cx);
-    let focused = state.read(cx).focus_handle(cx).is_focused(window);
+    let focus = state.read(cx).focus_handle(cx);
+    let focused = focus.is_focused(window);
     let cell_key = id.to_owned();
     let state_for_key = state.clone();
     let focus_inset = if focused { 2. } else { 0. };
@@ -8505,7 +9280,12 @@ fn render_table_cell(
         .flex()
         .items_start()
         .text_color(raw_col(ink_rgba))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            // The input handles caret placement on its text line. Padding and empty
+            // space below it can also take focus through the full-size cell wrapper.
+            focus.focus(window, cx);
+            cx.stop_propagation();
+        })
         .capture_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
             let ch = chord(&e.keystroke);
             if ref_core::keys::is_cancel_chord(&ch) {
@@ -8627,11 +9407,11 @@ fn render_tabs(
                     }))
                     .when_some(choice.icon.clone(), |d, path| {
                         d.child(
-                            svg()
+                            spin_icon(is_spinner(&path), svg()
                                 .path(path)
                                 .size(px(theme::ICO_SM))
                                 .flex_shrink_0()
-                                .text_color(col(if active { theme::ACCENT } else { theme::MUTED })),
+                                .text_color(col(if active { theme::ACCENT } else { theme::MUTED }))),
                         )
                     })
                     .child(
@@ -8678,11 +9458,11 @@ fn render_tabs(
                     }))
                     .when_some(choice.icon.clone(), |d, path| {
                         d.child(
-                            svg()
+                            spin_icon(is_spinner(&path), svg()
                                 .path(path)
                                 .size(px(theme::ICO_XS))
                                 .flex_shrink_0()
-                                .text_color(col(if active { theme::ACCENT } else { theme::MUTED })),
+                                .text_color(col(if active { theme::ACCENT } else { theme::MUTED }))),
                         )
                     })
                     .child(
@@ -8735,11 +9515,11 @@ fn render_tabs(
                     }))
                     .when_some(choice.icon.clone(), |d, path| {
                         d.child(
-                            svg()
+                            spin_icon(is_spinner(&path), svg()
                                 .path(path)
                                 .size(px(theme::ICO_XS))
                                 .flex_shrink_0()
-                                .text_color(col(if active { theme::INK_STRONG } else { theme::MUTED })),
+                                .text_color(col(if active { theme::INK_STRONG } else { theme::MUTED }))),
                         )
                     })
                     .child(
@@ -8853,6 +9633,7 @@ struct SelectTrigger {
     tooltip: Option<SharedString>,
     min_w: f32,
     in_toolbar: bool,
+    align_end: bool,
     selected: bool,
     open: bool,
     bounds_state: Entity<Option<Bounds<Pixels>>>,
@@ -8917,6 +9698,7 @@ impl RenderOnce for SelectTrigger {
             .active(|d| d.opacity(theme::OPACITY_PRESSED))
             .child(
                 style_text(div(), theme::TYPE_CONTROL)
+                    .when(self.align_end, |d| d.text_right())
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
@@ -8962,6 +9744,18 @@ impl RenderOnce for SelectTrigger {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Trigger width that fits the widest option label: padding, gap, chevron and border included.
+/// The shell has no text measuring here, so it estimates on the generous side: a wide (CJK)
+/// character counts as a full em, any other as 0.62 em.
+fn widest_option_trigger_w(options: &[Choice]) -> f32 {
+    let size = theme::TYPE_CONTROL.size;
+    let label_w = |text: &str| -> f32 {
+        text.chars().map(|c| if (c as u32) >= 0x2E80 { 1.0 } else { 0.62 }).sum::<f32>() * size
+    };
+    let widest = options.iter().map(|o| label_w(&o.label)).fold(0.0, f32::max);
+    (widest + theme::SPACE_11 + theme::SPACE_9 + theme::SPACE_6 + theme::ICO_XS + 2.0).ceil()
+}
+
 fn render_select(
     studio: &Studio,
     id: &str,
@@ -8993,7 +9787,8 @@ fn render_select(
     } else if is_settings_row {
         112.0
     } else if ctx.panel == Panel::Share {
-        theme::SHARE_SELECT_MIN_W
+        // Single uniform select width across the Share dialog so every control ends on one edge.
+        140.0
     } else {
         theme::SELECT_TRIGGER_MIN_W
     };
@@ -9016,6 +9811,7 @@ fn render_select(
         tooltip: (ctx.in_toolbar && !label.is_empty()).then(|| SharedString::from(label.to_owned())),
         min_w: trigger_min_w,
         in_toolbar: ctx.in_toolbar,
+        align_end: (id.starts_with("share:member:") || id.starts_with("share:guest:")) && id.ends_with(":role"),
         selected: false,
         open: false,
         bounds_state,
@@ -9087,6 +9883,8 @@ fn render_select(
                 let current = current.clone();
                 std::rc::Rc::new(move |index: usize, choice: &Choice| {
                     let chosen = choice.value == current;
+                    let is_remove = choice.value == "__remove__";
+                    let is_expires = choice.value == "__expires__";
                     let studio = studio_weak.clone();
                     let pop = pop.clone();
                     let event_id = event_id.clone();
@@ -9096,6 +9894,7 @@ fn render_select(
                         .w_full()
                         .h(px(theme::CTL_SM))
                         .px(px(theme::SPACE_9))
+                        .when(is_expires, |d| d.mt(px(theme::SPACE_4)).border_t_1().border_color(col(theme::LINE)))
                         .rounded(px(theme::R_XS))
                         .flex()
                         .items_center()
@@ -9104,7 +9903,11 @@ fn render_select(
                         // The font picker draws each family name in its own typeface.
                         .when(is_font, |d| d.font_family(SharedString::from(choice.label.clone())))
                         .when(chosen, |d| d.bg(col(theme::ACCENT_SOFT)).text_color(col(theme::ACCENT)))
-                        .when(!chosen, |d| {
+                        .when(!chosen && is_remove, |d| {
+                            d.text_color(col(theme::DANGER))
+                                .hover(|d| d.bg(col(theme::DANGER_BG)).text_color(col(theme::DANGER)))
+                        })
+                        .when(!chosen && !is_remove, |d| {
                             d.text_color(col(list_fg))
                                 .hover(move |d| d.bg(col(row_hover_bg)).text_color(col(row_hover_fg)))
                         })
@@ -9122,11 +9925,11 @@ fn render_select(
                         })
                         .when_some(choice.icon.clone(), |d, path| {
                             d.child(
-                                svg()
+                                spin_icon(is_spinner(&path), svg()
                                     .path(path)
                                     .size(px(theme::ICO_SM))
                                     .flex_shrink_0()
-                                    .text_color(col(if chosen { theme::ACCENT } else { theme::MUTED })),
+                                    .text_color(col(if chosen { theme::ACCENT } else { theme::MUTED }))),
                             )
                         })
                         .child(
@@ -9368,44 +10171,53 @@ fn render_avatar_stack(
 }
 
 fn render_badge(id: &str, label: &str, tone: BadgeTone, icon: Option<&str>, dot: bool) -> Div {
-    if id.starts_with("share:privacy:") && id.ends_with(":icon") {
-        return div()
-            .mt(px(theme::SPACE_2))
-            .size(px(theme::ICO_SM))
-            .flex_shrink_0()
-            .when_some(icon, |d, path| d.child(svg().path(path.to_owned()).size(px(theme::ICO_SM)).text_color(col(theme::MUTED))));
+    if id == "devices:add:icon" {
+        if icon == Some("device-pair.svg") {
+            return div().w(px(88.0)).h(px(30.0)).mb(px(theme::SPACE_6))
+                .flex().items_center().justify_center().flex_shrink_0()
+                .child(svg().path("device-pair.svg").w(px(88.0)).h(px(30.0)).text_color(col(theme::MUTED)));
+        }
+        let (fg, bg, border) = match tone {
+            BadgeTone::Live => (theme::LIVE, theme::LIVE_SOFT, theme::LIVE_BORDER),
+            BadgeTone::Danger => (theme::DANGER, theme::DANGER_BG, theme::DANGER_BORDER),
+            BadgeTone::Warn => (theme::WARN, theme::WARN_SOFT, theme::WARN_BORDER),
+            _ => (theme::MUTED, theme::WELL_BG, theme::LINE_STRONG),
+        };
+        return div().size(px(44.0)).mb(px(theme::SPACE_6)).rounded_full()
+            .bg(col(bg)).border_1().border_color(col(border))
+            .flex().items_center().justify_center().flex_shrink_0()
+            .when_some(icon, |d, path| {
+                d.child(ui_icon(svg().path(path.to_owned()).size(px(22.0)).text_color(col(fg)), path))
+            });
     }
-    // `.live-badge`: plain green dot and label flush with the right edge, no pill.
-    if id == "share:live-badge" {
-        return style_text(div(), theme::TYPE_CAPTION_MEDIUM)
-            .flex()
-            .items_center()
-            .gap(px(theme::SPACE_6))
-            .text_color(col(theme::LIVE))
-            .whitespace_nowrap()
-            .flex_shrink_0()
-            .when(dot, |d| {
-                d.child(div().size(px(theme::DOT_SIZE)).rounded_full().bg(col(theme::LIVE)).flex_shrink_0())
-            })
+    // How many people wait to be let in, beside Share.
+    if id == "topbar:share-count" {
+        return div().min_w(px(theme::ICO)).h(px(theme::ICO)).px(px(theme::SPACE_4)).flex_shrink_0()
+            .rounded_full().flex().items_center().justify_center()
+            .bg(col(theme::DANGER_BG)).text_color(col(theme::DANGER))
+            .text_size(px(theme::TYPE_BADGE.size))
             .child(label.to_owned());
     }
-    // `.status-strip`: plain live dot and muted status line under a hairline, no pill.
+    // `.status-strip`: a toned dot and the whole status line, wrapping, no pill.
     if id == "share:status" {
-        let dot_c = if tone == BadgeTone::Live { theme::LIVE } else { theme::MUTED };
+        let dot_c = match tone {
+            BadgeTone::Live => theme::LIVE,
+            BadgeTone::Warn => theme::WARN,
+            BadgeTone::Danger => theme::DANGER,
+            BadgeTone::Gold => theme::ACCENT,
+            _ => theme::SUBTLE,
+        };
         return style_text(div(), theme::TYPE_CAPTION)
-            .w_full()
-            .mt(px(theme::SPACE_9))
-            .pt(px(theme::SPACE_9))
-            .border_t_1()
-            .border_color(col(theme::LINE_SOFT))
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
-            .gap(px(theme::SPACE_7))
-            .text_color(col(theme::MUTED))
+            .gap(px(theme::SPACE_8))
+            .text_color(col(theme::INK))
             .when(dot, |d| {
-                d.child(div().size(px(theme::DOT_SIZE)).rounded_full().bg(col(dot_c)).flex_shrink_0())
+                d.child(div().size(px(8.0)).rounded_full().bg(col(dot_c)).flex_shrink_0())
             })
-            .child(label.to_owned());
+            .child(div().flex_1().min_w_0().line_height(relative(1.45)).child(label.to_owned()));
     }
     // `.session-left`: the live dot and the sharing line, no pill.
     if id == "lan:state" {
@@ -9417,48 +10229,8 @@ fn render_badge(id: &str, label: &str, tone: BadgeTone, icon: Option<&str>, dot:
     // `.foot-status`: a quiet line with its icon, no pill.
     if id == "lan:foot-status" {
         return style_text(div(), theme::TYPE_CAPTION).flex().items_center().gap(px(theme::SPACE_6)).text_color(col(theme::MUTED))
-            .when_some(icon, |d, path| d.child(svg().path(path.to_owned()).size(px(theme::ICO_SM)).text_color(col(theme::MUTED))))
+            .when_some(icon, |d, path| d.child(ui_icon(svg().path(path.to_owned()).size(px(theme::ICO_SM)).text_color(col(theme::MUTED)), &path)))
             .child(label.to_owned());
-    }
-    // `.status-left` inside `.wait-status-row`: plain status dot + ink text, no pill.
-    if id == "share:wait-status:left" {
-        let dot_c = match tone {
-            BadgeTone::Live => theme::LIVE,
-            BadgeTone::Warn => theme::WARN,
-            BadgeTone::Danger => theme::DANGER,
-            BadgeTone::Gold => theme::ACCENT,
-            _ => theme::MUTED,
-        };
-        return style_text(div(), theme::TYPE_CAPTION)
-            .flex()
-            .items_center()
-            .gap(px(theme::SPACE_7))
-            .text_color(col(theme::INK))
-            .min_w_0()
-            .when(dot, |d| {
-                d.child(div().size(px(theme::DOT_SIZE)).rounded_full().bg(col(dot_c)).flex_shrink_0())
-            })
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .child(label.to_owned()),
-            );
-    }
-    if matches!(id, "share:signin-icon" | "share:wait-icon") {
-        return div()
-            .size(px(theme::WAIT_ICON_SIZE))
-            .rounded(px(theme::R_SM))
-            .bg(col(theme::ISLAND_RAISED))
-            .border_1()
-            .border_color(col(theme::LINE_STRONG))
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .when_some(icon, |d, path| d.child(svg().path(path.to_owned()).size(px(theme::ICO)).text_color(col(theme::INK_STRONG))));
     }
     if id.starts_with("comments:entry:prio:") {
         let dot_col = match tone {
@@ -9510,11 +10282,11 @@ fn render_badge(id: &str, label: &str, tone: BadgeTone, icon: Option<&str>, dot:
             })
             .when_some(icon, |d, path| {
                 d.child(
-                    svg()
+                    spin_icon(is_spinner(&path), svg()
                         .path(path.to_owned())
                         .size(px(theme::ICO_SM))
                         .flex_shrink_0()
-                        .text_color(col(theme::MUTED)),
+                        .text_color(col(theme::MUTED))),
                 )
             })
             .child(label.to_owned());
@@ -9557,10 +10329,10 @@ fn render_badge(id: &str, label: &str, tone: BadgeTone, icon: Option<&str>, dot:
             .flex_shrink_0()
             .when_some(icon, |d, path| {
                 d.child(
-                    svg()
+                    spin_icon(is_spinner(&path), svg()
                         .path(path.to_owned())
                         .size(px(theme::ICO_SM))
-                        .text_color(col(theme::MUTED)),
+                        .text_color(col(theme::MUTED))),
                 )
             })
             .child(
@@ -9579,10 +10351,10 @@ fn render_badge(id: &str, label: &str, tone: BadgeTone, icon: Option<&str>, dot:
             .whitespace_nowrap()
             .when_some(icon, |d, path| {
                 d.child(
-                    svg()
+                    spin_icon(is_spinner(&path), svg()
                         .path(path.to_owned())
                         .size(px(theme::ICO_SM))
-                        .text_color(col(theme::WARN)),
+                        .text_color(col(theme::WARN))),
                 )
             })
             .child(label.to_owned());
@@ -9601,10 +10373,10 @@ fn render_badge(id: &str, label: &str, tone: BadgeTone, icon: Option<&str>, dot:
             .flex_shrink_0()
             .when_some(icon, |d, path| {
                 d.child(
-                    svg()
+                    spin_icon(is_spinner(&path), svg()
                         .path(path.to_owned())
                         .size(px(theme::ICO_XS))
-                        .text_color(col(theme::WARN)),
+                        .text_color(col(theme::WARN))),
                 )
             });
     }
@@ -9615,7 +10387,7 @@ fn render_badge(id: &str, label: &str, tone: BadgeTone, icon: Option<&str>, dot:
             .justify_center()
             .flex_shrink_0()
             .when_some(icon, |d, path| {
-                d.child(svg().path(path.to_owned()).size(px(theme::ICO)).text_color(col(theme::ACCENT)))
+                d.child(ui_icon(svg().path(path.to_owned()).size(px(theme::ICO)).text_color(col(theme::ACCENT)), &path))
             });
     }
     if id == "toasts:startup-error:icon" {
@@ -9628,7 +10400,7 @@ fn render_badge(id: &str, label: &str, tone: BadgeTone, icon: Option<&str>, dot:
             .justify_center()
             .flex_shrink_0()
             .when_some(icon, |d, path| {
-                d.child(svg().path(path.to_owned()).size(px(theme::ICO)).text_color(col(theme::DANGER)))
+                d.child(ui_icon(svg().path(path.to_owned()).size(px(theme::ICO)).text_color(col(theme::DANGER)), &path))
             });
     }
     if id == "toasts:update-banner:badge" {
@@ -9650,7 +10422,7 @@ fn render_badge(id: &str, label: &str, tone: BadgeTone, icon: Option<&str>, dot:
                 d.child(div().size(px(theme::DOT_SIZE)).rounded(px(theme::R_PILL)).bg(col(dot_col)).flex_shrink_0())
             })
             .when_some(icon, |d, path| {
-                d.child(svg().path(path.to_owned()).size(px(theme::ICO_SM)).flex_shrink_0().text_color(col(dot_col)))
+                d.child(ui_icon(svg().path(path.to_owned()).size(px(theme::ICO_SM)).flex_shrink_0().text_color(col(dot_col)), &path))
             })
             .child(label.to_owned());
     }
@@ -9666,7 +10438,7 @@ fn render_badge(id: &str, label: &str, tone: BadgeTone, icon: Option<&str>, dot:
             .justify_center()
             .flex_shrink_0()
             .when_some(icon, |d, path| {
-                d.child(svg().path(path.to_owned()).size(px(theme::ICO)).text_color(col(theme::ACCENT)))
+                d.child(ui_icon(svg().path(path.to_owned()).size(px(theme::ICO)).text_color(col(theme::ACCENT)), &path))
             });
     }
     if matches!(id, "empty:fan:1" | "empty:fan:2" | "empty:fan:3") {
@@ -9683,7 +10455,7 @@ fn render_badge(id: &str, label: &str, tone: BadgeTone, icon: Option<&str>, dot:
             .items_center()
             .justify_center()
             .when_some(icon, |d, path| {
-                d.child(svg().path(path.to_owned()).size(px(theme::ICO)).text_color(col(fg)))
+                d.child(ui_icon(svg().path(path.to_owned()).size(px(theme::ICO)).text_color(col(fg)), &path))
             });
     }
     if id == "empty:drop-hint:file" {
@@ -9703,7 +10475,7 @@ fn render_badge(id: &str, label: &str, tone: BadgeTone, icon: Option<&str>, dot:
             .gap(px(7.0))
             .whitespace_nowrap()
             .when_some(icon, |d, path| {
-                d.child(svg().path(path.to_owned()).size(px(theme::ICO_SM)).flex_shrink_0().text_color(col(theme::MUTED)))
+                d.child(ui_icon(svg().path(path.to_owned()).size(px(theme::ICO_SM)).flex_shrink_0().text_color(col(theme::MUTED)), &path))
             })
             .child(
                 div()
@@ -9727,7 +10499,7 @@ fn render_badge(id: &str, label: &str, tone: BadgeTone, icon: Option<&str>, dot:
             .flex_shrink_0()
             .child(label.to_owned());
     }
-    if matches!(id, "toasts:access-request:icon" | "toasts:access-wait:icon") {
+    if matches!(id, "toasts:access-request:icon" | "toasts:access-wait:icon" | "toasts:invite-ask:icon" | "toasts:board-gone:icon" | "toasts:board-offer:icon") {
         return div()
             .size(px(theme::TOAST_ICO_SIZE))
             .rounded(px(theme::R_SM))
@@ -9740,10 +10512,10 @@ fn render_badge(id: &str, label: &str, tone: BadgeTone, icon: Option<&str>, dot:
             .flex_shrink_0()
             .when_some(icon, |d, path| {
                 d.child(
-                    svg()
+                    spin_icon(is_spinner(&path), svg()
                         .path(path.to_owned())
                         .size(px(theme::ICO))
-                        .text_color(col(theme::INK)),
+                        .text_color(col(theme::INK))),
                 )
             });
     }
@@ -9752,7 +10524,7 @@ fn render_badge(id: &str, label: &str, tone: BadgeTone, icon: Option<&str>, dot:
     let is_size_pill = id == "import-progress:size";
     let is_status_ink = id == "lan:state";
     let is_peer_activity = id.starts_with("lan:peer:") && id.ends_with(":activity");
-    let is_caption_pill = id == "share:account:tag" || is_peer_activity;
+    let is_caption_pill = is_peer_activity;
     let (bg, border, fg, dot_color) = if is_quiet_pill {
         (theme::ISLAND_QUIET_BG, theme::LINE_SOFT, theme::MUTED, theme::MUTED)
     } else if is_size_pill {
@@ -9832,11 +10604,11 @@ fn render_badge(id: &str, label: &str, tone: BadgeTone, icon: Option<&str>, dot:
     }
     if let Some(path) = icon {
         pill = pill.child(
-            svg()
+            spin_icon(is_spinner(&path), svg()
                 .path(path.to_owned())
                 .size(px(theme::ICO_XS))
                 .flex_shrink_0()
-                .text_color(col(fg)),
+                .text_color(col(fg))),
         );
     }
     if id == "topbar:following:label" {
@@ -9850,6 +10622,185 @@ fn render_badge(id: &str, label: &str, tone: BadgeTone, icon: Option<&str>, dot:
         );
     }
     pill.child(label.to_owned())
+}
+
+/// Split a display shortcut into key cells: multi-char ASCII tokens (`F2`, `Esc`, `Ctrl`, `1:1`) stay
+/// grouped in one auto-width cell; every modifier/arrow/symbol/single letter gets its own fixed cell.
+fn split_shortcut_cells(keys: &str) -> Vec<&str> {
+    let mut cells = Vec::new();
+    let trimmed = keys.trim();
+    if trimmed.is_empty() {
+        return cells;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &trimmed[i..];
+        let Some(ch) = rest.chars().next() else { break };
+        if ch.is_whitespace() || (ch == '+' && trimmed.len() > 1) {
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() {
+            let start = i;
+            let mut end = i + ch.len_utf8();
+            while end < bytes.len() {
+                let nb = bytes[end];
+                if nb.is_ascii_alphanumeric() || nb == b':' {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            let token = &trimmed[start..end];
+            if token.len() > 1 && token.chars().all(|c| c.is_ascii_alphanumeric() || c == ':') {
+                cells.push(token);
+                i = end;
+            } else {
+                cells.push(&trimmed[start..start + ch.len_utf8()]);
+                i = start + ch.len_utf8();
+            }
+        } else {
+            cells.push(&trimmed[i..i + ch.len_utf8()]);
+            i += ch.len_utf8();
+        }
+    }
+    cells
+}
+
+/// Measure the natural advance width of `text` using GPUI's active text system.
+fn measure_text_px(
+    text: &str,
+    font_family: &'static str,
+    size: f32,
+    weight: FontWeight,
+    window: &Window,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let run = TextRun {
+        len: text.len(),
+        font: Font {
+            family: font_family.into(),
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight,
+            style: FontStyle::Normal,
+        },
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    f32::from(window.text_system().shape_line(text.to_owned().into(), px(size), &[run], None).width)
+}
+
+/// Measure the outer width of a menu surface so every row fits without truncating
+/// (`icon + label natural width + >=24px gap + shortcut cells or chevron/check + padding`),
+/// clamping only between `min_w` and `max_w` (window width minus margins).
+pub(crate) fn measure_menu_width(
+    node: &Node,
+    extra_labels: &[String],
+    min_w: f32,
+    max_w: f32,
+    window: &Window,
+) -> f32 {
+    let row_pad = 2.0 * theme::SPACE_9;
+    let ctrl_weight = FontWeight(theme::TYPE_CONTROL.weight as f32);
+    let cap_weight = FontWeight(theme::TYPE_CAPTION_STRONG.weight as f32);
+    let mut widest = 0.0_f32;
+    for child in &node.children {
+        let w = match &child.widget {
+            Widget::Button { label, icon, shortcut, selected, danger, swatch, .. } => {
+                let left = if icon.is_some() || swatch.is_some() {
+                    theme::ICO_SM + theme::SPACE_8
+                } else {
+                    0.0
+                };
+                let label_w = measure_text_px(label, theme::FONT_SANS, theme::TYPE_CONTROL.size, ctrl_weight, window);
+                let trailing = if shortcut.as_deref() == Some(">") {
+                    theme::MENU_KBD_GAP + theme::ICO_XS
+                } else {
+                    let mut t = 0.0_f32;
+                    if child.checked.is_some() {
+                        t += theme::SPACE_8 + theme::ICO_SM + 2.0;
+                    } else if *selected && !*danger {
+                        t += theme::SPACE_8 + theme::ICO_XS;
+                    }
+                    if let Some(sc) = shortcut.as_deref().filter(|s| !s.is_empty()) {
+                        let cells = split_shortcut_cells(sc);
+                        let cells_w: f32 = cells
+                            .iter()
+                            .map(|c| {
+                                measure_text_px(
+                                    c,
+                                    theme::FONT_SANS,
+                                    theme::TYPE_KBD_MENU.size,
+                                    FontWeight::NORMAL,
+                                    window,
+                                )
+                                // Key symbols (⌥⇧⌘↑) are not in the sans face: unfallen shaping under-reports
+                                // them, while the renderer falls back to a ~1em symbol glyph.
+                                .max(theme::TYPE_KBD_MENU.size)
+                            })
+                            .sum();
+                        let gaps = theme::MENU_KBD_CELL_GAP * cells.len().saturating_sub(1) as f32;
+                        // Row flex gap (SPACE_8) + the cells' own left padding (MENU_KBD_GAP).
+                        t += theme::SPACE_8 + theme::MENU_KBD_GAP + cells_w + gaps;
+                    }
+                    t
+                };
+                row_pad + left + label_w + trailing
+            }
+            Widget::Text { text, .. } => {
+                let s = if child.id.starts_with("ctx:sec:") { text.to_uppercase() } else { text.clone() };
+                row_pad + measure_text_px(&s, theme::FONT_SANS, theme::TYPE_CAPTION_STRONG.size, cap_weight, window)
+            }
+            Widget::Row { gap, .. } if child.id == "ctx:reactions" => {
+                2.0 * theme::SPACE_4
+                    + child.children.len() as f32 * theme::CTL_SM
+                    + child.children.len().saturating_sub(1) as f32 * gap
+            }
+            _ => 0.0,
+        };
+        widest = widest.max(w);
+    }
+    for label in extra_labels {
+        let w = row_pad
+            + theme::ICO_SM
+            + theme::SPACE_8
+            + measure_text_px(label, theme::FONT_SANS, theme::TYPE_CONTROL.size, ctrl_weight, window);
+        widest = widest.max(w);
+    }
+    let outer_pad = 2.0 * (theme::SPACE_5 + theme::BORDER_W) + 2.0;
+    (widest + outer_pad).ceil().clamp(min_w.min(max_w), max_w)
+}
+
+/// Menu hotkey rendered as a tight row of centred key cells (13px, glyph's own advance, 1px gap),
+/// right-aligned with at least `MENU_KBD_GAP` from the label so the last cell aligns across every row.
+fn render_menu_kbd(keys: &str) -> Div {
+    let mut row = div()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(px(theme::MENU_KBD_CELL_GAP))
+        .flex_shrink_0()
+        .pl(px(theme::MENU_KBD_GAP));
+    for cell in split_shortcut_cells(keys) {
+        let box_el = style_text(div(), theme::TYPE_KBD_MENU)
+            .font_family(theme::FONT_SANS)
+            .font_weight(FontWeight::NORMAL)
+            .text_color(col(theme::MUTED))
+            .h(px(18.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .whitespace_nowrap()
+            .flex_shrink_0();
+        row = row.child(box_el.child(cell.to_owned()));
+    }
+    row
 }
 
 fn render_kbd_chip(keys: &str, boxed: bool) -> Div {
@@ -10104,7 +11055,7 @@ fn render_toast(
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .child(svg().path(icon_path).size(px(theme::ICO)).text_color(col(ico_fg)));
+        .child(ui_icon(svg().path(icon_path).size(px(theme::ICO)).text_color(col(ico_fg)), &icon_path));
     let copy = div()
         .flex_1()
         .min_w_0()
@@ -10143,12 +11094,13 @@ fn render_toast(
                 .gap(px(theme::SPACE_12))
         })
         .when(!is_version_alert, |d| {
-            d.w(px(theme::TOAST_W))
-                .max_w_full()
-                .pl(px(theme::SPACE_14))
-                .pr(px(theme::SPACE_11))
-                .py(px(theme::SPACE_11))
-                .gap(px(theme::SPACE_11))
+            // As wide as the message (up to the stack width), right-aligned in the stack.
+            d.max_w(px(theme::TOAST_W))
+                .ml_auto()
+                .pl(px(theme::SPACE_10))
+                .pr(px(theme::SPACE_8))
+                .py(px(theme::SPACE_8))
+                .gap(px(theme::SPACE_10))
         })
         .rounded(px(theme::R_MD))
         .bg(col(theme::ISLAND_SOLID))
@@ -10233,7 +11185,7 @@ fn render_colors(
 ) -> AnyElement {
     let is_clear = value.is_empty() || value.eq_ignore_ascii_case("transparent");
     let panel = ctx.panel;
-    if spectrum.is_none() {
+    let mut out = if spectrum.is_none() {
         let swatch_items = swatches.iter().enumerate().map(|(index, choice)| {
             let chosen = !is_clear && value.eq_ignore_ascii_case(&choice.value);
             let event_id = id.to_owned();
@@ -10314,281 +11266,65 @@ fn render_colors(
                 .child(ref_core::i18n::tr(ref_core::panels::selection::NO_FILL));
             out = out.child(none_btn);
         }
-        return out.into_any_element();
-    }
-
-    let spec = spectrum.expect("spectrum present");
-    let sv_bounds = studio
-        .ui_sliders
-        .entry(format!("{id}:sv"))
-        .or_insert_with(|| Rc::new(Cell::new(None)))
-        .clone();
-    let sv_measure = sv_bounds.clone();
-    let sv_hue_rgba = spec.hue_rgba;
-    let sv_canvas = canvas(
-        move |area, _, _| sv_measure.set(Some(area)),
-        move |bounds, _, window, _| {
-            window.paint_quad(PaintQuad {
-                bounds,
-                corner_radii: Corners::default(),
-                background: linear_gradient(
-                    90.0,
-                    linear_color_stop(raw_col(theme::COLOR_SPECTRUM_WHITE), 0.0),
-                    linear_color_stop(raw_col(sv_hue_rgba), 1.0),
-                ),
-                border_widths: Edges::default(),
-                border_color: transparent_black(),
-                border_style: BorderStyle::Solid,
-            });
-            window.paint_quad(PaintQuad {
-                bounds,
-                corner_radii: Corners::default(),
-                background: linear_gradient(
-                    180.0,
-                    linear_color_stop(col(theme::COLOR_SPECTRUM_CLEAR), 0.0),
-                    linear_color_stop(col(theme::COLOR_SPECTRUM_BLACK), 1.0),
-                ),
-                border_widths: Edges::default(),
-                border_color: transparent_black(),
-                border_style: BorderStyle::Solid,
-            });
-        },
-    )
-    .size_full();
-    let sv_marker = div()
-        .absolute()
-        .left(relative(spec.sat))
-        .top(relative(1.0 - spec.val))
-        .ml(px(-theme::COLOR_MARKER_SIZE / 2.0))
-        .mt(px(-theme::COLOR_MARKER_SIZE / 2.0))
-        .size(px(theme::COLOR_MARKER_SIZE))
-        .rounded(px(theme::R_PILL))
-        .bg(raw_col(spec.current_rgba))
-        .border_2()
-        .border_color(raw_col(theme::COLOR_MARKER_RING))
-        .shadow(color_marker_shadows());
-    let sv_id = id.to_owned();
-    let sv_down_bounds = sv_bounds;
-    let sv_box = div()
-        .id(SharedString::from(format!("ui-color-sv-{id}")))
-        .relative()
-        .w_full()
-        .h(px(theme::COLOR_SPECTRUM_H))
-        .cursor_pointer()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                blur_color_inputs(this, window, cx);
-                let drag = shell::ColorDrag {
-                    panel,
-                    base_id: sv_id.clone(),
-                    kind: shell::ColorDragKind::Sv,
-                    bounds: sv_down_bounds.clone(),
-                };
-                this.shell_ui.dragging_color = Some(drag.clone());
-                this.apply_color_drag(&drag, e.position, window, cx);
-            }),
-        )
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(px(theme::COLOR_SPECTRUM_R))
-                .overflow_hidden()
-                .border_1()
-                .border_color(col(theme::SWATCH_BORDER))
-                .child(sv_canvas),
-        )
-        .child(sv_marker);
-
-    let hue_bounds = studio
-        .ui_sliders
-        .entry(format!("{id}:hue"))
-        .or_insert_with(|| Rc::new(Cell::new(None)))
-        .clone();
-    let hue_measure = hue_bounds.clone();
-    let hue_canvas = canvas(
-        move |area, _, _| hue_measure.set(Some(area)),
-        |bounds, _, window, _| {
-            let ox = f32::from(bounds.origin.x);
-            let oy = f32::from(bounds.origin.y);
-            let w = f32::from(bounds.size.width);
-            let h = f32::from(bounds.size.height);
-            let stops = ref_core::color::HUE_STOPS;
-            for i in 0..6 {
-                let x0 = ox + w * (i as f32 / 6.0);
-                let x1 = ox + w * ((i + 1) as f32 / 6.0);
-                let seg_w = (x1 - x0) + if i < 5 { 0.5 } else { 0.0 };
+        out
+    } else {
+        let spec = spectrum.expect("spectrum present");
+        let sv_bounds = studio
+            .ui_sliders
+            .entry(format!("{id}:sv"))
+            .or_insert_with(|| Rc::new(Cell::new(None)))
+            .clone();
+        let sv_measure = sv_bounds.clone();
+        let sv_hue_rgba = spec.hue_rgba;
+        let sv_canvas = canvas(
+            move |area, _, _| sv_measure.set(Some(area)),
+            move |bounds, _, window, _| {
                 window.paint_quad(PaintQuad {
-                    bounds: Bounds { origin: point(px(x0), px(oy)), size: size(px(seg_w), px(h)) },
+                    bounds,
                     corner_radii: Corners::default(),
                     background: linear_gradient(
                         90.0,
-                        linear_color_stop(raw_col(stops[i]), 0.0),
-                        linear_color_stop(raw_col(stops[i + 1]), 1.0),
+                        linear_color_stop(raw_col(theme::COLOR_SPECTRUM_WHITE), 0.0),
+                        linear_color_stop(raw_col(sv_hue_rgba), 1.0),
                     ),
                     border_widths: Edges::default(),
                     border_color: transparent_black(),
                     border_style: BorderStyle::Solid,
                 });
-            }
-        },
-    )
-    .size_full();
-    let hue_frac = (spec.hue / 360.0).clamp(0.0, 1.0);
-    let hue_marker = div()
-        .absolute()
-        .left(relative(hue_frac))
-        .top(px((theme::COLOR_HUE_H - theme::COLOR_MARKER_SIZE) / 2.0))
-        .ml(px(-theme::COLOR_MARKER_SIZE / 2.0))
-        .size(px(theme::COLOR_MARKER_SIZE))
-        .rounded(px(theme::R_PILL))
-        .bg(raw_col(spec.hue_rgba))
-        .border_2()
-        .border_color(raw_col(theme::COLOR_MARKER_RING))
-        .shadow(color_marker_shadows());
-    let hue_id = id.to_owned();
-    let hue_down_bounds = hue_bounds;
-    let hue_bar = div()
-        .id(SharedString::from(format!("ui-color-hue-{id}")))
-        .relative()
-        .w_full()
-        .h(px(theme::COLOR_HUE_H))
-        .cursor_pointer()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                blur_color_inputs(this, window, cx);
-                let drag = shell::ColorDrag {
-                    panel,
-                    base_id: hue_id.clone(),
-                    kind: shell::ColorDragKind::Hue,
-                    bounds: hue_down_bounds.clone(),
-                };
-                this.shell_ui.dragging_color = Some(drag.clone());
-                this.apply_color_drag(&drag, e.position, window, cx);
-            }),
+                window.paint_quad(PaintQuad {
+                    bounds,
+                    corner_radii: Corners::default(),
+                    background: linear_gradient(
+                        180.0,
+                        linear_color_stop(col(theme::COLOR_SPECTRUM_CLEAR), 0.0),
+                        linear_color_stop(col(theme::COLOR_SPECTRUM_BLACK), 1.0),
+                    ),
+                    border_widths: Edges::default(),
+                    border_color: transparent_black(),
+                    border_style: BorderStyle::Solid,
+                });
+            },
         )
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(px(theme::R_PILL))
-                .overflow_hidden()
-                .border_1()
-                .border_color(col(theme::SWATCH_BORDER))
-                .child(hue_canvas),
-        )
-        .child(hue_marker);
-
-    let mut out = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(theme::SPACE_8))
-        .when(!label.is_empty(), |d| {
-            d.child(
-                style_text(div(), theme::TYPE_CAPTION_MEDIUM)
-                    .text_color(col(theme::MUTED))
-                    .child(label.to_owned()),
-            )
-        })
-        .child(sv_box)
-        .child(hue_bar);
-
-    if !swatches.is_empty() {
-        let swatch_items = swatches.iter().enumerate().map(|(index, choice)| {
-            let chosen = !is_clear && value.eq_ignore_ascii_case(&choice.value);
-            let event_id = format!("{id}:swatch");
-            let choice_value = choice.value.clone();
-            let tip = choice.label.clone();
-            div()
-                .id(SharedString::from(format!("ui-swatch-{id}-{index}")))
-                .w_full()
-                .h(px(theme::SWATCH_SIZE))
-                .rounded(px(theme::R_CHIP))
-                .bg(raw_col(frame::color(&choice.value)))
-                .cursor_pointer()
-                .border_1()
-                .when(chosen, |d| d.border_color(col(theme::ACCENT)).shadow(focus_ring_shadow()))
-                .when(!chosen, |d| d.border_color(col(theme::SWATCH_BORDER)))
-                .tooltip(move |_, cx| build_tooltip(tip.clone(), None, cx))
-                .hover(|d| d.border_color(col(theme::INK_STRONG)))
-                .active(|d| d.opacity(theme::OPACITY_PRESSED))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    blur_color_inputs(this, window, cx);
-                    this.dispatch_event(
-                        Event::Ui(panel, event_id.clone(), Value::Text(choice_value.clone())),
-                        window,
-                        cx,
-                    );
-                }))
-        });
-        let cols = if swatches.len() >= 8 { 8 } else { swatches.len().max(1) as u16 };
-        out = out.child(
-            div()
-                .w_full()
-                .grid()
-                .grid_cols(cols)
-                .gap(px(theme::SPACE_5))
-                .children(swatch_items),
-        );
-    }
-
-    let mut channel_rows = Vec::with_capacity(3);
-    for (ch, ch_label) in ref_core::ui::RGB_CHANNELS.into_iter().enumerate() {
-        let frac = (spec.rgb[ch] as f32 / 255.0).clamp(0.0, 1.0);
-        let ch_key = format!("{id}:rgb:{ch}");
-        let ch_bounds = studio
-            .ui_sliders
-            .entry(ch_key.clone())
-            .or_insert_with(|| Rc::new(Cell::new(None)))
-            .clone();
-        let ch_measure = ch_bounds.clone();
-        let measure = canvas(
-            move |area, _, _| ch_measure.set(Some(area)),
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .inset_0()
         .size_full();
-        let track = div()
+        let sv_marker = div()
+            .absolute()
+            .left(relative(spec.sat))
+            .top(relative(1.0 - spec.val))
+            .ml(px(-theme::COLOR_MARKER_SIZE / 2.0))
+            .mt(px(-theme::COLOR_MARKER_SIZE / 2.0))
+            .size(px(theme::COLOR_MARKER_SIZE))
+            .rounded(px(theme::R_PILL))
+            .bg(raw_col(spec.current_rgba))
+            .border_2()
+            .border_color(raw_col(theme::COLOR_MARKER_RING))
+            .shadow(color_marker_shadows());
+        let sv_id = id.to_owned();
+        let sv_down_bounds = sv_bounds;
+        let sv_box = div()
+            .id(SharedString::from(format!("ui-color-sv-{id}")))
             .relative()
             .w_full()
-            .h(px(theme::SLIDER_TRACK_H))
-            .rounded(px(theme::R_PILL))
-            .bg(col(theme::SLIDER_TRACK_BG))
-            .flex()
-            .items_center()
-            .child(
-                div()
-                    .h_full()
-                    .w(relative(frac))
-                    .rounded(px(theme::R_PILL))
-                    .bg(col(theme::ACCENT)),
-            )
-            .child(
-                div()
-                    .size(px(theme::SLIDER_THUMB_SIZE))
-                    .ml(px(-theme::SLIDER_THUMB_SIZE / 2.0))
-                    .rounded(px(theme::R_PILL))
-                    .bg(col(theme::INK_STRONG))
-                    .border_2()
-                    .border_color(col(theme::ACCENT))
-                    .shadow(shadows(&theme::SHADOW_SLIDER_THUMB))
-                    .flex_shrink_0(),
-            );
-        let base_for_drag = id.to_owned();
-        let hit = div()
-            .id(SharedString::from(format!("ui-color-ch-{id}-{ch}")))
-            .relative()
-            .flex_1()
-            .h(px(theme::COLOR_CHANNEL_H))
-            .flex()
-            .items_center()
+            .h(px(theme::COLOR_SPECTRUM_H))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -10597,82 +11333,299 @@ fn render_colors(
                     blur_color_inputs(this, window, cx);
                     let drag = shell::ColorDrag {
                         panel,
-                        base_id: base_for_drag.clone(),
-                        kind: shell::ColorDragKind::Channel(ch),
-                        bounds: ch_bounds.clone(),
+                        base_id: sv_id.clone(),
+                        kind: shell::ColorDragKind::Sv,
+                        bounds: sv_down_bounds.clone(),
                     };
                     this.shell_ui.dragging_color = Some(drag.clone());
                     this.apply_color_drag(&drag, e.position, window, cx);
                 }),
             )
-            .child(track)
-            .child(measure);
-        let ch_val = spec.rgb[ch].to_string();
-        let ch_input_state = ensure_input_live(
-            studio,
-            &ch_key,
-            &ch_key,
-            panel,
-            &ch_val,
-            "0",
-            3,
-            true,
-            InputLive::Byte,
-            window,
-            cx,
-        );
-        let ch_focused = ch_input_state.read(cx).focus_handle(cx).is_focused(window);
-        let ch_box = style_text(div(), theme::TYPE_MONO)
-            .w(px(theme::COLOR_CHANNEL_W))
-            .h(px(theme::COLOR_CHANNEL_H))
-            .px(px(theme::SPACE_2))
-            .rounded(px(theme::R_SWATCH))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .border_1()
-            .border_color(col(if ch_focused { theme::ACCENT } else { theme::LIVE_LABEL_LINE }))
-            .when(ch_focused, |d| d.bg(col(theme::WELL_BG)).shadow(focus_ring_shadow()))
-            .when(!ch_focused, |d| d.hover(|h| h.bg(col(theme::WELL_BG)).border_color(col(theme::LINE))))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                div().flex_1().min_w_0().child(
-                    style_input(Input::new(&ch_input_state), theme::TYPE_MONO, theme::INK)
-                        .px(px(theme::SPACE_2)),
-                ),
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(theme::COLOR_SPECTRUM_R))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(col(theme::SWATCH_BORDER))
+                    .child(sv_canvas),
+            )
+            .child(sv_marker);
+
+        let hue_bounds = studio
+            .ui_sliders
+            .entry(format!("{id}:hue"))
+            .or_insert_with(|| Rc::new(Cell::new(None)))
+            .clone();
+        let hue_measure = hue_bounds.clone();
+        let hue_canvas = canvas(
+            move |area, _, _| hue_measure.set(Some(area)),
+            |bounds, _, window, _| {
+                let ox = f32::from(bounds.origin.x);
+                let oy = f32::from(bounds.origin.y);
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                let stops = ref_core::color::HUE_STOPS;
+                for i in 0..6 {
+                    let x0 = ox + w * (i as f32 / 6.0);
+                    let x1 = ox + w * ((i + 1) as f32 / 6.0);
+                    let seg_w = (x1 - x0) + if i < 5 { 0.5 } else { 0.0 };
+                    window.paint_quad(PaintQuad {
+                        bounds: Bounds { origin: point(px(x0), px(oy)), size: size(px(seg_w), px(h)) },
+                        corner_radii: Corners::default(),
+                        background: linear_gradient(
+                            90.0,
+                            linear_color_stop(raw_col(stops[i]), 0.0),
+                            linear_color_stop(raw_col(stops[i + 1]), 1.0),
+                        ),
+                        border_widths: Edges::default(),
+                        border_color: transparent_black(),
+                        border_style: BorderStyle::Solid,
+                    });
+                }
+            },
+        )
+        .size_full();
+        let hue_frac = (spec.hue / 360.0).clamp(0.0, 1.0);
+        let hue_marker = div()
+            .absolute()
+            .left(relative(hue_frac))
+            .top(px((theme::COLOR_HUE_H - theme::COLOR_MARKER_SIZE) / 2.0))
+            .ml(px(-theme::COLOR_MARKER_SIZE / 2.0))
+            .size(px(theme::COLOR_MARKER_SIZE))
+            .rounded(px(theme::R_PILL))
+            .bg(raw_col(spec.hue_rgba))
+            .border_2()
+            .border_color(raw_col(theme::COLOR_MARKER_RING))
+            .shadow(color_marker_shadows());
+        let hue_id = id.to_owned();
+        let hue_down_bounds = hue_bounds;
+        let hue_bar = div()
+            .id(SharedString::from(format!("ui-color-hue-{id}")))
+            .relative()
+            .w_full()
+            .h(px(theme::COLOR_HUE_H))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    blur_color_inputs(this, window, cx);
+                    let drag = shell::ColorDrag {
+                        panel,
+                        base_id: hue_id.clone(),
+                        kind: shell::ColorDragKind::Hue,
+                        bounds: hue_down_bounds.clone(),
+                    };
+                    this.shell_ui.dragging_color = Some(drag.clone());
+                    this.apply_color_drag(&drag, e.position, window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(theme::R_PILL))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(col(theme::SWATCH_BORDER))
+                    .child(hue_canvas),
+            )
+            .child(hue_marker);
+
+        let mut out = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(theme::SPACE_8))
+            .when(!label.is_empty(), |d| {
+                d.child(
+                    style_text(div(), theme::TYPE_CAPTION_MEDIUM)
+                        .text_color(col(theme::MUTED))
+                        .child(label.to_owned()),
+                )
+            })
+            .child(sv_box)
+            .child(hue_bar);
+
+        if !swatches.is_empty() {
+            let swatch_items = swatches.iter().enumerate().map(|(index, choice)| {
+                let chosen = !is_clear && value.eq_ignore_ascii_case(&choice.value);
+                let event_id = format!("{id}:swatch");
+                let choice_value = choice.value.clone();
+                let tip = choice.label.clone();
+                div()
+                    .id(SharedString::from(format!("ui-swatch-{id}-{index}")))
+                    .w_full()
+                    .h(px(theme::SWATCH_SIZE))
+                    .rounded(px(theme::R_CHIP))
+                    .bg(raw_col(frame::color(&choice.value)))
+                    .cursor_pointer()
+                    .border_1()
+                    .when(chosen, |d| d.border_color(col(theme::ACCENT)).shadow(focus_ring_shadow()))
+                    .when(!chosen, |d| d.border_color(col(theme::SWATCH_BORDER)))
+                    .tooltip(move |_, cx| build_tooltip(tip.clone(), None, cx))
+                    .hover(|d| d.border_color(col(theme::INK_STRONG)))
+                    .active(|d| d.opacity(theme::OPACITY_PRESSED))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        blur_color_inputs(this, window, cx);
+                        this.dispatch_event(
+                            Event::Ui(panel, event_id.clone(), Value::Text(choice_value.clone())),
+                            window,
+                            cx,
+                        );
+                    }))
+            });
+            let cols = if swatches.len() >= 8 { 8 } else { swatches.len().max(1) as u16 };
+            out = out.child(
+                div()
+                    .w_full()
+                    .grid()
+                    .grid_cols(cols)
+                    .gap(px(theme::SPACE_5))
+                    .children(swatch_items),
             );
-        channel_rows.push(
-            div()
+        }
+
+        let mut channel_rows = Vec::with_capacity(3);
+        for (ch, ch_label) in ref_core::ui::RGB_CHANNELS.into_iter().enumerate() {
+            let frac = (spec.rgb[ch] as f32 / 255.0).clamp(0.0, 1.0);
+            let ch_key = format!("{id}:rgb:{ch}");
+            let ch_bounds = studio
+                .ui_sliders
+                .entry(ch_key.clone())
+                .or_insert_with(|| Rc::new(Cell::new(None)))
+                .clone();
+            let ch_measure = ch_bounds.clone();
+            let measure = canvas(
+                move |area, _, _| ch_measure.set(Some(area)),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .size_full();
+            let track = div()
+                .relative()
                 .w_full()
+                .h(px(theme::SLIDER_TRACK_H))
+                .rounded(px(theme::R_PILL))
+                .bg(col(theme::SLIDER_TRACK_BG))
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(frac))
+                        .rounded(px(theme::R_PILL))
+                        .bg(col(theme::ACCENT)),
+                )
+                .child(
+                    div()
+                        .size(px(theme::SLIDER_THUMB_SIZE))
+                        .ml(px(-theme::SLIDER_THUMB_SIZE / 2.0))
+                        .rounded(px(theme::R_PILL))
+                        .bg(col(theme::INK_STRONG))
+                        .border_2()
+                        .border_color(col(theme::ACCENT))
+                        .shadow(shadows(&theme::SHADOW_SLIDER_THUMB))
+                        .flex_shrink_0(),
+                );
+            let base_for_drag = id.to_owned();
+            let hit = div()
+                .id(SharedString::from(format!("ui-color-ch-{id}-{ch}")))
+                .relative()
+                .flex_1()
                 .h(px(theme::COLOR_CHANNEL_H))
                 .flex()
                 .items_center()
-                .gap(px(theme::SPACE_8))
-                .child(
-                    style_text(div(), theme::TYPE_CAPTION)
-                        .w(px(theme::SPACE_16))
-                        .flex_shrink_0()
-                        .text_color(col(theme::MUTED))
-                        .child(ch_label),
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        blur_color_inputs(this, window, cx);
+                        let drag = shell::ColorDrag {
+                            panel,
+                            base_id: base_for_drag.clone(),
+                            kind: shell::ColorDragKind::Channel(ch),
+                            bounds: ch_bounds.clone(),
+                        };
+                        this.shell_ui.dragging_color = Some(drag.clone());
+                        this.apply_color_drag(&drag, e.position, window, cx);
+                    }),
                 )
-                .child(hit)
-                .child(ch_box),
+                .child(track)
+                .child(measure);
+            let ch_val = spec.rgb[ch].to_string();
+            let ch_input_state = ensure_input_live(
+                studio,
+                &ch_key,
+                &ch_key,
+                panel,
+                &ch_val,
+                "0",
+                3,
+                true,
+                InputLive::Byte,
+                window,
+                cx,
+            );
+            let ch_focused = ch_input_state.read(cx).focus_handle(cx).is_focused(window);
+            let ch_box = style_text(div(), theme::TYPE_MONO)
+                .w(px(theme::COLOR_CHANNEL_W))
+                .h(px(theme::COLOR_CHANNEL_H))
+                .px(px(theme::SPACE_2))
+                .rounded(px(theme::R_SWATCH))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(col(if ch_focused { theme::ACCENT } else { theme::LIVE_LABEL_LINE }))
+                .when(ch_focused, |d| d.bg(col(theme::WELL_BG)).shadow(focus_ring_shadow()))
+                .when(!ch_focused, |d| d.hover(|h| h.bg(col(theme::WELL_BG)).border_color(col(theme::LINE))))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div().flex_1().min_w_0().child(
+                        style_input(Input::new(&ch_input_state), theme::TYPE_MONO, theme::INK)
+                            .px(px(theme::SPACE_2)),
+                    ),
+                );
+            channel_rows.push(
+                div()
+                    .w_full()
+                    .h(px(theme::COLOR_CHANNEL_H))
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::SPACE_8))
+                    .child(
+                        style_text(div(), theme::TYPE_CAPTION)
+                            .w(px(theme::SPACE_16))
+                            .flex_shrink_0()
+                            .text_color(col(theme::MUTED))
+                            .child(ch_label),
+                    )
+                    .child(hit)
+                    .child(ch_box),
+            );
+        }
+        out = out.child(
+            div()
+                .w_full()
+                .py(px(theme::SPACE_8))
+                .border_t_1()
+                .border_b_1()
+                .border_color(col(theme::LINE_SOFT))
+                .flex()
+                .flex_col()
+                .gap(px(theme::SPACE_4))
+                .children(channel_rows),
         );
-    }
-    out = out.child(
-        div()
-            .w_full()
-            .py(px(theme::SPACE_8))
-            .border_t_1()
-            .border_b_1()
-            .border_color(col(theme::LINE_SOFT))
-            .flex()
-            .flex_col()
-            .gap(px(theme::SPACE_4))
-            .children(channel_rows),
-    );
+        out
+    };
 
-    if hex_input || clearable {
+    if hex_input || (clearable && spectrum.is_some()) {
         let mut row = div()
             .w_full()
             .h(px(theme::CTL_SM))
@@ -10686,7 +11639,7 @@ fn render_colors(
                 div()
                     .size(px(theme::CTL_SM))
                     .rounded(px(theme::R_XS))
-                    .bg(raw_col(spec.current_rgba))
+                    .bg(raw_col(spectrum.map_or_else(|| frame::color(value), |spec| spec.current_rgba)))
                     .border_1()
                     .border_color(col(theme::LINE_STRONG))
                     .flex_shrink_0()
@@ -10735,7 +11688,7 @@ fn render_colors(
                 );
             row = row.child(sample).child(hex_box);
         }
-        if clearable {
+        if clearable && spectrum.is_some() {
             let event_id = format!("{id}:swatch");
             let none_btn = style_text(div(), theme::TYPE_CAPTION_MEDIUM)
                 .id(SharedString::from(format!("ui-color-none-{id}")))
@@ -10982,11 +11935,10 @@ fn build_popover_trigger(
             // `sticker:<key>` is reaction art drawn from the core's polylines, not an SVG asset.
             let content = match ref_core::sticker::from_icon(icon) {
                 Some(key) => ui_custom::render_sticker(key, theme::ICO_SM + 2.0),
-                None => svg()
+                None => spin_icon(is_spinner(&icon), svg()
                     .path(icon.clone())
                     .size(px(theme::ICO_SM))
-                    .text_color(col(if active { theme::ACCENT } else { idle_fg }))
-                    .into_any_element(),
+                    .text_color(col(if active { theme::ACCENT } else { idle_fg }))),
             };
             let widget = PopTrigger {
                 id: SharedString::from(format!("ui-pop-trig-{}", trigger.id)).into(),
@@ -11093,11 +12045,11 @@ fn build_popover_trigger(
                 .gap(px(theme::SPACE_6))
                 .when_some(icon.clone(), |d, path| {
                     d.child(
-                        svg()
+                        spin_icon(is_spinner(&path), svg()
                             .path(path)
                             .size(px(theme::ICO_SM))
                             .flex_shrink_0()
-                            .text_color(col(icon_color)),
+                            .text_color(col(icon_color))),
                     )
                 })
                 .child(label.clone())
@@ -11384,6 +12336,7 @@ fn render_popover(
     node: &Node,
     trigger: &Node,
     open: bool,
+    width: Option<f32>,
     ctx: RenderCtx,
     cx: &mut Context<Studio>,
 ) -> AnyElement {
@@ -11492,6 +12445,7 @@ fn render_popover(
         "sel:arrange:popover" => theme::ARRANGE_MENU_W,
         _ => theme::POPOVER_MENU_W,
     };
+    let menu_width = width.unwrap_or(menu_width);
     let colour = node.id.starts_with("sel:color:") || node.id == "sel:highlight:popover";
     let table_style = node.id == "sel:table-style:popover";
     let typography = node.id == "sel:typography:popover";
@@ -11655,7 +12609,7 @@ fn render_popover(
                     .when(line, |d| d.w(px(theme::LINE_POPOVER_W)))
                     .when(attach_link, |d| d.w(px(theme::LINK_POPOVER_W)))
                     .when(adjust, |d| d.w(px(adjust_width)))
-                    .when(!is_menu, |d| d.p(px(if palette { theme::SPACE_8 } else { theme::SPACE_12 })))
+                    .when(!is_menu, |d| d.p(px(if palette || line { theme::SPACE_8 } else { theme::SPACE_12 })))
                     .flex()
                     .flex_col()
                     .gap(px(theme::SPACE_8))
@@ -11870,6 +12824,9 @@ fn ensure_input(
     )
 }
 
+/// The name of a board while it is edited on its card.
+fn is_card_name(id: &str) -> bool { id.starts_with("board:") && id.ends_with(":name") }
+
 fn is_share_password_field(id: &str) -> bool {
     matches!(id, "share:password:input" | "share:rlink:view:password" | "share:rlink:comment:password" | "share:rlink:edit:password")
 }
@@ -11980,7 +12937,8 @@ fn ensure_input_live(
                         }
                     }
                 }
-                InputEvent::Blur if commit_on_blur && dirty_sub.get() => {
+                // A name on a card stops being edited when it is left, changed or not.
+                InputEvent::Blur if commit_on_blur && (dirty_sub.get() || is_card_name(&event_id)) => {
                     dirty_sub.set(false);
                     let raw = state.read(cx).value().to_string();
                     commit_field_value(this, &input_key, panel, event_id.clone(), raw, window, cx);
@@ -12014,6 +12972,12 @@ fn ensure_input_live(
         if studio.shell_ui.pending_focus.as_deref() == Some(key) {
             studio.shell_ui.pending_focus = None;
             state.update(cx, |s, cx| s.focus(window, cx));
+            if is_card_name(key) {
+                // Typing replaces the whole name.
+                cx.on_next_frame(window, |_, window, cx| {
+                    window.dispatch_action(Box::new(gpui_kit::component::input::SelectAll), cx);
+                });
+            }
         }
         return state;
     }
@@ -12115,13 +13079,118 @@ mod tests {
     // in a `#[cfg(test)]` module trips the crate's macro recursion limit while expanding `#[test]`.
     use super::{
         COMPOSER_CONTEXT, checkbox_menu_width, collect_pending_blur_inputs, composer_tab_bindings,
-        field_renders_editor, is_share_password_field, popover_submenu_offset,
+        clamp_dialog_size, dialog_size, field_renders_editor, is_share_password_field, popover_submenu_offset,
     };
     /// A real action standing in for the window root's Tab -> focus traversal binding.
-    use crate::native_menu::Quit as FocusNextTabStop;
+    use crate::Quit as FocusNextTabStop;
     use gpui_kit::{KeyBinding, KeyContext, Keymap, Keystroke};
     use ref_core::{Core, Event, library, ui::{Panel, Value}};
     use std::cell::Cell;
+
+    #[test]
+    fn dialog_size_hugs_static_dialogs_and_keeps_dynamic_frames_fixed() {
+        use ref_core::ui::{Node, Widget};
+        let dlg = |id: &str, children: Vec<Node>| {
+            Node::with(id, Widget::Dialog { title: String::new() }, children)
+        };
+        let leaf = |id: &str| Node::leaf(id, Widget::Divider);
+
+        let cases = [
+            // Static confirmations hug their content.
+            (
+                "transparent-to-mouse",
+                Panel::Overlay,
+                dlg("transparent-to-mouse", vec![]),
+                (ref_core::theme::DIALOG_CONFIRM_W, None, None, 400.0),
+            ),
+            (
+                "settings:restore-confirm",
+                Panel::Settings,
+                dlg("settings:restore-confirm", vec![]),
+                (ref_core::theme::DIALOG_CONFIRM_W, None, None, 400.0),
+            ),
+            (
+                "settings:library-confirm",
+                Panel::Settings,
+                dlg("settings:library-confirm", vec![]),
+                (480.0, None, None, 400.0),
+            ),
+            ("about", Panel::About, dlg("about", vec![]), (486.0, None, None, 760.0)),
+            ("lan", Panel::Lan, dlg("lan", vec![]), (620.0, None, None, 840.0)),
+            ("devices:recovery", Panel::Devices, dlg("devices:recovery", vec![]), (520.0, None, None, 640.0)),
+            ("devices:delete", Panel::Devices, dlg("devices:delete", vec![]), (520.0, None, None, 640.0)),
+            (
+                "devices:online-off compact",
+                Panel::Devices,
+                dlg("devices:online-off", vec![]),
+                (ref_core::theme::DIALOG_CONFIRM_W, None, None, 440.0),
+            ),
+            (
+                "unsavedPrompt",
+                Panel::UnsavedPrompt,
+                dlg("unsavedPrompt", vec![]),
+                (ref_core::theme::DIALOG_W, None, None, ref_core::theme::DIALOG_MAX_H),
+            ),
+            // Dynamic dialogs keep fixed frames; the join card is as tall as its fixed lines.
+            ("share", Panel::Share, dlg("share", vec![]), (560.0, Some(660.0), None, 660.0)),
+            ("share waiting", Panel::Share, dlg("share", vec![leaf("share:wait-card")]), (380.0, None, None, 400.0)),
+            ("share signed out", Panel::Share, dlg("share", vec![leaf("share:signin-card")]), (380.0, None, None, 400.0)),
+            ("export images", Panel::ExportImages, dlg("exportImages", vec![]), (460.0, Some(420.0), None, 420.0)),
+            ("export scene", Panel::ExportScene, dlg("exportScene", vec![]), (460.0, Some(420.0), None, 420.0)),
+            ("manage images", Panel::ManageImages, dlg("manageImages", vec![]), (460.0, Some(620.0), None, 620.0)),
+            ("import media", Panel::ImportMedia, dlg("import-media", vec![]), (492.0, Some(600.0), None, 600.0)),
+            ("import from web", Panel::ImportMedia, dlg("import-media", vec![leaf("import-media:url-input")]), (492.0, Some(600.0), None, 600.0)),
+            (
+                "devices:add",
+                Panel::Devices,
+                dlg("devices:add", vec![]),
+                (460.0, Some(400.0), None, 400.0),
+            ),
+            (
+                "devices:online-off choices",
+                Panel::Devices,
+                dlg("devices:online-off", vec![leaf("devices:online-off:keep-choice")]),
+                (ref_core::theme::DIALOG_W, Some(440.0), None, 440.0),
+            ),
+            (
+                "library",
+                Panel::Library,
+                dlg("library", vec![]),
+                (808.0, Some(ref_core::theme::LIBRARY_DIALOG_FIXED_H), None, 720.0),
+            ),
+            ("versions", Panel::Versions, dlg("versions", vec![]), (940.0, Some(640.0), None, 640.0)),
+            (
+                "shortcuts",
+                Panel::Shortcuts,
+                dlg("shortcuts", vec![]),
+                (940.0, Some(640.0), None, 640.0),
+            ),
+        ];
+
+        for (name, panel, node, expected) in cases {
+            assert_eq!(dialog_size(panel, &node), expected, "unexpected dialog size for {name}");
+        }
+    }
+
+    #[test]
+    fn settings_frame_stays_fixed_across_tabs_and_sub_pages() {
+        use ref_core::ui::{Node, Widget};
+
+        for page in [
+            "general", "look", "canvas", "images", "account", "updates", "windows", "storage",
+            "colours", "behaviour", "view-tools", "groups", "editing", "display", "backup",
+        ] {
+            let node = Node::with(
+                "settings",
+                Widget::Dialog { title: String::new() },
+                vec![Node::leaf(format!("settings:content:{page}"), Widget::Stack { gap: 8.0 })],
+            );
+            let full = clamp_dialog_size(Panel::Settings, &node, 40.0, 1200.0, 800.0);
+            assert_eq!((full.width, full.fixed_height), (760.0, Some(560.0)), "{page}");
+            let clamped = clamp_dialog_size(Panel::Settings, &node, 40.0, 700.0, 480.0);
+            assert_eq!((clamped.width, clamped.fixed_height), (652.0, Some(432.0)), "{page}");
+        }
+    }
 
     #[test]
     fn share_password_fields_are_masked() {
@@ -12251,5 +13320,16 @@ mod tests {
         let expected_r1 = (ref_core::theme::CTL_SM + ref_core::theme::SPACE_1)
             + (ref_core::theme::BORDER_W + ref_core::theme::SPACE_4 * 2.0 + ref_core::theme::SPACE_1);
         assert_eq!(popover_submenu_offset(&menu, Some("r1")), expected_r1);
+    }
+
+    #[test]
+    fn split_shortcut_cells_separates_glyphs_and_keeps_multi_char_keys() {
+        assert_eq!(super::split_shortcut_cells("⌥⇧⌘↑"), vec!["⌥", "⇧", "⌘", "↑"]);
+        assert_eq!(super::split_shortcut_cells("⌥⇧⌘↓"), vec!["⌥", "⇧", "⌘", "↓"]);
+        assert_eq!(super::split_shortcut_cells("⌘F2"), vec!["⌘", "F2"]);
+        assert_eq!(super::split_shortcut_cells("F2"), vec!["F2"]);
+        assert_eq!(super::split_shortcut_cells("⌫"), vec!["⌫"]);
+        assert_eq!(super::split_shortcut_cells("Ctrl+Shift+S"), vec!["Ctrl", "Shift", "S"]);
+        assert_eq!(super::split_shortcut_cells("1:1"), vec!["1:1"]);
     }
 }

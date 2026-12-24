@@ -4,7 +4,7 @@
 (function () {
   try { if (localStorage.getItem("miref:site-theme") === "light") document.documentElement.dataset.theme = "light"; } catch (e) {}
 
-  var CHOICE = "miref:b-open"; // "browser" once the person chose to open it in the browser on a desktop
+  var CHOICE = "miref:b-open"; // "browser" or "app": what the person chose last time on a desktop
   var started = false;
 
   function remember(value) { try { localStorage.setItem(CHOICE, value); } catch (e) {} }
@@ -28,7 +28,7 @@
     $("title").textContent = title;
     $("title").className = "invite-busy";
     $("lead").hidden = true;
-    ["open", "copy", "view", "link"].forEach(function (id) { $(id).hidden = true; });
+    ["open", "copy", "view"].forEach(function (id) { $(id).hidden = true; });
   }
 
   // The contract with the viewer bundle (web/src/app/boot.ts).
@@ -42,14 +42,14 @@
         var form = $("name-form"), input = $("guest-name");
         $("title").textContent = "Open the board";
         $("title").className = "";
-        input.value = fallback;
+        input.value = "";
         form.hidden = false;
         try { input.focus(); input.select(); } catch (e) {}
         form.addEventListener("submit", function onSubmit(ev) {
           ev.preventDefault();
           form.removeEventListener("submit", onSubmit);
           form.hidden = true;
-          setBusy("Opening the board");
+          setBusy("Opening board…");
           resolve((input.value || "").trim().slice(0, 64) || fallback);
         });
       });
@@ -59,20 +59,21 @@
     // The viewer could not start (old browser, failed download).
     fail: function () {
       document.querySelector("main.invite").style.display = "";
-      $("title").textContent = "This browser could not open the board";
+      $("title").textContent = "Can't open board";
       $("title").className = "";
-      $("lead").textContent = "Reload the page, try another browser, or open the link in MiRef.";
+      $("lead").textContent = "Try another browser or open it in MiRef.";
       $("lead").className = "invite-error";
       $("lead").hidden = false;
       $("name-form").hidden = true;
       $("open").hidden = false;
+      $("copy").hidden = false;
     }
   };
 
   function startViewer(info, guest) {
     if (started) return;
     started = true;
-    setBusy("Opening the board");
+    setBusy("Opening board…");
     boot.base = info.base;
     boot.build = info.build;
     boot.askGuestName = guest;
@@ -93,31 +94,38 @@
     var app = "miref://b/" + id + location.hash;
     var title = $("title"), lead = $("lead");
     var open = $("open"), copy = $("copy"), view = $("view");
-    var box = $("link");
+    var info = viewerInfo();
+    // No board in the address: the list of boards shared with this browser.
+    if (!id && info) { startViewer(info, false); return; }
     if (!valid || !/[#&]t=/.test(location.hash)) {
-      title.textContent = "This invite link is incomplete";
-      lead.textContent = "Ask the person who shared the board to copy the link again.";
+      title.textContent = "Link incomplete";
+      lead.textContent = "Ask for the link again.";
       lead.className = "invite-error";
+      lead.hidden = false;
       open.hidden = true; copy.hidden = true;
       return;
     }
     // Only guest links need a display name before the viewer opens.
     var guest = /[#&]l=/.test(location.hash) && /[#&]s=/.test(location.hash);
-    var info = viewerInfo();
     var phone = isPhone();
     open.href = app;
     open.addEventListener("click", function () { remember("app"); });
-    box.textContent = web; box.hidden = false;
     copy.addEventListener("click", function () {
       var done = function () { copy.textContent = "Copied"; };
       if (navigator.clipboard) navigator.clipboard.writeText(web).then(done, function () {});
     });
     if (info) {
-      if (phone || remembered() === "browser") { startViewer(info, guest); return; }
+      // Phones have no app: open the viewer. A computer always gets the choice (people with MiRef installed
+      // must never be dropped into the browser because they once picked it).
+      // `?web`: opened from that list, so already in the browser.
+      if (phone || /^\?web\b/.test(location.search)) { startViewer(info, guest); return; }
       view.hidden = false;
       view.addEventListener("click", function () { remember("browser"); startViewer(info, guest); });
     }
-    // Try the app once on a desktop; browsers ask before handing the link to it.
-    if (!phone) setTimeout(function () { if (!started) location.href = app; }, 300);
+    // Only a visitor who chose the app before gets it opened for them; the card stays as the visible fallback.
+    if (!phone && remembered() === "app") {
+      title.textContent = "Opening in MiRef…";
+      setTimeout(function () { if (!started) location.href = app; }, 300);
+    }
   });
 })();

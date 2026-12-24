@@ -16,6 +16,35 @@ import { TextureCache, budgetsFor, lodSide as localLod, type AssetSource, type L
 import { ViewFilter, grayClear } from './view-filter';
 import { windingBands } from './winding';
 
+/** True when an off-screen box sits within the margin (half a viewport each side by default) around `[0, 0, vw, vh]`. */
+export function isNearViewport(
+  box: { minX: number; minY: number; maxX: number; maxY: number },
+  vw: number,
+  vh: number,
+  marginFraction = 0.5,
+): boolean {
+  const marginX = vw * marginFraction;
+  const marginY = vh * marginFraction;
+  return box.maxX > -marginX && box.minX < vw + marginX && box.maxY > -marginY && box.minY < vh + marginY;
+}
+
+/** Convert the core's canvas-space player position to one relative to the visible panel host. */
+export function playerBarPosition(
+  app: Pick<App, 'playerPosition'>,
+  size: [number, number],
+  viewport: { left: number; top: number; width: number; height: number },
+  safeInsets: { left: number; top: number; right: number; bottom: number },
+): [number, number] | null {
+  if (size[0] <= 0 || size[1] <= 0) return null;
+  const position = app.playerPosition?.(
+    size[0], size[1],
+    viewport.left + safeInsets.left, viewport.top + safeInsets.top,
+    Math.max(0, viewport.width - safeInsets.left - safeInsets.right),
+    Math.max(0, viewport.height - safeInsets.top - safeInsets.bottom),
+  );
+  return position ? [position[0] - viewport.left, position[1] - viewport.top] : null;
+}
+
 export interface PlayerOptions {
   /** Element the canvas is put into (it fills it). */
   host: HTMLElement;
@@ -370,7 +399,10 @@ export class FramePlayer {
       if (v.content) markVisible(v.content, visible);
       const content = v.node.content;
       if (visible && content?.op === Op.GRAPHICS) {
-        antialias ||= content.draws.some(draw => draw.geometry.tag === 5 && alphaOf(draw.fill) > 0);
+        antialias ||= content.draws.some(draw =>
+          (draw.geometry.tag === 3 || draw.geometry.tag === 4 || draw.geometry.tag === 5) &&
+          (alphaOf(draw.fill) > 0 || alphaOf(draw.stroke) > 0)
+        );
       }
       if (visible && v.kind === Kind.TEXT) {
         this.drawRuns(v, effScale, true);
@@ -591,12 +623,17 @@ export class FramePlayer {
     this.views.delete(id);
   }
 
+  /** When each picture (by file hash) was first drawn. */
+  private shownAt = new Map<string, number>();
+
   private dropAll() {
     for (const id of [...this.views.keys()]) this.dropView(id);
     this.world.removeChildren();
-    this.cache.clear();
+    // Textures stay: they are keyed by file hash, so the rebuilt views take them back at once. Dropping them here
+    // blanked every picture on each full frame (items still arriving from the owner), the board flickered until
+    // the whole board had loaded. Pictures no longer drawn go first when room is needed.
     this.glyphs?.clearNodes();
-    this.media.clear();
+    // GIFs and videos play on; those of items that are gone stop with the next updates (`keepMs`).
   }
 
   /** A lost WebGL context came back: every GPU copy is gone. Rebuild every display object from the retained scene. */
@@ -797,7 +834,12 @@ export class FramePlayer {
     sprite.tint = v.adjust ? 0xffffff : rgb(v.node.tint);
     sprite.visible = true;
     // Still images fade in over 0.12 s the first time (gpu.rs `fade`); level upgrades swap at once.
-    if (first && op.media === 0) v.fadeFrom = now;
+    if (first && op.media === 0) {
+      // By file, not by view: a redrawn board (items added by others) shows what was there without fading it again.
+      const since = this.shownAt.get(op.source) ?? now;
+      this.shownAt.set(op.source, since);
+      v.fadeFrom = now - since < FADE_MS ? since : undefined;
+    }
   }
 
   private drawRuns(v: View, scale: number, settled: boolean) {
@@ -856,6 +898,7 @@ export class FramePlayer {
     const vh = this.header?.height ?? this.app.renderer.height;
     const visible: { v: View; req: VisibleImage; op: ImageOp }[] = [];
     const reqs: VisibleImage[] = [];
+    const nearVisible: string[] = [];
     const mediaCands: MediaCandidate[] = [];
     let animating = false;
     this.drawn = 0;
@@ -883,7 +926,15 @@ export class FramePlayer {
       const area = inView ? (x1 - x0) * (y1 - y0) : 0;
       // S0: culling keeps phones at frame rate with 2,000 images.
       v.content.visible = inView;
-      if (!inView) continue;
+      if (!inView) {
+        if (v.kind === Kind.IMAGE && isNearViewport(s, vw, vh)) {
+          const op = n.content as ImageOp;
+          if (op.sourceKind === 0 && op.media !== 2) {
+            nearVisible.push(TextureCache.prefix(op.source, (op.flags & 1) !== 0, false));
+          }
+        }
+        continue;
+      }
       this.drawn++;
       const scale = worldScale(n.world);
       if (v.kind === Kind.TEXT) {
@@ -916,7 +967,7 @@ export class FramePlayer {
     }
 
     this.media.update(mediaCands, now);
-    this.cache.beginFrame(reqs, interactive);
+    this.cache.beginFrame(reqs, interactive, nearVisible);
     this.imagesDrawn = 0;
     for (const { v, req, op } of visible) {
       const live = op.media !== 0 ? this.media.texture(op.source) : undefined;
@@ -928,6 +979,8 @@ export class FramePlayer {
         if (t >= 1) { v.fadeFrom = undefined; v.sprite!.alpha = alphaOf(v.node.tint); }
         else { v.sprite!.alpha = Math.max(0, t) * alphaOf(v.node.tint); animating = true; }
       } else if (v.sprite) v.sprite.alpha = alphaOf(v.node.tint);
+      // Only stands in for a picture that is not here yet: behind one with see-through parts it would show for good.
+      if (v.placeholder) v.placeholder.visible = !v.sprite?.visible || v.fadeFrom !== undefined;
       this.drawProgress(v, op, req.scale);
     }
     // Evict first, so nothing destroyed this frame stays bound during render().

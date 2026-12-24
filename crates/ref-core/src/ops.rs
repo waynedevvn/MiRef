@@ -1,6 +1,7 @@
 //! Board commands built from selection and item edits.
 use crate::doc::Board;
 use crate::edit::{self, Edit};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use ref_editor::{Command, Group, Kind, Node};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -32,6 +33,13 @@ fn selected(board: &Board, ids: &[String]) -> Vec<Node> {
 /// Connectors are duplicated only when both bound endpoints are included in the duplicated set;
 /// duplicating only one end drops the connector.
 pub fn duplicate(board: &mut Board, ids: &[String], zoom: f64) -> Option<Command> {
+    duplicate_with(board, ids, zoom, |_, _, _| {})
+}
+
+fn duplicate_with(
+    board: &mut Board, ids: &[String], zoom: f64,
+    mut copy_link: impl FnMut(&mut Board, &Node, &mut Node),
+) -> Option<Command> {
     let unlocked: Vec<Node> = selected(board, ids).into_iter().filter(|item| !item.locked).collect();
     if unlocked.is_empty() {
         return None;
@@ -61,6 +69,7 @@ pub fn duplicate(board: &mut Board, ids: &[String], zoom: f64) -> Option<Command
         } else {
             let mut copy = edit::duplicate_item(item, zoom);
             copy.id = id_map[&item.id].clone();
+            copy_link(board, item, &mut copy);
             if let Some(group) = crate::attach::remap_group(item.group.as_deref(), &id_map) {
                 copy.group = group;
             }
@@ -88,6 +97,50 @@ pub fn duplicate(board: &mut Board, ids: &[String], zoom: f64) -> Option<Command
         }
     }
     Some(Command::Put { items: copies })
+}
+
+/// Duplicate local link authority along with the item, under a fresh binding.
+pub(crate) fn duplicate_selection(core: &mut crate::Core) -> anyhow::Result<Option<Command>> {
+    let Some(board) = &core.board else { return Ok(None) };
+    let board_id = core.board_id.clone().unwrap_or_default();
+    let entries: BTreeMap<_, _> = core.selection.iter().filter_map(|id| {
+        let node = board.get(id)?;
+        core.linked_entry_for(&board_id, node).map(|entry| (id.clone(), entry))
+    }).collect();
+    let mut file = core.linked.file.clone();
+    let mut copied_bindings = Vec::new();
+    let mut changed = false;
+    let command = duplicate_with(core.board.as_mut().unwrap(), &core.selection, core.camera.zoom, |board, source, copy| {
+        let Some(entry) = entries.get(&source.id) else { return };
+        let Some(src_binding) = source.linked_image.as_ref().map(|link| link.binding.clone()) else { return };
+        let Some(link) = &mut copy.linked_image else { return };
+        let binding = loop {
+            let candidate = board.new_id();
+            if !file.links.contains_key(&candidate) { break candidate }
+        };
+        let mut entry = entry.clone();
+        entry.item = copy.id.clone();
+        file.links.insert(binding.clone(), entry);
+        copied_bindings.push((src_binding, binding.clone()));
+        link.binding = binding;
+        changed = true;
+    });
+    if changed {
+        crate::library::with_existing_board_claim(core, &board_id, |core| {
+            crate::linked_images::write_links(core.store.as_ref(), &board_id, &file)
+        })?;
+        core.linked.file = file;
+        for (src_binding, dst_binding) in copied_bindings {
+            if let Some(status) = core.linked.status.get(&src_binding).copied() {
+                core.linked.status.insert(dst_binding.clone(), status);
+            }
+            if let Some(stat) = core.linked.verified.get(&src_binding).copied() {
+                core.linked.verified.insert(dst_binding, stat);
+            }
+        }
+        core.linked.rebuild_paths();
+    }
+    Ok(command)
 }
 
 /// Move selected items above all other items while preserving their relative order.
@@ -440,6 +493,10 @@ struct ClipboardBundle {
     assets: std::collections::BTreeMap<String, crate::library::Asset>,
     #[serde(default)]
     source_board: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    originals: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pending_cut: bool,
 }
 
 fn parse_clipboard_payload(payload: &str) -> Result<ClipboardBundle, serde_json::Error> {
@@ -451,7 +508,72 @@ fn parse_clipboard_payload(payload: &str) -> Result<ClipboardBundle, serde_json:
             groups: BTreeMap::new(),
             assets: std::collections::BTreeMap::new(),
             source_board: None,
+            originals: BTreeMap::new(),
+            pending_cut: false,
         })
+    }
+}
+
+/// A browser clipboard operation whose originals live in the host's blob store.
+pub struct BrowserClipboard {
+    pub board: String,
+    pub hashes: BTreeSet<String>,
+    bundle: ClipboardBundle,
+    revision: (u64, u64),
+}
+
+impl BrowserClipboard {
+    pub fn from_copy(core: &crate::Core, text: &str) -> Option<Self> {
+        let bundle = parse_clipboard_payload(text.strip_prefix(CLIPBOARD_ITEMS_PREFIX)?).ok()?;
+        let board = core.board_id()?.to_owned();
+        if bundle.source_board.as_deref() != Some(&board) { return None; }
+        let hashes: BTreeSet<_> = bundle.items.iter()
+            .filter_map(|item| {
+                let hash = item.asset.as_ref()?;
+                crate::library::valid_blob_hash(hash).then_some(hash).filter(|hash| {
+                    bundle.pending_cut || crate::linked_images::carry::active_link(item).is_some()
+                        || crate::library::has_blob(core, Some(&board), hash)
+                })
+            })
+            .cloned()
+            .collect();
+        if hashes.is_empty() { return None; }
+        Some(Self { board, hashes, bundle, revision: core.board()?.revision() })
+    }
+
+    pub fn is_cut(&self) -> bool { self.bundle.pending_cut }
+
+    /// Validate host bytes and serialize the portable payload without any linked descriptors.
+    pub fn checked_payload(&self, originals: BTreeMap<String, Vec<u8>>, max: u64) -> Option<String> {
+        if originals.len() != self.hashes.len() || self.hashes.iter().any(|hash| {
+            originals.get(hash).is_none_or(|bytes| {
+                bytes.len() as u64 > max || blake3::hash(bytes).to_hex().as_str() != hash
+            })
+        }) {
+            return None;
+        }
+        let mut items = self.bundle.items.clone();
+        for item in &mut items { item.linked_image = None; }
+        let bundle = ClipboardBundle {
+            items,
+            groups: self.bundle.groups.clone(),
+            assets: self.bundle.assets.clone(),
+            source_board: Some(self.board.clone()),
+            originals: originals.into_iter().map(|(hash, bytes)| (hash, STANDARD.encode(bytes))).collect(),
+            pending_cut: false,
+        };
+        serde_json::to_string(&bundle).ok().map(|json| format!("{CLIPBOARD_ITEMS_PREFIX}{json}"))
+    }
+
+    /// Commit the captured Cut only after the browser has written the checked payload.
+    pub fn finish_cut(&self, core: &mut crate::Core) -> Vec<crate::Effect> {
+        if !self.is_cut() || !core.accepts_drop() { return Vec::new(); }
+        let Some(board) = core.board() else { return Vec::new(); };
+        if core.board_id() != Some(&self.board) || board.revision() != self.revision {
+            return vec![crate::Effect::Error(crate::i18n::tr("The board changed. Try again.").into_owned())];
+        }
+        let ids = self.bundle.items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
+        delete(board, &ids).map_or_else(Vec::new, |command| core.commit_board(command))
     }
 }
 
@@ -507,10 +629,10 @@ pub fn paste(core: &mut crate::Core, text: &str) -> Vec<crate::Effect> {
     let target = at_cursor.unwrap_or_else(|| core.camera.to_world(core.viewport_center()));
     let payload = text.strip_prefix(CLIPBOARD_ITEMS_PREFIX).unwrap_or(text);
     let parsed = parse_clipboard_payload(payload);
-    let (items, copied_groups, copied_assets, source_board, copied) = if text.starts_with(CLIPBOARD_ITEMS_PREFIX) || parsed.is_ok() {
+    let (mut items, copied_groups, copied_assets, source_board, originals, copied) = if text.starts_with(CLIPBOARD_ITEMS_PREFIX) || parsed.is_ok() {
         match parsed {
             Ok(bundle) if !bundle.items.is_empty() && bundle.items.len() <= 10_000 => {
-                (bundle.items, bundle.groups, bundle.assets, bundle.source_board, true)
+                (bundle.items, bundle.groups, bundle.assets, bundle.source_board, bundle.originals, true)
             }
             _ => return vec![crate::Effect::Error(crate::i18n::tr("Invalid MiRef clipboard items").into_owned())],
         }
@@ -521,10 +643,50 @@ pub fn paste(core: &mut crate::Core, text: &str) -> Vec<crate::Effect> {
         crate::text::fit(&mut item);
         item.x = target[0] - item.width / 2.;
         item.y = target[1] - item.height / 2.;
-        (vec![item], BTreeMap::new(), std::collections::BTreeMap::new(), None, false)
+        (vec![item], BTreeMap::new(), std::collections::BTreeMap::new(), None, BTreeMap::new(), false)
     };
     if copied {
-        let _ = crate::library::import_pasted_assets(core, &items, &copied_assets, source_board.as_deref());
+        let result = (|| -> anyhow::Result<()> {
+            let mut verified = BTreeMap::new();
+            for item in &mut items {
+                let Some(hash) = item.asset.as_deref() else {
+                    item.linked_image = None;
+                    continue;
+                };
+                if let Some(encoded) = originals.get(hash) {
+                    if !verified.contains_key(hash) {
+                        let max = core.media_limits.max_file_bytes;
+                        anyhow::ensure!(encoded.len() as u64 <= max.div_ceil(3).saturating_mul(4),
+                            "{}", crate::i18n::tr("Invalid MiRef clipboard items"));
+                        let bytes = STANDARD.decode(encoded)?;
+                        anyhow::ensure!(bytes.len() as u64 <= max && blake3::hash(&bytes).to_hex().as_str() == hash,
+                            "{}", crate::i18n::tr("Invalid MiRef clipboard items"));
+                        verified.insert(hash.to_owned(), bytes);
+                    }
+                } else if item.linked_image.as_ref().is_some_and(|link| link.for_asset == hash) {
+                    // A clipboard descriptor never grants access to a file. Only checked library bytes qualify.
+                    let src = source_board.as_deref().filter(|src| crate::library::valid_id(src))
+                        .or(core.board_id.as_deref()).unwrap_or_default();
+                    if core.caps.media_bytes {
+                        let bytes = crate::library::read_blob_checked(core, src, hash)
+                            .ok_or_else(|| anyhow::anyhow!(crate::i18n::tr("Original image file is unavailable.").into_owned()))?;
+                        verified.insert(hash.to_owned(), bytes);
+                    } else {
+                        // Browser bytes stay in the host's store. A same-board paste can reuse its H.
+                        anyhow::ensure!(core.board_id.as_deref() == Some(src) && crate::library::has_blob(core, Some(src), hash),
+                            "{}", crate::i18n::tr("Original image file is unavailable."));
+                    }
+                }
+                item.linked_image = None;
+            }
+            for (hash, bytes) in verified {
+                crate::library::publish_blob(core, core.board_id.as_deref(), &hash, &bytes)?;
+            }
+            crate::library::import_pasted_assets(core, &items, &copied_assets, source_board.as_deref())
+        })();
+        if let Err(error) = result {
+            return vec![crate::Effect::Error(error.to_string())];
+        }
     }
     let auto_parent = core.settings().get("autoParentPastedNotes")
         == Some(&crate::settings::Value::Bool(true));
@@ -662,8 +824,25 @@ pub fn paste(core: &mut crate::Core, text: &str) -> Vec<crate::Effect> {
 /// Serialize the selection (with referenced asset metadata) and optionally cut unlocked members in one undo step.
 pub fn copy(core: &mut crate::Core, cut: bool) -> Vec<crate::Effect> {
     let Some(board) = &core.board else { return Vec::new() };
-    let items = selected(board, &core.selection);
+    let mut items = selected(board, &core.selection);
     if items.is_empty() { return Vec::new() }
+    let mut originals = BTreeMap::new();
+    for item in &items {
+        let Some(link) = crate::linked_images::carry::active_link(item) else { continue };
+        if core.caps.media_bytes {
+            match crate::linked_images::require_original(core, core.board_id.as_deref().unwrap_or_default(), item) {
+                Ok(bytes) => { originals.entry(link.for_asset.clone()).or_insert(bytes); }
+                Err(error) => return vec![crate::Effect::Error(error.to_string())],
+            }
+        } else if !crate::library::has_blob(core, core.board_id.as_deref(), &link.for_asset) {
+            return vec![crate::Effect::Error(crate::i18n::tr("Original image file is unavailable.").into_owned())];
+        }
+    }
+    for item in &mut items {
+        if core.caps.media_bytes || item.linked_image.as_ref().is_some_and(|link| item.asset.as_deref() != Some(&link.for_asset)) {
+            item.linked_image = None;
+        }
+    }
     let mut groups = BTreeMap::new();
     let board_groups = board.groups();
     for item in &items {
@@ -689,21 +868,92 @@ pub fn copy(core: &mut crate::Core, cut: bool) -> Vec<crate::Effect> {
             }
         }
     }
-    let bundle = ClipboardBundle { items, groups, assets, source_board: core.board_id.clone() };
+    let pending_cut = cut && !core.caps.media_bytes
+        && items.iter().any(|item| item.asset.as_deref().is_some_and(crate::library::valid_blob_hash));
+    let bundle = ClipboardBundle {
+        items, groups, assets, source_board: core.board_id.clone(),
+        originals: originals.iter().map(|(hash, bytes)| (hash.clone(), STANDARD.encode(bytes))).collect(),
+        pending_cut,
+    };
     let json = match serde_json::to_string(&bundle) {
         Ok(json) => format!("{CLIPBOARD_ITEMS_PREFIX}{json}"),
         Err(error) => return vec![crate::Effect::Error(error.to_string())],
     };
     // A cut deletes the items before shells run, so only a copy can render the selection PNG.
     // One image copies its original (or edited) image with the payload; anything else keeps the selection render.
-    let single = if cut { None } else { crate::export::copy_single_image(core, &bundle.items, &json) };
-    let command = cut.then(|| delete(board, &core.selection)).flatten();
+    let single = if cut { None } else { crate::export::copy_single_image(core, &bundle.items, &json, &originals) };
+    let command = (cut && !pending_cut).then(|| delete(board, &core.selection)).flatten();
     let mut effects = vec![single.unwrap_or_else(|| {
         let render = if cut { None } else { crate::export::selection_render(core) };
+        #[cfg(feature = "cpu-export")]
+        if !originals.is_empty()
+            && let Some(bytes) = render.as_ref().and_then(|request| crate::export::render_request_with_originals(core, request, &originals))
+        {
+            return crate::Effect::CopyImage { text: json, mime: "image/png".into(), bytes };
+        }
         crate::Effect::CopyRich { text: json, render }
     })];
     if let Some(command) = command { effects.extend(core.commit_board(command)); }
     effects
+}
+
+/// A new group nested inside an existing one: what moves into it.
+struct NestedGroupPlan {
+    /// The deepest group holding every selected item; the new group becomes its child.
+    parent: String,
+    /// Items directly in `parent` that move into the new group.
+    items: BTreeSet<String>,
+    /// Child groups of `parent` that move into the new group.
+    groups: BTreeSet<String>,
+}
+
+/// When the unlocked selection sits inside one group and covers some, but not all, of that group's
+/// direct members (items and child groups), group those members as a new child group of it.
+fn nested_group_plan(board: &Board, selection: &[Node]) -> Option<NestedGroupPlan> {
+    let groups = board.groups();
+    let chain = |gid: Option<&str>| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = gid;
+        while let Some(g) = cur {
+            if out.iter().any(|x: &String| x == g) {
+                break;
+            }
+            out.push(g.to_owned());
+            cur = groups.get(g).and_then(|grp| grp.parent.as_deref());
+        }
+        out
+    };
+    let unlocked: Vec<&Node> = selection.iter().filter(|i| !i.locked).collect();
+    if unlocked.len() < 2 {
+        return None;
+    }
+    let chains: Vec<Vec<String>> = unlocked.iter().map(|i| chain(i.group.as_deref())).collect();
+    // Deepest group present in every chain (chains run innermost → outermost).
+    let parent = chains[0].iter().find(|g| chains.iter().all(|c| c.contains(g)))?.clone();
+    let mut items = BTreeSet::new();
+    let mut child_groups = BTreeSet::new();
+    for (item, c) in unlocked.iter().zip(&chains) {
+        if item.group.as_deref() == Some(parent.as_str()) {
+            items.insert(item.id.clone());
+        } else {
+            let pos = c.iter().position(|g| *g == parent)?;
+            child_groups.insert(c[pos.checked_sub(1)?].clone());
+        }
+    }
+    if items.len() + child_groups.len() < 2 {
+        return None;
+    }
+    // A child group with a locked member stays where it is, as in the outer grouping path.
+    let locked_inside = |gid: &str| board.items().iter().any(|i| i.locked && chain(i.group.as_deref()).iter().any(|g| g == gid));
+    if child_groups.iter().any(|g| locked_inside(g)) {
+        return None;
+    }
+    let direct_items = board.items().iter().filter(|i| i.group.as_deref() == Some(parent.as_str())).count();
+    let direct_groups = groups.values().filter(|g| g.parent.as_deref() == Some(parent.as_str())).count();
+    if items.len() + child_groups.len() >= direct_items + direct_groups {
+        return None;
+    }
+    Some(NestedGroupPlan { parent, items, groups: child_groups })
 }
 
 /// Group expanded unlocked selection under a new parent group, or ungroup one outermost level.
@@ -817,6 +1067,46 @@ pub fn group(core: &mut crate::Core, ungroup: bool) -> Vec<crate::Effect> {
         return effects;
     }
 
+    if let Some(plan) = nested_group_plan(board, &selection) {
+        let new_gid = fresh_id(board);
+        let mut put_groups: BTreeMap<String, Group> = BTreeMap::new();
+        put_groups.insert(
+            new_gid.clone(),
+            Group { fill: new_fill, locked: default_locked, parent: Some(plan.parent.clone()), ..Group::default() },
+        );
+        for gid in &plan.groups {
+            let mut g = board.groups().get(gid).cloned().unwrap_or_default();
+            g.parent = Some(new_gid.clone());
+            put_groups.insert(gid.clone(), g);
+        }
+        let put_items: Vec<Node> = board
+            .items()
+            .iter()
+            .filter(|item| plan.items.contains(&item.id))
+            .map(|item| {
+                let mut next = (*item).clone();
+                next.group = Some(new_gid.clone());
+                next
+            })
+            .collect();
+        let next_selection: Vec<String> = selection.iter().filter(|i| !i.locked).map(|i| i.id.clone()).collect();
+        let began = board.begin_group().is_ok();
+        let mut effects = core.commit_board(Command::PutGroups { groups: put_groups });
+        if !put_items.is_empty() && !effects.iter().any(|e| matches!(e, crate::Effect::Error(_))) {
+            effects.extend(core.commit_board(Command::Put { items: put_items }));
+        }
+        if began && let Some(board) = core.board.as_mut() {
+            board.end_group();
+        }
+        if !effects.iter().any(|e| matches!(e, crate::Effect::Error(_))) {
+            core.selection = next_selection;
+            effects.push(crate::Effect::Selection);
+            if !effects.contains(&crate::Effect::View) {
+                effects.push(crate::Effect::View);
+            }
+        }
+        return effects;
+    }
     let touched_roots: BTreeSet<String> = selection
         .iter()
         .filter(|item| !item.locked)
@@ -1012,6 +1302,8 @@ mod g1_tests {
                 groups: BTreeMap::new(),
                 assets: BTreeMap::new(),
                 source_board: source,
+                originals: BTreeMap::new(),
+                pending_cut: false,
             };
             format!("miref-items:v2:{}", serde_json::to_string(&bundle).unwrap())
         };
@@ -1960,5 +2252,72 @@ mod v2_hierarchy_tests {
         assert!((rot_c.x + rot_c.width / 2. - 200.).abs() < 1e-6);
         assert!((rot_c.y + rot_c.height / 2. - 220.).abs() < 1e-6);
         assert!((rot_c.rotation - 90.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn frame_nudge_carries_contained_unlocked_items_only() {
+        let mut f = library::item("f", Kind::Frame, 0., 0.);
+        f.width = 400.;
+        f.height = 300.;
+        let mut a = library::item("a", Kind::Note, 20., 20.);
+        a.width = 50.;
+        a.height = 50.;
+        let mut locked = a.clone();
+        locked.id = "l".into();
+        locked.locked = true;
+        let mut out = a.clone();
+        out.id = "o".into();
+        out.x = 380.;
+        let board = Board::from_items("F", vec![f, a, locked, out], 1).unwrap();
+        let Command::Put { items } = nudge(&board, &["f".into()], 10, 5).unwrap() else { panic!("put") };
+        let by = |id: &str| items.iter().find(|n| n.id == id);
+        assert_eq!((by("f").unwrap().x, by("a").unwrap().x, by("a").unwrap().y), (10., 30., 25.));
+        assert!(by("l").is_none() && by("o").is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn duplicate_selection_copies_link_status_verified_and_rebuilds_paths() {
+        use crate::linked_images::{LinkEntry, LinkStatus, LinksFile, StoredPath, write_links};
+        let (mut core, _, _) = library::tests::setup();
+        core.set_capabilities(crate::Capabilities::all());
+        library::tests::successful(library::create(&mut core, "Dup", ""));
+        let board_id = core.board_id.clone().unwrap();
+        let path = std::env::temp_dir().join(format!("miref-dup-link-{}.png", std::process::id()));
+        let hash = "a".repeat(64);
+        let preview = "b".repeat(64);
+        let src_binding = "0123456789abcdef-1".to_owned();
+        let mut node = library::item("img", Kind::Image, 0.0, 0.0);
+        node.asset = Some(hash.clone());
+        node.linked_image = Some(ref_editor::LinkedImage {
+            for_asset: hash.clone(),
+            preview: preview.clone(),
+            binding: src_binding.clone(),
+        });
+        core.board.as_mut().unwrap().commit(Command::Put { items: vec![node] }).unwrap();
+        let mut file = LinksFile::default();
+        file.links.insert(src_binding.clone(), LinkEntry {
+            item: "img".into(),
+            asset: hash.clone(),
+            preview,
+            name: "dup.png".into(),
+            path: StoredPath::from_path(&path),
+            size: 123,
+            mtime: 456,
+        });
+        write_links(core.store.as_ref(), &board_id, &file).unwrap();
+        core.linked.board_id = Some(board_id);
+        core.linked.file = file;
+        core.linked.status.insert(src_binding.clone(), LinkStatus::Ok);
+        core.linked.verified.insert(src_binding.clone(), (123, 456));
+        core.selection = vec!["img".into()];
+        let Some(Command::Put { items }) = duplicate_selection(&mut core).unwrap() else {
+            panic!("expected duplicated item");
+        };
+        assert_eq!(items.len(), 1);
+        let new_binding = items[0].linked_image.as_ref().unwrap().binding.clone();
+        assert_ne!(new_binding, src_binding);
+        assert_eq!(core.linked.status.get(&new_binding), Some(&LinkStatus::Ok));
+        assert_eq!(core.linked.verified.get(&new_binding), Some(&(123, 456)));
     }
 }

@@ -182,6 +182,8 @@ pub enum TextStyle {
     CaptionWrap,
     /// Tabular numeric value with a fixed minimum width (`37-import-pur.html` elapsed value).
     TabularValue,
+    /// A line of a code to copy by hand (recovery code): monospace, centred, wide letter spacing.
+    Code,
 }
 
 /// Visual tone for [`Widget::Badge`].
@@ -270,6 +272,22 @@ pub struct AvatarItem {
     pub image: Option<String>,
 }
 
+/// State of [`Widget::BoardMark`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BoardMark {
+    /// The tiles light up one after another.
+    Opening,
+    /// A lock: a sign-in or a password comes first.
+    Locked,
+    /// A clock: someone else has to act.
+    Waiting,
+    /// An exclamation mark: it did not work now, but may later.
+    Problem,
+    /// Greyed out: this link or request is over.
+    Ended,
+}
+
 /// The fixed widget set every shell implements.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -284,10 +302,15 @@ pub enum Widget {
         /// Space between children in points.
         gap: f32,
     },
+    /// Flexible empty space inside a `Row`: takes the remaining width, pushing later siblings to the right edge.
+    Spacer,
     /// Children laid out in a responsive grid.
     Grid {
         /// Minimum width of each column in points.
         min_width: f32,
+        /// Render at most this many rows, using the shell's column count.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_rows: Option<u16>,
     },
     /// A titled section of a dialog.
     Group {
@@ -509,6 +532,9 @@ pub enum Widget {
     Colors {
         /// Accessible name / popover heading.
         label: String,
+        /// Shows a label and colour well, with the picker in a popover.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        compact: bool,
         /// Swatches as `#rrggbb` with their names.
         swatches: Vec<Choice>,
         /// Current colour, empty for none.
@@ -528,6 +554,9 @@ pub enum Widget {
         trigger: Box<Node>,
         /// Whether the core considers it open.
         open: bool,
+        /// Panel width in points; `None` keeps the default menu width (196).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        width: Option<f32>,
     },
     /// A vertical list of `Button` children inside a popover.
     Menu,
@@ -605,6 +634,11 @@ pub enum Widget {
         keys: String,
         /// Draw inside a bordered keycap box (`kbd`) when true, plain mono text (`.kbd`) when false.
         boxed: bool,
+    },
+    /// A small board whose tiles and badge tell where opening a shared board stands.
+    BoardMark {
+        /// What it shows.
+        state: BoardMark,
     },
     /// Board library card with thumbnail preview frame (`.studio-card` + `.art-frame`).
     ThumbnailCard {
@@ -761,7 +795,7 @@ pub enum Panel {
     Versions,
     /// The Share dialog: sign-in, members, roles, requests, link.
     Share,
-    /// The LAN sync dialog: session, peers, blob progress.
+    /// The Join a board dialog: paste a link.
     Lan,
     /// Debug widget gallery showing every Studio widget in every state (`MIREF_GALLERY=1`).
     Gallery,
@@ -821,6 +855,8 @@ pub enum Panel {
     LogViewer,
     /// The save / discard / cancel prompt for an unsaved scene.
     UnsavedPrompt,
+    /// Dialogs about the account's boards on every device: add this device, recovery code, which copy to delete.
+    Devices,
 }
 
 impl Panel {
@@ -862,6 +898,7 @@ impl Panel {
         (Panel::HelpOverlay, "helpOverlay"),
         (Panel::LogViewer, "logViewer"),
         (Panel::UnsavedPrompt, "unsavedPrompt"),
+        (Panel::Devices, "devices"),
     ];
 
     /// Stable string name, for example `TopBar` -> `"topBar"`.

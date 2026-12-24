@@ -167,6 +167,7 @@ fn build_single(core: &Core, node: &BoardNode, read_only: bool) -> Node {
                 Node::leaf(
                     "properties:stroke",
                     Widget::Colors {
+                        compact: false,
                         label: tr("Stroke colour").into_owned(),
                         swatches: palette(),
                         value: node.stroke.clone(),
@@ -184,6 +185,7 @@ fn build_single(core: &Core, node: &BoardNode, read_only: bool) -> Node {
             children.push(Node::leaf(
                 "properties:fill",
                 Widget::Colors {
+                    compact: false,
                     label: tr("Shape fill").into_owned(),
                     swatches: palette(),
                     value: fill_val.clone(),
@@ -311,6 +313,7 @@ fn build_single(core: &Core, node: &BoardNode, read_only: bool) -> Node {
             children.push(Node::leaf(
                 "properties:fill",
                 Widget::Colors {
+                    compact: false,
                     label: tr("Frame fill swatches").into_owned(),
                     swatches: frame_swatches(),
                     value: node.fill.clone(),
@@ -327,6 +330,7 @@ fn build_single(core: &Core, node: &BoardNode, read_only: bool) -> Node {
                     Node::leaf(
                         "properties:stroke",
                         Widget::Colors {
+                            compact: false,
                             label: tr("Stroke colour").into_owned(),
                             swatches: palette(),
                             value: node.stroke.clone(),
@@ -850,6 +854,16 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             return super::selection::handle_adjust(core, &first, ADJUST_ID, id, value);
         }
         return Vec::new();
+    }
+    if core.canvas_first() && id == "properties:chip-highlight" && matches!(value, Value::Click)
+        && ids.len() == 1 && first.kind == Kind::Chip && !first.locked && !sync::read_only(core)
+    {
+        let next = if first.fill.eq_ignore_ascii_case(super::selection::CHIP_HIGHLIGHT) {
+            "#e2eaff"
+        } else {
+            super::selection::CHIP_HIGHLIGHT
+        };
+        return super::selection::handle(core, "sel:color:tag", Value::Text(next.into()));
     }
     if core.canvas_first() && !sync::read_only(core) && !first.locked && ids.len() == 1
         && (id.starts_with("properties:table:") || id.starts_with("properties:chip-"))
@@ -1862,7 +1876,7 @@ fn build_text(core: &Core, node: &BoardNode, locked: bool) -> Node {
                 num_field("properties:text:para-bottom", &tr("After"), format!("{}px", para_summary.bottom.round() as i32), locked),
             ]),
             Node::with("properties:text:highlight-row", Widget::Row { gap: theme::SPACE_6 }, vec![
-                Node::leaf("properties:text:highlight", Widget::Colors { label: tr("Highlight").into_owned(), swatches: crate::panels::selection::HIGHLIGHTS.iter().map(|(v,l)| Choice { value: (*v).into(), label: tr_str(l).into_owned(), icon: None }).collect(), value: hi.clone(), clearable: true, hex_input: true, spectrum: Some(core.color_pickers.spectrum("properties:text:highlight", &hi)), error: String::new() }),
+                Node::leaf("properties:text:highlight", Widget::Colors { compact: false, label: tr("Highlight").into_owned(), swatches: crate::panels::selection::HIGHLIGHTS.iter().map(|(v,l)| Choice { value: (*v).into(), label: tr_str(l).into_owned(), icon: None }).collect(), value: hi.clone(), clearable: true, hex_input: true, spectrum: Some(core.color_pickers.spectrum("properties:text:highlight", &hi)), error: String::new() }),
                 Node::leaf("properties:text:clear-highlight", Widget::ActionButton { label: tr("Clear").into_owned(), icon: None, shortcut: None, kind: ButtonKind::Surface, disabled: locked }),
             ]),
         ]),
@@ -1871,7 +1885,7 @@ fn build_text(core: &Core, node: &BoardNode, locked: bool) -> Node {
                 Node::leaf("properties:text:paper-label", Widget::Text { text: tr("Paper colour").into_owned(), tone: Tone::Muted }),
                 Node::leaf("properties:text:paper-value", Widget::Text { text: PAPERS.iter().find(|(v,_)| summary.box_fill.eq_ignore_ascii_case(v)).map_or(String::new(), |(_,l)| tr_str(l).into_owned()), tone: Tone::Muted }),
             ]),
-            Node::leaf("properties:text:paper", Widget::Colors { label: String::new(), swatches: tr_choices(&PAPERS), value: if has_background { summary.box_fill.clone() } else { String::new() }, clearable: false, hex_input: false, spectrum: None, error: String::new() }),
+            Node::leaf("properties:text:paper", Widget::Colors { compact: false, label: String::new(), swatches: tr_choices(&PAPERS), value: if has_background { summary.box_fill.clone() } else { String::new() }, clearable: false, hex_input: false, spectrum: None, error: String::new() }),
             Node::leaf("properties:text:background", Widget::Toggle { label: tr("Show background").into_owned(), value: has_background, disabled: locked }),
             Node::leaf("properties:text:style", Widget::Select { label: tr("Note style").into_owned(), options: vec![Choice { value: "sticky".into(), label: tr("Sticky card").into_owned(), icon: None }, Choice { value: "plain".into(), label: tr("Plain text").into_owned(), icon: None }], value: if node.kind == Kind::Note { "sticky" } else { "plain" }.into() }),
             Node::leaf("properties:text:compact", Widget::Select { label: tr("Note layout").into_owned(), options: vec![Choice { value: "comfortable".into(), label: tr("Comfortable").into_owned(), icon: None }, Choice { value: "compact".into(), label: tr("Compact").into_owned(), icon: None }], value: if node.compact { "compact" } else { "comfortable" }.into() }),

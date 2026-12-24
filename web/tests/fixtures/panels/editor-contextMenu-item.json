@@ -129,7 +129,7 @@
         "type": "button",
         "label": "Image settings",
         "icon": "sliders.svg",
-        "shortcut": null,
+        "shortcut": "⌥I",
         "selected": false,
         "disabled": false,
         "danger": false,
@@ -145,40 +145,12 @@
       "children": []
     },
     {
-      "id": "ctx:raw-size",
+      "id": "ctx:sub:image",
       "widget": {
         "type": "button",
-        "label": "Reset to raw size",
-        "icon": "fit-all.svg",
-        "shortcut": "1:1",
-        "selected": false,
-        "disabled": true,
-        "danger": false,
-        "swatch": null
-      },
-      "children": []
-    },
-    {
-      "id": "ctx:ratio",
-      "widget": {
-        "type": "button",
-        "label": "Keep aspect ratio",
-        "icon": "aspect-ratio.svg",
-        "shortcut": null,
-        "selected": true,
-        "disabled": false,
-        "danger": false,
-        "swatch": null
-      },
-      "children": []
-    },
-    {
-      "id": "ctx:crop",
-      "widget": {
-        "type": "button",
-        "label": "Crop image",
+        "label": "Image",
         "icon": "crop.svg",
-        "shortcut": "⌥⇧⌘C",
+        "shortcut": ">",
         "selected": false,
         "disabled": false,
         "danger": false,
@@ -187,112 +159,14 @@
       "children": []
     },
     {
-      "id": "ctx:reset-crop",
+      "id": "ctx:sub:transform",
       "widget": {
         "type": "button",
-        "label": "Reset crop",
-        "icon": "crop.svg",
-        "shortcut": "⇧⌘C",
-        "selected": false,
-        "disabled": true,
-        "danger": false,
-        "swatch": null
-      },
-      "children": []
-    },
-    {
-      "id": "ctx:grayscale",
-      "widget": {
-        "type": "button",
-        "label": "Grayscale",
-        "icon": "grayscale.svg",
-        "shortcut": "⌥G",
-        "selected": false,
-        "disabled": false,
-        "danger": false,
-        "swatch": null
-      },
-      "children": []
-    },
-    {
-      "id": "ctx:pixel-sharp",
-      "widget": {
-        "type": "button",
-        "label": "Pixel-art sharp",
-        "icon": "pixel-sharp.svg",
-        "shortcut": "⌥T",
-        "selected": false,
-        "disabled": false,
-        "danger": false,
-        "swatch": null
-      },
-      "children": []
-    },
-    {
-      "id": "ctx:flip-h",
-      "widget": {
-        "type": "button",
-        "label": "Flip horizontally",
-        "icon": "flip-horizontal.svg",
-        "shortcut": "⌥⇧H",
-        "selected": false,
-        "disabled": false,
-        "danger": false,
-        "swatch": null
-      },
-      "children": []
-    },
-    {
-      "id": "ctx:flip-v",
-      "widget": {
-        "type": "button",
-        "label": "Flip vertically",
-        "icon": "flip-vertical.svg",
-        "shortcut": "⌥⇧V",
-        "selected": false,
-        "disabled": false,
-        "danger": false,
-        "swatch": null
-      },
-      "children": []
-    },
-    {
-      "id": "ctx:rotate-left",
-      "widget": {
-        "type": "button",
-        "label": "Rotate 90° left",
-        "icon": "rotate-left.svg",
-        "shortcut": "⌥[",
-        "selected": false,
-        "disabled": false,
-        "danger": false,
-        "swatch": null
-      },
-      "children": []
-    },
-    {
-      "id": "ctx:rotate-right",
-      "widget": {
-        "type": "button",
-        "label": "Rotate 90° right",
+        "label": "Transform",
         "icon": "rotate-right.svg",
-        "shortcut": "⌥]",
+        "shortcut": ">",
         "selected": false,
         "disabled": false,
-        "danger": false,
-        "swatch": null
-      },
-      "children": []
-    },
-    {
-      "id": "ctx:reset-rotation",
-      "widget": {
-        "type": "button",
-        "label": "Reset rotation",
-        "icon": "reset.svg",
-        "shortcut": null,
-        "selected": false,
-        "disabled": true,
         "danger": false,
         "swatch": null
       },
@@ -306,26 +180,12 @@
       "children": []
     },
     {
-      "id": "ctx:front",
+      "id": "ctx:sub:organize",
       "widget": {
         "type": "button",
-        "label": "Bring to front",
-        "icon": "bring-front.svg",
-        "shortcut": "⇧⌘]",
-        "selected": false,
-        "disabled": false,
-        "danger": false,
-        "swatch": null
-      },
-      "children": []
-    },
-    {
-      "id": "ctx:back",
-      "widget": {
-        "type": "button",
-        "label": "Send to back",
-        "icon": "send-back.svg",
-        "shortcut": "⇧⌘[",
+        "label": "Organize",
+        "icon": "arrange-pack.svg",
+        "shortcut": ">",
         "selected": false,
         "disabled": false,
         "danger": false,
@@ -340,6 +200,41 @@
         "label": "Lock",
         "icon": "lock.svg",
         "shortcut": "⌥L",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:rename",
+      "widget": {
+        "type": "button",
+        "label": "Rename…",
+        "icon": "tool-text.svg",
+        "shortcut": "F2",
+        "selected": false,
+        "disabled": false,
+        "danger": false,
+        "swatch": null
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:sep-export",
+      "widget": {
+        "type": "divider"
+      },
+      "children": []
+    },
+    {
+      "id": "ctx:sub:export",
+      "widget": {
+        "type": "button",
+        "label": "Export",
+        "icon": "download.svg",
+        "shortcut": ">",
         "selected": false,
         "disabled": false,
         "danger": false,

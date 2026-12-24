@@ -65,6 +65,7 @@ pub fn mouse_bindings(core: &Core) -> MouseBindings {
 
 /// Actions marked Global (system-wide) in the `globalShortcuts` setting.
 pub fn global_actions(core: &Core) -> Vec<Action> {
+    cut!();
     serde_json::from_str::<Vec<String>>(&text_setting(core, "globalShortcuts"))
         .unwrap_or_default()
         .iter()
@@ -74,6 +75,7 @@ pub fn global_actions(core: &Core) -> Vec<Action> {
 
 /// System-wide hotkeys to register: each Global action with its primary effective chord.
 pub fn global_hotkeys(core: &Core) -> Vec<(Action, String)> {
+    cut!();
     global_actions(core)
         .into_iter()
         .filter_map(|a| keys::effective_specs(a, core.settings.shortcuts()).into_iter().next().map(|spec| (a, spec)))
@@ -199,11 +201,16 @@ fn sections() -> &'static [DialogSection] {
                 DialogEntry { label: "Previous tab", kind: A(Action::PrevTab) },
                 DialogEntry { label: "Overlay mode (assets only)", kind: A(Action::OverlayMode) },
                 DialogEntry { label: "Slideshow", kind: A(Action::Slideshow) },
+                DialogEntry {
+                    label: "Slideshow next / prev / play",
+                    kind: H(&[K("→"), S("/"), K("←"), S("/"), K("Space")], &[K("→"), S("/"), K("←"), S("/"), K("Space")]),
+                },
                 DialogEntry { label: "Toggle grid", kind: A(Action::ToggleGrid) },
                 DialogEntry { label: "Grid: none", kind: A(Action::SetGrid(crate::action::GridMode::None)) },
                 DialogEntry { label: "Grid: dots", kind: A(Action::SetGrid(crate::action::GridMode::Dots)) },
                 DialogEntry { label: "Grid: lines", kind: A(Action::SetGrid(crate::action::GridMode::Lines)) },
                 DialogEntry { label: "Layers & pages", kind: A(Action::ToggleLayers) },
+                DialogEntry { label: "Show minimap", kind: A(Action::ToggleMinimap) },
                 DialogEntry { label: "Canvas grayscale", kind: A(Action::CanvasGrayscale) },
                 DialogEntry { label: "Flip view horizontally", kind: A(Action::FlipView) },
                 DialogEntry { label: "Lock canvas camera", kind: A(Action::LockCamera) },
@@ -216,6 +223,10 @@ fn sections() -> &'static [DialogSection] {
                 DialogEntry { label: "Minimize window", kind: A(Action::Minimize) },
                 DialogEntry { label: "Resize to selection", kind: A(Action::ResizeToSelection) },
                 DialogEntry { label: "Lock window", kind: A(Action::LockWindow) },
+                DialogEntry {
+                    label: "Lock window note",
+                    kind: H(&[K("Unbound — ⌘W closes tab")], &[K("Unbound — Ctrl+W closes tab")]),
+                },
                 DialogEntry { label: "Theme preset: Dark", kind: A(Action::ThemePreset(crate::action::ThemePreset::Dark)) },
                 DialogEntry { label: "Theme preset: Light", kind: A(Action::ThemePreset(crate::action::ThemePreset::Light)) },
                 DialogEntry { label: "Theme preset: Glass", kind: A(Action::ThemePreset(crate::action::ThemePreset::Glass)) },
@@ -224,6 +235,7 @@ fn sections() -> &'static [DialogSection] {
                 DialogEntry { label: "Properties", kind: A(Action::OpenProperties) },
                 DialogEntry { label: "Board comments", kind: A(Action::BoardComments) },
                 DialogEntry { label: "Keyboard shortcuts", kind: A(Action::OpenShortcuts) },
+                DialogEntry { label: "Help overlay", kind: A(Action::OpenHelpOverlay) },
                 DialogEntry { label: "Close menu", kind: A(Action::ClosePopover) },
                 DialogEntry { label: "Clear selection", kind: A(Action::ClearSelection) },
             ],
@@ -235,6 +247,7 @@ fn sections() -> &'static [DialogSection] {
             entries: &[
                 DialogEntry { label: "New text", kind: A(Action::NewText) },
                 DialogEntry { label: "New board", kind: A(Action::NewBoard) },
+                DialogEntry { label: "Rename board…", kind: A(Action::RenameBoard) },
                 DialogEntry { label: "New tab", kind: A(Action::NewTab) },
                 DialogEntry { label: "New window", kind: A(Action::NewWindow) },
                 DialogEntry { label: "Close tab", kind: A(Action::CloseTab) },
@@ -245,22 +258,37 @@ fn sections() -> &'static [DialogSection] {
                 DialogEntry { label: "Move tab to new window", kind: A(Action::MoveTabToNewWindow) },
                 DialogEntry { label: "Open board", kind: A(Action::ImportFile) },
                 DialogEntry { label: "Open images", kind: A(Action::ImportMedia) },
+                DialogEntry { label: "Add media URL…", kind: A(Action::AddMediaUrl) },
+                DialogEntry { label: "Replace media…", kind: A(Action::ReplaceMedia) },
                 DialogEntry { label: "Open most recent", kind: A(Action::OpenMostRecent) },
                 DialogEntry { label: "Open scene location", kind: A(Action::OpenSceneLocation) },
                 DialogEntry { label: "Open source URL", kind: A(Action::OpenSourceUrl) },
                 DialogEntry { label: "Your boards", kind: A(Action::OpenLibrary) },
                 DialogEntry { label: "Save board file", kind: A(Action::SaveBoardFile) },
+                DialogEntry { label: "Save As…", kind: A(Action::SaveBoardAs) },
+                DialogEntry { label: "Save a copy (.mir)", kind: A(Action::SaveBoardCopy) },
+                DialogEntry { label: "Save image as…", kind: A(Action::SaveImageAs) },
+                DialogEntry { label: "Save original…", kind: A(Action::SaveOriginal) },
                 DialogEntry { label: "Export PNG", kind: A(Action::ExportPng) },
+                DialogEntry { label: "Export SVG…", kind: A(Action::ExportSvg) },
+                DialogEntry { label: "Export PureRef (.pur)…", kind: A(Action::ExportPur) },
+                DialogEntry { label: "Export PureRef 1.x scene…", kind: A(Action::ExportPurLegacy) },
+                DialogEntry { label: "Export board folder…", kind: A(Action::ExportBoardFolder) },
+                DialogEntry { label: "Export scene…", kind: A(Action::ExportSceneDialog) },
+                DialogEntry { label: "Export images…", kind: A(Action::ExportImagesDialog) },
                 DialogEntry { label: "Export selection (.mir)", kind: A(Action::ExportSelection) },
                 DialogEntry { label: "Export all original media", kind: A(Action::ExportMedia) },
-                DialogEntry { label: "Export each image", kind: A(Action::ExportEachImage) },
+                DialogEntry { label: "Export selected images", kind: A(Action::ExportEachImage) },
                 DialogEntry { label: "Optimize canvas", kind: A(Action::OptimizeCanvas) },
                 DialogEntry { label: "Pack all and optimize", kind: A(Action::PackAllAndOptimize) },
+                DialogEntry { label: "Release image cache", kind: A(Action::ReleaseImageCache) },
+                DialogEntry { label: "Clean up unused media", kind: A(Action::CleanUnusedMedia) },
                 DialogEntry { label: "Manage images", kind: A(Action::ManageImages) },
                 DialogEntry { label: "Relink missing images", kind: A(Action::RelinkMissingImages) },
                 DialogEntry { label: "Capture screen region", kind: A(Action::CaptureRegion) },
                 DialogEntry { label: "Version history", kind: A(Action::VersionHistory) },
                 DialogEntry { label: "Share", kind: A(Action::Share) },
+                DialogEntry { label: "Join a board…", kind: A(Action::LanSync) },
                 DialogEntry { label: "Settings", kind: A(Action::OpenSettings) },
             ],
         },
@@ -273,6 +301,9 @@ fn sections() -> &'static [DialogSection] {
                 DialogEntry { label: "Redo", kind: A(Action::Redo) },
                 DialogEntry { label: "Cut", kind: A(Action::Cut) },
                 DialogEntry { label: "Copy", kind: A(Action::Copy) },
+                DialogEntry { label: "Copy as image", kind: A(Action::CopyAsImage) },
+                DialogEntry { label: "Copy image", kind: A(Action::CopyImage) },
+                DialogEntry { label: "Copy as file", kind: A(Action::CopyAsFile) },
                 DialogEntry { label: "Paste", kind: A(Action::Paste) },
                 DialogEntry { label: "Duplicate", kind: A(Action::Duplicate) },
                 DialogEntry { label: "Select all", kind: A(Action::SelectAll) },
@@ -280,8 +311,11 @@ fn sections() -> &'static [DialogSection] {
                 DialogEntry { label: "Rename…", kind: A(Action::RenameSelection) },
                 DialogEntry { label: "Group", kind: A(Action::Group) },
                 DialogEntry { label: "Ungroup", kind: A(Action::Ungroup) },
+                DialogEntry { label: "Lock group", kind: A(Action::ToggleGroupLock) },
                 DialogEntry { label: "Parent items", kind: A(Action::ParentItems) },
+                DialogEntry { label: "Attach to image", kind: A(Action::ToggleAttachInk) },
                 DialogEntry { label: "Detach from image", kind: A(Action::DetachInk) },
+                DialogEntry { label: "Attach note", kind: A(Action::ToggleAttachNote) },
                 DialogEntry { label: "Send to front", kind: A(Action::BringToFront) },
                 DialogEntry { label: "Bring forward", kind: A(Action::BringForward) },
                 DialogEntry { label: "Send backward", kind: A(Action::SendBackward) },
@@ -290,13 +324,59 @@ fn sections() -> &'static [DialogSection] {
                 DialogEntry { label: "Lock / unlock", kind: A(Action::ToggleLock) },
                 DialogEntry { label: "Toggle grayscale", kind: A(Action::ToggleGrayscale) },
                 DialogEntry { label: "Pixel-art sharp", kind: A(Action::PixelArtSharp) },
+                DialogEntry { label: "Auto Levels", kind: A(Action::AutoLevels) },
+                DialogEntry { label: "Reset adjustments", kind: A(Action::ResetAdjust) },
+                DialogEntry { label: "White balance eyedropper", kind: A(Action::AdjustEyedropper) },
                 DialogEntry { label: "Flip horizontally", kind: A(Action::FlipHorizontal) },
                 DialogEntry { label: "Flip vertically", kind: A(Action::FlipVertical) },
                 DialogEntry { label: "Rotate 90° left", kind: A(Action::RotateLeft) },
                 DialogEntry { label: "Rotate 90° right", kind: A(Action::RotateRight) },
+                DialogEntry { label: "Reset rotation", kind: A(Action::ResetRotation) },
+                DialogEntry { label: "Reset to raw size", kind: A(Action::RawSize) },
+                DialogEntry { label: "Keep aspect ratio", kind: A(Action::ToggleRatio) },
+                DialogEntry { label: "Match width", kind: A(Action::MatchWidth) },
+                DialogEntry { label: "Match height", kind: A(Action::MatchHeight) },
+                DialogEntry { label: "Match area", kind: A(Action::MatchArea) },
                 DialogEntry { label: "Crop image", kind: A(Action::Crop) },
                 DialogEntry { label: "Reset crop", kind: A(Action::ResetCrop) },
+                DialogEntry { label: "Rectangle crop", kind: A(Action::CropShape(ref_editor::CropShape::Rect)) },
+                DialogEntry { label: "Ellipse crop", kind: A(Action::CropShape(ref_editor::CropShape::Ellipse)) },
+                DialogEntry { label: "Lasso crop", kind: A(Action::CropShape(ref_editor::CropShape::Lasso)) },
                 DialogEntry { label: "Reset transform", kind: A(Action::ResetTransform) },
+            ],
+        },
+        DialogSection {
+            id: "organize",
+            column: 2,
+            title: "Organize & arrange",
+            entries: &[
+                DialogEntry { label: "Smart fit", kind: A(Action::Arrange(crate::arrange::Layout::Fit)) },
+                DialogEntry { label: "Justified rows", kind: A(Action::Arrange(crate::arrange::Layout::Justify)) },
+                DialogEntry { label: "Pack selection", kind: A(Action::Arrange(crate::arrange::Layout::Pack)) },
+                DialogEntry { label: "Stack", kind: A(Action::Arrange(crate::arrange::Layout::Stack)) },
+                DialogEntry { label: "Grid", kind: A(Action::Arrange(crate::arrange::Layout::Grid)) },
+                DialogEntry { label: "Row", kind: A(Action::Arrange(crate::arrange::Layout::Row)) },
+                DialogEntry { label: "Column", kind: A(Action::Arrange(crate::arrange::Layout::Column)) },
+                DialogEntry { label: "Inside frame", kind: A(Action::Arrange(crate::arrange::Layout::Inside)) },
+                DialogEntry { label: "Sort by colour", kind: A(Action::Arrange(crate::arrange::Layout::Color)) },
+                DialogEntry { label: "Sort by name", kind: A(Action::Arrange(crate::arrange::Layout::Name)) },
+                DialogEntry { label: "Sort by path", kind: A(Action::Arrange(crate::arrange::Layout::Path)) },
+                DialogEntry { label: "Sort by order", kind: A(Action::Arrange(crate::arrange::Layout::Order)) },
+                DialogEntry { label: "Sort by date added", kind: A(Action::Arrange(crate::arrange::Layout::Addition)) },
+                DialogEntry { label: "Shuffle", kind: A(Action::Arrange(crate::arrange::Layout::Random)) },
+                DialogEntry { label: "Reverse order", kind: A(Action::Arrange(crate::arrange::Layout::Reverse)) },
+                DialogEntry { label: "Align left", kind: A(Action::Arrange(crate::arrange::Layout::Left)) },
+                DialogEntry { label: "Align right", kind: A(Action::Arrange(crate::arrange::Layout::Right)) },
+                DialogEntry { label: "Align top", kind: A(Action::Arrange(crate::arrange::Layout::Top)) },
+                DialogEntry { label: "Align bottom", kind: A(Action::Arrange(crate::arrange::Layout::Bottom)) },
+                DialogEntry { label: "Centre horizontally", kind: A(Action::Arrange(crate::arrange::Layout::CenterH)) },
+                DialogEntry { label: "Centre vertically", kind: A(Action::Arrange(crate::arrange::Layout::CenterV)) },
+                DialogEntry { label: "Distribute horizontally", kind: A(Action::Arrange(crate::arrange::Layout::DistributeH)) },
+                DialogEntry { label: "Distribute vertically", kind: A(Action::Arrange(crate::arrange::Layout::DistributeV)) },
+                DialogEntry { label: "Equal height", kind: A(Action::Arrange(crate::arrange::Layout::Height)) },
+                DialogEntry { label: "Equal width", kind: A(Action::Arrange(crate::arrange::Layout::Width)) },
+                DialogEntry { label: "Equal size", kind: A(Action::Arrange(crate::arrange::Layout::Size)) },
+                DialogEntry { label: "Equal area", kind: A(Action::Arrange(crate::arrange::Layout::Area)) },
                 DialogEntry { label: "Equal scale", kind: A(Action::Arrange(crate::arrange::Layout::Scale)) },
                 DialogEntry { label: "Normalize from first", kind: A(Action::NormalizeFromFirst) },
             ],
@@ -307,6 +387,9 @@ fn sections() -> &'static [DialogSection] {
             title: "Tools",
             entries: &[
                 DialogEntry { label: "Select", kind: A(Action::Tool(Tool::Select)) },
+                DialogEntry { label: "Rectangle select", kind: A(Action::SelectMode(crate::tool::SelectMode::Rect)) },
+                DialogEntry { label: "Ellipse select", kind: A(Action::SelectMode(crate::tool::SelectMode::Ellipse)) },
+                DialogEntry { label: "Lasso select", kind: A(Action::SelectMode(crate::tool::SelectMode::Lasso)) },
                 DialogEntry { label: "Hand (pan)", kind: A(Action::Tool(Tool::Hand)) },
                 DialogEntry { label: "Text", kind: A(Action::Tool(Tool::Text)) },
                 DialogEntry { label: "Sticky note", kind: A(Action::Tool(Tool::Note)) },
@@ -319,11 +402,26 @@ fn sections() -> &'static [DialogSection] {
                 DialogEntry { label: "Draw", kind: A(Action::Tool(Tool::Draw)) },
                 DialogEntry { label: "Pen color", kind: A(Action::PenColor) },
                 DialogEntry { label: "Pen", kind: A(Action::DrawMode(crate::tool::DrawMode::Pen)) },
+                DialogEntry { label: "Sketch", kind: A(Action::DrawMode(crate::tool::DrawMode::Sketch)) },
+                DialogEntry { label: "Highlighter", kind: A(Action::DrawMode(crate::tool::DrawMode::Highlighter)) },
                 DialogEntry { label: "Eraser", kind: A(Action::DrawMode(crate::tool::DrawMode::Eraser)) },
                 DialogEntry { label: "Line", kind: A(Action::ShapeTool(crate::tool::ShapeTool::Line)) },
+                DialogEntry { label: "Arrow", kind: A(Action::ShapeTool(crate::tool::ShapeTool::Arrow)) },
+                DialogEntry { label: "Draw rectangle", kind: A(Action::ShapeTool(crate::tool::ShapeTool::Rectangle)) },
+                DialogEntry { label: "Rounded rectangle", kind: A(Action::ShapeTool(crate::tool::ShapeTool::RoundedRect)) },
+                DialogEntry { label: "Draw ellipse", kind: A(Action::ShapeTool(crate::tool::ShapeTool::Ellipse)) },
+                DialogEntry { label: "Speech bubble", kind: A(Action::ShapeTool(crate::tool::ShapeTool::SpeechBubble)) },
+                DialogEntry { label: "Star", kind: A(Action::ShapeTool(crate::tool::ShapeTool::Star)) },
+                DialogEntry { label: "Polygon", kind: A(Action::ShapeTool(crate::tool::ShapeTool::Polygon)) },
                 DialogEntry { label: "Solid pen", kind: A(Action::PenStyle(crate::tool::PenStyle::Solid)) },
                 DialogEntry { label: "Dotted pen", kind: A(Action::PenStyle(crate::tool::PenStyle::Dotted)) },
                 DialogEntry { label: "Arrow pen", kind: A(Action::PenStyle(crate::tool::PenStyle::Arrow)) },
+                DialogEntry { label: "Fine liner", kind: A(Action::PenPreset(crate::ink::PenPreset::FineLiner)) },
+                DialogEntry { label: "Brush", kind: A(Action::PenPreset(crate::ink::PenPreset::Brush)) },
+                DialogEntry { label: "Marker", kind: A(Action::PenPreset(crate::ink::PenPreset::Marker)) },
+                DialogEntry { label: "Small pen", kind: A(Action::PenWidth(crate::tool::PenWidth::Small)) },
+                DialogEntry { label: "Medium pen", kind: A(Action::PenWidth(crate::tool::PenWidth::Medium)) },
+                DialogEntry { label: "Large pen", kind: A(Action::PenWidth(crate::tool::PenWidth::Large)) },
                 DialogEntry { label: "Connector", kind: A(Action::Tool(Tool::Connector)) },
                 DialogEntry { label: "Frame", kind: A(Action::Tool(Tool::Frame)) },
                 DialogEntry { label: "Page", kind: A(Action::Tool(Tool::Page)) },
@@ -353,9 +451,30 @@ fn sections() -> &'static [DialogSection] {
                     kind: H(&[K("⌘⇥"), K("⇧⌘⇥"), S("/"), K("⇧⌘V")], &[K("Ctrl+Tab"), K("Ctrl+Shift+Tab"), S("/"), K("Ctrl+Shift+V")]),
                 },
                 DialogEntry {
-                    label: "Open media player",
-                    kind: H(&[K("Double-click")], &[K("Double-click")]),
+                    label: "Note checklist / bulleted / numbered list",
+                    kind: H(&[K("⇧⌘C"), S("/"), K("⇧⌘B"), S("/"), K("⇧⌘N")], &[K("Ctrl+Shift+C"), S("/"), K("Ctrl+Shift+B"), S("/"), K("Ctrl+Shift+N")]),
                 },
+                DialogEntry {
+                    label: "Note highlight / style",
+                    kind: H(&[K("⇧⌘H"), S("/"), K("⇧⌘Y")], &[K("Ctrl+Shift+H"), S("/"), K("Ctrl+Shift+Y")]),
+                },
+                DialogEntry {
+                    label: "Note auto-size",
+                    kind: H(&[K("⇧⌘A")], &[K("Ctrl+Shift+A")]),
+                },
+                DialogEntry {
+                    label: "Note copy / paste formatting",
+                    kind: H(&[K("⌥⇧C"), S("/"), K("⌥⇧V")], &[K("Alt+Shift+C"), S("/"), K("Alt+Shift+V")]),
+                },
+                DialogEntry {
+                    label: "Note clear formatting",
+                    kind: H(&[K("⌘\\")], &[K("Ctrl+\\")]),
+                },
+                DialogEntry { label: "Play / pause media", kind: A(Action::ToggleMediaPlay) },
+                DialogEntry { label: "Open media player", kind: A(Action::OpenPlayer) },
+                DialogEntry { label: "Previous frame", kind: A(Action::PrevFrame) },
+                DialogEntry { label: "Next frame", kind: A(Action::NextFrame) },
+                DialogEntry { label: "Copy frame", kind: A(Action::CopyFrame) },
                 DialogEntry { label: "Delete selected", kind: A(Action::Delete) },
             ],
         },
@@ -647,6 +766,7 @@ fn mouse_body(core: &Core, query: &str) -> Node {
 
 /// Build the Keyboard shortcuts dialog (`04-shortcuts`) when it is open.
 pub fn build(core: &Core) -> Option<Node> {
+    cut!();
     if core.dialog != Some(Panel::Shortcuts) {
         return None;
     }
@@ -729,7 +849,7 @@ pub fn build(core: &Core) -> Option<Node> {
     } else {
         Node::with(
             "shortcuts:body",
-            Widget::Grid { min_width: theme::SWATCH_GRID_W },
+            Widget::Grid { min_width: theme::SWATCH_GRID_W, max_rows: None },
             col_nodes,
         )
     };
@@ -814,10 +934,9 @@ pub fn build(core: &Core) -> Option<Node> {
 }
 
 fn persist_overrides(core: &mut Core, overrides: std::collections::BTreeMap<String, Vec<String>>) -> Vec<Effect> {
-    if let Err(error) = core.settings.set("shortcuts", settings::Value::Shortcuts(overrides)) {
-        return vec![Effect::Error(format!("{error:?}")), Effect::View];
-    }
-    match core.store.write("settings.json", core.settings.to_json().as_bytes()) {
+    match settings::save_key(
+        &*core.store, &mut core.settings, "shortcuts", settings::Value::Shortcuts(overrides),
+    ) {
         Ok(()) => vec![Effect::SettingsChanged, Effect::View],
         Err(error) => vec![Effect::Error(error.to_string()), Effect::View],
     }
@@ -838,6 +957,7 @@ fn apply_binding(core: &mut Core, target: Action, specs: Vec<String>, unbind: &[
 
 /// Intercept raw key events while recording a shortcut, before normal dispatch.
 pub(crate) fn capture_key(core: &mut Core, chord: &Chord) -> Option<Vec<Effect>> {
+    cut!();
     // Not a recording, but the earliest key hook: typing in the context menu hands off to the palette.
     if let Some(effects) = super::palette::type_from_context_menu(core, chord) {
         return Some(effects);
@@ -897,6 +1017,7 @@ pub(crate) fn capture_key(core: &mut Core, chord: &Chord) -> Option<Vec<Effect>>
 
 /// Validate and apply a JSON shortcuts file chosen by the user.
 pub(crate) fn import_file(core: &mut Core, bytes: Vec<u8>) -> Vec<Effect> {
+    cut!();
     let Ok(text) = String::from_utf8(bytes) else {
         let msg = tr("Could not read shortcuts file: expected UTF-8 JSON.").into_owned();
         core.shortcuts.import_notice = Some((msg.clone(), true));
@@ -954,6 +1075,7 @@ pub(crate) fn import_file(core: &mut Core, bytes: Vec<u8>) -> Vec<Effect> {
 
 /// Handle filter input, shortcut recording, conflict resolution, resets, import/export, and dismiss.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    cut!();
     if let Some(action_id) = id.strip_prefix("shortcuts:bind:")
         && matches!(value, Value::Click)
     {
@@ -1211,7 +1333,7 @@ mod tests {
 
         // Bind a shortcut and export it.
         handle(&mut core, "shortcuts:bind:new-board", Value::Click);
-        core.dispatch(Event::Key(keys::parse_for("alt+mod+k", core.platform).unwrap()), &state);
+        core.dispatch(Event::Key(keys::parse_for("alt+mod+z", core.platform).unwrap()), &state);
         let exported = handle(&mut core, "shortcuts:export", Value::Click);
         let bytes = exported
             .into_iter()
@@ -1225,7 +1347,7 @@ mod tests {
             Event::File { purpose: "import-shortcuts".into(), name: "keys.json".into(), bytes },
             &state,
         );
-        assert_eq!(core.settings.shortcuts().get("new-board"), Some(&vec!["alt+mod+k".to_owned()]));
+        assert_eq!(core.settings.shortcuts().get("new-board"), Some(&vec!["alt+mod+z".to_owned()]));
 
         // Import with unknown action keeps valid entries and reports unknown action.
         let mixed = br#"{"new-board":["mod+u"],"future-action":["mod+9"],"copy":[]}"#.to_vec();
@@ -1285,6 +1407,51 @@ mod tests {
     }
 
     #[test]
+    fn sheet_lists_every_organize_action_with_a_key() {
+        let (mut core, _, _) = setup();
+        core.dialog = Some(Panel::Shortcuts);
+        let tree = build(&core).unwrap();
+        assert!(tree.find("shortcuts:group:organize").is_some());
+        for spec in crate::arrange::specs() {
+            let id = format!("shortcuts:bind:{}", spec.action.id());
+            let node = tree.find(&id).unwrap_or_else(|| panic!("missing {id} in shortcuts sheet"));
+            assert!(
+                matches!(&node.widget, Widget::ActionButton { label, .. } if !label.is_empty() && label != "Unbound"),
+                "{id} is unbound in shortcuts sheet: {:?}",
+                node.widget
+            );
+        }
+    }
+
+    #[test]
+    fn sheet_lists_every_keyed_action_with_a_key() {
+        let (mut core, _, _) = setup();
+        core.set_capabilities(crate::Capabilities::all().with_canvas_first());
+        core.dialog = Some(Panel::Shortcuts);
+        let tree = build(&core).unwrap();
+        for spec in action::specs() {
+            if spec.keys.is_empty() {
+                continue;
+            }
+            if matches!(spec.action, Action::ThemePreset(
+                crate::action::ThemePreset::Custom1
+                | crate::action::ThemePreset::Custom2
+                | crate::action::ThemePreset::Custom3
+                | crate::action::ThemePreset::Custom4
+            )) {
+                continue;
+            }
+            let id = format!("shortcuts:bind:{}", spec.action.id());
+            let node = tree.find(&id).unwrap_or_else(|| panic!("missing {id} in shortcuts sheet"));
+            assert!(
+                matches!(&node.widget, Widget::ActionButton { label, .. } if !label.is_empty() && label != "Unbound"),
+                "{id} is unbound in shortcuts sheet: {:?}",
+                node.widget
+            );
+        }
+    }
+
+    #[test]
     fn mouse_tab_edits_moves_conflicts_and_resets() {
         let (mut core, _, _) = setup();
         core.set_platform(Platform::Mac);
@@ -1332,7 +1499,7 @@ mod tests {
         handle(&mut core, "shortcuts:mouse:zoom", Value::Text("mouse5".into()));
         handle(&mut core, "shortcuts:bind:new-board", Value::Click);
         let state = core.ui_state(false, false);
-        core.dispatch(Event::Key(keys::parse_for("alt+mod+k", core.platform).unwrap()), &state);
+        core.dispatch(Event::Key(keys::parse_for("alt+mod+z", core.platform).unwrap()), &state);
 
         let bytes = handle(&mut core, "shortcuts:export", Value::Click)
             .into_iter()
@@ -1345,7 +1512,7 @@ mod tests {
         assert!(fx.iter().any(|e| matches!(e, Effect::SyncGlobalHotkeys(l) if l.len() == 1)));
         assert_eq!(global_actions(&core), vec![Action::CommandPalette]);
         assert_eq!(mouse_bindings(&core).effective(MouseAction::Zoom), vec!["mouse5"]);
-        assert_eq!(core.settings.shortcuts().get("new-board"), Some(&vec!["alt+mod+k".to_owned()]));
+        assert_eq!(core.settings.shortcuts().get("new-board"), Some(&vec!["alt+mod+z".to_owned()]));
 
         // Unknown mouse actions are reported; legacy flat files still import.
         let fx = import_file(&mut core, br#"{"keys":{},"mouse":{"spin":["lmb"]},"global":[]}"#.to_vec());
@@ -1376,9 +1543,9 @@ mod tests {
         let state = core.ui_state(false, false);
         core.dispatch(Event::Ui(Panel::Shortcuts, "shortcuts:bind:always-on-top".into(), Value::Click), &state);
         let state = core.ui_state(false, false);
-        let fx = core.dispatch(Event::Key(keys::parse_for("alt+mod+k", core.platform).unwrap()), &state);
+        let fx = core.dispatch(Event::Key(keys::parse_for("alt+mod+z", core.platform).unwrap()), &state);
         let list = synced(&fx).expect("override re-syncs");
-        assert_eq!(list, vec![(Action::AlwaysOnTop, "alt+mod+k".to_owned())]);
+        assert_eq!(list, vec![(Action::AlwaysOnTop, "alt+mod+z".to_owned())]);
 
         // Reset (and so import/restore) clears the registration.
         let fx = core.dispatch(Event::Ui(Panel::Shortcuts, "shortcuts:reset-all".into(), Value::Click), &state);

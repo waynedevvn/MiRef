@@ -2,10 +2,13 @@
   import type { ButtonWidget, UiNode } from '../types';
   import { getUiContext, stopCanvasEvent } from '../context';
   import { keepTextFocus } from './focus';
+  import { splitShortcutCells } from '../shortcutCells';
   import Icon from './Icon.svelte';
 
   let { node, widget, panel }: { node: UiNode; widget: ButtonWidget; panel: string } = $props();
   const ctx = getUiContext();
+  const inMenu = $derived(panel === 'contextMenu' || panel === 'mainMenu');
+  const isSubmenuTrigger = $derived(inMenu && widget.shortcut === '>');
 
   function handleClick(): void {
     if (widget.disabled) return;
@@ -15,6 +18,15 @@
   function handleDoubleClick(): void {
     if (widget.disabled) return;
     ctx.emit(panel, node.id, { type: 'doubleClick' });
+  }
+
+  function handlePointerEnter(): void {
+    if (widget.disabled || ctx.isTouch() || panel !== 'contextMenu') return;
+    if (isSubmenuTrigger) {
+      ctx.emit(panel, node.id, null);
+    } else if (!node.id.startsWith('ctx:react:')) {
+      ctx.emit(panel, `ctx:hover:${node.id}`, null);
+    }
   }
 </script>
 
@@ -30,6 +42,7 @@
     stopCanvasEvent(e);
     keepTextFocus(e);
   }}
+  onpointerenter={handlePointerEnter}
   onmousedown={keepTextFocus}
   onclick={handleClick}
   ondblclick={handleDoubleClick}
@@ -40,10 +53,22 @@
     <Icon name={widget.icon} />
   {/if}
   {#if widget.label}
-    <span>{widget.label}</span>
+    <span class="miref-btn-label">{widget.label}</span>
   {/if}
-  <!-- Touch devices have no keyboard to press it with (owner's iPhone test, 22/11). -->
-  {#if widget.shortcut && !ctx.isTouch()}
-    <kbd class="miref-kbd miref-btn-shortcut">{widget.shortcut}</kbd>
+  {#if isSubmenuTrigger}
+    <span class="miref-btn-chevron" aria-hidden="true">
+      <Icon name="chevron-right.svg" size="xs" />
+    </span>
+  {:else if widget.shortcut && !ctx.isTouch()}
+    <!-- Touch devices have no keyboard to press it with (owner's iPhone test, 22/11). -->
+    {#if inMenu}
+      <kbd class="miref-kbd miref-btn-shortcut miref-kbd-cells" aria-label={widget.shortcut}>
+        {#each splitShortcutCells(widget.shortcut) as cell}
+          <span class="miref-kbd-cell">{cell}</span>
+        {/each}
+      </kbd>
+    {:else}
+      <kbd class="miref-kbd miref-btn-shortcut">{widget.shortcut}</kbd>
+    {/if}
   {/if}
 </button>

@@ -249,11 +249,25 @@ fn path(core: &Core, id: &str) -> Result<String> {
 
 fn read_version(core: &Core, id: &str) -> Result<VersionFile> {
     let bytes = core.store.read(&path(core, id)?).context(tr("That version does not exist."))?;
-    serde_json::from_slice(&bytes).context(tr("That version could not be read."))
+    decode_version(&bytes).context(tr("That version could not be read."))
+}
+
+fn decode_version(bytes: &[u8]) -> Result<VersionFile> {
+    let mut file: VersionFile = serde_json::from_slice(bytes)?;
+    for item in &mut file.items {
+        if let Some(link) = &item.linked_image {
+            link.validate(item.kind)?;
+            if item.asset.as_deref() != Some(&link.for_asset) {
+                item.linked_image = None;
+            }
+        }
+    }
+    Ok(file)
 }
 
 /// Read Studio's version files, newest first.
 pub fn list(core: &Core) -> Vec<VersionMeta> {
+    cut!();
     let Some(board) = &core.board_id else { return Vec::new() };
     let mut metas: Vec<_> = core.store.list(&format!("boards/{board}/versions")).iter()
         .filter_map(|name| read_version(core, name.strip_suffix(".json")?).ok().map(|v| v.meta))
@@ -262,10 +276,14 @@ pub fn list(core: &Core) -> Vec<VersionMeta> {
     metas
 }
 
-/// Collect every asset hash referenced by any saved version snapshot for `board_id`.
-/// Returns an error if any version JSON file cannot be read or parsed so cleanup never drops needed blobs.
-pub(crate) fn referenced_assets(core: &Core, board_id: &str) -> Result<BTreeSet<String>> {
-    let mut assets = BTreeSet::new();
+/// Reference sets of every saved version snapshot of `board_id`: catalogue hashes (H and P), the
+/// blobs that must stay local (embedded and inert users' H, every P) and the link
+/// bindings. Returns an error if any version JSON file cannot be read or parsed so cleanup never
+/// drops needed blobs.
+pub(crate) fn referenced(
+    core: &Core, board_id: &str, links: Option<&crate::linked_images::LinksFile>,
+) -> Result<crate::linked_images::Retention> {
+    let mut out = crate::linked_images::Retention::default();
     let dir = format!("boards/{board_id}/versions");
     for name in core.store.list(&dir) {
         if !name.ends_with(".json") {
@@ -273,15 +291,13 @@ pub(crate) fn referenced_assets(core: &Core, board_id: &str) -> Result<BTreeSet<
         }
         let path = format!("{dir}/{name}");
         let bytes = core.store.read(&path).with_context(|| trf("Could not read version {name}", &[("name", &name)]))?;
-        let file: VersionFile = serde_json::from_slice(&bytes)
+        let file = decode_version(&bytes)
             .with_context(|| trf("Could not parse version {name}", &[("name", &name)]))?;
-        for item in file.items {
-            if let Some(asset) = item.asset {
-                assets.insert(asset);
-            }
+        for item in &file.items {
+            out.add_node(item, links);
         }
     }
-    Ok(assets)
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -314,6 +330,7 @@ fn write_version_from(
 
 /// Reset tracking after opening a board, preserving any existing Studio history.
 pub fn opened(core: &mut Core) -> Vec<Effect> {
+    cut!();
     core.versions = State::default();
     if !core.caps.library {
         return Vec::new();
@@ -390,16 +407,19 @@ fn observe(core: &mut Core, remote: Option<&str>) -> Result<Vec<Effect>> {
 
 /// Observe a local save, retaining remote attribution when nothing else changed.
 pub fn note_saved(core: &mut Core) -> Vec<Effect> {
+    cut!();
     observe(core, None).unwrap_or_else(|e| vec![Effect::Error(e.to_string())])
 }
 
 /// Observe a remote merge before saving it; a guard retains the last observed state.
 pub fn note_remote(core: &mut Core, author: &str) -> Vec<Effect> {
+    cut!();
     observe(core, Some(author)).unwrap_or_else(|e| vec![Effect::Error(e.to_string())])
 }
 
 /// Flush pending versions when the automatic timer is due.
 pub fn tick(core: &mut Core) -> Vec<Effect> {
+    cut!();
     if !core.caps.library { return Vec::new() }
     let Some(tracker) = &core.versions.tracker else { return Vec::new() };
     if core.device.now_ms().saturating_sub(tracker.last_saved) < AUTO_INTERVAL { return Vec::new() }
@@ -419,6 +439,7 @@ fn commit_pending(core: &mut Core) -> Result<()> {
 
 /// Flush pending changes before displaying the history dialog.
 pub fn show(core: &mut Core) -> Vec<Effect> {
+    cut!();
     if !core.caps.library { return Vec::new() }
     let mut effects = crate::library::save(core);
     if let Err(error) = commit_pending(core) { effects.push(Effect::Error(error.to_string())); }
@@ -433,6 +454,7 @@ pub fn show(core: &mut Core) -> Vec<Effect> {
 
 /// Seed the deterministic history shown by the native screen harness (`30-versions.html`).
 pub fn seed_fixture(core: &mut Core) {
+    cut!();
     // The open board holds 244 items: the art board plus copies stacked under its plates.
     const CURRENT: usize = 244;
     let Some(base) = current(core) else { return };
@@ -500,6 +522,7 @@ pub fn seed_fixture(core: &mut Core) {
 
 /// Save the current state under a trimmed name of at most 80 characters.
 pub fn save_manual(core: &mut Core, name: &str) -> Vec<Effect> {
+    cut!();
     let result = (|| -> Result<()> {
         ensure!(!crate::sync::read_only(core), "{}", tr("You have view access to this board."));
         let name: String = name.trim().chars().take(MAX_NAME).collect();
@@ -527,6 +550,7 @@ pub fn preview(core: &Core, id: &str) -> Result<VersionDiff> {
 
 /// Keep a safety version, then restore as ordinary edits in one undo group.
 pub fn restore(core: &mut Core, id: &str) -> Vec<Effect> {
+    cut!();
     let result = (|| -> Result<Vec<Effect>> {
         ensure!(!crate::sync::read_only(core), "{}", tr("You have view access to this board."));
         if let Some(board) = core.board_id.clone() {
@@ -573,7 +597,9 @@ pub fn restore(core: &mut Core, id: &str) -> Vec<Effect> {
         Ok(effects)
     })();
     // A failed restore can turn the board read-only (lost lock): redraw so the banner shows.
-    result.unwrap_or_else(|e| vec![Effect::Error(e.to_string()), Effect::View])
+    let mut effects = result.unwrap_or_else(|e| vec![Effect::Error(e.to_string()), Effect::View]);
+    effects.extend(crate::linked_images::refresh_authority(core));
+    effects
 }
 
 #[cfg(test)]

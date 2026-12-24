@@ -36,10 +36,12 @@ pub struct Capabilities {
     pub edit: bool,
     /// Capturing an interactive screen region (`Action::CaptureRegion`).
     pub capture: bool,
-    /// Reading raw media blob bytes synchronously inside the core (eyedropper, colour sort, duplicate detection).
+    /// Reading raw media blob bytes synchronously inside the core (colour sort, duplicate detection).
     pub media_bytes: bool,
     /// Item and board comments panels (`Action::OpenComments`, `Action::BoardComments`).
     pub comments: bool,
+    /// A menu on a drawn shape that turns it into another shape (rectangle, ellipse, star…).
+    pub shape_switch: bool,
     /// Table placement tool and inline table editor (`Action::Tool(Tool::Table)`).
     pub tables: bool,
     /// Keyboard shortcuts and About dialogs (`Action::OpenShortcuts`, `Action::OpenAbout`).
@@ -50,9 +52,10 @@ pub struct Capabilities {
     pub core_text_nav: bool,
     /// Native OS menu bar (macOS) replaces the in-app hamburger menu button in the top bar.
     pub system_menu: bool,
+    /// The shell supports cascading submenus for selection context menus.
+    pub item_menu_submenus: bool,
     /// Canvas-first desktop chrome: no floating object bar for images/groups/shapes, no board chip
-    /// in the top bar, submenu context menu, plain docked panels. Only the GPUI desktop shell turns
-    /// this on (`with_canvas_first`); every other profile and the web render as before.
+    /// in the top bar, cascading canvas context menu, plain docked panels.
     pub canvas_first: bool,
 }
 
@@ -80,10 +83,12 @@ impl Capabilities {
             capture: true,
             media_bytes: true,
             comments: true,
+            shape_switch: false,
             tables: true,
             help_dialogs: true,
             core_text_nav: false,
             system_menu: false,
+            item_menu_submenus: false,
             canvas_first: false,
         }
     }
@@ -119,10 +124,12 @@ impl Capabilities {
             capture: false,
             media_bytes: false,
             comments: false,
+            shape_switch: false,
             tables: false,
             help_dialogs: false,
             core_text_nav: false,
             system_menu: false,
+            item_menu_submenus: false,
             canvas_first: false,
         }
     }
@@ -144,12 +151,19 @@ impl Capabilities {
             capture: false,
             media_bytes: false,
             comments: false,
+            shape_switch: false,
             tables: false,
             help_dialogs: false,
             core_text_nav: true,
             system_menu: false,
+            item_menu_submenus: true,
             canvas_first: false,
         }
+    }
+
+    /// A board inside another app's page: the browser editor without the menus of a board of its own.
+    pub const fn embed_editor() -> Self {
+        Self { comments: false, shape_switch: true, ..Self::web_editor() }
     }
 
     /// Browser commenter profile: read-only canvas with item and board comments enabled.
@@ -183,6 +197,8 @@ impl Capabilities {
 
             // Export
             Action::SaveBoardFile
+            | Action::SaveBoardCopy
+            | Action::SaveBoardAs
             | Action::ExportPng
             | Action::ExportSvg
             | Action::ExportPur
@@ -226,14 +242,13 @@ impl Capabilities {
             // Share management
             Action::Share => self.share_manage,
 
-            // Navigation tools stay available; placement/editing tools require `edit` (with extra gates for eyedropper and table).
+            // Navigation tools stay available; placement/editing tools require `edit` (with an extra gate for table).
             Action::Tool(Tool::Select | Tool::Hand) => true,
-            Action::Tool(Tool::Eyedropper) => self.edit && self.media_bytes,
             Action::Tool(Tool::Table) => self.edit && self.tables,
             Action::NewText | Action::Tool(_) | Action::ShapeTool(_) | Action::DrawMode(_)
             | Action::PenPreset(_) | Action::PenStyle(_) | Action::PenWidth(_) | Action::PenColor
             | Action::ToggleAttachInk | Action::DetachInk => self.edit,
-            // Auto Levels and the white-point eyedropper decode blob bytes in the core.
+            // Image adjustment can obtain pixel data through the shell when needed.
             Action::AutoLevels | Action::AdjustEyedropper | Action::ResetAdjust => self.edit,
             // Choosing a marquee is a non-mutating view action; Smart Lasso stays disabled by `action::enabled`.
             Action::SelectMode(_) => true,
@@ -298,6 +313,7 @@ impl Capabilities {
             | Action::RelinkMissingImages
             | Action::RenameSelection
             | Action::ToggleChecklist
+            | Action::ToggleNumberedList
             | Action::CopyTextFormatting
             | Action::PasteTextFormatting
             | Action::ToggleNoteAutoSize

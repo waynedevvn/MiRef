@@ -81,6 +81,8 @@ pub fn theme_css(core: &Core) -> String {
     let _ = writeln!(out, "  --accent-border: {};", c(theme::ACCENT_BORDER));
     let _ = writeln!(out, "  --accent-ink: {};", c(theme::ACCENT_INK));
     let _ = writeln!(out, "  --accent-focus-ring: {};", c(theme::ACCENT_FOCUS_RING));
+    let _ = writeln!(out, "  --accent-white-bg: {};", css_color(theme::LIGHT_ACCENT));
+    let _ = writeln!(out, "  --accent-white-hover-bg: {};", css_color(theme::LIGHT_ACCENT_HOVER));
     out.push_str("  --gold: var(--accent);\n");
     out.push_str("  --gold-hover: var(--accent-hover);\n");
     out.push_str("  --gold-soft: var(--accent-soft);\n");

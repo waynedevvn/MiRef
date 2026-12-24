@@ -33,7 +33,9 @@
     event.stopPropagation();
     if (widget.disabled || pointer !== null || event.button !== 0) return;
     pointer = event.pointerId;
-    (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
+    const control = event.currentTarget as HTMLElement;
+    if (node.id === 'player:seek') control.querySelector('input')?.focus({ preventScroll: true });
+    control.setPointerCapture?.(event.pointerId);
     updateFromClientX(event.clientX);
   }
 

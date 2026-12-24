@@ -20,6 +20,7 @@
     GroupWidget,
     IconButtonWidget,
     IslandWidget,
+    BoardMarkWidget,
     KbdWidget,
     PopoverWidget,
     RowWidget,
@@ -65,6 +66,7 @@
   import Popover from './widgets/Popover.svelte';
   import Menu from './widgets/Menu.svelte';
   import Tabs from './widgets/Tabs.svelte';
+  import BoardMark from './widgets/BoardMark.svelte';
   import Kbd from './widgets/Kbd.svelte';
   import Stepper from './widgets/Stepper.svelte';
   import Custom from './widgets/Custom.svelte';
@@ -101,9 +103,11 @@
     'toast',
     'brand',
     'divider',
+    'spacer',
     'popover',
     'menu',
     'tabs',
+    'boardMark',
     'kbd',
     'stepper',
     'custom',
@@ -188,12 +192,16 @@
   <Brand {node} widget={cast<BrandWidget>(node.widget)} />
 {:else if node.widget.type === 'divider'}
   <Divider {node} {inRow} />
+{:else if node.widget.type === 'spacer'}
+  <div class="miref-spacer" data-node-id={node.id} aria-hidden="true"></div>
 {:else if node.widget.type === 'popover'}
   <Popover {node} widget={cast<PopoverWidget>(node.widget)} {panel} {inRow} />
 {:else if node.widget.type === 'menu'}
   <Menu {node} {panel} />
 {:else if node.widget.type === 'tabs'}
   <Tabs {node} widget={cast<TabsWidget>(node.widget)} {panel} />
+{:else if node.widget.type === 'boardMark'}
+  <BoardMark {node} widget={cast<BoardMarkWidget>(node.widget)} />
 {:else if node.widget.type === 'kbd'}
   <Kbd {node} widget={cast<KbdWidget>(node.widget)} />
 {:else if node.widget.type === 'stepper'}

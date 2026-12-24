@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that the copies of the editor panel list agree.
 
-crates/miref-web/src/lib.rs `EDITOR_PANELS` is the truth the shell uses; crates/ref-core/tests/web_editor_panels.rs keeps
+crates/miref-web/src/lib.rs `EDITOR_PANELS` is the truth the shell uses; crates/ref-core/tests/it/web_editor_panels.rs keeps
 a full copy for its tests; web/src/app/edit.ts `EDITOR_ONLY` is the part only an editor gets *and that is on screen without a user action*
 (editor minus viewer minus the panels that exist only while open, listed in OPEN_ONLY below). A new editor panel
 fails this check until it is put on one side.
@@ -31,7 +31,7 @@ def panels(src, const):
 
 web = read("crates/miref-web/src/lib.rs")
 editor, viewer = panels(web, "EDITOR_PANELS"), panels(web, "VIEWER_PANELS")
-core_copy = panels(read("crates/ref-core/tests/web_editor_panels.rs"), "EDITOR_PANELS")
+core_copy = panels(read("crates/ref-core/tests/it/web_editor_panels.rs"), "EDITOR_PANELS")
 ts = read("web/src/app/edit.ts")
 m = re.search(r"EDITOR_ONLY = new Set\(\[(.*?)\]\)", ts, re.S)
 if not m:

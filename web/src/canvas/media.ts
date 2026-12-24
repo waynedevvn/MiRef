@@ -1,14 +1,14 @@
 // GIF and video playback for IMAGE nodes with media 1 / 2 and the "playing" flag. Ported from the rules of
 // the earlier media-pool implementation: largest on screen plays first, per-kind caps (spec section 8: 1 video / 6 GIFs on a
 // phone, 2 / 12 on desktop), players kept a few seconds after they stop, frames composed at the size shown.
-// GIF and animated WebP: `ImageDecoder` (WebCodecs) with the file's real MIME where present. Without it, animated
-// WebP plays through the decode worker (`webp-anim.ts`) and a GIF shows its first frame (the static decode);
-// Studio's gif.worker needs gifuct-js, which web/ does not depend on (see the task summary).
+// GIF and animated WebP: `ImageDecoder` (WebCodecs) with the file's real MIME where present, else (Safari) through the
+// decode worker (`webp-anim.ts`).
 // Video: one `<video playsinline muted loop>` per playing item from a blob URL, once the whole file is here.
 // A video that does not play shows a poster: its first frame, grabbed once.
 import { CanvasSource, ImageSource, Texture, VideoSource, type Renderer } from 'pixi.js';
 import { newDecodeWorker, type AssetSource } from './textures';
-import { animType, webpFrames, type ImageDecoderLike } from './webp-anim';
+import { Refresh } from './beat';
+import { animDelays, animType, steadyDelay, webpFrames, type ImageDecoderLike } from './webp-anim';
 
 export interface MediaLimits {
   videos: number; gifs: number; minPlayPx: number; keepMs: number; posters: number; gifMinSide: number;
@@ -47,6 +47,20 @@ export function posterSize(w: number, h: number, want: number, cap: number): [nu
   const r = Math.min(1, side / Math.max(1, w, h));
   return [Math.max(1, Math.round(w * r)), Math.max(1, Math.round(h * r))];
 }
+
+/** Milliseconds a frame stays, from its `duration` in microseconds. A delay of 0 or 10 ms plays as 100 ms, as in browsers. */
+export function frameDelay(duration: number | null | undefined): number {
+  const ms = (duration ?? 100_000) / 1000;
+  return ms > 10 ? ms : 100;
+}
+
+/** When the next frame is due. The schedule is the file's own: a late timer is made up for, a real stall starts it over. */
+export function nextDue(due: number, step: number, now: number): number {
+  return now < due + step ? due + step : now + step;
+}
+
+/** Position reports per playing item: enough for the Player panel, each one redraws panels. */
+const REPORT_MS = 250;
 
 export interface MediaCandidate {
   asset: string;
@@ -122,6 +136,8 @@ export class MediaPool {
 
   setRenderer(renderer: Renderer) { this.renderer = renderer; }
 
+  /** The display's refreshes, shared by every playing GIF. */
+  private refresh = new Refresh();
   /** Last position (seconds, or a GIF frame index) each item reported: the frame `extractFrame` reads. */
   private positions = new Map<string, number>();
 
@@ -305,22 +321,41 @@ export class MediaPool {
       const blob = await this.source.blob(c.asset);
       if (!blob || stopped || this.dead) { this.failed(player); return; }
       let dec: ImageDecoderLike;
+      let steady: number | null = null;
       try {
         // The file's real type from its header (animated WebP as well as GIF), not the stored label.
         const type = animType(new Uint8Array(await blob.slice(0, 16).arrayBuffer()), blob.type);
-        if (Decoder) dec = new Decoder({ data: await blob.arrayBuffer(), type });
-        else if (type === 'image/webp') dec = webpFrames(blob, newDecodeWorker);
-        else { this.stills.add(c.asset); this.failed(player); return; }
+        const data = await blob.arrayBuffer();
+        steady = steadyDelay(animDelays(new Uint8Array(data)));
+        if (Decoder) dec = new Decoder({ data, type });
+        else dec = webpFrames(blob, newDecodeWorker);
         await dec.tracks.ready;
-      } catch { this.failed(player); return; }
+      } catch {
+        if (!Decoder) this.stills.add(c.asset); // no animation after all, or a broken file: its still stays
+        this.failed(player);
+        return;
+      }
       const count = dec.tracks.selectedTrack?.frameCount ?? 1;
       if (count < 2) { dec.close(); this.failed(player); return; }
       let index = 0;
+      let due = 0;
+      let refreshed = 0; // the refresh this frame was given to
+      let reported = 0;
+      let wasRunning: boolean | null = null;
+      // The next frame decodes while this one shows, so its decode time does not add to the delay.
+      let ahead: { index: number; frame: ReturnType<ImageDecoderLike['decode']> } | null = null;
+      const drop = () => { ahead?.frame.then(({ image }) => image.close(), () => {}); ahead = null; };
       try {
         while (!stopped && !this.dead) {
+          const seeking = ctl?.seek != null;
           if (ctl?.seek != null) { index = Math.max(0, Math.min(count - 1, Math.round(ctl.seek))); ctl.seek = null; }
-          const t0 = performance.now();
-          const { image } = await dec.decode({ frameIndex: index });
+          const ready = ahead as { index: number; frame: ReturnType<ImageDecoderLike['decode']> } | null;
+          if (ready && ready.index !== index) drop();
+          const frame = ready && ready.index === index ? ready.frame : dec.decode({ frameIndex: index });
+          ahead = null;
+          const { image } = await frame;
+          const shown = performance.now();
+          if (seeking || due === 0) { due = shown; refreshed = 0; }
           const w = image.displayWidth, h = image.displayHeight;
           const ratio = Math.min(1, side / Math.max(w, h));
           const cw = Math.max(1, Math.round(w * ratio)), chh = Math.max(1, Math.round(h * ratio));
@@ -331,7 +366,7 @@ export class MediaPool {
           }
           ctx.clearRect(0, 0, cw, chh);
           ctx.drawImage(image.source ?? (image as unknown as CanvasImageSource), 0, 0, cw, chh);
-          const delay = Math.max(20, (image.duration ?? 100_000) / 1000);
+          const delay = steady ?? frameDelay(image.duration);
           image.close();
           if (stopped) break;
           if (!player.texture) {
@@ -339,16 +374,29 @@ export class MediaPool {
             player.texture = new Texture({ source });
           } else source?.update();
           this.onChange();
-          if (ctl) this.progress(ctl.id, player.running, index, count);
+          if (ctl && (seeking || !ctl.playing || wasRunning !== player.running || shown - reported >= REPORT_MS)) {
+            reported = shown;
+            wasRunning = player.running;
+            this.progress(ctl.id, player.running, index, count);
+          }
           const speed = ctl?.speed && ctl.speed > 0 ? ctl.speed : 1;
-          await new Promise((r) => setTimeout(r, Math.max(0, delay / speed - (performance.now() - t0))));
+          const step = delay / speed;
+          due = nextDue(refreshed && this.refresh.whole(step) ? refreshed : due, step, performance.now());
+          if (!ctl || ctl.playing) {
+            const next = (index + 1) % count;
+            ahead = { index: next, frame: dec.decode({ frameIndex: next }) };
+            ahead.frame.catch(() => {}); // reported when it is awaited
+          }
+          refreshed = await this.refresh.near(due);
           // Paused by the core: wait for play (or a seek, which shows one frame) or stop.
+          if (ctl && !ctl.playing) due = 0;
           while (ctl && !ctl.playing && ctl.seek == null && !stopped) await new Promise<void>((r) => { wake = r; });
           if (ctl?.seek != null) continue;
           if (index + 1 >= count && ctl && !ctl.loop) { player.running = false; ctl.playing = false; this.progress(ctl.id, false, index, count); continue; }
           index = (index + 1) % count;
         }
       } catch { /* broken frame: stays on the last good one */ }
+      drop();
       dec.close();
     })();
     return player;

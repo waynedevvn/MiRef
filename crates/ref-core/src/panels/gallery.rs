@@ -92,6 +92,7 @@ impl Default for State {
 
 /// Build the full widget gallery tree for `Panel::Gallery`.
 pub fn build(core: &Core) -> Option<Node> {
+    cut!();
     let g = &core.gallery;
     let header = Node::with(
         "gal:header",
@@ -134,6 +135,7 @@ pub fn build(core: &Core) -> Option<Node> {
 
 /// Apply interactive gallery changes to `core.gallery`.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    cut!();
     let g = &mut core.gallery;
     match (id, value) {
         (id, Value::Click) if id.starts_with("gal:dock:") => {
@@ -510,7 +512,7 @@ fn tabs_and_segmented_group(g: &State) -> Node {
 fn inputs_and_controls_group(g: &State) -> Node {
     let fields = Node::with(
         "gal:fields:grid",
-        Widget::Grid { min_width: 260.0 },
+        Widget::Grid { min_width: 260.0, max_rows: None },
         vec![
             Node::leaf(
                 "gal:field:normal",
@@ -683,6 +685,7 @@ fn colors_group(core: &Core, g: &State) -> Node {
         vec![Node::leaf(
             "gal:colors",
             Widget::Colors {
+                compact: false,
                 label: "Studio swatches".into(),
                 swatches,
                 value: g.color_value.clone(),
@@ -862,7 +865,7 @@ fn popover_and_menu_group(p: crate::Platform, g: &State) -> Node {
     );
     let popover = Node::with(
         "gal:pop",
-        Widget::Popover { trigger: Box::new(trigger), open: g.popover_open },
+        Widget::Popover { trigger: Box::new(trigger), open: g.popover_open, width: None },
         vec![menu],
     );
     Node::with("gal:group:popover", Widget::Group { title: "Popover and menu".into() }, vec![popover])
@@ -944,7 +947,7 @@ fn tooltips_and_toasts_group(p: crate::Platform, g: &State) -> Node {
 fn cards_group(g: &State) -> Node {
     let thumbs = Node::with(
         "gal:thumbs:grid",
-        Widget::Grid { min_width: 240.0 },
+        Widget::Grid { min_width: 240.0, max_rows: None },
         vec![
             Node::leaf(
                 "gal:thumb:selected",
@@ -986,7 +989,7 @@ fn cards_group(g: &State) -> Node {
     );
     let plain_cards = Node::with(
         "gal:cards:grid",
-        Widget::Grid { min_width: 280.0 },
+        Widget::Grid { min_width: 280.0, max_rows: None },
         vec![
             Node::with(
                 "gal:card:default",

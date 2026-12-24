@@ -153,6 +153,13 @@ pub enum Action {
     OpenPlayer,
     /// Save the open board as a portable `.mir` file.
     SaveBoardFile,
+    /// Save a portable copy (`<title> copy.mir`) of the open board (`⇧⌘S`).
+    ///
+    /// MiRef boards live in the auto-saved local CRDT library and have no persistent file path
+    /// (except desktop `.pur` origins), so `⇧⌘S` exports a copy with a distinct filename while
+    /// leaving the open board unchanged.
+    SaveBoardCopy,
+    SaveBoardAs,
     /// Export the selection or board as a PNG image.
     ExportPng,
     /// Export the selection or board as an SVG vector graphic.
@@ -181,7 +188,7 @@ pub enum Action {
     VersionHistory,
     /// Open the Share dialog.
     Share,
-    /// Open the LAN sync dialog.
+    /// Open the Join a board dialog.
     LanSync,
 
     /// Open an empty Home tab in the current window (desktop tabs).
@@ -374,6 +381,8 @@ pub enum Action {
     CopyFrame,
     /// Turn the selected note's lines into a checklist (or back).
     ToggleChecklist,
+    /// Turn the selected note's lines into a numbered list (or back).
+    ToggleNumberedList,
     /// Copy the selected note's text formatting.
     CopyTextFormatting,
     /// Apply the copied text formatting to the selected notes.
@@ -438,6 +447,8 @@ impl Action {
             Self::ToggleMediaPlay => "toggle-media-play",
             Self::OpenPlayer => "open-player",
             Self::SaveBoardFile => "save-board-file",
+            Self::SaveBoardCopy => "save-board-copy",
+            Self::SaveBoardAs => "save-board-as",
             Self::ExportPng => "export-png",
             Self::ExportSvg => "export-svg",
             Self::ExportPur => "export-pur",
@@ -625,6 +636,7 @@ impl Action {
             Self::NextFrame => "next-frame",
             Self::CopyFrame => "copy-frame",
             Self::ToggleChecklist => "toggle-checklist",
+            Self::ToggleNumberedList => "toggle-numbered-list",
             Self::CopyTextFormatting => "copy-text-formatting",
             Self::PasteTextFormatting => "paste-text-formatting",
             Self::ToggleNoteAutoSize => "toggle-note-auto-size",
@@ -652,12 +664,13 @@ pub enum KeyScope {
 
 /// Return the shortcut scope for `action`.
 pub const fn key_scope(action: Action) -> KeyScope {
-    use crate::tool::ShapeTool;
     match action {
         Action::PenStyle(_)
+        | Action::PenPreset(_)
+        | Action::PenWidth(_)
         | Action::PenColor
-        | Action::DrawMode(DrawMode::Pen | DrawMode::Eraser)
-        | Action::ShapeTool(ShapeTool::Line | ShapeTool::Rectangle | ShapeTool::Ellipse) => KeyScope::Draw,
+        | Action::DrawMode(_)
+        | Action::ShapeTool(_) => KeyScope::Draw,
         _ => KeyScope::Canvas,
     }
 }
@@ -727,42 +740,46 @@ pub fn specs() -> Vec<Spec> {
     for shape in crate::tool::ShapeTool::ALL {
         let keys: &'static [&'static str] = match shape {
             crate::tool::ShapeTool::Line => &["l"],
+            crate::tool::ShapeTool::Arrow => &["a"],
             crate::tool::ShapeTool::Rectangle => &["r"],
+            crate::tool::ShapeTool::RoundedRect => &["u"],
             crate::tool::ShapeTool::Ellipse => &["c"],
-            _ => &[],
+            crate::tool::ShapeTool::SpeechBubble => &["b"],
+            crate::tool::ShapeTool::Star => &["t"],
+            crate::tool::ShapeTool::Polygon => &["p"],
         };
         specs.push(Spec { action: Action::ShapeTool(shape), label: shape.label(), icon: None, keys });
     }
     for (action, label, keys) in [
         (Action::DrawMode(DrawMode::Pen), tr_key("Pen"), &["d"][..]),
-        (Action::DrawMode(DrawMode::Sketch), tr_key("Sketch"), &[][..]),
-        (Action::DrawMode(DrawMode::Highlighter), tr_key("Highlighter"), &[][..]),
+        (Action::DrawMode(DrawMode::Sketch), tr_key("Sketch"), &["s"][..]),
+        (Action::DrawMode(DrawMode::Highlighter), tr_key("Highlighter"), &["y"][..]),
         (Action::DrawMode(DrawMode::Eraser), tr_key("Eraser"), &["e"][..]),
-        (Action::PenPreset(crate::ink::PenPreset::FineLiner), tr_key("Fine liner"), &[][..]),
-        (Action::PenPreset(crate::ink::PenPreset::Brush), tr_key("Brush"), &[][..]),
-        (Action::PenPreset(crate::ink::PenPreset::Marker), tr_key("Marker"), &[][..]),
+        (Action::PenPreset(crate::ink::PenPreset::FineLiner), tr_key("Fine liner"), &["4"][..]),
+        (Action::PenPreset(crate::ink::PenPreset::Brush), tr_key("Brush"), &["5"][..]),
+        (Action::PenPreset(crate::ink::PenPreset::Marker), tr_key("Marker"), &["6"][..]),
         (Action::PenStyle(PenStyle::Solid), PenStyle::Solid.label(), &["1"][..]),
         (Action::PenStyle(PenStyle::Dotted), PenStyle::Dotted.label(), &["2"][..]),
         (Action::PenStyle(PenStyle::Arrow), PenStyle::Arrow.label(), &["3"][..]),
-        (Action::PenWidth(PenWidth::Small), PenWidth::Small.label(), &[][..]),
-        (Action::PenWidth(PenWidth::Medium), PenWidth::Medium.label(), &[][..]),
-        (Action::PenWidth(PenWidth::Large), PenWidth::Large.label(), &[][..]),
-        (Action::SelectMode(SelectMode::Rect), tr_key("Rectangle select"), &[][..]),
-        (Action::SelectMode(SelectMode::Ellipse), tr_key("Ellipse select"), &[][..]),
-        (Action::SelectMode(SelectMode::Lasso), tr_key("Lasso select"), &[][..]),
+        (Action::PenWidth(PenWidth::Small), PenWidth::Small.label(), &["7"][..]),
+        (Action::PenWidth(PenWidth::Medium), PenWidth::Medium.label(), &["8"][..]),
+        (Action::PenWidth(PenWidth::Large), PenWidth::Large.label(), &["9"][..]),
+        (Action::SelectMode(SelectMode::Rect), tr_key("Rectangle select"), &["shift+1"][..]),
+        (Action::SelectMode(SelectMode::Ellipse), tr_key("Ellipse select"), &["shift+2"][..]),
+        (Action::SelectMode(SelectMode::Lasso), tr_key("Lasso select"), &["shift+3"][..]),
         (Action::SelectMode(SelectMode::SmartLasso), tr_key("Smart Lasso"), &[][..]),
-        (Action::CropShape(CropShape::Rect), tr_key("Rectangle crop"), &[][..]),
-        (Action::CropShape(CropShape::Ellipse), tr_key("Ellipse crop"), &[][..]),
-        (Action::CropShape(CropShape::Lasso), tr_key("Lasso crop"), &[][..]),
-        (Action::ToggleAttachInk, tr_key("Attach to image"), &[][..]),
-        (Action::NormalizeFromFirst, tr_key("Normalize from first"), &[][..]),
+        (Action::CropShape(CropShape::Rect), tr_key("Rectangle crop"), &["shift+alt+mod+1"][..]),
+        (Action::CropShape(CropShape::Ellipse), tr_key("Ellipse crop"), &["shift+alt+mod+2"][..]),
+        (Action::CropShape(CropShape::Lasso), tr_key("Lasso crop"), &["shift+alt+mod+3"][..]),
+        (Action::ToggleAttachInk, tr_key("Attach to image"), &["alt+shift+p"][..]),
+        (Action::NormalizeFromFirst, tr_key("Normalize from first"), &["alt+mod+t"][..]),
         (Action::Copy, tr_key("Copy"), &["mod+c"][..]),
-        (Action::CopyAsImage, tr_key("Copy as image"), &[][..]),
+        (Action::CopyAsImage, tr_key("Copy as image"), &["shift+alt+mod+m"][..]),
         (Action::Cut, tr_key("Cut"), &["mod+x"][..]),
         (Action::Paste, tr_key("Paste"), &["mod+v"][..]),
         (Action::Group, tr_key("Group"), &["mod+g"][..]),
         (Action::Ungroup, tr_key("Ungroup"), &["shift+mod+g"][..]),
-        (Action::DetachInk, tr_key("Detach from image"), &[][..]),
+        (Action::DetachInk, tr_key("Detach from image"), &["alt+shift+d"][..]),
         // Plain arrows belong to PureRef (Up/Down = front/back); nudging moves to Alt+arrows.
         (Action::Nudge(-1, 0), tr_key("Nudge left"), &["alt+arrowleft", "alt+left"][..]),
         (Action::Nudge(1, 0), tr_key("Nudge right"), &["alt+arrowright", "alt+right"][..]),
@@ -783,18 +800,18 @@ pub fn specs() -> Vec<Spec> {
         Spec { action: Action::CanvasGrayscale, label: "Canvas grayscale", icon: None, keys: &["alt+mod+g"] },
         Spec { action: Action::FlipView, label: tr_key("Flip view horizontally"), icon: Some("flip-horizontal.svg"), keys: &["alt+h"] },
         Spec { action: Action::LockCamera, label: "Lock canvas camera", icon: None, keys: &["mod+r"] },
-        Spec { action: Action::SnapToGrid, label: "Snap to grid", icon: None, keys: &[] },
+        Spec { action: Action::SnapToGrid, label: "Snap to grid", icon: None, keys: &["shift+g"] },
         Spec { action: Action::ToggleMinimap, label: tr_key("Show minimap"), icon: None, keys: &["m"] },
         Spec { action: Action::PinToolbars, label: tr_key("Pin UI"), icon: Some("pin.svg"), keys: &["mod+\\"] },
-        Spec { action: Action::RenameBoard, label: tr_key("Rename board…"), icon: None, keys: &[] },
+        Spec { action: Action::RenameBoard, label: tr_key("Rename board…"), icon: None, keys: &["shift+f2"] },
         Spec { action: Action::PixelArtSharp, label: "Pixel-art sharp",
             icon: Some("pixel-sharp.svg"), keys: &["alt+t"] },
         Spec { action: Action::AlwaysOnTop, label: tr_key("Always on top"), icon: Some("pin.svg"), keys: &["shift+mod+a"] },
         Spec { action: Action::AlwaysOnBottom, label: tr_key("Always on bottom"), icon: None, keys: &["shift+mod+b"] },
         Spec { action: Action::AlwaysOnTopOf, label: tr_key("Always on top of…"), icon: None, keys: &["shift+alt+mod+a"] },
         Spec { action: Action::CommandPalette, label: tr_key("Command palette"), icon: None, keys: &["shift+mod+p", "f3"] },
-        Spec { action: Action::ReleaseImageCache, label: tr_key("Release image cache"), icon: None, keys: &[] },
-        Spec { action: Action::CleanUnusedMedia, label: tr_key("Clean up unused media"), icon: None, keys: &[] },
+        Spec { action: Action::ReleaseImageCache, label: tr_key("Release image cache"), icon: None, keys: &["shift+mod+k"] },
+        Spec { action: Action::CleanUnusedMedia, label: tr_key("Clean up unused media"), icon: None, keys: &["shift+alt+mod+u"] },
         Spec { action: Action::FitSelection, label: tr_key("Fit selection / board"), icon: None, keys: &["0"] },
         Spec { action: Action::NextSlide, label: tr_key("Next slide"), icon: Some("chevron-right.svg"), keys: &[] },
         Spec { action: Action::PreviousSlide, label: tr_key("Previous slide"), icon: Some("chevron-left.svg"), keys: &[] },
@@ -834,7 +851,7 @@ pub fn specs() -> Vec<Spec> {
             action: Action::AddMediaUrl,
             label: tr_key("Add media URL…"),
             icon: Some("external-link.svg"),
-            keys: &[],
+            keys: &["shift+mod+u"],
         },
         Spec {
             action: Action::CaptureRegion,
@@ -847,7 +864,7 @@ pub fn specs() -> Vec<Spec> {
             action: Action::ReplaceMedia,
             label: tr_key("Replace media…"),
             icon: Some("replace-media.svg"),
-            keys: &[],
+            keys: &["shift+alt+mod+i"],
         },
         Spec {
             action: Action::OpenSourceUrl,
@@ -859,19 +876,31 @@ pub fn specs() -> Vec<Spec> {
             action: Action::ToggleMediaPlay,
             label: tr_key("Play"),
             icon: Some("play.svg"),
-            keys: &[],
+            keys: &["shift+space"],
         },
         Spec {
             action: Action::OpenPlayer,
             label: tr_key("Open player"),
             icon: Some("play.svg"),
-            keys: &[],
+            keys: &["shift+p"],
         },
         Spec {
             action: Action::SaveBoardFile,
             label: tr_key("Save board file…"),
             icon: Some("save.svg"),
-            keys: &["mod+s", "shift+mod+s"],
+            keys: &["mod+s"],
+        },
+        Spec {
+            action: Action::SaveBoardCopy,
+            label: tr_key("Save a copy…"),
+            icon: Some("save.svg"),
+            keys: &["shift+alt+mod+b"],
+        },
+        Spec {
+            action: Action::SaveBoardAs,
+            label: tr_key("Save As…"),
+            icon: Some("save.svg"),
+            keys: &["shift+mod+s"],
         },
         Spec {
             action: Action::ExportPng,
@@ -883,13 +912,13 @@ pub fn specs() -> Vec<Spec> {
             action: Action::ExportSvg,
             label: tr_key("Export SVG…"),
             icon: Some("download.svg"),
-            keys: &[],
+            keys: &["shift+alt+mod+e"],
         },
         Spec {
             action: Action::ExportPur,
             label: tr_key("Export PureRef (.pur)…"),
             icon: Some("download.svg"),
-            keys: &[],
+            keys: &["shift+alt+mod+p"],
         },
         Spec {
             action: Action::ExportSelection,
@@ -901,7 +930,7 @@ pub fn specs() -> Vec<Spec> {
             action: Action::ExportBoardFolder,
             label: tr_key("Export board folder…"),
             icon: Some("folder-open.svg"),
-            keys: &[],
+            keys: &["shift+alt+mod+f"],
         },
         Spec {
             action: Action::ExportMedia,
@@ -913,13 +942,13 @@ pub fn specs() -> Vec<Spec> {
             action: Action::SaveImageAs,
             label: tr_key("Save image as…"),
             icon: Some("download.svg"),
-            keys: &[],
+            keys: &["shift+alt+mod+z"],
         },
         Spec {
             action: Action::CopyImage,
             label: tr_key("Copy image"),
             icon: Some("duplicate.svg"),
-            keys: &[],
+            keys: &["shift+alt+mod+k"],
         },
         Spec {
             action: Action::ExportEachImage,
@@ -931,7 +960,7 @@ pub fn specs() -> Vec<Spec> {
             action: Action::SaveOriginal,
             label: tr_key("Save original…"),
             icon: Some("save.svg"),
-            keys: &[],
+            keys: &["shift+alt+mod+o"],
         },
         Spec {
             action: Action::SampleBoard,
@@ -960,9 +989,9 @@ pub fn specs() -> Vec<Spec> {
         },
         Spec {
             action: Action::LanSync,
-            label: tr_key("LAN sync…"),
+            label: tr_key("Join a board…"),
             icon: Some("lan-wifi.svg"),
-            keys: &[],
+            keys: &["shift+alt+mod+j"],
         },
 
         // Desktop tab chrome. The web profiles clear `Capabilities::tabs`, so they never list these.
@@ -997,7 +1026,7 @@ pub fn specs() -> Vec<Spec> {
             action: Action::MoveTabToNewWindow,
             label: tr_key("Move tab to new window"),
             icon: Some("external-link.svg"),
-            keys: &[],
+            keys: &["shift+alt+mod+t"],
         },
 
         Spec {
@@ -1016,7 +1045,7 @@ pub fn specs() -> Vec<Spec> {
             action: Action::ResetCamera,
             label: tr_key("Reset camera"),
             icon: None,
-            keys: &[],
+            keys: &["shift+mod+0"],
         },
         Spec {
             action: Action::ZoomIn,
@@ -1082,19 +1111,19 @@ pub fn specs() -> Vec<Spec> {
             action: Action::AutoLevels,
             label: tr_key("Auto Levels"),
             icon: None,
-            keys: &[],
+            keys: &["alt+shift+a"],
         },
         Spec {
             action: Action::ResetAdjust,
             label: tr_key("Reset adjustments"),
             icon: None,
-            keys: &[],
+            keys: &["alt+shift+r"],
         },
         Spec {
             action: Action::AdjustEyedropper,
             label: tr_key("White balance eyedropper"),
             icon: None,
-            keys: &[],
+            keys: &["alt+shift+w"],
         },
         Spec {
             action: Action::EditText,
@@ -1157,7 +1186,7 @@ pub fn specs() -> Vec<Spec> {
             action: Action::SelectDuplicates,
             label: tr_key("Select duplicates"),
             icon: None,
-            keys: &[],
+            keys: &["shift+alt+mod+d"],
         },
         Spec { action: Action::FlipHorizontal, label: tr_key("Flip horizontally"), icon: Some("flip-horizontal.svg"),
             keys: &["alt+shift+h"] },
@@ -1165,20 +1194,20 @@ pub fn specs() -> Vec<Spec> {
             keys: &["alt+shift+v"] },
         Spec { action: Action::RotateLeft, label: tr_key("Rotate 90° left"), icon: Some("rotate-left.svg"), keys: &["alt+["] },
         Spec { action: Action::RotateRight, label: tr_key("Rotate 90° right"), icon: Some("rotate-right.svg"), keys: &["alt+]"] },
-        Spec { action: Action::ResetRotation, label: tr_key("Reset rotation"), icon: Some("reset.svg"), keys: &[] },
+        Spec { action: Action::ResetRotation, label: tr_key("Reset rotation"), icon: Some("reset.svg"), keys: &["alt+r"] },
         Spec { action: Action::Crop, label: tr_key("Crop image"), icon: Some("crop.svg"), keys: &["shift+alt+mod+c"] },
         Spec { action: Action::ResetCrop, label: tr_key("Reset crop"), icon: Some("crop.svg"), keys: &["shift+mod+c"] },
         Spec { action: Action::ResetTransform, label: tr_key("Reset transform"), icon: None, keys: &["shift+mod+t"] },
         Spec { action: Action::RawSize, label: tr_key("Reset to raw size"), icon: Some("fit-all.svg"),
-            keys: &[] },
-        Spec { action: Action::MatchWidth, label: tr_key("Match width"), icon: Some("arrange-row.svg"), keys: &[] },
-        Spec { action: Action::MatchHeight, label: tr_key("Match height"), icon: Some("arrange-column.svg"), keys: &[] },
-        Spec { action: Action::MatchArea, label: tr_key("Match area"), icon: Some("equal-size.svg"), keys: &[] },
-        Spec { action: Action::ToggleRatio, label: tr_key("Keep aspect ratio"), icon: Some("aspect-ratio.svg"), keys: &[] },
-        Spec { action: Action::OpenProperties, label: tr_key("Properties"), icon: Some("sliders.svg"), keys: &[] },
+            keys: &["alt+0"] },
+        Spec { action: Action::MatchWidth, label: tr_key("Match width"), icon: Some("arrange-row.svg"), keys: &["shift+alt+mod+arrowright", "shift+alt+mod+right"] },
+        Spec { action: Action::MatchHeight, label: tr_key("Match height"), icon: Some("arrange-column.svg"), keys: &["shift+alt+mod+arrowleft", "shift+alt+mod+left"] },
+        Spec { action: Action::MatchArea, label: tr_key("Match area"), icon: Some("equal-size.svg"), keys: &["shift+alt+mod+h"] },
+        Spec { action: Action::ToggleRatio, label: tr_key("Keep aspect ratio"), icon: Some("aspect-ratio.svg"), keys: &["alt+a"] },
+        Spec { action: Action::OpenProperties, label: tr_key("Properties"), icon: Some("sliders.svg"), keys: &["alt+i"] },
         Spec { action: Action::ToggleLayers, label: tr_key("Layers & pages"), icon: Some("layers.svg"), keys: &["mod+j"] },
         Spec { action: Action::OpenComments, label: tr_key("Comments & highlights"), icon: Some("comment.svg"), keys: &["alt+c"] },
-        Spec { action: Action::BoardComments, label: tr_key("Board comments"), icon: Some("comment.svg"), keys: &[] },
+        Spec { action: Action::BoardComments, label: tr_key("Board comments"), icon: Some("comment.svg"), keys: &["alt+shift+b"] },
         Spec { action: Action::FocusImage, label: "Focus image", icon: None, keys: &["space"] },
         Spec { action: Action::FocusNextImage, label: "Focus next image", icon: None, keys: &["arrowright", "right"] },
         Spec { action: Action::FocusPreviousImage, label: "Focus previous image", icon: None, keys: &["arrowleft", "left"] },
@@ -1200,25 +1229,31 @@ pub fn specs() -> Vec<Spec> {
         Spec { action: Action::IncreaseAppOpacity, label: "Increase application opacity", icon: None, keys: &["shift+mod++", "shift+mod+="] },
         Spec { action: Action::PenColor, label: "Pen color", icon: None, keys: &["mod+t"] },
         Spec { action: Action::RenameSelection, label: "Rename…", icon: None, keys: &["f2"] },
-        Spec { action: Action::PrevFrame, label: "Previous frame", icon: None, keys: &[] },
-        Spec { action: Action::NextFrame, label: "Next frame", icon: None, keys: &[] },
-        Spec { action: Action::CopyFrame, label: "Copy frame", icon: None, keys: &[] },
+        Spec { action: Action::PrevFrame, label: "Previous frame", icon: None, keys: &["shift+arrowleft", "shift+left"] },
+        Spec { action: Action::NextFrame, label: "Next frame", icon: None, keys: &["shift+arrowright", "shift+right"] },
+        Spec { action: Action::CopyFrame, label: "Copy frame", icon: None, keys: &["shift+alt+mod+y"] },
         Spec { action: Action::ToggleChecklist, label: "Checklist", icon: None, keys: &[] },
+        Spec { action: Action::ToggleNumberedList, label: "Numbered list", icon: None, keys: &[] },
         Spec { action: Action::CopyTextFormatting, label: "Copy text formatting", icon: None, keys: &[] },
         Spec { action: Action::PasteTextFormatting, label: "Paste text formatting", icon: None, keys: &[] },
         Spec { action: Action::ToggleNoteAutoSize, label: "Auto-size note", icon: None, keys: &[] },
         Spec { action: Action::ToggleNoteStyle, label: "Toggle note style", icon: None, keys: &[] },
-        Spec { action: Action::ToggleAttachNote, label: "Attach note", icon: None, keys: &[] },
-        Spec { action: Action::ToggleGroupLock, label: "Lock group", icon: None, keys: &[] },
-        Spec { action: Action::ExportPurLegacy, label: "Export PureRef 1.x scene…", icon: None, keys: &[] },
-        Spec { action: Action::CopyAsFile, label: "Copy as file", icon: None, keys: &[] },
+        Spec { action: Action::ToggleAttachNote, label: "Attach note", icon: None, keys: &["alt+shift+j"] },
+        Spec { action: Action::ToggleGroupLock, label: "Lock group", icon: None, keys: &["alt+shift+l"] },
+        Spec { action: Action::ExportPurLegacy, label: "Export PureRef 1.x scene…", icon: None, keys: &["shift+alt+mod+l"] },
+        Spec { action: Action::CopyAsFile, label: "Copy as file", icon: None, keys: &["shift+alt+mod+x"] },
         Spec { action: Action::OpenHelpOverlay, label: "Help overlay", icon: None, keys: &["ctrl+h"] },
         Spec { action: Action::OpenLogViewer, label: "Show log", icon: None, keys: &[] },
-        Spec { action: Action::ExportImagesDialog, label: "Export images…", icon: None, keys: &[] },
-        Spec { action: Action::ExportSceneDialog, label: "Export scene…", icon: None, keys: &[] },
+        Spec { action: Action::ExportImagesDialog, label: "Export images…", icon: None, keys: &["shift+alt+mod+g"] },
+        Spec { action: Action::ExportSceneDialog, label: "Export scene…", icon: None, keys: &["shift+alt+mod+w"] },
     ]);
     for mode in GridMode::ALL {
-        specs.push(Spec { action: Action::SetGrid(mode), label: mode.label(), icon: None, keys: &[] });
+        let keys: &'static [&'static str] = match mode {
+            GridMode::None => &["mod+1"],
+            GridMode::Dots => &["mod+2"],
+            GridMode::Lines => &["mod+3"],
+        };
+        specs.push(Spec { action: Action::SetGrid(mode), label: mode.label(), icon: None, keys });
     }
     for preset in ThemePreset::ALL {
         let keys: &'static [&'static str] = match preset {
@@ -1282,7 +1317,7 @@ pub fn enabled(action: Action, state: &State) -> bool {
         Action::Cut | Action::Group | Action::Ungroup | Action::DetachInk | Action::Nudge(..) => {
             state.has_selection && !state.locked && !state.editing_text
         }
-        Action::Arrange(layout) => !state.editing_text && if layout.fallback() {
+        Action::Arrange(layout) => !state.editing_text && if layout.fallback() || layout.all_when_empty() {
             state.has_items
         } else {
             state.has_selection && !state.locked
@@ -1294,6 +1329,8 @@ pub fn enabled(action: Action, state: &State) -> bool {
         | Action::AddMediaUrl
         | Action::CaptureRegion
         | Action::SaveBoardFile
+        | Action::SaveBoardCopy
+        | Action::SaveBoardAs
         | Action::SampleBoard => !state.editing_text,
         Action::ExportPur
         | Action::ExportPng
@@ -1389,6 +1426,7 @@ pub fn enabled(action: Action, state: &State) -> bool {
         Action::SetGrid(_) | Action::OpenHelpOverlay | Action::OpenLogViewer => !state.editing_text,
         Action::RenameSelection => state.has_selection && !state.editing_text,
         Action::ToggleChecklist
+        | Action::ToggleNumberedList
         | Action::PasteTextFormatting
         | Action::ToggleNoteAutoSize
         | Action::ToggleNoteStyle
@@ -1447,6 +1485,8 @@ mod tests {
             Action::ToggleMediaPlay,
             Action::OpenPlayer,
             Action::SaveBoardFile,
+            Action::SaveBoardCopy,
+            Action::SaveBoardAs,
             Action::ExportPng,
             Action::ExportSvg,
             Action::ExportPur,
@@ -1544,6 +1584,7 @@ mod tests {
             Action::NextFrame,
             Action::CopyFrame,
             Action::ToggleChecklist,
+            Action::ToggleNumberedList,
             Action::CopyTextFormatting,
             Action::PasteTextFormatting,
             Action::ToggleNoteAutoSize,
@@ -1585,7 +1626,7 @@ mod tests {
         let all = all_actions();
         // Exhaustiveness guard: the compiler forces a new `Action` variant into `variant_index`, and the
         // count below then fails until `all_actions()` holds at least one value of that variant.
-        const VARIANTS: usize = 154;
+        const VARIANTS: usize = 157;
         let variant_index = |a: Action| -> usize {
             match a {
                 Action::FocusMode => 0,
@@ -1742,6 +1783,9 @@ mod tests {
                 Action::ExportSceneDialog => 151,
                 Action::PinToolbars => 152,
                 Action::RenameBoard => 153,
+                Action::SaveBoardCopy => 154,
+                Action::SaveBoardAs => 155,
+                Action::ToggleNumberedList => 156,
             }
         };
         let covered: HashSet<usize> = all.iter().map(|&a| variant_index(a)).collect();

@@ -1,5 +1,5 @@
 //! Panel builders and their event handlers. One file per panel.
-use crate::ui::{Node, Panel, Value};
+use crate::ui::{Node, Panel, Value, Widget};
 use crate::{Core, Effect};
 
 /// The app menu.
@@ -18,7 +18,9 @@ pub mod library;
 pub mod versions;
 /// The Share dialog.
 pub mod share;
-/// The LAN sync dialog.
+/// The account-key dialogs: add this device, approve another device, the recovery code.
+pub mod devices;
+/// The Join a board dialog (paste a link).
 pub mod lan;
 /// The debug widget gallery.
 pub mod gallery;
@@ -72,6 +74,9 @@ pub mod unsaved_prompt;
 
 /// Build the tree for one panel.
 pub fn build(core: &Core, panel: Panel) -> Option<Node> {
+    if cut_in_embed(panel) {
+        return None;
+    }
     if core.waiting_for_access() {
         return match panel {
             Panel::Share => share::build(core),
@@ -87,7 +92,7 @@ pub fn build(core: &Core, panel: Panel) -> Option<Node> {
         _ if core.modes.hides_chrome() => return None,
         _ => {}
     }
-    match panel {
+    let tree = match panel {
         Panel::MainMenu => menu::build(core),
         Panel::Settings => settings::build(core),
         Panel::Selection => selection::build(core),
@@ -121,14 +126,49 @@ pub fn build(core: &Core, panel: Panel) -> Option<Node> {
         Panel::HelpOverlay => help_overlay::build(core),
         Panel::LogViewer => log_viewer::build(core),
         Panel::UnsavedPrompt => unsaved_prompt::build(core),
+        Panel::Devices => devices::build(core),
         Panel::Overlay | Panel::Slideshow | Panel::Player => None,
+    };
+    tree.map(|tree| {
+        if matches!(panel, Panel::Settings | Panel::Properties | Panel::Selection) {
+            let disabled = panel != Panel::Settings && (!core.caps.edit || crate::sync::read_only(core)
+                || core.selection.iter().any(|id| core.board.as_ref().and_then(|board| board.get(id)).is_none_or(|item| item.locked)));
+            add_color_sampling(tree, disabled, false)
+        } else {
+            tree
+        }
+    })
+}
+
+fn add_color_sampling(mut node: Node, disabled: bool, in_color_panel: bool) -> Node {
+    let in_color_panel = in_color_panel || ((node.id.starts_with("sel:color:") || node.id == "sel:highlight:panel")
+        && node.id.ends_with(":panel"));
+    node.children = node.children.into_iter().map(|child| add_color_sampling(child, disabled, in_color_panel)).collect();
+    if in_color_panel || !matches!(&node.widget, Widget::Colors { compact: false, .. }) {
+        return node;
     }
+    let id = node.id.clone();
+    let button = Node::leaf(format!("{id}:sample-inline"), Widget::IconButton {
+        icon: "tool-eyedropper.svg".into(),
+        tooltip: crate::i18n::tr("Pick colour").into_owned(),
+        selected: false,
+        disabled,
+    });
+    Node::with(format!("{id}:sample-row"), Widget::Row { gap: crate::theme::SPACE_6 }, vec![node, button])
 }
 
 /// Whether a panel's capability gate allows handling its events.
+/// The panels a board inside another app's page never shows.
+const fn cut_in_embed(panel: Panel) -> bool {
+    crate::EMBED && matches!(panel, Panel::TopBar | Panel::MainMenu | Panel::Library | Panel::Versions | Panel::Share
+        | Panel::Lan | Panel::Gallery | Panel::Pages | Panel::Shortcuts | Panel::About | Panel::Empty
+        | Panel::ImportProgress | Panel::ImportChoice | Panel::Comments | Panel::ItemComments | Panel::Slideshow
+        | Panel::ExportScene | Panel::LogViewer | Panel::UnsavedPrompt | Panel::Devices)
+}
+
 fn panel_allowed(core: &Core, panel: Panel) -> bool {
     match panel {
-        Panel::Library | Panel::Versions => core.caps.library,
+        Panel::Library | Panel::Versions | Panel::Devices => core.caps.library,
         Panel::Lan => core.caps.lan,
         Panel::Shortcuts | Panel::About => core.caps.help_dialogs,
         Panel::Comments | Panel::ItemComments => core.caps.comments,
@@ -143,8 +183,15 @@ fn panel_allowed(core: &Core, panel: Panel) -> bool {
 
 /// Apply a change the user made to a node of a panel.
 pub fn handle(core: &mut Core, panel: Panel, id: &str, value: Value) -> Vec<Effect> {
-    if !panel_allowed(core, panel) {
+    if cut_in_embed(panel) || !panel_allowed(core, panel) {
         return Vec::new();
+    }
+    if matches!(panel, Panel::Settings | Panel::Properties | Panel::Selection) && matches!(value, Value::Click)
+        && let Some(base) = id.strip_suffix(":sample-inline")
+        && build(core, panel).and_then(|tree| tree.find(id).cloned()).is_some_and(|node|
+            matches!(node.widget, Widget::IconButton { disabled: false, .. }))
+    {
+        return core.pick_screen_color_for_ui(panel, base);
     }
     match panel {
         Panel::MainMenu => menu::handle(core, id, value),
@@ -182,6 +229,7 @@ pub fn handle(core: &mut Core, panel: Panel, id: &str, value: Value) -> Vec<Effe
         Panel::HelpOverlay => help_overlay::handle(core, id, value),
         Panel::LogViewer => log_viewer::handle(core, id, value),
         Panel::UnsavedPrompt => unsaved_prompt::handle(core, id, value),
+        Panel::Devices => devices::handle(core, id, value).unwrap_or_default(),
     }
 }
 
@@ -193,12 +241,21 @@ pub fn handle_key(
     chord: &crate::keys::Chord,
     text: String,
 ) -> Vec<Effect> {
-    if !panel_allowed(core, panel) {
+    if cut_in_embed(panel) || !panel_allowed(core, panel) {
         return Vec::new();
     }
     let effects = match panel {
+        Panel::Settings
+            if core.dialog == Some(Panel::Settings)
+                && core.settings_sub_page.is_some()
+                && !id.ends_with(":hex")
+                && crate::keys::is_cancel_chord(chord) =>
+        {
+            settings::escape(core)
+        }
         Panel::Table => table::handle_key(core, id, chord, text),
         Panel::Layers => layers::handle_key(core, id, chord, text),
+        Panel::Library => library::handle_key(core, id, chord),
         Panel::Selection => selection::handle_key(core, id, chord, text),
         Panel::Comments | Panel::ItemComments => comments::handle_key(core, id, chord, text),
         Panel::Palette => palette::handle_key(core, id, chord, text),

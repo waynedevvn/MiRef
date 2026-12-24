@@ -184,6 +184,7 @@ extern "C" fn on_drag_drop(
     }
 
     let mut snapshot = unsafe { extract_pasteboard_sync(pasteboard) };
+    let linkable_paths = snapshot.linkable_local_paths();
     // Before returning: the screenshot thumbnail deletes its file when the drag ends.
     let kept_dir = snapshot.keep_transient_paths();
     let promise_run = unsafe { start_file_promises(pasteboard) };
@@ -207,7 +208,11 @@ extern "C" fn on_drag_drop(
         for dir in temp_dir.into_iter().chain(kept_dir) {
             let _ = std::fs::remove_dir_all(dir);
         }
-        sink(NativeDragEvent::Dropped(payload));
+        if linkable_paths.is_empty() {
+            sink(NativeDragEvent::Dropped(payload));
+        } else {
+            sink(NativeDragEvent::DroppedWithPaths { payload, paths: linkable_paths });
+        }
     });
     true
 }

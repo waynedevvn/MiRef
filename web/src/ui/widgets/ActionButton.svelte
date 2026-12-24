@@ -6,6 +6,8 @@
 
   let { node, widget, panel }: { node: UiNode; widget: ActionButtonWidget; panel: string } = $props();
   const ctx = getUiContext();
+  const settingsLink = $derived(panel === 'settings' && node.id.startsWith('settings:page:'));
+  const settingsBack = $derived(panel === 'settings' && node.id === 'settings:back');
 
   function handleClick(): void {
     if (widget.disabled) return;
@@ -25,13 +27,18 @@
   onmousedown={keepTextFocus}
   onclick={handleClick}
 >
-  {#if widget.icon}
-    <Icon name={widget.icon} />
+  {#if widget.icon && !settingsLink}
+    <Icon name={widget.icon} size={settingsBack ? 'xs' : undefined} />
   {/if}
   {#if widget.label}
     <span>{widget.label}</span>
   {/if}
-  {#if widget.shortcut && !ctx.isTouch()}
+  {#if settingsLink}
+    {#if widget.shortcut}
+      <span class="miref-settings-link-hint">{widget.shortcut}</span>
+    {/if}
+    <Icon name={widget.icon ?? 'chevron-right.svg'} size="xs" />
+  {:else if widget.shortcut && !ctx.isTouch()}
     <kbd class="miref-kbd is-boxed">{widget.shortcut}</kbd>
   {/if}
 </button>

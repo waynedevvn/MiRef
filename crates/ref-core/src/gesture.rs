@@ -298,7 +298,7 @@ impl TransformTarget {
     }
 
     /// Handle resize; `⌥` held during the drag scales about the centre, `⇧⌥` each item about its own.
-    /// Uses PureRef's two-mode note resize rule when `canvas_first` is enabled.
+    /// Uses PureRef's two-mode plain text resize rule when `canvas_first` is enabled.
     fn resize(
         &self,
         handle: Handle,
@@ -528,8 +528,12 @@ pub struct Gesture {
     group_click: Option<(String, [f64; 2])>,
     /// Outermost group whose frame/empty area received the previous completed click.
     group_frame_click: Option<(String, [f64; 2])>,
+    /// Frame under a press on its empty interior: a click selects it, a drag marquee-selects.
+    frame_click: Option<String>,
     /// Item or group a double-click press will focus on release, unless the press drags instead.
     pending_focus: Option<PendingFocus>,
+    /// A press on a selected text body opens the editor only if the move remains a click.
+    pending_text_edit: Option<String>,
     /// Locked group entered by a double-click (#38, #86): presses and marquees then pick its direct
     /// children until an outside click or `leave_group` (Escape).
     pub(crate) entered_group: Option<String>,
@@ -558,7 +562,9 @@ impl Gesture {
     fn down_inner(&mut self, p: &Pointer, ctx: &Ctx) -> Vec<Outcome> {
         let last_group_click = self.group_click.take().filter(|_| self.active_button.is_none());
         let last_group_frame_click = self.group_frame_click.take().filter(|_| self.active_button.is_none());
+        self.frame_click = None;
         self.pending_focus = None;
+        self.pending_text_edit = None;
         self.narrow_to = None;
         self.state = State::Idle;
         self.active_button = None;
@@ -911,11 +917,29 @@ impl Gesture {
         {
             self.entered_group = None;
         }
+        let edit_click = plain_left && !ctx.read_only && bound.is_none()
+            && p.held.is_none() && !p.shift && !p.alt && !p.cmd && !p.ctrl && !p.space;
+        // Double-clicking an unlocked item with text (text, note, shape label, chip, swatch, table, frame title) inside an unlocked group opens its editor directly
+        // instead of stepping through group drill-in (locked groups still guard edits).
+        let direct_text_edit = edit_click
+            && hit.is_some_and(|item| {
+                !item.locked
+                    && (matches!(item.kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse
+                        | Kind::Chip | Kind::Swatch | Kind::Table)
+                        || (item.kind == Kind::Frame && ctx.tool == Tool::Select
+                            && select::to_local(item, world)[1] < 0.))
+                    && locked_scope_group(item, ctx, self.entered_group.as_deref()).is_none()
+            });
         // A double-click enters the locked group that guards the item, a nested child group included:
         // its members then drill and move individually until the user clicks outside it.
         if plain_left && p.clicks >= 2 && !p.shift
             && let Some(item) = hit
-            && let Some(group) = locked_scope_group(item, ctx, self.entered_group.as_deref())
+            && let Some(group) = locked_scope_group(item, ctx, self.entered_group.as_deref()).or_else(|| {
+                (group_first(ctx) && !item.locked && !direct_text_edit)
+                    .then(|| scoped_group(item, ctx, self.entered_group.as_deref()))
+                    .flatten()
+                    .filter(|g| !g.starts_with(crate::attach::PREFIX))
+            })
         {
             self.entered_group = Some(group.to_owned());
             let ids = entered_ids(item, ctx, group);
@@ -924,12 +948,20 @@ impl Gesture {
         let slop = if ctx.coarse { TOUCH_DRAG_PX } else { MOUSE_DRAG_PX };
         let double_click = |item: &Node| {
             // The platform counts nearby presses, including presses on other canvas targets.
-            // Enter a grouped item only after a completed click on that same item near the same point.
+            // Enter a grouped item only after a completed click on that same item near the same point,
+            // except unlocked text/note items which always open directly on double-click.
             let same_group_member = last_group_click
                 .as_ref()
                 .is_some_and(|(id, start)| id == &item.id && screen_dist(p.at, *start) <= slop)
                 && ctx.selection.contains(&item.id);
-            if p.clicks >= 2 && !p.shift && !item.locked && (item.group.is_none() || same_group_member) {
+            if p.clicks >= 2 && !p.shift && !item.locked && item.kind == Kind::Frame && ctx.tool == Tool::Select
+                && select::to_local(item, world)[1] < 0.
+            {
+                // The title sits above the frame: a double-click renames it (the border still zooms).
+                Some(Outcome::BeginEdit(item.id.clone()))
+            } else if p.clicks >= 2 && !p.shift && !item.locked
+                && (item.group.is_none() || same_group_member || direct_text_edit)
+            {
                 // A grouped stroke has no double-click action: it drills in, so it can be detached.
                 let drilled_in = ctx.selection == [item.id.as_str()];
                 double_click_outcome(item, drilled_in).or_else(|| {
@@ -940,6 +972,14 @@ impl Gesture {
                 None
             }
         };
+        // Over a text body, a double-click opens the editor even where a resize handle overlaps it.
+        // The handles still get first refusal for single presses, including drag-to-resize.
+        if edit_click && p.clicks >= 2
+            && let Some(item) = hit.filter(|item| matches!(item.kind, Kind::Text | Kind::Note))
+            && let Some(outcome) = double_click(item)
+        {
+            return vec![outcome];
+        }
         // Focus is view-only, so a double-click on a locked image, GIF, video or frame on top still zooms to it
         // (locks guard edits; a locked member cannot be drilled into, so it focuses at once).
         if !ctx.crop_mode && !ctx.editing_text && p.clicks >= 2 && !p.shift && p.button == Button::Left
@@ -1274,7 +1314,7 @@ impl Gesture {
             };
             if !p.shift && item.group.is_some() {
                 self.group_click = Some((item.id.clone(), p.at));
-                if ctx.canvas_first && ctx.selection.len() > 1 && ctx.selection.contains(&item.id) {
+                if ctx.canvas_first && !group_first(ctx) && ctx.selection.len() > 1 && ctx.selection.contains(&item.id) {
                     self.narrow_to = Some(item.id.clone());
                 }
             }
@@ -1288,6 +1328,12 @@ impl Gesture {
                 self.pending_focus = Some(PendingFocus::Item(id));
             }
             if !originals.is_empty() {
+                if edit_click && p.clicks == 1
+                    && matches!(item.kind, Kind::Text | Kind::Note)
+                    && ctx.selection == [item.id.as_str()]
+                {
+                    self.pending_text_edit = Some(item.id.clone());
+                }
                 self.state = State::Move {
                     start: world,
                     start_screen: p.at,
@@ -1329,7 +1375,25 @@ impl Gesture {
                 self.group_frame_click = Some((root, p.at));
             }
         }
+        // A press on empty space inside a multi-selection's box drags the whole selection (PureRef).
+        if !p.shift && !ctx.crop_mode && !ctx.editing_text && ctx.selection.len() > 1 {
+            let originals = unlocked_originals(ctx.selection, ctx, self.entered_group.as_deref());
+            if !originals.is_empty() && inside_selection_box(ctx, world) {
+                self.state = State::Move {
+                    start: world,
+                    start_screen: p.at,
+                    originals,
+                    had_preview: false,
+                    coarse: false,
+                    held_at: None,
+                };
+                return Vec::new();
+            }
+        }
         let mut outcomes = Vec::new();
+        self.frame_click = (!p.shift && !ctx.crop_mode && !ctx.editing_text && !ctx.read_only && p.button == Button::Left)
+            .then(|| frame_interior_at(ctx.items, world))
+            .flatten();
         if !p.shift && !ctx.selection.is_empty() {
             outcomes.push(Outcome::Select(Vec::new()));
         }
@@ -1567,6 +1631,10 @@ impl Gesture {
                     *smoother = None;
                     *preview = None;
                     sketch_points.clear();
+                    if !create_dragged(ctx, *start, *end) {
+                        outcomes.push(Outcome::Preview(Vec::new()));
+                        return outcomes;
+                    }
                     let end = constrained_end(*tool, ctx, *start, *end, *tool == Tool::Draw || p.shift);
                     outcomes.push(Outcome::Preview(vec![build_create_node(*tool, &[*start, end], None, ctx, *zoom, true)]));
                     return outcomes;
@@ -1582,6 +1650,9 @@ impl Gesture {
                     sample_contour(sketch_points, world, false);
                 }
                 let Some(smoother) = smoother.as_mut() else {
+                    if !create_dragged(ctx, *start, *end) {
+                        return vec![Outcome::Preview(Vec::new())];
+                    }
                     let end = constrained_end(*tool, ctx, *start, *end, p.shift);
                     return vec![Outcome::Preview(vec![build_create_node(*tool, &[*start, end], None, ctx, *zoom, true)])];
                 };
@@ -1667,6 +1738,7 @@ impl Gesture {
         self.active_button = None;
         let world = ctx.camera.to_world(p.at);
         let pending_focus = self.pending_focus.take();
+        let pending_text_edit = self.pending_text_edit.take();
         let narrow_to = self.narrow_to.take();
         match std::mem::take(&mut self.state) {
             State::Pan { start, coarse_tap: Some(target), dragged: false, .. }
@@ -1684,6 +1756,12 @@ impl Gesture {
                     return vec![Outcome::ContextMenu(at)];
                 }
                 if !had_preview && screen_dist(p.at, start_screen) <= if coarse { TOUCH_DRAG_PX } else { MOUSE_DRAG_PX } {
+                    if let Some(id) = pending_text_edit
+                        && ctx.selection == [id.as_str()]
+                        && !ctx.read_only && !ctx.crop_mode && !ctx.editing_text && ctx.tool == Tool::Select
+                    {
+                        return vec![Outcome::BeginEdit(id)];
+                    }
                     return match pending_focus {
                         Some(PendingFocus::Item(id)) => vec![Outcome::FocusToggle(id)],
                         Some(PendingFocus::Group { root, members }) => group_focus_outcomes(ctx, root, members),
@@ -1782,6 +1860,10 @@ impl Gesture {
                     p.pressure()
                 };
                 let end = if is_finite_point(world) { world } else { end };
+                // A press and release that barely moved is a click, not a drag: it creates nothing and the tool stays.
+                if ink.is_none() && smoother.is_none() && !create_dragged(ctx, start, end) {
+                    return vec![Outcome::Preview(Vec::new())];
+                }
                 // `⇧` snaps a straight line to 0/45/90° and a box shape to 1:1 (only once the drag showed it).
                 let snapped_end = constrained_end(tool, ctx, start, end, if tool == Tool::Draw { line } else { p.shift });
                 if let Some(mut builder) = ink {
@@ -1900,6 +1982,14 @@ impl Gesture {
                     return group_focus_outcomes(ctx, root, members);
                 }
                 let mut outcomes = vec![clear_marquee(mode)];
+                if let Some(frame) = self.frame_click.take()
+                    && !p.shift
+                    && screen_dist(p.at, start_screen) <= MOUSE_DRAG_PX
+                {
+                    // A click on a frame's empty interior selects the frame.
+                    outcomes.push(Outcome::Select(vec![frame]));
+                    return outcomes;
+                }
                 sample_contour(&mut points, world, mode != SelectMode::Lasso);
                 let ids = scope_ids(self.entered_group.as_deref(), ctx, marquee_ids(ctx, mode, &points, &base, p.shift));
                 if ids.as_slice() != ctx.selection {
@@ -2052,6 +2142,7 @@ impl Gesture {
         self.group_click = None;
         self.group_frame_click = None;
         self.pending_focus = None;
+        self.pending_text_edit = None;
         self.narrow_to = None;
         match std::mem::take(&mut self.state) {
             State::Idle | State::DragCopyOnly { .. } | State::ColorProbe { .. } | State::CoordProbe { .. }
@@ -3078,7 +3169,12 @@ fn marquee_ids(ctx: &Ctx, mode: SelectMode, points: &[[f64; 2]], base: &[String]
         SelectMode::Lasso => select::items_in_lasso(ctx.items, points),
     };
     for idx in hits {
-        let id = &ctx.items[idx].id;
+        let item = ctx.items[idx];
+        // A marquee that starts inside a frame picks what is inside, not the frame around it.
+        if item.kind == Kind::Frame && select::point_in_item(item, points[0]) {
+            continue;
+        }
+        let id = &item.id;
         if !ids.iter().any(|existing| existing == id) {
             ids.push(id.clone());
         }
@@ -3092,6 +3188,11 @@ fn marquee_rect(a: [f64; 2], b: [f64; 2]) -> [f64; 4] {
 /// Click slop before a modifier drag starts: wider for touch, like a move.
 fn drag_slop(ctx: &Ctx) -> f64 {
     if ctx.coarse { TOUCH_DRAG_PX } else { MOUSE_DRAG_PX }
+}
+
+/// Whether a drag-to-create gesture travelled far enough on screen (zoom independent) to create.
+fn create_dragged(ctx: &Ctx, start: [f64; 2], end: [f64; 2]) -> bool {
+    crate::tool::is_create_drag(ctx.camera.to_screen(start), ctx.camera.to_screen(end))
 }
 
 fn screen_dist(a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -3146,7 +3247,7 @@ pub(crate) fn multi_scale<'a>(
 /// (`Select`); once it is the only selected item (`drilled_in`), the next double-click focuses it.
 fn double_click_outcome(item: &Node, drilled_in: bool) -> Option<Outcome> {
     match item.kind {
-        Kind::Text | Kind::Note | Kind::Table | Kind::Rectangle | Kind::Ellipse => {
+        Kind::Text | Kind::Note | Kind::Table | Kind::Rectangle | Kind::Ellipse | Kind::Chip | Kind::Swatch => {
             Some(Outcome::BeginEdit(item.id.clone()))
         }
         Kind::Image | Kind::Gif | Kind::Video | Kind::Frame
@@ -3362,6 +3463,12 @@ fn group_frame_hit(
 /// (PureRef); the whole group is selected from its empty space instead. An image's attached ink group, an
 /// explicitly locked group at any nesting depth (until entered by double-click), and the web viewer
 /// (`!canvas_first`) stay one unit.
+/// Windows desktop (Figma-style): a click on a group member selects the whole group at the current scope and a
+/// double-click drills one level deeper. Mac (PureRef) and the web keep their own rules.
+fn group_first(ctx: &Ctx) -> bool {
+    ctx.canvas_first && ctx.platform == crate::Platform::Windows
+}
+
 fn group_ids_for(item: &Node, ctx: &Ctx, entered: Option<&str>) -> Vec<String> {
     let Some(g) = item.group.as_deref() else { return vec![item.id.clone()] };
     // A locked group is one unit however deep it sits: pressing a member keeps the whole group selected.
@@ -3376,7 +3483,7 @@ fn group_ids_for(item: &Node, ctx: &Ctx, entered: Option<&str>) -> Vec<String> {
         return entered_ids(item, ctx, entered);
     }
     let root = crate::doc::outermost_group_id(ctx.groups, g);
-    let whole_group = !ctx.canvas_first || root.starts_with(crate::attach::PREFIX);
+    let whole_group = !ctx.canvas_first || group_first(ctx) || root.starts_with(crate::attach::PREFIX);
     if !whole_group {
         return vec![item.id.clone()];
     }
@@ -3414,6 +3521,27 @@ fn select_for_press(item: &Node, shift: bool, ctx: &Ctx, entered: Option<&str>) 
 
 /// The unlocked items a move drag carries: a member of a locked group never moves (the group is one
 /// unit, selected from its frame or its hierarchy row instead).
+/// Whether `world` lies inside the union box of the selected visible items.
+fn inside_selection_box(ctx: &Ctx, world: [f64; 2]) -> bool {
+    let mut b: Option<[f64; 4]> = None;
+    for item in ctx.items.iter().filter(|i| !i.hidden && ctx.selection.iter().any(|id| id == &i.id)) {
+        let [x, y, w, h] = crate::arrange::bounds(item);
+        b = Some(match b {
+            None => [x, y, x + w, y + h],
+            Some([x0, y0, x1, y1]) => [x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h)],
+        });
+    }
+    b.is_some_and(|[x0, y0, x1, y1]| world[0] >= x0 && world[0] <= x1 && world[1] >= y0 && world[1] <= y1)
+}
+
+/// Topmost unlocked frame whose box holds `world` (the smaller one when frames nest).
+fn frame_interior_at(items: &[&Node], world: [f64; 2]) -> Option<String> {
+    items.iter()
+        .filter(|i| i.kind == Kind::Frame && !i.hidden && !i.locked && select::point_in_item(i, world))
+        .min_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)))
+        .map(|i| i.id.clone())
+}
+
 fn unlocked_originals(selection: &[String], ctx: &Ctx, entered: Option<&str>) -> Vec<Node> {
     ctx.items
         .iter()
@@ -3540,6 +3668,25 @@ mod tests {
             platform: crate::Platform::Mac,
             handle_scale: 1.0,
         }
+    }
+
+    #[test]
+    fn press_on_empty_space_inside_multi_selection_box_moves_the_selection() {
+        let a = node(Tool::Rectangle, "a", 0., 0., false);
+        let b = node(Tool::Rectangle, "b", 400., 0., false);
+        let items = [&a, &b];
+        let selection = ["a".to_string(), "b".to_string()];
+        let ctx = ctx(&items, &selection, Tool::Select);
+
+        let mut gesture = Gesture::default();
+        assert!(gesture.down(&pointer([320., 80.]), &ctx).is_empty());
+        assert!(matches!(gesture.state, State::Move { ref originals, .. } if originals.len() == 2));
+        let moved = gesture.moved(&pointer([360., 120.]), &ctx);
+        assert!(!moved.iter().any(|o| matches!(o, Outcome::Marquee(_) | Outcome::Select(_))), "{moved:?}");
+        gesture.up(&pointer([360., 120.]), &ctx);
+
+        let mut gesture = Gesture::default();
+        assert_eq!(gesture.down(&pointer([700., 80.]), &ctx), [Outcome::Select(Vec::new())]);
     }
 
     #[test]
@@ -3801,6 +3948,27 @@ mod tests {
     }
 
     #[test]
+    fn frame_interior_click_selects_the_frame_but_a_drag_marquees() {
+        let mut frame = node(Tool::Frame, "fr", 100., 100., false);
+        frame.kind = Kind::Frame;
+        let items = [&frame];
+        let none: Vec<String> = Vec::new();
+        let c = ctx(&items, &none, Tool::Select);
+        let inside = [220., 180.];
+        // A click on the empty interior selects the frame.
+        let mut g = Gesture::default();
+        g.down(&pointer(inside), &c);
+        let out = g.up(&pointer(inside), &c);
+        assert!(out.iter().any(|o| matches!(o, Outcome::Select(ids) if ids == &["fr".to_string()])), "{out:?}");
+        // A drag from the same spot is a marquee and never selects the frame by itself.
+        let mut g = Gesture::default();
+        g.down(&pointer(inside), &c);
+        g.moved(&pointer([260., 220.]), &c);
+        let out = g.up(&pointer([260., 220.]), &c);
+        assert!(!out.iter().any(|o| matches!(o, Outcome::Select(ids) if ids == &["fr".to_string()])), "{out:?}");
+    }
+
+    #[test]
     fn rebound_mouse_controls_drive_the_canvas() {
         use crate::nav::MouseBindings;
         let mut image = node(Tool::Rectangle, "img", 100., 100., false);
@@ -3985,6 +4153,95 @@ mod tests {
         image.flip_x = true;
         let text = image_info_text(&image, Some((960., 320.)), Some([12, 34]));
         assert_eq!(text, "cat.png\n960 × 320 px\nCrop 480 × 320 px\nScale 50 %\nSize 240 × 160\nRotation 90.0°\nFlipped H\nPixel 12, 34");
+    }
+
+    fn group_click_fixture() -> (Vec<Node>, BTreeMap<String, Group>) {
+        let mk = |id: &str, x: f64, grp: &str| {
+            let mut n = node(Tool::Rectangle, id, x, 0., false);
+            n.kind = Kind::Image;
+            n.group = Some(grp.into());
+            n
+        };
+        let items = vec![mk("img1", 0., "B"), mk("img2", 300., "B"), mk("img3", 600., "A")];
+        let groups: BTreeMap<String, Group> = [
+            ("A".to_owned(), Group { name: "A".into(), ..Default::default() }),
+            ("B".to_owned(), Group { name: "B".into(), parent: Some("A".into()), ..Default::default() }),
+        ]
+        .into();
+        (items, groups)
+    }
+
+    fn sorted_ids(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    fn select_of(out: &[Outcome]) -> Option<Vec<String>> {
+        out.iter().find_map(|o| if let Outcome::Select(ids) = o { Some(sorted_ids(ids.clone())) } else { None })
+    }
+
+    #[test]
+    fn windows_click_selects_the_group_and_double_click_drills_one_level_at_a_time() {
+        let (items, groups) = group_click_fixture();
+        let refs: Vec<&Node> = items.iter().collect();
+        let ids = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let mk_ctx = |sel: &'static [String]| {
+            let mut c = ctx(&refs, sel, Tool::Select);
+            c.groups = &groups;
+            c.canvas_first = true;
+            c.platform = crate::Platform::Windows;
+            c
+        };
+        let leak = |v: Vec<String>| -> &'static [String] { Box::leak(v.into_boxed_slice()) };
+        let mut g = Gesture::default();
+        let click = |g: &mut Gesture, at: [f64; 2], clicks: u32, c: &Ctx| {
+            let mut out = g.down(&Pointer { clicks, ..pointer(at) }, c);
+            out.extend(g.up(&Pointer { clicks, ..pointer(at) }, c));
+            out
+        };
+        let all = ids(&["img1", "img2", "img3"]);
+        // Click on img1 selects the whole outer group A.
+        let out = click(&mut g, [100., 80.], 1, &mk_ctx(leak(vec![])));
+        assert_eq!(select_of(&out), Some(all.clone()));
+        // Double-click enters A and selects B's subtree.
+        let out = click(&mut g, [100., 80.], 2, &mk_ctx(leak(all.clone())));
+        assert_eq!(g.entered_group(), Some("A"));
+        assert_eq!(select_of(&out), Some(ids(&["img1", "img2"])));
+        // Again: enters B, img1 alone.
+        let out = click(&mut g, [100., 80.], 2, &mk_ctx(leak(ids(&["img1", "img2"]))));
+        assert_eq!(g.entered_group(), Some("B"));
+        assert_eq!(select_of(&out), Some(ids(&["img1"])));
+        // Fully drilled in: the normal item action (focus).
+        click(&mut g, [100., 80.], 1, &mk_ctx(leak(ids(&["img1"]))));
+        let out = click(&mut g, [100., 80.], 2, &mk_ctx(leak(ids(&["img1"]))));
+        assert!(out.contains(&Outcome::FocusToggle("img1".into())), "{out:?}");
+        // A click outside leaves; the next click on img1 selects A again.
+        click(&mut g, [100., 480.], 1, &mk_ctx(leak(ids(&["img1"]))));
+        assert_eq!(g.entered_group(), None);
+        let out = click(&mut g, [100., 80.], 1, &mk_ctx(leak(vec![])));
+        assert_eq!(select_of(&out), Some(all));
+    }
+
+    #[test]
+    fn windows_drag_on_a_member_moves_the_whole_group_but_mac_selects_the_member_alone() {
+        let (items, groups) = group_click_fixture();
+        let refs: Vec<&Node> = items.iter().collect();
+        let none: Vec<String> = Vec::new();
+        let mut c = ctx(&refs, &none, Tool::Select);
+        c.groups = &groups;
+        c.canvas_first = true;
+        let mut g = Gesture::default();
+        // Mac (default platform): member alone.
+        let out = g.down(&pointer([100., 80.]), &c);
+        assert_eq!(select_of(&out), Some(vec!["img1".to_owned()]));
+        g.cancel();
+        c.platform = crate::Platform::Windows;
+        let out = g.down(&pointer([100., 80.]), &c);
+        assert_eq!(select_of(&out).map(|v| v.len()), Some(3));
+        match &g.state {
+            State::Move { originals, .. } => assert_eq!(originals.len(), 3),
+            _ => panic!("expected a move of the whole group"),
+        }
     }
 
     #[test]
@@ -4410,18 +4667,53 @@ mod tests {
         assert_eq!(cnodes[0].end_binding, None);
         assert_eq!(cnodes[0].end_head, None);
 
-        // Clicking without dragging (dist < 4.0) with ShapeTool::Arrow places a default 200x1 arrow path.
+        // Clicking without dragging with ShapeTool::Arrow creates nothing (see the click-vs-drag test).
         let mut c_arrow = ctx(&items, &[], Tool::Rectangle);
         c_arrow.shape_tool = crate::tool::ShapeTool::Arrow;
         assert!(g.down(&pointer([300., 200.]), &c_arrow).is_empty());
         let up_click = g.up(&pointer([302., 201.]), &c_arrow);
-        let [Outcome::Commit(anodes)] = up_click.as_slice() else { panic!("expected arrow commit") };
-        assert_eq!(anodes[0].kind, Kind::Path);
-        assert_eq!((anodes[0].width, anodes[0].height), (200., 1.));
-        assert_eq!(anodes[0].points, vec![[0., 0.], [200., 0.]]);
-        assert_eq!(anodes[0].end_head, Some(ref_editor::LineEnd::Arrow));
-        assert_eq!(anodes[0].start_binding, None);
-        assert_eq!(anodes[0].end_binding, None);
+        assert!(matches!(up_click.as_slice(), [Outcome::Preview(p)] if p.is_empty()));
+    }
+
+    #[test]
+    fn create_tools_ignore_a_click_and_keep_working_at_any_zoom() {
+        let items: [&Node; 0] = [];
+        for zoom in [0.1, 1.0, 8.0] {
+            // (tool, shape tool, draw session): a line, an arrow and a drawn box shape.
+            for (tool, shape, session) in [
+                (Tool::Rectangle, crate::tool::ShapeTool::Line, false),
+                (Tool::Rectangle, crate::tool::ShapeTool::Arrow, false),
+                (Tool::Rectangle, crate::tool::ShapeTool::Rectangle, true),
+                (Tool::Ellipse, crate::tool::ShapeTool::Ellipse, true),
+            ] {
+                let mut c = ctx(&items, &[], tool);
+                c.shape_tool = shape;
+                c.draw_session = session;
+                c.camera.zoom = zoom;
+                let mut g = Gesture::default();
+                let at = |dx: f64, dy: f64| pointer([200. + dx, 200. + dy]);
+                // A 3 px wobble: nothing is previewed or created.
+                g.down(&at(0., 0.), &c);
+                let mv = g.moved(&at(3., 0.), &c);
+                assert!(mv.iter().all(|o| !matches!(o, Outcome::Preview(p) if !p.is_empty())), "{shape:?} z{zoom}");
+                let up = g.up(&at(3., 0.), &c);
+                assert!(up.iter().all(|o| !matches!(o, Outcome::Commit(_))), "{shape:?} z{zoom} click created");
+                assert!(!g.active());
+                // The next real drag (30 px) still creates.
+                g.down(&at(0., 0.), &c);
+                g.moved(&at(30., 20.), &c);
+                let up = g.up(&at(30., 20.), &c);
+                assert!(matches!(up.as_slice(), [Outcome::Commit(n)] if n.len() == 1), "{shape:?} z{zoom} drag");
+                // Escape (cancel) mid-drag drops it.
+                g.down(&at(0., 0.), &c);
+                g.moved(&at(30., 20.), &c);
+                let cancel = g.cancel();
+                assert!(matches!(cancel.as_slice(), [Outcome::Preview(p)] if p.is_empty()));
+                assert!(g.up(&at(30., 20.), &c).iter().all(|o| !matches!(o, Outcome::Commit(_))));
+            }
+        }
+        assert!(crate::tool::is_create_drag([0., 0.], [4., 0.]));
+        assert!(!crate::tool::is_create_drag([0., 0.], [2., 2.]));
     }
 
     #[test]

@@ -189,6 +189,19 @@ pub fn prepare_fetched(
     })
 }
 
+/// Prepare linked-image previews under the shared media-prep worker gate (honouring
+/// `cpuAllocationPct` and `cancel`). Returns `None` if cancelled.
+pub(crate) fn prepare_links(
+    job: &ref_core::linked_images::ImportJob,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<ref_core::linked_images::ImportDone> {
+    ref_core::linked_images::import::prepare_links_job(
+        job,
+        || cancel.load(Ordering::Relaxed),
+        || global_gate().acquire(),
+    )
+}
+
 /// Whether downloaded bytes may be published for the fetch named `purpose`. A PureRef clipboard
 /// download must be an image (never video) of the size PureRef recorded; anything else is sent to
 /// the core unpublished, which rejects it before it reaches the board's asset index.

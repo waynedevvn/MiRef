@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, HashSet};
 mod undo;
 
 pub const VERSION: u32 = 2;
+/// Minimum reader version of a board that has ever held a `linkedImage` descriptor.
+pub const LINKED_VERSION: u32 = 3;
 /// A write this large is packed right away instead of staying in working memory.
 const BULK_ITEMS: usize = 1000;
 const GROUPS: &str = "studio:groups";
@@ -17,6 +19,9 @@ const GROUP_FILLS: &str = "studio:groupFills";
 const GROUP_LOCKS: &str = "studio:groupLocks";
 /// Side map `child_id -> parent_id` for item parenting; `parentId` never enters `studio:item:<id>`.
 const PARENTS: &str = "studio:parents";
+/// Keep tag shapes out of the strict item records that older readers deserialize.
+const TAG_SHAPES: &str = "studio:tagShapes";
+const TAG_SHAPE_KEY: &str = "tagShape";
 /// Side map used only for empty-semantics endorsing commits (signing over current DAG frontiers).
 const ENDORSE: &str = "studio:endorse";
 /// Undo depth used until `Editor::set_undo_limit` is called.
@@ -244,6 +249,52 @@ pub struct Ink {
     pub taper_end: f32,
 }
 
+/// Link-mode descriptor of an image item: the item's `asset` is the original's hash, this holds the
+/// bounded preview and the random binding that selects the board-local `links.json` entry. Never a path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LinkedImage {
+    /// Hash of the original bytes; must equal the item's `asset` or the descriptor is stale.
+    pub for_asset: String,
+    /// Hash of the encoded preview.
+    pub preview: String,
+    /// Fresh random identifier of this link's local entry.
+    pub binding: String,
+}
+/// Lowercase 64-digit hex content hash.
+pub fn valid_hash(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Binding syntax emitted by the board's ID generator.
+pub fn valid_binding(id: &str) -> bool {
+    id.split_once('-').is_some_and(|(seed, counter)| {
+        seed.len() == 16
+            && seed.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && (counter == "0" || !counter.starts_with('0'))
+            && counter.bytes().all(|b| b.is_ascii_digit())
+            && counter.parse::<u64>().is_ok()
+    })
+}
+
+impl LinkedImage {
+    /// Validate the descriptor independently of the item's winning asset field.
+    pub fn validate(&self, kind: Kind) -> Result<()> {
+        ensure!(matches!(kind, Kind::Image | Kind::Gif), "Invalid linked image");
+        self.validate_fields()
+    }
+
+    fn validate_fields(&self) -> Result<()> {
+        ensure!(
+            valid_hash(&self.for_asset)
+                && valid_hash(&self.preview)
+                && valid_binding(&self.binding),
+            "Invalid linked image"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Node {
@@ -324,6 +375,9 @@ pub struct Node {
     /// Parametric shape (on a `Rectangle` or `Ellipse` item); `None` = the kind's own shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape: Option<ShapeKind>,
+    /// Shape of a tag. Older documents omit this and render a pill.
+    #[serde(default, skip_serializing_if = "TagShape::is_pill")]
+    pub tag_shape: TagShape,
     /// Corner radius in item units; `None` = 16 when rounded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corner_radius: Option<f64>,
@@ -353,6 +407,9 @@ pub struct Node {
     /// Non-destructive colour adjustments of an image; `None`/identity is omitted from the document.
     #[serde(default, skip_serializing_if = "is_none_or_identity_adjust")]
     pub adjust: Option<ImageAdjust>,
+    /// Link mode of an image; `None` = embedded. Left out of the document while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_image: Option<LinkedImage>,
     /// Parent item (PureRef item parenting). Kept in clipboard/transfer/`.mir` JSON, but stored in the
     /// `studio:parents` side map, never in the item's own Loro map.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -361,10 +418,11 @@ pub struct Node {
 fn is_false(b: &bool) -> bool { !*b }
 /// Fields newer than Beta 7 that are left out of the doc while unset, so items that don't use them
 /// stay readable by Beta 7 (its `Node` rejects unknown keys). Unsetting one deletes its key.
-const OPTIONAL_KEYS: [&str; 16] = [
+const OPTIONAL_KEYS: [&str; 18] = [
     "startHead", "endHead", "keepScreenSize", "tableStyle",
     "strokeStyle", "shape", "cornerRadius", "shapePoints", "shapeRatio", "tail",
     "highlighter", "pressures", "ink", "cropShape", "cropMask", "adjust",
+    "linkedImage", TAG_SHAPE_KEY,
 ];
 /// Every key this build's `Node` reads.
 fn node_keys() -> &'static HashSet<String> {
@@ -376,11 +434,13 @@ fn node_keys() -> &'static HashSet<String> {
         .expect("node template");
         (node.start_head, node.end_head, node.keep_screen_size) = (Some(LineEnd::None), Some(LineEnd::None), true);
         (node.stroke_style, node.shape, node.corner_radius) = (StrokeStyle::Dashed, Some(ShapeKind::Star), Some(0.));
+        node.tag_shape = TagShape::Label;
         (node.shape_points, node.shape_ratio, node.tail) = (Some(5), Some(0.45), Some([0., 0.]));
         (node.highlighter, node.pressures, node.crop_shape) = (true, Some(vec![128]), CropShape::Ellipse);
         node.crop_mask = Some(vec![[0., 0.], [1., 0.], [1., 1.]]);
         node.ink = Some(Ink::default());
         node.adjust = Some(ImageAdjust { exposure: 0.5, ..Default::default() });
+        node.linked_image = Some(LinkedImage { for_asset: "a".into(), preview: "b".into(), binding: "c".into() });
         node.parent_id = Some("p".into());
         node.table_style = Some(TableStyle {
             header: "#ffffff".into(),
@@ -444,6 +504,23 @@ impl Node {
             Some(adjust) if !adjust.is_identity() => adjust.key(),
             _ => String::new(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TagShape {
+    #[default]
+    Pill,
+    Label,
+    Flag,
+    Dot,
+    Outline,
+}
+
+impl TagShape {
+    fn is_pill(&self) -> bool {
+        *self == Self::Pill
     }
 }
 
@@ -606,7 +683,8 @@ fn write<T: Serialize>(map: &LoroMap, key: &str, value: &T) -> Result<()> {
     }
     Ok(())
 }
-fn valid_id(id: &str) -> bool {
+/// Whether `id` is a well-formed item or group id.
+pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
@@ -615,6 +693,7 @@ fn valid_id(id: &str) -> bool {
 }
 fn validate(n: &Node) -> Result<()> {
     ensure!(valid_id(&n.id), "Invalid item ID");
+    ensure!(n.tag_shape.is_pill() || n.kind == Kind::Chip, "Tag shape requires a tag");
     if let Some(parent) = &n.parent_id {
         ensure!(valid_id(parent) && *parent != n.id, "Invalid parent item");
     }
@@ -818,6 +897,13 @@ fn validate(n: &Node) -> Result<()> {
         );
         ensure!(adj.levels_black < adj.levels_white, "Invalid image levels");
     }
+    if let Some(link) = &n.linked_image {
+        link.validate(n.kind)?;
+        ensure!(
+            n.asset.as_deref() == Some(link.for_asset.as_str()),
+            "Invalid linked image"
+        );
+    }
     if n.kind == Kind::Connector {
         ensure!(n.points.len() == 2, "A connector needs two endpoints");
     }
@@ -983,13 +1069,16 @@ impl Editor {
         Ok(())
     }
     fn item(&self, id: &str) -> Result<Node> {
-        let mut item = Self::parse_item(
-            self.doc
-                .get_map(format!("studio:item:{id}"))
-                .get_deep_value()
-                .to_json_value(),
-        )?;
+        let map = self.doc.get_map(format!("studio:item:{id}"));
+        if map.get("linkedImage").is_some() {
+            ensure!(self.reader_version()? == LINKED_VERSION, "Linked images require board version 3");
+        }
+        let mut item = Self::parse_item(map.get_deep_value().to_json_value())?;
+        ensure!(item.id == id, "Stored item ID does not match its key");
         item.parent_id = self.parent_of(id);
+        if item.kind == Kind::Chip {
+            item.tag_shape = read(&self.doc.get_map(TAG_SHAPES), id).unwrap_or_default();
+        }
         Ok(item)
     }
     /// Listed items whose stored parent is one of `parents`.
@@ -1090,6 +1179,14 @@ impl Editor {
                 fields.into_iter().filter(|(k, _)| node_keys().contains(k.as_str())).collect(),
             ))?,
         };
+        let mut item = item;
+        // A concurrent replacement won H: the descriptor no longer describes this item.
+        if let Some(link) = &item.linked_image {
+            link.validate(item.kind)?;
+            if item.asset.as_deref() != Some(link.for_asset.as_str()) {
+                item.linked_image = None;
+            }
+        }
         validate(&item)?;
         Ok(item)
     }
@@ -1153,7 +1250,7 @@ impl Editor {
         Ok(combined)
     }
     /// Write validated items, creating genuinely new ones as a single stamped history entry.
-    fn put_items(&mut self, items: Vec<Node>, adding: bool) -> Result<()> {
+    fn put_items(&mut self, items: Vec<Node>, adding: bool, patches_tag_shape: bool) -> Result<()> {
         for item in items {
             let mut fields = serde_json::to_value(&item)?;
             // Released readers reject unknown item keys: the parent lives in `studio:parents`.
@@ -1166,16 +1263,35 @@ impl Editor {
                 self.set_field(&item.id, key, value)?;
             }
             for key in OPTIONAL_KEYS.iter().filter(|k| !fields.as_object().unwrap().contains_key(**k)) {
+                // The pill fallback omits the shape field. Preserve unreadable shapes unless the
+                // command explicitly picked a shape, including an explicit reset to pill.
+                if *key == TAG_SHAPE_KEY && item.kind == Kind::Chip && !patches_tag_shape
+                    && read::<TagShape>(&self.doc.get_map(TAG_SHAPES), &item.id).is_err()
+                {
+                    continue;
+                }
                 self.clear_field(&item.id, key)?;
             }
             self.set_exists(&item.id, true)?;
         }
         Ok(())
     }
+    fn reader_version(&self) -> Result<u32> {
+        read(&self.doc.get_map("studio"), "version")
+    }
+
     pub fn view(&self) -> Result<View> {
         let meta = self.doc.get_map("studio");
         let version = read::<u32>(&meta, "version")?;
-        ensure!(version == VERSION, "Unsupported board version {version}");
+        ensure!(version == VERSION || version == LINKED_VERSION, "Unsupported board version {version}");
+        if version == VERSION && let LoroValue::Map(roots) = self.doc.get_value() {
+            for name in roots.keys().filter(|name| name.starts_with("studio:item:")) {
+                ensure!(
+                    self.doc.get_map(name.as_str()).get("linkedImage").is_none(),
+                    "Linked images require board version 3"
+                );
+            }
+        }
         let id = read::<String>(&meta, "id")?;
         ensure!(valid_id(&id), "Invalid board ID");
         let mut items = Vec::new();
@@ -1334,6 +1450,10 @@ impl Editor {
                 for id in ids {
                     let mut value = serde_json::to_value(self.item(id)?)?;
                     value.as_object_mut().unwrap().extend(fields.clone());
+                    // A local Replace swaps H: the old descriptor no longer applies.
+                    if fields.contains_key("asset") && !fields.contains_key("linkedImage") {
+                        value.as_object_mut().unwrap().remove("linkedImage");
+                    }
                     let node: Node = serde_json::from_value(value)?;
                     validate(&node)?;
                     put.push(node);
@@ -1368,13 +1488,22 @@ impl Editor {
         }
         let adding = matches!(command, Command::Put { .. } | Command::PutBundle { .. });
         let bulk = put.len() >= BULK_ITEMS;
+        // The first validated link write raises the minimum reader in the same commit. It is written
+        // outside the undo history, so undo/delete never lowers it (history may still hold links).
+        if put.iter().any(|n| n.linked_image.is_some()) {
+            let meta = self.doc.get_map("studio");
+            if read::<u32>(&meta, "version").is_ok_and(|v| v < LINKED_VERSION) {
+                write(&meta, "version", &LINKED_VERSION)?;
+            }
+        }
         match command {
-            Command::Put { .. } | Command::Patch { .. } => self.put_items(put, adding)?,
+            Command::Put { .. } => self.put_items(put, adding, false)?,
+            Command::Patch { fields, .. } => self.put_items(put, adding, fields.contains_key(TAG_SHAPE_KEY))?,
             Command::PutBundle { .. } => {
                 for (id, group) in put_groups {
                     self.set_group(&id, Some(&group))?;
                 }
-                self.put_items(put, adding)?;
+                self.put_items(put, adding, false)?;
             }
             Command::Delete { ids } => {
                 for id in ids {
@@ -1457,6 +1586,7 @@ impl Editor {
         verify: impl FnOnce(&LoroDoc, &loro::VersionVector, &loro::VersionVector) -> Result<()>,
     ) -> Result<View> {
         let id = read::<String>(&self.doc.get_map("studio"), "id")?;
+        let mut min_version = self.reader_version()?;
         // A board id written by the updates themselves must be ours. Checking only the merged view is not
         // enough: two concurrent `id` writes resolve by peer id, so another board could win or lose at random.
         for update in updates {
@@ -1466,6 +1596,9 @@ impl Editor {
                 && let Ok(other) = read::<String>(&alone.get_map("studio"), "id")
             {
                 ensure!(other == id, "Cannot merge different boards");
+                if let Ok(version) = Self::wrap(alone).reader_version() {
+                    min_version = min_version.max(version);
+                }
             }
         }
         let probe = LoroDoc::new();
@@ -1479,6 +1612,7 @@ impl Editor {
         let after_vv = probe.oplog_vv();
         let view = Self::wrap(probe.clone()).view()?;
         ensure!(view.id == id, "Cannot merge different boards");
+        ensure!(view.version >= min_version, "Cannot lower the minimum board reader version");
         verify(&probe, &before_vv, &after_vv)?;
         self.doc.import_batch(updates)?;
         self.view()
@@ -1507,8 +1641,10 @@ impl Editor {
         verify: impl FnOnce(&LoroDoc, &loro::VersionVector, &loro::VersionVector) -> Result<()>,
     ) -> Result<View> {
         let remote = Self::from_snapshot(bytes)?;
+        let remote_view = remote.view()?;
+        let local = self.view()?;
         ensure!(
-            remote.view()?.id == self.view()?.id,
+            remote_view.id == local.id,
             "Cannot merge different boards"
         );
         // Validate the merged result on a fork before changing the live document.
@@ -1522,7 +1658,11 @@ impl Editor {
             "Cannot merge board snapshot with pending missing dependencies"
         );
         let after_vv = probe.oplog_vv();
-        Self::wrap(probe.clone()).view()?;
+        let merged = Self::wrap(probe.clone()).view()?;
+        ensure!(
+            merged.version >= local.version.max(remote_view.version),
+            "Cannot lower the minimum board reader version"
+        );
         verify(&probe, &before_vv, &after_vv)?;
         self.doc.import(bytes)?;
         self.view()
@@ -1568,7 +1708,7 @@ pub fn versions_equal(a: &[u8], b: &[u8]) -> Option<bool> {
     Some(va == vb)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "embed")))]
 mod wasm {
     use super::*;
     use wasm_bindgen::prelude::*;
@@ -1730,6 +1870,80 @@ mod tests {
         e.doc.get_map(format!("studio:item:{id}")).get_deep_value().to_json_value().as_object().unwrap().iter()
             .map(|(k, v)| (k.clone(), serde_json::from_str(v.as_str().unwrap()).unwrap())).collect()
     }
+
+    #[test]
+    fn tag_shapes_default_to_pill_and_sync_without_changing_legacy_item_records() {
+        let mut editor = Editor::new("tags", "Tags").unwrap();
+        let mut tag = node("tag");
+        tag.kind = Kind::Chip;
+        let json = serde_json::to_value(&tag).unwrap();
+        assert!(json.get(TAG_SHAPE_KEY).is_none());
+        assert_eq!(serde_json::from_value::<Node>(json).unwrap().tag_shape, TagShape::Pill);
+        editor.execute(Command::Put { items: vec![tag] }).unwrap();
+        let mut peer = Editor::from_snapshot(&editor.snapshot().unwrap()).unwrap();
+        assert_eq!(peer.item("tag").unwrap().tag_shape, TagShape::Pill);
+        let legacy_fields = doc_fields(&peer, "tag");
+
+        for (wire, shape) in [
+            ("label", TagShape::Label),
+            ("flag", TagShape::Flag),
+            ("dot", TagShape::Dot),
+            ("outline", TagShape::Outline),
+            ("pill", TagShape::Pill),
+        ] {
+            editor.execute(patch("tag", TAG_SHAPE_KEY, Value::from(wire))).unwrap();
+            let view = peer.import_updates(&editor.updates_since(&peer.version()).unwrap()).unwrap();
+            assert_eq!(view.items[0].tag_shape, shape);
+            assert_eq!(peer.reader_version().unwrap(), VERSION);
+            let fields = doc_fields(&peer, "tag");
+            assert_eq!(fields, legacy_fields);
+            serde_json::from_value::<Beta7Node>(Value::Object(fields)).unwrap();
+        }
+        assert!(peer.doc.get_map(TAG_SHAPES).get("tag").is_none());
+    }
+
+    #[test]
+    fn saving_a_tag_preserves_an_unknown_shape_until_explicitly_replaced() {
+        let mut editor = Editor::new("tags", "Tags").unwrap();
+        let mut tag = node("tag");
+        tag.kind = Kind::Chip;
+        editor.execute(Command::Put { items: vec![tag] }).unwrap();
+        let shapes = editor.doc.get_map(TAG_SHAPES);
+
+        for raw in [r#""ribbon""#, r#"{"kind":"ribbon","fold":2}"#] {
+            shapes.insert("tag", raw).unwrap();
+            let mut tag = editor.item("tag").unwrap();
+            assert_eq!(tag.tag_shape, TagShape::Pill);
+            tag.x += 10.;
+            let view = editor.execute(Command::Put { items: vec![tag.clone()] }).unwrap();
+            assert_eq!(view.items[0], tag);
+            editor.execute(patch("tag", "text", Value::from("Updated tag"))).unwrap();
+            assert_eq!(read::<Value>(&shapes, "tag").unwrap(), serde_json::from_str::<Value>(raw).unwrap());
+
+            editor.execute(patch("tag", TAG_SHAPE_KEY, Value::from("pill"))).unwrap();
+            assert!(shapes.get("tag").is_none());
+            editor.execute(Command::Undo).unwrap();
+            assert_eq!(read::<Value>(&shapes, "tag").unwrap(), serde_json::from_str::<Value>(raw).unwrap());
+        }
+    }
+
+    #[test]
+    fn tag_shape_undo_restores_the_previous_shape_in_one_step() {
+        let mut editor = Editor::new("tags", "Tags").unwrap();
+        let mut tag = node("tag");
+        tag.kind = Kind::Chip;
+        tag.tag_shape = TagShape::Label;
+        editor.execute(Command::Put { items: vec![tag] }).unwrap();
+        editor.execute(patch("tag", TAG_SHAPE_KEY, Value::from("flag"))).unwrap();
+        editor.execute(Command::Undo).unwrap();
+        assert_eq!(editor.item("tag").unwrap().tag_shape, TagShape::Label);
+        editor.execute(Command::Undo).unwrap();
+        assert!(editor.view().unwrap().items.is_empty());
+        editor.execute(Command::Redo).unwrap();
+        editor.execute(Command::Redo).unwrap();
+        assert_eq!(editor.item("tag").unwrap().tag_shape, TagShape::Flag);
+    }
+
     #[test]
     fn items_without_new_features_stay_readable_by_beta7() {
         let n = node("plain");
@@ -2814,5 +3028,229 @@ mod tests {
         let bare_bytes = bare.export(ExportMode::Snapshot).unwrap();
         let err = Editor::from_snapshot(&bare_bytes).err().expect("expected MissingHistory");
         assert!(is_missing_history(&err), "update without studio.id must return MissingHistory: {err:#}");
+    }
+
+    const H1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const H2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    const P1: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+    const B1: &str = "0123456789abcdef-1";
+    const B2: &str = "0123456789abcdef-2";
+    fn link_json(h: &str, p: &str, b: &str) -> Value {
+        serde_json::json!({"forAsset": h, "preview": p, "binding": b})
+    }
+    fn image(id: &str, h: &str) -> Node {
+        let mut n = node(id);
+        n.kind = Kind::Image;
+        n.asset = Some(h.into());
+        n
+    }
+    fn stored_version(e: &Editor) -> u32 { read::<u32>(&e.doc.get_map("studio"), "version").unwrap() }
+
+    #[test]
+    fn legacy_snapshot_loads_without_rewriting_document() {
+        // Build the legacy wire shape directly, independently of the current writer.
+        let doc = LoroDoc::new();
+        let meta = doc.get_map("studio");
+        write(&meta, "version", &2u32).unwrap();
+        write(&meta, "id", &"legacy").unwrap();
+        write(&meta, "title", &"Board").unwrap();
+        let fields = serde_json::to_value(image("a", H1)).unwrap();
+        for (key, value) in fields.as_object().unwrap() {
+            write(&doc.get_map("studio:item:a"), key, value).unwrap();
+        }
+        doc.get_map("studio:items").insert("a", true).unwrap();
+        doc.commit();
+        let snapshot = doc.export(ExportMode::Snapshot).unwrap();
+        let before = doc.oplog_vv();
+        let e = Editor::from_snapshot(&snapshot).unwrap();
+        assert!(!doc_fields(&e, "a").contains_key("linkedImage"));
+        assert!(OPTIONAL_KEYS.contains(&"linkedImage") && node_keys().contains("linkedImage"));
+        assert_eq!(e.view().unwrap().version, 2);
+        assert_eq!(e.oplog_vv(), before);
+    }
+
+    #[test]
+    fn first_link_write_raises_to_v3_and_it_is_sticky() {
+        let mut e = Editor::new("sticky", "Board").unwrap();
+        e.execute(Command::Put { items: vec![image("a", H1)] }).unwrap();
+        // A refused write leaves the version alone.
+        assert!(e.execute(patch("a", "linkedImage", link_json(H2, P1, B1))).is_err());
+        assert_eq!(stored_version(&e), VERSION);
+        e.execute(patch("a", "linkedImage", link_json(H1, P1, B1))).unwrap();
+        assert_eq!(stored_version(&e), LINKED_VERSION);
+        assert_eq!(e.item("a").unwrap().linked_image.unwrap().binding, B1);
+        // Undo, redo and delete never lower it; history may still hold the link.
+        e.execute(Command::Undo).unwrap();
+        assert!(e.item("a").unwrap().linked_image.is_none());
+        assert_eq!(stored_version(&e), LINKED_VERSION);
+        e.execute(Command::Redo).unwrap();
+        assert!(e.item("a").unwrap().linked_image.is_some());
+        e.execute(Command::Delete { ids: vec!["a".into()] }).unwrap();
+        assert_eq!(stored_version(&e), LINKED_VERSION);
+        let bytes = e.snapshot().unwrap();
+        let again = Editor::from_snapshot(&bytes).unwrap();
+        assert_eq!(again.view().unwrap().version, LINKED_VERSION);
+        // Use the pre-feature reader's exact version check on the stored document.
+        let legacy = LoroDoc::new();
+        legacy.import(&bytes).unwrap();
+        let legacy_check = || -> Result<()> {
+            let version: u32 = read(&legacy.get_map("studio"), "version")?;
+            ensure!(version == 2, "Unsupported board version {version}");
+            Ok(())
+        };
+        assert_eq!(legacy_check().unwrap_err().to_string(), "Unsupported board version 3");
+    }
+
+    #[test]
+    fn rejects_v2_descriptors_and_sticky_reader_downgrades() {
+        let mut local = Editor::new("sticky", "Board").unwrap();
+        local.execute(Command::Put { items: vec![image("a", H1)] }).unwrap();
+        let invalid = Editor::from_snapshot(&local.snapshot().unwrap()).unwrap();
+        invalid.doc.get_map("studio:item:a")
+            .insert("linkedImage", link_json(H2, P1, B1).to_string()).unwrap();
+        invalid.doc.commit();
+        assert!(Editor::from_snapshot(&invalid.snapshot().unwrap()).is_err());
+        invalid.doc.get_map("studio:items").delete("a").unwrap();
+        invalid.doc.commit();
+        assert!(Editor::from_snapshot(&invalid.snapshot().unwrap()).is_err());
+
+        local.execute(patch("a", "linkedImage", link_json(H1, P1, B1))).unwrap();
+        local.execute(Command::Undo).unwrap();
+        let remote = Editor::from_snapshot(&local.snapshot().unwrap()).unwrap();
+        let before = local.oplog_vv();
+        write(&remote.doc.get_map("studio"), "version", &2u32).unwrap();
+        remote.doc.commit();
+        assert_eq!(remote.view().unwrap().version, 2);
+        assert!(local.merge(&remote.snapshot().unwrap()).is_err());
+        assert!(local.import_updates(&remote.updates_since(&before.encode()).unwrap()).is_err());
+        assert_eq!(local.oplog_vv(), before);
+        assert_eq!(local.view().unwrap().version, 3);
+    }
+
+    #[test]
+    fn future_and_unknown_versions_are_refused() {
+        for bad in [1u32, 4, 99] {
+            let e = Editor::new("future", "Board").unwrap();
+            write(&e.doc.get_map("studio"), "version", &bad).unwrap();
+            e.doc.commit();
+            let err = Editor::from_snapshot(&e.snapshot().unwrap()).err().expect("refused");
+            assert!(err.to_string().contains(&format!("Unsupported board version {bad}")), "{err}");
+        }
+    }
+
+    #[test]
+    fn malformed_descriptors_fail_before_stale_normalization() {
+        let mut e = Editor::new("bad", "Board").unwrap();
+        e.execute(Command::Put { items: vec![image("a", H1), node("r")] }).unwrap();
+        let upper = "A".repeat(64);
+        let cases = [
+            link_json(&upper, P1, B1),
+            link_json(H2, "short", B1),
+            link_json(H1, P1, ""),
+            link_json(H1, P1, "has space"),
+            link_json(H2, P1, "general-purpose-id"),
+            link_json(H2, P1, "0123456789abcdef-01"),
+            serde_json::json!({"forAsset": H1, "preview": P1, "binding": B1, "path": "/tmp/x"}),
+            serde_json::json!({"forAsset": H1, "preview": P1}),
+            Value::from("not an object"),
+        ];
+        for bad in &cases {
+            assert!(e.execute(patch("a", "linkedImage", bad.clone())).is_err(), "{bad}");
+        }
+        // Only images may carry one.
+        assert!(e.execute(patch("r", "linkedImage", link_json(H1, P1, B1))).is_err());
+        assert_eq!(stored_version(&e), VERSION);
+        assert!(!doc_fields(&e, "a").contains_key("linkedImage"));
+        write(&e.doc.get_map("studio"), "version", &LINKED_VERSION).unwrap();
+        let item = e.doc.get_map("studio:item:a");
+        for bad in &cases {
+            item.insert("linkedImage", bad.to_string()).unwrap();
+            assert!(e.view().is_err(), "{bad}");
+        }
+        item.insert("linkedImage", link_json(H2, P1, B1).to_string()).unwrap();
+        assert!(e.item("a").unwrap().linked_image.is_none());
+        e.doc.get_map("studio:item:r").insert("linkedImage", link_json(H2, P1, B1).to_string()).unwrap();
+        assert!(e.view().is_err());
+    }
+
+    #[test]
+    fn descriptor_round_trips_through_put_patch_deltas_and_clears() {
+        let mut e = Editor::new("rt", "Board").unwrap();
+        let mut n = image("a", H1);
+        n.linked_image = Some(LinkedImage { for_asset: H1.into(), preview: P1.into(), binding: B1.into() });
+        let delta = e.execute_delta(Command::Put { items: vec![n.clone()] }).unwrap();
+        assert_eq!(delta.items[0].linked_image, n.linked_image);
+        assert_eq!(stored_version(&e), LINKED_VERSION);
+        assert_eq!(doc_fields(&e, "a")["linkedImage"], link_json(H1, P1, B1));
+        // Patch to null clears the key entirely.
+        let delta = e.execute_delta(patch("a", "linkedImage", Value::Null)).unwrap();
+        assert!(delta.items[0].linked_image.is_none());
+        assert!(!doc_fields(&e, "a").contains_key("linkedImage"));
+        // Put without the field clears too, and undo/redo restore it.
+        e.execute(patch("a", "linkedImage", link_json(H1, P1, B2))).unwrap();
+        e.execute(Command::Put { items: vec![image("a", H1)] }).unwrap();
+        assert!(e.item("a").unwrap().linked_image.is_none());
+        e.execute(Command::Undo).unwrap();
+        assert_eq!(e.item("a").unwrap().linked_image.unwrap().binding, B2);
+        e.execute(Command::Redo).unwrap();
+        assert!(e.item("a").unwrap().linked_image.is_none());
+    }
+
+    #[test]
+    fn replace_clears_the_descriptor() {
+        let mut e = Editor::new("replace", "Board").unwrap();
+        e.execute(Command::Put { items: vec![image("a", H1)] }).unwrap();
+        e.execute(patch("a", "linkedImage", link_json(H1, P1, B1))).unwrap();
+        e.execute(patch("a", "asset", Value::from(H2))).unwrap();
+        let item = e.item("a").unwrap();
+        assert_eq!(item.asset.as_deref(), Some(H2));
+        assert!(item.linked_image.is_none());
+        assert!(!doc_fields(&e, "a").contains_key("linkedImage"));
+    }
+
+    #[test]
+    fn concurrent_replace_makes_the_remote_descriptor_stale() {
+        let mut a = Editor::new("stale", "Board").unwrap();
+        a.execute(Command::Put { items: vec![image("n", H1)] }).unwrap();
+        let mut b = Editor::from_snapshot(&a.snapshot().unwrap()).unwrap();
+        a.execute(patch("n", "linkedImage", link_json(H1, P1, B1))).unwrap();
+        b.execute(patch("n", "asset", Value::from(H2))).unwrap();
+        let view = a.merge(&b.snapshot().unwrap()).unwrap();
+        let n = view.items.iter().find(|i| i.id == "n").unwrap();
+        assert_eq!(n.asset.as_deref(), Some(H2));
+        assert!(n.linked_image.is_none(), "descriptor for H1 must be ignored once H2 won");
+        // The other direction converges to the same view.
+        let view_b = b.merge(&a.snapshot().unwrap()).unwrap();
+        assert_eq!(view_b.items, view.items);
+        assert_eq!(view_b.version, LINKED_VERSION);
+    }
+
+    #[test]
+    fn history_assets_and_links_cover_previews() {
+        let mut e = Editor::new("hist", "Board").unwrap();
+        e.execute(Command::Put { items: vec![image("a", H1)] }).unwrap();
+        e.execute(patch("a", "linkedImage", link_json(H1, P1, B1))).unwrap();
+        e.execute(patch("a", "linkedImage", Value::Null)).unwrap();
+        let assets = e.history_assets();
+        assert!(assets.contains(P1) && assets.contains(H1));
+        assert!(e.history_links().iter().any(|l| l.binding == B1));
+    }
+
+    #[test]
+    fn history_embedded_assets_skip_only_pure_links() {
+        // Created linked, never transitioned: H is not needed locally, P is.
+        let mut e = Editor::new("hist2", "Board").unwrap();
+        let mut linked = image("a", H1);
+        linked.linked_image = Some(LinkedImage { for_asset: H1.into(), preview: P1.into(), binding: B1.into() });
+        e.execute(Command::Put { items: vec![linked] }).unwrap();
+        assert!(!e.history_embedded_assets().contains(H1));
+        assert!(e.history_assets().contains(P1));
+        // An embedded twin or a transition keeps H required.
+        e.execute(Command::Put { items: vec![image("t", H1)] }).unwrap();
+        assert!(e.history_embedded_assets().contains(H1));
+        let mut e = Editor::new("hist3", "Board").unwrap();
+        e.execute(Command::Put { items: vec![image("a", H1)] }).unwrap();
+        e.execute(patch("a", "linkedImage", link_json(H1, P1, B1))).unwrap();
+        assert!(e.history_embedded_assets().contains(H1), "undo of Embed to Link needs H");
     }
 }

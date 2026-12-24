@@ -1,0 +1,104 @@
+# Compiles a release. It holds no signing key and publishes nothing: the maintainer packages, signs and releases the
+# result (packaging/README.md). Runs by hand; the "release" environment gives its values to main only.
+name: Release build
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version, for example 0.2.0-beta.67
+        required: true
+      build:
+        description: Build number, above the live one
+        required: true
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  RUSTUP_TOOLCHAIN: '1.98'
+  MIREF_VERSION: ${{ inputs.version }}
+  MIREF_BUILD: ${{ inputs.build }}
+defaults:
+  run:
+    shell: bash
+jobs:
+  desktop:
+    name: ${{ matrix.target }}
+    if: github.repository == 'waynedevvn/MiRef' && github.ref == 'refs/heads/main'
+    environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest, jobs: '3' }
+          - { target: x86_64-apple-darwin, os: macos-latest, jobs: '3' }
+          - { target: x86_64-pc-windows-msvc, os: ubuntu-latest, jobs: '4' }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    env:
+      CARGO_BUILD_JOBS: ${{ matrix.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.98 --profile minimal --target ${{ matrix.target }}
+      - name: Windows cross-build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang lld llvm
+          .github/scripts/install_tools.sh cargo-xwin
+      - name: Build
+        env:
+          XWIN_ACCEPT_LICENSE: '1'
+          MIREF_NOTICE_URL: ${{ vars.MIREF_NOTICE_URL }}
+          MIREF_RELEASE_PUBLIC_KEY_HEX: ${{ vars.MIREF_RELEASE_PUBLIC_KEY_HEX }}
+          MIREF_OAUTH_CLIENT_ID: ${{ secrets.MIREF_OAUTH_CLIENT_ID }}
+          MIREF_OAUTH_CLIENT_SECRET: ${{ secrets.MIREF_OAUTH_CLIENT_SECRET }}
+          MIREF_WEB_OAUTH_CLIENT_ID: ${{ secrets.MIREF_WEB_OAUTH_CLIENT_ID }}
+          MIREF_OAUTH_LEGACY_CLIENT_IDS: ${{ secrets.MIREF_OAUTH_LEGACY_CLIENT_IDS }}
+          MIREF_DEFAULT_RELAY: ${{ secrets.MIREF_DEFAULT_RELAY }}
+          MIREF_DEFAULT_KEEPER: ${{ secrets.MIREF_DEFAULT_KEEPER }}
+        run: scripts/build_desktop_parts.sh ${{ matrix.target }} "$RUNNER_TEMP/parts"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: parts-${{ matrix.target }}
+          path: ${{ runner.temp }}/parts
+          retention-days: 7
+          if-no-files-found: error
+      - run: df -h .
+        if: always()
+
+  web:
+    name: Web
+    if: github.repository == 'waynedevvn/MiRef' && github.ref == 'refs/heads/main'
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.98 --profile minimal --target wasm32-unknown-unknown
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - run: npm install --global pnpm@10.33.0
+      - run: .github/scripts/install_tools.sh wasm-pack wasm-opt
+      - name: Build
+        env:
+          MIREF_WEB_OAUTH_CLIENT_ID: ${{ secrets.MIREF_WEB_OAUTH_CLIENT_ID }}
+          MIREF_OAUTH_CLIENT_ID: ${{ secrets.MIREF_OAUTH_CLIENT_ID }}
+          MIREF_OAUTH_LEGACY_CLIENT_IDS: ${{ secrets.MIREF_OAUTH_LEGACY_CLIENT_IDS }}
+          MIREF_DEFAULT_RELAY: ${{ secrets.MIREF_DEFAULT_RELAY }}
+          MIREF_DEFAULT_KEEPER: ${{ secrets.MIREF_DEFAULT_KEEPER }}
+          MIREF_NOTICE_URL: ${{ vars.MIREF_NOTICE_URL }}
+        run: |
+          rm -rf dist/web
+          bash scripts/build_web.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web
+          path: dist/web
+          retention-days: 7
+          if-no-files-found: error

@@ -30,6 +30,11 @@ export default defineConfig({
   // every build (scripts/build_web.sh copies the same files), so a plain `vite build` shows them too.
   publicDir: '../spikes/gpui-native/assets',
   server: { port: 1430, strictPort: true, host: '127.0.0.1' },
-  build: { target: 'es2022', chunkSizeWarningLimit: 1000 },
+  build: {
+    target: 'es2022',
+    chunkSizeWarningLimit: 1000,
+    // `scripts/build_embed.sh`: the page another app puts in a frame (src/embed.ts) instead of the viewer.
+    rollupOptions: process.env.MIREF_EMBED ? { input: 'embed.html' } : undefined,
+  },
   worker: { format: 'es' },
 });

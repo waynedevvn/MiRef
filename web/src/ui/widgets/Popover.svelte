@@ -36,6 +36,7 @@
   {#if widget.open}
     <div
       class="miref-popover-surface"
+      style:width={widget.width ? `${widget.width}px` : undefined}
       role="presentation"
       onpointerdown={stopCanvasEvent}
       ontouchstart={stopCanvasEvent}

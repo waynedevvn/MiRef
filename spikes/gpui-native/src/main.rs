@@ -1,6 +1,7 @@
 //! Native GPUI shell for MiRef over the Metal canvas.
 // Release builds on Windows are a GUI app: no console window next to MiRef.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod access_alerts;
 mod board;
 mod cli_batch;
 mod device;
@@ -182,7 +183,15 @@ enum Source {
 /// Settings for comparing renders: no interface over the canvas, a set window size, and a camera read from a file.
 struct Check { size: [f32; 2], camera: Option<std::path::PathBuf>, dump: Option<std::path::PathBuf> }
 
-struct Editing { id: String, state: Entity<TextareaState>, last_activity: Instant, started: Instant, _events: Subscription, _selection: Subscription }
+struct Editing {
+    id: String,
+    state: Entity<TextareaState>,
+    last_activity: Instant,
+    started: Instant,
+    opened_on_release: bool,
+    _events: Subscription,
+    _selection: Subscription,
+}
 
 /// Shortest gap between two sends of local edits.
 const SEND_GAP: Duration = Duration::from_millis(50);
@@ -272,6 +281,7 @@ struct Studio {
     stats: Arc<Mutex<Stats>>,
     shown: Stats,
     focus: FocusHandle,
+    player_focus: FocusHandle,
     bare: bool,
     dump: Option<std::path::PathBuf>,
     gallery: bool,
@@ -461,6 +471,28 @@ fn finish_send_timer(session: &mut BoardSession, is_current: impl FnOnce() -> bo
     !session.is_closed() && is_current()
 }
 
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+fn screen_color_event(request: u32, result: Option<Option<[u8; 4]>>) -> Event {
+    match result {
+        Some(rgba) => Event::ScreenColor { request, rgba },
+        None => Event::ScreenColorUnavailable { request },
+    }
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+fn finish_screen_color_without_window(
+    session: &mut BoardSession,
+    stamp: services::delivery::SessionStamp,
+    request: u32,
+    result: Option<Option<[u8; 4]>>,
+) -> Vec<Effect> {
+    if !session.matches_stamp(stamp) {
+        return Vec::new();
+    }
+    let state = session.core.ui_state(false, false);
+    session.core.dispatch(screen_color_event(request, result), &state)
+}
+
 impl Studio {
     fn update_at_owner(
         tab: TabId,
@@ -575,6 +607,9 @@ impl Studio {
                 owner.update(cx, |_, window, cx| {
                     this.update(cx, |studio, cx| {
                         if studio.mounted == Some(window.window_handle()) {
+                            if !studio.core.modes().overlay {
+                                platform::keep_window_reachable(window, cx);
+                            }
                             open_routing::note_window_bounds(
                                 studio.tab,
                                 window,
@@ -707,6 +742,7 @@ impl Studio {
             stats,
             shown: Stats::default(),
             focus,
+            player_focus: cx.focus_handle(),
             bare,
             dump,
             gallery,
@@ -1093,11 +1129,7 @@ impl Studio {
         let pinned = self.core.chrome_pinned();
         let top_zone = if self.edge_top || pinned { theme::TITLEBAR_H * 2. + 24. } else { EDGE_TRIGGER };
         let bottom_zone = if self.edge_bottom || pinned {
-            if self.core.panel(ref_core::ui::Panel::Player).is_some() {
-                ref_core::theme::PLAYER_BAR_ZONE_H
-            } else {
-                theme::DOCK_ISLAND_H + 48.
-            }
+            theme::DOCK_ISLAND_H + 48.
         } else {
             EDGE_TRIGGER
         };
@@ -1782,6 +1814,12 @@ impl Studio {
                 }
                 self.dispatch_drop(payload, window, cx);
             }
+            platform::NativeDragEvent::DroppedWithPaths { payload, paths } => {
+                if platform::focus_on_drop(window) {
+                    platform::focus_window(window);
+                }
+                self.dispatch_drop_with_paths(payload, paths, window, cx);
+            }
         }
     }
 
@@ -1840,6 +1878,7 @@ impl Studio {
 
     /// Drain completed background sync, auth, media, and native drag events into the core.
     pub(crate) fn drain_services(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.services.set_board(self.core.board_id());
         for drained in self.services.drain() {
             match drained {
                 services::DrainedEvent::Core(Event::Drop(payload)) => self.dispatch_drop(payload, window, cx),
@@ -1880,6 +1919,9 @@ impl Studio {
                 }
                 services::DrainedEvent::DragExited => {
                     self.native_drop(platform::NativeDragEvent::Exited, window, cx);
+                }
+                services::DrainedEvent::DropWithPaths { payload, paths } => {
+                    self.dispatch_drop_with_paths(payload, paths, window, cx);
                 }
                 services::DrainedEvent::OpenUrl(url) => self.services.open_url(&url, cx),
                 services::DrainedEvent::QuitForUpdate(handoff) => {
@@ -1922,6 +1964,97 @@ impl Studio {
         }
     }
 
+    /// Deliver an OS file drop carrying non-transient local paths. Link mode only uses the paths
+    /// when the payload is purely local files (never paste, promises, URLs, images or board files).
+    pub(crate) fn dispatch_drop_with_paths(
+        &mut self,
+        payload: ref_core::drop::DropPayload,
+        paths: Vec<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let has_non_file = payload.from_paste
+            || payload.items.iter().any(|item| {
+                !item.promised_files.is_empty()
+                    || !item.images.is_empty()
+                    || !item.urls.is_empty()
+                    || !item.html.is_empty()
+                    || item.pureref_binary.is_some()
+            });
+        let has_board = paths.iter().any(|p| is_board_file_path(p));
+        let link_mode = ref_core::linked_images::storage_for_import(&self.core)
+            == ref_core::linked_images::Storage::Link;
+        if link_mode && !has_non_file && !has_board && !paths.is_empty() && self.core.accepts_drop() {
+            self.drop_paths_at(paths, payload.at, window, cx);
+        } else {
+            self.dispatch_drop(payload, window, cx);
+        }
+    }
+
+    /// Deliver the single local file path picked for Manage Images Embed → Link without losing OS bytes.
+    pub(crate) fn finish_link_file_pick(
+        &mut self,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let effects = ref_core::linked_images::manage::on_file_path_picked(&mut self.core, path);
+        let mut need_view = false;
+        for effect in effects {
+            match effect {
+                Effect::CheckLinkedImages(job) => self.services.check_linked_images(job),
+                Effect::ScanLinkedFolder(job) => self.services.scan_linked_folder(job),
+                Effect::CancelLinkedJob(job_id) => self.services.cancel_linked_job(job_id),
+                Effect::Error(message) => {
+                    self.core.push_error(message, "");
+                    need_view = true;
+                }
+                Effect::Notice(message) => {
+                    self.core.push_notice(message, "");
+                    need_view = true;
+                }
+                Effect::View => need_view = true,
+                _ => {}
+            }
+        }
+        if need_view {
+            let _ = window;
+            cx.notify();
+        }
+    }
+
+    /// Start a linked-image import job from picked OS files. Returns `false` when Link mode is
+    /// unavailable so the caller falls back to embedding.
+    pub(crate) fn start_linked_import(
+        &mut self,
+        inputs: Vec<ref_core::linked_images::ImportInput>,
+        at: Option<[f64; 2]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(effects) = ref_core::linked_images::import::start_import(&mut self.core, inputs, at)
+        else {
+            return false;
+        };
+        let mut need_view = false;
+        for effect in effects {
+            match effect {
+                Effect::ImportLinkedImages(job) => self.services.import_linked_images(job),
+                Effect::Error(message) => {
+                    self.core.push_error(message, "");
+                    need_view = true;
+                }
+                Effect::View => need_view = true,
+                _ => {}
+            }
+        }
+        if need_view {
+            let _ = window;
+            cx.notify();
+        }
+        true
+    }
+
     /// Deliver files dropped through GPUI's `ExternalPaths` handler (Linux and fallback path drops).
     ///
     /// Everything that decides where the batch lands - the board, the library folder, the world point
@@ -1931,6 +2064,16 @@ impl Studio {
     /// the submission order. Home and a refused board have no board to bind to: they take the ordinary
     /// read path, which creates (or explains the refusal for) a board when the files arrive.
     pub(crate) fn drop_paths(&mut self, paths: Vec<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_paths_at(paths, None, window, cx);
+    }
+
+    pub(crate) fn drop_paths_at(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        at: Option<[f64; 2]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(board) = self.core.board_id().map(str::to_owned) else {
             self.services.drop_paths(paths, window, cx);
             return;
@@ -1942,11 +2085,29 @@ impl Studio {
         let target = services::DropTarget {
             board,
             root: self.library_root(),
-            target: self.core.drop_target(None, false),
+            target: self.core.drop_target(at, false),
             optimize: ref_core::library::AutoOptimize::from_core(&self.core),
         };
         let seq = self.session.ordered_drops.submit();
-        if let Err((paths, err)) = self.services.prepare_drop_paths(paths, target, seq) {
+        let link_mode = ref_core::linked_images::storage_for_import(&self.core)
+            == ref_core::linked_images::Storage::Link;
+        let started = if link_mode {
+            let limits = self.core.media_limits();
+            self.services.prepare_drop_paths_linked(
+                paths,
+                target,
+                seq,
+                services::LinkDropOptions {
+                    // High bit keeps drop-originated link jobs disjoint from core's job counter.
+                    job: (1u64 << 63) | seq,
+                    max_file_bytes: limits.max_file_bytes,
+                    max_pixels: limits.max_pixels,
+                },
+            )
+        } else {
+            self.services.prepare_drop_paths(paths, target, seq)
+        };
+        if let Err((paths, err)) = started {
             self.set_error(
                 ref_core::i18n::trf("Could not prepare the drop: {error}", &[("error", &err.to_string())]),
                 cx,
@@ -2121,7 +2282,14 @@ impl Studio {
         }
     }
 
-    fn send(&self, bytes: Vec<u8>) { if let Some(r) = self.renderer() { let _ = r.frame_for(self.session.binding_gen, bytes); } }
+    fn send(&self, bytes: Vec<u8>) {
+        if let Some(renderer) = self.renderer() {
+            if self.session.canvas_sources_changed() {
+                renderer.board(self.session.canvas_board(self.library_root().join("boards"), self.session.binding_gen));
+            }
+            let _ = renderer.frame_for(self.session.binding_gen, bytes);
+        }
+    }
     fn send_view(&mut self) { let _span = ref_canvas::timing::frame::span("h.scene"); let bytes = self.session.frame_view(); self.send(bytes); }
     /// What decides which items the canvas shows; a change re-sends every item.
     fn mode_key(&self) -> ref_scene::ModeKey { ref_scene::mode_key(&self.core) }
@@ -2137,11 +2305,11 @@ impl Studio {
     fn send_items(&mut self, ids: &[String]) { let _span = ref_canvas::timing::frame::span("h.scene"); let bytes = self.session.frame_items(ids); self.send(bytes); }
     fn ids_changed(&self) -> bool { self.session.ids_changed() }
 
-    fn begin_edit(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_edit(&mut self, id: String, opened_on_release: bool, window: &mut Window, cx: &mut Context<Self>) {
         let range = self.core.text_selection();
         self.finish_edit(window, cx);
         if let Some(range) = range { let _ = self.core.dispatch(Event::TextSelection(range), &Default::default()); }
-        let Some(text) = self.core.board().and_then(|b| b.get(&id)).filter(|i| !i.locked).map(|i| i.text.clone()) else {
+        let Some(text) = self.core.edit_text(&id) else {
             return;
         };
         let chars = self.core.initial_edit_selection(&id);
@@ -2176,7 +2344,7 @@ impl Studio {
             }
         });
         let started = Instant::now();
-        self.editing = Some(Editing { id: id.clone(), state, last_activity: started, started, _events: events, _selection: selection });
+        self.editing = Some(Editing { id: id.clone(), state, last_activity: started, started, opened_on_release, _events: events, _selection: selection });
         let blink_id = id.clone();
         cx.spawn_in(window, async move |this, cx| {
           let mut visible = true;
@@ -2194,6 +2362,47 @@ impl Studio {
         if self.sent {
             self.send_items(&[id]);
         }
+        cx.notify();
+    }
+
+    fn sync_editor_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(range) = self.core.text_selection() else { return };
+        let Some(edit) = &mut self.editing else { return };
+        let value = edit.state.read(cx).value();
+        let char_to_byte = |pos: usize| value.char_indices().nth(pos).map_or(value.len(), |(i, _)| i);
+        let target = char_to_byte(range.start)..char_to_byte(range.end);
+        let state = edit.state.clone();
+        if state.read(cx).selected_range() != target {
+            edit.last_activity = Instant::now();
+            state.update(cx, |state, cx| state.set_selected_range(target, cx));
+        }
+    }
+
+    fn editor_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if e.button != MouseButton::Left {
+            return;
+        }
+        let mut pointer = self.pointer_from_down(e);
+        self.pointer_at = Some(pointer.at);
+        let Some(edit) = &mut self.editing else { return };
+        // The first click on a selected item can mount the textarea before the second press arrives.
+        // Keep that second press part of edit entry, where it places a caret instead of selecting a word.
+        if std::mem::take(&mut edit.opened_on_release)
+            && pointer.clicks >= 2
+            && !pointer.shift && !pointer.alt && !pointer.cmd && !pointer.ctrl && !pointer.space
+        {
+            pointer.clicks = 1;
+        }
+        let state = edit.state.clone();
+        // Route clicks, drags, double- and triple-clicks through ref-core's layout-accurate text_pointer.
+        self.dispatch_event(Event::PointerDown(pointer), window, cx);
+        if self.editing.is_some() {
+            self.sync_editor_selection(cx);
+            state.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        let _ = self.sync_cursor(window);
+        window.prevent_default();
+        cx.stop_propagation();
         cx.notify();
     }
     /// Send local edits now, not on the next 1 s tick (which made every edit wait 0.5 s on average). Edits closer
@@ -2447,9 +2656,15 @@ impl Studio {
         let keep_edit_for_handle = e.button == MouseButton::Left
             && self.editing.is_some()
             && self.core.is_editing_resize_handle_at(at);
-        if !keep_edit_for_handle {
+        let keep_edit_for_body = e.button == MouseButton::Left
+            && self.editing.is_some()
+            && self.core.is_editing_text_body_at(at);
+        let was_editing_table = self.core.editing_table().is_some();
+        if !keep_edit_for_handle && !keep_edit_for_body {
             self.finish_edit(window, cx);
-            self.focus.focus(window, cx);
+            if !was_editing_table {
+                self.focus.focus(window, cx);
+            }
         }
         self.shell_ui.right_move_grab = None;
         self.shell_ui.right_drag_pan = false;
@@ -2486,9 +2701,15 @@ impl Studio {
             self.dispatch_event(Event::PointerDown(Self::pan_pointer(pointer.at)), window, cx);
         } else {
             self.dispatch_event(Event::PointerDown(pointer), window, cx);
+            if keep_edit_for_body && self.editing.is_some() {
+                self.sync_editor_selection(cx);
+            }
             if e.button == MouseButton::Left {
                 item_drag::begin_canvas_press(self, window, cx);
             }
+        }
+        if was_editing_table && self.core.editing_table().is_none() && self.editing.is_none() {
+            self.focus.focus(window, cx);
         }
         if self.sync_cursor(window) {
             cx.notify();
@@ -2710,27 +2931,21 @@ impl Studio {
     fn frame_covered(&self) -> bool { ref_scene::frame_covered(&self.core) }
 
     /// `.item-highlight-ring`, `.highlight-chip` and `.comment-pin` around commented items.
-    /// `.video-badge` and `.gif-badge`: playback readouts in the corners of playing media.
+    /// `.video-badge`: playback readouts in the corners of videos.
     fn media_badges(&self) -> Vec<AnyElement> {
         if self.bare { return Vec::new(); }
         self.core.media_badges().into_iter().map(|b| {
             let [x, y, w, h] = b.rect.map(|v| v as f32);
-            let [height, pad, radius, inset] = if b.state.is_some() { theme::VIDEO_BADGE } else { theme::GIF_BADGE };
+            let [height, pad, radius, inset] = theme::VIDEO_BADGE;
             let chip = div().absolute().bottom(px(inset)).h(px(height)).px(px(pad)).rounded(px(radius))
                 .bg(col(theme::MEDIA_BADGE_BG)).border_1().border_color(col(theme::LINE))
                 .flex().items_center().gap(px(theme::SPACE_6)).whitespace_nowrap();
-            let chip = match b.state {
-                Some(state) => chip.left(px(inset)).text_size(px(theme::TEXT_XS)).text_color(col(theme::INK_STRONG))
-                    .child(div().size(px(theme::DOT_SIZE)).rounded_full().bg(col(if b.playing { theme::LIVE } else { theme::MUTED })).flex_shrink_0())
-                    .child(div().min_w(px(theme::MEDIA_STATE_W)).child(state))
-                    .child(div().font_family(theme::FONT_MONO).font_features(ui_view::tabular_nums())
-                        .min_w(px(theme::MEDIA_TIME_SPAN_W)).text_right()
-                        .text_color(col(theme::MUTED)).child(b.text)),
-                None => chip.right(px(inset)).min_w(px(theme::GIF_BADGE_MIN_W)).justify_center()
-                    .font_family(theme::FONT_MONO).font_features(ui_view::tabular_nums())
-                    .text_size(px(theme::GIF_BADGE_TEXT))
-                    .text_color(col(theme::MUTED)).child(b.text),
-            };
+            let chip = chip.left(px(inset)).text_size(px(theme::TEXT_XS)).text_color(col(theme::INK_STRONG))
+                .child(div().size(px(theme::DOT_SIZE)).rounded_full().bg(col(if b.playing { theme::LIVE } else { theme::MUTED })).flex_shrink_0())
+                .child(div().min_w(px(theme::MEDIA_STATE_W)).child(b.state))
+                .child(div().font_family(theme::FONT_MONO).font_features(ui_view::tabular_nums())
+                    .min_w(px(theme::MEDIA_TIME_SPAN_W)).text_right()
+                    .text_color(col(theme::MUTED)).child(b.text));
             div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).child(chip).into_any_element()
         }).collect()
     }
@@ -3177,7 +3392,8 @@ impl Studio {
     /// Read one straight-alpha RGBA pixel of a media blob at normalized UV computed by core.
     fn sample_asset_pixel(&self, asset: &str, uv: [f64; 2]) -> Option<[u8; 4]> {
         let board_id = self.core.board_id();
-        let path = ref_canvas::assets::find_blob(&self.library_root().join("boards"), board_id, board_id, asset)?;
+        let path = ref_canvas::assets::find_blob(&self.library_root().join("boards"), board_id, board_id, asset)
+            .or_else(|| ref_core::linked_images::import::source_path(&self.core, asset).map(std::path::Path::to_path_buf))?;
         ref_canvas::sample_pixel(&path, uv)
     }
 
@@ -3317,6 +3533,9 @@ impl Studio {
         let was_overlay = self.core.modes().overlay;
         let selected_before: Vec<String> = self.core.selection().to_vec();
         let editing_table_before = self.core.editing_table().map(str::to_owned);
+        let editing_before = self.editing.is_some();
+        let text_selection_before = self.core.text_selection();
+        let sync_selection_event = matches!(&event, Event::PointerDown(_) | Event::PointerMove(_) | Event::TextKey(_));
         let lan_open_before = self.core.panel(ref_core::ui::Panel::Lan).is_some();
         let was_import_finish_err = matches!(&event, Event::ImportFinish { result: Err(_), .. });
         let was_auth_terminal = matches!(
@@ -3336,7 +3555,13 @@ impl Studio {
             matches!(&event, Event::Drop(payload) if !payload.from_paste),
             platform::focus_on_drop(window),
         );
+        let edit_on_release = matches!(event, Event::PointerUp(_));
         let effects = self.core.dispatch(event, &state);
+        if self.player_focus.is_focused(window) && self.core.active_media().is_none() {
+            self.focus.focus(window, cx);
+        }
+        // Before any effect: the lead must not upload a board this tab just opened.
+        self.services.set_board(self.core.board_id());
         let core = &self.session.core;
         self.shell_ui.open_local_popovers.retain(|_, p| core.panel(*p).is_some());
         let dialog_after = self.core.active_dialog();
@@ -3469,8 +3694,44 @@ impl Studio {
                 }
                 Effect::Perform(_) => {}
                 Effect::PickPixel { asset, uv } => pending_pixel = self.sample_asset_pixel(&asset, uv),
+                Effect::PickScreenColor { request } => {
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    {
+                        #[cfg(target_os = "macos")]
+                        let rx = {
+                            let (tx, rx) = async_channel::bounded::<Result<Option<[u8; 4]>, ()>>(1);
+                            platform::pick_screen_color(move |rgba| { let _ = tx.try_send(Ok(rgba)); });
+                            rx
+                        };
+                        #[cfg(target_os = "linux")]
+                        let rx = platform::pick_screen_color();
+                        let stamp = self.session.stamp();
+                        let tab = self.tab;
+                        // A picker can finish after the canvas was rebound or the tab moved.
+                        cx.spawn(async move |this, cx| {
+                            let result = rx.recv().await.ok().and_then(Result::ok);
+                            cx.update(|cx| {
+                                let status = Self::update_at_owner(tab, &this, cx, |studio, window, cx| {
+                                    if studio.session.matches_stamp(stamp) {
+                                        studio.dispatch_event(screen_color_event(request, result), window, cx);
+                                    }
+                                });
+                                if matches!(status, OwnerUpdate::Retry) {
+                                    let _ = this.update(cx, |studio, cx| {
+                                        let effects = finish_screen_color_without_window(&mut studio.session, stamp, request, result);
+                                        studio.run_presentation_effects(effects);
+                                        cx.notify();
+                                    });
+                                }
+                            });
+                        }).detach();
+                    }
+                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    pending_events.push(Event::ScreenColorUnavailable { request });
+                }
                 Effect::Window { level, transparent, click_through, opacity } => {
                     if presented {
+                        let mut restore_parent_after_flags = false;
                         let mut hide_parent_after_flags = false;
                         let mut focus_child_after_flags = false;
                         if !transparent {
@@ -3481,13 +3742,9 @@ impl Studio {
                             }
                         } else if overlay_windows::has_session(self.tab) {
                             overlay_windows::update_session_flags(self.tab, level, click_through, opacity, cx);
-                            let policy = overlay_windows::overlay_focus_policy(
-                                click_through,
-                                platform::has_global_click_through_hotkey(),
-                            );
+                            let policy = overlay_windows::overlay_focus_policy(click_through);
                             if !policy.hide_parent && std::mem::take(&mut self.overlay_parent_hidden) {
-                                platform::restore_from_overlay(window, true);
-                                self.focus.focus(window, cx);
+                                restore_parent_after_flags = true;
                             } else if policy.hide_parent && !self.overlay_parent_hidden {
                                 hide_parent_after_flags = true;
                                 focus_child_after_flags = policy.focus_first_child;
@@ -3495,7 +3752,9 @@ impl Studio {
                         }
                         platform::set_window_flags(window, level, transparent, click_through, opacity);
                         platform::set_click_through_hotkey_for_window(window, click_through);
-                        if hide_parent_after_flags {
+                        if restore_parent_after_flags {
+                            platform::restore_from_overlay(window, false);
+                        } else if hide_parent_after_flags {
                             self.overlay_parent_hidden = platform::hide_for_overlay(window);
                             if focus_child_after_flags {
                                 overlay_windows::focus_first_child(self.tab, cx);
@@ -3653,6 +3912,10 @@ impl Studio {
                 Effect::SaveFile { name, bytes } => {
                     self.services.save_file(name, bytes, window, cx);
                 }
+                Effect::SaveFileAs { name, bytes } => {
+                    let board_id = self.core.board_id().map(str::to_owned);
+                    self.services.save_file_as(name, bytes, board_id, window, cx);
+                }
                 Effect::OpenUrl(url) => self.services.open_url(&url, cx),
                 Effect::RevealBoard(id) => reveal_board(&id, cx),
                 Effect::OpenIntent(intent) => {
@@ -3670,6 +3933,7 @@ impl Studio {
                 Effect::ImageOutputs { .. } => {}
                 Effect::ReadClipboard => pending_paste = true,
                 Effect::Net(out) => self.services.run_net(out),
+                Effect::Account(out) => self.services.run_account(out),
                 Effect::Auth(out) => {
                     if matches!(out, ref_core::auth::Out::Token { .. } | ref_core::auth::Out::SignIn) {
                         self.last_dispatch_auth_requested = true;
@@ -3689,6 +3953,11 @@ impl Studio {
                         pending_log = Some(text);
                     }
                 }
+                Effect::ImportLinkedImages(job) => self.services.import_linked_images(job),
+                Effect::CheckLinkedImages(job) => self.services.check_linked_images(job),
+                Effect::ScanLinkedFolder(job) => self.services.scan_linked_folder(job),
+                Effect::ReadLinkedOriginals(job) => self.services.read_linked_originals(job),
+                Effect::CancelLinkedJob(job_id) => self.services.cancel_linked_job(job_id),
                 Effect::SaveExternalPur => {
                     if let Some(job) = self.session.external_pur_save_job() {
                         self.services.save_external_pur(job, window, cx);
@@ -3784,8 +4053,32 @@ impl Studio {
             if pending_end_edit {
                 self.finish_edit(window, cx);
             }
+            let opened_edit = pending_edit.is_some();
             if let Some(id) = pending_edit {
-                self.begin_edit(id, window, cx);
+                self.begin_edit(id, edit_on_release, window, cx);
+            }
+            if let Some(edit) = self.editing.as_ref()
+                && (need_all || changed_ids.iter().any(|c| c == &edit.id))
+                && let Some(next_text) = self.core.edit_text(&edit.id)
+                && edit.state.read(cx).value().to_string() != next_text
+            {
+                let range = self.core.text_selection().unwrap_or(0..0);
+                let char_to_byte = |pos: usize| next_text.char_indices().nth(pos).map_or(next_text.len(), |(i, _)| i);
+                let start = char_to_byte(range.start);
+                let end = char_to_byte(range.end);
+                let state = edit.state.clone();
+                state.update(cx, |s, cx| {
+                    s.set_value(next_text, window, cx);
+                    s.set_selected_range(start..end, cx);
+                });
+            }
+            if editing_before
+                && !opened_edit
+                && self.editing.is_some()
+                && sync_selection_event
+                && self.core.text_selection() != text_selection_before
+            {
+                self.sync_editor_selection(cx);
             }
             if let Some(target) = pending_focus {
                 match target {
@@ -3891,10 +4184,7 @@ impl Studio {
                     let board_id = self.core.board_id().map(str::to_owned);
                     let modes = self.core.modes();
                     let click_through = modes.effective_click_through();
-                    let policy = overlay_windows::overlay_focus_policy(
-                        click_through,
-                        platform::has_global_click_through_hotkey(),
-                    );
+                    let policy = overlay_windows::overlay_focus_policy(click_through);
                     overlay_windows::open_session(
                         self.tab,
                         specs,
@@ -4101,7 +4391,8 @@ impl Drop for Studio {
 static NAV_GAP: Mutex<Option<Instant>> = Mutex::new(None);
 static RENDER_GAP: Mutex<Option<Instant>> = Mutex::new(None);
 
-const MODAL_PANELS: [ref_core::ui::Panel; 17] = [
+const MODAL_PANELS: [ref_core::ui::Panel; 19] = [
+    ref_core::ui::Panel::Overlay,
     ref_core::ui::Panel::Settings,
     ref_core::ui::Panel::Shortcuts,
     ref_core::ui::Panel::About,
@@ -4118,6 +4409,7 @@ const MODAL_PANELS: [ref_core::ui::Panel; 17] = [
     ref_core::ui::Panel::HelpOverlay,
     ref_core::ui::Panel::LogViewer,
     ref_core::ui::Panel::UnsavedPrompt,
+    ref_core::ui::Panel::Devices,
     ref_core::ui::Panel::Library,
 ];
 
@@ -4338,6 +4630,8 @@ impl Render for Studio {
         ) {
             self.services.report_update_health();
         }
+        #[cfg(target_os = "macos")]
+        if let (Some(renderer), Some(id)) = (self.renderer(), platform::window_display(window)) { renderer.display(id); }
         let (size, dpr) = ([bounds.width as f32, bounds.height as f32], bounds.dpr as f32);
         let strip_now = self.session.strip_visible();
         let fullscreen = window.is_fullscreen();
@@ -4391,10 +4685,18 @@ impl Render for Studio {
         let editor = if board_visible {
             self.editing.as_ref().and_then(|edit| {
                 let item = self.core.board()?.get(&edit.id)?;
-                let place = board::edit_box(&ref_core::text::on_screen(item, cam.zoom), cam);
+                let shown = if self.core.field_for(&edit.id) == ref_core::text::InlineField::Text {
+                    ref_core::text::on_screen(item, cam.zoom).into_owned()
+                } else {
+                    self.core.edited_text_item()?
+                };
+                let place = board::edit_box(&shown, cam);
                 // The kit's text area keeps 10 by 8 pixels of inner padding; the box grows by that so the text lands on the canvas text.
                 Some(div().absolute().left(px(place.at[0] as f32 - 10.)).top(px(place.at[1] as f32 - 8.)).w(px(place.size[0] as f32 + 20.)).h(px(place.size[1] as f32 + 16.))
-                    .opacity(0.).occlude().font_family("Open Sans").font_weight(FontWeight(place.weight as f32)).text_color(rgba(place.ink))
+                    .opacity(0.).occlude().cursor_text().font_family("Open Sans").font_weight(FontWeight(place.weight as f32)).text_color(rgba(place.ink))
+                    .capture_any_mouse_down(cx.listener(Self::editor_mouse_down))
+                    .on_mouse_move(cx.listener(Self::mouse_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
                     .child(Textarea::new(&edit.state).appearance(false).size_full().p_0().text_size(px(place.font)).line_height(px(place.line))))
             })
         } else {
@@ -4440,6 +4742,14 @@ impl Render for Studio {
             })
         } else {
             None
+        };
+        let home_menu = if library_page.is_some()
+            && self.core.menu_open()
+            && let Some(menu) = self.core.panel(ref_core::ui::Panel::MainMenu)
+        {
+            self.render_main_menu(&menu, window, cx)
+        } else {
+            Vec::new()
         };
         let home_drop_overlay = if !self.gallery && !self.bare && !has_board && !waiting
             && let Some(empty) = self.core.panel(ref_core::ui::Panel::Empty)
@@ -4491,6 +4801,9 @@ impl Render for Studio {
             None
         } else {
             modal_candidates.iter().find_map(|&panel| {
+                if panel == ref_core::ui::Panel::Overlay && self.core.active_dialog() != Some(panel) {
+                    return None;
+                }
                 let node = self.core.panel(panel)?;
                 Some(ui_view::render_modal(self, &node, panel, window, cx))
             })
@@ -4852,6 +5165,13 @@ impl Render for Studio {
         root
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 let ch = chord(&e.keystroke);
+                if this.core.active_dialog() == Some(ref_core::ui::Panel::Overlay)
+                    && matches!(ch.key.as_str(), "enter" | "escape")
+                {
+                    this.dispatch_event(Event::Key(ch), window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if ref_core::keys::is_cancel_chord(&ch) && this.shell_ui.dragging_bar.take().is_some() {
                     cx.stop_propagation();
                     return;
@@ -4957,6 +5277,7 @@ impl Render for Studio {
             .children(selection_bar)
             .children(library_page)
             .children(home_drop_overlay)
+            .children(home_menu)
             .children(gallery_page)
             .children(toast_alerts)
             .children(modal)
@@ -5204,6 +5525,10 @@ fn main() {
             let center_events = center.clone();
             os_notify::init(cx, move |event, cx| {
                 if let Some(action) = os_notify::handle_event(event, &center_events) {
+                    if let os_notify::ClickAction::ShowRequest(board) = &action {
+                        access_alerts::show(board, cx);
+                        return;
+                    }
                     let window = open_routing::activate_running_instance(cx);
                     if let (Some(window), os_notify::ClickAction::ActivateAndShowUpdate(event)) =
                         (window, action)
@@ -5212,6 +5537,17 @@ fn main() {
                     }
                 }
             });
+            // Join requests reach background tabs and boards too, so they are read on a timer.
+            let now_ms = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+            let mut requests = access_alerts::Tracker::load(
+                cx.global::<DesktopWorkspace>().config_root.join("access-alerts.json"), now_ms());
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    cx.update(|cx| access_alerts::sync(&mut requests, now_ms(), cx));
+                }
+            })
+            .detach();
             let (eval_tx, eval_rx) = async_channel::bounded::<()>(1);
             center.set_evaluator(eval_tx);
             cx.spawn(async move |cx| {
@@ -5258,6 +5594,29 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[std::prelude::v1::test]
+    fn screen_color_reply_releases_cancelled_pick_after_canvas_rebind() {
+        let root = tempfile::tempdir().unwrap();
+        let mut core = ref_core::Core::new(Box::new(store::FileStore::with_root(root.path().into())), 1);
+        core.dispatch(Event::Open(ref_core::doc::Board::from_items("Board", vec![], 1).unwrap()), &Default::default());
+        let mut session = BoardSession::init(core, 1);
+        let state = session.core.ui_state(false, false);
+        let effects = session.core.dispatch(Event::Run(Action::Tool(ref_core::tool::Tool::Eyedropper)), &state);
+        let request = effects.iter().find_map(|effect| match effect {
+            Effect::PickScreenColor { request } => Some(*request),
+            _ => None,
+        }).unwrap();
+        let stamp = session.stamp();
+        session.unmount(&state);
+        session.binding_gen = session.binding_gen.wrapping_add(1);
+        let stale = services::delivery::SessionStamp::new(stamp.session_id + 1, stamp.generation);
+        assert!(finish_screen_color_without_window(&mut session, stale, request, Some(None)).is_empty());
+        assert!(session.core.dispatch(Event::Run(Action::Tool(ref_core::tool::Tool::Eyedropper)), &state).is_empty());
+        assert!(finish_screen_color_without_window(&mut session, stamp, request, Some(None)).is_empty());
+        let effects = session.core.dispatch(Event::Run(Action::Tool(ref_core::tool::Tool::Eyedropper)), &state);
+        assert!(effects.iter().any(|effect| matches!(effect, Effect::PickScreenColor { .. })));
+    }
 
     #[std::prelude::v1::test]
     fn edge_chrome_is_hidden_until_hovered_pinned_or_held_and_never_in_focus_modes() {
@@ -5587,8 +5946,8 @@ mod tests {
     #[std::prelude::v1::test]
     fn file_url_to_path_decodes_percent_encoded_file_urls() {
         assert_eq!(
-            file_url_to_path("file:///Users/me/My%20Board.mir"),
-            Some(std::path::PathBuf::from("/Users/me/My Board.mir"))
+            file_url_to_path("file:///Users/ana/My%20Board.mir"),
+            Some(std::path::PathBuf::from("/Users/ana/My Board.mir"))
         );
         assert_eq!(
             file_url_to_path("file://localhost/tmp/test.pur"),

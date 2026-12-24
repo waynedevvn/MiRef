@@ -37,6 +37,43 @@ pub(crate) fn cap_tag(name: &str) -> [u8; 16] {
     t
 }
 
+/// Which WebRTC stack a node offers. Roles choose a transport and never grant access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RtcRole {
+    Web,
+    Native,
+}
+
+pub(crate) fn cap_rtc_web() -> [u8; 16] {
+    cap_tag("rtc-web-1")
+}
+
+pub(crate) fn cap_rtc_native() -> [u8; 16] {
+    cap_tag("rtc-native-1")
+}
+
+/// The one RTC tag to add to our `Hello`: only when WebRTC is enabled and supported on this build.
+pub(crate) fn rtc_hello_tag(enabled: bool, supported: bool, role: RtcRole) -> Option<[u8; 16]> {
+    (enabled && supported).then(|| match role {
+        RtcRole::Web => cap_rtc_web(),
+        RtcRole::Native => cap_rtc_native(),
+    })
+}
+
+/// The peer's RTC role from its `Hello` tags. Exactly one role is valid: none or both mean no RTC.
+pub(crate) fn rtc_peer_role(tags: &[[u8; 16]]) -> Option<RtcRole> {
+    match (tags.contains(&cap_rtc_web()), tags.contains(&cap_rtc_native())) {
+        (true, false) => Some(RtcRole::Web),
+        (false, true) => Some(RtcRole::Native),
+        _ => None,
+    }
+}
+
+/// A pair can upgrade when at least one side is a web build (desktop pairs are v2).
+pub(crate) fn rtc_pair_ok(local: RtcRole, remote: RtcRole) -> bool {
+    local == RtcRole::Web || remote == RtcRole::Web
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Policy {
     pub enabled: bool,
@@ -268,6 +305,25 @@ mod tests {
 
     fn peer(id: Id, since: Instant) -> Confirmed {
         Confirmed { id, mesh: true, relay_only: false, since, has_version: true, ticket: false }
+    }
+
+    #[test]
+    fn rtc_tags_gate_on_flag_and_need_exactly_one_role_with_a_web_side() {
+        let (web, native) = (cap_rtc_web(), cap_rtc_native());
+        assert_ne!(web, native);
+        assert_ne!(web, cap_tag("relay-only-1"));
+        assert_eq!(rtc_hello_tag(true, true, RtcRole::Web), Some(web));
+        assert_eq!(rtc_hello_tag(true, true, RtcRole::Native), Some(native));
+        assert_eq!(rtc_hello_tag(false, true, RtcRole::Web), None, "flag off sends no tag");
+        assert_eq!(rtc_hello_tag(true, false, RtcRole::Native), None, "unsupported build sends no tag");
+        assert_eq!(rtc_peer_role(&[cap_tag("mesh-1"), web]), Some(RtcRole::Web));
+        assert_eq!(rtc_peer_role(&[native]), Some(RtcRole::Native));
+        assert_eq!(rtc_peer_role(&[web, native]), None, "two roles are invalid");
+        assert_eq!(rtc_peer_role(&[cap_tag("mesh-1")]), None);
+        assert!(rtc_pair_ok(RtcRole::Web, RtcRole::Web));
+        assert!(rtc_pair_ok(RtcRole::Web, RtcRole::Native));
+        assert!(rtc_pair_ok(RtcRole::Native, RtcRole::Web));
+        assert!(!rtc_pair_ok(RtcRole::Native, RtcRole::Native));
     }
 
     #[test]

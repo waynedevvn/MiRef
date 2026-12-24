@@ -3,6 +3,7 @@
 //! Pure synchronous library with no I/O, no async, and no dependency on `ref-core`.
 //! Builds identically on native targets and `wasm32-unknown-unknown`.
 
+pub mod account;
 pub mod blob;
 pub mod entry;
 pub mod keys;
@@ -39,6 +40,21 @@ pub fn cap_keep() -> [u8; 16] {
 /// Capability advertised by keepers that accept and store comments documents.
 pub fn cap_keep_comments() -> [u8; 16] {
     let h = blake3::hash(b"miref-cap:keep-comments-1");
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&h.as_bytes()[..16]);
+    out
+}
+
+/// Most bytes of an add-device request (`ToKeeper::DeviceAsk`).
+pub const MAX_DEVICE_REQ_BYTES: usize = 8 * 1024;
+/// Most bytes of an answer to one (`ToKeeper::DeviceAnswer`).
+pub const MAX_DEVICE_ANS_BYTES: usize = 4 * 1024;
+/// How long an add-device request stays open at the keeper.
+pub const DEVICE_ASK_TTL_MS: u64 = 10 * 60 * 1000;
+
+/// Capability of keepers and clients that know the account key register and the add-device relay.
+pub fn cap_device_add() -> [u8; 16] {
+    let h = blake3::hash(b"miref-cap:device-add-1");
     let mut out = [0u8; 16];
     out.copy_from_slice(&h.as_bytes()[..16]);
     out

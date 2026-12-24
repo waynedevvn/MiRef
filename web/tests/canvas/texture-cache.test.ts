@@ -5,7 +5,7 @@ import type { Renderer } from 'pixi.js';
 import { clearDebugEvents, isCanvasDebug, recentDebugEvents, resetCanvasDebugCache } from '../../src/canvas/debug';
 import type { TextRun } from '../../src/canvas/protocol';
 import { TextCache } from '../../src/canvas/text';
-import { TextureCache, budgetsFor, pow2Ceil, sideForBytes, type VisibleImage } from '../../src/canvas/textures';
+import { TextureCache, budgetsFor, bytesForSide, pow2Ceil, sideForBytes, type VisibleImage } from '../../src/canvas/textures';
 
 const MiB = 1024 * 1024;
 const req = (over: Partial<VisibleImage> = {}): VisibleImage => ({
@@ -64,12 +64,205 @@ describe('TextureCache levels', () => {
 });
 
 describe('level helpers', () => {
-  it('pow2Ceil and sideForBytes', () => {
+  it('pow2Ceil, sideForBytes, and bytesForSide', () => {
     expect(pow2Ceil(800)).toBe(1024);
     expect(pow2Ceil(1024)).toBe(1024);
     expect(sideForBytes(4 * MiB, 1, false)).toBe(1024);
     expect(sideForBytes(4 * MiB, 1, true)).toBe(512);
     expect(sideForBytes(4 * MiB, 4, false)).toBe(2048);
+    expect(bytesForSide(1024, 1, false)).toBe(4 * MiB);
+    expect(bytesForSide(2048, 4, false)).toBe(4 * MiB);
+  });
+
+  it('budgetsFor scales desktop from deviceMemory (256 MiB..1 GiB, 512 MiB fallback) and keeps phones in 96..192 MiB', () => {
+    expect(budgetsFor(false, 16384, undefined).textureBytes).toBe(512 * MiB);
+    expect(budgetsFor(false, 16384, 0.5).textureBytes).toBe(256 * MiB);
+    expect(budgetsFor(false, 16384, 2).textureBytes).toBe(512 * MiB);
+    expect(budgetsFor(false, 16384, 4).textureBytes).toBe(1024 * MiB);
+    expect(budgetsFor(false, 16384, 8).textureBytes).toBe(1024 * MiB);
+    expect(budgetsFor(true, 16384, undefined).textureBytes).toBe(96 * MiB);
+    expect(budgetsFor(true, 16384, 2).textureBytes).toBe(96 * MiB);
+    expect(budgetsFor(true, 16384, 4).textureBytes).toBe(128 * MiB);
+    expect(budgetsFor(true, 16384, 8).textureBytes).toBe(192 * MiB);
+  });
+});
+
+describe('TextureCache eviction and stability', () => {
+  const texBytes = (side: number) => Math.ceil(side * side * 4 * (4 / 3));
+  const uploadAll = async (c: TextureCache, list: VisibleImage[], near: string[] = []) => {
+    c.beginFrame(list, false, near);
+    for (const r of list) c.get(r);
+    c.endFrame(false);
+    await flush();
+    c.beginFrame(list, false, near);
+    for (const r of list) c.get(r);
+    c.endFrame(false);
+  };
+
+  it('evicts off-screen before near-visible and keeps visible textures up to 1.5x budget', async () => {
+    const side = 256;
+    const one = texBytes(side); // ~349 KiB
+    const budget = Math.ceil(one * 2.1); // fits 2 at budget, 3 at 1.5x hard limit
+    const c = cache(async (r) => ({ bitmap: { width: r.side, height: r.side, close() {} }, native: [r.side, r.side] }), { bytes: budget });
+    const mk = (asset: string) => req({ asset, width: side, height: side, nativeW: side, nativeH: side, scale: 1, area: side * side });
+    const near = mk('near');
+    const off = mk('off');
+    const v1 = mk('v1');
+    const v2 = mk('v2');
+    const v3 = mk('v3');
+    const nearPfx = TextureCache.prefix('near', false, false);
+
+    // Upload near first (older touched), then off (newer touched).
+    await uploadAll(c, [near]);
+    await uploadAll(c, [off], [nearPfx]);
+    // Adding v1 forces eviction: off must be evicted before near even though near is older.
+    await uploadAll(c, [v1], [nearPfx]);
+    expect(c.inspect().map((e) => e.fullKey.split(':')[0]).sort()).toEqual(['near', 'v1']);
+
+    // Adding v2 evicts near (no off-screen left), keeping v1.
+    await uploadAll(c, [v1, v2]);
+    expect(c.inspect().map((e) => e.fullKey.split(':')[0]).sort()).toEqual(['v1', 'v2']);
+
+    // Adding v3 goes over budget (3*one > 2.1*one) but under 1.5x hard limit (3*one <= 3.15*one): no visible eviction.
+    await uploadAll(c, [v1, v2, v3]);
+    expect(c.inspect().map((e) => e.fullKey.split(':')[0]).sort()).toEqual(['v1', 'v2', 'v3']);
+
+    // Adding v4 crosses 1.5x hard limit: oldest visible (v1) is evicted as a last resort.
+    const v4 = mk('v4');
+    await uploadAll(c, [v1, v2, v3, v4]);
+    const left = c.inspect().map((e) => e.fullKey.split(':')[0]).sort();
+    expect(left).not.toContain('v1');
+    expect(left).toContain('v4');
+    expect(left.length).toBeLessThanOrEqual(3);
+  });
+
+  it('downgrades oversized visible images to a smaller cached level before evicting healthy ones', async () => {
+    const bigBytes = texBytes(512);
+    const smallBytes = texBytes(256);
+    const budget = Math.ceil((smallBytes * 3) / 1.5); // hard limit fits ~3x smallBytes
+    const c = cache(async (r) => ({ bitmap: { width: r.side, height: r.side, close() {} }, native: [r.side, r.side] }), { bytes: budget });
+    const big = req({ asset: 'big', width: 512, height: 512, nativeW: 512, nativeH: 512, scale: 1, area: 1000 });
+    const ok = req({ asset: 'ok', width: 256, height: 256, nativeW: 256, nativeH: 256, scale: 1, area: 1000 });
+    c.beginFrame([big, ok], false);
+    c.get(big);
+    c.get(ok);
+    // Inject both a higher and smaller cached level for `big` (oversized vs fair share) and an older `ok` entry.
+    const internal = c as unknown as {
+      entries: Map<string, { texture: { destroy(): void; destroyed: boolean }; bytes: number; touched: number; side: number; prefix: string; path: string; fromMip: boolean }>;
+      byPrefix: Map<string, Map<string, unknown>>;
+      levels: Map<string, number>;
+      deferred: Set<string>;
+      gpuBytes: number;
+      evictToFit(needed: number, keep: string): boolean;
+    };
+    const mkEntry = (prefix: string, side: number, bytes: number, touched: number) => ({
+      texture: { destroy() { this.destroyed = true; }, destroyed: false },
+      bytes, touched, side, prefix, path: 'direct', fromMip: false,
+    });
+    const bigPfx = TextureCache.prefix('big', false, false);
+    const okPfx = TextureCache.prefix('ok', false, false);
+    const bigHigh = mkEntry(bigPfx, 512, bigBytes, 200);
+    const bigLow = mkEntry(bigPfx, 256, smallBytes, 150);
+    const okEntry = mkEntry(okPfx, 256, smallBytes, 10);
+    internal.entries.set(`${bigPfx}:512`, bigHigh);
+    internal.entries.set(`${bigPfx}:256`, bigLow);
+    internal.entries.set(`${okPfx}:256`, okEntry);
+    internal.byPrefix.set(bigPfx, new Map([[`${bigPfx}:512`, bigHigh], [`${bigPfx}:256`, bigLow]]));
+    internal.byPrefix.set(okPfx, new Map([[`${okPfx}:256`, okEntry]]));
+    internal.levels.set(bigPfx, 512);
+    internal.gpuBytes = bigBytes + smallBytes + smallBytes;
+
+    // Requesting space for another image must drop big:512 (keeping big:256 and older ok:256) and defer big:512.
+    expect(internal.evictToFit(smallBytes, TextureCache.prefix('new', false, false))).toBe(true);
+    expect(bigHigh.texture.destroyed).toBe(true);
+    expect(bigLow.texture.destroyed).toBe(false);
+    expect(okEntry.texture.destroyed).toBe(false);
+    expect(internal.levels.get(bigPfx)).toBe(256);
+    expect(internal.deferred.has(`${bigPfx}:512`)).toBe(true);
+  });
+
+  it('evicts oversized single-level visible images before older healthy ones and resets their hysteresis level', () => {
+    const bigBytes = texBytes(512);
+    const smallBytes = texBytes(256);
+    const budget = Math.ceil((smallBytes * 3) / 1.5);
+    const c = cache(async (r) => ({ bitmap: { width: r.side, height: r.side, close() {} }, native: [r.side, r.side] }), { bytes: budget });
+    const big = req({ asset: 'big', width: 512, height: 512, nativeW: 512, nativeH: 512, scale: 1, area: 1000 });
+    const ok = req({ asset: 'ok', width: 256, height: 256, nativeW: 256, nativeH: 256, scale: 1, area: 1000 });
+    c.beginFrame([big, ok], false);
+    const internal = c as unknown as {
+      entries: Map<string, { texture: { destroy(): void; destroyed: boolean }; bytes: number; touched: number; side: number; prefix: string; path: string; fromMip: boolean }>;
+      byPrefix: Map<string, Map<string, unknown>>;
+      levels: Map<string, number>;
+      gpuBytes: number;
+      evictToFit(needed: number, keep: string): boolean;
+    };
+    const mkEntry = (prefix: string, side: number, bytes: number, touched: number) => ({
+      texture: { destroy() { this.destroyed = true; }, destroyed: false },
+      bytes, touched, side, prefix, path: 'direct', fromMip: false,
+    });
+    const bigPfx = TextureCache.prefix('big', false, false);
+    const okPfx = TextureCache.prefix('ok', false, false);
+    const bigHigh = mkEntry(bigPfx, 512, bigBytes, 200);
+    const okEntry = mkEntry(okPfx, 256, smallBytes, 10);
+    internal.entries.set(`${bigPfx}:512`, bigHigh);
+    internal.entries.set(`${okPfx}:256`, okEntry);
+    internal.byPrefix.set(bigPfx, new Map([[`${bigPfx}:512`, bigHigh]]));
+    internal.byPrefix.set(okPfx, new Map([[`${okPfx}:256`, okEntry]]));
+    internal.levels.set(bigPfx, 512);
+    internal.gpuBytes = bigBytes + smallBytes;
+
+    expect(internal.evictToFit(smallBytes, TextureCache.prefix('new', false, false))).toBe(true);
+    expect(bigHigh.texture.destroyed).toBe(true);
+    expect(okEntry.texture.destroyed).toBe(false);
+    expect(internal.levels.has(bigPfx)).toBe(false);
+  });
+
+  it('keeps the fair-share level with hysteresis until share drops below 0.5x', async () => {
+    const budget = Math.ceil((bytesForSide(1024, 1, true) * 1.1) / (0.9 * 2.5));
+    const c = cache(async (r) => ({ bitmap: { width: r.side, height: r.side, close() {} }, native: [r.side, r.side] }), { bytes: budget });
+    const a = req({ asset: 'a', width: 1024, height: 1024, nativeW: 1024, nativeH: 1024, scale: 1, area: 1000 });
+    // Single image: capBytes = 1.1 * bytes(1024) -> level 1024.
+    frame(c, a);
+    expect(level(c)).toBe(1024);
+
+    // Competitor cuts A's share to ~0.77x of bytes(1024) (below 1.0x, above 0.5x): keeps 1024.
+    const b1 = req({ asset: 'b', width: 1024, height: 1024, nativeW: 1024, nativeH: 1024, scale: 1, area: 430 });
+    c.beginFrame([a, b1], false);
+    expect(level(c)).toBe(1024);
+
+    // Bigger competitor cuts A's share to ~0.37x of bytes(1024) (< 0.5x): drops to 512.
+    const b2 = req({ asset: 'b', width: 1024, height: 1024, nativeW: 1024, nativeH: 1024, scale: 1, area: 2000 });
+    c.beginFrame([a, b2], false);
+    expect(level(c)).toBe(512);
+  });
+
+  it('keeps the previous texture when a higher-level GPU upload throws', async () => {
+    let calls = 0;
+    const renderer = {
+      name: 'webgl',
+      texture: { initSource() { if (++calls === 2) throw new Error('gl oom'); } },
+    } as unknown as Renderer;
+    const c = new TextureCache(renderer, { blob: async () => new Blob([new Uint8Array([1, 2, 3])]) }, () => {}, budgetsFor(false), 1,
+      undefined, {
+        decode: async (r) => ({ bitmap: { width: r.side, height: r.side, close() {} } as ImageBitmap, path: 'direct' }),
+        destroy() {},
+      });
+    const small = req({ width: 256, height: 256, nativeW: 1024, nativeH: 1024, scale: 1, area: 256 * 256 });
+    frame(c, small);
+    await flush();
+    frame(c, small);
+    const oldTex = c.get(small);
+    expect(oldTex).toBeDefined();
+
+    // Zoom in so a larger level is decoded and its initSource fails.
+    const big = req({ width: 1024, height: 1024, nativeW: 1024, nativeH: 1024, scale: 1, area: 1024 * 1024 });
+    frame(c, big);
+    await flush();
+    frame(c, big);
+    const after = c.get(big);
+    expect(after).toBe(oldTex);
+    expect(after?.destroyed).toBe(false);
+    expect(c.stats().uploadFailed).toBe(1);
   });
 });
 

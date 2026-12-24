@@ -20,6 +20,7 @@ fn timer_label(ms: u64) -> String {
 
 /// Build the slideshow controls; the shell anchors the named exit, navigation and HUD nodes.
 pub fn build(core: &Core) -> Option<Node> {
+    cut!();
     let slide = core.modes.slideshow.as_ref()?;
     // The slide shows its file name (`14-slideshow.html` `.slide-name`), falling back to the item name.
     let name = slide.ids.get(slide.index).and_then(|id| core.board.as_ref()?.get(id))
@@ -114,6 +115,7 @@ pub fn build(core: &Core) -> Option<Node> {
 
 /// Apply slideshow navigation, clickable dots, or timed playback configuration.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    cut!();
     if core.modes.slideshow.is_none() { return Vec::new(); }
     if let ("slideshow:interval", Value::Number(ms)) = (id, &value) {
         if !ms.is_finite() { return Vec::new(); }

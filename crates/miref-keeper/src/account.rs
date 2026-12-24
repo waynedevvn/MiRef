@@ -437,6 +437,11 @@ impl AccountVerifier {
 
         Ok(account_id(&self.account_key, &claims.sub))
     }
+
+    /// The account of a Google id, for a device known from an earlier token. `None` for an empty or oversized one.
+    pub fn account_of(&self, sub: &str) -> Option<[u8; 16]> {
+        (!sub.is_empty() && sub.len() <= 255).then(|| account_id(&self.account_key, sub))
+    }
 }
 
 /// Fetch Google's JWKS JSON over HTTPS using the `reqwest` + `rustls` already in the tree.

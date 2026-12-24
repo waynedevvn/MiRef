@@ -43,6 +43,8 @@
   --accent-border: rgba(124, 156, 255, 0.34);
   --accent-ink: #19283e;
   --accent-focus-ring: rgba(124, 156, 255, 0.22);
+  --accent-white-bg: #3b5bdb;
+  --accent-white-hover-bg: #2f4bc0;
 
   /* Legacy gold aliases */
   --gold: var(--accent);
@@ -105,7 +107,7 @@
   --chrome-fade-ms: 150ms;
 
   /* Line popover: a 72px stroke column plus the name, value and check gutters. */
-  --line-popover-w: 260px;
+  --line-popover-w: 220px;
 }
 
 [data-theme="light"] {

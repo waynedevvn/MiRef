@@ -13,6 +13,12 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+# Workspace crates: line tables only (file:line in panics and backtraces), not full DWARF. Full debuginfo made
+# debug/build/ref-core alone 5.9 GB and slows every link (rust-diet, Wayne 06/12). For lldb variables run with
+# CARGO_PROFILE_DEV_DEBUG=full.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 2
 debug = false

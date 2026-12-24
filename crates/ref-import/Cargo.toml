@@ -7,10 +7,13 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# See ref-core: no exports of its own, only the picture formats a browser hands over.
+embed = ["ref-pur/embed"]
+
 [dependencies]
 anyhow = "1"
 ref-editor = { path = "../ref-editor" }
-ref-model = { path = "../ref-model" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 md5 = "0.7"
@@ -26,6 +29,9 @@ uuid = { version = "1", features = ["js"] }
 getrandom = { version = "0.2", features = ["js"] }
 
 [dev-dependencies]
+# Only examples/fixtures.rs uses it: as a normal dependency it put ref-model (and loro) in miref-host's build graph,
+# so every ref-model edit rebuilt ref-import -> ref-core -> miref-host (2.8 s vs 0.2 s, bench 06/12).
+ref-model = { path = "../ref-model" }
 ref-store = { path = "../ref-store" }
 tempfile = "3"
 

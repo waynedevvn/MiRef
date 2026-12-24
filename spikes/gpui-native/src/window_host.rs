@@ -11,7 +11,7 @@ use gpui_kit::{
     WindowBackgroundAppearance, WindowBounds, WindowOptions, div, point, prelude::*, px, size,
     transparent_black,
 };
-use ref_core::{Event, action::Action, i18n::tr, theme};
+use ref_core::{Event, action::Action, i18n::tr, physical_ram_bytes, theme};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -79,7 +79,8 @@ impl DesktopWorkspace {
         let initial_root = custom.unwrap_or_else(|| config_root.clone());
         let library_root = Arc::new(RwLock::new(initial_root.clone()));
         // Page-import scratch folders left by a crash or a tab closed mid-import (no tab is open yet).
-        ref_core::library::sweep_page_import_staging(&store::FileStore::with_roots(config_root.clone(), library_root.clone()));
+        let files = store::FileStore::with_roots(config_root.clone(), library_root.clone());
+        ref_core::library::sweep_page_import_staging(&files);
         let library_coord = Arc::new(Mutex::new(
             crate::workspace::library::LibraryCoordinator::new(initial_root),
         ));
@@ -149,14 +150,7 @@ impl DesktopWorkspace {
             }
         })
         .detach();
-        cx.on_window_closed(|cx, _| {
-            let ws = cx.global::<Self>();
-            // Restore can discard its last candidate before opening the Home fallback.
-            if ws.startup_complete && ws.tabs.is_empty() && cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+        Self::observe_last_window_close(cx);
         cx.on_app_quit(|cx| {
             crate::overlay_windows::close_all(cx);
             crate::open_routing::persist_clean_quit_manifest(cx);
@@ -168,6 +162,17 @@ impl DesktopWorkspace {
             platform::set_click_through_hotkey(false);
             platform::set_rotate_cursor(None);
             async {}
+        })
+        .detach();
+    }
+
+    fn observe_last_window_close(cx: &mut App) {
+        cx.on_window_closed(|cx, _| {
+            let ws = cx.global::<Self>();
+            // Restore can discard its last candidate before opening the Home fallback.
+            if ws.startup_complete && ws.tabs.is_empty() && cx.windows().is_empty() {
+                cx.quit();
+            }
         })
         .detach();
     }
@@ -209,7 +214,7 @@ impl DesktopWorkspace {
         })
     }
 
-    fn views(&self) -> Vec<View> {
+    pub(crate) fn views(&self) -> Vec<View> {
         self.tabs
             .tabs()
             .filter_map(|tab| self.view(tab.id()))
@@ -302,6 +307,13 @@ impl DesktopWorkspace {
         let Some(registry) = self.tabs.window(window) else {
             return Vec::new();
         };
+        // A lone Home slot is the window's landing page. It holds the Studio that
+        // opens the first board and has no entry in the tab strip.
+        if let [slot] = registry.tabs()
+            && slot.slot().is_home()
+        {
+            return Vec::new();
+        }
         let active = registry.active();
         registry
             .tabs()
@@ -347,7 +359,15 @@ impl DesktopWorkspace {
                     }
                     _ => None,
                 };
+                let requests = match slot {
+                    TabSlot::Live { handle, .. } => {
+                        let core = &handle.read(cx).core;
+                        core.board_id().map_or(0, |board| ref_core::panels::toasts::request_count(core, board))
+                    }
+                    _ => 0,
+                };
                 tab_strip::TabView {
+                    requests,
                     id: tab.id(),
                     title: tab_title(title),
                     kind,
@@ -494,19 +514,6 @@ impl WindowHost {
                 cx.global_mut::<DesktopWorkspace>().tabs.focus(host.id);
                 if let Some((_, view)) = &host.mounted {
                     view.update(cx, |studio, cx| {
-                        // PureRef `disableClickThroughOnActivate` (#132): only turn off click-through
-                        // on window activation when the user enabled that setting.
-                        let disable_on_activate = studio
-                            .core
-                            .settings()
-                            .get("disableClickThroughOnActivate")
-                            == Some(&ref_core::settings::Value::Bool(true));
-                        if should_disable_click_through_on_activate(
-                            studio.core.modes().effective_click_through(),
-                            disable_on_activate,
-                        ) {
-                            studio.dispatch_event(click_through_off(), window, cx);
-                        }
                         studio.core.reload_chrome_settings();
                         studio.refresh_native_menus(window, cx);
                     });
@@ -836,16 +843,40 @@ impl Render for WindowHost {
             }
         }
         let mut actions: Option<AnyElement> = None;
+        let mut lead: Option<AnyElement> = None;
+        if strip_visible && let Some(view) = &view {
+            let lead_x = insets.0;
+            let shown = view.update(cx, |studio, scx| {
+                studio.shell_ui.strip_lead_x.set(lead_x);
+                studio.strip_lead(window, scx)
+            });
+            if let Some((el, w)) = shown {
+                // The app-menu button leads the strip; the tabs start after it.
+                lead = Some(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(lead_x))
+                        .h(px(tab_strip::STRIP_H))
+                        .flex()
+                        .items_center()
+                        .child(el)
+                        .into_any_element(),
+                );
+                insets.0 += w;
+            }
+        }
         if strip_visible && let Some(view) = &view {
             let shown = view.update(cx, |studio, scx| studio.strip_actions(window, scx));
             if let Some((el, w)) = shown {
-                // Tabs yield the room the actions take; the actions sit at the strip's trailing edge.
+                // Tabs yield the room the actions take; the actions sit at the strip's trailing edge,
+                // centred in the strip height so they keep space above and below.
                 actions = Some(
                     div()
                         .absolute()
-                        .top(px(tab_strip::TAB_TOP))
+                        .top_0()
                         .right(px(insets.1))
-                        .h(px(tab_strip::TAB_H))
+                        .h(px(tab_strip::STRIP_H))
                         .flex()
                         .items_center()
                         .child(el)
@@ -875,6 +906,7 @@ impl Render for WindowHost {
                 window,
                 cx,
             );
+            layer.extend(lead);
             layer.extend(actions);
             // The strip is an opaque titlebar row: the platform caption controls must be painted
             // above it (and above the studio's own copy, which the strip covers) without inheriting
@@ -1225,14 +1257,6 @@ pub(crate) const fn effective_window_locked(
     explicit_locked || (maximized && lock_while_maximized)
 }
 
-/// Whether activating the window should turn off click-through (`#132`).
-pub(crate) const fn should_disable_click_through_on_activate(
-    effective_click_through: bool,
-    setting_enabled: bool,
-) -> bool {
-    effective_click_through && setting_enabled
-}
-
 /// Remember the window-wide app opacity a Studio last applied (normal, non-overlay windows).
 pub(crate) fn remember_app_opacity(opacity: f64) {
     if opacity.is_finite() {
@@ -1465,11 +1489,9 @@ pub(crate) fn close_tab(id: WindowId, tab: TabId, cx: &mut App) {
         return;
     }
     if update_host(id, cx, |host, window, cx| {
-        if cx
-            .global::<DesktopWorkspace>()
-            .tabs
-            .window(id)
-            .is_some_and(|win| win.len() == 1)
+        let registry = cx.global::<DesktopWorkspace>().tabs.window(id);
+        if let Some([entry]) = registry.map(|win| win.tabs())
+            && entry.slot().is_home()
         {
             if host.try_close(window, cx) {
                 window.remove_window();
@@ -1490,8 +1512,11 @@ pub(crate) fn close_tab(id: WindowId, tab: TabId, cx: &mut App) {
             crate::drop_gpu_image(&favicon.image, window, cx);
         }
         let ws = cx.global_mut::<DesktopWorkspace>();
-        ws.tabs.close_tab(tab);
+        let emptied = ws.tabs.close_tab(tab).is_some_and(|closed| closed.emptied);
         ws.home.remove(&tab);
+        if emptied {
+            add_home(id, None, false, false, window, cx);
+        }
         tab_move::tab_closed(tab, cx);
         host.refresh(window, cx);
         if let Some(view) = view {
@@ -1678,51 +1703,42 @@ fn finish_quit_with_skipped(windows: Vec<WindowId>, skipped: &HashSet<TabId>, cx
     cx.quit();
 }
 
-fn texture_share(total: u64, visible_windows: usize) -> u64 {
-    total / visible_windows.max(1) as u64
+fn visible_budget_share(budget: u64, ram: u64, hosts_visible: impl IntoIterator<Item = bool>) -> u64 {
+    let visible = hosts_visible.into_iter().filter(|visible| *visible).count().max(1);
+    budget.min(ram / 2 / visible as u64).max(256 * 1024 * 1024)
 }
 
-fn visible_budget_share(total: u64, hosts_visible: impl IntoIterator<Item = bool>) -> u64 {
-    let visible = hosts_visible.into_iter().filter(|visible| *visible).count();
-    texture_share(total, visible)
+pub(crate) fn visible_texture_budget(default: u64, cx: &App) -> u64 {
+    let workspace = cx.global::<DesktopWorkspace>();
+    visible_budget_share(
+        workspace.texture_budget.unwrap_or(default),
+        physical_ram_bytes(),
+        workspace.hosts.values().map(|host| host.visible),
+    )
 }
 
 fn rebalance_later(cx: &mut App) {
     cx.defer(|cx| {
-        let hosts: Vec<_> = cx
-            .global::<DesktopWorkspace>()
-            .hosts
-            .values()
-            .cloned()
-            .collect();
-        let visible = hosts.iter().filter(|host| host.visible).count();
-        let budget = cx.global::<DesktopWorkspace>().texture_budget;
-        for host in hosts.into_iter().filter(|host| host.visible) {
-            let _ = host.view.update(cx, |host, cx| {
-                if let Some((_, view)) = &host.mounted {
-                    let total = budget.unwrap_or_else(|| view.read(cx).core.texture_budget_bytes());
-                    if let Some(canvas) = &host.canvas {
-                        canvas
-                            .renderer
-                            .set_texture_budget(texture_share(total, visible));
-                    }
+        let workspace = cx.global::<DesktopWorkspace>();
+        let Some(budget) = workspace.texture_budget else { return; };
+        let budget = visible_texture_budget(budget, cx);
+        let hosts: Vec<_> = workspace.hosts.values().filter(|host| host.visible).map(|host| host.view.clone()).collect();
+        for host in hosts {
+            let _ = host.update(cx, |host, _| {
+                if let Some(canvas) = &host.canvas {
+                    canvas.renderer.set_texture_budget(budget);
                 }
             });
         }
     });
 }
 
-pub(crate) fn visible_texture_budget(total: u64, cx: &App) -> u64 {
-    let ws = cx.global::<DesktopWorkspace>();
-    visible_budget_share(
-        ws.texture_budget.unwrap_or(total),
-        ws.hosts.values().map(|host| host.visible),
-    )
-}
-
-pub(crate) fn texture_budget_changed(total: u64, cx: &mut App) {
-    cx.global_mut::<DesktopWorkspace>().texture_budget = Some(total);
-    rebalance_later(cx);
+pub(crate) fn texture_budget_changed(budget: u64, cx: &mut App) {
+    let workspace = cx.global_mut::<DesktopWorkspace>();
+    if workspace.texture_budget != Some(budget) {
+        workspace.texture_budget = Some(budget);
+        rebalance_later(cx);
+    }
 }
 
 /// Add a Home tab to `id` and select it (`+` in the tab strip and `Cmd/Ctrl+T`).
@@ -2353,12 +2369,25 @@ mod tests {
     }
 
     #[test]
-    fn visible_hosts_and_harness_drive_budget_division() {
-        let budget = 256 * 1024 * 1024;
-        // Hidden/occluded hosts do not dilute visible windows' texture budget.
-        assert_eq!(visible_budget_share(budget, [true, false]), budget);
-        assert_eq!(visible_budget_share(budget, [true, true, false]), 128 * 1024 * 1024);
-        assert_eq!(visible_budget_share(budget, [false, false]), budget);
+    fn visible_windows_share_at_most_half_of_ram_subject_to_the_budget_and_floor() {
+        const MIB: u64 = 1024 * 1024;
+        let budget = 2048 * MIB;
+        let ram = 8192 * MIB;
+        for (visibility, expected) in [
+            ([true, false, false], budget),
+            ([true, true, false], budget),
+            ([true, true, true], ram / 2 / 3),
+            ([false, false, false], budget),
+        ] {
+            assert_eq!(visible_budget_share(budget, ram, visibility), expected);
+        }
+        assert_eq!(visible_budget_share(4096 * MIB, ram, [true, true]), budget);
+        assert_eq!(visible_budget_share(1024 * MIB, 3072 * MIB, [true, true]), 768 * MIB);
+        assert_eq!(visible_budget_share(budget, ram, [true; 32]), 256 * MIB);
+    }
+
+    #[test]
+    fn harness_keeps_occluded_hosts_visible() {
         // Harness modes (MIREF_SCREEN / MIREF_CHECK_SIZE / MIREF_GALLERY) stay visible even when
         // another window occludes them.
         assert!(!effective_visible(false, false));
@@ -2744,6 +2773,7 @@ mod tests {
 
         pub(super) struct TestWindowState {
             pub(super) request_frame: RefCell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
+            active_status_change: RefCell<Option<Box<dyn FnMut(bool)>>>,
             pub(super) drawn: Cell<usize>,
         }
 
@@ -2809,7 +2839,9 @@ mod tests {
                 *self.state.request_frame.borrow_mut() = Some(callback);
             }
             fn on_input(&self, _callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {}
-            fn on_active_status_change(&self, _callback: Box<dyn FnMut(bool)>) {}
+            fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+                *self.state.active_status_change.borrow_mut() = Some(callback);
+            }
             fn on_visibility_change(&self, _callback: Box<dyn FnMut(WindowVisibility)>) {}
             fn on_hover_status_change(&self, _callback: Box<dyn FnMut(bool)>) {}
             fn on_resize(&self, _callback: Box<dyn FnMut(Size<Pixels>, f32)>) {}
@@ -2835,6 +2867,7 @@ mod tests {
         pub(super) struct TestPlatform {
             pub(super) dispatcher: Arc<TestDispatcher>,
             pub(super) windows: RefCell<Vec<Rc<TestWindowState>>>,
+            pub(super) quit_requests: Cell<usize>,
         }
 
         impl TestPlatform {
@@ -2842,6 +2875,7 @@ mod tests {
                 Rc::new(Self {
                     dispatcher: Arc::new(TestDispatcher::default()),
                     windows: RefCell::new(Vec::new()),
+                    quit_requests: Cell::new(0),
                 })
             }
 
@@ -2858,6 +2892,13 @@ mod tests {
                         *window.request_frame.borrow_mut() = Some(callback);
                     }
                 }
+            }
+
+            pub(super) fn change_activation(&self, active: bool) {
+                let window = self.windows.borrow()[0].clone();
+                let mut callback = window.active_status_change.borrow_mut().take().unwrap();
+                callback(active);
+                *window.active_status_change.borrow_mut() = Some(callback);
             }
 
             pub(super) fn drain_foreground(&self) {
@@ -2888,7 +2929,7 @@ mod tests {
             fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
                 on_finish_launching();
             }
-            fn quit(&self) {}
+            fn quit(&self) { self.quit_requests.set(self.quit_requests.get() + 1); }
             fn restart(&self, _binary_path: Option<PathBuf>, _arguments: Vec<OsString>) {}
             fn activate(&self, _ignoring_other_apps: bool) {}
             fn hide(&self) {}
@@ -2905,6 +2946,7 @@ mod tests {
             ) -> anyhow::Result<Box<dyn PlatformWindow>> {
                 let state = Rc::new(TestWindowState {
                     request_frame: RefCell::new(None),
+                    active_status_change: RefCell::new(None),
                     drawn: Cell::new(0),
                 });
                 self.windows.borrow_mut().push(state.clone());
@@ -3042,6 +3084,477 @@ mod tests {
         .expect("open test window");
         let (tab, view) = first_tab.unwrap();
         (id, tab, view)
+    }
+
+    #[test]
+    fn click_through_survives_focus_loss_and_gain_and_stays_on_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let platform = gpui_test_platform::TestPlatform::new();
+        let app = gpui_kit::Application::with_platform(platform.clone());
+        let handle = app.run_embedded(move |cx| {
+            init_test_workspace(root.clone(), root, cx);
+            let (_, _, view) = open_visible_test_window(cx);
+            view.update(cx, |studio, cx| {
+                studio.core.set_device(Box::new(TestDevice));
+                library::create_fixture(&mut studio.core, "Board", Vec::new());
+                studio.record_board_identity(cx);
+            });
+        });
+        let id = handle.update(|cx| cx.global::<DesktopWorkspace>().tabs.focused_window().unwrap());
+        handle.update(|cx| {
+            update_host(id, cx, |host, window, cx| {
+                let (_, view) = host.mounted.as_ref().unwrap();
+                view.update(cx, |studio, cx| {
+                    studio.dispatch_event(Event::Run(Action::TransparentToMouse), window, cx);
+                    assert_eq!(studio.core.active_dialog(), Some(ref_core::ui::Panel::Overlay));
+                    studio.dispatch_event(Event::Key(ref_core::keys::parse("enter").unwrap()), window, cx);
+                    assert!(studio.core.modes().effective_click_through());
+                    assert_eq!(studio.core.modes().effective_level(), ref_core::modes::WindowLevel::Top);
+                });
+            })
+            .unwrap();
+        });
+
+        platform.change_activation(false);
+        handle.update(|cx| {
+            let view = DesktopWorkspace::active_view(id, cx).unwrap();
+            let modes = view.read(cx).core.modes();
+            assert!(modes.effective_click_through());
+            assert_eq!(modes.effective_level(), ref_core::modes::WindowLevel::Top);
+        });
+        let drawn_before = platform.drawn();
+        platform.request_frame();
+        assert!(platform.drawn() > drawn_before);
+
+        platform.change_activation(true);
+        handle.update(|cx| {
+            let view = DesktopWorkspace::active_view(id, cx).unwrap();
+            let modes = view.read(cx).core.modes();
+            assert!(modes.effective_click_through());
+            assert_eq!(modes.effective_level(), ref_core::modes::WindowLevel::Top);
+        });
+
+        handle.update(|cx| {
+            update_host(id, cx, |host, window, cx| {
+                let (_, view) = host.mounted.as_ref().unwrap();
+                view.update(cx, |studio, cx| {
+                    studio.dispatch_event(Event::Run(Action::TransparentToMouse), window, cx);
+                    assert!(!studio.core.modes().effective_click_through());
+                    assert_eq!(studio.core.modes().effective_level(), ref_core::modes::WindowLevel::Normal);
+                });
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn selected_note_click_focuses_the_editor_and_second_press_keeps_a_caret() {
+        use gpui_kit::{Focusable, MouseButton, MouseDownEvent, MouseUpEvent};
+        use ref_core::tool::{Tool, place};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let platform = gpui_test_platform::TestPlatform::new();
+        let app = gpui_kit::Application::with_platform(platform);
+        let _handle = app.run_embedded(move |cx| {
+            init_test_workspace(root.clone(), root, cx);
+            crate::open_routing::init(false, cx);
+            let (id, _, view) = open_visible_test_window(cx);
+            update_host(id, cx, |_, window, cx| {
+                view.update(cx, |studio, cx| {
+                    studio.mounted = Some(window.window_handle());
+                    let mut note = place(Tool::Note, [200., 200.], 1., 0).unwrap();
+                    note.id = "note".into();
+                    note.text = "éclair and tea".into();
+                    let board = ref_core::doc::Board::from_items("Board", vec![note.clone()], 1).unwrap();
+                    studio.dispatch_event(Event::Open(board), window, cx);
+                    let camera = studio.core.shown_camera();
+                    let [x, y] = camera.to_screen([note.x + 45., note.y + 20.]);
+                    let position = point(px(x as f32), px(y as f32));
+                    let mut press = MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        click_count: 1,
+                        modifiers: Default::default(),
+                        first_mouse: false,
+                    };
+                    let release = MouseUpEvent {
+                        button: press.button,
+                        position,
+                        click_count: 1,
+                        modifiers: press.modifiers,
+                    };
+                    for _ in 0..2 {
+                        studio.mouse_down(&press, window, cx);
+                        studio.mouse_up(&release, window, cx);
+                    }
+                    let edit = studio.editing.as_ref().expect("selected note enters edit on release");
+                    assert!(edit.opened_on_release);
+                    assert!(edit.state.read(cx).focus_handle(cx).is_focused(window));
+                    press.click_count = 2;
+                    studio.editor_mouse_down(&press, window, cx);
+                    let edit = studio.editing.as_ref().unwrap();
+                    assert!(!edit.opened_on_release);
+                    let state = edit.state.clone();
+                    let range = state.read(cx).selected_range();
+                    assert!(range.is_empty());
+                    assert!(range.start > 1 && note.text.is_char_boundary(range.start));
+                    let mut expected = note.text;
+                    expected.insert(range.start, 'X');
+                    state.update(cx, |state, cx| state.insert("X", window, cx));
+                    studio.commit_edit(window, cx);
+                    assert_eq!(studio.core.board().unwrap().get("note").unwrap().text, expected);
+                });
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn grouped_rotated_text_double_click_edits_directly_and_pointer_moves_caret_and_selection() {
+        use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+        use ref_core::tool::{Tool, place};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let platform = gpui_test_platform::TestPlatform::new();
+        let app = gpui_kit::Application::with_platform(platform);
+        let _handle = app.run_embedded(move |cx| {
+            init_test_workspace(root.clone(), root, cx);
+            crate::open_routing::init(false, cx);
+            let (id, _, view) = open_visible_test_window(cx);
+            update_host(id, cx, |_, window, cx| {
+                view.update(cx, |studio, cx| {
+                    studio.mounted = Some(window.window_handle());
+                    studio.core.set_platform(ref_core::Platform::Windows);
+                    let mut text = place(Tool::Text, [220., 180.], 1., 0).unwrap();
+                    text.id = "t1".into();
+                    text.text = "alpha beta gamma".into();
+                    text.rotation = 28.;
+                    text.text_scale = 1.5;
+                    text.group = Some("inner".into());
+                    ref_core::text::fit(&mut text);
+                    let mut peer = place(Tool::Rectangle, [520., 180.], 1., 0).unwrap();
+                    peer.id = "r1".into();
+                    peer.group = Some("outer".into());
+                    let mut board = ref_core::doc::Board::from_items("Board", vec![text.clone(), peer], 1).unwrap();
+                    let mut groups = std::collections::BTreeMap::new();
+                    groups.insert(
+                        "outer".into(),
+                        ref_editor::Group { name: "Outer".into(), parent: None, fill: None, locked: false },
+                    );
+                    groups.insert(
+                        "inner".into(),
+                        ref_editor::Group { name: "Inner".into(), parent: Some("outer".into()), fill: None, locked: false },
+                    );
+                    board.commit(ref_editor::Command::PutGroups { groups }).unwrap();
+                    studio.dispatch_event(Event::Open(board), window, cx);
+                    studio.core.set_camera(ref_core::camera::Camera { x: 40., y: 30., zoom: 1.4, flip_x: false });
+                    let cam = studio.core.shown_camera();
+                    let char_pt = |studio: &mut Studio, idx: usize| {
+                        let saved = studio.core.text_selection();
+                        let _ = studio.core.dispatch(Event::TextSelection(idx..idx), &Default::default());
+                        let shown = ref_core::text::on_screen(studio.core.board().unwrap().get("t1").unwrap(), cam.zoom);
+                        let [([x, y, w, h], true)] = studio.core.text_selection_rects(&shown)[..] else {
+                            panic!("expected caret rect for idx {idx}");
+                        };
+                        if let Some(r) = saved {
+                            let _ = studio.core.dispatch(Event::TextSelection(r), &Default::default());
+                        }
+                        point(px(x + w / 2.), px(y + h / 2.))
+                    };
+                    let mk_down = |position, click_count| MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        click_count,
+                        modifiers: Default::default(),
+                        first_mouse: false,
+                    };
+                    let mk_up = |position, click_count| MouseUpEvent {
+                        button: MouseButton::Left,
+                        position,
+                        click_count,
+                        modifiers: Default::default(),
+                    };
+
+                    // Double-click directly on text inside a nested group opens edit with caret at click.
+                    let entry_pos = char_pt(studio, 6);
+                    studio.mouse_down(&mk_down(entry_pos, 1), window, cx);
+                    studio.mouse_up(&mk_up(entry_pos, 1), window, cx);
+                    studio.mouse_down(&mk_down(entry_pos, 2), window, cx);
+                    studio.mouse_up(&mk_up(entry_pos, 2), window, cx);
+                    assert!(studio.editing.is_some(), "nested grouped text must enter edit on double-click");
+                    assert_eq!(studio.core.text_selection(), Some(6..6));
+                    assert_eq!(studio.editing.as_ref().unwrap().state.read(cx).selected_range(), 6..6);
+
+                    // Clicking inside editing text moves the caret in both core and textarea.
+                    let mid_pos = char_pt(studio, 12);
+                    studio.editor_mouse_down(&mk_down(mid_pos, 1), window, cx);
+                    studio.mouse_up(&mk_up(mid_pos, 1), window, cx);
+                    assert_eq!(studio.core.text_selection(), Some(12..12));
+                    assert_eq!(studio.editing.as_ref().unwrap().state.read(cx).selected_range(), 12..12);
+
+                    // Clicking via canvas mouse_down (e.g. rotated corner outside unrotated wrapper) keeps edit alive.
+                    let corner_pos = char_pt(studio, 2);
+                    studio.mouse_down(&mk_down(corner_pos, 1), window, cx);
+                    let drag_end = char_pt(studio, 8);
+                    studio.mouse_move(&MouseMoveEvent {
+                        position: drag_end,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Default::default(),
+                    }, window, cx);
+                    studio.mouse_up(&mk_up(drag_end, 1), window, cx);
+                    assert!(studio.editing.is_some());
+                    assert_eq!(studio.core.text_selection(), Some(2..8));
+                    assert_eq!(studio.editing.as_ref().unwrap().state.read(cx).selected_range(), 2..8);
+
+                    // Double-click while editing selects the word ("beta" = 6..10).
+                    let word_pos = char_pt(studio, 7);
+                    studio.editor_mouse_down(&mk_down(word_pos, 2), window, cx);
+                    studio.mouse_up(&mk_up(word_pos, 2), window, cx);
+                    assert_eq!(studio.core.text_selection(), Some(6..10));
+                    assert_eq!(studio.editing.as_ref().unwrap().state.read(cx).selected_range(), 6..10);
+
+                    // Typing after clicking in the middle inserts at the caret.
+                    let insert_pos = char_pt(studio, 5);
+                    studio.editor_mouse_down(&mk_down(insert_pos, 1), window, cx);
+                    studio.mouse_up(&mk_up(insert_pos, 1), window, cx);
+                    let state = studio.editing.as_ref().unwrap().state.clone();
+                    state.update(cx, |s, cx| s.insert("!", window, cx));
+                    studio.commit_edit(window, cx);
+                    assert_eq!(studio.core.board().unwrap().get("t1").unwrap().text, "alpha! beta gamma");
+                });
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn typing_keeps_order_and_mid_text_click_inserts_at_caret() {
+        use gpui_kit::{EntityInputHandler, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+        use ref_core::tool::{Tool, place};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let platform = gpui_test_platform::TestPlatform::new();
+        let app = gpui_kit::Application::with_platform(platform);
+        let _handle = app.run_embedded(move |cx| {
+            init_test_workspace(root.clone(), root, cx);
+            crate::open_routing::init(false, cx);
+            let (id, _, view) = open_visible_test_window(cx);
+
+            let char_pt = |studio: &mut Studio, idx: usize| {
+                let cam = studio.core.shown_camera();
+                let saved = studio.core.text_selection();
+                let _ = studio.core.dispatch(Event::TextSelection(idx..idx), &Default::default());
+                let shown = ref_core::text::on_screen(studio.core.board().unwrap().get("t1").unwrap(), cam.zoom);
+                let [([x, y, w, h], true)] = studio.core.text_selection_rects(&shown)[..] else {
+                    panic!("expected caret rect for idx {idx}");
+                };
+                if let Some(r) = saved {
+                    let _ = studio.core.dispatch(Event::TextSelection(r), &Default::default());
+                }
+                point(px(x + w / 2.), px(y + h / 2.))
+            };
+            let mk_down = |position, click_count| MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count,
+                modifiers: Default::default(),
+                first_mouse: false,
+            };
+            let mk_up = |position, click_count| MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                click_count,
+                modifiers: Default::default(),
+            };
+
+            // Open a text item and double-click at the end to start editing.
+            update_host(id, cx, |_, window, cx| {
+                view.update(cx, |studio, cx| {
+                    studio.mounted = Some(window.window_handle());
+                    let mut text = place(Tool::Text, [200., 180.], 1., 0).unwrap();
+                    text.id = "t1".into();
+                    text.text = "hello".into();
+                    ref_core::text::fit(&mut text);
+                    let board = ref_core::doc::Board::from_items("Board", vec![text], 1).unwrap();
+                    studio.dispatch_event(Event::Open(board), window, cx);
+                    let end_pos = char_pt(studio, 5);
+                    studio.mouse_down(&mk_down(end_pos, 1), window, cx);
+                    studio.mouse_up(&mk_up(end_pos, 1), window, cx);
+                    studio.mouse_down(&mk_down(end_pos, 2), window, cx);
+                    studio.mouse_up(&mk_up(end_pos, 2), window, cx);
+                    assert!(studio.editing.is_some());
+                    assert_eq!(studio.core.text_selection(), Some(5..5));
+                    assert_eq!(studio.editing.as_ref().unwrap().state.read(cx).selected_range(), 5..5);
+                });
+            })
+            .unwrap();
+
+            // Type one character per turn (separate update_host calls so cx.observe flushes between keys,
+            // matching real keystrokes through EntityInputHandler -> InputEvent::Change).
+            for ch in ["a", "b", "c", "d", "e"] {
+                update_host(id, cx, |_, window, cx| {
+                    view.update(cx, |studio, cx| {
+                        let state = studio.editing.as_ref().unwrap().state.clone();
+                        state.update(cx, |s, cx| s.replace_text_in_range(None, ch, window, cx));
+                    });
+                })
+                .unwrap();
+            }
+            update_host(id, cx, |_, _window, cx| {
+                view.update(cx, |studio, cx| {
+                    let state = studio.editing.as_ref().unwrap().state.clone();
+                    assert_eq!(state.read(cx).value().as_ref(), "helloabcde");
+                    assert_eq!(state.read(cx).selected_range(), 10..10);
+                    assert_eq!(studio.core.text_selection(), Some(10..10));
+                });
+            })
+            .unwrap();
+
+            // Click mid-text (after "hello") and type multiple characters; they insert in order at the click.
+            update_host(id, cx, |_, window, cx| {
+                view.update(cx, |studio, cx| {
+                    let mid = char_pt(studio, 5);
+                    studio.editor_mouse_down(&mk_down(mid, 1), window, cx);
+                    studio.mouse_up(&mk_up(mid, 1), window, cx);
+                    assert_eq!(studio.core.text_selection(), Some(5..5));
+                    assert_eq!(studio.editing.as_ref().unwrap().state.read(cx).selected_range(), 5..5);
+                });
+            })
+            .unwrap();
+            for ch in ["X", "Y", "Z"] {
+                update_host(id, cx, |_, window, cx| {
+                    view.update(cx, |studio, cx| {
+                        let state = studio.editing.as_ref().unwrap().state.clone();
+                        state.update(cx, |s, cx| s.replace_text_in_range(None, ch, window, cx));
+                    });
+                })
+                .unwrap();
+            }
+            update_host(id, cx, |_, window, cx| {
+                view.update(cx, |studio, cx| {
+                    let state = studio.editing.as_ref().unwrap().state.clone();
+                    assert_eq!(state.read(cx).value().as_ref(), "helloXYZabcde");
+                    assert_eq!(state.read(cx).selected_range(), 8..8);
+                    assert_eq!(studio.core.text_selection(), Some(8..8));
+
+                    // IME preedit + non-dragging mouse hover must not pull the caret back.
+                    state.update(cx, |s, cx| s.replace_and_mark_text_in_range(None, "ti", None, window, cx));
+                    let hover = char_pt(studio, 2);
+                    studio.mouse_move(&MouseMoveEvent {
+                        position: hover,
+                        pressed_button: None,
+                        modifiers: Default::default(),
+                    }, window, cx);
+                    state.update(cx, |s, cx| s.replace_text_in_range(None, "tiếng ", window, cx));
+                    assert_eq!(state.read(cx).value().as_ref(), "helloXYZtiếng abcde");
+                    let expected_bytes = "helloXYZtiếng ".len();
+                    assert_eq!(state.read(cx).selected_range(), expected_bytes..expected_bytes);
+
+                    // Dragging inside the edited text still updates both core and textarea selection.
+                    let drag_start = char_pt(studio, 0);
+                    let drag_end = char_pt(studio, 5);
+                    studio.editor_mouse_down(&mk_down(drag_start, 1), window, cx);
+                    studio.mouse_move(&MouseMoveEvent {
+                        position: drag_end,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Default::default(),
+                    }, window, cx);
+                    studio.mouse_up(&mk_up(drag_end, 1), window, cx);
+                    assert_eq!(studio.core.text_selection(), Some(0..5));
+                    assert_eq!(state.read(cx).selected_range(), 0..5);
+
+                    studio.commit_edit(window, cx);
+                    assert_eq!(studio.core.board().unwrap().get("t1").unwrap().text, "helloXYZtiếng abcde");
+                });
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn last_board_close_shows_tabless_home_and_home_can_open_a_board_or_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let platform = gpui_test_platform::TestPlatform::new();
+        let app = gpui_kit::Application::with_platform(platform.clone())
+            .with_quit_mode(gpui_kit::QuitMode::Explicit);
+        let handle = app.run_embedded(move |cx| {
+            init_test_workspace(root.clone(), root, cx);
+            DesktopWorkspace::observe_last_window_close(cx);
+            crate::open_routing::init(false, cx);
+            let (window, board, view) = open_visible_test_window(cx);
+            let board_id = view.update(cx, |studio, cx| {
+                studio.core.set_device(Box::new(TestDevice));
+                library::create_fixture(&mut studio.core, "Board", Vec::new());
+                assert!(studio.record_board_identity(cx));
+                studio.core.board_id().unwrap().to_owned()
+            });
+            assert_eq!(cx.global::<DesktopWorkspace>().tab_views(window, cx)[0].id, board);
+
+            close_tab(window, board, cx);
+            let ws = cx.global::<DesktopWorkspace>();
+            assert_eq!(cx.windows().len(), 1);
+            assert!(ws.tabs.locate(board).is_none());
+            assert!(ws.tab_views(window, cx).is_empty());
+            let home = ws.tabs.reusable_home_tab(window, None).unwrap();
+            let home_view = DesktopWorkspace::active_view(window, cx).unwrap();
+            assert!(home_view.read(cx).core.board().is_none());
+
+            crate::open_routing::route_open_intents(
+                home,
+                vec![ref_core::OpenIntent {
+                    source: ref_core::OpenSource::Board(board_id),
+                    disposition: ref_core::OpenDisposition::Default,
+                }],
+                cx,
+            );
+            let tabs = cx.global::<DesktopWorkspace>().tab_views(window, cx);
+            assert_eq!(tabs.len(), 1);
+            assert_eq!(tabs[0].kind, tab_strip::TabKind::Board);
+
+            close_tab(window, tabs[0].id, cx);
+            let home = cx.global::<DesktopWorkspace>().tabs.reusable_home_tab(window, None).unwrap();
+            dispatch_tab_action(home, Action::CloseTab, cx);
+        });
+        platform.drain_foreground();
+        handle.update(|cx| assert!(cx.windows().is_empty()));
+        assert_eq!(platform.quit_requests.get(), 1);
+    }
+
+    #[test]
+    fn startup_with_empty_clean_manifest_keeps_tabless_home_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let manifest = root.join("workspace.json");
+        std::fs::write(&manifest, r#"{"version":1,"clean_quit":true,"focused_window":0,"windows":[]}"#)
+            .unwrap();
+        let platform = gpui_test_platform::TestPlatform::new();
+        let app = gpui_kit::Application::with_platform(platform.clone())
+            .with_quit_mode(gpui_kit::QuitMode::Explicit);
+        let handle = app.run_embedded(move |cx| {
+            init_test_workspace(root.clone(), root, cx);
+            cx.global_mut::<DesktopWorkspace>().startup_complete = false;
+            DesktopWorkspace::observe_last_window_close(cx);
+            crate::open_routing::init(false, cx);
+            crate::open_routing::startup_restore_or_open(Vec::new(), Vec::new(), false, false, cx);
+            DesktopWorkspace::finish_startup(cx);
+        });
+        platform.drain_foreground();
+        handle.update(|cx| {
+            let ws = cx.global::<DesktopWorkspace>();
+            assert_eq!(cx.windows().len(), 1);
+            let window = ws.tabs.focused_window().unwrap();
+            assert!(ws.tab_views(window, cx).is_empty());
+            assert!(DesktopWorkspace::active_view(window, cx).unwrap().read(cx).core.board().is_none());
+        });
+        let saved: crate::workspace::restore::WorkspaceManifest =
+            serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+        assert!(!saved.clean_quit);
+        assert_eq!(platform.quit_requests.get(), 0);
     }
 
     #[test]
@@ -3443,7 +3956,7 @@ mod tests {
     }
 
     #[test]
-    fn default_window_mode_lock_maximized_activate_and_app_opacity_policies() {
+    fn default_window_mode_lock_maximized_and_app_opacity_policies() {
         // defaultWindowMode (#125)
         assert_eq!(
             default_window_mode_plan(DefaultWindowMode::from_setting(Some("normal"))),
@@ -3473,11 +3986,6 @@ mod tests {
         assert!(!effective_window_locked(false, true, false));
         assert!(effective_window_locked(true, false, false));
         assert!(effective_window_locked(true, true, false));
-
-        // disableClickThroughOnActivate (#132)
-        assert!(!should_disable_click_through_on_activate(true, false));
-        assert!(!should_disable_click_through_on_activate(false, true));
-        assert!(should_disable_click_through_on_activate(true, true));
 
         // appOpacity JSON parsing + clamping (#120)
         assert!((app_opacity_from_json(br#"{"appOpacity": 80}"#) - 0.80).abs() < 1e-9);

@@ -115,7 +115,7 @@ pub(crate) fn sync(
                 let symbol = match key.as_str() {
                     "recent" => "clock", "templates" => "doc.on.doc", "export" => "square.and.arrow.up",
                     "filter" => "line.3.horizontal.decrease.circle", "align" => "align.horizontal.left",
-                    "arrange" | "sort" => "square.grid.2x2", "image" => "photo",
+                    "arrange" => "square.grid.2x2", "layout" => "rectangle.3.group", "order" => "square.3.layers.3d", "image" => "photo",
                     "selection" => "cursorarrow.rays", "normalize" => "equal.square", "grid" => "grid",
                     "insert" => "plus.square", "transform" => "rotate.right",
                     _ => "square.grid.2x2",
@@ -322,6 +322,8 @@ fn command_symbol(id: &str) -> Option<&'static str> {
         "menu:file:import-page" => "doc.badge.plus",
         "menu:file:open" => "folder",
         "menu:file:save" => "square.and.arrow.down",
+        "menu:file:save-as" => "square.and.arrow.down",
+        "menu:file:save-copy" => "doc.on.doc",
         "menu:file:settings" => "gearshape",
         "menu:file:share" => "square.and.arrow.up",
         "menu:help:about" => "info.circle",

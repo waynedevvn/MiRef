@@ -11,7 +11,7 @@
 //! custom relay preflight keep LAN-only and internet tabs isolated without ever shutting down
 //! the shared endpoint when one tab has an unreachable custom relay.
 use ref_auth::{Auth, GoogleUser};
-use ref_core::{auth, net, settings};
+use ref_core::{auth, hub, net, settings};
 use ref_sync::{BlobStore, BoardRelay, SyncConfig, SyncEvent, SyncHandle, UserInfo};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -41,6 +41,8 @@ impl From<crate::workspace::SessionId> for SubscriberId {
 pub enum BrokerEvent {
     Net(net::In),
     Auth(auth::In),
+    /// A message from the lead core or to it (`ref_core::hub`).
+    Account(hub::In),
     Update(settings::UpdateStatus),
     Notices(Vec<ref_core::notice::Notice>),
     OpenUrl(String),
@@ -106,6 +108,8 @@ pub(crate) trait SyncBackend: Send {
     fn set_wake(&self, wake: Box<dyn Fn() + Send + Sync>);
     fn update_user(&self, user: UserInfo);
     fn keeper_set(&self, addr: Option<String>);
+    fn keeper_account(&self, addr: Option<String>);
+    fn keeper_account_send(&self, frame: Vec<u8>);
     fn apply_net_out(&self, user: &UserInfo, out: net::Out);
     fn leave(&self, board: &str);
     fn keeper_close(&self, board: &str);
@@ -147,6 +151,12 @@ impl SyncBackend for NativeBackend {
     }
     fn keeper_set(&self, addr: Option<String>) {
         self.0.keeper_set(addr);
+    }
+    fn keeper_account(&self, addr: Option<String>) {
+        self.0.keeper_account(addr);
+    }
+    fn keeper_account_send(&self, frame: Vec<u8>) {
+        self.0.keeper_account_send(frame);
     }
     fn apply_net_out(&self, user: &UserInfo, out: net::Out) {
         apply_net_out(&self.0, user, out);
@@ -208,6 +218,8 @@ struct BoardEntry {
     /// Deadline for explicit `"n0"` boards to obtain a relayed ticket before surfacing `BoardError`.
     n0_deadline: Option<Instant>,
     joined: bool,
+    /// The tab has this board open (from `Start`/`Join` until `Leave`), shared or not.
+    open: bool,
     keeper_open: bool,
     /// True after a board-scoped start/preflight error until a fresh `Out::Start` or `Leave`.
     /// Prevents trailing `Join`/`Allow`/`KeepOpen` effects in the same batch from re-joining the
@@ -218,6 +230,12 @@ struct BoardEntry {
 struct Subscriber {
     wake: Arc<dyn Fn() + Send + Sync>,
     queue: VecDeque<BrokerEvent>,
+    /// The last `hub::In::Role` this core heard.
+    role: Option<hub::In>,
+    /// The board the tab shows, shared or not.
+    board: Option<String>,
+    /// This core already has the lead's current view.
+    view_sent: bool,
 }
 
 enum AuthDelivery {
@@ -240,6 +258,14 @@ struct BrokerInner {
     sync: SyncState,
     boot_gen: u64,
     keeper: Option<String>,
+    /// The core that runs the account work: the lowest live subscriber.
+    lead: Option<SubscriberId>,
+    /// The last view the lead sent, for a core that joins later.
+    account_view: Option<Box<hub::View>>,
+    /// The signed-in account, kept for the account connection and the account key store.
+    signed_in: Option<auth::User>,
+    /// The keeper address the account connection is kept on (`None`: not kept).
+    keep_account: Option<String>,
     pending_rollback: Option<settings::UpdateStatus>,
     boot_rx: mpsc::Receiver<SyncBoot>,
     auth_rx: mpsc::Receiver<AuthDelivery>,
@@ -344,6 +370,10 @@ impl Broker {
                 sync: SyncState::Idle,
                 boot_gen: 0,
                 keeper: None,
+                lead: None,
+                account_view: None,
+                signed_in: None,
+                keep_account: None,
                 pending_rollback,
                 boot_rx,
                 auth_rx,
@@ -370,7 +400,7 @@ impl Broker {
     /// Register a subscriber under an explicit [`SubscriberId`] (e.g. a `workspace::SessionId`).
     pub fn subscribe_with_id(&self, id: SubscriberId, wake: impl Fn() + Send + Sync + 'static) {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
-        let notify = {
+        let (notify, role_wakes) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut queue = VecDeque::new();
             let had_rollback = if let Some(rollback) = inner.pending_rollback.take() {
@@ -379,7 +409,7 @@ impl Broker {
             } else {
                 false
             };
-            inner.subscribers.insert(id, Subscriber { wake: wake.clone(), queue });
+            inner.subscribers.insert(id, Subscriber { wake: wake.clone(), queue, role: None, board: None, view_sent: false });
             // A new subscriber starts with no banner: send the list only when it has something.
             let visible = self.notices.broadcast_visible();
             let has_notices = !visible.is_empty();
@@ -387,17 +417,20 @@ impl Broker {
                 inner.subscribers.get_mut(&id).unwrap().queue.push_back(BrokerEvent::Notices(visible));
             }
             self.sync_wake_hooks_locked(&inner);
-            had_rollback || has_notices
+            let mut role_wakes = Vec::new();
+            self.sync_roles_locked(&mut inner, &mut role_wakes);
+            (had_rollback || has_notices, role_wakes)
         };
         if notify {
             wake();
         }
+        fire_tagged(role_wakes);
     }
 
     /// Unsubscribe `sub` and leave only the boards and Keeper memberships it owned.
     /// Does not shut down the shared `SyncHandle` while other tabs remain active.
     pub fn unsubscribe(&self, sub: SubscriberId) {
-        let rerouted_wake = {
+        let (rerouted_wake, role_wakes) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut handoff_wake = None;
             if let Some(removed) = inner.subscribers.remove(&sub) {
@@ -442,11 +475,15 @@ impl Broker {
                 }
                 SyncState::Idle => {}
             }
-            handoff_wake
+            // The next core takes over the account work.
+            let mut role_wakes = Vec::new();
+            self.sync_roles_locked(&mut inner, &mut role_wakes);
+            (handoff_wake, role_wakes)
         };
         if let Some(wake) = rerouted_wake {
             wake();
         }
+        fire_tagged(role_wakes);
     }
 
     /// Associate `board` with `sub` so board-scoped events route to `sub`.
@@ -468,6 +505,7 @@ impl Broker {
                     last_ticket: None,
                     n0_deadline: None,
                     joined: false,
+                    open: false,
                     keeper_open: false,
                     failed: false,
                 },
@@ -478,6 +516,7 @@ impl Broker {
     /// Execute one network command from `sub` on the shared transport.
     pub fn run_net(&self, sub: SubscriberId, out: net::Out) {
         let mut wakes = Vec::new();
+        let mut role_wakes = Vec::new();
         let mut boot_req: Option<(u64, UserInfo)> = None;
         let mut check_fw = false;
         let mut schedule_n0 = false;
@@ -510,6 +549,7 @@ impl Broker {
                                         last_ticket: None,
                                         n0_deadline: None,
                                         joined: false,
+                                        open: true,
                                         keeper_open: false,
                                         failed: true,
                                     },
@@ -533,7 +573,9 @@ impl Broker {
                                     &mut wakes,
                                 );
                             }
+                            self.sync_roles_locked(&mut inner, &mut role_wakes);
                             drop(inner);
+                            fire_tagged(role_wakes);
                             fire_wakes(wakes);
                             return;
                         }
@@ -553,10 +595,12 @@ impl Broker {
                             last_ticket: None,
                             n0_deadline: None,
                             joined: false,
+                            open: false,
                             keeper_open: false,
                             failed: false,
                         });
                         entry.owner = sub;
+                        entry.open = true;
                         entry.relay = relay_url.clone();
                         entry.relay_kind = relay_kind;
                         entry.last_ticket = None;
@@ -679,11 +723,45 @@ impl Broker {
                         }
                     }
                 }
+                net::Out::KeepAccount { addr } => {
+                    let changed = inner.keep_account != addr;
+                    inner.keep_account = addr.clone();
+                    if let SyncState::Running { handle, .. } = &mut inner.sync {
+                        // Again with the same address when another core asks: it waits to hear that it is up.
+                        if changed || addr.is_some() {
+                            handle.keeper_account(addr);
+                        }
+                    } else if !matches!(inner.sync, SyncState::Starting { .. }) && addr.is_some() {
+                        // No board started the transport: the signed-in account starts it.
+                        let user = inner
+                            .signed_in
+                            .clone()
+                            .or_else(|| self.auth.get().and_then(|auth| auth.user()).map(to_core_user));
+                        if let Some(user) = user {
+                            let info = account_user_info(&user);
+                            inner.boot_gen = inner.boot_gen.wrapping_add(1);
+                            let boot = inner.boot_gen;
+                            inner.sync = SyncState::Starting {
+                                latest_user: info.clone(),
+                                queued: Vec::new(),
+                                legacy_starts: Vec::new(),
+                            };
+                            boot_req = Some((boot, info));
+                            check_fw = true;
+                        }
+                    }
+                }
+                net::Out::KeepAccountSend { frame } => {
+                    if let SyncState::Running { handle, .. } = &inner.sync {
+                        handle.keeper_account_send(frame);
+                    }
+                }
                 net::Out::Leave { board } => {
                     let owned_by_sub = inner.boards.get(&board).is_none_or(|e| e.owner == sub);
                     if owned_by_sub {
                         if let Some(entry) = inner.boards.get_mut(&board) {
                             entry.joined = false;
+                            entry.open = false;
                             entry.last_ticket = None;
                             entry.n0_deadline = None;
                             if !entry.keeper_open {
@@ -755,10 +833,12 @@ impl Broker {
                                 last_ticket: None,
                                 n0_deadline: None,
                                 joined: false,
+                                open: false,
                                 keeper_open: false,
                                 failed: false,
                             });
                             entry.owner = sub;
+                            entry.open = true;
                             if is_join {
                                 entry.joined = true;
                             }
@@ -774,6 +854,8 @@ impl Broker {
                     }
                 }
             }
+            // A board opened or closed in a tab: tell every core which boards the others keep.
+            self.sync_roles_locked(&mut inner, &mut role_wakes);
         }
 
         if check_fw {
@@ -786,15 +868,18 @@ impl Broker {
             let wake = self.make_broadcast_wake();
             (self.starter)(boot_gen, user, self.boot_tx.clone(), wake);
         }
+        fire_tagged(role_wakes);
         fire_wakes(wakes);
     }
 
     /// Execute a Google sign-in, token or certificate request on a background thread.
     pub fn run_auth(&self, sub: SubscriberId, out: auth::Out) {
         let auth_cell = self.auth.clone();
+        let signed_in = self.inner.lock().unwrap_or_else(|e| e.into_inner()).signed_in.clone();
         let client_id = self.client_id.clone();
         let client_secret = self.client_secret.clone();
         let auth_dir = self.root.join("auth");
+        let key_path = self.root.join("sync").join("node.key");
         let tx = self.auth_tx.clone();
         let wake = self.make_broadcast_wake();
         let _ = std::thread::Builder::new()
@@ -825,7 +910,13 @@ impl Broker {
                                 auth::In::Failed(auth::UNCONFIGURED_MSG.into()),
                             ));
                         } else {
-                            match get_auth().sign_in_blocking() {
+                            // Bound to the device key, so the token of this sign-in can also prove the account.
+                            let signed_in = match ref_sync::node_id_from_key_file(&key_path) {
+                                Ok(node) => get_auth()
+                                    .sign_in_bound_blocking(&ref_core::access::identity_nonce(&node)),
+                                Err(_) => get_auth().sign_in_blocking(),
+                            };
+                            match signed_in {
                                 Ok(user) => {
                                     let _ = tx.send(AuthDelivery::All(auth::In::Status {
                                         user: Some(to_core_user(user)),
@@ -868,12 +959,17 @@ impl Broker {
                                 let _ = tx.send(AuthDelivery::To(sub, auth::In::Token { nonce, token }));
                             } else {
                                 match auth.sign_in_bound_blocking(&nonce) {
-                                    Ok(_user) => match auth.identity_token(&nonce) {
+                                    Ok(user) => match auth.identity_token(&nonce) {
                                         Some(token) => {
                                             let _ = tx.send(AuthDelivery::To(
                                                 sub,
                                                 auth::In::Token { nonce, token },
                                             ));
+                                            // The other tabs, with the lead among them, hear who signed in.
+                                            let _ = tx.send(AuthDelivery::All(auth::In::Status {
+                                                user: Some(to_core_user(user)),
+                                                client_id: reported_client_id,
+                                            }));
                                         }
                                         None => {
                                             let _ = tx.send(AuthDelivery::To(
@@ -895,6 +991,14 @@ impl Broker {
                             }
                         }
                     }
+                    auth::Out::TokenQuiet { nonce } => {
+                        let token = if client_id.is_empty() { None } else { get_auth().identity_token(&nonce) };
+                        let answer = match token {
+                            Some(token) => auth::In::Token { nonce, token },
+                            None => auth::In::NoToken,
+                        };
+                        let _ = tx.send(AuthDelivery::To(sub, answer));
+                    }
                     auth::Out::FetchCerts => match fetch_google_certs() {
                         Ok(bytes) => {
                             let _ = tx.send(AuthDelivery::All(auth::In::Certs(bytes)));
@@ -903,6 +1007,13 @@ impl Broker {
                             let _ = tx.send(AuthDelivery::To(sub, auth::In::Failed(err)));
                         }
                     },
+                    auth::Out::AccountKey { op } => {
+                        // A sign-in made a moment ago is not in `signed_in` before the next drain.
+                        let user = signed_in
+                            .or_else(|| auth_cell.get().and_then(|a| a.user()).map(to_core_user));
+                        let answer = account_key_answer(&auth_dir, user.as_ref(), op);
+                        let _ = tx.send(AuthDelivery::To(sub, answer));
+                    }
                     auth::Out::CancelSignIn => {}
                 }
                 wake();
@@ -1140,6 +1251,132 @@ impl Broker {
         self.capture_active.store(false, Ordering::SeqCst);
     }
 
+    /// Name the lead and send `hub::In::Role` to every core whose role changed: a core joined or
+    /// left, or a tab opened or closed a board.
+    fn sync_roles_locked(
+        &self,
+        inner: &mut BrokerInner,
+        wakes: &mut Vec<(SubscriberId, Arc<dyn Fn() + Send + Sync>)>,
+    ) {
+        let lead = inner.subscribers.keys().min().copied();
+        if inner.lead != lead {
+            // The new lead has its own state; an older view would overwrite it in the other cores.
+            inner.account_view = None;
+            inner.lead = lead;
+        }
+        let live: Vec<SubscriberId> = inner.subscribers.keys().copied().collect();
+        let others = live.len() > 1;
+        let mut open: HashMap<SubscriberId, Vec<String>> = HashMap::new();
+        for (board, entry) in &inner.boards {
+            if !entry.open || !live.contains(&entry.owner) {
+                continue;
+            }
+            for id in &live {
+                if *id != entry.owner {
+                    open.entry(*id).or_default().push(board.clone());
+                }
+            }
+        }
+        // A board that was never shared has no entry above.
+        for (owner, sub) in &inner.subscribers {
+            let Some(board) = &sub.board else { continue };
+            for id in live.iter().filter(|id| *id != owner) {
+                open.entry(*id).or_default().push(board.clone());
+            }
+        }
+        for boards in open.values_mut() {
+            boards.sort();
+            boards.dedup();
+        }
+        let view = inner.account_view.clone();
+        for id in live {
+            let role =
+                hub::In::Role { lead: Some(id) == lead, others, open: open.remove(&id).unwrap_or_default() };
+            let Some(sub) = inner.subscribers.get(&id) else { continue };
+            let changed = sub.role.as_ref() != Some(&role);
+            let needs_view = !sub.view_sent;
+            if changed {
+                if let Some(sub) = inner.subscribers.get_mut(&id) {
+                    sub.role = Some(role.clone());
+                }
+                push_tagged(&mut inner.subscribers, id, BrokerEvent::Account(role), wakes);
+            }
+            // A core that joins later starts from the lead's last view.
+            if needs_view && Some(id) != lead && let Some(view) = &view {
+                if let Some(sub) = inner.subscribers.get_mut(&id) {
+                    sub.view_sent = true;
+                }
+                push_tagged(
+                    &mut inner.subscribers,
+                    id,
+                    BrokerEvent::Account(hub::In::View(view.clone())),
+                    wakes,
+                );
+            }
+        }
+    }
+
+    /// The board a tab shows now (`None`: the home screen). The lead leaves it to that tab.
+    pub fn set_board(&self, sub: SubscriberId, board: Option<&str>) {
+        let mut wakes = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = inner.subscribers.get_mut(&sub) else { return };
+            if entry.board.as_deref() == board {
+                return;
+            }
+            entry.board = board.map(str::to_owned);
+            self.sync_roles_locked(&mut inner, &mut wakes);
+        }
+        fire_tagged(wakes);
+    }
+
+    /// Run one `hub::Out` from a core: a click to the lead, or the lead's view to every other core.
+    pub fn run_account(&self, from: SubscriberId, out: hub::Out) {
+        let mut wakes = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match out {
+                hub::Out::Cmd(cmd) => {
+                    if let Some(lead) = inner.lead.filter(|lead| *lead != from) {
+                        push_tagged(
+                            &mut inner.subscribers,
+                            lead,
+                            BrokerEvent::Account(hub::In::Cmd(cmd)),
+                            &mut wakes,
+                        );
+                    }
+                }
+                hub::Out::View(view) => {
+                    if inner.lead != Some(from) {
+                        return;
+                    }
+                    inner.account_view = Some(view.clone());
+                    let targets: Vec<SubscriberId> =
+                        inner.subscribers.keys().copied().filter(|id| *id != from).collect();
+                    for id in targets {
+                        if let Some(sub) = inner.subscribers.get_mut(&id) {
+                            sub.view_sent = true;
+                        }
+                        push_tagged(
+                            &mut inner.subscribers,
+                            id,
+                            BrokerEvent::Account(hub::In::View(view.clone())),
+                            &mut wakes,
+                        );
+                    }
+                }
+            }
+        }
+        fire_tagged(wakes);
+    }
+
+    /// Test hook: the signed-in account the shell acts for.
+    #[cfg(test)]
+    pub(crate) fn set_signed_in_for_test(&self, user: Option<auth::User>) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).signed_in = user;
+    }
+
     /// Poll all shared background channels, route events to their target subscribers, and return
     /// every event queued for `sub`.
     pub fn drain(&self, sub: SubscriberId) -> Vec<BrokerEvent> {
@@ -1234,6 +1471,9 @@ impl Broker {
                     handle.set_wake(Box::new(move || wake()));
                     if inner.keeper.is_some() {
                         handle.keeper_set(inner.keeper.clone());
+                    }
+                    if let Some(addr) = inner.keep_account.clone() {
+                        handle.keeper_account(Some(addr));
                     }
 
                     let prev = std::mem::replace(
@@ -1390,7 +1630,7 @@ impl Broker {
                     handle.clear_board_relay(&board);
                     board_errors.push((
                         board,
-                        "Could not connect to relay n0. Check the URL and network connection.".to_owned(),
+                        ref_core::i18n::tr("Can't connect").into_owned(),
                     ));
                 }
             }
@@ -1402,6 +1642,14 @@ impl Broker {
                 if let Some(board) = in_board(&mapped) {
                     if let Some(owner) = inner.boards.get(board).filter(|e| !e.failed).map(|e| e.owner) {
                         push_tagged(&mut inner.subscribers, owner, BrokerEvent::Net(mapped), wakes);
+                    }
+                } else if matches!(
+                    &mapped,
+                    net::In::KeeperAccountUp | net::In::KeeperAccountFrame { .. }
+                ) {
+                    // No board owns these: only the lead core runs the account work.
+                    if let Some(lead) = inner.lead {
+                        push_tagged(&mut inner.subscribers, lead, BrokerEvent::Net(mapped), wakes);
                     }
                 } else {
                     broadcast_tagged(
@@ -1459,6 +1707,9 @@ impl Broker {
                     push_tagged(&mut inner.subscribers, target, BrokerEvent::Auth(ev), wakes);
                 }
                 AuthDelivery::All(ev) => {
+                    if let auth::In::Status { user, .. } = &ev {
+                        inner.signed_in = user.clone();
+                    }
                     broadcast_tagged(&mut inner.subscribers, || BrokerEvent::Auth(ev.clone()), wakes);
                 }
             }
@@ -1500,6 +1751,9 @@ impl Broker {
                 }
             }
         }
+
+        // A boot, a disconnect or a failed board changes which boards the other cores see open.
+        self.sync_roles_locked(inner, wakes);
     }
 }
 
@@ -1575,6 +1829,12 @@ fn fire_wakes(wakes: Vec<Arc<dyn Fn() + Send + Sync>>) {
     }
 }
 
+fn fire_tagged(wakes: Vec<(SubscriberId, Arc<dyn Fn() + Send + Sync>)>) {
+    for (_, wake) in wakes {
+        wake();
+    }
+}
+
 fn out_board(out: &net::Out) -> Option<&str> {
     match out {
         net::Out::Start { board, .. } if !board.is_empty() => Some(board.as_str()),
@@ -1594,7 +1854,11 @@ fn out_board(out: &net::Out) -> Option<&str> {
         | net::Out::KeepRecord { board, .. }
         | net::Out::CommentsJoin { board, .. }
         | net::Out::CommentsDoc { board, .. } => Some(board.as_str()),
-        net::Out::Start { .. } | net::Out::UpdateUser { .. } | net::Out::Keeper { .. } => None,
+        net::Out::Start { .. }
+        | net::Out::UpdateUser { .. }
+        | net::Out::Keeper { .. }
+        | net::Out::KeepAccount { .. }
+        | net::Out::KeepAccountSend { .. } => None,
     }
 }
 
@@ -1618,9 +1882,14 @@ fn in_board(incoming: &net::In) -> Option<&str> {
         | net::In::KeepRecord { board, .. }
         | net::In::KeptBlob { board, .. }
         | net::In::PeerCaps { board, .. }
+        | net::In::PeerPath { board, .. }
         | net::In::CommentsHello { board, .. }
         | net::In::CommentsUpdate { board, .. } => Some(board.as_str()),
-        net::In::Started { .. } | net::In::FirewallBlocked(_) | net::In::Error(_) => None,
+        net::In::Started { .. }
+        | net::In::KeeperAccountUp
+        | net::In::KeeperAccountFrame { .. }
+        | net::In::FirewallBlocked(_)
+        | net::In::Error(_) => None,
     }
 }
 
@@ -1652,6 +1921,8 @@ pub(crate) fn apply_net_out(handle: &SyncHandle, user: &UserInfo, out: net::Out)
         net::Out::KeepOpen { board, keep, proof, after } => handle.keeper_open(&board, keep, proof, after),
         net::Out::KeepClose { board } => handle.keeper_close(&board),
         net::Out::KeepSend { board, frame } => handle.keeper_send(&board, frame),
+        net::Out::KeepAccount { addr } => handle.keeper_account(addr),
+        net::Out::KeepAccountSend { frame } => handle.keeper_account_send(frame),
         net::Out::KeepBlobs { board, blobs } => handle.keeper_blobs(
             &board,
             blobs
@@ -1697,14 +1968,75 @@ pub(crate) fn map_sync_event(event: SyncEvent) -> Option<net::In> {
         SyncEvent::KeeperUp { board } => net::In::KeeperUp { board },
         SyncEvent::KeeperDown { board } => net::In::KeeperDown { board },
         SyncEvent::KeeperFrame { board, bytes } => net::In::KeeperFrame { board, bytes },
+        SyncEvent::KeeperAccountUp => net::In::KeeperAccountUp,
+        SyncEvent::KeeperAccountFrame { bytes } => net::In::KeeperAccountFrame { bytes },
         SyncEvent::KeepRecord { board, node, bytes } => net::In::KeepRecord { board, node, bytes },
         SyncEvent::KeptBlob { board, hash, ok, ct_hash } => net::In::KeptBlob { board, hash, ok, ct_hash },
         SyncEvent::Error(msg) => net::In::Error(msg),
         SyncEvent::LiveFrame { .. } => return None,
         SyncEvent::PeerCaps { board, node, share2 } => net::In::PeerCaps { board, node, share2 },
+        SyncEvent::PeerPath { board, node, path } => net::In::PeerPath {
+            board,
+            node,
+            path: match path {
+                ref_sync::PeerPath::Lan => net::PeerPath::Lan,
+                ref_sync::PeerPath::Direct => net::PeerPath::Direct,
+                ref_sync::PeerPath::WebRtc => net::PeerPath::WebRtc,
+                ref_sync::PeerPath::Relay => net::PeerPath::Relay,
+            },
+        },
         SyncEvent::CommentsHello { board, node, version } => net::In::CommentsHello { board, node, version },
         SyncEvent::CommentsUpdate { board, node, bytes } => net::In::CommentsUpdate { board, node, bytes },
     })
+}
+
+/// Run one account key operation for the signed-in account. The answer never holds a secret text.
+fn account_key_answer(
+    dir: &Path,
+    user: Option<&auth::User>,
+    op: auth::KeyOp,
+) -> auth::In {
+    fn problem(sub: &str, text: String) -> auth::In {
+        auth::In::AccountKey {
+            sub: sub.to_owned(),
+            key: None,
+            key_gen: 0,
+            problem: Some(auth::StoreProblem::Other(text)),
+        }
+    }
+    let Some(user) = user.filter(|user| !user.sub.is_empty()) else {
+        return problem("", "no signed-in account".to_owned());
+    };
+    let sub = user.sub.clone();
+    let failed = |e: anyhow::Error| problem(&sub, format!("{e:#}"));
+    match op {
+        auth::KeyOp::Load => match ref_auth::account_key_load(dir, &sub) {
+            Ok(Some(key)) => auth::In::AccountKey {
+                sub,
+                key: Some(key.key),
+                key_gen: key.key_gen,
+                problem: None,
+            },
+            Ok(None) => auth::In::AccountKey { sub, key: None, key_gen: 0, problem: None },
+            Err(e) => failed(e),
+        },
+        auth::KeyOp::Create => match ref_auth::account_key_create(dir, &sub) {
+            Ok(key) => auth::In::AccountKey {
+                sub,
+                key: Some(key.key),
+                key_gen: key.key_gen,
+                problem: None,
+            },
+            Err(e) => failed(e),
+        },
+        auth::KeyOp::Store { key, key_gen } => {
+            let stored = ref_auth::AccountKey { key, key_gen };
+            match ref_auth::account_key_store(dir, &sub, &stored) {
+                Ok(()) => auth::In::AccountKey { sub, key: Some(key), key_gen, problem: None },
+                Err(e) => failed(e),
+            }
+        }
+    }
 }
 
 fn to_core_user(user: GoogleUser) -> auth::User {
@@ -1714,6 +2046,17 @@ fn to_core_user(user: GoogleUser) -> auth::User {
         name: user.name,
         picture: user.picture.unwrap_or_default(),
     }
+}
+
+fn account_user_info(user: &auth::User) -> UserInfo {
+    let user_id = if !user.email.trim().is_empty() {
+        user.email.trim().to_owned()
+    } else if !user.name.trim().is_empty() {
+        user.name.trim().to_owned()
+    } else {
+        "local-user".to_owned()
+    };
+    UserInfo { user_id, name: user.name.clone(), color: DEFAULT_COLOR }
 }
 
 fn to_user_info(user: &net::PeerUser) -> UserInfo {
@@ -1793,20 +2136,44 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
+    fn broker_blob_lookup_keeps_link_paths_out_of_peer_reads() {
+        use ref_core::linked_images::{self, LinkEntry, LinksFile, StoredPath};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        let source = dir.path().join("external.png");
+        let bytes = b"source bytes";
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        let preview = blake3::hash(b"preview").to_hex().to_string();
+        std::fs::write(&source, bytes).unwrap();
+        let mut file = LinksFile::default();
+        file.links.insert("0123456789abcdef-1".into(), LinkEntry {
+            item: "image".into(), asset: hash.clone(), preview: preview.clone(),
+            name: "external.png".into(), path: StoredPath::from_path(&source),
+            size: bytes.len() as u64, mtime: 0,
+        });
+        let store = crate::store::FileStore::with_root(root.clone());
+        linked_images::write_links(&store, "board-test", &file).unwrap();
+        let blobs = LibraryBlobs { root: Arc::new(RwLock::new(root)) };
+        assert!(!blobs.has("board-test", &hash));
+        assert!(!blobs.path("board-test", &hash).exists());
+        assert_ne!(blobs.path("board-test", &hash), source);
+    }
+
+    #[test]
     fn notices_new_subscriber_and_toggle_broadcast_cached_state() {
         let mut h = Harness::new();
         h.broker.notices = Arc::new(crate::notices::tests::center(h._dir.path(), Some("https://example.com/notice"), crate::notices::tests::KEY));
         assert!(h.broker.notices.commit(Ok(crate::notices::tests::VALID.into())));
         let sub = h.broker.subscribe(|| {});
-        assert!(matches!(h.broker.drain(sub).as_slice(), [BrokerEvent::Notices(list)] if list.len() == 1));
+        assert!(matches!(drain_board(&h.broker, sub).as_slice(), [BrokerEvent::Notices(list)] if list.len() == 1));
         std::fs::write(h._dir.path().join("settings.json"), r#"{"notifyNews":false}"#).unwrap();
         h.broker.check_notices();
-        assert!(matches!(h.broker.drain(sub).as_slice(), [BrokerEvent::Notices(list)] if list.is_empty()));
+        assert!(matches!(drain_board(&h.broker, sub).as_slice(), [BrokerEvent::Notices(list)] if list.is_empty()));
         std::fs::write(h._dir.path().join("settings.json"), r#"{"notifyNews":true}"#).unwrap();
         // A fetch already in flight keeps this test offline and proves the cache arrives before it completes.
         h.broker.notice_check_active.store(true, Ordering::SeqCst);
         h.broker.check_notices();
-        assert!(matches!(h.broker.drain(sub).as_slice(), [BrokerEvent::Notices(list)] if list.len() == 1));
+        assert!(matches!(drain_board(&h.broker, sub).as_slice(), [BrokerEvent::Notices(list)] if list.len() == 1));
     }
 
     #[test]
@@ -1816,35 +2183,35 @@ mod tests {
         let a = h.broker.subscribe(|| {});
         let b = h.broker.subscribe(|| {});
         for sub in [a, b] {
-            assert!(h.broker.drain(sub).is_empty(), "no banner yet: a new subscriber gets nothing");
+            assert!(drain_board(&h.broker, sub).is_empty(), "no banner yet: a new subscriber gets nothing");
         }
         assert!(h.broker.notices.commit(Ok(crate::notices::tests::VALID.into())));
         h.broker.misc_tx.send(MiscEvent::Notices).unwrap();
         for sub in [a, b] {
-            assert!(matches!(h.broker.drain(sub).as_slice(), [BrokerEvent::Notices(list)] if list.len() == 1));
+            assert!(matches!(drain_board(&h.broker, sub).as_slice(), [BrokerEvent::Notices(list)] if list.len() == 1));
         }
         let late = h.broker.subscribe(|| {});
-        assert!(matches!(h.broker.drain(late).as_slice(), [BrokerEvent::Notices(list)] if list.len() == 1));
+        assert!(matches!(drain_board(&h.broker, late).as_slice(), [BrokerEvent::Notices(list)] if list.len() == 1));
         let (eval_tx, eval_rx) = async_channel::bounded::<()>(1);
         h.broker.notices().set_evaluator(eval_tx);
         std::fs::write(h._dir.path().join("settings.json"), r#"{"notifyNews":false}"#).unwrap();
         h.broker.check_notices();
         assert!(eval_rx.try_recv().is_ok());
         for sub in [a, b, late] {
-            assert!(matches!(h.broker.drain(sub).as_slice(), [BrokerEvent::Notices(list)] if list.is_empty()));
+            assert!(matches!(drain_board(&h.broker, sub).as_slice(), [BrokerEvent::Notices(list)] if list.is_empty()));
         }
         std::fs::write(h._dir.path().join("settings.json"), r#"{"notifyNews":true}"#).unwrap();
         h.broker.check_notices();
         assert!(eval_rx.try_recv().is_ok());
         for sub in [a, b, late] {
-            assert!(matches!(h.broker.drain(sub).as_slice(), [BrokerEvent::Notices(list)] if list.len() == 1));
+            assert!(matches!(drain_board(&h.broker, sub).as_slice(), [BrokerEvent::Notices(list)] if list.len() == 1));
         }
         h.broker.check_notices();
-        assert!(h.broker.drain(a).is_empty());
+        assert!(drain_board(&h.broker, a).is_empty());
         h.broker.misc_tx.send(MiscEvent::Notices).unwrap(); // stale worker event
         h.broker.dismiss_notice("test");
         for sub in [a, b, late] {
-            let events = h.broker.drain(sub);
+            let events = drain_board(&h.broker, sub);
             assert!(!events.is_empty());
             assert!(events.iter().all(|event| matches!(event, BrokerEvent::Notices(list) if list.is_empty())));
         }
@@ -1894,6 +2261,8 @@ mod tests {
         verified_relays: BTreeSet<String>,
         joined: BTreeSet<String>,
         keeper_addr: Option<String>,
+        keeper_account: Option<String>,
+        keeper_account_frames: Vec<Vec<u8>>,
         keeper_open: BTreeSet<String>,
         left: Vec<String>,
         cleared_relays: Vec<String>,
@@ -1962,6 +2331,12 @@ mod tests {
         fn keeper_set(&self, addr: Option<String>) {
             self.state.lock().unwrap().keeper_addr = addr;
         }
+        fn keeper_account(&self, addr: Option<String>) {
+            self.state.lock().unwrap().keeper_account = addr;
+        }
+        fn keeper_account_send(&self, frame: Vec<u8>) {
+            self.state.lock().unwrap().keeper_account_frames.push(frame);
+        }
         fn apply_net_out(&self, _user: &UserInfo, out: net::Out) {
             let mut st = self.state.lock().unwrap();
             match out {
@@ -2013,6 +2388,10 @@ mod tests {
 
         fn with_n0_timeout(n0_timeout: Duration) -> Self {
             let dir = tempfile::tempdir().unwrap();
+            // Never the keychain of the person who runs the tests.
+            ref_auth::use_account_key_file(
+                std::env::temp_dir().join(format!("miref-test-keys-{}.json", std::process::id())),
+            );
             let state = Arc::new(Mutex::new(FakeState {
                 node: node_hex(),
                 ..Default::default()
@@ -2088,6 +2467,225 @@ mod tests {
         }
     }
 
+    /// Broker events for `sub` without the `hub` messages the shell adds.
+    fn drain_board(broker: &Broker, sub: SubscriberId) -> Vec<BrokerEvent> {
+        broker
+            .drain(sub)
+            .into_iter()
+            .filter(|event| !matches!(event, BrokerEvent::Account(_)))
+            .collect()
+    }
+
+    fn account_events(broker: &Broker, sub: SubscriberId) -> Vec<hub::In> {
+        broker
+            .drain(sub)
+            .into_iter()
+            .filter_map(|event| match event {
+                BrokerEvent::Account(incoming) => Some(incoming),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn last_role(events: &[hub::In]) -> Option<(bool, bool, Vec<String>)> {
+        events.iter().rev().find_map(|event| match event {
+            hub::In::Role { lead, others, open } => Some((*lead, *others, open.clone())),
+            _ => None,
+        })
+    }
+
+    fn saw_view(events: &[hub::In]) -> bool {
+        events.iter().any(|event| matches!(event, hub::In::View(_)))
+    }
+
+    fn signed_in(sub: &str) -> auth::User {
+        auth::User {
+            sub: sub.into(),
+            email: "alice@example.com".into(),
+            name: "Alice".into(),
+            picture: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_lowest_live_tab_leads_and_hands_over_when_it_closes() {
+        let h = Harness::new();
+        let a = h.broker.subscribe(|| {});
+        let b = h.broker.subscribe(|| {});
+        let c = h.broker.subscribe(|| {});
+        assert_eq!(last_role(&account_events(&h.broker, a)), Some((true, true, vec![])));
+        assert_eq!(last_role(&account_events(&h.broker, b)), Some((false, true, vec![])));
+        assert_eq!(last_role(&account_events(&h.broker, c)), Some((false, true, vec![])));
+
+        // A click in another tab goes to the lead only.
+        h.broker.run_account(b, hub::Out::Cmd(hub::Cmd::Refresh));
+        assert!(matches!(
+            account_events(&h.broker, a).last(),
+            Some(hub::In::Cmd(hub::Cmd::Refresh))
+        ));
+        assert!(account_events(&h.broker, c).is_empty());
+
+        // The lead's state goes to every other core and is kept for a core that joins later.
+        h.broker.run_account(a, hub::Out::View(Box::new(hub::View::default())));
+        assert!(saw_view(&account_events(&h.broker, b)));
+        assert!(saw_view(&account_events(&h.broker, c)));
+        let d = h.broker.subscribe(|| {});
+        let joined = account_events(&h.broker, d);
+        assert_eq!(last_role(&joined), Some((false, true, vec![])));
+        assert!(saw_view(&joined), "a late joiner gets the lead's view");
+
+        // The lead closes: the next core takes over and the old view is dropped with it.
+        h.broker.unsubscribe(a);
+        assert_eq!(last_role(&account_events(&h.broker, b)), Some((true, true, vec![])));
+        let e = h.broker.subscribe(|| {});
+        assert!(!saw_view(&account_events(&h.broker, e)), "the view went with the old lead");
+        h.broker.run_account(b, hub::Out::View(Box::new(hub::View::default())));
+        assert!(saw_view(&account_events(&h.broker, c)));
+    }
+
+    #[test]
+    fn a_board_that_was_never_shared_counts_as_open_in_its_tab() {
+        let h = Harness::new();
+        let a = h.broker.subscribe(|| {});
+        let b = h.broker.subscribe(|| {});
+        h.broker.set_board(b, Some("local"));
+        assert_eq!(last_role(&account_events(&h.broker, a)), Some((true, true, vec!["local".into()])));
+        assert_eq!(last_role(&account_events(&h.broker, b)), Some((false, true, vec![])));
+        h.broker.set_board(b, None);
+        assert_eq!(last_role(&account_events(&h.broker, a)), Some((true, true, vec![])));
+    }
+
+    #[test]
+    fn a_role_lists_the_boards_open_in_the_other_tabs() {
+        let h = Harness::new();
+        let a = h.broker.subscribe(|| {});
+        let b = h.broker.subscribe(|| {});
+        h.broker.run_net(a, net::Out::Start {
+            board: "one".into(),
+            user: user("alice"),
+            relay_url: None,
+        });
+        h.broker.run_net(b, net::Out::Start {
+            board: "two".into(),
+            user: user("alice"),
+            relay_url: None,
+        });
+        h.complete_boot();
+        assert_eq!(
+            last_role(&account_events(&h.broker, a)),
+            Some((true, true, vec!["two".to_string()])),
+            "the lead sees the other tab's board"
+        );
+        assert_eq!(
+            last_role(&account_events(&h.broker, b)),
+            Some((false, true, vec!["one".to_string()]))
+        );
+        h.broker.run_net(b, net::Out::Leave { board: "two".into() });
+        assert_eq!(last_role(&account_events(&h.broker, a)), Some((true, true, vec![])));
+    }
+
+    #[test]
+    fn account_frames_reach_only_the_lead() {
+        let h = Harness::new();
+        let a = h.broker.subscribe(|| {});
+        let b = h.broker.subscribe(|| {});
+        h.broker.run_net(a, net::Out::Start {
+            board: "one".into(),
+            user: user("alice"),
+            relay_url: None,
+        });
+        h.complete_boot();
+        account_events(&h.broker, a);
+        account_events(&h.broker, b);
+
+        h.emit(SyncEvent::KeeperAccountUp);
+        h.emit(SyncEvent::KeeperAccountFrame { bytes: vec![1, 2, 3] });
+        let lead = drain_board(&h.broker, a);
+        assert!(lead.iter().any(|e| matches!(e, BrokerEvent::Net(net::In::KeeperAccountUp))));
+        assert!(lead.iter().any(|e| matches!(
+            e,
+            BrokerEvent::Net(net::In::KeeperAccountFrame { bytes }) if bytes == &vec![1, 2, 3]
+        )));
+        let others = drain_board(&h.broker, b);
+        assert!(!others.iter().any(|e| matches!(
+            e,
+            BrokerEvent::Net(net::In::KeeperAccountUp | net::In::KeeperAccountFrame { .. })
+        )));
+    }
+
+    #[test]
+    fn keep_account_alone_starts_the_transport_and_keeps_it() {
+        let h = Harness::new();
+        let a = h.broker.subscribe(|| {});
+        h.broker.set_signed_in_for_test(Some(signed_in("sub-1")));
+        let keeper = "https://keeper.example:8443/".to_string();
+
+        h.broker.run_net(a, net::Out::KeepAccount { addr: Some(keeper.clone()) });
+        assert_eq!(h.pending_boots.lock().unwrap().len(), 1, "no board started the transport");
+        h.complete_boot();
+        drain_board(&h.broker, a);
+        assert_eq!(h.state.lock().unwrap().keeper_account.as_deref(), Some(keeper.as_str()));
+
+        h.broker.run_net(a, net::Out::KeepAccountSend { frame: vec![7, 8] });
+        assert_eq!(h.state.lock().unwrap().keeper_account_frames, vec![vec![7u8, 8]]);
+
+        // The last board leaves; the account connection stays.
+        h.broker.run_net(a, net::Out::Start {
+            board: "one".into(),
+            user: user("alice"),
+            relay_url: None,
+        });
+        h.broker.run_net(a, net::Out::Leave { board: "one".into() });
+        assert_eq!(h.state.lock().unwrap().keeper_account.as_deref(), Some(keeper.as_str()));
+        assert!(!h.state.lock().unwrap().stopped);
+
+        // Signing out lets it stop.
+        h.broker.run_net(a, net::Out::KeepAccount { addr: None });
+        assert_eq!(h.state.lock().unwrap().keeper_account, None);
+    }
+
+    #[test]
+    fn account_key_ops_answer_the_asking_core_only() {
+        let h = Harness::new();
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let wake_tx = Arc::new(Mutex::new(wake_tx));
+        let wake = wake_tx.clone();
+        let a = h.broker.subscribe(move || {
+            let _ = wake.lock().unwrap().send(());
+        });
+        let b = h.broker.subscribe(|| {});
+        h.broker.set_signed_in_for_test(Some(signed_in("sub-1")));
+        while wake_rx.try_recv().is_ok() {}
+        drain_board(&h.broker, a);
+        drain_board(&h.broker, b);
+
+        let answer = |events: Vec<BrokerEvent>| {
+            events.into_iter().find_map(|event| match event {
+                BrokerEvent::Auth(auth::In::AccountKey { sub, key, key_gen, problem }) => {
+                    Some((sub, key, key_gen, problem))
+                }
+                _ => None,
+            })
+        };
+        h.broker.run_auth(a, auth::Out::AccountKey { op: auth::KeyOp::Create });
+        wake_rx.recv_timeout(Duration::from_secs(10)).expect("account key answer");
+        let (sub, key, key_gen, problem) = answer(drain_board(&h.broker, a)).expect("answer to the asker");
+        assert_eq!((sub.as_str(), key_gen), ("sub-1", 1));
+        assert!(key.is_some() && problem.is_none());
+        assert!(answer(drain_board(&h.broker, b)).is_none(), "not to another core");
+
+        h.broker.run_auth(a, auth::Out::AccountKey { op: auth::KeyOp::Load });
+        wake_rx.recv_timeout(Duration::from_secs(10)).expect("account key answer");
+        assert_eq!(answer(drain_board(&h.broker, a)).expect("load").1, key);
+
+        // No session: a problem, never a key.
+        h.broker.set_signed_in_for_test(None);
+        h.broker.run_auth(a, auth::Out::AccountKey { op: auth::KeyOp::Load });
+        wake_rx.recv_timeout(Duration::from_secs(10)).expect("account key answer");
+        let (sub, key, _, problem) = answer(drain_board(&h.broker, a)).expect("answer");
+        assert!(sub.is_empty() && key.is_none() && problem.is_some());
+    }
+
     #[test]
     fn simultaneous_board_starts_share_one_boot_and_isolate_lan_and_internet_tickets() {
         let h = Harness::new();
@@ -2097,8 +2695,8 @@ mod tests {
         let wb = wake_b.clone();
         let sub_a = h.broker.subscribe(move || { wa.fetch_add(1, Ordering::Relaxed); });
         let sub_b = h.broker.subscribe(move || { wb.fetch_add(1, Ordering::Relaxed); });
-        h.broker.drain(sub_a);
-        h.broker.drain(sub_b);
+        drain_board(&h.broker, sub_a);
+        drain_board(&h.broker, sub_b);
 
         // Tab A (LAN-only) and Tab B (custom internet relay) both start while the endpoint is Idle/Starting.
         let custom = "https://relay.miref.e18.us:8443/";
@@ -2129,8 +2727,8 @@ mod tests {
         // Endpoint finishes booting: Tab A (LAN-only) gets its relay-free ticket at once;
         // Tab B waits for off-side preflight of its custom relay.
         h.complete_boot();
-        let ev_a = h.broker.drain(sub_a);
-        let ev_b_before = h.broker.drain(sub_b);
+        let ev_a = drain_board(&h.broker, sub_a);
+        let ev_b_before = drain_board(&h.broker, sub_b);
         assert!(ev_b_before.is_empty(), "internet tab waits until its relay is verified: {ev_b_before:?}");
         let ticket_a = ev_a.iter().find_map(|e| match e {
             BrokerEvent::Net(net::In::Started { board, ticket, .. }) if board == "board-a" => Some(ticket.clone()),
@@ -2140,8 +2738,8 @@ mod tests {
 
         // Custom relay passes preflight -> Tab B gets its relayed ticket; Tab A never gets a relayed ticket.
         h.verify_relay(custom);
-        let ev_b = h.broker.drain(sub_b);
-        let ev_a_after = h.broker.drain(sub_a);
+        let ev_b = drain_board(&h.broker, sub_b);
+        let ev_a_after = drain_board(&h.broker, sub_a);
         assert!(ev_a_after.is_empty(), "Tab A must not receive Tab B's relay ticket: {ev_a_after:?}");
         let ticket_b = ev_b.iter().find_map(|e| match e {
             BrokerEvent::Net(net::In::Started { board, ticket, .. }) if board == "board-b" => Some(ticket.clone()),
@@ -2160,8 +2758,8 @@ mod tests {
             node: "peer-2".into(),
             user: UserInfo { user_id: "p2".into(), name: "P2".into(), color: [4, 5, 6] },
         });
-        let a_peers = h.broker.drain(sub_a);
-        let b_peers = h.broker.drain(sub_b);
+        let a_peers = drain_board(&h.broker, sub_a);
+        let b_peers = drain_board(&h.broker, sub_b);
         assert!(matches!(a_peers.as_slice(), [BrokerEvent::Net(net::In::PeerUp { board, node, .. })] if board == "board-a" && node == "peer-1"));
         assert!(matches!(b_peers.as_slice(), [BrokerEvent::Net(net::In::PeerUp { board, node, .. })] if board == "board-b" && node == "peer-2"));
     }
@@ -2171,8 +2769,8 @@ mod tests {
         let h = Harness::new();
         let sub_a = h.broker.subscribe(|| {});
         let sub_b = h.broker.subscribe(|| {});
-        h.broker.drain(sub_a);
-        h.broker.drain(sub_b);
+        drain_board(&h.broker, sub_a);
+        drain_board(&h.broker, sub_b);
 
         // Tab A joins LAN-only with a live peer and an open Keeper board.
         h.broker.run_net(sub_a, net::Out::Start {
@@ -2184,7 +2782,7 @@ mod tests {
         h.broker.run_net(sub_a, net::Out::Join { board: "board-a".into(), version: vec![1], peers: vec![] });
         h.broker.run_net(sub_a, net::Out::KeepOpen { board: "board-a".into(), keep: [9; 16], proof: None, after: 0 });
         h.complete_boot();
-        let _ = h.broker.drain(sub_a);
+        let _ = drain_board(&h.broker, sub_a);
 
         // Tab B requests a custom relay whose off-side preflight fails.
         h.broker.run_net(sub_b, net::Out::Start {
@@ -2195,7 +2793,7 @@ mod tests {
         h.broker.run_net(sub_b, net::Out::Join { board: "board-b".into(), version: vec![], peers: vec![] });
         h.fail_board_relay("board-b", "Could not connect to relay https://dead.relay.invalid/");
 
-        let ev_b = h.broker.drain(sub_b);
+        let ev_b = drain_board(&h.broker, sub_b);
         assert!(matches!(
             ev_b.as_slice(),
             [BrokerEvent::Net(net::In::BoardError { board, message })]
@@ -2215,7 +2813,7 @@ mod tests {
         // Subsequent peer and Keeper events still flow cleanly to Tab A.
         h.emit(SyncEvent::DocUpdate { board: "board-a".into(), node: "peer-1".into(), bytes: vec![7] });
         h.emit(SyncEvent::KeeperFrame { board: "board-a".into(), bytes: vec![8] });
-        let ev_a = h.broker.drain(sub_a);
+        let ev_a = drain_board(&h.broker, sub_a);
         assert_eq!(ev_a.len(), 2, "Tab A keeps receiving peer + Keeper traffic: {ev_a:?}");
         assert!(matches!(ev_a[0], BrokerEvent::Net(net::In::DocUpdate { ref board, .. }) if board == "board-a"));
         assert!(matches!(ev_a[1], BrokerEvent::Net(net::In::KeeperFrame { ref board, .. }) if board == "board-a"));
@@ -2228,7 +2826,7 @@ mod tests {
             relay_url: Some("not a valid url".into()),
         });
         h.broker.run_net(sub_b, net::Out::Join { board: "board-b".into(), version: vec![], peers: vec![] });
-        let invalid_b = h.broker.drain(sub_b);
+        let invalid_b = drain_board(&h.broker, sub_b);
         assert!(matches!(
             invalid_b.as_slice(),
             [BrokerEvent::Net(net::In::BoardError { board, .. })] if board == "board-b"
@@ -2251,8 +2849,8 @@ mod tests {
         h.broker.run_net(sub_b, net::Out::Join { board: "board-b".into(), version: vec![], peers: vec![] });
         h.broker.run_net(sub_b, net::Out::KeepOpen { board: "board-b".into(), keep: [2; 16], proof: None, after: 0 });
         h.complete_boot();
-        let _ = h.broker.drain(sub_a);
-        let _ = h.broker.drain(sub_b);
+        let _ = drain_board(&h.broker, sub_a);
+        let _ = drain_board(&h.broker, sub_b);
 
         // Close Tab A: unsubscribe + shutdown_if_idle must leave ONLY board-a and its Keeper membership.
         h.broker.unsubscribe(sub_a);
@@ -2270,7 +2868,7 @@ mod tests {
         // Events for board-a are dropped; events for board-b still reach Tab B.
         h.emit(SyncEvent::DocUpdate { board: "board-a".into(), node: "p1".into(), bytes: vec![1] });
         h.emit(SyncEvent::DocUpdate { board: "board-b".into(), node: "p2".into(), bytes: vec![2] });
-        let ev_b = h.broker.drain(sub_b);
+        let ev_b = drain_board(&h.broker, sub_b);
         assert!(matches!(
             ev_b.as_slice(),
             [BrokerEvent::Net(net::In::DocUpdate { board, node, .. })] if board == "board-b" && node == "p2"
@@ -2330,7 +2928,7 @@ mod tests {
     fn same_relay_start_retry_clears_last_ticket_and_redelivers_started() {
         let h = Harness::new();
         let sub_a = h.broker.subscribe(|| {});
-        h.broker.drain(sub_a);
+        drain_board(&h.broker, sub_a);
         let custom = "https://relay.miref.e18.us:8443/";
 
         h.broker.run_net(sub_a, net::Out::Start {
@@ -2340,7 +2938,7 @@ mod tests {
         });
         h.complete_boot();
         h.verify_relay(custom);
-        let first = h.broker.drain(sub_a);
+        let first = drain_board(&h.broker, sub_a);
         assert!(matches!(
             first.as_slice(),
             [BrokerEvent::Net(net::In::Started { board, .. })] if board == "board-a"
@@ -2353,11 +2951,11 @@ mod tests {
             user: user("alice"),
             relay_url: Some(custom.into()),
         });
-        assert!(h.broker.drain(sub_a).is_empty());
+        assert!(drain_board(&h.broker, sub_a).is_empty());
 
         // Once the relay registers again with the exact same ticket hex, Started MUST be re-delivered.
         h.verify_relay(custom);
-        let second = h.broker.drain(sub_a);
+        let second = drain_board(&h.broker, sub_a);
         assert!(matches!(
             second.as_slice(),
             [BrokerEvent::Net(net::In::Started { board, ticket, .. })]
@@ -2380,7 +2978,7 @@ mod tests {
         h.broker.run_net(sub_a, net::Out::KeepOpen { board: "board-a".into(), keep: [5; 16], proof: None, after: 0 });
         h.complete_boot();
         h.verify_relay(custom);
-        let _ = h.broker.drain(sub_a);
+        let _ = drain_board(&h.broker, sub_a);
         assert!(h.state.lock().unwrap().keeper_open.contains("board-a"));
 
         // Relay change on a live kept board while SyncHandle stays Running: Broker must close the
@@ -2406,7 +3004,7 @@ mod tests {
             relay_url: Some(custom.into()),
         });
         h.broker.run_net(sub_a, net::Out::Join { board: "board-a".into(), version: vec![], peers: vec![] });
-        let rehost_ev = h.broker.drain(sub_a);
+        let rehost_ev = drain_board(&h.broker, sub_a);
         assert!(matches!(
             rehost_ev.as_slice(),
             [BrokerEvent::Net(net::In::Started { board, ticket, .. })]
@@ -2429,7 +3027,7 @@ mod tests {
         });
         h.broker.run_net(sub_a, net::Out::Join { board: "board-a".into(), version: vec![], peers: vec![] });
         h.complete_boot();
-        let _ = h.broker.drain(sub_a);
+        let _ = drain_board(&h.broker, sub_a);
 
         // Shared SyncHandle pushes a final DocUpdate + Error and stops BEFORE any drain() runs.
         h.emit(SyncEvent::DocUpdate { board: "board-a".into(), node: "p1".into(), bytes: vec![42] });
@@ -2447,7 +3045,7 @@ mod tests {
         assert_eq!(h.state.lock().unwrap().boots, 2, "Tab B should trigger a fresh boot");
         assert!(wake_a.load(Ordering::Relaxed) > wakes_before, "Tab A must be woken");
 
-        let ev_a = h.broker.drain(sub_a);
+        let ev_a = drain_board(&h.broker, sub_a);
         assert!(
             ev_a.iter().any(|e| matches!(e, BrokerEvent::Net(net::In::DocUpdate { board, bytes, .. }) if board == "board-a" && bytes == &[42])),
             "unread DocUpdate must not be dropped: {ev_a:?}"
@@ -2463,8 +3061,8 @@ mod tests {
         let h = Harness::with_n0_timeout(Duration::ZERO);
         let sub_a = h.broker.subscribe(|| {});
         let sub_b = h.broker.subscribe(|| {});
-        h.broker.drain(sub_a);
-        h.broker.drain(sub_b);
+        drain_board(&h.broker, sub_a);
+        drain_board(&h.broker, sub_b);
 
         h.broker.run_net(sub_a, net::Out::Start {
             board: "board-a".into(),
@@ -2473,7 +3071,7 @@ mod tests {
         });
         h.broker.run_net(sub_a, net::Out::Join { board: "board-a".into(), version: vec![], peers: vec![] });
         h.complete_boot();
-        let _ = h.broker.drain(sub_a);
+        let _ = drain_board(&h.broker, sub_a);
 
         // Tab B starts an explicit "n0" board while offline (ticket never gets a relay URL).
         h.broker.run_net(sub_b, net::Out::Start {
@@ -2483,11 +3081,11 @@ mod tests {
         });
         h.broker.run_net(sub_b, net::Out::Join { board: "board-b".into(), version: vec![], peers: vec![] });
 
-        let ev_b = h.broker.drain(sub_b);
+        let ev_b = drain_board(&h.broker, sub_b);
         assert!(matches!(
             ev_b.as_slice(),
             [BrokerEvent::Net(net::In::BoardError { board, message })]
-                if board == "board-b" && message.contains("n0")
+                if board == "board-b" && message == "Can't connect"
         ), "n0 offline board must time out to BoardError: {ev_b:?}");
 
         let st = h.state.lock().unwrap();
@@ -2502,8 +3100,8 @@ mod tests {
         let h = Harness::new();
         let sub_a = h.broker.subscribe(|| {});
         let sub_b = h.broker.subscribe(|| {});
-        h.broker.drain(sub_a);
-        h.broker.drain(sub_b);
+        drain_board(&h.broker, sub_a);
+        drain_board(&h.broker, sub_b);
 
         h.broker.run_net(sub_a, net::Out::Start {
             board: "board-a".into(),
@@ -2512,7 +3110,7 @@ mod tests {
         });
         h.broker.run_net(sub_a, net::Out::Join { board: "board-a".into(), version: vec![], peers: vec![] });
         h.complete_boot();
-        let _ = h.broker.drain(sub_a);
+        let _ = drain_board(&h.broker, sub_a);
 
         // Another live subscriber attempts invalid-URL Start, valid Start, and Join for board-a.
         h.broker.run_net(sub_b, net::Out::Start {
@@ -2536,8 +3134,8 @@ mod tests {
             assert_eq!(st.relays.get("board-a"), Some(&None));
         }
         h.emit(SyncEvent::DocUpdate { board: "board-a".into(), node: "p1".into(), bytes: vec![9] });
-        let ev_a = h.broker.drain(sub_a);
-        let ev_b = h.broker.drain(sub_b);
+        let ev_a = drain_board(&h.broker, sub_a);
+        let ev_b = drain_board(&h.broker, sub_b);
         assert!(matches!(ev_a.as_slice(), [BrokerEvent::Net(net::In::DocUpdate { board, .. })] if board == "board-a"));
         assert!(ev_b.is_empty(), "non-owner must not receive board-a events: {ev_b:?}");
     }

@@ -38,6 +38,7 @@ fn save_and_close(core: &mut Core) -> Vec<Effect> {
 /// pending save-and-close or periodic save. A failed save keeps the scene open and unsaved, and an older
 /// periodic save finishing never clears or closes a newer pending save-and-close.
 pub fn on_saved(core: &mut Core, mark: Option<String>, error: Option<String>) -> Vec<Effect> {
+    cut!();
     let close_mark = core.setting_drafts.get(SAVING_KEY).cloned();
     let periodic_mark = core.setting_drafts.get(library::PERIODIC_SAVING_KEY).cloned();
     match error {
@@ -97,6 +98,7 @@ pub fn on_saved(core: &mut Core, mark: Option<String>, error: Option<String>) ->
 
 /// Build the unsaved prompt tree while it is open.
 pub fn build(core: &Core) -> Option<Node> {
+    cut!();
     if core.dialog != Some(Panel::UnsavedPrompt) {
         return None;
     }
@@ -130,6 +132,7 @@ pub fn build(core: &Core) -> Option<Node> {
 
 /// Handle a change made inside the unsaved prompt.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    cut!();
     if !matches!(value, Value::Click) {
         return Vec::new();
     }
@@ -153,6 +156,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
 
 /// `Event::CloseRequested`: open this prompt when the scene has unsaved changes. No effects = the shell may close.
 pub fn on_close_requested(core: &mut Core) -> Vec<Effect> {
+    cut!();
     if !library::scene_dirty(core) {
         return Vec::new();
     }

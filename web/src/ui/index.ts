@@ -22,6 +22,7 @@ export type {
   CustomWidget,
   DialogWidget,
   DividerWidget,
+  SpacerWidget,
   DockWidget,
   FieldWidget,
   GridWidget,

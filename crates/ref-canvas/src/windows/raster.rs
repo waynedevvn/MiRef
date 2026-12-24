@@ -3,66 +3,14 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use image::{
-    AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage,
+    AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage,
     imageops::FilterType, metadata::Orientation,
 };
+use crate::anim::{decode_limits, downscale_rgba, frame_delay_seconds, rgba_to_premul_bgra};
 use crate::protocol::TextRun;
 use crate::types::{Pixels, TextPixels, shared_text};
 
 const MAX_DIM: u32 = 16384;
-const MAX_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
-
-fn decode_limits() -> Limits {
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_DIM);
-    limits.max_image_height = Some(MAX_DIM);
-    limits.max_alloc = Some(MAX_ALLOC_BYTES);
-    limits
-}
-
-/// Converts straight RGBA8 pixels to premultiplied BGRA8 and builds the 2-level mip chain.
-fn rgba_to_premul_bgra(rgba: &RgbaImage, build_mips: bool) -> Result<Pixels, String> {
-    let (w, h) = rgba.dimensions();
-    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM || (w as u64) * (h as u64) > MAX_ALLOC_BYTES {
-        return Err("Raster size exceeds canvas limits".into());
-    }
-    let raw = rgba.as_raw();
-    let mut bytes = vec![0u8; raw.len()];
-    for (src, dst) in raw.chunks_exact(4).zip(bytes.chunks_exact_mut(4)) {
-        let [r, g, b, a] = [src[0], src[1], src[2], src[3]];
-        if a == 255 {
-            dst[0] = b;
-            dst[1] = g;
-            dst[2] = r;
-            dst[3] = 255;
-        } else if a != 0 {
-            let a32 = a as u32;
-            dst[0] = ((b as u32 * a32 + 127) / 255) as u8;
-            dst[1] = ((g as u32 * a32 + 127) / 255) as u8;
-            dst[2] = ((r as u32 * a32 + 127) / 255) as u8;
-            dst[3] = a;
-        }
-    }
-    let mut pixels = Pixels { width: w, height: h, bytes, mips: Vec::new() };
-    if build_mips {
-        pixels.build_mips();
-    }
-    Ok(pixels)
-}
-
-fn downscale_rgba(rgba: RgbaImage, side: u32) -> RgbaImage {
-    let side = side.clamp(1, MAX_DIM);
-    if rgba.width() <= side && rgba.height() <= side {
-        return rgba;
-    }
-    DynamicImage::ImageRgba8(rgba).resize(side, side, FilterType::Triangle).into_rgba8()
-}
-
-fn frame_delay_seconds(delay: image::Delay) -> f64 {
-    let (num, den) = delay.numer_denom_ms();
-    let sec = if den == 0 { 0.1 } else { num as f64 / (den as f64 * 1000.0) };
-    if sec.is_finite() && sec >= 0.011 { sec } else { 0.1 }
-}
 
 /// Decodes one frame of an animated image (GIF or animated WebP) in a single streaming pass
 /// without holding all frames in memory simultaneously.

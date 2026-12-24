@@ -66,6 +66,14 @@ function validateManifest(manifest) {
   }
 }
 
+/* Windows first installs use the setup.exe when the feed names one; the zip stays the update payload. */
+function downloadUrl(manifest) {
+  try {
+    if (typeof manifest.installer_url === "string" && new URL(manifest.installer_url).protocol === "https:") return manifest.installer_url;
+  } catch { /* fall back to the archive */ }
+  return manifest.url;
+}
+
 async function loadMacRelease() {
   try {
     const response = await fetch("/update-macos.json", { cache: "no-store" });
@@ -84,7 +92,7 @@ async function loadRelease() {
     const manifest = await response.json();
     validateManifest(manifest);
     setText("#hero-version", `v${manifest.version}`);
-    setDownload("windows", manifest.url);
+    setDownload("windows", downloadUrl(manifest));
     await loadChangelog(manifest);
   } catch { unavailable(); }
 }
@@ -100,7 +108,7 @@ async function loadBeta() {
       .map((platform) => ({ platform, manifest: { ...beta, ...beta[platform] } }));
     if (!builds.length) return false;
     builds.forEach(({ manifest }) => validateManifest(manifest));
-    builds.forEach(({ platform, manifest }) => setDownload(platform, manifest.url));
+    builds.forEach(({ platform, manifest }) => setDownload(platform, downloadUrl(manifest)));
     setText(".release-label", "Beta release ");
     setText("#hero-version", `v${beta.version}`);
     await loadChangelog(builds[0].manifest);

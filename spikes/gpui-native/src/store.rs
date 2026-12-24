@@ -223,8 +223,21 @@ impl FileStore {
     }
 
     fn write_resolved(&self, path: &Path, is_config: bool, bytes: &[u8]) -> io::Result<()> {
+        self.write_resolved_with_strict(path, is_config, bytes, atomic_write_strict)
+    }
+
+    fn write_resolved_with_strict(
+        &self, path: &Path, is_config: bool, bytes: &[u8],
+        strict: impl FnOnce(&Path, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
         if !is_config {
             self.check_library_root()?;
+        }
+        if path.file_name().is_some_and(|name| name == "links.json")
+            && path.parent().and_then(Path::parent).and_then(Path::file_name)
+                .is_some_and(|name| name == "boards")
+        {
+            return strict(path, bytes);
         }
         atomic_write_robust(path, bytes)
     }
@@ -543,6 +556,17 @@ impl Store for FileStore {
             .collect()
     }
 
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        let _publication = BLOB_PUBLICATION_LOCK.lock().unwrap();
+        let (from, _) = self.resolve(from, false)?;
+        let (to, _) = self.resolve(to, false)?;
+        if to.exists() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} is taken", to.display())));
+        }
+        if let Some(parent) = to.parent() { fs::create_dir_all(parent)?; }
+        fs::rename(from, to)
+    }
+
     fn remove(&self, name: &str) -> io::Result<()> {
         let _publication = BLOB_PUBLICATION_LOCK.lock().unwrap();
         let (path, _) = self.resolve(name, false)?;
@@ -648,25 +672,40 @@ mod tests {
     }
 
     #[test]
-    fn strict_replacement_preserves_the_destination_after_busy_retries() {
+    fn links_json_keeps_previous_bytes_during_interruption_and_busy_rename() {
         let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("workspace.json");
-        fs::write(&dest, b"previous complete manifest").unwrap();
+        let store = FileStore::with_roots(dir.path().into(), Arc::new(RwLock::new(dir.path().into())));
+        let name = "boards/b1/links.json";
+        let before = br#"{"version":1,"links":{}}"#;
+        let after = br#"{"version":1,"links":{"new":{}}}"#;
+        store.write(name, before).unwrap();
+        let (dest, is_config) = store.resolve(name, false).unwrap();
+
+        // Simulate an interruption after the replacement was synced and before rename.
+        let (staged, _) = write_temp_sibling(&dest, after).unwrap();
+        assert_eq!(store.read(name).as_deref(), Some(before.as_slice()));
+        assert_eq!(fs::read(&staged).unwrap(), after);
+        fs::remove_file(staged).unwrap();
+
         let mut attempts = 0;
-        let err = atomic_write_strict_with(&dest, b"new manifest", |_, _| {
-            retry_rename(
-                || {
-                    attempts += 1;
-                    Err(io::ErrorKind::PermissionDenied.into())
-                },
-                |_| {},
-            )
+        let err = store.write_resolved_with_strict(&dest, is_config, after, |path, bytes| {
+            atomic_write_strict_with(path, bytes, |_, _| {
+                retry_rename(
+                    || {
+                        attempts += 1;
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    },
+                    |_| {},
+                )
+            })
         })
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(attempts, 5);
-        assert_eq!(fs::read(dest).unwrap(), b"previous complete manifest");
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(store.read(name).as_deref(), Some(before.as_slice()));
+        assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 1);
+        store.write(name, after).unwrap();
+        assert_eq!(store.read(name).as_deref(), Some(after.as_slice()));
     }
 
     #[test]

@@ -104,8 +104,10 @@ export function createEditing(o: EditingOptions): Editing {
   // Comment changes can also be pending when the board canvas is read-only.
   const onBeforeUnload = (e: BeforeUnloadEvent) => {
     const before = o.app.pending();
-    if (!before.unsent && before.uploads.length === 0) return;
-    o.app.flush();
+    const dirtyFiles = (o.platform.files?.pendingWrites ?? 0) > 0;
+    if (!before.unsent && before.uploads.length === 0 && !dirtyFiles) return;
+    if (before.unsent || before.uploads.length > 0) o.app.flush();
+    o.platform.files?.flush?.();
     const p = o.app.pending();
     if (!p.unsent && p.uploads.length === 0) return;
     e.preventDefault();

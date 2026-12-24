@@ -65,6 +65,7 @@ impl State {
 
 /// Cancel imports and delete the scratch board of the one that was running.
 pub(crate) fn cancel(core: &mut Core) {
+    cut!();
     core.pur_page.cancel();
     for (_, staging) in &core.pur_page.abandoned {
         remove_staging(core, &staging);
@@ -73,6 +74,7 @@ pub(crate) fn cancel(core: &mut Core) {
 
 /// A job whose result is dropped (cancelled): delete its scratch board now the worker is done.
 pub(crate) fn sweep(core: &mut Core, job_id: u64) {
+    cut!();
     let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut core.pur_page.abandoned).into_iter().partition(|(id, _)| *id == job_id);
     core.pur_page.abandoned = keep;
     for (_, staging) in done {
@@ -91,6 +93,7 @@ pub(crate) fn can_import_here(core: &Core) -> bool {
 
 /// Show the "into this board or new board" choice for dropped board files (adds to an open dialog).
 pub(crate) fn request(core: &mut Core, files: Vec<(String, Vec<u8>)>) -> Vec<Effect> {
+    cut!();
     if core.dialog != Some(Panel::ImportChoice) {
         core.pur_page.pending.clear();
     }
@@ -189,6 +192,7 @@ pub(crate) fn on_finish(
     progress: Progress,
     result: Result<PreparedBoardImport, String>,
 ) -> Vec<Effect> {
+    cut!();
     let running = core.pur_page.running.take();
     let staging = running.as_ref().map_or_else(|| progress.board_id.clone(), |r| r.staging.clone());
     let outcome = match (result, running.as_ref()) {
@@ -380,6 +384,7 @@ fn button(id: &str, label: String, kind: ButtonKind) -> Node {
 
 /// Build the choice dialog for dropped board files.
 pub fn build(core: &Core) -> Option<Node> {
+    cut!();
     if core.dialog != Some(Panel::ImportChoice) {
         return None;
     }
@@ -424,6 +429,7 @@ pub fn build(core: &Core) -> Option<Node> {
 
 /// Handle the dialog buttons: into this board (default), board, cancel or close.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    cut!();
     if core.dialog != Some(Panel::ImportChoice) || value != Value::Click {
         return Vec::new();
     }

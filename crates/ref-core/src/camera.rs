@@ -74,6 +74,30 @@ impl Camera {
         }
     }
 
+    /// This camera held so that `extent` (`[left, top, right, bottom]`, world) cannot be lost from `area` (`[x, y, w, h]`,
+    /// screen): on each axis all of it stays in the area, or as much as half the area when it is larger than that, and it is
+    /// never smaller than a quarter of its fitted size. `before` is the camera the person came from.
+    pub fn kept(self, before: Camera, extent: [f64; 4], area: [f64; 4]) -> Camera {
+        if area[2] <= 0. || area[3] <= 0. || extent.iter().any(|v| !v.is_finite()) {
+            return self;
+        }
+        let least = Camera::fit(extent, area).zoom / 4.;
+        let mut camera = self;
+        if camera.zoom < least && camera.zoom < before.zoom {
+            // At the limit already: the wheel changes nothing (zooming back around the centre would drift).
+            if before.zoom <= least * 1.001 { camera = Camera { flip_x: self.flip_x, ..before }; }
+            else { camera = camera.zoom_at([area[0] + area[2] / 2., area[1] + area[3] / 2.], least); }
+        }
+        let shown = camera.rect_to_screen([extent[0], extent[1], extent[2] - extent[0], extent[3] - extent[1]]);
+        let push = |at: f64, size: f64, from: f64, room: f64| {
+            let keep = size.min(room / 2.);
+            (from + keep - (at + size)).max(0.) + (from + room - keep - at).min(0.)
+        };
+        camera.x += push(shown[0], shown[2], area[0], area[2]);
+        camera.y += push(shown[1], shown[3], area[1], area[3]);
+        camera
+    }
+
     /// Camera after the canvas area changes from `old` to `new` (`[x, y, w, h]`) with
     /// `scaleSceneOnResize`: zoom scales by the smaller side ratio and the world point at the
     /// old centre stays at the new centre, so the scene keeps its proportion in the window (`#126`).
@@ -329,5 +353,27 @@ mod tests {
         for (actual, expected) in bounds.into_iter().zip([-2., -wing - 2., 102., wing + 2.]) {
             assert!((actual - expected).abs() < 1e-9, "{bounds:?}");
         }
+    }
+
+    #[test]
+    fn a_kept_camera_never_loses_the_drawing() {
+        let (extent, area) = ([0., 0., 400., 800.], [100., 0., 1000., 800.]);
+        let fit = Camera::fit(extent, area);
+        let seen = |c: Camera| {
+            let r = c.rect_to_screen([0., 0., 400., 800.]);
+            let side = |at: f64, size: f64, from: f64, room: f64| ((at + size).min(from + room) - at.max(from)) / size.min(room / 2.);
+            [side(r[0], r[2], area[0], area[2]), side(r[1], r[3], area[1], area[3])]
+        };
+        assert_eq!(fit.kept(fit, extent, area), fit, "a view that shows it is left alone");
+        for by in [[9e4, 0.], [-9e4, 0.], [0., 9e4], [-9e4, -9e4]] {
+            for zoom in [fit.zoom, fit.zoom / 3., 6.] {
+                let far = Camera { x: fit.x + by[0], y: fit.y + by[1], zoom, flip_x: false };
+                assert!(seen(far.kept(fit, extent, area)).iter().all(|v| *v > 0.999), "{by:?} {zoom}");
+            }
+        }
+        // Zooming out stops at a quarter of the fitted size, and one more turn of the wheel moves nothing.
+        let small = fit.zoom_at([150., 90.], fit.zoom / 50.).kept(fit, extent, area);
+        assert!((small.zoom - fit.zoom / 4.).abs() < 1e-9);
+        assert_eq!(small.zoom_at([150., 90.], small.zoom / 1.2).kept(small, extent, area), small);
     }
 }

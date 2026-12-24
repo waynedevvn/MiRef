@@ -1,7 +1,7 @@
 // TypeScript mirrors of crates/ref-core/src/ui.rs (serde internally tagged, camelCase).
 
 export type Tone = 'normal' | 'muted' | 'error';
-export type TextStyle = 'captionWrap' | 'tabularValue';
+export type TextStyle = 'captionWrap' | 'tabularValue' | 'code';
 export type ButtonKind = 'surface' | 'ghost' | 'gold' | 'goldSoft' | 'dangerQuiet';
 export type BrandKind = 'mark' | 'wordmark';
 export type ToastTone = 'notice' | 'progress' | 'warn' | 'error';
@@ -230,6 +230,10 @@ export interface BrandWidget {
   kind: BrandKind;
 }
 
+export interface SpacerWidget {
+  type: 'spacer';
+}
+
 export interface DividerWidget {
   type: 'divider';
 }
@@ -238,6 +242,8 @@ export interface PopoverWidget {
   type: 'popover';
   trigger: UiNode;
   open: boolean;
+  /** Panel width in px; absent keeps the default menu width. */
+  width?: number;
 }
 
 export function isPopoverWidget(widget: Widget): widget is PopoverWidget {
@@ -260,6 +266,11 @@ export interface TabsWidget {
   style: TabStyle;
 }
 
+export interface BoardMarkWidget {
+  type: 'boardMark';
+  state: 'opening' | 'locked' | 'waiting' | 'problem' | 'ended';
+}
+
 export interface KbdWidget {
   type: 'kbd';
   keys: string;
@@ -279,6 +290,7 @@ export interface StepperWidget {
 export interface GridWidget {
   type: 'grid';
   minWidth: number;
+  maxRows?: number;
 }
 
 export interface ToggleWidget {
@@ -317,6 +329,7 @@ export interface Spectrum {
 export interface ColorsWidget {
   type: 'colors';
   label: string;
+  compact?: boolean;
   swatches: Choice[];
   value: string;
   clearable: boolean;
@@ -383,9 +396,11 @@ export type KnownWidget =
   | ToastWidget
   | BrandWidget
   | DividerWidget
+  | SpacerWidget
   | PopoverWidget
   | MenuWidget
   | TabsWidget
+  | BoardMarkWidget
   | KbdWidget
   | StepperWidget
   | GridWidget
@@ -404,6 +419,8 @@ export interface UiNode {
   id: string;
   widget: Widget;
   children: UiNode[];
+  /** Optional trigger row id this node (e.g. `ctx:submenu`) is anchored to. */
+  anchor?: string;
 }
 
 /**

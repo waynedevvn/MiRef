@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 license = "PolyForm-Noncommercial-1.0.0 OR LicenseRef-PolyForm-Internal-Use-1.0.0"
 
+[features]
+# See ref-core: no light weight in the build, its text is drawn in Regular.
+embed = []
+
 [dependencies]
 etagere = "0.2"
 fdsm = "0.8"

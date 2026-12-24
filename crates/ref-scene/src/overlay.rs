@@ -310,40 +310,23 @@ pub fn overlay_with(
         }
     }
 
-    // 2. Media playback badges (GIF / video).
+    // 2. Playback badges on videos.
     for (i, badge) in core.media_badges().into_iter().enumerate() {
-        let [x, y, w, h] = badge.rect.map(|v| v as f32);
-        if let Some(state) = badge.state {
-            let inset = theme::VIDEO_BADGE[3];
-            parts.push(Part::Label {
-                key: format!("media-badge-{i}"),
-                at: [x + inset, y + h - inset],
-                anchor: LabelAnchor::BottomLeft,
-                style: LabelStyle::MediaBadge,
-                text: state.into(),
-                secondary: Some(badge.text),
-                bg: Some(resolve(theme::MEDIA_BADGE_BG)),
-                border: Some(resolve(theme::LINE)),
-                color: Some(resolve(theme::INK_STRONG)),
-                dot: Some(resolve(if badge.playing { theme::LIVE } else { theme::MUTED })),
-                opacity: 1.0,
-            });
-        } else {
-            let inset = theme::GIF_BADGE[3];
-            parts.push(Part::Label {
-                key: format!("media-badge-{i}"),
-                at: [x + w - inset, y + h - inset],
-                anchor: LabelAnchor::BottomRight,
-                style: LabelStyle::MediaBadge,
-                text: badge.text,
-                secondary: None,
-                bg: Some(resolve(theme::MEDIA_BADGE_BG)),
-                border: Some(resolve(theme::LINE)),
-                color: Some(resolve(theme::MUTED)),
-                dot: None,
-                opacity: 1.0,
-            });
-        }
+        let [x, y, _, h] = badge.rect.map(|v| v as f32);
+        let inset = theme::VIDEO_BADGE[3];
+        parts.push(Part::Label {
+            key: format!("media-badge-{i}"),
+            at: [x + inset, y + h - inset],
+            anchor: LabelAnchor::BottomLeft,
+            style: LabelStyle::MediaBadge,
+            text: badge.state.into(),
+            secondary: Some(badge.text),
+            bg: Some(resolve(theme::MEDIA_BADGE_BG)),
+            border: Some(resolve(theme::LINE)),
+            color: Some(resolve(theme::INK_STRONG)),
+            dot: Some(resolve(if badge.playing { theme::LIVE } else { theme::MUTED })),
+            opacity: 1.0,
+        });
     }
 
     // 3. Rotate angle HUD or active drag ghosts, guides, coordinate HUD and snap pill.
@@ -502,12 +485,7 @@ pub fn overlay_with(
         let caret = shape.rect;
         has_text_edit = true;
         let mut text_angle = 0.0f32;
-        if let Some(board) = core.board()
-            && let [selected_id] = core.selection()
-            && let Some(item) = board.get(selected_id)
-            && matches!(item.kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse)
-        {
-            let on_scr = ref_core::text::on_screen(item, cam.zoom);
+        if let Some(on_scr) = core.edited_text_item() {
             text_angle = ref_core::text::screen_angle(&on_scr, &cam) as f32;
             let mut sel_idx = 0usize;
             for (rect, is_caret) in core.text_selection_rects(&on_scr) {

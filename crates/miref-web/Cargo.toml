@@ -38,3 +38,5 @@ wasm-bindgen-test = "0.3"
 # Local testing only (debug builds): localhost links and loopback http relays. ref-core refuses it in release.
 dev-links = ["ref-core/dev-links"]
 external-locales = ["ref-core/external-locales"]
+# The page inside another app (scripts/build_embed.sh): never starts the network, so none of it is linked in.
+embed = ["ref-core/embed"]

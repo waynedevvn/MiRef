@@ -42,6 +42,8 @@ const BLOB_IO_CHUNK: usize = 64 * 1024;
 const TRAFFIC_FLUSH_CHUNK: u64 = 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
+/// How often add-device requests past their time are ended.
+const DEVICE_TICK: Duration = Duration::from_secs(5);
 /// How often in-memory counters (use, traffic) are written to disk.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -85,6 +87,8 @@ struct FileStamp {
 struct ConnHandle {
     node: [u8; 32],
     account: Option<[u8; 16]>,
+    /// The Hello of this connection had `cap_device_add()`.
+    device_cap: bool,
     tx: mpsc::Sender<Vec<u8>>,
     boards: HashSet<[u8; 16]>,
     conn: Connection,
@@ -120,6 +124,7 @@ struct PlannedDelivery {
 enum DeliveryTarget {
     Caller,
     Node([u8; 32]),
+    Account { account: [u8; 16], except: [u8; 32] },
     Subscribers(Vec<[u8; 32]>),
 }
 
@@ -394,6 +399,8 @@ async fn run_accept_loop(ep: Endpoint, shared: Arc<SharedState>, mut shutdown: w
     let mut purge_tick = tokio::time::interval(PURGE_INTERVAL);
     purge_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     purge_tick.tick().await;
+    let mut device_tick = tokio::time::interval(DEVICE_TICK);
+    device_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut flush_tick = tokio::time::interval(FLUSH_INTERVAL);
     flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     flush_tick.tick().await;
@@ -411,6 +418,29 @@ async fn run_accept_loop(ep: Endpoint, shared: Arc<SharedState>, mut shutdown: w
                     let mut k = s.keeper.lock().expect("keeper mutex poisoned");
                     let _ = k.purge_expired(now_ms());
                 }).await;
+            }
+            _ = device_tick.tick() => {
+                let s = Arc::clone(&shared);
+                let planned = tokio::task::spawn_blocking(move || {
+                    let mut k = s.keeper.lock().expect("keeper mutex poisoned");
+                    let now = now_ms();
+                    let out = k.expire_device_requests(now);
+                    plan_deliveries(&mut k, &s.metrics, [0; 32], None, false, out, now)
+                }).await;
+                if let Ok(planned) = planned && !planned.is_empty() {
+                    let mut stalled = Vec::new();
+                    {
+                        let mut hub = shared.hub.lock().expect("hub mutex poisoned");
+                        for item in planned {
+                            if let DeliveryTarget::Account { account, except } = item.target {
+                                send_to_account_in_hub(&mut hub, &account, &except, &item.encoded, &mut stalled);
+                            }
+                        }
+                    }
+                    for conn in stalled {
+                        conn.close(VarInt::from_u32(REASON_BUSY as u32), b"slow reader");
+                    }
+                }
             }
             _ = flush_tick.tick() => {
                 flush_keeper(&shared).await;
@@ -502,6 +532,7 @@ async fn accept_and_serve(incoming: Incoming, shared: Arc<SharedState>, shutdown
             ConnHandle {
                 node: peer_node,
                 account: None,
+                device_cap: false,
                 tx: out_tx.clone(),
                 boards: HashSet::new(),
                 conn: conn.clone(),
@@ -689,10 +720,18 @@ async fn run_certs_refresh_loop(verifier: Arc<AccountVerifier>, mut shutdown: wa
     }
 }
 
+/// How a connection says which account it is.
+enum AccountClaim {
+    /// A Google ID token bound to the device key.
+    Token(String),
+    /// The Google account id of a token this device showed before.
+    Known(String),
+}
+
 async fn handle_account_msg(
     conn_id: u64,
     peer_node: [u8; 32],
-    token: String,
+    claim: AccountClaim,
     caller_out: &mpsc::Sender<Vec<u8>>,
     shared: &Arc<SharedState>,
 ) -> Result<()> {
@@ -712,34 +751,62 @@ async fn handle_account_msg(
         prune_banned_hub_memberships(shared, &boards, &nodes);
     }
 
+    let mut device_frames: Option<[u8; 16]> = None;
     let resp = if banned {
-        drop(token);
         shared.metrics.inc_refusal(REASON_BANNED);
         FromKeeper::Account { ok: false, why: REASON_BANNED }
     } else if !allowed {
-        drop(token);
         shared.metrics.inc_refusal(REASON_RATE_LIMITED);
         FromKeeper::Account { ok: false, why: REASON_RATE_LIMITED }
     } else if let Some(verifier) = &shared.account_verifier {
-        let v = Arc::clone(verifier);
-        let now_secs = (now_ms() / 1000) as i64;
-        let (mut res, token) = tokio::task::spawn_blocking(move || {
-            let r = v.verify(&token, &peer_node, now_secs);
-            (r, token)
-        })
-        .await?;
-        if res == Err(VerifyError::UnknownKey) && verifier.try_claim_miss_refresh() {
-            if verifier.refresh_certs().await.is_ok() {
+        let s = Arc::clone(shared);
+        let res = match claim {
+            AccountClaim::Token(token) => {
                 let v = Arc::clone(verifier);
                 let now_secs = (now_ms() / 1000) as i64;
-                res = tokio::task::spawn_blocking(move || v.verify(&token, &peer_node, now_secs))
+                let (mut res, token) = tokio::task::spawn_blocking(move || {
+                    let r = v.verify(&token, &peer_node, now_secs);
+                    (r, token)
+                })
+                .await?;
+                if res == Err(VerifyError::UnknownKey) && verifier.try_claim_miss_refresh() {
+                    if verifier.refresh_certs().await.is_ok() {
+                        let v = Arc::clone(verifier);
+                        let now_secs = (now_ms() / 1000) as i64;
+                        res = tokio::task::spawn_blocking(move || v.verify(&token, &peer_node, now_secs))
+                            .await?;
+                    } else {
+                        drop(token);
+                    }
+                } else {
+                    drop(token);
+                }
+                if let Ok(acct) = res {
+                    let saved = tokio::task::spawn_blocking(move || {
+                        let root = s.keeper.lock().expect("keeper mutex poisoned").root().to_owned();
+                        crate::devices::remember(&root, &peer_node, acct, now_ms())
+                    })
                     .await?;
-            } else {
-                drop(token);
+                    if let Err(e) = saved {
+                        // The device shows a token again next time.
+                        eprintln!("miref-keeper: cannot remember a device: {e:#}");
+                    }
+                }
+                res
             }
-        } else {
-            drop(token);
-        }
+            AccountClaim::Known(sub) => {
+                let acct = verifier.account_of(&sub);
+                tokio::task::spawn_blocking(move || {
+                    let root = s.keeper.lock().expect("keeper mutex poisoned").root().to_owned();
+                    let Some(acct) = acct else {
+                        crate::devices::forget(&root, &peer_node);
+                        return Err(VerifyError::MissingSubject);
+                    };
+                    crate::devices::resume(&root, &peer_node, acct, now_ms()).then_some(acct).ok_or(VerifyError::TooOld)
+                })
+                .await?
+            }
+        };
 
         match res {
             Ok(acct) => {
@@ -762,6 +829,7 @@ async fn handle_account_msg(
                     })
                     .await?;
                 }
+                device_frames = Some(acct);
                 FromKeeper::Account { ok: true, why: REASON_OK }
             }
             Err(_) => {
@@ -774,16 +842,71 @@ async fn handle_account_msg(
             }
         }
     } else {
-        drop(token);
         FromKeeper::Account { ok: false, why: REASON_NOT_ALLOWED }
     };
 
-    let encoded = kwire::encode(&resp)?;
-    caller_out
-        .send(encoded)
-        .await
-        .map_err(|_| anyhow!("caller outbox closed"))?;
+    // Any refusal leaves the connection without an account, as the client assumes: a device switching accounts
+    // while banned or rate limited must not go on as the old one (review devsync-w1 #4).
+    if matches!(resp, FromKeeper::Account { ok: false, .. }) {
+        let mut hub = shared.hub.lock().expect("hub mutex poisoned");
+        if let Some(c) = hub.conns.get_mut(&conn_id) {
+            c.account = None;
+        }
+    }
+    let ended = end_lost_account_sessions(conn_id, peer_node, shared).await?;
+    // Open add-device requests (and an answer that came while away) go to a device that can read them.
+    let mut device_msgs = Vec::new();
+    if let Some(acct) = device_frames
+        && shared.hub.lock().expect("hub mutex poisoned").conns.get(&conn_id).is_some_and(|c| c.device_cap)
+    {
+        let s = Arc::clone(shared);
+        device_msgs = tokio::task::spawn_blocking(move || {
+            let mut keeper = s.keeper.lock().expect("keeper mutex poisoned");
+            keeper.device_account_verified(acct, peer_node, now_ms())
+        })
+        .await?;
+    }
+    for msg in std::iter::once(resp).chain(ended).chain(device_msgs.into_iter().map(|(_, m)| m)) {
+        caller_out.send(kwire::encode(&msg)?).await.map_err(|_| anyhow!("caller outbox closed"))?;
+    }
     Ok(())
+}
+
+/// After the account of a connection changed: close the boards it had open only through the account entry of
+/// another account, so no later push reaches it. Returns the refusals to send.
+async fn end_lost_account_sessions(
+    conn_id: u64,
+    peer_node: [u8; 32],
+    shared: &Arc<SharedState>,
+) -> Result<Vec<FromKeeper>> {
+    let (account, open): (_, Vec<[u8; 16]>) = {
+        let hub = shared.hub.lock().expect("hub mutex poisoned");
+        let Some(c) = hub.conns.get(&conn_id) else {
+            return Ok(Vec::new());
+        };
+        (c.account, c.boards.iter().copied().collect())
+    };
+    if open.is_empty() {
+        return Ok(Vec::new());
+    }
+    let s = Arc::clone(shared);
+    let lost = tokio::task::spawn_blocking(move || {
+        let mut keeper = s.keeper.lock().expect("keeper mutex poisoned");
+        keeper.account_changed(&peer_node, &open, account, now_ms())
+    })
+    .await?;
+    if lost.is_empty() {
+        return Ok(Vec::new());
+    }
+    {
+        let mut hub = shared.hub.lock().expect("hub mutex poisoned");
+        if let Some(c) = hub.conns.get_mut(&conn_id) {
+            c.boards.retain(|keep| !lost.contains(keep));
+        }
+    }
+    // Keeps the session when another connection of this device still has the board open.
+    cleanup_connection(peer_node, lost.iter().copied().collect(), shared).await;
+    Ok(lost.into_iter().map(|keep| FromKeeper::Refused { keep, why: REASON_NOT_ALLOWED }).collect())
 }
 
 async fn process_control_msg(
@@ -793,8 +916,34 @@ async fn process_control_msg(
     caller_out: &mpsc::Sender<Vec<u8>>,
     shared: &Arc<SharedState>,
 ) -> Result<()> {
-    if let ToKeeper::Account { token } = msg {
-        return handle_account_msg(conn_id, peer_node, token, caller_out, shared).await;
+    let msg = match msg {
+        ToKeeper::Account { token } => {
+            return handle_account_msg(conn_id, peer_node, AccountClaim::Token(token), caller_out, shared).await;
+        }
+        ToKeeper::AccountResume { sub } => {
+            return handle_account_msg(conn_id, peer_node, AccountClaim::Known(sub), caller_out, shared).await;
+        }
+        msg => msg,
+    };
+
+    if let ToKeeper::Hello { caps, .. } = &msg {
+        let cap = caps.contains(&ref_keep::cap_device_add());
+        let mut hub = shared.hub.lock().expect("hub mutex poisoned");
+        if let Some(c) = hub.conns.get_mut(&conn_id) {
+            c.device_cap = cap;
+        }
+    }
+    // The key register and the relay are for connections that said they know them.
+    if let Some(refusal) = refuse_without_device_cap(conn_id, &msg, shared) {
+        shared.metrics.inc_refusal(REASON_NOT_ALLOWED);
+        caller_out.send(kwire::encode(&refusal)?).await.map_err(|_| anyhow!("caller outbox closed"))?;
+        return Ok(());
+    }
+    match &msg {
+        ToKeeper::KeyReg { .. } => shared.metrics.inc_key_reg(),
+        ToKeeper::DeviceAsk { req, .. } if !req.is_empty() => shared.metrics.inc_device_ask(),
+        ToKeeper::DeviceAnswer { .. } => shared.metrics.inc_device_answer(),
+        _ => {}
     }
 
     let closed_keep = match &msg {
@@ -827,7 +976,7 @@ async fn process_control_msg(
     // (another connection of the same node does not count).
     if let Some(refusal) = refuse_unless_open_here(conn_id, &msg, shared) {
         let encoded = kwire::encode(&refusal)?;
-        if let FromKeeper::Refused { why, .. } | FromKeeper::Nack { why, .. } = refusal {
+        if let FromKeeper::Refused { why, .. } | FromKeeper::Nack { why, .. } | FromKeeper::CardAck { why, .. } = refusal {
             shared.metrics.inc_refusal(why);
         }
         caller_out.send(encoded).await.map_err(|_| anyhow!("caller outbox closed"))?;
@@ -857,6 +1006,18 @@ async fn process_control_msg(
     dispatch_deliveries(conn_id, peer_node, caller_out, deliveries, shared).await
 }
 
+fn refuse_without_device_cap(conn_id: u64, msg: &ToKeeper, shared: &SharedState) -> Option<FromKeeper> {
+    let refusal = match msg {
+        ToKeeper::KeyReg { .. } => FromKeeper::KeyReg { why: REASON_NOT_ALLOWED, r#gen: 0, kid: [0; 8] },
+        ToKeeper::DeviceAsk { id, .. } | ToKeeper::DeviceAnswer { id, .. } => {
+            FromKeeper::DeviceAck { id: *id, why: REASON_NOT_ALLOWED, left_ms: 0 }
+        }
+        _ => return None,
+    };
+    let hub = shared.hub.lock().expect("hub mutex poisoned");
+    (!hub.conns.get(&conn_id).is_some_and(|c| c.device_cap)).then_some(refusal)
+}
+
 fn conn_account(shared: &SharedState, conn_id: u64) -> Option<[u8; 16]> {
     let hub = shared.hub.lock().expect("hub mutex poisoned");
     hub.conns.get(&conn_id).and_then(|c| c.account)
@@ -870,11 +1031,14 @@ fn conn_has_open(shared: &SharedState, conn_id: u64, keep: &[u8; 16]) -> bool {
 fn refuse_unless_open_here(conn_id: u64, msg: &ToKeeper, shared: &SharedState) -> Option<FromKeeper> {
     let (keep, tag) = match msg {
         ToKeeper::Append { keep, tag, .. } | ToKeeper::Compact { keep, tag, .. } => (*keep, Some(*tag)),
-        ToKeeper::Blobs { keep } => (*keep, None),
+        ToKeeper::Blobs { keep } | ToKeeper::CardPut { keep, .. } | ToKeeper::CardGet { keep } => (*keep, None),
         _ => return None,
     };
     if conn_has_open(shared, conn_id, &keep) {
         return None;
+    }
+    if matches!(msg, ToKeeper::CardPut { .. } | ToKeeper::CardGet { .. }) {
+        return Some(FromKeeper::CardAck { keep, why: REASON_NOT_ALLOWED, rev: 0 });
     }
     Some(match tag {
         Some(tag) => FromKeeper::Nack { tag, why: REASON_NOT_ALLOWED },
@@ -892,6 +1056,12 @@ fn is_free_reply(resp: &FromKeeper) -> bool {
             | FromKeeper::Hello { .. }
             | FromKeeper::Account { .. }
             | FromKeeper::Heads { .. }
+            | FromKeeper::CardAck { .. }
+            | FromKeeper::KeyReg { .. }
+            | FromKeeper::DeviceAck { .. }
+            | FromKeeper::DeviceAsk { .. }
+            | FromKeeper::DeviceAnswer { .. }
+            | FromKeeper::DeviceGone { .. }
     )
 }
 
@@ -911,7 +1081,8 @@ fn plan_deliveries(
     for (target, resp) in responses {
         match &resp {
             FromKeeper::Ack { .. } if is_append => metrics.inc_append(),
-            FromKeeper::Refused { why, .. } | FromKeeper::Nack { why, .. } => {
+            FromKeeper::CardAck { why: REASON_OK, .. } => {}
+            FromKeeper::Refused { why, .. } | FromKeeper::Nack { why, .. } | FromKeeper::CardAck { why, .. } => {
                 metrics.inc_refusal(*why);
             }
             _ => {}
@@ -942,6 +1113,7 @@ fn plan_deliveries(
                 add_traffic(&mut board_bytes, &mut global_bytes, keep, wire_bytes);
                 DeliveryTarget::Node(node)
             }
+            Target::Account { account, except } => DeliveryTarget::Account { account, except },
             Target::Others => {
                 let subs: Vec<[u8; 32]> = keep
                     .map(|k| {
@@ -1036,6 +1208,9 @@ async fn dispatch_deliveries(
                         &mut stalled_conns,
                     );
                 }
+                DeliveryTarget::Account { account, except } => {
+                    send_to_account_in_hub(&mut hub, &account, &except, &item.encoded, &mut stalled_conns);
+                }
                 DeliveryTarget::Subscribers(nodes) => {
                     send_to_listeners(&mut hub, &nodes, caller_node, conn_id, item.keep, &item.encoded, &mut stalled_conns);
                 }
@@ -1079,6 +1254,21 @@ fn send_to_listeners(
             && c.boards.contains(&k)
             && c.tx.try_send(encoded.to_vec()).is_err()
         {
+            stalled.push(c.conn.clone());
+        }
+    }
+}
+
+/// Push to every connection of `account` that sent the add-device cap, except the device `except`.
+fn send_to_account_in_hub(
+    hub: &mut Hub,
+    account: &[u8; 16],
+    except: &[u8; 32],
+    encoded: &[u8],
+    stalled: &mut Vec<Connection>,
+) {
+    for c in hub.conns.values_mut() {
+        if c.account == Some(*account) && c.device_cap && &c.node != except && c.tx.try_send(encoded.to_vec()).is_err() {
             stalled.push(c.conn.clone());
         }
     }
@@ -1421,7 +1611,7 @@ async fn handle_blob_put(
                             DeliveryTarget::Subscribers(nodes) => {
                                 send_to_listeners(&mut hub, &nodes, peer_node, conn_id, item.keep, &item.encoded, &mut stalled);
                             }
-                            DeliveryTarget::Caller => {}
+                            DeliveryTarget::Account { .. } | DeliveryTarget::Caller => {}
                         }
                     }
                 }
@@ -1525,8 +1715,16 @@ fn to_keeper_keep(msg: &ToKeeper) -> Option<[u8; 16]> {
         | ToKeeper::Append { keep, .. }
         | ToKeeper::Compact { keep, .. }
         | ToKeeper::Heads { keep, .. }
-        | ToKeeper::Blobs { keep } => Some(*keep),
-        ToKeeper::Hello { .. } | ToKeeper::Account { .. } => None,
+        | ToKeeper::Blobs { keep }
+        | ToKeeper::CardPut { keep, .. }
+        | ToKeeper::CardGet { keep } => Some(*keep),
+        ToKeeper::Hello { .. }
+        | ToKeeper::Account { .. }
+        | ToKeeper::AccountResume { .. }
+        | ToKeeper::Mine
+        | ToKeeper::KeyReg { .. }
+        | ToKeeper::DeviceAsk { .. }
+        | ToKeeper::DeviceAnswer { .. } => None,
     }
 }
 
@@ -1537,11 +1735,20 @@ fn from_keeper_keep(msg: &FromKeeper) -> Option<[u8; 16]> {
         | FromKeeper::Record { keep, .. }
         | FromKeeper::Entry { keep, .. }
         | FromKeeper::Heads { keep, .. }
-        | FromKeeper::Blobs { keep, .. } => Some(*keep),
+        | FromKeeper::Blobs { keep, .. }
+        | FromKeeper::Card { keep, .. } => Some(*keep),
         FromKeeper::Hello { .. }
         | FromKeeper::Ack { .. }
         | FromKeeper::Nack { .. }
-        | FromKeeper::Account { .. } => None,
+        | FromKeeper::Account { .. }
+        | FromKeeper::Mine { .. }
+        | FromKeeper::KeyReg { .. }
+        | FromKeeper::DeviceAck { .. }
+        | FromKeeper::DeviceAsk { .. }
+        | FromKeeper::DeviceAnswer { .. }
+        | FromKeeper::DeviceGone { .. }
+        // All-zero when it refuses a `Mine`.
+        | FromKeeper::CardAck { .. } => None,
     }
 }
 
@@ -1619,7 +1826,7 @@ mod tests {
             keeper: KeeperAddr { node: keeper_node, relay: "https://r.example".into() },
             acl_hash: [0u8; 32],
             off: false,
-            moved: None,
+            moved: None, deleted: false,
         };
         let acl = Acl {
             nodes: vec![
@@ -1636,6 +1843,7 @@ mod tests {
             }],
             prev_keys: vec![],
             seal_vv: vec![],
+            account: None,
         };
         let rec = sign(&head, &acl, &owner).unwrap();
         let snap = seal_entry(&kid, KIND_SNAPSHOT, 1, 0, &bck, &Payload { node: owner_pk, name: "o".into(), doc: b"s".to_vec() }, &owner).unwrap();

@@ -4,6 +4,9 @@ use crate::theme;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// The cursor colour of everyone who never chose one.
+pub(crate) const DEFAULT_USER_COLOR: &str = "#2458d3";
+
 /// A setting's serializable value.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -87,7 +90,7 @@ pub struct Spec {
     pub default: Default,
 }
 
-/// PureRef's Settings sidebar pages (v2 §2.1), in sidebar order; `Spec::group` of the v2 settings.
+/// Legacy headings for the settings schema. The dialog's tab and sub-page layout lives in the panel.
 pub const PAGES: [&str; 7] = [
     tr_key("Performance"),
     tr_key("Appearance"),
@@ -98,7 +101,7 @@ pub const PAGES: [&str; 7] = [
     tr_key("System"),
 ];
 
-/// Return the desktop settings schema in UI order.
+/// Return the settings schema in its original group order.
 pub fn specs() -> &'static [Spec] {
     static SPECS: &[Spec] = &[
         Spec {
@@ -229,7 +232,7 @@ pub fn specs() -> &'static [Spec] {
             group: tr_key("Profile"),
             scope: Scope::User,
             kind: Kind::Color { allow_empty: false },
-            default: Default::Str("#2458d3"),
+            default: Default::Str(DEFAULT_USER_COLOR),
         },
         Spec {
             key: "gridSize",
@@ -290,6 +293,14 @@ pub fn specs() -> &'static [Spec] {
         },
         Spec {
             key: "overlayClickThrough",
+            label: "",
+            group: "Internal",
+            scope: Scope::Device,
+            kind: Kind::Bool,
+            default: Default::Bool(false),
+        },
+        Spec {
+            key: crate::modes::SKIP_CLICK_THROUGH_CONFIRM,
             label: "",
             group: "Internal",
             scope: Scope::Device,
@@ -466,25 +477,33 @@ pub fn specs() -> &'static [Spec] {
         },
         Spec {
             key: "syncConnection",
-            label: tr_key("Connection"),
-            group: tr_key("Advanced"),
+            label: tr_key("Local network only"),
+            group: tr_key("Network"),
             scope: Scope::Device,
-            kind: Kind::Choice(&[("lan", tr_key("LAN only")), ("internet", tr_key("Internet"))]),
-            default: Default::Str("lan"),
+            kind: Kind::Choice(&[("internet", tr_key("Anyone, anywhere")), ("lan", tr_key("Only people on my network"))]),
+            default: Default::Str("internet"),
         },
         // "Keep online" on a newly shared board (spec D2).
         Spec {
             key: "keepDefault",
-            label: "",
-            group: tr_key("Advanced"),
+            label: tr_key("Keep shared boards online"),
+            group: "Internal",
             scope: Scope::User,
             kind: Kind::Choice(&[("ask", "Ask"), ("always", "Always"), ("never", "Never")]),
             default: Default::Str("ask"),
         },
         Spec {
+            key: "onlineSavingMigrated",
+            label: "onlineSavingMigrated",
+            group: "Internal",
+            scope: Scope::Device,
+            kind: Kind::Bool,
+            default: Default::Bool(false),
+        },
+        Spec {
             key: "syncRelayUrl",
-            label: tr_key("Relay URL"),
-            group: tr_key("Advanced"),
+            label: tr_key("Custom relay server (for IT)"),
+            group: tr_key("Network"),
             scope: Scope::Device,
             kind: Kind::Text { max_len: 512 },
             default: Default::Str(""),
@@ -683,7 +702,8 @@ pub fn specs() -> &'static [Spec] {
             group: tr_key("Window"),
             scope: Scope::Device,
             kind: Kind::Bool,
-            default: Default::Bool(true),
+            // Mac apps let a window be dragged while it is large; PureRef's lock stays the default elsewhere.
+            default: Default::Bool(!cfg!(target_os = "macos")),
         },
         Spec {
             key: "maximizeOverTaskbar",
@@ -798,8 +818,16 @@ pub fn specs() -> &'static [Spec] {
             default: Default::Int(10000),
         },
         Spec {
+            key: crate::linked_images::SETTING_KEY,
+            label: crate::linked_images::text::SETTING_LABEL,
+            group: tr_key("Images"),
+            scope: Scope::Device,
+            kind: Kind::Choice(&[("embed", crate::linked_images::text::CHOICE_COPY), ("link", crate::linked_images::text::CHOICE_LINK)]),
+            default: Default::Str("embed"),
+        },
+        Spec {
             key: "autoOptimizeImages",
-            label: tr_key("Auto optimize imported images"),
+            label: tr_key("Reduce imported image size"),
             group: tr_key("Images"),
             scope: Scope::User,
             kind: Kind::Bool,
@@ -828,6 +856,14 @@ pub fn specs() -> &'static [Spec] {
             scope: Scope::User,
             kind: Kind::Int { min: 50, max: 100 },
             default: Default::Int(90),
+        },
+        Spec {
+            key: "autoOptimizeRules",
+            label: tr_key("Optimize: custom rules"),
+            group: tr_key("Images"),
+            scope: Scope::User,
+            kind: Kind::Text { max_len: 8192 },
+            default: Default::Str(""),
         },
         Spec {
             key: "imageBorders",
@@ -1362,12 +1398,34 @@ pub fn save_key(
     let Some(value) = settings.values.get(key).cloned() else {
         anyhow::bail!("setting {key} disappeared after validation");
     };
+    write_keys(store, [(key, value)])
+}
+
+/// Persist one UI change spanning several legacy keys in a single write.
+pub(crate) fn save_keys(
+    store: &dyn crate::Store,
+    settings: &mut Settings,
+    values: &[(&str, Value)],
+) -> anyhow::Result<()> {
+    let mut staged = Settings::new();
+    let mut normalized = Vec::with_capacity(values.len());
+    for (key, value) in values {
+        staged.set(key, value.clone())?;
+        let actual = staged.values.get(*key).expect("validated setting");
+        normalized.push(((*key).to_owned(), actual.clone()));
+    }
+    write_keys(store, normalized.iter().map(|(key, value)| (key.as_str(), value.clone())))?;
+    settings.values.extend(normalized);
+    Ok(())
+}
+
+fn write_keys<'a>(store: &dyn crate::Store, values: impl IntoIterator<Item = (&'a str, Value)>) -> anyhow::Result<()> {
     let mut on_disk = store
         .read("settings.json")
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .map(|text| Settings::from_json(&text))
         .unwrap_or_else(Settings::new);
-    on_disk.values.insert(key.into(), value);
+    on_disk.values.extend(values.into_iter().map(|(key, value)| (key.into(), value)));
     store
         .write("settings.json", on_disk.to_json().as_bytes())
         .map_err(|err| anyhow::anyhow!("Could not save settings: {err}"))?;
@@ -1454,6 +1512,13 @@ mod tests {
         }
         let opacity = specs().iter().find(|s| s.key == "appOpacity").expect("appOpacity spec");
         assert!(matches!(opacity.scope, Scope::User));
+    }
+
+    #[test]
+    fn connection_defaults_to_internet_and_a_stored_lan_choice_stays() {
+        assert_eq!(Settings::new().get("syncConnection"), Some(&Value::Text("internet".into())));
+        let stored = Settings::from_json(r#"{"syncConnection":"lan"}"#);
+        assert_eq!(stored.get("syncConnection"), Some(&Value::Text("lan".into())));
     }
 
     #[test]

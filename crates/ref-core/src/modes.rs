@@ -239,10 +239,13 @@ impl Default for State {
 }
 
 impl State {
-    /// Effective window stacking level accounting for overlay mode's own pin preference.
+    /// Effective window stacking level: overlay mode honours its own pin preference; standalone
+    /// click-through keeps the window on top and restores `level` once turned off.
     pub fn effective_level(&self) -> WindowLevel {
         if self.overlay {
             if self.overlay_on_top { WindowLevel::Top } else { WindowLevel::Normal }
+        } else if self.transparent_to_mouse {
+            WindowLevel::Top
         } else {
             self.level
         }
@@ -390,8 +393,10 @@ pub(crate) fn window(core: &Core) -> Effect {
 /// `Panel::Overlay` UI id whose `Value::Click` runs [`click_through_off`] from the desktop shell.
 pub const CLICK_THROUGH_OFF: &str = "window:click-through-off";
 
+pub(crate) const SKIP_CLICK_THROUGH_CONFIRM: &str = "skipClickThroughConfirm";
+
 /// Idempotently turn every click-through off (standalone `TransparentToMouse` and overlay
-/// click-through). Exit paths — the unlock pill, window activation and the global hotkey — use
+/// click-through). Exit paths — the unlock pill and the global hotkey — use
 /// this instead of the toggling action so two exits in one turn can never re-enable it.
 pub fn click_through_off(core: &mut Core) -> Vec<Effect> {
     let mut effects = Vec::new();
@@ -405,6 +410,29 @@ pub fn click_through_off(core: &mut Core) -> Vec<Effect> {
     effects
 }
 
+pub(crate) fn enable_click_through(core: &mut Core) -> Vec<Effect> {
+    if core.board.is_none() || core.modes.effective_click_through() {
+        return Vec::new();
+    }
+    if core.modes.overlay {
+        return configure_overlay(core, core.modes.opacity, true);
+    }
+    let mut effects = core.cancel_gesture();
+    core.modes.transparent_to_mouse = true;
+    let key = core.shortcut_display(Action::TransparentToMouse)
+        .unwrap_or_else(|| crate::keys::display_for("ctrl+alt+o", core.platform));
+    effects.extend([
+        window(core),
+        Effect::Notice(format!(
+            "{} {key} {}",
+            crate::i18n::tr("Click-through on — press"),
+            crate::i18n::tr("to unlock"),
+        )),
+        Effect::View,
+    ]);
+    effects
+}
+
 /// Set the normal window stacking level and emit the matching window effect.
 pub fn set_level(core: &mut Core, level: WindowLevel) -> Vec<Effect> {
     core.modes.level = level;
@@ -413,10 +441,11 @@ pub fn set_level(core: &mut Core, level: WindowLevel) -> Vec<Effect> {
 
 fn persist_overlay(core: &mut Core) {
     let pct = (core.modes.opacity * 100.).round().clamp(0., 100.) as i64;
-    let _ = core.settings.set("overlayOpacity", Value::Int(pct));
-    let _ = core.settings.set("overlayClickThrough", Value::Bool(core.modes.click_through));
-    let _ = core.settings.set("overlayAlwaysOnTop", Value::Bool(core.modes.overlay_on_top));
-    let _ = core.store.write("settings.json", core.settings.to_json().as_bytes());
+    let _ = crate::settings::save_keys(&*core.store, &mut core.settings, &[
+        ("overlayOpacity", Value::Int(pct)),
+        ("overlayClickThrough", Value::Bool(core.modes.click_through)),
+        ("overlayAlwaysOnTop", Value::Bool(core.modes.overlay_on_top)),
+    ]);
 }
 
 /// Set overlay input and opacity, persisting both across restarts.
@@ -450,9 +479,10 @@ pub fn configure_slideshow(core: &mut Core, playing: bool, interval_ms: u64) -> 
 fn persist_slideshow(core: &mut Core) {
     let Some(slide) = core.modes.slideshow.as_ref() else { return };
     let (shuffle, ms) = (slide.shuffle, if slide.timer_on() { slide.interval_ms as i64 } else { 0 });
-    let _ = core.settings.set("slideshowShuffle", Value::Bool(shuffle));
-    let _ = core.settings.set("slideshowTimerMs", Value::Int(ms));
-    let _ = core.store.write("settings.json", core.settings.to_json().as_bytes());
+    let _ = crate::settings::save_keys(&*core.store, &mut core.settings, &[
+        ("slideshowShuffle", Value::Bool(shuffle)),
+        ("slideshowTimerMs", Value::Int(ms)),
+    ]);
 }
 
 /// Pause a running timer, resume a paused one, or start the remembered one when off.
@@ -511,16 +541,18 @@ pub(crate) fn cycle_order(core: &mut Core) -> Vec<Effect> {
     slide.random = next == "random";
     slide.history.clear();
     slide.refill();
-    let _ = core.settings.set("slideshowOrder", Value::Text(next.into()));
-    persist_slideshow(core);
+    let _ = crate::settings::save_key(
+        &*core.store, &mut core.settings, "slideshowOrder", Value::Text(next.into()),
+    );
     vec![Effect::View]
 }
 
 /// Cycle the idle fade: controls only, everything, always (`slideshowFadeMode`, `#97`).
 pub(crate) fn cycle_fade(core: &mut Core) -> Vec<Effect> {
     let next = match slideshow_fade_mode(core) { "controls" => "all", "all" => "always", _ => "controls" };
-    let _ = core.settings.set("slideshowFadeMode", Value::Text(next.into()));
-    let _ = core.store.write("settings.json", core.settings.to_json().as_bytes());
+    let _ = crate::settings::save_key(
+        &*core.store, &mut core.settings, "slideshowFadeMode", Value::Text(next.into()),
+    );
     vec![Effect::View]
 }
 
@@ -606,28 +638,19 @@ pub(crate) fn run(core: &mut Core, action: Action) -> Vec<Effect> {
             }
         }
         Action::TransparentToMouse => {
-            if core.modes.overlay {
-                core.modes.transparent_to_mouse = false;
-                return configure_overlay(core, core.modes.opacity, !core.modes.click_through);
+            if core.modes.effective_click_through() {
+                return click_through_off(core);
             }
-            // Home/Library renders no board shell, so no unlock pill: never go click-through there.
-            if core.board.is_none() && !core.modes.transparent_to_mouse {
+            if core.board.is_none() || core.dialog == Some(crate::ui::Panel::Overlay) {
                 return Vec::new();
             }
-            let mut effects = core.cancel_gesture();
-            core.modes.transparent_to_mouse = !core.modes.transparent_to_mouse;
-            effects.push(window(core));
-            if core.modes.transparent_to_mouse {
-                let key = core
-                    .shortcut_display(Action::TransparentToMouse)
-                    .unwrap_or_else(|| crate::keys::display_for("ctrl+alt+o", core.platform));
-                effects.push(Effect::Notice(format!(
-                    "{} {key} {}",
-                    crate::i18n::tr("Click-through on — press"),
-                    crate::i18n::tr("to unlock"),
-                )));
+            core.reload_shared_settings(&[SKIP_CLICK_THROUGH_CONFIRM]);
+            if setting(core, SKIP_CLICK_THROUGH_CONFIRM) {
+                return enable_click_through(core);
             }
-            effects.push(Effect::View);
+            core.setting_drafts.remove(crate::panels::overlay::CONFIRM_SKIP);
+            let mut effects = core.cancel_gesture();
+            effects.extend(core.open_dialog(crate::ui::Panel::Overlay, Vec::new()));
             effects
         }
         Action::LockWindow => {
@@ -922,6 +945,18 @@ mod tests {
         fn write(&self, _: &str, _: &[u8]) -> std::io::Result<()> { Ok(()) }
     }
 
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct MemStore(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+    impl Store for MemStore {
+        fn read(&self, name: &str) -> Option<Vec<u8>> { self.0.lock().unwrap().get(name).cloned() }
+        fn write(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+            self.0.lock().unwrap().insert(name.into(), bytes.to_vec());
+            Ok(())
+        }
+    }
+
     fn node(id: &str, x: f64, y: f64) -> Node {
         let mut node = crate::tool::place(Tool::Rectangle, [x, y], 1., 0).unwrap();
         node.id = id.into();
@@ -1164,17 +1199,6 @@ mod tests {
 
     #[test]
     fn overlay_pin_persistence_camera_lock_and_tab() {
-        use std::collections::BTreeMap;
-        use std::sync::{Arc, Mutex};
-        #[derive(Clone, Default)]
-        struct MemStore(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
-        impl Store for MemStore {
-            fn read(&self, name: &str) -> Option<Vec<u8>> { self.0.lock().unwrap().get(name).cloned() }
-            fn write(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-                self.0.lock().unwrap().insert(name.into(), bytes.to_vec());
-                Ok(())
-            }
-        }
         let store = MemStore::default();
         let mut c = Core::new(Box::new(store.clone()), 1);
         let mut img = node("img", 0., 0.);
@@ -1583,24 +1607,28 @@ mod tests {
         assert!(!c.modes.window_locked);
         assert!(fx.contains(&Effect::Perform(Action::LockWindow)));
 
+        c.settings.set(SKIP_CLICK_THROUGH_CONFIRM, Value::Bool(true)).unwrap();
         // TransparentToMouse (mod+t) outside overlay toggles standalone click-through without
-        // mutating overlay persistence or window transparency.
+        // mutating overlay persistence or window transparency, keeping the window on top while on
+        // and restoring the previous level when turned off.
         let fx = key(&mut c, "mod+t");
         assert!(c.modes.transparent_to_mouse);
         assert!(c.modes.effective_click_through());
         assert!(!c.modes.click_through);
+        assert_eq!(c.modes.effective_level(), WindowLevel::Top);
         assert!(fx.contains(&Effect::Window {
-            level: WindowLevel::Normal,
+            level: WindowLevel::Top,
             transparent: false,
             click_through: true,
             opacity: 1.,
         }));
         assert!(fx.iter().any(|e| matches!(e, Effect::Notice(_))));
 
-        // Pressing Ctrl+Alt+O turns standalone click-through off.
+        // Pressing Ctrl+Alt+O turns standalone click-through off and restores Normal level.
         let fx = key(&mut c, "ctrl+alt+o");
         assert!(!c.modes.transparent_to_mouse);
         assert!(!c.modes.effective_click_through());
+        assert_eq!(c.modes.effective_level(), WindowLevel::Normal);
         assert!(fx.contains(&Effect::Window {
             level: WindowLevel::Normal,
             transparent: false,
@@ -1619,6 +1647,39 @@ mod tests {
             click_through: false,
             opacity: 1.,
         }));
+
+        // Always-on-top stays Top after turning click-through off; Always-on-bottom restores Bottom.
+        set_level(&mut c, WindowLevel::Top);
+        let fx = key(&mut c, "mod+t");
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::Top,
+            transparent: false,
+            click_through: true,
+            opacity: 1.,
+        }));
+        let fx = key(&mut c, "mod+t");
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::Top,
+            transparent: false,
+            click_through: false,
+            opacity: 1.,
+        }));
+        set_level(&mut c, WindowLevel::Bottom);
+        let fx = key(&mut c, "mod+t");
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::Top,
+            transparent: false,
+            click_through: true,
+            opacity: 1.,
+        }));
+        let fx = key(&mut c, "mod+t");
+        assert!(fx.contains(&Effect::Window {
+            level: WindowLevel::Bottom,
+            transparent: false,
+            click_through: false,
+            opacity: 1.,
+        }));
+        set_level(&mut c, WindowLevel::Normal);
 
         // Inside overlay mode, TransparentToMouse toggles overlay click-through cleanly.
         key(&mut c, "mod+y");
@@ -1651,8 +1712,85 @@ mod tests {
     }
 
     #[test]
+    fn click_through_shortcut_waits_for_enter() {
+        let mut c = core(vec![node("a", 0., 0.)]);
+        let effects = key(&mut c, "mod+t");
+        assert!(!effects.iter().any(|effect| matches!(effect, Effect::Window { .. })));
+        assert_eq!(c.active_dialog(), Some(ui::Panel::Overlay));
+        let dialog = c.panel(ui::Panel::Overlay).unwrap();
+        assert!(matches!(dialog.widget, ui::Widget::Dialog { .. }));
+        assert!(matches!(dialog.find(crate::panels::overlay::CONFIRM_SKIP).unwrap().widget, crate::ui::Widget::Toggle { value: false, .. }));
+        let prev_platform = c.platform;
+        for (platform, expected) in [
+            (crate::Platform::Mac, format!("Press {} to turn this off.", crate::panels::overlay::CLICK_THROUGH_SHORTCUT)),
+            (crate::Platform::Windows, "Press Ctrl+Alt+O to turn this off.".to_owned()),
+        ] {
+            c.platform = platform;
+            let d = c.panel(ui::Panel::Overlay).unwrap();
+            match &d.find("transparent-to-mouse:help").unwrap().widget {
+                ui::Widget::Text { text, .. } => assert_eq!(text, &expected),
+                other => panic!("expected Text widget, got {other:?}"),
+            }
+        }
+        c.platform = prev_platform;
+        key(&mut c, "mod+t");
+        assert!(!c.modes.effective_click_through());
+
+        let effects = key(&mut c, "enter");
+        assert!(effects.iter().any(|effect| matches!(effect, Effect::Window { click_through: true, .. })));
+        assert!(c.modes.effective_click_through());
+        assert_eq!(c.active_dialog(), None);
+        assert!(!setting(&c, SKIP_CLICK_THROUGH_CONFIRM));
+        key(&mut c, "mod+t");
+        assert!(!c.modes.effective_click_through());
+        assert_eq!(c.active_dialog(), None);
+    }
+
+    #[test]
+    fn click_through_cancel_discards_the_checkbox() {
+        use crate::panels::overlay::{CONFIRM_CANCEL, CONFIRM_SKIP};
+        let mut c = core(vec![node("a", 0., 0.)]);
+        let click = |id: &str| Event::Ui(ui::Panel::Overlay, id.into(), ui::Value::Click);
+        let menu = || Event::Ui(ui::Panel::MainMenu, "menu:mode:transparent".into(), ui::Value::Click);
+        let escape = || Event::Key(keys::parse("escape").unwrap());
+        for event in [click(CONFIRM_CANCEL), click("transparent-to-mouse"), escape()] {
+            c.dispatch(menu(), &c.ui_state(false, false));
+            let dialog = c.panel(ui::Panel::Overlay).unwrap();
+            assert!(matches!(dialog.find(CONFIRM_SKIP).unwrap().widget, crate::ui::Widget::Toggle { value: false, .. }));
+            c.dispatch(click(CONFIRM_SKIP), &c.ui_state(false, false));
+            let effects = c.dispatch(event, &c.ui_state(false, false));
+            assert!(!effects.iter().any(|effect| matches!(effect, Effect::Window { .. })));
+            assert!(!c.modes.effective_click_through());
+            assert_eq!(c.active_dialog(), None);
+            assert!(!setting(&c, SKIP_CLICK_THROUGH_CONFIRM));
+        }
+    }
+
+    #[test]
+    fn click_through_ok_saves_skip_for_other_tabs_and_restarts() {
+        use crate::panels::overlay::{CONFIRM_OK, CONFIRM_SKIP};
+        let store = MemStore::default();
+        let mut c = core(vec![node("a", 0., 0.)]);
+        let mut other_tab = core(vec![node("b", 0., 0.)]);
+        c.store = Box::new(store.clone());
+        other_tab.store = Box::new(store.clone());
+        key(&mut c, "mod+t");
+        for id in [CONFIRM_SKIP, CONFIRM_OK] {
+            c.dispatch(Event::Ui(ui::Panel::Overlay, id.into(), ui::Value::Click), &c.ui_state(false, false));
+        }
+        assert!(c.modes.effective_click_through());
+        configure_overlay(&mut other_tab, 0.8, false);
+        assert!(setting(&Core::new(Box::new(store), 1), SKIP_CLICK_THROUGH_CONFIRM));
+
+        key(&mut other_tab, "mod+t");
+        assert_eq!(other_tab.active_dialog(), None);
+        assert!(other_tab.modes.effective_click_through());
+    }
+
+    #[test]
     fn click_through_always_has_a_way_out() {
         let mut c = core(vec![node("a", 0., 0.)]);
+        c.settings.set(SKIP_CLICK_THROUGH_CONFIRM, Value::Bool(true)).unwrap();
         // Overlay mode drops a leftover standalone click-through (its pill hides in overlay).
         key(&mut c, "mod+t");
         assert!(c.modes.transparent_to_mouse);

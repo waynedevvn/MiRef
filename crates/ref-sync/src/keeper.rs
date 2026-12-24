@@ -1,6 +1,7 @@
 //! Keeper transport client (`e18keep/1`): one connection per endpoint generation,
-//! opened only while at least one board is open through `keeper_open`, plus encrypted
-//! blob upload (`BlobPut`) and download (`BlobGet`) streams with chunked resume.
+//! opened while a board is open through `keeper_open` or the signed-in account keeps one
+//! (`keeper_account`), plus encrypted blob upload (`BlobPut`) and download (`BlobGet`) streams
+//! with chunked resume.
 //!
 //! # Cursor (`after`) ordering contract with the keeper (`crates/miref-keeper/src/board.rs`)
 //! - `Board::handle_append` assigns `seq = head_seq + 1` sequentially, replies
@@ -84,11 +85,69 @@ pub(crate) fn parse_addr(s: &str) -> Option<EndpointAddr> {
     crate::decode_peer(s)
 }
 
-/// Write one length-prefixed raw postcard frame on a keeper stream.
+const MAX_KEEPER_BATCH_BYTES: usize = 1024 * 1024;
+const MAX_KEEPER_BATCH_FRAMES: usize = 64;
+
+fn append_framed_limit(buf: &mut Vec<u8>, body: &[u8], max_frame_bytes: usize) -> Result<()> {
+    ensure!(body.len() <= max_frame_bytes, "keeper frame too large ({} bytes)", body.len());
+    buf.reserve(4 + body.len());
+    buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    buf.extend_from_slice(body);
+    Ok(())
+}
+
+fn append_framed(buf: &mut Vec<u8>, body: &[u8]) -> Result<()> {
+    append_framed_limit(buf, body, MAX_KEEPER_FRAME as usize)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BatchOutcome {
+    Ready,
+    Oversized,
+}
+
+/// Pack frames into `batch` in strict FIFO order without exceeding `max_batch_bytes` /
+/// `max_batch_frames` (a single valid frame larger than `max_batch_bytes` still goes alone).
+/// On an oversized later frame, stops without discarding the valid prefix already in `batch`.
+fn fill_batch(
+    batch: &mut Vec<u8>,
+    first: Vec<u8>,
+    carry: &mut Option<Vec<u8>>,
+    try_next: &mut impl FnMut() -> Option<Vec<u8>>,
+    max_frame_bytes: usize,
+    max_batch_bytes: usize,
+    max_batch_frames: usize,
+) -> BatchOutcome {
+    batch.clear();
+    if append_framed_limit(batch, &first, max_frame_bytes).is_err() {
+        return BatchOutcome::Oversized;
+    }
+    let mut count = 1usize;
+    while count < max_batch_frames && batch.len() < max_batch_bytes {
+        let Some(next) = try_next() else {
+            break;
+        };
+        if next.len() > max_frame_bytes {
+            return BatchOutcome::Oversized;
+        }
+        let framed_len = 4usize.saturating_add(next.len());
+        if batch.len().saturating_add(framed_len) > max_batch_bytes {
+            *carry = Some(next);
+            break;
+        }
+        if append_framed_limit(batch, &next, max_frame_bytes).is_err() {
+            return BatchOutcome::Oversized;
+        }
+        count += 1;
+    }
+    BatchOutcome::Ready
+}
+
+/// Write one length-prefixed raw postcard frame on a keeper stream in a single write.
 pub(crate) async fn write_raw(w: &mut SendStream, body: &[u8]) -> Result<()> {
-    ensure!(body.len() <= MAX_KEEPER_FRAME as usize, "keeper frame too large ({} bytes)", body.len());
-    w.write_all(&(body.len() as u32).to_be_bytes()).await?;
-    w.write_all(body).await?;
+    let mut buf = Vec::new();
+    append_framed(&mut buf, body)?;
+    w.write_all(&buf).await?;
     Ok(())
 }
 
@@ -170,7 +229,7 @@ fn peek_to_keeper(mut bytes: &[u8]) -> Option<OutgoingHeader> {
             let tag = take_varint_u32(&mut bytes)?;
             Some(OutgoingHeader::Tagged { tag, is_append: true })
         }
-        8 => Some(OutgoingHeader::Account),
+        8 | 16 => Some(OutgoingHeader::Account),
         0 | 1 | 2 | 6 | 7 => Some(OutgoingHeader::Other),
         _ => None,
     }
@@ -184,12 +243,17 @@ enum IncomingHeader {
     Ack { tag: u32, seq: u64 },
     Nack { tag: u32 },
     Account,
+    /// `Card` / `CardAck`: routed to the board of `keep` when one is open, else to the account.
+    Card { keep: [u8; 16] },
+    /// A frame that belongs to no board: `Mine`, `KeyReg`, `Device*`.
+    AccountOnly,
 }
 
 /// Peek only the postcard variant and routing fields of an incoming `FromKeeper` frame.
 /// Variant indices are frozen in `crates/ref-keep/tests/wire_snapshot.rs`:
-/// 0 Hello, 1 Opened, 2 Refused, 3 Record, 4 Entry, 5 Ack, 6 Nack, 7 Heads, 8 Blobs, 9 Account.
-/// Unknown future variants (>= 10) return `None` so callers skip them without closing (spec §7).
+/// 0 Hello, 1 Opened, 2 Refused, 3 Record, 4 Entry, 5 Ack, 6 Nack, 7 Heads, 8 Blobs, 9 Account,
+/// 10 Mine, 11 CardAck, 12 Card, 13 KeyReg, 14 DeviceAck, 15 DeviceAsk, 16 DeviceAnswer, 17 DeviceGone.
+/// Unknown future variants (>= 18) return `None` so callers skip them without closing (spec §7).
 fn peek_from_keeper(mut bytes: &[u8]) -> Option<IncomingHeader> {
     let variant = take_varint_u32(&mut bytes)?;
     match variant {
@@ -207,6 +271,8 @@ fn peek_from_keeper(mut bytes: &[u8]) -> Option<IncomingHeader> {
         }
         6 => Some(IncomingHeader::Nack { tag: take_varint_u32(&mut bytes)? }),
         9 => Some(IncomingHeader::Account),
+        11 | 12 => Some(IncomingHeader::Card { keep: take_keep(&mut bytes)? }),
+        10 | 13..=17 => Some(IncomingHeader::AccountOnly),
         _ => None,
     }
 }
@@ -248,6 +314,8 @@ struct ActiveConn {
     account_boards: VecDeque<String>,
     /// Raw bytes of `FromKeeper::Hello` on this connection (replayed to boards opened later).
     last_hello: Option<Vec<u8>>,
+    /// The keeper's `Hello` on this connection carried the device-add and account capabilities.
+    account_caps: bool,
 }
 
 impl ActiveConn {
@@ -282,6 +350,12 @@ fn track_outgoing(active: &mut ActiveConn, board: &str, frame: &[u8]) {
 pub(crate) struct KeeperClient {
     addr_str: Option<String>,
     addr: Option<EndpointAddr>,
+    /// Keeper kept for the signed-in account even with no board open (`SyncHandle::keeper_account`).
+    /// It shares the connection with boards on the same keeper.
+    account_addr_str: Option<String>,
+    account_addr: Option<EndpointAddr>,
+    /// `SyncEvent::KeeperAccountUp` was sent on the current connection.
+    account_up: bool,
     conn: Option<ActiveConn>,
     dialing: bool,
     failures: u32,
@@ -319,12 +393,38 @@ impl KeeperClient {
         self.boards.contains_key(board)
     }
 
-    pub(crate) fn has_open_boards(&self) -> bool {
-        !self.boards.is_empty()
+    /// A connection is wanted while a board is open or the signed-in account keeps one.
+    pub(crate) fn wants_keeper(&self) -> bool {
+        !self.boards.is_empty() || self.keeps_account()
+    }
+
+    /// The signed-in account keeps this connection even with no board open.
+    pub(crate) fn keeps_account(&self) -> bool {
+        self.account_addr.is_some()
+    }
+
+    /// The keeper to connect to: the boards' keeper, else the account's.
+    fn keeper_addr(&self) -> Option<&EndpointAddr> {
+        self.addr.as_ref().or(self.account_addr.as_ref())
+    }
+
+    fn keeper_addr_str(&self) -> Option<&str> {
+        self.addr_str.as_deref().or(self.account_addr_str.as_deref())
+    }
+
+    /// Drop the connection and the backoff when the keeper itself changed; keep both when the
+    /// account and the boards only hand the same keeper over to each other.
+    fn retarget(&mut self, before: Option<String>, events: &Events) {
+        if before.as_deref() == self.keeper_addr_str() {
+            return;
+        }
+        self.dialing = false;
+        self.reset_backoff();
+        self.drop_conn(events);
     }
 
     pub(crate) fn relay(&self) -> Option<&iroh::RelayUrl> {
-        self.addr.as_ref()?.relay_urls().next()
+        self.keeper_addr()?.relay_urls().next()
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -362,6 +462,7 @@ impl KeeperClient {
         if self.addr_str == addr {
             return false;
         }
+        let before = self.keeper_addr_str().map(str::to_owned);
         let (addr_str, parsed) = match addr {
             None => (None, None),
             Some(s) => match parse_addr(&s) {
@@ -374,10 +475,82 @@ impl KeeperClient {
         };
         self.addr_str = addr_str;
         self.addr = parsed;
-        self.dialing = false;
-        self.reset_backoff();
-        self.drop_conn(events);
-        self.addr.is_some() && !self.boards.is_empty()
+        self.retarget(before, events);
+        self.keeper_addr().is_some() && self.wants_keeper()
+    }
+
+    /// Keep (`Some`) or stop keeping (`None`) a connection for the signed-in account, with or
+    /// without boards. Returns true if a new dial may be needed.
+    pub(crate) fn set_account(&mut self, addr: Option<String>, events: &Events) -> bool {
+        if self.account_addr_str == addr {
+            // Another core of the app may ask now: it needs to hear that the connection is up.
+            self.account_up = false;
+            self.account_wake(events);
+            return false;
+        }
+        let before = self.keeper_addr_str().map(str::to_owned);
+        let (addr_str, parsed) = match addr {
+            None => (None, None),
+            Some(s) => match parse_addr(&s) {
+                Some(a) => (Some(s), Some(a)),
+                None => {
+                    events.send(SyncEvent::Error(format!("bad keeper address {s:?}")));
+                    (None, None)
+                }
+            },
+        };
+        self.account_addr_str = addr_str;
+        self.account_addr = parsed;
+        self.account_up = false;
+        // The account setting never tears down a connection that a board holds: they share it.
+        if self.boards.is_empty() && before.as_deref() != self.keeper_addr_str() {
+            self.dialing = false;
+            self.reset_backoff();
+            self.drop_conn(events);
+        }
+        self.account_wake(events);
+        self.keeper_addr().is_some() && self.wants_keeper() && self.conn.is_none()
+    }
+
+    /// Report a live connection that already showed both capabilities, so a call made while a
+    /// board holds the connection does not wait for another connect.
+    fn account_wake(&mut self, events: &Events) {
+        if !self.keeps_account() || self.account_up {
+            return;
+        }
+        if let Some(active) = self.conn.as_ref().filter(|c| c.account_caps) {
+            let hello = active.last_hello.clone();
+            self.account_up = true;
+            // A device without boards hears what the keeper can do only here.
+            if let Some(bytes) = hello {
+                events.send(SyncEvent::KeeperAccountFrame { bytes });
+            }
+            events.send(SyncEvent::KeeperAccountUp);
+        }
+    }
+
+    /// Send one frame that belongs to no board. Dropped while the connection is down and before
+    /// the keeper's `Hello`; the core sends again on `SyncEvent::KeeperAccountUp`.
+    pub(crate) fn send_account(&mut self, frame: Vec<u8>) {
+        if !self.keeps_account() {
+            return;
+        }
+        let Some(active) = &mut self.conn else {
+            return;
+        };
+        if !active.saw_hello {
+            return;
+        }
+        // Keeps the `Account` replies in order: an empty board name marks the account's own.
+        track_outgoing(active, "", &frame);
+        active.send_raw(None, frame);
+    }
+
+    /// Hand one frame that belongs to no board to the signed-in account's connection.
+    fn account_frame(&self, bytes: Vec<u8>, events: &Events) {
+        if self.keeps_account() {
+            events.send(SyncEvent::KeeperAccountFrame { bytes });
+        }
     }
 
     /// Open (or re-open) a board at the keeper.
@@ -466,13 +639,15 @@ impl KeeperClient {
         self.upload_retry.retain(|(b, _), _| b != board);
         if let Some(active) = &mut self.conn {
             active.send_msg(None, &ToKeeper::Close { keep: kb.keep });
-            if self.boards.is_empty() {
+            if self.boards.is_empty() && !self.keeps_account() {
                 // Dropping `active.out` lets the writer flush `Close`, send FIN, and close the conn.
                 self.conn = None;
                 self.dialing = false;
+                self.account_up = false;
             }
-        } else if self.boards.is_empty() {
+        } else if self.boards.is_empty() && !self.keeps_account() {
             self.dialing = false;
+            self.account_up = false;
         }
     }
 
@@ -557,7 +732,7 @@ impl KeeperClient {
         self.upload_retry.retain(|_, until| *until > now);
     }
 
-    /// Dial the keeper if an address is set, at least one board is open, and backoff allows.
+    /// Dial the keeper if an address is set, a board or the account needs it, and backoff allows.
     pub(crate) fn maybe_dial(
         &mut self,
         ep: &Endpoint,
@@ -574,10 +749,10 @@ impl KeeperClient {
         #[cfg(not(target_arch = "wasm32"))]
         let _ = relay_online;
 
-        if self.conn.is_some() || self.dialing || self.boards.is_empty() {
+        if self.conn.is_some() || self.dialing || !self.wants_keeper() {
             return;
         }
-        let Some(addr) = self.addr.clone() else {
+        let Some(addr) = self.keeper_addr().cloned() else {
             return;
         };
         if self.next_dial.is_some_and(|t| t > now) {
@@ -607,7 +782,7 @@ impl KeeperClient {
         self.failures.saturating_add(1)
     }
 
-    /// Install a newly established keeper connection, send `Hello` and `Open` for every open board.
+    /// Install a newly established keeper connection, send `Hello` (and `Open` for every open board).
     /// Does not clear `failures` yet: backoff resets only after `Hello` and [`HEALTHY_CONN_AGE`].
     pub(crate) fn on_connected(
         &mut self,
@@ -617,8 +792,8 @@ impl KeeperClient {
         events: &Events,
     ) -> bool {
         self.dialing = false;
-        let expected_id = self.addr.as_ref().map(|a| a.id);
-        if self.boards.is_empty() || expected_id != Some(conn.remote_id()) {
+        let expected_id = self.keeper_addr().map(|a| a.id);
+        if !self.wants_keeper() || expected_id != Some(conn.remote_id()) {
             conn.close(0u32.into(), b"unused");
             return false;
         }
@@ -627,6 +802,7 @@ impl KeeperClient {
         }
         self.next_dial = None;
         self.upload_retry.clear();
+        self.account_up = false;
 
         let sid = conn.stable_id();
         let (out, out_rx) = mpsc::unbounded_channel();
@@ -642,10 +818,11 @@ impl KeeperClient {
             pending_tags: HashMap::new(),
             account_boards: VecDeque::new(),
             last_hello: None,
+            account_caps: false,
         };
         active.send_msg(
             None,
-            &ToKeeper::Hello { v: ref_keep::PROTOCOL_VERSION, caps: Vec::new() },
+            &ToKeeper::Hello { v: ref_keep::PROTOCOL_VERSION, caps: vec![ref_keep::cap_device_add()] },
         );
 
         let board_names: Vec<String> = self.boards.keys().cloned().collect();
@@ -669,7 +846,7 @@ impl KeeperClient {
     pub(crate) fn on_closed(&mut self, now: Instant, is_wasm: bool, events: &Events) {
         self.check_healthy(now);
         self.drop_conn(events);
-        if !self.boards.is_empty() && self.addr.is_some() {
+        if self.wants_keeper() && self.keeper_addr().is_some() {
             self.failures = self.failures.saturating_add(1);
             let backoff = dial_backoff(self.failures, is_wasm);
             self.next_dial = Some(now + backoff);
@@ -678,6 +855,7 @@ impl KeeperClient {
 
     /// Drop the active keeper connection (on close, rebind, or address change).
     pub(crate) fn drop_conn(&mut self, events: &Events) {
+        self.account_up = false;
         if let Some(old) = self.conn.take() {
             old.conn.close(0u32.into(), b"bye");
         }
@@ -711,16 +889,23 @@ impl KeeperClient {
         };
         match header {
             IncomingHeader::Hello => {
-                let Ok(FromKeeper::Hello { limits, .. }) = kwire::decode::<FromKeeper>(&bytes) else {
+                let Ok(FromKeeper::Hello { caps, limits, .. }) = kwire::decode::<FromKeeper>(&bytes) else {
                     return;
                 };
+                let capable = caps.contains(&ref_keep::cap_device_add())
+                    && caps.contains(&ref_keep::account::cap_account());
                 if let Some(active) = &mut self.conn {
                     active.saw_hello = true;
+                    active.account_caps = capable;
                     if limits.max_blob_bytes > 0 {
                         active.max_blob_bytes = limits.max_blob_bytes;
                     }
                     active.last_hello = Some(bytes.clone());
                 }
+                if !capable {
+                    self.account_frame(bytes.clone(), events);
+                }
+                self.account_wake(events);
                 let boards: Vec<String> = self.boards.keys().cloned().collect();
                 send_to_boards(boards, bytes, events);
             }
@@ -759,11 +944,24 @@ impl KeeperClient {
                     .as_mut()
                     .and_then(|c| c.account_boards.pop_front())
                     .filter(|b| self.boards.contains_key(b));
+                let for_account = self.keeps_account();
+                if for_account {
+                    events.send(SyncEvent::KeeperAccountFrame { bytes: bytes.clone() });
+                }
                 match target {
                     Some(board) => events.send(SyncEvent::KeeperFrame { board, bytes }),
                     None => send_to_boards(self.boards.keys().cloned().collect(), bytes, events),
                 }
             }
+            // A card of an open board is that board's; every other one belongs to the account.
+            IncomingHeader::Card { keep } => {
+                let board = if keep == [0u8; 16] { None } else { self.keep_to_board.get(&keep).cloned() };
+                match board {
+                    Some(board) => events.send(SyncEvent::KeeperFrame { board, bytes }),
+                    None => self.account_frame(bytes, events),
+                }
+            }
+            IncomingHeader::AccountOnly => self.account_frame(bytes, events),
         }
     }
 
@@ -792,10 +990,35 @@ fn spawn_conn_tasks(
                 return;
             };
             let mut failed = false;
-            while let Some(raw) = out.recv().await {
-                if write_raw(&mut s, &raw).await.is_err() {
+            let mut batch = Vec::new();
+            let mut carry: Option<Vec<u8>> = None;
+            loop {
+                let first = match carry.take() {
+                    Some(raw) => raw,
+                    None => match out.recv().await {
+                        Some(raw) => raw,
+                        None => break,
+                    },
+                };
+                let outcome = fill_batch(
+                    &mut batch,
+                    first,
+                    &mut carry,
+                    &mut || out.try_recv().ok(),
+                    MAX_KEEPER_FRAME as usize,
+                    MAX_KEEPER_BATCH_BYTES,
+                    MAX_KEEPER_BATCH_FRAMES,
+                );
+                if !batch.is_empty() && s.write_all(&batch).await.is_err() {
                     failed = true;
                     break;
+                }
+                if outcome == BatchOutcome::Oversized {
+                    failed = true;
+                    break;
+                }
+                if batch.capacity() > 64 * 1024 {
+                    batch = Vec::new();
                 }
             }
             let _ = s.finish();
@@ -1280,6 +1503,72 @@ mod tests {
     }
 
     #[test]
+    fn append_framed_packs_length_and_body_and_coalesces() {
+        let mut buf = Vec::new();
+        append_framed(&mut buf, b"hi").unwrap();
+        append_framed(&mut buf, b"world").unwrap();
+        assert_eq!(buf, [0, 0, 0, 2, b'h', b'i', 0, 0, 0, 5, b'w', b'o', b'r', b'l', b'd']);
+    }
+
+    #[test]
+    fn fill_batch_keeps_valid_prefix_on_oversized_frame() {
+        let mut queue = VecDeque::from([b"ok1".to_vec(), b"ok2".to_vec(), b"too-large".to_vec(), b"after".to_vec()]);
+        let mut batch = Vec::new();
+        let mut carry = None;
+        let first = queue.pop_front().unwrap();
+        let outcome = fill_batch(&mut batch, first, &mut carry, &mut || queue.pop_front(), 5, 1024, 64);
+        assert_eq!(outcome, BatchOutcome::Oversized);
+        assert_eq!(batch, [0, 0, 0, 3, b'o', b'k', b'1', 0, 0, 0, 3, b'o', b'k', b'2']);
+        assert!(carry.is_none());
+        assert_eq!(queue.into_iter().collect::<Vec<_>>(), vec![b"after".to_vec()]);
+
+        // An oversized first frame produces an empty batch and signals Oversized.
+        let mut queue = VecDeque::from([b"too-large".to_vec()]);
+        let first = queue.pop_front().unwrap();
+        let outcome = fill_batch(&mut batch, first, &mut carry, &mut || queue.pop_front(), 5, 1024, 64);
+        assert_eq!(outcome, BatchOutcome::Oversized);
+        assert!(batch.is_empty());
+    }
+
+    #[test]
+    fn fill_batch_caps_bytes_and_frames_in_fifo_order() {
+        let inputs = [b"aa".to_vec(), b"bbb".to_vec(), b"cc".to_vec(), b"dddd".to_vec(), b"e".to_vec()];
+        let mut queue: VecDeque<Vec<u8>> = inputs.iter().cloned().collect();
+        let mut carry = None;
+        let mut batch = Vec::new();
+        let mut batches = Vec::new();
+        let mut decoded = Vec::new();
+        // max_batch_bytes = 14 fits at most "aa"(6)+"bbb"(7)=13, leaving "cc"(6) carried over.
+        loop {
+            let Some(first) = carry.take().or_else(|| queue.pop_front()) else { break };
+            let outcome = fill_batch(&mut batch, first, &mut carry, &mut || queue.pop_front(), 100, 14, 2);
+            assert_eq!(outcome, BatchOutcome::Ready);
+            assert!(batch.len() <= 14);
+            let mut rest = batch.as_slice();
+            let mut count = 0;
+            while !rest.is_empty() {
+                let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+                decoded.push(rest[4..4 + len].to_vec());
+                rest = &rest[4 + len..];
+                count += 1;
+            }
+            assert!(count <= 2);
+            batches.push(count);
+        }
+        assert_eq!(decoded, inputs);
+        assert!(batches.len() >= 3);
+
+        // A single valid frame larger than max_batch_bytes still fits alone.
+        let mut queue = VecDeque::from([vec![7u8; 20], b"z".to_vec()]);
+        let first = queue.pop_front().unwrap();
+        let outcome = fill_batch(&mut batch, first, &mut carry, &mut || queue.pop_front(), 100, 14, 2);
+        assert_eq!(outcome, BatchOutcome::Ready);
+        assert_eq!(batch.len(), 24);
+        assert!(carry.is_none());
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
     fn parse_addr_supports_node_relay_node_ip_and_tickets() {
         let key = SecretKey::from_bytes(&[7; 32]);
         let id = key.public();
@@ -1355,6 +1644,10 @@ mod tests {
             Some(OutgoingHeader::Other)
         );
         assert_eq!(
+            peek_to_keeper(&kwire::encode(&ToKeeper::AccountResume { sub: "1".into() }).unwrap()),
+            Some(OutgoingHeader::Account)
+        );
+        assert_eq!(
             peek_to_keeper(&kwire::encode(&ToKeeper::Account { token: "tok".into() }).unwrap()),
             Some(OutgoingHeader::Account)
         );
@@ -1417,8 +1710,36 @@ mod tests {
             peek_from_keeper(&kwire::encode(&FromKeeper::Account { ok: true, why: 0 }).unwrap()),
             Some(IncomingHeader::Account)
         );
+        let zero = [0u8; 16];
+        assert_eq!(
+            peek_from_keeper(
+                &kwire::encode(&FromKeeper::Mine { cards: vec![], more: false, active: 1, off: 0, limit: 20 }).unwrap()
+            ),
+            Some(IncomingHeader::AccountOnly)
+        );
+        assert_eq!(
+            peek_from_keeper(&kwire::encode(&FromKeeper::CardAck { keep: zero, why: 1, rev: 0 }).unwrap()),
+            Some(IncomingHeader::Card { keep: zero })
+        );
+        assert_eq!(
+            peek_from_keeper(&kwire::encode(&FromKeeper::Card { keep, rev: 3, card: vec![1, 2] }).unwrap()),
+            Some(IncomingHeader::Card { keep })
+        );
+        assert_eq!(
+            peek_from_keeper(&kwire::encode(&FromKeeper::KeyReg { why: 0, r#gen: 1, kid: [7; 8] }).unwrap()),
+            Some(IncomingHeader::AccountOnly)
+        );
+        for device in [
+            FromKeeper::DeviceAck { id: zero, why: 0, left_ms: 1 },
+            FromKeeper::DeviceAsk { id: zero, node: [1; 32], req: vec![2], left_ms: 3 },
+            FromKeeper::DeviceAnswer { id: zero, from: [1; 32], ans: vec![2] },
+            FromKeeper::DeviceGone { id: zero },
+        ] {
+            assert_eq!(peek_from_keeper(&kwire::encode(&device).unwrap()), Some(IncomingHeader::AccountOnly));
+        }
         // Unknown future variant and truncated inputs are skipped cleanly.
-        assert_eq!(peek_from_keeper(&[10, 0]), None);
+        assert_eq!(peek_from_keeper(&[18, 0]), None);
+        assert_eq!(peek_from_keeper(&[11, 0]), None);
         assert_eq!(peek_from_keeper(&[4, 0, 1, 2]), None);
         assert_eq!(peek_from_keeper(&[]), None);
     }

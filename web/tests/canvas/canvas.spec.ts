@@ -43,6 +43,28 @@ test('the fixture frame renders like the approved screenshot, and again after a 
   expect(back.textures.textures).toBeGreaterThan(0);
 });
 
+test('a board redrawn while it loads leaves the pictures that are there alone', async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => window.__canvas!.load(['images-500-all'], { images: 4 }));
+  await page.evaluate(() => window.__canvas!.settle());
+  const seen = await page.evaluate(async () => {
+    type View = { node: { id: number }; baseTex?: unknown; sprite?: { alpha: number; visible: boolean }; placeholder?: { visible: boolean } };
+    const player = (window as unknown as { __player: { views: Map<number, View>; app: { render(): void } } }).__player;
+    // Those that finished: a picture that came just now may still fade in, once.
+    const there = new Set([...player.views.values()].filter((v) => v.baseTex && v.sprite!.alpha === 1).map((v) => v.node.id));
+    const worst = { pictures: there.size, faded: 0, grey: 0 };
+    for (let i = 0; i < 5; i++) {
+      await window.__canvas!.load(['images-500-all']); // a full frame, as when someone adds an item
+      const views = [...player.views.values()].filter((v) => there.has(v.node.id) && v.sprite!.visible);
+      worst.faded = Math.max(worst.faded, views.filter((v) => v.sprite!.alpha < 1).length);
+      worst.grey = Math.max(worst.grey, views.filter((v) => v.placeholder!.visible).length);
+    }
+    return worst;
+  });
+  expect(seen.pictures).toBeGreaterThan(100);
+  expect(seen).toMatchObject({ faded: 0, grey: 0 });
+});
+
 test('pan on the 500-image frame keeps 30 fps', { tag: '@perf' }, async ({ page }, info) => {
   test.slow();
   await open(page);

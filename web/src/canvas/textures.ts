@@ -32,7 +32,7 @@ export function lodSide(width: number, height: number, scale: number, previous: 
 export type LodFn = typeof lodSide;
 
 export interface Budgets {
-  /** GPU texture bytes (96 MiB phone, 256 MiB desktop). */
+  /** GPU texture bytes (96–192 MiB phone, 256–1024 MiB desktop; 512 MiB when deviceMemory is unavailable). */
   textureBytes: number;
   /** Decoded pixels waiting for upload (48 MiB phone, 128 MiB desktop). */
   pendingBytes: number;
@@ -40,11 +40,29 @@ export interface Budgets {
   maxSide: number;
 }
 
-export const budgetsFor = (phone: boolean, deviceMax = 16384): Budgets => ({
-  textureBytes: (phone ? 96 : 256) * MiB,
-  pendingBytes: (phone ? 48 : 128) * MiB,
-  maxSide: Math.min(deviceMax, phone ? 4096 : 8192),
-});
+const readDeviceMemory = (): number | undefined => {
+  if (typeof navigator === 'undefined') return undefined;
+  const mem = (navigator as { deviceMemory?: number }).deviceMemory;
+  return typeof mem === 'number' && Number.isFinite(mem) && mem > 0 ? mem : undefined;
+};
+
+const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(max, n));
+
+export const budgetsFor = (phone: boolean, deviceMax = 16384, deviceMemoryGiB = readDeviceMemory()): Budgets => {
+  const mem = typeof deviceMemoryGiB === 'number' && Number.isFinite(deviceMemoryGiB) && deviceMemoryGiB > 0
+    ? deviceMemoryGiB
+    : undefined;
+  const mib = phone
+    // Phones keep 96–192 MiB (96 at <=3 GiB / unknown, 128 at 4 GiB, 192 at >=6 GiB).
+    ? (mem ? clamp(Math.round(mem * 32), 96, 192) : 96)
+    // Desktop follows 1/4 of deviceMemory clamped to [256 MiB, 1 GiB]; 512 MiB when unavailable (Safari/Firefox).
+    : (mem ? clamp(Math.round((mem * 1024) / 4), 256, 1024) : 512);
+  return {
+    textureBytes: mib * MiB,
+    pendingBytes: (phone ? 48 : 128) * MiB,
+    maxSide: Math.min(deviceMax, phone ? 4096 : 8192),
+  };
+};
 
 export interface VisibleImage {
   asset: string;
@@ -85,6 +103,8 @@ export interface TextureStats {
 }
 
 const UPLOAD_BUDGET_MS = 6;
+/** Visible textures are only evicted past this multiple of `budgets.textureBytes`. */
+const HARD_LIMIT_FACTOR = 1.5;
 /** Mip levels kept in IndexedDB for a fast second open (Studio: 256..1024). */
 const MIP_MIN = 64, MIP_MAX = 1024;
 const BLOB_HANDLES = 512;
@@ -100,6 +120,13 @@ export function sideForBytes(bytes: number, longOverShort: number, mipmaps: bool
   const perPixel = 4 * (mipmaps ? 4 / 3 : 1);
   const side = Math.sqrt((Math.max(0, bytes) / perPixel) * Math.max(1, longOverShort));
   return 2 ** Math.floor(Math.log2(Math.max(1, side)));
+}
+
+/** Estimated texture bytes (with mipmaps) for a given long `side` and aspect (inverse of `sideForBytes`). */
+export function bytesForSide(side: number, longOverShort: number, mipmaps: boolean): number {
+  const perPixel = 4 * (mipmaps ? 4 / 3 : 1);
+  const short = side / Math.max(1, longOverShort);
+  return side * short * perPixel;
 }
 
 type Decoder = (req: Omit<DecodeRequest, 'id'>, signal: AbortSignal) => Promise<Omit<DecodeResponse, 'id'>>;
@@ -161,6 +188,8 @@ export class TextureCache {
   private byPrefix = new Map<string, Map<string, Entry>>();
   private levels = new Map<string, number>();
   private wanted = new Set<string>();
+  /** Prefixes inside the margin around the viewport: kept longer than truly off-screen ones, not decoded early. */
+  private nearWanted = new Set<string>();
   private weights = new Map<string, number>();
   private totalWeight = 1;
   private deferred = new Set<string>();
@@ -225,15 +254,28 @@ export class TextureCache {
     return Math.max(1, Math.min(this.budgets.maxSide, side));
   }
 
-  beginFrame(visible: VisibleImage[], interactive: boolean) {
+  private fairShare(prefix: string): number {
+    return (this.budgets.textureBytes * 0.9 * (this.weights.get(prefix) ?? 1)) / this.totalWeight;
+  }
+
+  private bestSide(prefix: string): number {
+    let best = 0;
+    const variants = this.byPrefix.get(prefix);
+    if (variants) for (const e of variants.values()) if (e.side > best) best = e.side;
+    return best;
+  }
+
+  beginFrame(visible: VisibleImage[], interactive: boolean, nearVisible: Iterable<string> = []) {
+    const prevLevels = this.levels;
     this.wanted.clear();
+    this.nearWanted.clear();
     this.weights.clear();
     this.totalWeight = 0;
     const next = new Map<string, number>();
     const shapes = new Map<string, { ratio: number; mipmaps: boolean }>();
     for (const req of visible) {
       const prefix = TextureCache.prefix(req.asset, req.nearest, req.gray);
-      const prev = this.levels.get(prefix) ?? 0;
+      const prev = prevLevels.get(prefix) ?? 0;
       const side = this.lod(req.width, req.height, req.scale, prev, this.dpr, this.nativeSide(req));
       if (side > (next.get(prefix) ?? 0)) next.set(prefix, side);
       this.wanted.add(prefix);
@@ -242,13 +284,23 @@ export class TextureCache {
       const long = Math.max(req.width, req.height), short = Math.max(1e-6, Math.min(req.width, req.height));
       shapes.set(prefix, { ratio: long / short, mipmaps: !req.nearest });
     }
+    for (const p of nearVisible) if (!this.wanted.has(p)) this.nearWanted.add(p);
     for (const w of this.weights.values()) this.totalWeight += w;
     if (this.totalWeight <= 0) this.totalWeight = 1;
     // Fair share before decoding: a level that upload() would refuse is not decoded (nor stored as a mip) at all.
+    // Hysteresis keeps the previous/cached level until the share drops clearly below (< 0.5x of current bytes),
+    // so panning or small visible-count changes do not trigger re-decodes.
     for (const [prefix, side] of next) {
       const shape = shapes.get(prefix)!;
-      const share = (this.budgets.textureBytes * 0.9 * (this.weights.get(prefix) ?? 1)) / this.totalWeight;
-      const cap = Math.max(32, sideForBytes(share * 2.5, shape.ratio, shape.mipmaps));
+      const share = this.fairShare(prefix);
+      const capBytes = share * 2.5;
+      let cap = Math.max(32, sideForBytes(capBytes, shape.ratio, shape.mipmaps));
+      if (side > cap) {
+        const baseline = Math.max(prevLevels.get(prefix) ?? 0, this.bestSide(prefix));
+        if (baseline > cap && capBytes >= bytesForSide(baseline, shape.ratio, shape.mipmaps) * 0.5) {
+          cap = baseline;
+        }
+      }
       if (side > cap) next.set(prefix, cap);
     }
     this.levels = next;
@@ -418,17 +470,73 @@ export class TextureCache {
   private evictToFit(needed: number, keep: string): boolean {
     const budget = this.budgets.textureBytes;
     if (this.gpuBytes + needed <= budget) return true;
-    const pass = (filter: (prefix: string) => boolean) => {
+    const hardLimit = Math.floor(budget * HARD_LIMIT_FACTOR);
+    const pass = (filter: (prefix: string) => boolean, target: number, clearLevels = false) => {
       const list = [...this.entries].filter(([k]) => filter(TextureCache.prefixOfKey(k))).sort((a, b) => a[1].touched - b[1].touched);
       for (const [k, e] of list) {
         this.removeEntry(k, e);
         this.evictions++;
-        if (this.gpuBytes + needed <= budget) return true;
+        if (clearLevels && !this.byPrefix.has(e.prefix)) this.levels.delete(e.prefix);
+        if (this.gpuBytes + needed <= target) return true;
       }
       return false;
     };
-    // Off-screen first, then anything but the image being uploaded.
-    return pass((p) => !this.wanted.has(p) && p !== keep) || pass((p) => p !== keep) || this.gpuBytes + needed <= budget;
+    // 1. Truly off-screen first, down to budget.
+    if (pass((p) => !this.wanted.has(p) && !this.nearWanted.has(p) && p !== keep, budget)) return true;
+    // 2. Near-visible (viewport margin) next, down to budget.
+    if (pass((p) => !this.wanted.has(p) && this.nearWanted.has(p) && p !== keep, budget)) return true;
+    // 3. Keep visible textures up to the hard limit; downgrade oversized levels before evicting.
+    if (this.gpuBytes + needed <= hardLimit) return true;
+    // 3a. Drop higher levels of visible images above their fair share when a smaller cached level remains.
+    while (this.gpuBytes + needed > hardLimit) {
+      let best: { key: string; entry: Entry; prefix: string; fallbackSide: number; ratio: number } | undefined;
+      for (const p of this.wanted) {
+        if (p === keep) continue;
+        const variants = this.byPrefix.get(p);
+        if (!variants || variants.size < 2) continue;
+        const share = this.fairShare(p);
+        const sorted = [...variants.entries()].sort((a, b) => b[1].side - a[1].side);
+        const [topKey, topEntry] = sorted[0];
+        if (topEntry.bytes <= share) continue;
+        const ratio = share > 0 ? topEntry.bytes / share : Infinity;
+        if (!best || ratio > best.ratio || (ratio === best.ratio && topEntry.touched < best.entry.touched)) {
+          best = { key: topKey, entry: topEntry, prefix: p, fallbackSide: sorted[1][1].side, ratio };
+        }
+      }
+      if (!best) break;
+      this.removeEntry(best.key, best.entry);
+      this.evictions++;
+      this.deferred.add(best.key);
+      if ((this.levels.get(best.prefix) ?? 0) > best.fallbackSide) {
+        this.levels.set(best.prefix, best.fallbackSide);
+      }
+    }
+    if (this.gpuBytes + needed <= hardLimit) return true;
+    // 3b. Evict visible images still above their fair share (most oversized first) before healthy ones.
+    while (this.gpuBytes + needed > hardLimit) {
+      let best: { key: string; entry: Entry; prefix: string; ratio: number } | undefined;
+      for (const p of this.wanted) {
+        if (p === keep) continue;
+        const variants = this.byPrefix.get(p);
+        if (!variants) continue;
+        const share = this.fairShare(p);
+        for (const [k, e] of variants) {
+          if (e.bytes <= share) continue;
+          const ratio = share > 0 ? e.bytes / share : Infinity;
+          if (!best || ratio > best.ratio || (ratio === best.ratio && e.touched < best.entry.touched)) {
+            best = { key: k, entry: e, prefix: p, ratio };
+          }
+        }
+      }
+      if (!best) break;
+      this.removeEntry(best.key, best.entry);
+      this.evictions++;
+      if (!this.byPrefix.has(best.prefix)) this.levels.delete(best.prefix);
+    }
+    if (this.gpuBytes + needed <= hardLimit) return true;
+    // 3c. Last resort: evict remaining visible textures by LRU.
+    if (pass((p) => p !== keep, hardLimit, true)) return true;
+    return this.gpuBytes + needed <= hardLimit;
   }
 
   private upload(key: string, job: Ready) {
@@ -448,8 +556,9 @@ export class TextureCache {
     const replaced = [...(this.byPrefix.get(prefix) ?? [])].filter(([k]) => k !== key);
     const reclaim = replaced.reduce((sum, [, e]) => sum + e.bytes, 0);
     // Fair share, so one image close up cannot starve the rest of the view.
-    const share = (this.budgets.textureBytes * 0.9 * (this.weights.get(prefix) ?? 1)) / this.totalWeight;
-    if (bytes > share * 2.5 && side > 32) {
+    // Allow up to 2x cap (share * 5) so levels kept by hysteresis in beginFrame are not discarded after decoding.
+    const share = this.fairShare(prefix);
+    if (bytes > share * 5 && side > 32) {
       bitmap.close();
       this.deferred.add(key);
       const down = Math.max(16, 2 ** Math.floor(Math.log2(Math.max(16, side * Math.sqrt(share / bytes)))));
@@ -469,7 +578,6 @@ export class TextureCache {
       }
       return;
     }
-    for (const [k, e] of replaced) this.removeEntry(k, e);
     const source = new ImageSource({
       resource: bitmap,
       // Decoded with premultiplied alpha (gpu-upload.ts: the WebGL renderer must be told so; WebGPU would differ).
@@ -495,6 +603,8 @@ export class TextureCache {
       }
       return;
     }
+    // Replace old levels only after the new upload succeeded, so a failed upload never leaves a blank image.
+    for (const [k, e] of replaced) this.removeEntry(k, e);
     const glErr = debugGlError(this.renderer, 'img:upload');
     const texture = new Texture({ source });
     bitmap.close();
@@ -573,6 +683,7 @@ export class TextureCache {
     for (const [k, j] of [...this.ready]) this.dropReady(k, j);
     this.levels.clear();
     this.wanted.clear();
+    this.nearWanted.clear();
     this.deferred.clear();
     this.lastReqs.clear();
     for (const [k, e] of [...this.entries]) this.removeEntry(k, e);

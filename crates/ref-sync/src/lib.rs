@@ -20,6 +20,9 @@ mod lod;
 mod mesh;
 mod node;
 mod rt;
+mod webrtc;
+#[cfg(not(target_arch = "wasm32"))]
+mod wan;
 mod wire;
 #[cfg(test)]
 mod wire_snapshot;
@@ -175,6 +178,31 @@ pub struct KeptBlob {
     pub upload: bool,
 }
 
+/// How traffic with one peer travels right now, fastest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PeerPath {
+    /// A local-network address.
+    Lan,
+    /// Straight over the Internet (hole punched, port mapped or IPv6).
+    Direct,
+    /// Direct over a WebRTC data channel.
+    WebRtc,
+    /// Forwarded by a relay server.
+    Relay,
+}
+
+impl PeerPath {
+    /// Stable diagnostic name for the selected path.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lan => "lan",
+            Self::Direct => "direct",
+            Self::WebRtc => "webrtc",
+            Self::Relay => "relay",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum SyncEvent {
     PeerUp {
@@ -199,6 +227,8 @@ pub enum SyncEvent {
         bytes: Vec<u8>,
     },
     PeerCaps { board: String, node: String, share2: bool },
+    /// Local only: the path to a joined peer became known or changed. Comes after its `PeerUp`.
+    PeerPath { board: String, node: String, path: PeerPath },
     CommentsHello { board: String, node: String, version: Vec<u8> },
     CommentsUpdate { board: String, node: String, bytes: Vec<u8> },
     Presence {
@@ -247,6 +277,15 @@ pub enum SyncEvent {
     /// One undecoded postcard `FromKeeper` frame routed to `board`.
     KeeperFrame {
         board: String,
+        bytes: Vec<u8>,
+    },
+    /// The keeper connection kept for the signed-in account is up: its `Hello` carried both the
+    /// device-add and the account capability. Sent after every connect, and at once when
+    /// [`SyncHandle::keeper_account`] reuses a connection a board already holds.
+    KeeperAccountUp,
+    /// One undecoded postcard `FromKeeper` frame that belongs to no open board (`Mine`, `KeyReg`,
+    /// `Device*`, `Account`, and `Card`/`CardAck` of a keep no board has).
+    KeeperAccountFrame {
         bytes: Vec<u8>,
     },
     /// A `Ctrl::Keep` record received from a confirmed peer on `board`.
@@ -346,6 +385,8 @@ pub(crate) enum Command {
     /// Nudge reconnect immediately (e.g. browser `online` / `visibilitychange`).
     Reconnect,
     KeeperSet(Option<String>),
+    KeeperAccount(Option<String>),
+    KeeperAccountSend(Vec<u8>),
     KeeperOpen { board: String, keep: [u8; 16], proof: Option<Vec<u8>>, after: u64 },
     KeeperClose(String),
     KeeperSend { board: String, frame: Vec<u8> },
@@ -372,6 +413,8 @@ pub(crate) struct EpSlot {
     /// Last built-in n0 home relay seen on the endpoint (kept separate from custom relays so a
     /// sibling custom-relay tab can never leak its private URL into an `N0` board's ticket).
     pub(crate) n0_relay: Mutex<Option<iroh::RelayUrl>>,
+    /// Our public addresses when this network has several Internet lines (`wan`), else empty.
+    pub(crate) wan: Mutex<std::collections::BTreeSet<std::net::SocketAddr>>,
     /// set when the node task has ended
     pub(crate) stopped: AtomicBool,
     /// Relay setting of every board on this one node (see [`BoardRelay`]).
@@ -380,19 +423,29 @@ pub(crate) struct EpSlot {
     pub(crate) verified: Mutex<std::collections::HashSet<iroh::RelayUrl>>,
     /// Board-scoped transport errors (e.g. an unreachable custom relay) the shell drains per board.
     pub(crate) board_errors: Mutex<std::collections::HashMap<String, String>>,
+    /// Counters of the current endpoint's WebRTC carrier; follows a relay rebind (new endpoint, new carrier).
+    rtc_carrier: Mutex<Option<webrtc::WebRtcTransport>>,
 }
 
 impl EpSlot {
+    pub(crate) fn set_rtc_carrier(&self, carrier: Option<webrtc::WebRtcTransport>) {
+        *self.rtc_carrier.lock().expect("rtc carrier lock") = carrier;
+    }
+    pub(crate) fn rtc_carrier(&self) -> Option<webrtc::WebRtcTransport> {
+        self.rtc_carrier.lock().expect("rtc carrier lock").clone()
+    }
     pub(crate) fn new(ep: &Endpoint, relay: Option<iroh::RelayUrl>, default: BoardRelay) -> Arc<Self> {
         let verified: std::collections::HashSet<iroh::RelayUrl> = default.custom().cloned().into_iter().collect();
         Arc::new(Self {
             ep: Mutex::new(ep.clone()),
             relay: Mutex::new(relay),
             n0_relay: Mutex::new(None),
+            wan: Mutex::default(),
             stopped: AtomicBool::new(false),
             policies: Mutex::new(board_policy::BoardPolicies::new(default)),
             verified: Mutex::new(verified),
             board_errors: Mutex::new(std::collections::HashMap::new()),
+            rtc_carrier: Mutex::new(None),
         })
     }
     pub(crate) fn relay(&self) -> Option<iroh::RelayUrl> {
@@ -406,21 +459,42 @@ impl EpSlot {
         let addr = self.ep.lock().expect("ep lock").addr();
         let n0_home = self.n0_relay();
         let verified = self.verified.lock().expect("relay verified lock");
-        self.policies
+        let addr = self
+            .policies
             .lock()
             .expect("board policy lock")
-            .ticket_addr(board, addr, n0_home.as_ref(), |url| verified.contains(url))
+            .ticket_addr(board, addr, n0_home.as_ref(), |url| verified.contains(url));
+        self.without_wan(addr)
+    }
+    /// A ticket from a network with several lines names the relay and not our public addresses.
+    /// A guest dialing them sends to us first, and such a router then blocks that peer for a minute;
+    /// through the relay both sides agree first and the direct path opens at once.
+    fn without_wan(&self, addr: EndpointAddr) -> EndpointAddr {
+        board_policy::without_public(addr, &self.wan.lock().expect("wan lock"))
     }
 }
 
 impl SyncHandle {
+    /// Bytes handed to and received from the initial WebRTC carrier, for debug diagnostics.
+    /// Follows a relay rebind to the new endpoint's carrier; `None` when WebRTC is off or the endpoint is closed.
+    #[cfg(debug_assertions)]
+    pub fn webrtc_bytes(&self) -> Option<(u64, u64)> {
+        if self.ep.ep.lock().expect("ep lock").is_closed() {
+            return None;
+        }
+        self.ep.rtc_carrier().map(|rtc| {
+            let stats = rtc.stats();
+            (stats.sent_bytes.load(Ordering::Relaxed), stats.recv_bytes.load(Ordering::Relaxed))
+        })
+    }
+
     pub fn node_id(&self) -> String {
         self.id.to_string()
     }
     /// Shareable address of this node (hex), for manual joins / `?peer=` links.
     pub fn ticket(&self) -> String {
         let addr = self.ep.ep.lock().expect("ep lock").addr();
-        encode_ticket(&with_relay(addr, self.ep.relay().as_ref()))
+        encode_ticket(&self.ep.without_wan(with_relay(addr, self.ep.relay().as_ref())))
     }
     /// Ticket for one board: a LAN-only board's ticket carries no relay URL at all, an internet
     /// board's names that board's custom relay (once it is on the endpoint) or the home relay.
@@ -561,6 +635,22 @@ impl SyncHandle {
     pub fn keeper_send(&self, board: &str, frame: Vec<u8>) {
         self.cmd(Command::KeeperSend { board: board.into(), frame });
     }
+    /// Keep a connection to `addr` for the signed-in account even while no board uses it (it starts
+    /// the transport when no board did), shared with boards on the same keeper; `None` stops keeping
+    /// it and boards keep theirs. Each connect reports `SyncEvent::KeeperAccountUp` once the keeper's
+    /// `Hello` shows the device-add and account capabilities.
+    ///
+    /// One handle keeps one keeper connection: when boards already name a keeper, the account shares
+    /// that connection, as the desktop's default keeper is the same for both.
+    pub fn keeper_account(&self, addr: Option<String>) {
+        self.cmd(Command::KeeperAccount(addr));
+    }
+    /// Send one postcard-encoded `ToKeeper` frame that belongs to no board on that connection.
+    /// Dropped when the connection is down (or before the keeper's `Hello`); the core sends again on
+    /// `SyncEvent::KeeperAccountUp`.
+    pub fn keeper_account_send(&self, frame: Vec<u8>) {
+        self.cmd(Command::KeeperAccountSend(frame));
+    }
     /// Replace the keeper's blob list (downloadable and uploadable) for `board`.
     pub fn keeper_blobs(&self, board: &str, blobs: Vec<KeptBlob>) {
         self.cmd(Command::KeeperBlobs { board: board.into(), blobs });
@@ -597,13 +687,16 @@ fn start_with_beacon(cfg: SyncConfig, use_beacon: bool) -> Result<(SyncHandle, m
     let (etx, erx) = mpsc::channel();
     let events = Events::new_std(etx);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("miref-sync").enable_all().build()?;
-    let ep = rt
+    let (ep, rtc) = rt
         .block_on(async { rt::timeout(Duration::from_secs(15), bind_native(cfg.relay_url.as_deref(), key)).await })
         .context("sync endpoint startup timed out")??;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let id = ep.id();
     let ep_slot = EpSlot::new(&ep, custom_relay(cfg.relay_url.as_deref()), default_relay.clone());
-    let handle = SyncHandle { tx: tx.clone(), events: events.clone(), id, ep: ep_slot.clone() };
+    let handle = SyncHandle {
+        tx: tx.clone(), events: events.clone(), id, ep: ep_slot.clone(),
+    };
+    ep_slot.set_rtc_carrier(rtc.as_ref().map(|setup| setup.transport.clone()));
     let node_cfg = node::NodeConfig {
         relay_url: cfg.relay_url,
         default_relay,
@@ -615,28 +708,43 @@ fn start_with_beacon(cfg: SyncConfig, use_beacon: bool) -> Result<(SyncHandle, m
         max_serves: None,
     };
     std::thread::Builder::new().name("miref-sync-main".into()).spawn(move || {
-        rt.block_on(node::run(ep, ep_slot, node_cfg, events, tx, rx, use_beacon));
+        rt.block_on(node::run(ep, ep_slot, node_cfg, events, tx, rx, rtc, use_beacon));
     })?;
     Ok((handle, erx))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn bind_endpoint(relay_url: Option<&str>, key: SecretKey) -> Result<Endpoint> {
-    use iroh::endpoint::QuicTransportConfig;
+    Ok(bind_endpoint_rtc(relay_url, key).await?.0)
+}
+
+/// Like [`bind_endpoint`], and also returns the WebRTC carrier when the startup switch is on. With
+/// the switch off (default) no custom transport is registered and the endpoint binds as before.
+pub(crate) async fn bind_endpoint_rtc(relay_url: Option<&str>, key: SecretKey) -> Result<(Endpoint, Option<node::rtc::Setup>)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let rtc_cfg = webrtc::WebRtcConfig::from_env();
+    #[cfg(target_arch = "wasm32")]
+    let rtc_cfg = webrtc::WebRtcConfig::from_local_storage();
+    let rtc = rtc_cfg.enabled.then(webrtc::WebRtcTransport::new);
+    let lookup = iroh::address_lookup::memory::MemoryLookup::new();
     let relay = BoardRelay::parse(relay_url).map_err(|e| anyhow!("{e}"))?;
     #[cfg(target_arch = "wasm32")]
     if relay.is_lan_only() {
         return Err(anyhow!("missing relay url"));
     }
-    let transport = QuicTransportConfig::builder()
-        .keep_alive_interval(Duration::from_secs(3))
-        .max_idle_timeout(Some(Duration::from_secs(12).try_into()?))
-        .build();
-    Ok(relay_builder(relay).secret_key(key).alpns(vec![ALPN.to_vec()]).transport_config(transport).bind().await?)
+    // Same settings the WebRTC tests run with; with the carrier off this is the relay-only config.
+    let transport = webrtc::transport_config(rtc.is_some())?.build();
+    let mut builder = relay_builder(relay).secret_key(key).alpns(vec![ALPN.to_vec()]).transport_config(transport);
+    if let Some(t) = &rtc {
+        builder = builder.add_custom_transport(Arc::new(t.clone())).address_lookup(lookup.clone());
+    }
+    let setup = rtc.map(|transport| node::rtc::Setup { transport, lookup, stun_urls: rtc_cfg.stun_urls });
+    Ok((builder.bind().await?, setup))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn bind_native(relay_url: Option<&str>, key: SecretKey) -> Result<Endpoint> {
-    let ep = bind_endpoint(relay_url, key).await?;
+async fn bind_native(relay_url: Option<&str>, key: SecretKey) -> Result<(Endpoint, Option<node::rtc::Setup>)> {
+    let (ep, rtc) = bind_endpoint_rtc(relay_url, key).await?;
     // A single custom relay needs no wait for the first net report (~3 s): warm_relay registers us
     // on it at once, and the node stops with an error if it never comes online. The n0 relays
     // still need the report to pick one.
@@ -648,7 +756,7 @@ async fn bind_native(relay_url: Option<&str>, key: SecretKey) -> Result<Endpoint
             return Err(anyhow!(relay_connect_error(relay)));
         }
     }
-    Ok(ep)
+    Ok((ep, rtc))
 }
 
 const N0_API_KEY: Option<&str> = match option_env!("MIREF_N0_API_KEY") {
@@ -692,7 +800,7 @@ fn n0_relay_map(api_key: Option<&str>) -> iroh::RelayMap {
 #[cfg(target_arch = "wasm32")]
 pub async fn start_web(cfg: WebConfig) -> Result<(SyncHandle, tokio::sync::mpsc::UnboundedReceiver<SyncEvent>)> {
     let key = SecretKey::from_bytes(&cfg.key);
-    let ep = bind_endpoint(Some(&cfg.relay_url), key).await?;
+    let (ep, rtc) = bind_endpoint_rtc(Some(&cfg.relay_url), key).await?;
     if rt::timeout(Duration::from_secs(10), ep.online()).await.is_err() {
         ep.close().await;
         return Err(anyhow!(relay_connect_error(&cfg.relay_url)));
@@ -703,7 +811,10 @@ pub async fn start_web(cfg: WebConfig) -> Result<(SyncHandle, tokio::sync::mpsc:
     let id = ep.id();
     let default_relay = BoardRelay::parse(Some(&cfg.relay_url)).map_err(|e| anyhow!("{e}"))?;
     let ep_slot = EpSlot::new(&ep, custom_relay(Some(&cfg.relay_url)), default_relay.clone());
-    let handle = SyncHandle { tx: tx.clone(), events: events.clone(), id, ep: ep_slot.clone() };
+    let handle = SyncHandle {
+        tx: tx.clone(), events: events.clone(), id, ep: ep_slot.clone(),
+    };
+    ep_slot.set_rtc_carrier(rtc.as_ref().map(|setup| setup.transport.clone()));
     let node_cfg = node::NodeConfig {
         relay_url: Some(cfg.relay_url),
         default_relay,
@@ -714,7 +825,7 @@ pub async fn start_web(cfg: WebConfig) -> Result<(SyncHandle, tokio::sync::mpsc:
         announced_only: true,
         max_serves: Some(MAX_WEB_SERVES),
     };
-    rt::spawn(node::run(ep, ep_slot, node_cfg, events, tx, rx));
+    rt::spawn(node::run(ep, ep_slot, node_cfg, events, tx, rx, rtc));
     Ok((handle, erx))
 }
 

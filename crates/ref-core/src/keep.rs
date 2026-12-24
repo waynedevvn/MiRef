@@ -12,7 +12,7 @@ use crate::{net, sync, Core, Effect, Store};
 use anyhow::{ensure, Context, Result};
 use ed25519_dalek::SigningKey;
 use ref_keep::entry::{self, Entry, Payload, KIND_COMMENT_SNAPSHOT, KIND_COMMENT_UPDATE, KIND_SNAPSHOT, KIND_UPDATE};
-use ref_keep::record::{self, Acl, Head, KeeperAddr, LinkEntry, NodeEntry, SignedKeep};
+use ref_keep::record::{self, AccountEntry, Acl, Head, KeeperAddr, LinkEntry, NodeEntry, SignedKeep};
 use ref_keep::wire::{self, FromKeeper, ToKeeper};
 use ref_keep::{blob, keys};
 use serde::{Deserialize, Serialize};
@@ -40,11 +40,35 @@ const PUT_TIMEOUT_MS: u64 = 30_000;
 const MAX_HELD: usize = 8;
 /// Catch-up entries held back for one import stop at this many bytes (the rest is imported in another batch).
 const MAX_CATCH_UP_BYTES: usize = 8 * 1024 * 1024;
+/// How long the keeper remembers a board that was turned off: a copy this device opened longer ago and the keeper
+/// does not know any more may have been taken down, not lost.
+pub const KEEP_OFF_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// A background job with no answer from the keeper for this long ends.
+const BACKGROUND_OPEN_MS: u64 = 60_000;
+/// The same while images go up (one big image can take long, with no event in between).
+const BACKGROUND_UPLOAD_MS: u64 = 30 * 60_000;
+/// Room for the entry payload around a snapshot (`ref_keep::entry`).
+const SNAPSHOT_OVERHEAD: usize = 1024;
 
 #[cfg(test)]
 thread_local! {
     /// Tests lower the catch-up byte cap to cut a catch-up into several imports.
     static CATCH_UP_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_CATCH_UP_BYTES) };
+    /// Tests lower the snapshot limit of a background upload.
+    static SNAPSHOT_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(ref_keep::MAX_SNAPSHOT_BYTES) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_snapshot_cap(bytes: usize) {
+    cut!();
+    SNAPSHOT_CAP.with(|c| c.set(bytes));
+}
+
+fn snapshot_cap() -> usize {
+    #[cfg(test)]
+    return SNAPSHOT_CAP.with(|c| c.get());
+    #[cfg(not(test))]
+    ref_keep::MAX_SNAPSHOT_BYTES
 }
 
 fn catch_up_cap() -> usize {
@@ -98,6 +122,8 @@ pub struct Outcome {
     pub effects: Vec<Effect>,
     /// Entries to import, in order.
     pub accepted: Vec<Accepted>,
+    /// What the keeper said about itself, and card frames: for `devsync`.
+    pub account: Vec<FromKeeper>,
 }
 
 /// The keeper state of one board, persisted as `keep/<board>.json`.
@@ -132,6 +158,16 @@ pub struct State {
     imported: bool,
     /// The comments-document version the keeper is known to have.
     comments_kept: Vec<u8>,
+    /// When the keeper last opened this copy for this device (0: not since this was recorded).
+    last_open_ms: u64,
+    /// The keeper does not have the copy, and this device was away too long to know why (see [`gone`]).
+    gone: bool,
+    /// The copy of the previous owner this one replaces, until record 1 is accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replaces: Option<Box<State>>,
+    /// The previous owner's copy this device left: its last known record, until it is seen turned off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    leaving: Option<SignedKeep>,
 }
 
 /// Per board, not persisted.
@@ -146,6 +182,8 @@ struct Run {
     compact: Option<(u64, u64)>,
     /// A `Put` in flight: (tag, sent at).
     put: Option<(u32, u64)>,
+    /// Revision of the trusted record on top of which the keeper refused this device's next one.
+    refused_on: Option<u64>,
     listed: BTreeMap<[u8; 16], [u8; 8]>,
     listed_known: bool,
     missing_since: BTreeMap<String, u64>,
@@ -160,6 +198,8 @@ struct Run {
     hinted: bool,
     /// The last `Open` carried a link proof: the keeper judges this device by the link.
     proved: bool,
+    /// That proof was the account's: the device joins, or its own key is not in the record yet.
+    by_account: bool,
     /// Record 1 is acked and the board's images are still going up (founder, no grace wait).
     first_upload: bool,
     /// Checked catch-up entries not handed over yet: imported together at the last one (each import rebuilds
@@ -174,8 +214,18 @@ struct Run {
     evicted_comment_seq: Option<u64>,
     /// A comments `Append` in flight.
     comments_in_flight: Option<u32>,
+    /// Entries this device cannot check yet because its access record is behind: the lowest seq (pins `st.after`
+    /// below it) and the access revision it waits for.
+    access_pin: Option<(u64, u64)>,
+    /// The copy was opened again from below `access_pin`: the next `Opened` is followed by those entries.
+    pin_reopened: bool,
+    /// The keeper's newest record of this copy while it is not trusted (signed under an access revision this device
+    /// does not have yet). Only ever used to hold entries, never to accept one.
+    newer: Option<(Head, Acl)>,
     /// The ID token sent in `Account` on this connection (spec 14.4); cleared when the connection goes.
     account: Option<String>,
+    /// The account entry of this keep record was checked, for this key and record revision (see [`account_stale`]).
+    account_checked: Option<([u8; 32], u64)>,
 }
 
 /// A catch-up entry held back: its seq, the doc version it ends at, whether it is a snapshot, and the entry.
@@ -204,9 +254,60 @@ struct Cursor {
     imported: bool,
 }
 
+/// What a background job does with the copy of a board that is not open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Job {
+    /// Found the online copy (or finish an upload that stopped), with the board's images and comments.
+    Upload,
+    /// Only open the copy of an already kept board, so the caller can send a record or a card.
+    Session,
+    /// Open the copy with this keep id for a device that joins the board with the account's key, and bring its content.
+    Join([u8; 16]),
+}
+
+/// Where the background job is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BgState {
+    /// Waiting for the keeper.
+    Opening,
+    /// `Job::Upload`: the copy exists, images are going up.
+    Uploading,
+    /// `Job::Session`, `Job::Join`: the copy is open; end it with [`background_end`].
+    Ready,
+    /// `Job::Upload`: everything is at the keeper and the copy is closed.
+    Done,
+    /// Ended early and closed: a reason code of `ref_keep::wire`, or 0 when the keeper was not reached, did not
+    /// answer, or the board was opened meanwhile.
+    Failed(u8),
+}
+
+impl BgState {
+    fn over(self) -> bool { matches!(self, BgState::Done | BgState::Failed(_)) }
+}
+
+struct Background {
+    board: String,
+    job: Job,
+    state: BgState,
+    /// The copy was closed and the transport released.
+    ended: bool,
+    /// Images of the board on disk (`Job::Upload`).
+    images: BTreeSet<String>,
+    local_links: BTreeSet<String>,
+    /// The copy was open at the keeper before the job: it stays open.
+    was_open: bool,
+    /// The job started the transport for this board.
+    started: bool,
+    /// Last sign of life from the keeper.
+    since: u64,
+}
+
 /// Keeper client state of every board.
 #[derive(Default)]
 pub struct AllState {
+    pub(crate) link_reads: BTreeMap<String, crate::linked_images::carry::KeeperRead>,
+    pub(crate) link_attempts: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) link_verified: BTreeMap<String, BTreeSet<String>>,
     boards: BTreeMap<String, State>,
     run: BTreeMap<String, Run>,
     tags: BTreeMap<u32, Tag>,
@@ -234,6 +335,10 @@ pub struct AllState {
     token_asked: bool,
     /// A refused token already led to one fresh ask since the last `Account { ok: true }` (no loop).
     reasked: bool,
+    /// The background job for a board that is not open (one at a time), kept after its end until it is read.
+    background: Option<Background>,
+    /// Why the keeper refused an own copy of a board whose previous owner's copy goes on.
+    own_refused: BTreeMap<String, u8>,
 }
 
 impl AllState {
@@ -298,21 +403,21 @@ fn run<'a>(core: &'a mut Core, board: &str) -> &'a mut Run {
     core.keep.run.entry(board.to_owned()).or_default()
 }
 
-/// Lowest keeper comment seq still waiting (held in memory or evicted on overflow): `st.after` must stay below it.
-fn min_pending_comment_seq(core: &Core, board: &str) -> Option<u64> {
+/// Lowest keeper entry seq still waiting: `st.after` must stay below it. A comment entry held in memory or evicted
+/// on overflow, or an entry whose author this device cannot check yet (`access_pin`).
+fn min_pending_seq(core: &Core, board: &str) -> Option<u64> {
+    let r = core.keep.run.get(board);
     let held = sync::held_comment_seq(core, board);
-    let evicted = core.keep.run.get(board).and_then(|r| r.evicted_comment_seq);
-    match (held, evicted) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
+    let evicted = r.and_then(|r| r.evicted_comment_seq);
+    let access = r.and_then(|r| r.access_pin).map(|(seq, _)| seq);
+    [held, evicted, access].into_iter().flatten().min()
 }
 
 fn effective_after(core: &Core, board: &str, after: u64) -> u64 {
-    min_pending_comment_seq(core, board).map_or(after, |seq| after.min(seq.saturating_sub(1)))
+    min_pending_seq(core, board).map_or(after, |seq| after.min(seq.saturating_sub(1)))
 }
 
-/// Record that `seq` was processed and advance `st.after` only as far as no held/evicted keeper comment pins it.
+/// Record that `seq` was processed and advance `st.after` only as far as no waiting entry pins it.
 fn advance_after(core: &mut Core, board: &str, seq: u64) {
     let next = {
         let r = run(core, board);
@@ -329,8 +434,8 @@ fn advance_after(core: &mut Core, board: &str, seq: u64) {
 /// Write `keep/<board>.json`; the cursor part is the one saved with the board file (`durable`).
 fn save(core: &Core, board: &str) {
     let Some(st) = state(core, board) else { return };
-    // A comment entry held or evicted for missing history is fetched again after a restart.
-    let below = min_pending_comment_seq(core, board).map(|seq| seq.saturating_sub(1));
+    // An entry that waits (for its history, or for an access record) is fetched again after a restart.
+    let below = min_pending_seq(core, board).map(|seq| seq.saturating_sub(1));
     let bytes = match (core.keep.durable.borrow().get(board), below) {
         (Some(c), _) => {
             let mut st = st.clone();
@@ -351,11 +456,13 @@ fn save(core: &Core, board: &str) {
 }
 
 pub(crate) fn hint_keep(core: &Core, board: &str) -> Option<[u8; 16]> {
+    cut!();
     state(core, board).and_then(|s| s.keep)
 }
 
 /// Kept comment entries evicted from `held_kept_comments` still pin `st.after` below their lowest seq until reopen.
 pub(crate) fn evicted_comments(core: &mut Core, board: &str, seqs: impl IntoIterator<Item = u64>) {
+    cut!();
     let Some(min_seq) = seqs.into_iter().min() else { return };
     let r = run(core, board);
     r.evicted_comment_seq = Some(r.evicted_comment_seq.map_or(min_seq, |cur| cur.min(min_seq)));
@@ -369,6 +476,7 @@ pub(crate) fn evicted_comments(core: &mut Core, board: &str, seqs: impl IntoIter
 /// Rewind the keeper cursor after discarding unsent local comments, and reopen so kept comments are fetched again
 /// when this device still has active access to the board.
 pub(crate) fn rewind_comments(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
     let Some(st) = core.keep.boards.get_mut(board) else { return Vec::new() };
     st.after = 0;
     st.comments_kept.clear();
@@ -398,6 +506,9 @@ fn forget_board(core: &mut Core, board: &str) {
 
 /// Close `board` at the keeper if it is open (leaving a session or losing access).
 pub(crate) fn close(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
+    // A take-down on its way stays open until the keeper answers; its `Ack` closes the board.
+    if pending_off(core, board).is_some() && allowed(core, board) { return Vec::new(); }
     if core.keep.run.remove(board).is_some_and(|r| r.opened) {
         vec![out(net::Out::KeepClose { board: board.into() })]
     } else {
@@ -407,10 +518,16 @@ pub(crate) fn close(core: &mut Core, board: &str) -> Vec<Effect> {
 
 /// Clear persisted and in-memory keeper state for `board` (called when forgetting a board's access).
 pub(crate) fn forget(core: &mut Core, board: &str) {
+    cut!();
     forget_board(core, board);
     core.keep.versions.borrow_mut().remove(board);
     core.keep.run.remove(board);
     core.keep.sign_in_wait.remove(board);
+    forget_tags(core, board);
+}
+
+/// Ignore the answers to requests of `board` still on their way.
+fn forget_tags(core: &mut Core, board: &str) {
     core.keep.tags.retain(|_, t| match t {
         Tag::Append { board: b, .. }
         | Tag::AppendComments { board: b, .. }
@@ -432,12 +549,14 @@ fn trusted(core: &Core, board: &str) -> Option<(Head, Acl)> {
 
 /// Parse a node id (hex or base32) into its 32-byte key.
 pub(crate) fn node_key(node: &str) -> Option<[u8; 32]> {
+    cut!();
     node_bytes(node.trim())
 }
 
 /// `(key, write, comment)` entries from the trusted keep record. When `links_only` is true (an authoritative
 /// access record is present), omit `acl.nodes` so lagging keep reseals cannot keep removed device keys writable.
 pub(crate) fn acl_entries(core: &Core, board: &str, links_only: bool) -> Vec<([u8; 32], bool, bool)> {
+    cut!();
     let Some((head, acl)) = trusted(core, board) else { return Vec::new() };
     if head.off { return Vec::new(); }
     let mut out = Vec::new();
@@ -456,6 +575,7 @@ pub(crate) fn acl_entries(core: &Core, board: &str, links_only: bool) -> Vec<([u
 
 /// The link key an un-admitted first-time link guest signs its board and comment changes with (spec §2.3).
 pub(crate) fn link_signer(core: &Core, board: &str) -> Option<std::sync::Arc<dyn crate::op_sign::OpSigner>> {
+    cut!();
     if my_role(core, board).is_some() { return None; }
     let rev = access::record(core, board).map_or(0, |r| r.body.rev);
     Some(std::sync::Arc::new(crate::op_sign::SigningKeySigner::new(grant_key(core, board)?, rev)))
@@ -486,6 +606,7 @@ fn vv(bytes: &[u8]) -> loro::VersionVector {
 }
 
 pub(crate) fn merged(a: &[u8], b: &[u8]) -> Vec<u8> {
+    cut!();
     let mut v = vv(a);
     v.merge(&vv(b));
     v.encode()
@@ -504,6 +625,7 @@ fn file_version(bytes: &[u8]) -> Option<Vec<u8>> {
 /// A board file was written (`library::persist`): remember its version for `status`, and save the cursor of
 /// the catch-up entries it now holds.
 pub(crate) fn doc_saved(core: &Core, board: &str, snapshot: &[u8]) {
+    cut!();
     let mut versions = core.keep.versions.borrow_mut();
     match file_version(snapshot) {
         Some(v) => { versions.insert(board.to_owned(), v); }
@@ -515,6 +637,7 @@ pub(crate) fn doc_saved(core: &Core, board: &str, snapshot: &[u8]) {
 
 /// The board file holds every catch-up entry handed over so far (just saved, or nothing new): save the cursor.
 pub(crate) fn doc_current(core: &Core, board: &str) {
+    cut!();
     let held = core.keep.durable.borrow_mut().remove(board).is_some();
     if held {
         save(core, board);
@@ -627,6 +750,169 @@ fn stale(core: &Core, board: &str, head: &Head, acl: &Acl) -> bool {
     bad_node || bad_link
 }
 
+// ---------- the account's entry (devsync, plan 2.1) ----------
+
+/// The key `Acl.account` must name: this account's own one, else the one of the previous record. Only while the access
+/// record lists it.
+fn account_key(core: &Core, board: &str, rec: &SignedAccess, prev: Option<&Acl>) -> Option<[u8; 32]> {
+    let own = access::account_signer(core, board).map(|k| k.verifying_key().to_bytes());
+    own.into_iter().chain(prev.and_then(|a| a.account.as_ref()).map(|e| e.key))
+        .find(|k| rec.body.recovery.iter().any(|r| node_bytes(r).as_ref() == Some(k)))
+}
+
+/// `Acl.account` for a new record: every place that builds an `Acl` uses this.
+fn account_entry(core: &Core, board: &str, rec: &SignedAccess, prev: Option<&Acl>, keep: &[u8; 16], epoch: u32,
+    bck: &[u8; 32]) -> Option<AccountEntry> {
+    let key = account_key(core, board, rec, prev)?;
+    Some(AccountEntry { key, wrap: keys::seal(&key, keep, epoch, bck).ok()? })
+}
+
+/// The account entry is missing, of an older key, does not open, or is not a signer: the record must be made again.
+fn account_stale(core: &mut Core, board: &str, rec: &SignedAccess, head: &Head, acl: &Acl) -> bool {
+    let Some(key) = account_key(core, board, rec, Some(acl)) else { return acl.account.is_some() };
+    if core.keep.run.get(board).is_some_and(|r| r.account_checked == Some((key, head.rev))) { return false; }
+    let Some(entry) = acl.account.as_ref().filter(|e| e.key == key) else { return true };
+    if me(core).is_some_and(|m| head.owners.contains(&m)) && !(head.owners.contains(&key) && head.signers.contains(&key)) {
+        return true;
+    }
+    let current = state(core, board).and_then(|s| s.keys.get(&head.epoch));
+    if let (Some(current), Some(secret)) = (current, access::account_signer(core, board))
+        && secret.verifying_key().to_bytes() == key
+        && keys::open(&secret.to_bytes(), &head.keep_id, head.epoch, &entry.wrap).ok().as_ref() != Some(current)
+    {
+        return true;
+    }
+    if let Some(r) = core.keep.run.get_mut(board) { r.account_checked = Some((key, head.rev)); }
+    false
+}
+
+/// The account key the trusted keep record names.
+pub(crate) fn account_entry_key(core: &Core, board: &str) -> Option<[u8; 32]> {
+    cut!();
+    trusted(core, board)?.1.account.map(|e| e.key)
+}
+
+/// The trusted copy was founded by someone who is not an owner any more (after a transfer).
+pub(crate) fn foreign_copy(core: &Core, board: &str) -> bool {
+    match (trusted(core, board), access::record(core, board)) {
+        (Some((head, _)), Some(rec)) => !head.off && !is_owner_key(&rec, &head.founder),
+        _ => false,
+    }
+}
+
+/// Read a board that is not open here again from disk: another tab may have written it since.
+pub(crate) fn reload(core: &mut Core, board: &str) {
+    cut!();
+    if core.board_id.as_deref() == Some(board) || core.sync.sessions.contains_key(board)
+        || core.keep.run.contains_key(board) || core.keep.durable.borrow().contains_key(board)
+    {
+        return;
+    }
+    core.keep.versions.borrow_mut().remove(board);
+    core.access.records.remove(board);
+    core.sync.pending_blobs.remove(board);
+    match core.store.read(&format!("keep/{board}.json")).map(|b| serde_json::from_slice(&b)) {
+        Some(Ok(st)) => { core.keep.boards.insert(board.into(), st); }
+        Some(Err(_)) => {}
+        None => { core.keep.boards.remove(board); }
+    }
+}
+
+/// Last refusal of the keeper for `board` (0: none).
+pub(crate) fn problem(core: &Core, board: &str) -> u8 {
+    state(core, board).map_or(0, |s| s.problem)
+}
+
+/// Why the own copy of `board` was refused, when the previous owner's goes on. Read once.
+pub(crate) fn take_own_refused(core: &mut Core, board: &str) -> Option<u8> {
+    cut!();
+    core.keep.own_refused.remove(board)
+}
+
+/// Note a refusal found here, before the keeper was asked (0: forget it).
+pub(crate) fn note_problem(core: &mut Core, board: &str, why: u8) {
+    cut!();
+    if why == 0 && state(core, board).is_none() { return; }
+    core.keep.boards.entry(board.into()).or_default().problem = why;
+    save(core, board);
+}
+
+pub(crate) fn turning_on(core: &Core, board: &str) -> bool {
+    state(core, board).is_some_and(|s| s.turning_on)
+}
+
+/// Trying keep ids at the keeper: whether the board is kept is not known yet.
+pub(crate) fn probing(core: &Core, board: &str) -> bool {
+    core.keep.run.get(board).is_some_and(|r| r.probing && r.opened)
+}
+
+/// The snapshot is over the keeper's limit.
+pub(crate) fn too_big(core: &Core, board: &str) -> bool {
+    with_doc(core, board, Board::snapshot)
+        .is_some_and(|s| s.is_ok_and(|s| s.len().saturating_add(SNAPSHOT_OVERHEAD) > snapshot_cap()))
+}
+
+/// The keeper needs a Google sign-in for a new copy and there is no usable token.
+pub(crate) fn needs_token(core: &Core) -> bool {
+    core.keep.level != wire::ACCOUNT_OFF && !can_sign_in(core)
+}
+
+/// The keep id and head, while card frames can go out: the copy is open, the account was sent on this connection, and
+/// the keeper's record names this device an owner.
+pub(crate) fn card_session(core: &Core, board: &str) -> Option<Head> {
+    cut!();
+    let r = core.keep.run.get(board).filter(|r| r.opened && r.up && r.state.is_some() && r.account.is_some())?;
+    if turning_on(core, board) || r.probing || !is_kept(core, board) || !allowed(core, board) { return None; }
+    let (head, _) = trusted(core, board)?;
+    let me = me(core)?;
+    let proved = r.by_account && account_proof_key(core, board).is_some_and(|k| head.owners.contains(k.verifying_key().as_bytes()));
+    (proved || head.owners.contains(&me)).then_some(head)
+}
+
+/// The account's key for a board this device cannot use as an owner device yet: it is about to join, or it joined and
+/// the keep record does not list it (the app quit before the re-seal).
+fn account_proof_key(core: &Core, board: &str) -> Option<SigningKey> {
+    let joins = access::can_join(core, board);
+    if !joins {
+        let (head, _) = trusted(core, board)?;
+        if head.owners.contains(&me(core)?) || !owner_device(core, board) { return None; }
+    }
+    let rec = access::record(core, board)?;
+    let key = access::account_signer(core, board)?;
+    is_owner_key(&rec, key.verifying_key().as_bytes()).then_some(key)
+}
+
+/// The trusted copy names this device an owner, and everything the keeper sent is in the board file.
+pub(crate) fn joined(core: &Core, board: &str) -> bool {
+    caught_up(core, board) && owner_device(core, board)
+        && trusted(core, board).is_some_and(|(h, _)| me(core).is_some_and(|m| h.owners.contains(&m)))
+}
+
+/// Every entry the keeper has is handed over, or waits for a newer access record.
+pub(crate) fn caught_up(core: &Core, board: &str) -> bool {
+    let Some(r) = core.keep.run.get(board) else { return false };
+    let Some(head) = r.state.as_ref().map(|s| s.head_seq) else { return false };
+    r.catch_up.is_empty() && state(core, board).is_some_and(|s| s.after >= head || min_pending_seq(core, board).is_some())
+}
+
+/// The keep record follows the access record, with this account's entry in it.
+pub(crate) fn in_step(core: &mut Core, board: &str) -> bool {
+    let (Some(rec), Some((head, acl))) = (access::record(core, board), trusted(core, board)) else { return false };
+    head.access_rev >= rec.body.rev && !access_pending(core, board) && !account_stale(core, board, &rec, &head, &acl)
+}
+
+/// Send a frame on the board's keeper connection.
+pub(crate) fn send_frame(board: &str, msg: &ToKeeper) -> Vec<Effect> {
+    cut!();
+    send(board, msg)
+}
+
+/// The local board with this keep id.
+pub(crate) fn board_of(core: &Core, keep: &[u8; 16]) -> Option<String> {
+    cut!();
+    core.keep.boards.iter().find(|(_, s)| s.keep.as_ref() == Some(keep)).map(|(b, _)| b.clone())
+}
+
 // ---------- the contract ----------
 
 /// The Internet gate (spec section 3): the keeper is used for a board only while the board uses the Internet.
@@ -636,6 +922,7 @@ pub fn allowed(core: &Core, board: &str) -> bool {
 
 /// Configured keeper address (`"<node id>@<relay url>"`), if any.
 pub fn keeper(core: &Core) -> Option<&str> {
+    cut!();
     core.keep.keeper.as_deref()
 }
 
@@ -646,14 +933,28 @@ pub fn keeper_available(core: &Core) -> bool {
     keeper(core).is_some() || crate::sync::default_keeper(core).is_some()
 }
 
+/// The board's relay or keeper connection is down. An idle closed board needs no connection.
+pub(crate) fn connection_down(core: &Core, board: &str) -> bool {
+    core.sync.lan_fallback.contains(board)
+        || core.keep.run.get(board).is_some_and(|run| run.opened && !run.up)
+}
+
+/// The local cooldown survives the keeper acknowledging the deletion and forgetting its record.
+pub(crate) fn save_again_at(core: &Core, board: &str) -> Option<u64> {
+    cut!();
+    sync::config(core, board).again_ms.filter(|&at| core.device.now_ms() < at)
+}
+
 /// Set the keeper address (`"<node id>@<relay url>"`) and tell the transport.
 /// Tests: the keeper's Hello (accounts off) came already, so record 1 goes at once.
 #[cfg(test)]
 pub(crate) fn hello_came(core: &mut Core) {
+    cut!();
     core.keep.hello_seen = true;
 }
 
 pub fn set_keeper(core: &mut Core, addr: Option<String>) -> Vec<Effect> {
+    cut!();
     core.keep.keeper = addr.clone();
     vec![out(net::Out::Keeper { addr })]
 }
@@ -663,18 +964,21 @@ const LINK_KEEPER: &str = "sync/keeper.txt";
 
 /// Use the keeper address of a link and save it, so the next start still reaches that keeper.
 pub(crate) fn set_link_keeper(core: &mut Core, addr: String) -> Vec<Effect> {
+    cut!();
     let _ = core.store.write(LINK_KEEPER, addr.as_bytes());
     set_keeper(core, Some(addr))
 }
 
 /// The keeper address saved from a link, if any.
 pub(crate) fn link_keeper(core: &Core) -> Option<String> {
+    cut!();
     let addr = String::from_utf8(core.store.read(LINK_KEEPER)?).ok()?;
     Some(addr.trim().to_owned()).filter(|a| a.contains('@'))
 }
 
 /// The keeper named by a trusted keep record (the open board's first), for a start with no keeper set.
 pub(crate) fn record_keeper(core: &Core) -> Option<String> {
+    cut!();
     let open = core.board_id.iter().cloned();
     open.chain(core.keep.boards.keys().cloned()).find_map(|b| pending_off(core, &b).or_else(|| {
         trusted(core, &b).map(|(head, _)| head).filter(|head| !head.off)
@@ -682,6 +986,7 @@ pub(crate) fn record_keeper(core: &Core) -> Option<String> {
 }
 
 pub(crate) fn pending_off(core: &Core, board: &str) -> Option<Head> {
+    cut!();
     // This record is signed locally when turning off, including when rebased on a newer trusted head.
     let (head, _) = parse(state(core, board)?.turning_off.as_ref()?)?;
     head.off.then_some(head)
@@ -693,6 +998,7 @@ fn keeper_setting(addr: &KeeperAddr) -> String {
 
 /// Keep id of a kept board (trusted keep record that is not turned off).
 pub fn keep_id(core: &Core, board: &str) -> Option<[u8; 16]> {
+    cut!();
     if state(core, board).is_some_and(|s| s.turning_off.is_some()) { return None; }
     trusted(core, board).filter(|(h, _)| !h.off).map(|(h, _)| h.keep_id)
 }
@@ -710,6 +1016,7 @@ pub fn is_kept(core: &Core, board: &str) -> bool {
 /// Emit `Out::KeepRecord` (`Ctrl::Keep`) for a board's trusted keep record (spec 6.4, e.g. on `PeerUp`).
 /// Peer-to-peer only, so it still runs in LAN-only mode.
 pub fn share_record(core: &Core, board: &str) -> Vec<Effect> {
+    cut!();
     if !is_kept(core, board) || state(core, board).is_some_and(|s| s.turning_on) { return Vec::new(); }
     let Some(rec) = state(core, board).and_then(|s| s.record.as_ref()) else { return Vec::new() };
     share(board, rec)
@@ -717,6 +1024,7 @@ pub fn share_record(core: &Core, board: &str) -> Vec<Effect> {
 
 /// The role a first-time link guest has through the keep record; `Some` only after the kept snapshot was imported.
 pub fn link_role(core: &Core, board: &str) -> Option<Role> {
+    cut!();
     if !state(core, board)?.imported { return None; }
     if my_role(core, board).is_some() { return None; }
     let key = grant_key(core, board)?.verifying_key().to_bytes();
@@ -771,6 +1079,15 @@ pub fn acked(core: &Core, board: &str) -> bool {
     doc_version(core, board).is_some_and(|v| includes(&st.kept, &v))
 }
 
+/// Something of a kept board that is not open is only on this device: edits, comments or images.
+pub(crate) fn unsent(core: &Core, board: &str) -> bool {
+    is_kept(core, board)
+        && (!acked(core, board)
+            || !sync::pending_uploads_for(core, board).is_empty()
+            || sync::stored_comments(core, board)
+                .is_some_and(|c| !c.is_empty() && state(core, board).is_none_or(|st| !includes(&st.comments_kept, &c.version()))))
+}
+
 /// The state the UI shows (spec section 12).
 pub fn status(core: &Core, board: &str) -> KeepStatus {
     if !allowed(core, board) { return KeepStatus::LanOnly; }
@@ -803,18 +1120,36 @@ pub(crate) struct Images {
     pub refused: usize,
 }
 
-/// Count the open board's images: at the keeper, still to upload from here, refused.
+/// Image hashes of the open board, or of the board a background job uploads (read from disk when it started).
+fn board_images<'a>(core: &'a Core, board: &str) -> Option<BTreeSet<&'a str>> {
+    if core.board_id.as_deref() == Some(board) {
+        return core.board.as_ref().map(|doc| image_hashes(doc, &core.library.assets));
+    }
+    let bg = core.keep.background.as_ref().filter(|bg| bg.board == board && bg.job == Job::Upload && !bg.ended)?;
+    Some(bg.images.iter().map(String::as_str).collect())
+}
+
+fn image_hashes<'a>(doc: &'a Board, catalog: &'a BTreeMap<String, crate::library::Asset>) -> BTreeSet<&'a str> {
+    doc.items().into_iter().flat_map(|node| crate::linked_images::carry::media_hashes(node, catalog)).collect()
+}
+
+fn local_link_originals(core: &Core, board: &str) -> BTreeSet<String> {
+    if core.board_id.as_deref() == Some(board) {
+        return crate::linked_images::carry::local_link_only_hashes(core, board);
+    }
+    core.keep.background.as_ref().filter(|bg| bg.board == board && !bg.ended)
+        .map(|bg| bg.local_links.clone()).unwrap_or_default()
+}
+
+/// Count the images of the open board (or of the background upload): at the keeper, still to upload from here, refused.
 pub(crate) fn images(core: &Core, board: &str) -> Images {
     let mut out = Images::default();
-    if core.board_id.as_deref() != Some(board) { return out; }
-    let (Some(doc), Some(st)) = (core.board.as_ref(), state(core, board)) else { return out };
+    let (Some(assets), Some(st)) = (board_images(core, board), state(core, board)) else { return out };
     let r = core.keep.run.get(board);
     let uploader = writer(core, board);
     let member = access::is_member(core, board, &core.device.node_id());
     let first = st.turning_on || r.is_some_and(|r| r.first_upload);
     let added: BTreeSet<String> = if uploader { sync::pending_uploads_for(core, board).into_iter().collect() } else { BTreeSet::new() };
-    let hashes: BTreeSet<&str> = doc.items().iter().filter_map(|i| i.asset.as_deref())
-        .filter(|h| crate::library::valid_blob_hash(h)).collect();
     // The top bar asks for this on every frame: derive each key's id key once, not once per image.
     let listed_ids: Vec<[u8; 32]> = match r {
         Some(r) if !r.listed.is_empty() => st.keys.values().map(keys::blob_id_key).collect(),
@@ -827,12 +1162,17 @@ pub(crate) fn images(core: &Core, board: &str) -> Images {
                     .is_ok_and(|file| listed_ids.iter().any(|k| r.listed.contains_key(&blob::blob_id_with(k, &file))))
             })
     };
-    for hash in hashes {
+    let local_links = local_link_originals(core, board);
+    let verified = core.keep.link_verified.get(board);
+    for hash in assets {
         if st.uploaded.contains_key(hash) || listed(hash) {
             out.done += 1;
         } else if r.is_some_and(|r| r.failed.contains(hash)) {
             out.refused += 1;
-        } else if uploader && (added.contains(hash) || ((member || first) && crate::library::has_blob(core, Some(board), hash))) {
+        } else if uploader && (added.contains(hash) || member || first)
+            && crate::library::has_blob(core, Some(board), hash)
+            && (!local_links.contains(hash) || verified.is_some_and(|set| set.contains(hash)))
+        {
             out.left += 1;
         }
     }
@@ -846,11 +1186,6 @@ pub(crate) fn access_pending(core: &Core, board: &str) -> bool {
     access::record(core, board).is_some_and(|r| head.access_rev < r.body.rev) || stale(core, board, &head, &acl)
 }
 
-/// Whether the trusted keep record lists the guest link `id`.
-pub(crate) fn link_kept(core: &Core, board: &str, link: &access::Link) -> bool {
-    trusted(core, board).is_some_and(|(head, acl)| acl.link_by_id_hash(&link_hash(&head.salt, link)).is_some())
-}
-
 /// A link guest whose link (opened with its `k=`) the keeper refused: the link expired or was revoked.
 pub(crate) fn link_refused(core: &Core, board: &str) -> bool {
     my_role(core, board).is_none()
@@ -862,10 +1197,37 @@ pub(crate) fn link_refused(core: &Core, board: &str) -> bool {
 /// Where the boards waiting for the Internet gate are saved.
 const GATE_WAIT: &str = "sync/keep-wait.json";
 
-/// Settings "Always" with the Internet gate closed: keep the board online once it opens (spec 12).
+/// A link was copied with the Internet gate closed: keep the board online once it opens (spec 12).
 pub(crate) fn keep_when_allowed(core: &mut Core, board: &str) {
+    cut!();
     if core.keep.waiting.insert(board.into()) {
         save_waiting(core);
+    }
+}
+
+/// Sharing stopped, or keeping was turned off: the board no longer waits for the Internet gate.
+/// Forget every pending start of keeping for `board`: the Internet gate and a sign-in still to come (Stop sharing,
+/// or the owner switched keeping off), so nothing uploads it later.
+pub(crate) fn cancel_waiting(core: &mut Core, board: &str) {
+    cut!();
+    if core.keep.waiting.remove(board) {
+        save_waiting(core);
+    }
+    if core.keep.sign_in_wait.remove(board).is_some()
+        && let Some(st) = core.keep.boards.get_mut(board)
+        && st.problem == wire::REASON_SIGN_IN_NEEDED
+    {
+        st.problem = 0;
+        save(core, board);
+    }
+}
+
+/// Keeping stays off for boards whose owner chose so: "never" globally, unless this board was switched on by hand.
+fn keeping_refused(core: &Core, board: &str) -> bool {
+    let never = matches!(core.settings.get("keepDefault"), Some(crate::settings::Value::Text(v)) if v == "never");
+    match crate::sync::config(core, board).keep {
+        Some(on) => !on,
+        None => never,
     }
 }
 
@@ -875,16 +1237,104 @@ fn save_waiting(core: &Core) {
     }
 }
 
+/// An owner took this board's online copy down, here or on another device: no automatic step uploads it again.
+/// Cleared by a user action here, or by trusting an active copy an owner key signed.
+pub fn online_off(core: &Core, board: &str) -> bool {
+    sync::config(core, board).online_off
+}
+
+/// Set or clear the [`online_off`] marker by hand. Clearing also dismisses the "off" record that set it: the keeper
+/// sends that one again on the next probe, and it must not undo what the user just chose.
+pub fn set_online_off(core: &Core, board: &str, off: bool) {
+    cut!();
+    let mut cfg = sync::config(core, board);
+    if cfg.online_off == off || !off && cfg.again_ms.is_some_and(|at| core.device.now_ms() < at) {
+        return;
+    }
+    cfg.online_off = off;
+    if !off && let Some(id) = cfg.off_record.take() {
+        dismiss_off(&mut cfg, id);
+    }
+    let _ = sync::set_config(core, board, &cfg);
+}
+
+fn dismiss_off(cfg: &mut sync::BoardSyncConfig, id: String) {
+    if cfg.off_dismissed.contains(&id) { return; }
+    cfg.off_dismissed.push(id);
+    if cfg.off_dismissed.len() > MAX_HELD {
+        cfg.off_dismissed.remove(0);
+    }
+}
+
+fn off_id(rec: &SignedKeep) -> String {
+    hex(&blake3::hash(&rec.head).as_bytes()[..16])
+}
+
+/// An "off" record an owner key signed counts as a take-down, unless the user dismissed this very record.
+fn note_off(core: &Core, board: &str, rec: &SignedKeep) {
+    let (mut cfg, id) = (sync::config(core, board), off_id(rec));
+    if cfg.off_dismissed.contains(&id) { return; }
+    cfg.online_off = true;
+    cfg.off_record = Some(id);
+    let _ = sync::set_config(core, board, &cfg);
+}
+
+/// The owner deleted `board` (or shares it again): what a guest is told. The owner's own devices are not guests.
+fn note_deleted(core: &Core, board: &str, deleted: bool) {
+    let mut cfg = sync::config(core, board);
+    let deleted = deleted && !owner_device(core, board);
+    if cfg.deleted == deleted { return; }
+    cfg.deleted = deleted;
+    let _ = sync::set_config(core, board, &cfg);
+    access::changed();
+}
+
+/// The owner of `board` deleted it. The copy on this device is all that is left of it here.
+pub fn deleted_by_owner(core: &Core, board: &str) -> bool {
+    cut!();
+    sync::config(core, board).deleted
+}
+
+/// The gate of every automatic upload: keeping is refused by a setting, or the online copy was taken down.
+pub fn found_blocked(core: &Core, board: &str) -> bool {
+    keeping_refused(core, board) || online_off(core, board) || save_again_at(core, board).is_some()
+}
+
+/// The keeper does not have a copy this device last opened longer ago than the keeper remembers a take-down: it may
+/// have been turned off, so nothing uploads it by itself. [`turn_on`] clears it.
+pub fn gone(core: &Core, board: &str) -> bool {
+    state(core, board).is_some_and(|s| s.gone)
+}
+
+/// Whether the keep record was made under a newer access revision than this device has: the trusted one, or the
+/// keeper's newest one that cannot be trusted before that revision is here.
+pub fn behind(core: &Core, board: &str) -> bool {
+    let Some(rec) = access::record(core, board) else { return false };
+    newer_records(core, board, rec.body.rev).next().is_some()
+}
+
+/// The trusted record and the keeper's newer untrusted one, when they name an access revision above `rev`.
+fn newer_records(core: &Core, board: &str, rev: u64) -> impl Iterator<Item = (Head, Acl)> {
+    let cur = trusted(core, board);
+    let cur_rev = cur.as_ref().map_or(0, |(h, _)| h.rev);
+    let newer = core.keep.run.get(board).and_then(|r| r.newer.clone()).filter(|(h, _)| h.rev > cur_rev);
+    cur.into_iter().chain(newer).filter(move |(h, _)| !h.off && h.access_rev > rev)
+}
+
 /// Turn keeping on (owner devices only, spec D3): record 1, sent with the first snapshot.
 pub fn turn_on(core: &mut Core, board: &str) -> Result<Vec<Effect>> {
-    ensure!(allowed(core, board), tr("Turn on Internet connection to keep this board online"));
+    ensure!(save_again_at(core, board).is_none(), tr("Online saving is off"));
+    ensure!(allowed(core, board), tr("Turn on Internet to keep this board online."));
     let rec = access::record(core, board).context(tr("Share this board first."))?;
     let me = me(core).context(tr("This device has no key yet."))?;
     ensure!(is_owner_key(&rec, &me), tr("Only the owner can keep this board online."));
-    ensure!(!is_kept(core, board), tr("This board is already kept online."));
+    let foreign = foreign_copy(core, board);
+    ensure!(!is_kept(core, board) || gone(core, board) || foreign, tr("This board is already kept online."));
     let keeper = keeper_addr(core).context(tr("Keep online is not available yet."))?;
-    if core.keep.level != wire::ACCOUNT_OFF && usable_token(core).is_none() {
-        return Ok(sign_in_needed(core, board, None));
+    set_online_off(core, board, false);
+    if core.keep.level != wire::ACCOUNT_OFF && !can_sign_in(core) {
+        // The previous owner's copy stays in use until this one can be made.
+        return Ok(if foreign { ask_token(core) } else { sign_in_needed(core, board, None) });
     }
     let (version, snapshot) = with_doc(core, board, |d| (d.version(), d.snapshot())).context(tr("Board not found on device"))?;
     let snapshot = snapshot?;
@@ -897,22 +1347,36 @@ pub fn turn_on(core: &mut Core, board: &str) -> Result<Vec<Effect>> {
         links: link_entries(core, board, &rec, &salt, None, &keep, 1, &bck, now),
         prev_keys: keys::prev_keys_seal(&bck, &keep, 1, &[]),
         seal_vv: keys::seal_vv(&bck, &keep, 1, &version),
+        account: account_entry(core, board, &rec, None, &keep, 1, &bck),
     };
     let head = Head {
         v: 1, keep_id: keep, salt, founder: me, rev: 1, access_rev: rec.body.rev, epoch: 1, signer: me,
         signers: keys_of(access::signers(&rec.body)), owners: keys_of(access::owner_nodes(&rec.body)),
-        keeper, acl_hash: [0; 32], off: false, moved: None,
+        keeper, acl_hash: [0; 32], off: false, moved: None, deleted: false,
     };
     let signed = record::sign_with(&head, &acl, |b| device_sign(core, b))?;
     let snap = seal(core, board, keep, KIND_SNAPSHOT, 1, 0, bck, snapshot).context(tr("Could not encrypt the board."))?;
+    let mut effects = Vec::new();
+    core.keep.link_attempts.remove(board);
+    core.keep.link_verified.remove(board);
+    let mut replaces = None;
+    if foreign {
+        replaces = core.keep.boards.remove(board).map(Box::new);
+        core.keep.durable.get_mut().remove(board);
+        forget_tags(core, board);
+        if core.keep.run.remove(board).is_some_and(|r| r.opened) {
+            effects.push(out(net::Out::KeepClose { board: board.into() }));
+        }
+    }
     core.keep.boards.insert(board.into(), State {
         keep: Some(keep), record: Some(signed.clone()), rev: 1, keys: BTreeMap::from([(1, bck)]), kept: version,
-        turning_on: true, ..Default::default()
+        turning_on: true, replaces, ..Default::default()
     });
     save(core, board);
+    effects.extend(crate::linked_images::carry::stage_for_keeper(core, board, &BTreeSet::new()));
     let tag = new_tag(core, Tag::Put { board: board.into(), record: signed.clone(), key: (1, bck) });
     core.keep.sign_in_wait.remove(board);
-    let mut effects = open(core, board, None, None);
+    effects.extend(open(core, board, None, None));
     // Before the keeper's Hello it is not known whether Account must go first: the Hello sends record 1.
     if !core.keep.hello_seen {
         core.keep.tags.remove(&tag);
@@ -926,12 +1390,25 @@ pub fn turn_on(core: &mut Core, board: &str) -> Result<Vec<Effect>> {
 
 /// Turn keeping off (owner devices only): a record with `off`; the keeper deletes the board's data.
 pub fn turn_off(core: &mut Core, board: &str) -> Result<Vec<Effect>> {
-    ensure!(allowed(core, board), tr("Turn on Internet connection to update the online copy"));
+    ensure!(allowed(core, board), tr("Turn on Internet to update the online copy."));
+    take_down(core, board, false)
+}
+
+/// [`turn_off`] because the owner deletes the board: the others are told so.
+pub fn turn_off_deleted(core: &mut Core, board: &str) -> Result<Vec<Effect>> {
+    ensure!(allowed(core, board), tr("Turn on Internet to update the online copy."));
+    take_down(core, board, true)
+}
+
+/// [`turn_off`], also without the Internet: the signed record then waits here and goes once the board may reach the
+/// keeper again.
+pub(crate) fn take_down(core: &mut Core, board: &str, deleted: bool) -> Result<Vec<Effect>> {
     let rec = access::record(core, board).context(tr("Share this board first."))?;
     let me = me(core).context(tr("This device has no key yet."))?;
     ensure!(is_owner_key(&rec, &me), tr("Only the owner can keep this board online."));
     let (head, acl) = trusted(core, board).context(tr("This board is not kept online."))?;
-    let signed = next_record(core, &head, &acl, |h| h.off = true)?;
+    let signed = next_record(core, &head, &acl, |h| (h.off, h.deleted) = (true, deleted))?;
+    note_off(core, board, &signed);
     let now = core.device.now_ms();
     if let Some(st) = core.keep.boards.get_mut(board) {
         st.turning_off = Some(signed.clone());
@@ -939,6 +1416,7 @@ pub fn turn_off(core: &mut Core, board: &str) -> Result<Vec<Effect>> {
         st.problem = 0;
         save(core, board);
     }
+    if !allowed(core, board) { return Ok(Vec::new()); }
     let mut effects = if !core.keep.run.get(board).is_some_and(|r| r.opened) {
         open_keep(core, board, head.keep_id, false)
     } else {
@@ -948,6 +1426,29 @@ pub fn turn_off(core: &mut Core, board: &str) -> Result<Vec<Effect>> {
     run(core, board).put = Some((tag, now));
     effects.extend(send(board, &ToKeeper::Put { keep: head.keep_id, tag, record: signed, snapshot: None }));
     Ok(effects)
+}
+
+/// Give up a take-down the keeper did not confirm: the board stays as it was. `marker` is what
+/// [`take_down`] found in `online_off` and its record.
+pub(crate) fn take_down_cancel(core: &mut Core, board: &str, marker: (bool, Option<String>)) -> Vec<Effect> {
+    cut!();
+    let mut cfg = sync::config(core, board);
+    (cfg.online_off, cfg.off_record) = marker;
+    let _ = sync::set_config(core, board, &cfg);
+    forget_tags(core, board);
+    if let Some(st) = core.keep.boards.get_mut(board) {
+        st.turning_off = None;
+        st.problem = 0;
+        save(core, board);
+    }
+    let was_open = core.keep.run.remove(board).is_some_and(|r| r.opened);
+    if core.sync.sessions.contains_key(board) { return open(core, board, None, None); }
+    if was_open { vec![out(net::Out::KeepClose { board: board.into() })] } else { Vec::new() }
+}
+
+/// A take-down the keeper does not have yet, with the board not open there.
+pub(crate) fn take_down_waits(core: &Core, board: &str) -> bool {
+    pending_off(core, board).is_some() && allowed(core, board) && !core.keep.run.get(board).is_some_and(|r| r.opened)
 }
 
 fn probe_candidates(core: &Core, board: &str, hint: Option<[u8; 16]>, ticket_node: Option<&str>) -> Vec<[u8; 16]> {
@@ -969,7 +1470,9 @@ fn probe_candidates(core: &Core, board: &str, hint: Option<[u8; 16]>, ticket_nod
     {
         push(k);
     }
-    if let Some(rec) = access::record(core, board) {
+    if let Some(mut rec) = access::record(core, board) {
+        // Only devices found a copy, never a recovery key.
+        rec.body.recovery.clear();
         // Owner devices are the only ones allowed to found a kept board (spec D3), so try them first.
         for key in keys_of(access::owner_nodes(&rec.body)) {
             push(keys::keep_id(&salt, &key));
@@ -982,7 +1485,9 @@ fn probe_candidates(core: &Core, board: &str, hint: Option<[u8; 16]>, ticket_nod
 }
 
 fn open_keep(core: &mut Core, board: &str, keep: [u8; 16], probing: bool) -> Vec<Effect> {
-    let proof = match (my_role(core, board), grant_key(core, board), me(core), keeper_node(core, board)) {
+    let account = account_proof_key(core, board);
+    let by_account = account.is_some();
+    let proof = match (account.as_ref().map_or_else(|| my_role(core, board), |_| None), account.or_else(|| grant_key(core, board)), me(core), keeper_node(core, board)) {
         (None, Some(key), Some(me), Some(keeper)) => wire::encode(&wire::link_proof(&key, &keep, &me, &keeper)).ok(),
         _ => None,
     };
@@ -998,10 +1503,12 @@ fn open_keep(core: &mut Core, board: &str, keep: [u8; 16], probing: bool) -> Vec
     r.opened = true;
     r.probing = probing;
     r.proved = proof.is_some();
+    r.by_account = by_account && r.proved;
     if !probing && r.evicted_comment_seq.is_some() {
         r.deferred_after = after;
         r.evicted_comment_seq = None;
     }
+    r.pin_reopened = !probing && r.access_pin.is_some();
     vec![out(net::Out::KeepOpen { board: board.into(), keep, proof, after })]
 }
 
@@ -1010,6 +1517,7 @@ fn open_keep(core: &mut Core, board: &str, keep: [u8; 16], probing: bool) -> Vec
 /// When no keep record is trusted yet, probes up to [`MAX_PROBE_CANDIDATES`] signer candidates (spec D8),
 /// advancing on `Refused(REASON_NOT_KEPT)`.
 pub fn open(core: &mut Core, board: &str, hint: Option<[u8; 16]>, ticket_node: Option<&str>) -> Vec<Effect> {
+    cut!();
     if !allowed(core, board) { return Vec::new(); }
     let head = pending_off(core, board).or_else(|| {
         trusted(core, board).map(|(head, _)| head).filter(|head| !head.off)
@@ -1029,13 +1537,13 @@ pub fn open(core: &mut Core, board: &str, hint: Option<[u8; 16]>, ticket_node: O
 
 /// After the Connection setting or a board's relay changed: close or open the keeper for every kept board.
 pub fn gate_changed(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let mut effects = Vec::new();
     let open_now: Vec<String> = core.keep.waiting.iter().filter(|b| allowed(core, b)).cloned().collect();
     for board in open_now {
         core.keep.waiting.remove(&board);
         save_waiting(core);
-        let always = matches!(core.settings.get("keepDefault"), Some(crate::settings::Value::Text(v)) if v == "always");
-        if always && !is_kept(core, &board) && let Ok(fx) = turn_on(core, &board) {
+        if !found_blocked(core, &board) && !is_kept(core, &board) && let Ok(fx) = turn_on(core, &board) {
             effects.extend(fx);
         }
     }
@@ -1043,7 +1551,9 @@ pub fn gate_changed(core: &mut Core) -> Vec<Effect> {
     for board in boards {
         let opened = core.keep.run.get(&board).is_some_and(|r| r.opened);
         if allowed(core, &board) {
-            if !opened && (is_kept(core, &board) || pending_off(core, &board).is_some()) {
+            // Without a session the take-down waits for `sync::resume_take_down`, which starts the transport first.
+            let off = pending_off(core, &board).is_some() && core.sync.sessions.contains_key(&board);
+            if !opened && (is_kept(core, &board) || off) {
                 effects.extend(open(core, &board, None, None));
             }
         } else if opened {
@@ -1061,13 +1571,17 @@ pub fn gate_changed(core: &mut Core) -> Vec<Effect> {
 
 /// Send the edits the keeper lacks now, also while another `Append` is in flight (spec 8.1).
 pub fn flush(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let Some(board) = core.board_id.clone() else { return Vec::new() };
     let now = core.device.now_ms();
-    append(core, &board, now, Flush::Force)
+    let effects = append(core, &board, now, Flush::Force);
+    crate::library::record_pending_edits(core, &board);
+    effects
 }
 
 /// Right after a local comment write: send it to the keeper (comments never wait for a live peer).
 pub fn send_comments_now(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let Some(board) = core.board_id.clone() else { return Vec::new() };
     append_comments(core, &board)
 }
@@ -1075,13 +1589,17 @@ pub fn send_comments_now(core: &mut Core) -> Vec<Effect> {
 /// Right after a local edit (the shells' send-now path, 50 ms gap): with no live peer the edit goes to the keeper
 /// at once instead of on a later tick; with a live peer only the `KEEP_FLUSH_LIVE` wait starts here.
 pub fn send_now(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let Some(board) = core.board_id.clone() else { return Vec::new() };
     let now = core.device.now_ms();
-    append(core, &board, now, Flush::Now)
+    let effects = append(core, &board, now, Flush::Now);
+    crate::library::record_pending_edits(core, &board);
+    effects
 }
 
 /// Timers: edit flush (8.1), compaction (8.4), the image list (11), and reconcile when a listed link expired.
 pub fn tick(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let now = core.device.now_ms();
     let mut effects = resume_after_sign_in(core);
     let boards: Vec<String> = core.keep.boards.keys().cloned().collect();
@@ -1098,23 +1616,30 @@ pub fn tick(core: &mut Core) -> Vec<Effect> {
             }
             continue;
         }
-        if trusted(core, &board).is_none() { continue; }
+        if trusted(core, &board).is_none() {
+            effects.extend(account_kept(core, &board));
+            continue;
+        }
         if member_reopen_due(core, &board) {
             effects.extend(open(core, &board, None, None));
         }
         if state(core, &board).is_some_and(|s| s.turning_on) {
-            if !core.keep.run.get(&board).is_some_and(|r| r.put.is_some()) {
+            // A background upload that stopped waits here, closed, for its next job.
+            let idle = core.keep.run.get(&board).is_some_and(|r| r.opened && r.put.is_none());
+            if idle || (core.board_id.as_deref() == Some(board.as_str()) && !core.keep.run.contains_key(&board)) {
                 effects.extend(resend_first(core, &board, now));
             }
             continue;
         }
+        effects.extend(reopen_pinned(core, &board));
         effects.extend(account_kept(core, &board));
         effects.extend(append(core, &board, now, Flush::Tick));
         effects.extend(append_comments(core, &board));
         effects.extend(compact(core, &board, now));
-        effects.extend(blob_list(core, &board, now));
+        effects.extend(blob_list(core, &board, now, true));
         effects.extend(reconcile_inner(core, &board));
     }
+    effects.extend(background_step(core));
     effects
 }
 
@@ -1149,7 +1674,9 @@ fn resend_off(core: &mut Core, board: &str, now: u64) -> Vec<Effect> {
 /// The access record changed (or the device connected): look at held records again, and on a signer device bring
 /// the keep record in step with the access record (spec 6.5), with a re-seal when someone lost a right (9).
 pub fn reconcile(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
     let mut effects = retry_held(core, board);
+    effects.extend(reopen_pinned(core, board));
     effects.extend(reconcile_inner(core, board));
     effects
 }
@@ -1157,6 +1684,10 @@ pub fn reconcile(core: &mut Core, board: &str) -> Vec<Effect> {
 /// Something from the transport about the keeper or a peer's keep record.
 pub fn on_net(core: &mut Core, incoming: net::In) -> Outcome {
     let mut res = Outcome::default();
+    if let net::In::KeeperUp { board } | net::In::KeeperFrame { board, .. } | net::In::KeptBlob { board, .. } = &incoming {
+        let now = core.device.now_ms();
+        if let Some(bg) = core.keep.background.as_mut().filter(|bg| bg.board == *board) { bg.since = now; }
+    }
     match incoming {
         net::In::KeeperUp { board } if sync::valid_board_id(&board) => res.effects = keeper_up(core, &board),
         net::In::KeeperDown { board } => {
@@ -1169,11 +1700,19 @@ pub fn on_net(core: &mut Core, incoming: net::In) -> Outcome {
                 r.put = None;
                 r.listed_known = false;
                 r.account = None;
+                r.pin_reopened = false;
             }
+            background_failed(core, &board, 0);
         }
         net::In::KeeperFrame { board, bytes } if sync::valid_board_id(&board) => {
             if let Ok(msg) = wire::decode::<FromKeeper>(&bytes) {
+                let closed = !core.keep.run.contains_key(&board);
                 from_keeper(core, &board, msg, &mut res);
+                // An answer that came after the close must not leave a connection state behind: it would say "up" and
+                // "in flight" for frames that were never sent, and the next open would wait for them forever.
+                if closed && core.keep.run.get(&board).is_some_and(|r| !r.opened) {
+                    core.keep.run.remove(&board);
+                }
             }
         }
         net::In::KeepRecord { board, node: _, bytes } if sync::valid_board_id(&board) => {
@@ -1181,9 +1720,20 @@ pub fn on_net(core: &mut Core, incoming: net::In) -> Outcome {
                 res.effects = on_record(core, &board, rec);
             }
         }
-        net::In::KeptBlob { board, hash, ok, ct_hash } => kept_blob(core, &board, &hash, ok, ct_hash),
+        net::In::KeptBlob { board, hash, ok, ct_hash } => {
+            kept_blob(core, &board, &hash, ok, ct_hash);
+            if ok {
+                sync::remove_pending_upload(core, &board, &hash);
+            }
+            if ok && is_kept(core, &board) && crate::linked_images::carry::drop_uploaded_original(core, &board, &hash)
+                && core.board_id.as_deref() == Some(board.as_str())
+            {
+                res.effects.push(Effect::BoardChanged);
+            }
+        }
         _ => {}
     }
+    res.effects.extend(background_step(core));
     res
 }
 
@@ -1239,11 +1789,23 @@ fn link_entries(core: &Core, board: &str, rec: &SignedAccess, salt: &[u8; 32], p
 }
 
 fn next_record(core: &Core, prev: &Head, acl: &Acl, edit: impl FnOnce(&mut Head)) -> Result<SignedKeep> {
+    next_record_by(core, prev, acl, None, edit)
+}
+
+/// [`next_record`] signed with `key` instead of the device key.
+fn next_record_by(core: &Core, prev: &Head, acl: &Acl, key: Option<&SigningKey>, edit: impl FnOnce(&mut Head))
+    -> Result<SignedKeep> {
     let mut head = prev.clone();
     head.rev += 1;
-    head.signer = me(core).context("No device key")?;
+    head.signer = match key {
+        Some(key) => key.verifying_key().to_bytes(),
+        None => me(core).context("No device key")?,
+    };
     edit(&mut head);
-    record::sign_with(&head, acl, |b| device_sign(core, b))
+    match key {
+        Some(key) => record::sign(&head, acl, key),
+        None => record::sign_with(&head, acl, |b| device_sign(core, b)),
+    }
 }
 
 fn hold(core: &mut Core, board: &str, rec: SignedKeep) {
@@ -1378,11 +1940,16 @@ fn other_copy(core: &mut Core, board: &str, rec: SignedKeep, head: Head, acl: Ac
     access: Option<SignedAccess>) -> Vec<Effect> {
     // A link-only client follows `moved` of the chain it trusts instead.
     let Some(a) = access else { return Vec::new() };
+    let left = leave_old(core, board, &rec, &head, &acl, &cur);
+    if !left.is_empty() { return left; }
     if head.off || !is_owner_key(&a, &head.signer) || !unanchored_ok(&a, &head) {
         return Vec::new();
     }
-    let wins = head.keep_id < cur.keep_id || !is_owner_key(&a, &cur.founder);
-    let owner = me(core).is_some_and(|m| is_owner_key(&a, &m)) && allowed(core, board);
+    let given_away = !is_owner_key(&a, &cur.founder);
+    let wins = head.keep_id < cur.keep_id || given_away;
+    // After a transfer the old copy knows the previous owner's devices only: they take it down.
+    let owner = me(core).is_some_and(|m| is_owner_key(&a, &m) || (given_away && cur.owners.contains(&m)))
+        && allowed(core, board);
     let mut effects = Vec::new();
     if wins {
         if owner && let Some((ch, cacl)) = trusted(core, board) {
@@ -1396,6 +1963,39 @@ fn other_copy(core: &mut Core, board: &str, rec: SignedKeep, head: Head, acl: Ac
         effects.extend(moved_off(core, board, &head, &acl, cur.keep_id));
     }
     effects
+}
+
+/// Record 1 of this copy is accepted: take the previous owner's copy down when this device may sign for it.
+fn leave_replaced(core: &mut Core, board: &str, record: &SignedKeep) -> Vec<Effect> {
+    let Some(old) = core.keep.boards.get_mut(board).and_then(|s| s.replaces.take()) else { return Vec::new() };
+    save(core, board);
+    let Some(((head, acl), (new, _))) = old.record.as_ref().and_then(parse).zip(parse(record)) else { return Vec::new() };
+    // Remembered also when it is signed off here: a newer record of it means that the keeper refused that one.
+    if let Some(st) = core.keep.boards.get_mut(board) { st.leaving = old.record; }
+    save(core, board);
+    if !me(core).is_some_and(|m| head.owners.contains(&m)) { return Vec::new(); }
+    moved_off(core, board, &head, &acl, new.keep_id)
+}
+
+/// A newer record of the copy this device left (see [`State::leaving`]): take it down once it names this device.
+fn leave_old(core: &mut Core, board: &str, rec: &SignedKeep, head: &Head, acl: &Acl, cur: &Head) -> Vec<Effect> {
+    let Some((old, _)) = state(core, board).and_then(|s| s.leaving.as_ref()).and_then(parse) else { return Vec::new() };
+    if head.keep_id != old.keep_id || head.rev <= old.rev { return Vec::new(); }
+    let named = !head.off && me(core).is_some_and(|m| head.owners.contains(&m));
+    if record::verify_head_next(&old, head).is_err() {
+        // Records in between were missed: the keeper checks the signer, but nothing is remembered from this one.
+        return if named && allowed(core, board) { moved_off(core, board, head, acl, cur.keep_id) } else { Vec::new() };
+    }
+    if named && !allowed(core, board) { return Vec::new(); }
+    if let Some(st) = core.keep.boards.get_mut(board) { st.leaving = (!head.off).then(|| rec.clone()); }
+    save(core, board);
+    if named { moved_off(core, board, head, acl, cur.keep_id) } else { Vec::new() }
+}
+
+/// The previous owner's copy does not name this device an owner yet: only then can this device take it down.
+pub(crate) fn foreign_owner_unknown(core: &Core, board: &str) -> bool {
+    foreign_copy(core, board)
+        && trusted(core, board).is_some_and(|(h, _)| !me(core).is_some_and(|m| h.owners.contains(&m)))
 }
 
 fn moved_off(core: &mut Core, board: &str, loser: &Head, acl: &Acl, winner: [u8; 16]) -> Vec<Effect> {
@@ -1417,6 +2017,12 @@ fn open_key(core: &Core, board: &str, head: &Head, acl: &Acl) -> Option<[u8; 32]
     {
         return Some(key);
     }
+    if let (Some(secret), Some(entry)) = (access::account_signer(core, board), &acl.account)
+        && secret.verifying_key().to_bytes() == entry.key
+        && let Ok(key) = keys::open(&secret.to_bytes(), &head.keep_id, head.epoch, &entry.wrap)
+    {
+        return Some(key);
+    }
     let link = grant_key(core, board)?;
     let entry = acl.link(&link.verifying_key().to_bytes())?;
     keys::open(&link.to_bytes(), &head.keep_id, head.epoch, &entry.wrap).ok()
@@ -1425,9 +2031,27 @@ fn open_key(core: &Core, board: &str, head: &Head, acl: &Acl) -> Option<[u8; 32]
 /// Trust a checked record. `adopt` starts over on another keep id (rule 6).
 fn trust(core: &mut Core, board: &str, rec: SignedKeep, head: Head, acl: Acl, adopt: bool) -> Vec<Effect> {
     let mut effects = Vec::new();
+    // Someone who gave the board away is still an owner in the old copy, not in the access record.
+    let owner = head.owners.contains(&head.signer)
+        && access::record(core, board).is_none_or(|a| is_owner_key(&a, &head.signer));
+    note_deleted(core, board, head.off && head.deleted && head.moved.is_none() && owner);
     if head.off {
+        // The keeper still holds the "off" of an earlier take-down, so it refuses the new copy: say so.
+        let refused = head.moved.is_none()
+            && state(core, board).is_some_and(|s| s.turning_on || s.problem == wire::REASON_TURNED_OFF);
+        if head.moved.is_none() && owner_device(core, board)
+            && access::record(core, board).is_some_and(|a| is_owner_key(&a, &head.signer))
+        {
+            note_off(core, board, &rec);
+            if online_off(core, board) { cancel_waiting(core, board); }
+        }
+        background_failed(core, board, wire::REASON_TURNED_OFF);
         forget_board(core, board);
         core.keep.run.remove(board);
+        if refused {
+            core.keep.boards.entry(board.into()).or_default().problem = wire::REASON_TURNED_OFF;
+            save(core, board);
+        }
         effects.extend(share(board, &rec));
         effects.push(out(net::Out::KeepClose { board: board.into() }));
         if let Some(moved) = head.moved {
@@ -1481,8 +2105,13 @@ fn trust(core: &mut Core, board: &str, rec: SignedKeep, head: Head, acl: Acl, ad
     let r = run(core, board);
     let opened = r.opened;
     let ask_blobs = epoch_changed || (r.up && !r.listed_known);
-    if state(core, board).is_some_and(|s| s.turning_off.is_some()) {
-        if let Ok(off) = next_record(core, &head, &acl, |h| h.off = true) {
+    if let Some(off) = state(core, board).and_then(|s| s.turning_off.as_ref()) {
+        let deleted = parse(off).is_some_and(|(h, _)| h.deleted);
+        if let Ok(off) = next_record(core, &head, &acl, |h| (h.off, h.deleted) = (true, deleted)) {
+            // The same take-down under a new signature: it keeps the choice made since.
+            let mut cfg = sync::config(core, board);
+            if cfg.online_off { cfg.off_record = Some(off_id(&off)); } else { dismiss_off(&mut cfg, off_id(&off)); }
+            let _ = sync::set_config(core, board, &cfg);
             if let Some(st) = core.keep.boards.get_mut(board) {
                 st.turning_off = Some(off);
                 save(core, board);
@@ -1492,6 +2121,12 @@ fn trust(core: &mut Core, board: &str, rec: SignedKeep, head: Head, acl: Acl, ad
             }
         }
         return effects;
+    }
+    // An owner device turned the board on again: this device follows that copy.
+    let mut cfg = sync::config(core, board);
+    if cfg.online_off && access::record(core, board).is_some_and(|a| is_owner_key(&a, &head.signer)) {
+        cfg.online_off = false;
+        let _ = sync::set_config(core, board, &cfg);
     }
     effects.extend(share(board, &rec));
     if allowed(core, board) {
@@ -1513,6 +2148,7 @@ fn member_reopen_due(core: &Core, board: &str) -> bool {
     core.keep.run.get(board).is_some_and(|r| r.opened && r.proved)
         && my_role(core, board).is_some()
         && me(core).is_some_and(|me| trusted(core, board).is_some_and(|(h, acl)| !h.off && acl.node(&me).is_some()))
+        && account_proof_key(core, board).is_none()
 }
 
 /// Spec 6.5 and section 9 on a signer device.
@@ -1520,14 +2156,22 @@ fn reconcile_inner(core: &mut Core, board: &str) -> Vec<Effect> {
     let Some(rec) = access::record(core, board) else { return Vec::new() };
     let Some(me) = me(core) else { return Vec::new() };
     if !is_signer(&rec, &me) { return Vec::new() };
+    // Stopped here: a new record would be acked, trusted, and turn saving back on by itself.
+    if online_off(core, board) { return Vec::new(); }
     let Some((head, acl)) = trusted(core, board) else { return Vec::new() };
     let Some(st) = state(core, board) else { return Vec::new() };
     if head.off || st.turning_on || st.turning_off.is_some() { return Vec::new(); }
+    // A list built from an older access record would take rights away from the people added since.
+    if head.access_rev > rec.body.rev { return Vec::new(); }
+    if core.keep.run.get(board).is_some_and(|r| r.refused_on == Some(head.rev)) { return Vec::new(); }
     let now = core.device.now_ms();
     let expired = acl.links.iter().any(|l| l.expires_ms.is_some_and(|e| e <= now))
         || acl.nodes.iter().any(|n| n.expires_ms.is_some_and(|e| e <= now));
-    if head.access_rev >= rec.body.rev && !expired && !stale(core, board, &head, &acl) {
-        if st.reseal {
+    let reseal = st.reseal;
+    if head.access_rev >= rec.body.rev && !expired && !stale(core, board, &head, &acl)
+        && !account_stale(core, board, &rec, &head, &acl)
+    {
+        if reseal {
             if let Some(s) = core.keep.boards.get_mut(board) { s.reseal = false; }
             save(core, board);
         }
@@ -1539,7 +2183,7 @@ fn reconcile_inner(core: &mut Core, board: &str) -> Vec<Effect> {
     let links = link_entries(core, board, &rec, &head.salt, Some(&acl), &head.keep_id, head.epoch, &probe, now);
     let lost = acl.nodes.iter().any(|n| !nodes.iter().any(|m| m.key == n.key && keeps_rights((n.write, n.comment), (m.write, m.comment))))
         || acl.links.iter().any(|n| !links.iter().any(|m| m.key == n.key && keeps_rights((n.write, n.comment), (m.write, m.comment))));
-    if lost && !st.reseal {
+    if lost && !reseal {
         if let Some(s) = core.keep.boards.get_mut(board) { s.reseal = true; }
         save(core, board);
     }
@@ -1547,7 +2191,7 @@ fn reconcile_inner(core: &mut Core, board: &str) -> Vec<Effect> {
     let r = core.keep.run.get(board);
     if !allowed(core, board) || !r.is_some_and(|r| r.up) || r.is_some_and(|r| r.put.is_some()) { return Vec::new(); }
     let after = effective_after(core, board, st.after);
-    let caught_up = min_pending_comment_seq(core, board).is_none()
+    let caught_up = min_pending_seq(core, board).is_none()
         && r.and_then(|r| r.state.as_ref()).is_some_and(|s| after >= s.head_seq);
     if lost && !caught_up { return Vec::new(); }
     let epoch = if lost { head.epoch + 1 } else { head.epoch };
@@ -1575,9 +2219,13 @@ fn reconcile_inner(core: &mut Core, board: &str) -> Vec<Effect> {
         links: link_entries(core, board, &rec, &head.salt, Some(&acl), &keep, epoch, &bck, now),
         prev_keys,
         seal_vv,
+        account: account_entry(core, board, &rec, Some(&acl), &keep, epoch, &bck),
     };
-    let owner = head.owners.contains(&me);
-    let Ok(signed) = next_record(core, &head, &next, |h| {
+    // Not in the record yet: the first re-seal of a device that joined is signed with the account's key.
+    let account = account_proof_key(core, board).filter(|k| head.signers.contains(k.verifying_key().as_bytes()));
+    let signer = account.as_ref().map_or(me, |k| k.verifying_key().to_bytes());
+    let owner = head.owners.contains(&signer);
+    let Ok(signed) = next_record_by(core, &head, &next, account.as_ref(), |h| {
         h.epoch = epoch;
         h.access_rev = h.access_rev.max(rec.body.rev);
         if owner {
@@ -1606,6 +2254,189 @@ fn comments_snapshot(core: &Core, board: &str) -> Option<Vec<u8>> {
     (!doc.is_empty()).then_some(bytes)
 }
 
+// ---------- background jobs: a board that is not open ----------
+
+/// The background job and where it is; `None` when there is none. One that ended stays until [`background_end`] or
+/// the next start.
+pub fn background(core: &Core) -> Option<(String, BgState)> {
+    cut!();
+    core.keep.background.as_ref().map(|bg| (bg.board.clone(), bg.state))
+}
+
+/// Start `job` for a board that is not open. One job at a time. The caller reads [`background`] as ticks and keeper
+/// events come in. A snapshot over the keeper's limit ends the job before anything is sent.
+pub fn background_start(core: &mut Core, board: &str, job: Job) -> Result<Vec<Effect>> {
+    ensure!(sync::valid_board_id(board), "Invalid board id");
+    ensure!(core.board_id.as_deref() != Some(board), "The open board is not a background job");
+    ensure!(core.keep.background.as_ref().is_none_or(|bg| bg.ended), "Another background job is running");
+    ensure!(allowed(core, board), tr("Turn on Internet to keep this board online."));
+    ensure!(pending_off(core, board).is_none(), tr("This board is not kept online."));
+    let kept = is_kept(core, board) && !gone(core, board) && !(job == Job::Upload && foreign_copy(core, board));
+    let mut images = BTreeSet::new();
+    let mut local_links = BTreeSet::new();
+    let mut state = BgState::Opening;
+    match job {
+        Job::Session => ensure!(kept, tr("This board is not kept online.")),
+        Job::Join(_) => ensure!(access::record(core, board).is_some(), tr("Share this board first.")),
+        Job::Upload => {
+            ensure!(!found_blocked(core, board), tr("This board is not kept online."));
+            ensure!(access::record(core, board).is_some(), tr("Share this board first."));
+            ensure!(owner_device(core, board), tr("Only the owner can keep this board online."));
+            ensure!(keeper_addr(core).is_some(), tr("Keep online is not available yet."));
+            let catalog = crate::library::read_asset_catalog(core, board)?;
+            let (list, links, size) = with_doc(core, board, |doc| {
+                let hashes = image_hashes(doc, &catalog).into_iter().map(str::to_owned).collect();
+                let links = crate::linked_images::carry::linked_only_hashes(core, board, doc);
+                (hashes, links, doc.snapshot().map(|snapshot| snapshot.len()))
+            }).context(tr("Board not found on device"))?;
+            images = list;
+            local_links = links;
+            if !kept {
+                // Not at the keeper yet, also when the app quits before they are.
+                for hash in images.iter().filter(|h| crate::library::has_blob(core, Some(board), h)).cloned().collect::<Vec<_>>() {
+                    sync::note_pending_upload(core, board, &hash);
+                }
+            }
+            if (!kept || core.keep.boards.get(board).is_some_and(|s| s.turning_on))
+                && size?.saturating_add(SNAPSHOT_OVERHEAD) > snapshot_cap()
+            {
+                state = BgState::Failed(wire::REASON_OVER_LIMIT);
+            }
+        }
+    }
+    let over = state.over();
+    core.keep.background = Some(Background {
+        board: board.into(), job, state, ended: over, images, local_links,
+        was_open: core.keep.run.get(board).is_some_and(|r| r.opened), started: false, since: core.device.now_ms(),
+    });
+    if over { return Ok(vec![Effect::View]); }
+    let (mut effects, started) = sync::background_transport(core, board);
+    if let Some(bg) = core.keep.background.as_mut() { bg.started = started; }
+    if kept {
+        if job == Job::Upload { run(core, board).first_upload = true; }
+        if !core.keep.run.get(board).is_some_and(|r| r.opened) {
+            effects.extend(open(core, board, None, None));
+        }
+    } else if let Job::Join(keep) = job {
+        effects.extend(open(core, board, Some(keep), None));
+    } else {
+        match turn_on(core, board) {
+            Ok(fx) => effects.extend(fx),
+            Err(_) => background_failed(core, board, 0),
+        }
+    }
+    if kept && job == Job::Upload {
+        let known = core.keep.boards.get(board).map(|saved| saved.uploaded.keys().cloned().collect()).unwrap_or_default();
+        effects.extend(crate::linked_images::carry::stage_for_keeper(core, board, &known));
+        effects.extend(blobs(core, board));
+    }
+    effects.extend(background_step(core));
+    Ok(effects)
+}
+
+/// End the job (closing the copy when the job opened it) and forget its result. Answers still on their way are
+/// ignored; the next open brings what the keeper has.
+pub fn background_end(core: &mut Core) -> Vec<Effect> {
+    cut!();
+    let effects = background_close(core);
+    core.keep.background = None;
+    effects
+}
+
+/// The running job of `board` ends with `why`; [`background_step`] closes it.
+pub(crate) fn background_failed(core: &mut Core, board: &str, why: u8) {
+    cut!();
+    if let Some(bg) = core.keep.background.as_mut().filter(|bg| bg.board == board && !bg.state.over()) {
+        bg.state = BgState::Failed(why);
+    }
+}
+
+fn background_step(core: &mut Core) -> Vec<Effect> {
+    let Some(bg) = core.keep.background.as_ref().filter(|bg| !bg.ended) else { return Vec::new() };
+    let (board, job, was, since) = (bg.board.clone(), bg.job, bg.state, bg.since);
+    let idle = core.device.now_ms().saturating_sub(since);
+    let mut effects = Vec::new();
+    let next = if was.over() {
+        was
+    } else if core.board_id.as_deref() == Some(board.as_str()) {
+        // Opened by the user: the open board goes on by itself.
+        BgState::Failed(0)
+    } else if let Some(r) = core.keep.run.get(&board) {
+        let turning_on = state(core, &board).is_none_or(|s| s.turning_on);
+        let open = r.state.is_some() && !turning_on && is_kept(core, &board);
+        let quiet = r.put.is_none() && r.comments_in_flight.is_none() && r.in_flight.is_none();
+        match (was, job) {
+            (BgState::Opening, Job::Session | Job::Join(_)) if open => BgState::Ready,
+            (BgState::Opening, Job::Upload) if open => BgState::Uploading,
+            (BgState::Uploading, Job::Upload) if open => {
+                // The closed board's document and comments go up from disk, retried on every step, so a lost ack,
+                // an edit made before closing or a refused comment never ends the job early (review devsync-w1 #2).
+                let (sent, doc) = append_stored(core, &board);
+                effects.extend(sent);
+                let comments = match sync::stored_comments(core, &board) {
+                    Some(c) => {
+                        effects.extend(append_comments_of(core, &board, &c));
+                        // No thread in it: there is nothing to send.
+                        c.is_empty() || state(core, &board).is_some_and(|st| includes(&st.comments_kept, &c.version()))
+                    }
+                    None => true,
+                };
+                let settled = quiet && effects.is_empty() && !access_pending(core, &board) && !core.keep.link_reads.contains_key(&board);
+                let images = images(core, &board);
+                match (doc, comments, images.left, images.refused) {
+                    (Stored::TooBig, ..) => BgState::Failed(wire::REASON_OVER_LIMIT),
+                    (Stored::Kept, true, 0, 0) if settled => BgState::Done,
+                    (Stored::Kept, true, 0, _) if settled => BgState::Failed(wire::REASON_OVER_LIMIT),
+                    _ if idle > BACKGROUND_UPLOAD_MS => BgState::Failed(0),
+                    _ => was,
+                }
+            }
+            (BgState::Uploading, _) if open && quiet && !access_pending(core, &board) => {
+                let images = images(core, &board);
+                match (images.left, images.refused) {
+                    (0, 0) => BgState::Done,
+                    (0, _) => BgState::Failed(wire::REASON_OVER_LIMIT),
+                    _ if idle > BACKGROUND_UPLOAD_MS => BgState::Failed(0),
+                    _ => was,
+                }
+            }
+            (BgState::Uploading, _) if idle > BACKGROUND_UPLOAD_MS => BgState::Failed(0),
+            (BgState::Opening, _) if idle > BACKGROUND_OPEN_MS => BgState::Failed(0),
+            _ => was,
+        }
+    } else {
+        // Closed by something else: the Internet gate, a take-down.
+        BgState::Failed(0)
+    };
+    if next != was {
+        if let Some(bg) = core.keep.background.as_mut() { bg.state = next; }
+        if next == BgState::Done { sync::clear_pending_uploads(core, &board); }
+        // A board with nothing more to send is done at once.
+        if next == BgState::Uploading { effects.extend(background_step(core)); }
+    }
+    if next.over() { effects.extend(background_close(core)); }
+    if next != was || next.over() { effects.push(Effect::View); }
+    effects
+}
+
+/// Close the copy at the keeper and release the transport. An unfinished record 1 stays on disk: the next upload
+/// sends the same one.
+fn background_close(core: &mut Core) -> Vec<Effect> {
+    let Some(bg) = core.keep.background.as_mut().filter(|bg| !bg.ended) else { return Vec::new() };
+    bg.ended = true;
+    let (board, was_open, started) = (bg.board.clone(), bg.was_open, bg.started);
+    // A sign-in later starts a new job, not an upload nobody watches.
+    core.keep.sign_in_wait.remove(&board);
+    if core.board_id.as_deref() == Some(board.as_str()) { return Vec::new(); }
+    let mut effects = Vec::new();
+    if !was_open {
+        if pending_off(core, &board).is_none() { forget_tags(core, &board); }
+        effects.extend(close(core, &board));
+    }
+    if started { effects.extend(sync::background_transport_end(core, &board)); }
+    effects
+}
+
 // ---------- entries ----------
 
 /// Encrypt and sign an entry as this device (node key), or as the link it holds (first-time link guest).
@@ -1629,7 +2460,7 @@ fn seal(core: &Core, board: &str, keep: [u8; 16], kind: u8, epoch: u32, covers: 
 
 /// The current epoch and its key when this device may upload under the trusted record (rule 5, the gate, writer).
 fn upload_key(core: &Core, board: &str) -> Option<(Head, [u8; 32])> {
-    if !allowed(core, board) || !writer(core, board) { return None; }
+    if !allowed(core, board) || !writer(core, board) || online_off(core, board) { return None; }
     let st = state(core, board)?;
     let (head, acl) = trusted(core, board)?;
     if head.off || st.turning_on || st.turning_off.is_some() || stale(core, board, &head, &acl) { return None; }
@@ -1680,10 +2511,48 @@ fn append(core: &mut Core, board: &str, now: u64, mode: Flush) -> Vec<Effect> {
     send(board, &ToKeeper::Append { keep: head.keep_id, tag, entry })
 }
 
+/// Where a closed board's document stands against the keeper during a background upload.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stored {
+    /// The keeper has every change of the board file.
+    Kept,
+    /// Changes are on their way, or wait for an `Append` slot or a usable key.
+    Sending,
+    /// The unsent part is larger than one entry may be.
+    TooBig,
+}
+
+/// Send the changes of a closed board's file that the keeper does not have yet (one `Append` in flight).
+fn append_stored(core: &mut Core, board: &str) -> (Vec<Effect>, Stored) {
+    let Some(version) = doc_version(core, board) else { return (Vec::new(), Stored::Kept) };
+    let Some(st) = state(core, board) else { return (Vec::new(), Stored::Sending) };
+    if includes(&st.kept, &version) { return (Vec::new(), Stored::Kept); }
+    let kept = st.kept.clone();
+    if st.problem != 0 || !allowed(core, board) || core.keep.run.get(board).is_some_and(|r| r.in_flight.is_some()) {
+        return (Vec::new(), Stored::Sending);
+    }
+    let Some((head, key)) = upload_key(core, board) else { return (Vec::new(), Stored::Sending) };
+    let Some(Ok(bytes)) = with_doc(core, board, |b| b.updates_since(&kept)) else { return (Vec::new(), Stored::Sending) };
+    if bytes.len() > ref_keep::MAX_ENTRY_BYTES { return (Vec::new(), Stored::TooBig); }
+    let Some(entry) = seal(core, board, head.keep_id, KIND_UPDATE, head.epoch, 0, key, bytes) else {
+        return (Vec::new(), Stored::Sending);
+    };
+    let tag = new_tag(core, Tag::Append { board: board.into(), version });
+    run(core, board).in_flight = Some(tag);
+    (send(board, &ToKeeper::Append { keep: head.keep_id, tag, entry }), Stored::Sending)
+}
+
 /// Send comment changes the keeper does not have yet (`KIND_COMMENT_UPDATE`), one `Append` in flight.
 fn append_comments(core: &mut Core, board: &str) -> Vec<Effect> {
-    if !core.keep.comments_cap || core.board_id.as_deref() != Some(board) || !allowed(core, board) { return Vec::new(); }
-    let Some(comments) = core.comments.as_ref().filter(|c| !c.is_empty()) else { return Vec::new() };
+    if core.board_id.as_deref() != Some(board) { return Vec::new(); }
+    let Some(comments) = core.comments.take() else { return Vec::new() };
+    let effects = append_comments_of(core, board, &comments);
+    core.comments = Some(comments);
+    effects
+}
+
+fn append_comments_of(core: &mut Core, board: &str, comments: &crate::comments_doc::CommentsDoc) -> Vec<Effect> {
+    if !core.keep.comments_cap || comments.is_empty() || !allowed(core, board) { return Vec::new(); }
     let version = comments.version();
     let Some(st) = state(core, board) else { return Vec::new() };
     if st.problem != 0 || includes(&st.comments_kept, &version) { return Vec::new(); }
@@ -1705,7 +2574,8 @@ fn comment_upload_key(core: &Core, board: &str) -> Option<(Head, [u8; 32])> {
         Some(role) => role.comments(),
         None => link_role(core, board).is_some_and(Role::comments),
     };
-    if !allowed(core, board) || !may { return None; }
+    // The owner stopped saving this board online on this device: its comments stay here too.
+    if !allowed(core, board) || !may || online_off(core, board) { return None; }
     let st = state(core, board)?;
     let (head, acl) = trusted(core, board)?;
     if head.off || st.turning_on || st.turning_off.is_some() || stale(core, board, &head, &acl) { return None; }
@@ -1723,7 +2593,7 @@ fn compact(core: &mut Core, board: &str, now: u64) -> Vec<Effect> {
     if core.board_id.as_deref() != Some(board) { return Vec::new(); }
     let Some((head, key)) = upload_key(core, board) else { return Vec::new() };
     let Some(Ok(doc)) = core.board.as_ref().map(|b| b.snapshot()) else { return Vec::new() };
-    if doc.len() > ref_keep::MAX_SNAPSHOT_BYTES || min_pending_comment_seq(core, board).is_some() {
+    if doc.len() > ref_keep::MAX_SNAPSHOT_BYTES || min_pending_seq(core, board).is_some() {
         return Vec::new();
     }
     let covers = state(core, board).map_or(0, |s| effective_after(core, board, s.after));
@@ -1755,8 +2625,15 @@ fn check_entry(core: &mut Core, board: &str, keep: [u8; 16], seq: u64, entry: En
     }
     let comments = matches!(entry.kind, KIND_COMMENT_UPDATE | KIND_COMMENT_SNAPSHOT);
     let may = if comments { may_comment(core, board, &entry.author) } else { may_write(core, board, &entry.author) };
-    if entry::verify_entry(&keep, &entry).is_err() || !may {
+    if entry::verify_entry(&keep, &entry).is_err() {
         run(core, board).dropped += 1;
+        return false;
+    }
+    if !may {
+        match waits_for_access(core, board, &entry.author, comments) {
+            Some(rev) => pin_entry(core, board, seq, rev, res),
+            None => run(core, board).dropped += 1,
+        }
         return false;
     }
     let Some(key) = st.keys.get(&entry.epoch).copied() else {
@@ -1833,6 +2710,46 @@ fn check_entry(core: &mut Core, board: &str, keep: [u8; 16], seq: u64, entry: En
     true
 }
 
+/// The access revision an entry of `author` waits for: a keep record made under a newer access revision than this
+/// device has gives the author the right (say another owner device let them in while this one was off).
+fn waits_for_access(core: &Core, board: &str, author: &[u8; 32], comments: bool) -> Option<u64> {
+    let saved = access::record(core, board)?.body.rev;
+    newer_records(core, board, saved).find(|(_, acl)| {
+        acl.node(author).map(|n| (n.write, n.comment)).or_else(|| acl.link(author).map(|l| (l.write, l.comment)))
+            .is_some_and(|(write, comment)| write || (comments && comment))
+    }).map(|(head, _)| head.access_rev)
+}
+
+/// Hold, do not drop: the cursor stays below `seq` until the access record reaches `rev`, then [`reopen_pinned`]
+/// fetches it again.
+fn pin_entry(core: &mut Core, board: &str, seq: u64, rev: u64, res: &mut Outcome) {
+    let r = run(core, board);
+    let first = r.access_pin.is_none();
+    r.access_pin = Some(r.access_pin.map_or((seq, rev), |(s, v)| (s.min(seq), v.max(rev))));
+    if let Some(s) = r.state.as_mut() { s.head_seq = s.head_seq.max(seq); }
+    if first {
+        // The entries before it must not share an import with later ones, which may build on this one.
+        res.accepted.extend(take_catch_up(core, board).map(|a| Accepted { persist: true, ..a }));
+    }
+    if let Some(st) = core.keep.boards.get_mut(board) {
+        st.after = st.after.min(seq.saturating_sub(1));
+    }
+    save(core, board);
+}
+
+/// Whether entries of `board` wait for a newer access record.
+pub(crate) fn pinned(core: &Core, board: &str) -> bool {
+    core.keep.run.get(board).is_some_and(|r| r.access_pin.is_some())
+}
+
+/// The access record reached the revision the pinned entries wait for: open the copy again from below them.
+fn reopen_pinned(core: &mut Core, board: &str) -> Vec<Effect> {
+    let Some(r) = core.keep.run.get(board) else { return Vec::new() };
+    let Some((_, rev)) = r.access_pin.filter(|_| r.opened && !r.pin_reopened) else { return Vec::new() };
+    if access::record(core, board).is_none_or(|a| a.body.rev < rev) { return Vec::new(); }
+    open(core, board, None, None)
+}
+
 /// The held catch-up entries of `board` as one entry: the newest, with the others in `earlier`.
 fn take_catch_up(core: &mut Core, board: &str) -> Option<Accepted> {
     let r = core.keep.run.get_mut(board)?;
@@ -1872,11 +2789,13 @@ fn take_catch_up(core: &mut Core, board: &str) -> Option<Accepted> {
 
 /// The comments-document version the keeper acknowledged for `board` (empty when none).
 pub(crate) fn comments_kept(core: &Core, board: &str) -> Vec<u8> {
+    cut!();
     state(core, board).map(|s| s.comments_kept.clone()).unwrap_or_default()
 }
 
 /// Held comment entries of `board` went in: advance `st.after` past them, save, and resume any waiting re-seal.
 pub(crate) fn held_comments_released(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
     let deferred = core.keep.run.get(board).map_or(0, |r| r.deferred_after);
     if deferred > 0 {
         advance_after(core, board, deferred);
@@ -1891,12 +2810,16 @@ pub(crate) fn held_comments_released(core: &mut Core, board: &str) -> Vec<Effect
 
 /// Catch-up entries still held back (the last one did not come: disconnect, or a slow catch-up): import them now.
 pub(crate) fn take_held(core: &mut Core) -> Vec<Accepted> {
+    cut!();
     let boards: Vec<String> =
         core.keep.run.iter().filter(|(_, r)| !r.catch_up.is_empty()).map(|(b, _)| b.clone()).collect();
     boards.iter().filter_map(|b| take_catch_up(core, b)).map(|a| Accepted { persist: true, ..a }).collect()
 }
 
 // ---------- accounts (spec 14.4) ----------
+
+/// Stands in for the token on a connection that signed in by `AccountResume`.
+const RESUMED: &str = "resumed";
 
 /// Whether this device is an owner device of the board (only those ever send a token to the keeper).
 fn owner_device(core: &Core, board: &str) -> bool {
@@ -1911,20 +2834,33 @@ fn usable_token(core: &Core) -> Option<String> {
     core.access.token.clone().filter(|t| core.keep.rejected.as_ref() != Some(t))
 }
 
-/// Ask the sign-in flow for a fresh token bound to this device, once until the keeper accepts one.
-/// Signed out: the Share dialog's sign-in button does it.
-fn ask_token(core: &mut Core) -> Vec<Effect> {
+/// Whether the keeper can be told the account now.
+fn can_sign_in(core: &Core) -> bool {
+    usable_token(core).is_some() || crate::akey::remembered(core)
+}
+
+/// Ask the sign-in flow for a fresh token bound to this device, once until the keeper accepts one. Never opens the
+/// browser: nobody clicked. Signed out, or no token left: the Share dialog's sign-in button does it.
+pub(crate) fn ask_token(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let node = core.device.node_id();
     if core.keep.token_asked || core.auth.busy || core.auth.user.is_none() || node.is_empty() { return Vec::new(); }
     core.keep.token_asked = true;
-    vec![Effect::Auth(crate::auth::Out::Token { nonce: access::identity_nonce(&node) })]
+    vec![Effect::Auth(crate::auth::Out::TokenQuiet { nonce: access::identity_nonce(&node) })]
 }
 
 /// Before a `Put` of record 1: send `Account` when the keeper counts per account and this connection has none yet.
 /// False when there is no token to send.
 fn send_account(core: &mut Core, board: &str, effects: &mut Vec<Effect>) -> bool {
-    if core.keep.level == wire::ACCOUNT_OFF || !owner_device(core, board) { return true; }
+    let joins = run(core, board).by_account;
+    if core.keep.level == wire::ACCOUNT_OFF || !(joins || owner_device(core, board)) { return true; }
     if run(core, board).account.is_some() { return true; }
+    if crate::akey::remembered(core) {
+        let sub = core.auth.user.as_ref().map(|u| u.sub.clone()).unwrap_or_default();
+        effects.extend(send(board, &ToKeeper::AccountResume { sub }));
+        run(core, board).account = Some(RESUMED.to_owned());
+        return true;
+    }
     let Some(token) = usable_token(core) else { return false };
     effects.extend(send(board, &ToKeeper::Account { token: token.clone() }));
     run(core, board).account = Some(token);
@@ -1934,6 +2870,15 @@ fn send_account(core: &mut Core, board: &str, effects: &mut Vec<Effect>) -> bool
 /// Record 1 cannot go without a sign-in: no record, status "sign-in needed", and keeping starts again once a
 /// token other than `tried` is here.
 fn sign_in_needed(core: &mut Core, board: &str, tried: Option<String>) -> Vec<Effect> {
+    if let Some(old) = core.keep.boards.get_mut(board).and_then(|s| s.replaces.take()) {
+        // Go on with the previous owner's copy; `devsync` tries again.
+        core.keep.boards.insert(board.into(), *old);
+        core.keep.run.remove(board);
+        save(core, board);
+        let mut effects = open(core, board, None, None);
+        effects.extend(ask_token(core));
+        return effects;
+    }
     let st = core.keep.boards.entry(board.into()).or_default();
     st.turning_on = false;
     st.record = None;
@@ -1942,6 +2887,7 @@ fn sign_in_needed(core: &mut Core, board: &str, tried: Option<String>) -> Vec<Ef
     save(core, board);
     run(core, board).put = None;
     core.keep.sign_in_wait.insert(board.into(), tried);
+    background_failed(core, board, wire::REASON_SIGN_IN_NEEDED);
     let mut effects = ask_token(core);
     effects.push(Effect::View);
     effects
@@ -1950,7 +2896,10 @@ fn sign_in_needed(core: &mut Core, board: &str, tried: Option<String>) -> Vec<Ef
 /// A kept board on an owner device: tell the keeper the account after each (re)connect, so it can count and bind
 /// the board. Without a token, ask for one quietly; the board stays kept.
 fn account_kept(core: &mut Core, board: &str) -> Vec<Effect> {
-    if core.keep.level == wire::ACCOUNT_OFF || !is_kept(core, board) || !owner_device(core, board) { return Vec::new(); }
+    let joins = core.keep.run.get(board).is_some_and(|r| r.by_account);
+    if core.keep.level == wire::ACCOUNT_OFF || !(joins || is_kept(core, board) && owner_device(core, board)) {
+        return Vec::new();
+    }
     if state(core, board).is_some_and(|s| s.turning_on) { return Vec::new(); }
     if !core.keep.run.get(board).is_some_and(|r| r.up && r.account.is_none()) { return Vec::new(); }
     let mut effects = Vec::new();
@@ -1969,6 +2918,9 @@ fn resume_after_sign_in(core: &mut Core) -> Vec<Effect> {
     let mut effects = Vec::new();
     for board in boards {
         core.keep.sign_in_wait.remove(&board);
+        if found_blocked(core, &board) {
+            continue;
+        }
         if !is_kept(core, &board) && let Ok(fx) = turn_on(core, &board) {
             effects.extend(fx);
         }
@@ -2013,6 +2965,7 @@ fn keeper_up(core: &mut Core, board: &str) -> Vec<Effect> {
 
 /// The transport started again (new relay or endpoint): every open board must be opened at the keeper again.
 pub(crate) fn restarted(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let boards: Vec<String> = core.keep.run.iter().filter(|(_, r)| r.opened).map(|(b, _)| b.clone()).collect();
     let mut effects = Vec::new();
     for board in boards {
@@ -2036,6 +2989,7 @@ pub(crate) fn restarted(core: &mut Core) -> Vec<Effect> {
 }
 
 fn set_problem(core: &mut Core, board: &str, why: u8) {
+    background_failed(core, board, why);
     if let Some(st) = core.keep.boards.get_mut(board) {
         st.problem = why;
         save(core, board);
@@ -2064,7 +3018,18 @@ fn from_keeper(core: &mut Core, board: &str, msg: FromKeeper, res: &mut Outcome)
             r.up = true;
             r.probe.clear();
             r.probing = false;
-            res.effects.extend(on_record(core, board, record));
+            let unpinned = std::mem::take(&mut r.pin_reopened);
+            if unpinned { r.access_pin = None; }
+            if let Some(st) = core.keep.boards.get_mut(board) {
+                st.last_open_ms = core.device.now_ms();
+                st.gone = false;
+                if st.problem == wire::REASON_NOT_KEPT { st.problem = 0; }
+                let after = st.after;
+                // Entries above the pin come again: only those move the cursor now.
+                if unpinned { run(core, board).deferred_after = after; }
+                save(core, board);
+            }
+            res.effects.extend(keeper_record(core, board, record));
             res.effects.extend(reconcile_inner(core, board));
             // The keeper answers `Blobs` only once it has opened the board for us (not while turning on): ask now.
             if allowed(core, board)
@@ -2095,22 +3060,40 @@ fn from_keeper(core: &mut Core, board: &str, msg: FromKeeper, res: &mut Outcome)
             }
             let turning_on = self::state(core, board).is_some_and(|s| s.turning_on);
             if why == wire::REASON_NOT_KEPT && turning_on { return; }
+            // Opened before the account was sent on this connection: its answer opens it again.
+            if why == wire::REASON_SIGN_IN_NEEDED && core.keep.run.get(board).is_some_and(|r| r.by_account) { return; }
             if why == wire::REASON_NOT_KEPT && trusted(core, board).is_none() {
                 if allowed(core, board)
                     && let Some(next) = core.keep.run.get_mut(board).and_then(|r| r.probe.pop_front())
                 {
                     res.effects.extend(open_keep(core, board, next, true));
                 } else {
+                    background_failed(core, board, why);
                     clear_probe(core, board, res);
                 }
                 return;
+            }
+            if why == wire::REASON_NOT_KEPT && owner_device(core, board) {
+                let at = self::state(core, board).map_or(0, |s| s.last_open_ms);
+                if at > 0 && core.device.now_ms().saturating_sub(at) < KEEP_OFF_RETENTION_MS {
+                    // A take-down would still be known there: the keeper lost the copy. Forget it, so it can be
+                    // founded again.
+                    background_failed(core, board, why);
+                    forget_tags(core, board);
+                    forget_board(core, board);
+                    if core.keep.run.remove(board).is_some_and(|r| r.opened) {
+                        res.effects.push(out(net::Out::KeepClose { board: board.into() }));
+                    }
+                    return;
+                }
+                if let Some(st) = core.keep.boards.get_mut(board) { st.gone = true; }
             }
             set_problem(core, board, why);
             if why == wire::REASON_TURNED_OFF && core.keep.run.remove(board).is_some_and(|r| r.opened) {
                 res.effects.push(out(net::Out::KeepClose { board: board.into() }));
             }
         }
-        FromKeeper::Record { record, .. } => res.effects.extend(on_record(core, board, record)),
+        FromKeeper::Record { record, .. } => res.effects.extend(keeper_record(core, board, record)),
         FromKeeper::Entry { keep, seq, entry } => on_entry(core, board, keep, seq, entry, res),
         FromKeeper::Ack { tag, seq, state } => res.effects.extend(on_ack(core, tag, seq, state)),
         FromKeeper::Nack { tag, why } => res.effects.extend(on_nack(core, tag, why)),
@@ -2121,10 +3104,11 @@ fn from_keeper(core: &mut Core, board: &str, msg: FromKeeper, res: &mut Outcome)
             r.listed.extend(ids);
             if !more {
                 r.listed_known = true;
-                res.effects.extend(blob_list(core, board, core.device.now_ms()));
+                res.effects.extend(blob_list(core, board, core.device.now_ms(), false));
             }
         }
-        FromKeeper::Hello { limits, caps, .. } => {
+        FromKeeper::Hello { v, limits, caps } => {
+            res.account.push(FromKeeper::Hello { v, limits: limits.clone(), caps: caps.clone() });
             core.keep.level = limits.account;
             core.keep.comments_cap = caps.contains(&ref_keep::cap_keep_comments());
             core.keep.hello_seen = true;
@@ -2136,10 +3120,24 @@ fn from_keeper(core: &mut Core, board: &str, msg: FromKeeper, res: &mut Outcome)
             }
             res.effects.extend(account_kept(core, board));
         }
-        FromKeeper::Account { ok, .. } => {
+        FromKeeper::Account { ok, why } => {
             if ok {
                 core.keep.token_asked = false;
                 core.keep.reasked = false;
+                crate::akey::remember(core, true);
+                // The keeper takes the account's proof only on a connection that is signed in: open again.
+                let waits = core.keep.run.get(board).filter(|r| r.by_account && r.state.is_none()).map(|r| r.probing);
+                if let (Some(probing), Some(keep)) = (waits, current) {
+                    res.effects.extend(open_keep(core, board, keep, probing));
+                }
+            } else if core.keep.run.get(board).is_some_and(|r| r.account.as_deref() == Some(RESUMED)) {
+                run(core, board).account = None;
+                if matches!(why, wire::REASON_BUSY | wire::REASON_RATE_LIMITED) { return; }
+                // The keeper does not know this device any more: go on with a token.
+                crate::akey::remember(core, false);
+                if !send_account(core, board, &mut res.effects) {
+                    res.effects.extend(ask_token(core));
+                }
             } else if let Some(token) = core.keep.run.get_mut(board).and_then(|r| r.account.take()) {
                 // The connection has no account now; this token is not sent again. One fresh token is
                 // asked for per run of refusals, so a keeper that refuses every token is not asked in a loop.
@@ -2150,7 +3148,21 @@ fn from_keeper(core: &mut Core, board: &str, msg: FromKeeper, res: &mut Outcome)
                 res.effects.extend(ask_token(core));
             }
         }
+        // Answers about the account's boards and cards.
+        other => res.account.push(other),
     }
+}
+
+/// [`on_record`] for a record the keeper sent: one that cannot be trusted yet is remembered, so entries made under
+/// it are held instead of dropped.
+fn keeper_record(core: &mut Core, board: &str, rec: SignedKeep) -> Vec<Effect> {
+    let parsed = record::verify(&rec).ok();
+    let effects = on_record(core, board, rec);
+    let Some((cur, _)) = trusted(core, board) else { return effects };
+    if let Some(r) = core.keep.run.get_mut(board) {
+        r.newer = parsed.filter(|(h, _)| h.keep_id == cur.keep_id && h.rev > cur.rev);
+    }
+    effects
 }
 
 fn on_ack(core: &mut Core, tag: u32, seq: u64, state: wire::State) -> Vec<Effect> {
@@ -2175,14 +3187,16 @@ fn on_ack(core: &mut Core, tag: u32, seq: u64, state: wire::State) -> Vec<Effect
             append_comments(core, &board)
         }
         Tag::Append { board, version } => {
-            {
+            let kept = {
                 let Some(st) = core.keep.boards.get_mut(&board) else { return Vec::new() };
                 st.kept = merged(&st.kept, &version);
-            }
+                st.kept.clone()
+            };
             advance_after(core, &board, seq);
             let after = self::state(core, &board).map_or(0, |s| s.after);
-            let pending_comments = min_pending_comment_seq(core, &board).is_some();
+            let pending = min_pending_seq(core, &board).is_some();
             save(core, &board);
+            crate::library::clear_pending_edits_if_covered(core, &board, &kept);
             let r = run(core, &board);
             r.up = true;
             // An older `Append` answered while a forced one is still out: that one stays in flight.
@@ -2191,7 +3205,7 @@ fn on_ack(core: &mut Core, tag: u32, seq: u64, state: wire::State) -> Vec<Effect
             }
             let over = state.log_bytes > KEEP_COMPACT_BYTES
                 || state.head_seq.saturating_sub(state.snap_seq) > KEEP_COMPACT_ENTRIES;
-            if over && after >= state.head_seq && r.compact.is_none() && !pending_comments {
+            if over && after >= state.head_seq && r.compact.is_none() && !pending {
                 r.compact = Some((now + jitter(), state.snap_seq));
             }
             r.state = Some(state);
@@ -2215,6 +3229,7 @@ fn on_ack(core: &mut Core, tag: u32, seq: u64, state: wire::State) -> Vec<Effect
                 let first = std::mem::take(&mut st.turning_on);
                 st.keys.insert(key.0, key.1);
                 st.reseal = false;
+                st.last_open_ms = now;
                 first
             };
             advance_after(core, &board, snap_seq);
@@ -2226,6 +3241,7 @@ fn on_ack(core: &mut Core, tag: u32, seq: u64, state: wire::State) -> Vec<Effect
                 run(core, &board).first_upload = left;
                 // The board exists at the keeper now: share record 1, subscribe, and reconcile any changes made while turning on.
                 let mut effects = share(&board, &record);
+                effects.extend(leave_replaced(core, &board, &record));
                 effects.extend(open(core, &board, None, None));
                 effects.extend(reconcile_inner(core, &board));
                 return effects;
@@ -2248,6 +3264,19 @@ fn on_ack(core: &mut Core, tag: u32, seq: u64, state: wire::State) -> Vec<Effect
 fn on_nack(core: &mut Core, tag: u32, why: u8) -> Vec<Effect> {
     let Some(tag) = core.keep.tags.remove(&tag) else { return Vec::new() };
     match tag {
+        Tag::Put { board, .. } if state(core, &board).is_some_and(|s| s.turning_on && s.replaces.is_some())
+            && why != wire::REASON_STALE_REV =>
+        {
+            // No copy of its own: go on with the previous owner's.
+            let old = core.keep.boards.get_mut(&board).and_then(|s| s.replaces.take());
+            core.keep.run.remove(&board);
+            if let Some(old) = old { core.keep.boards.insert(board.clone(), *old); }
+            let effects = open(core, &board, None, None);
+            // Not a problem of the old copy: edits still go there.
+            background_failed(core, &board, why);
+            core.keep.own_refused.insert(board, why);
+            effects
+        }
         Tag::AppendComments { board, .. } => {
             run(core, &board).comments_in_flight = None;
             if !matches!(why, wire::REASON_STALE_EPOCH | wire::REASON_BUSY | wire::REASON_RATE_LIMITED) {
@@ -2274,21 +3303,40 @@ fn on_nack(core: &mut Core, tag: u32, why: u8) -> Vec<Effect> {
                 if first {
                     st.record = None;
                     st.keys.clear();
+                    // `turn_on` claimed the whole document as kept before any ack. Nothing of record 1 was
+                    // accepted, so forget that claim: the reopen below rebuilds `kept` from what the keeper
+                    // really holds, and the catch-up resends the rest (review devsync-w1 #1).
+                    st.kept.clear();
+                    st.comments_kept.clear();
+                    st.uploaded.clear();
+                    st.after = 0;
+                    st.imported = false;
                 }
                 first
             });
+            if first {
+                core.keep.durable.get_mut().remove(&board);
+            }
             save(core, &board);
             if first && why == wire::REASON_SIGN_IN_NEEDED {
                 let tried = core.keep.run.get(&board).and_then(|r| r.account.clone());
                 return sign_in_needed(core, &board, tried);
+            }
+            if why == wire::REASON_NOT_ALLOWED && !first && foreign_owner_unknown(core, &board) {
+                // After a transfer the copy still answers to its previous owner. Edits go on there; the record is not
+                // tried again before that owner's device changed it.
+                let rev = trusted(core, &board).map(|(h, _)| h.rev);
+                run(core, &board).refused_on = rev;
+                background_failed(core, &board, why);
+                return Vec::new();
             }
             if why != wire::REASON_STALE_REV {
                 set_problem(core, &board, why);
                 return Vec::new();
             }
             // A stale rev: the keeper has a newer record (say its ack was lost when the app quit, or another
-            // signer's). Opening again brings it; trusting it reconciles on top of it.
-            if first { return Vec::new(); }
+            // signer's). Opening again brings it; trusting it reconciles on top of it. After a lost ack of record 1
+            // that is this device's own copy.
             open(core, &board, None, None)
         }
         Tag::Off { board } => {
@@ -2312,25 +3360,50 @@ fn on_nack(core: &mut Core, tag: u32, why: u8) -> Vec<Effect> {
 
 /// Emit `KeepBlobs` for `board` when its keeper image list changed (called by `sync::blobs`).
 pub(crate) fn blobs(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
     let now = core.device.now_ms();
-    blob_list(core, board, now)
+    blob_list(core, board, now, false)
 }
 
-fn blob_list(core: &mut Core, board: &str, now: u64) -> Vec<Effect> {
-    if core.board_id.as_deref() != Some(board) || !allowed(core, board) { return Vec::new(); }
+// Link preflight belongs to the device's upload scheduler. Peer events only see the blob store.
+fn blob_list(core: &mut Core, board: &str, now: u64, preflight: bool) -> Vec<Effect> {
+    if !allowed(core, board) { return Vec::new(); }
+    let closed = core.board_id.as_deref() != Some(board);
+    if closed && core.keep.background.as_ref().is_none_or(|bg| bg.board != board) { return Vec::new(); }
     let Some((head, _)) = trusted(core, board) else { return Vec::new() };
     let Some(st) = state(core, board).cloned() else { return Vec::new() };
     let Some(&key) = st.keys.get(&head.epoch) else { return Vec::new() };
     if !core.keep.run.get(board).is_some_and(|r| r.listed_known) { return Vec::new(); }
-    let Some(doc) = core.board.as_ref() else { return Vec::new() };
-    let hashes: BTreeSet<String> = doc.items().iter().filter_map(|i| i.asset.clone())
-        .filter(|h| crate::library::valid_blob_hash(h)).collect();
-    let files: Vec<(String, [u8; 32], bool)> = hashes.into_iter().filter_map(|h| {
-        let file = ref_keep::decode_hex_exact::<32>(&h.to_ascii_lowercase()).ok()?;
-        let have = crate::library::has_blob(core, Some(board), &h);
-        Some((h, file, have))
-    }).collect();
+    let Some(hashes) = board_images(core, board) else { return Vec::new() };
+    let r = &core.keep.run[board];
+    let known: BTreeSet<String> = if preflight {
+        hashes.iter().filter(|hash| {
+            let Ok(file) = ref_keep::decode_hex_exact::<32>(hash) else { return false };
+            st.keys.values().any(|key| r.listed.contains_key(&blob::blob_id(key, &file)))
+        }).map(|hash| (*hash).to_owned()).collect()
+    } else {
+        BTreeSet::new()
+    };
     let uploader = upload_key(core, board).is_some();
+    let local_links = local_link_originals(core, board);
+    let verified = core.keep.link_verified.get(board);
+    let mut files: Vec<_> = hashes.into_iter().filter_map(|h| {
+        let file = ref_keep::decode_hex_exact::<32>(&h.to_ascii_lowercase()).ok()?;
+        let have = crate::library::has_blob(core, Some(board), h)
+            && (!local_links.contains(h) || verified.is_some_and(|set| set.contains(h)));
+        // Background jobs never download bytes. Local links continue reading their source after acknowledgement.
+        (have || (!closed && !local_links.contains(h))).then(|| (h.to_owned(), file, have))
+    }).collect();
+    if let Some(doc) = core.board.as_ref().filter(|_| !closed) {
+        let previews: BTreeSet<_> = doc.items().into_iter()
+            .filter_map(|node| node.linked_image.as_ref().map(|link| link.preview.as_str())).collect();
+        files.sort_by_key(|(hash, _, _)| !previews.contains(hash.as_str()));
+    }
+    let mut effects = if uploader && preflight {
+        crate::linked_images::carry::stage_for_keeper(core, board, &known)
+    } else {
+        Vec::new()
+    };
     let member = access::is_member(core, board, &core.device.node_id());
     let added: BTreeSet<String> = sync::pending_uploads_for(core, board).into_iter().collect();
     let r = run(core, board);
@@ -2363,9 +3436,11 @@ fn blob_list(core: &mut Core, board: &str, now: u64) -> Vec<Effect> {
             }
         }
     }
-    if r.sent_blobs.as_ref() == Some(&list) { return Vec::new(); }
-    r.sent_blobs = Some(list.clone());
-    vec![out(net::Out::KeepBlobs { board: board.into(), blobs: list })]
+    if r.sent_blobs.as_ref() != Some(&list) {
+        r.sent_blobs = Some(list.clone());
+        effects.push(out(net::Out::KeepBlobs { board: board.into(), blobs: list }));
+    }
+    effects
 }
 
 fn kept_blob(core: &mut Core, board: &str, hash: &str, ok: bool, ct_hash: [u8; 32]) {
@@ -2611,10 +3686,11 @@ pub(crate) mod tests {
         let acl = Acl {
             nodes: nodes.iter().map(|k| NodeEntry { key: *k, write: true, comment: false, expires_ms: None, wrap: keys::seal(k, &keep, 1, &bck).unwrap() }).collect(),
             links: vec![], prev_keys: keys::prev_keys_seal(&bck, &keep, 1, &[]), seal_vv: keys::seal_vv(&bck, &keep, 1, &[]),
+            ..Default::default()
         };
         let head = Head {
             v: 1, keep_id: keep, salt, founder: f, rev: 1, access_rev: 1, epoch: 1, signer: f, signers: owners.clone(), owners,
-            keeper: KeeperAddr { node: pk(KEEPER), relay: "https://relay.test".into() }, acl_hash: [0; 32], off: false, moved: None,
+            keeper: KeeperAddr { node: pk(KEEPER), relay: "https://relay.test".into() }, acl_hash: [0; 32], off: false, moved: None, deleted: false,
         };
         record::sign(&head, &acl, founder).unwrap()
     }
@@ -2644,8 +3720,29 @@ pub(crate) mod tests {
         (link, secret)
     }
 
-    fn add_image(n: &mut Node) -> String {
-        let bytes = b"image bytes".to_vec();
+    /// The next access record, signed by `o`'s device.
+    fn access_next(o: &Node, prev: &SignedAccess, edit: impl FnOnce(&mut access::AccessBody)) -> SignedAccess {
+        let mut body = prev.body.clone();
+        body.rev += 1;
+        edit(&mut body);
+        let mut bytes = b"miref-board-access-v1\0".to_vec();
+        bytes.extend(serde_json::to_vec(&body).unwrap());
+        SignedAccess { signature: o.core.device.sign(&bytes), body }
+    }
+
+    /// Save the open board and close it, as the library does.
+    fn close_board(n: &mut Node) {
+        let bytes = n.core.board.take().unwrap().snapshot().unwrap();
+        n.core.store.write(&format!("boards/{B}/doc.loro"), &bytes).unwrap();
+        n.core.board_id = None;
+    }
+
+    fn job(n: &Node) -> BgState { background(&n.core).unwrap().1 }
+
+    fn add_image(n: &mut Node) -> String { add_image_of(n, b"image bytes") }
+
+    fn add_image_of(n: &mut Node, bytes: &[u8]) -> String {
+        let bytes = bytes.to_vec();
         let hash = hex(blake3::hash(&bytes).as_bytes());
         n.core.store.write(&format!("boards/{B}/blobs/{hash}"), &bytes).unwrap();
         let mut item = crate::tool::place(crate::tool::Tool::Rectangle, [10., 10.], 1., 0).unwrap();
@@ -2654,6 +3751,170 @@ pub(crate) mod tests {
         item.asset = Some(hash.clone());
         n.core.board.as_mut().unwrap().commit(Command::Put { items: vec![item] }).unwrap();
         hash
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn linked_owner() -> (Node, std::path::PathBuf, String, String) {
+        use crate::linked_images::{LinksFile, LinkEntry, StoredPath};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let mut o = owner_with(&[]);
+        o.core.set_capabilities(crate::Capabilities::all());
+        let original = b"test original";
+        let preview = b"test preview";
+        let hash = hex(blake3::hash(original).as_bytes());
+        let p = hex(blake3::hash(preview).as_bytes());
+        let path = std::env::temp_dir().join(format!(
+            "miref-keeper-source-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::write(&path, original).unwrap();
+        let mut node = crate::library::item("image", Kind::Image, 0.0, 0.0);
+        let binding = "0123456789abcdef-1";
+        node.asset = Some(hash.clone());
+        node.linked_image = Some(ref_editor::LinkedImage { for_asset: hash.clone(), preview: p.clone(), binding: binding.into() });
+        o.core.board.as_mut().unwrap().commit(Command::Put { items: vec![node] }).unwrap();
+        let mut file = LinksFile::default();
+        file.links.insert(binding.into(), LinkEntry {
+            item: "image".into(), asset: hash.clone(), preview: p.clone(),
+            path: StoredPath::from_path(&path), name: "linked.png".into(), size: original.len() as u64, mtime: 0,
+        });
+        crate::linked_images::write_links(&o.store, B, &file).unwrap();
+        o.store.write(&crate::library::blob_path(Some(B), &p).unwrap(), preview).unwrap();
+        (o, path, hash, p)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn closed_link_upload_uses_its_own_record_and_only_drops_h_after_keeper_ack() {
+        use crate::linked_images::import::read_originals;
+        for available in [true, false] {
+            let (mut o, source, hash, preview) = linked_owner();
+            close_board(&mut o);
+            // Another board is foreground when the linked board is read and when Keeper acks.
+            o.core.board_id = Some("foreground".into());
+            o.core.board = Some(shared_board());
+            let fx = background_start(&mut o.core, B, Job::Upload).unwrap();
+            let (tag, keep, _, _) = puts(&fx).remove(0);
+            let work = fx.iter().find_map(|effect| match effect {
+                Effect::ReadLinkedOriginals(job) => Some(job),
+                _ => None,
+            }).unwrap();
+            assert_eq!(work.items[0].path.as_deref(), Some(source.as_path()));
+            let path = crate::library::blob_path(Some(B), &hash).unwrap();
+            assert!(!o.store.exists(&path));
+            if !available { std::fs::remove_file(&source).unwrap(); }
+            let done = read_originals(work, &o.store, || false).unwrap();
+            crate::linked_images::on_event_originals(&mut o.core, done);
+            assert_eq!(o.store.exists(&path), available);
+            assert_eq!(sync::pending_uploads_for(&o.core, B).contains(&hash), available);
+            o.frame(FromKeeper::Ack { tag, seq: 1, state: kstate(1, 1) });
+            let fx = o.frame(FromKeeper::Blobs { keep, ids: vec![], more: false }).effects;
+            let uploads: Vec<_> = fx.iter().flat_map(|effect| match effect {
+                Effect::Net(net::Out::KeepBlobs { blobs, .. }) => blobs.iter().map(|blob| blob.hash.as_str()).collect(),
+                _ => Vec::new(),
+            }).collect();
+            assert!(uploads.contains(&preview.as_str()), "{fx:?}");
+            assert_eq!(uploads.contains(&hash.as_str()), available);
+            if available {
+                assert!(o.store.exists(&path), "a scheduled upload still holds H");
+                sync::on_net(&mut o.core, net::In::KeptBlob { board: B.into(), hash: hash.clone(), ok: true, ct_hash: [1; 32] });
+                assert!(!o.store.exists(&path));
+                assert!(!sync::pending_uploads_for(&o.core, B).contains(&hash));
+                assert_eq!(std::fs::read(&source).unwrap(), b"test original");
+                std::fs::remove_file(source).unwrap();
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn direct_keep_on_net_kept_blob_drops_pending_upload_and_link_only_original() {
+        use crate::linked_images::import::read_originals;
+        let (mut o, source, hash, _) = linked_owner();
+        close_board(&mut o);
+        let fx = background_start(&mut o.core, B, Job::Upload).unwrap();
+        let work = fx.iter().find_map(|effect| match effect {
+            Effect::ReadLinkedOriginals(job) => Some(job),
+            _ => None,
+        }).unwrap();
+        let done = read_originals(work, &o.store, || false).unwrap();
+        crate::linked_images::on_event_originals(&mut o.core, done);
+        let path = crate::library::blob_path(Some(B), &hash).unwrap();
+        assert!(o.store.exists(&path));
+        assert!(sync::pending_uploads_for(&o.core, B).contains(&hash));
+        on_net(&mut o.core, net::In::KeptBlob { board: B.into(), hash: hash.clone(), ok: true, ct_hash: [2; 32] });
+        assert!(!o.store.exists(&path));
+        assert!(!sync::pending_uploads_for(&o.core, B).contains(&hash));
+        std::fs::remove_file(source).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn missing_link_refuses_manual_host_before_join_or_doc_changes() {
+        let (mut o, source, _, _) = linked_owner();
+        let before = o.core.board.as_ref().unwrap().version();
+        std::fs::remove_file(source).unwrap();
+        let fx = sync::host(&mut o.core, B);
+        let [Effect::ReadLinkedOriginals(work)] = fx.as_slice() else { panic!("{fx:?}") };
+        let done = crate::linked_images::import::read_originals(work, &o.store, || false).unwrap();
+        let fx = crate::linked_images::on_event_originals(&mut o.core, done);
+        assert!(matches!(fx.as_slice(), [Effect::Error(message)] if message.contains("linked.png")));
+        assert_eq!(o.core.board.as_ref().unwrap().version(), before);
+        assert!(!o.core.sync.sessions.contains_key(B));
+        assert_eq!(o.access().body.rev, 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shared_board_can_undo_embedding_without_reading_the_source_again() {
+        let (mut o, source, hash, _) = linked_owner();
+        assert!(!crate::linked_images::is_shared(&o.core, B));
+        let fx = access::create_link(&mut o.core, B, Role::Viewer, false).unwrap();
+        let [Effect::ReadLinkedOriginals(work)] = fx.as_slice() else { panic!("{fx:?}") };
+        assert!(o.access().body.links.is_empty());
+        let done = crate::linked_images::import::read_originals(work, &o.store, || false).unwrap();
+        let fx = crate::linked_images::on_event_originals(&mut o.core, done);
+        assert!(fx.iter().any(|effect| matches!(effect, Effect::Copy(_))), "{fx:?}");
+        assert!(crate::linked_images::is_shared(&o.core, B));
+        assert!(o.core.board.as_ref().unwrap().committed("image").unwrap().linked_image.is_none());
+        std::fs::remove_file(source).unwrap();
+        o.core.commit_board(Command::Undo);
+        let image = o.core.board.as_ref().unwrap().committed("image").unwrap();
+        assert!(image.linked_image.is_some());
+        assert_eq!(crate::linked_images::require_original(&o.core, B, image).unwrap(), b"test original");
+        let roots = crate::linked_images::retention(&o.core, B).unwrap();
+        assert!(roots.needs_blob(&hash));
+        assert!(!crate::linked_images::link_allowed(&o.core, B));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn guest_link_refuses_a_missing_source_before_publication() {
+        let (mut o, source, _, _) = linked_owner();
+        let before = o.core.board.as_ref().unwrap().revision();
+        std::fs::remove_file(source).unwrap();
+        let fx = access::create_link(&mut o.core, B, Role::Viewer, false).unwrap();
+        let [Effect::ReadLinkedOriginals(work)] = fx.as_slice() else { panic!("{fx:?}") };
+        let done = crate::linked_images::import::read_originals(work, &o.store, || false).unwrap();
+        let fx = crate::linked_images::on_event_originals(&mut o.core, done);
+        assert!(matches!(fx.as_slice(), [Effect::Error(message)] if message.contains("linked.png") && message.contains("Find")));
+        assert_eq!(o.access().body.rev, 1);
+        assert_eq!(o.core.board.as_ref().unwrap().revision(), before);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn guest_link_ignores_a_worker_result_after_the_board_changes() {
+        let (mut o, source, _, _) = linked_owner();
+        let fx = access::create_link(&mut o.core, B, Role::Viewer, false).unwrap();
+        let [Effect::ReadLinkedOriginals(work)] = fx.as_slice() else { panic!("{fx:?}") };
+        let done = crate::linked_images::import::read_originals(work, &o.store, || false).unwrap();
+        std::fs::remove_file(source).unwrap();
+        o.core.commit_board(Command::Put { items: vec![crate::library::item("added", Kind::Note, 0.0, 0.0)] });
+        let fx = crate::linked_images::on_event_originals(&mut o.core, done);
+        assert!(matches!(fx.as_slice(), [Effect::Error(message)] if message == "The board changed. Try again."));
+        assert_eq!(o.access().body.rev, 1);
+        assert!(o.core.board.as_ref().unwrap().committed("image").unwrap().linked_image.is_some());
     }
 
     // 1
@@ -3363,7 +4624,7 @@ pub(crate) mod tests {
         lan.lan_only();
         shared(&mut lan.core, &id(8), Role::Editor);
         let err = turn_on(&mut lan.core, B).unwrap_err();
-        assert_eq!(err.to_string(), "Turn on Internet connection to keep this board online");
+        assert_eq!(err.to_string(), "Turn on Internet to keep this board online.");
         assert!(state(&lan.core, B).is_none());
 
         let mut o = owner_with(&[("Ana Nguyen", 8, Role::Editor)]);
@@ -3493,28 +4754,47 @@ pub(crate) mod tests {
         assert_eq!((head(&rec3).rev, acl(&rec3).links.len()), (3, 2));
     }
 
+    // Review devsync-w1 #1: record 1 was stored but its ack lost, the board was edited, and the next record 1 is
+    // refused as stale. Nothing of the second record 1 was accepted, so this device must not believe the keeper
+    // holds the edit: `kept` is cleared and rebuilt from the keeper's copy on open.
+    #[test]
+    fn a_first_put_refused_as_stale_forgets_the_kept_version_it_claimed() {
+        let mut o = owner();
+        shared(&mut o.core, &id(8), Role::Editor);
+        let fx = turn_on(&mut o.core, B).unwrap();
+        let (_, keep, rec1, _) = puts(&fx).remove(0);
+        assert!(!o.st().kept.is_empty(), "turn_on claims the document");
+        // The ack of record 1 is lost; the user edits; record 1 goes out again and the keeper says stale.
+        o.edit("after the lost ack");
+        let fx = on_net(&mut o.core, net::In::KeeperUp { board: B.into() }).effects;
+        let (tag, _, _, _) = puts(&fx).remove(0);
+        let fx = o.frame(FromKeeper::Nack { tag, why: wire::REASON_STALE_REV }).effects;
+        assert_eq!(opens(&fx).len(), 1, "{fx:?}");
+        assert!(o.st().kept.is_empty() && o.st().after == 0, "no claim survives the refusal");
+        assert!(!acked(&o.core, B), "the edit is not on the keeper yet");
+        o.frame(FromKeeper::Opened { keep, record: rec1, state: kstate(1, 1) });
+        assert!(!acked(&o.core, B), "the keeper's copy is older than the board: the edit must still go up");
+    }
+
     // 20
     #[test]
     fn d8_probe_tries_up_to_8_signer_candidates_and_clears_without_problem() {
-        // Two owner keys (owner + recovery): founder is the second candidate in probe order.
-        let mut o = owner_with(&[("Ana Nguyen", 8, Role::Editor)]);
-        let fx = access::create_recovery(&mut o.core, B).unwrap();
-        let text = fx.iter().find_map(|e| match e {
-            Effect::SaveFile { bytes, .. } => Some(String::from_utf8(bytes.clone()).unwrap()),
-            _ => None,
-        }).unwrap();
-        let recovery = SigningKey::from_bytes(&access::parse_recovery(&text).unwrap().1);
+        // Two owner devices: the founder is the second candidate in probe order. The recovery key is never probed.
+        let o = owner_with(&[("Ana Nguyen", 8, Role::Editor)]);
         let salt = keys::keep_salt(B);
-        let owners = keys_of(access::owner_nodes(&o.access().body));
+        let two = access_next(&o, &o.access(), |b| b.members[0].nodes.push(id(12)));
+        let owners = keys_of(access::owner_nodes(&two.body));
         assert_eq!(owners.len(), 2);
+        let recovered = access_next(&o, &two, |b| b.recovery = vec![id(40)]);
         let first_id = keys::keep_id(&salt, &owners[0]);
         let second_id = keys::keep_id(&salt, &owners[1]);
-        let founder_sk = if owners[1] == pk(7) { sk(7) } else { recovery.clone() };
+        let founder_sk = if owners[1] == pk(7) { sk(7) } else { sk(12) };
         let rec = first_record(&founder_sk, B, owners.clone(), &[pk(7), pk(8)]);
         assert_eq!(head(&rec).keep_id, second_id);
 
         let mut m = Node::new(8);
-        m.give(&o.id(), &o.access());
+        m.give(&o.id(), &recovered);
+        assert_eq!(probe_candidates(&m.core, B, None, None), [first_id, second_id]);
         let (k1, _, _) = opens(&open(&mut m.core, B, None, None)).remove(0);
         assert_eq!(k1, first_id);
         assert_eq!(keep_id(&m.core, B), None, "untrusted probe is not a kept board");
@@ -3667,12 +4947,13 @@ pub(crate) mod tests {
                 links: vec![],
                 prev_keys: keys::prev_keys_seal(&bck, &keep, 1, &[]),
                 seal_vv: keys::seal_vv(&bck, &keep, 1, &[]),
+                ..Default::default()
             };
             let head = Head {
                 v: 1, keep_id: keep, salt, founder, rev: 999, access_rev: 1, epoch: 1, signer: pk(11),
                 signers: vec![pk(7), pk(11)], owners,
                 keeper: KeeperAddr { node: pk(KEEPER), relay: "https://relay.test".into() },
-                acl_hash: [0; 32], off, moved: None,
+                acl_hash: [0; 32], off, moved: None, deleted: false,
             };
             record::sign(&head, &acl, &sk(11)).unwrap()
         };
@@ -4228,7 +5509,7 @@ pub(crate) mod tests {
         sent(fx).into_iter().filter_map(|m| match m { ToKeeper::Account { token } => Some(token), _ => None }).collect()
     }
     fn asks_token(fx: &[Effect]) -> bool {
-        fx.iter().any(|e| matches!(e, Effect::Auth(crate::auth::Out::Token { .. })))
+        fx.iter().any(|e| matches!(e, Effect::Auth(crate::auth::Out::Token { .. } | crate::auth::Out::TokenQuiet { .. })))
     }
     fn signed_in(n: &mut Node, token: Option<&str>) {
         n.core.auth.user = Some(crate::auth::User { email: "owner@example.com".into(), ..Default::default() });
@@ -4356,5 +5637,473 @@ pub(crate) mod tests {
         let mut fx = hello(&mut o, wire::ACCOUNT_OFF).effects;
         fx.extend(o.ticks(1000));
         assert!(accounts(&fx).is_empty() && !asks_token(&fx));
+    }
+
+    // ---------- devsync-engine ----------
+
+    /// An editor device (seed 8) one access revision behind the keep record that lets seed 9 in.
+    fn behind_by_one() -> (Node, Node, SignedKeep) {
+        let mut o = owner_with(&[("Ana Nguyen", 8, Role::Editor)]);
+        let link = new_link(&mut o, Role::Editor, false);
+        let (rec1, _) = keep_on(&mut o);
+        let mut m = Node::new(8);
+        m.give(&o.id(), &o.access());
+        m.copy_of(&o);
+        m.peer(&rec1);
+        m.frame(FromKeeper::Opened { keep: head(&rec1).keep_id, record: rec1.clone(), state: kstate(1, 1) });
+        assert!(!behind(&m.core, B));
+        let (_, _, rec2, _) = puts(&join(&mut o, &link, 9)).remove(0);
+        m.frame(FromKeeper::Record { keep: head(&rec2).keep_id, record: rec2.clone() });
+        assert!(behind(&m.core, B));
+        (o, m, rec2)
+    }
+
+    fn dropped(n: &Node) -> u64 { n.core.keep.run[B].dropped }
+
+    #[test]
+    fn entries_wait_for_the_access_record_instead_of_being_dropped() {
+        let (o, mut m, rec) = behind_by_one();
+        let bck = m.key(1);
+        let by = |seed: u8, doc: &[u8]| entry_by(&sk(seed), &rec, 1, &bck, doc.to_vec());
+        let keep = head(&rec).keep_id;
+        assert_eq!(give_entry(&mut m, &rec, 2, by(7, b"a")).accepted.len(), 1);
+        assert!(give_entry(&mut m, &rec, 3, by(9, b"b")).accepted.is_empty());
+        assert_eq!(give_entry(&mut m, &rec, 4, by(7, b"c")).accepted.len(), 1, "later entries still come in");
+        assert_eq!((m.st().after, dropped(&m)), (2, 0));
+
+        // This device's own edit goes up; its ack neither passes the pin nor plans a compaction.
+        m.edit("mine");
+        let (tag, _) = appends(&m.ticks(300)).remove(0);
+        m.frame(FromKeeper::Ack { tag, seq: 5, state: wire::State { log_bytes: KEEP_COMPACT_BYTES + 1, ..kstate(5, 1) } });
+        assert_eq!(compacts(&m.ticks(KEEP_COMPACT_JITTER_MS + 200)), 0);
+        assert_eq!(m.st().after, 2);
+        doc_current(&m.core, B); // the board file is saved
+        let saved: State = serde_json::from_slice(&m.store.read(&format!("keep/{B}.json")).unwrap()).unwrap();
+        assert_eq!(saved.after, 2, "a restart fetches it again");
+
+        // What can never be accepted is dropped as before.
+        let mut forged = by(9, b"x");
+        forged.sig[0] ^= 1;
+        give_entry(&mut m, &rec, 6, forged);
+        give_entry(&mut m, &rec, 7, by(40, b"stranger"));
+        assert_eq!(dropped(&m), 2);
+
+        // The transport reconnects on its own cursor: the pin stays.
+        on_net(&mut m.core, net::In::KeeperDown { board: B.into() });
+        m.frame(FromKeeper::Opened { keep, record: rec.clone(), state: kstate(7, 1) });
+        assert!(pinned(&m.core, B));
+
+        // The access record arrives: opened again from the pin, and everything from there goes in.
+        let msg = serde_json::to_vec(&serde_json::json!({ "record": o.access() })).unwrap();
+        let fx = access::on_message(&mut m.core, B, &o.id(), &msg).unwrap();
+        assert_eq!(opens(&fx).iter().map(|o| o.2).collect::<Vec<_>>(), [2]);
+        assert!(opens(&tick(&mut m.core)).is_empty(), "once");
+        m.frame(FromKeeper::Opened { keep, record: rec.clone(), state: kstate(5, 1) });
+        assert!(!pinned(&m.core, B));
+        give_entry(&mut m, &rec, 3, by(9, b"b"));
+        give_entry(&mut m, &rec, 4, by(7, b"c"));
+        let last = give_entry(&mut m, &rec, 5, by(8, b"d")).accepted.remove(0);
+        assert_eq!((last.earlier, last.doc), (vec![b"b".to_vec(), b"c".to_vec()], b"d".to_vec()));
+        assert_eq!((m.st().after, dropped(&m)), (5, 2));
+    }
+
+    #[test]
+    fn an_edit_that_builds_on_a_waiting_one_is_no_error_and_comes_in_with_it() {
+        let (o, mut m, rec) = behind_by_one();
+        let bck = m.key(1);
+        let mut other = Board::from_snapshot(&o.core.board.as_ref().unwrap().snapshot().unwrap(), 9).unwrap();
+        let v0 = other.version();
+        other.commit(Command::Rename { title: "Nine".into() }).unwrap();
+        let (v1, nine) = (other.version(), other.updates_since(&v0).unwrap());
+        let mut seven = Board::from_snapshot(&other.snapshot().unwrap(), 77).unwrap();
+        seven.commit(Command::Rename { title: "Seven".into() }).unwrap();
+        let on_it = seven.updates_since(&v1).unwrap();
+        let give = |m: &mut Node, seq, seed, doc: &[u8]| {
+            let entry = entry_by(&sk(seed), &rec, 1, &bck, doc.to_vec());
+            let bytes = wire::encode(&FromKeeper::Entry { keep: head(&rec).keep_id, seq, entry }).unwrap();
+            sync::on_net(&mut m.core, net::In::KeeperFrame { board: B.into(), bytes })
+        };
+        give(&mut m, 2, 9, &nine);
+        let fx = give(&mut m, 3, 7, &on_it);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Error(_))));
+        assert_eq!((m.core.board.as_ref().unwrap().title(), m.st().after), ("Shared", 1));
+        m.give(&o.id(), &o.access());
+        m.frame(FromKeeper::Opened { keep: head(&rec).keep_id, record: rec.clone(), state: kstate(3, 1) });
+        give(&mut m, 2, 9, &nine);
+        give(&mut m, 3, 7, &on_it);
+        assert_eq!((m.core.board.as_ref().unwrap().title(), m.st().after), ("Seven", 3));
+    }
+
+    #[test]
+    fn a_catch_up_is_cut_at_the_pin_so_earlier_entries_are_not_lost() {
+        let (_, mut m, rec) = behind_by_one();
+        let bck = m.key(1);
+        m.frame(FromKeeper::Opened { keep: head(&rec).keep_id, record: rec.clone(), state: kstate(4, 1) });
+        assert!(give_entry(&mut m, &rec, 2, entry_by(&sk(7), &rec, 1, &bck, b"a".to_vec())).accepted.is_empty());
+        let res = give_entry(&mut m, &rec, 3, entry_by(&sk(9), &rec, 1, &bck, b"b".to_vec()));
+        assert_eq!(res.accepted.iter().map(|a| a.doc.clone()).collect::<Vec<_>>(), [b"a".to_vec()]);
+        let res = give_entry(&mut m, &rec, 4, entry_by(&sk(7), &rec, 1, &bck, b"c".to_vec()));
+        assert!(res.accepted[0].earlier.is_empty());
+        assert_eq!(m.st().after, 2);
+    }
+
+    #[test]
+    fn entries_wait_also_while_the_keepers_newer_record_is_not_trusted() {
+        // An owner device added at access 2 signs the keep record of access 3: access 1 knows neither.
+        let mut o = owner_with(&[("Ana Nguyen", 8, Role::Editor)]);
+        let (rec1, _) = keep_on(&mut o);
+        let mut m = Node::new(8);
+        m.give(&o.id(), &o.access());
+        m.copy_of(&o);
+        m.peer(&rec1);
+        let (bck, base) = (m.key(1), o.access().body.rev);
+        let rec2 = signed_next(&rec1, &sk(7), |h, a| {
+            h.access_rev = base + 1;
+            h.owners.push(pk(9));
+            h.signers.push(pk(9));
+            a.nodes.push(NodeEntry { key: pk(9), write: true, comment: false, expires_ms: None, wrap: keys::seal(&pk(9), &h.keep_id, 1, &bck).unwrap() });
+        });
+        let rec3 = signed_next(&rec2, &sk(9), |h, _| h.access_rev = base + 2);
+        m.frame(FromKeeper::Opened { keep: head(&rec1).keep_id, record: rec3.clone(), state: kstate(2, 1) });
+        assert_eq!(m.st().rev, 1, "not trusted");
+        assert!(behind(&m.core, B));
+        assert!(give_entry(&mut m, &rec3, 2, entry_by(&sk(9), &rec3, 1, &bck, b"b".to_vec())).accepted.is_empty());
+        assert_eq!((dropped(&m), pinned(&m.core, B)), (0, true));
+    }
+
+    /// Owner devices 7 and 9, manager 10, editor 8; the keep record of 7 trusted on device `seed`.
+    fn kept_on(seed: u8) -> (Node, Node, SignedKeep) {
+        let mut o = owner_with(&[("Ana Nguyen", 8, Role::Editor), ("Minh Le", 10, Role::Manager)]);
+        let next = access_next(&o, &o.access(), |b| b.members[0].nodes.push(id(9)));
+        let me = o.id();
+        o.give(&me, &next);
+        let (rec, _) = keep_on(&mut o);
+        let mut n = Node::new(seed);
+        n.give(&me, &o.access());
+        n.peer(&rec);
+        assert!(is_kept(&n.core, B));
+        (o, n, rec)
+    }
+
+    #[test]
+    fn an_owners_take_down_marks_the_board_on_the_other_owner_devices_only() {
+        let off = |rec: &SignedKeep, moved| signed_next(rec, &sk(7), |h, _| { h.off = true; h.moved = moved; });
+        for (seed, moved, marked) in [(9, None, true), (9, Some([3; 16]), false), (8, None, false), (10, None, false)] {
+            let (_, mut n, rec) = kept_on(seed);
+            n.peer(&off(&rec, moved));
+            assert!(!is_kept(&n.core, B));
+            assert_eq!(online_off(&n.core, B), marked, "device {seed}, moved {moved:?}");
+            assert_eq!(found_blocked(&n.core, B), marked);
+        }
+        // The device that runs it, with the settings it had.
+        let (mut o, _, _) = kept_on(9);
+        take_down(&mut o.core, B, false).unwrap();
+        assert!(online_off(&o.core, B));
+
+        // An active copy of an owner clears it; the same "off" coming back from a slow peer sets it again.
+        let (_, mut n, rec) = kept_on(9);
+        let gone_off = off(&rec, None);
+        n.peer(&gone_off);
+        n.peer(&rec);
+        assert!(is_kept(&n.core, B) && !online_off(&n.core, B));
+        n.peer(&gone_off);
+        assert!(online_off(&n.core, B));
+        // The user turns it on here: that "off" no longer counts, a later one does.
+        set_online_off(&n.core, B, false);
+        n.peer(&gone_off);
+        assert!(!online_off(&n.core, B));
+        n.peer(&rec);
+        n.peer(&signed_next(&rec, &sk(7), |h, a| { h.off = true; a.seal_vv.clear(); }));
+        assert!(online_off(&n.core, B));
+    }
+
+    #[test]
+    fn guests_learn_that_the_owner_deleted_the_board_and_not_when_it_only_went_offline() {
+        let off = |rec: &SignedKeep, deleted| signed_next(rec, &sk(7), |h, _| { h.off = true; h.deleted = deleted; });
+        // 8 is a guest, 9 another device of the owner.
+        for (seed, deleted, told) in [(8, true, true), (8, false, false), (9, true, false)] {
+            let (_, mut n, rec) = kept_on(seed);
+            n.peer(&off(&rec, deleted));
+            assert_eq!(deleted_by_owner(&n.core, B), told, "device {seed}, deleted {deleted}");
+        }
+        // A manager may keep the copy up to date, not say that the board is gone.
+        let (_, mut n, rec) = kept_on(8);
+        n.peer(&signed_next(&rec, &sk(8), |h, _| { h.off = true; h.deleted = true; }));
+        assert!(!deleted_by_owner(&n.core, B));
+        // Nor may someone who has given the board away, though the old copy still names them.
+        let (o, mut g, rec2) = kept_on(8);
+        let given = access_next(&o, &o.access(), |b| {
+            for m in &mut b.members {
+                m.role = match m.role { Role::Owner => Role::Manager, Role::Manager => Role::Owner, other => other };
+            }
+        });
+        g.give(&o.id(), &given);
+        assert!(!is_owner_key(&access::record(&g.core, B).unwrap(), &pk(7)));
+        g.peer(&off(&rec2, true));
+        assert!(!deleted_by_owner(&g.core, B));
+        // Shared again: the note goes.
+        n.peer(&off(&rec, true));
+        assert!(deleted_by_owner(&n.core, B));
+        n.peer(&rec);
+        assert!(!deleted_by_owner(&n.core, B));
+    }
+
+    #[test]
+    fn an_old_link_of_a_deleted_board_says_so() {
+        let mut o = owner_with(&[("Ana Nguyen", 8, Role::Editor)]);
+        let (rec, _) = keep_on(&mut o);
+        let id = head(&rec).keep_id;
+        let off = signed_next(&rec, &sk(7), |h, _| { h.off = true; h.deleted = true; });
+        let mut g = Node::new(9);
+        open(&mut g.core, B, Some(id), None);
+        g.frame(FromKeeper::Record { keep: id, record: off.clone() });
+        g.frame(FromKeeper::Refused { keep: id, why: wire::REASON_TURNED_OFF });
+        g.frame(FromKeeper::Heads { keep: id, heads: vec![(rec.head.clone(), rec.sig), (off.head.clone(), off.sig)] });
+        assert!(deleted_by_owner(&g.core, B));
+        assert_eq!(crate::panels::share::guest_state(&g.core, B).heading, "This board was deleted");
+    }
+
+    #[test]
+    fn a_held_take_down_marks_the_board_once_its_signer_is_known() {
+        let (mut o, mut n, rec) = kept_on(9);
+        let next = access_next(&o, &o.access(), |b| b.members[0].nodes.push(id(12)));
+        let rec2 = signed_next(&rec, &sk(7), |h, _| { h.owners.push(pk(12)); h.signers.push(pk(12)); h.access_rev += 1; });
+        n.peer(&rec2);
+        n.peer(&signed_next(&rec2, &sk(12), |h, _| h.off = true));
+        assert!(is_kept(&n.core, B) && !online_off(&n.core, B));
+        let me = o.id();
+        o.give(&me, &next);
+        n.give(&me, &next);
+        assert!(!is_kept(&n.core, B) && online_off(&n.core, B));
+    }
+
+    #[test]
+    fn automatic_uploads_are_blocked_by_never_the_switch_and_a_take_down() {
+        let mut o = owner();
+        assert!(!found_blocked(&o.core, B));
+        for (never, keep, off, blocked) in [
+            (true, None, false, true), (true, Some(true), false, false), (false, Some(false), false, true),
+            (false, None, true, true), (false, Some(true), true, true), (false, Some(true), false, false),
+        ] {
+            o.core.settings.set("keepDefault", Value::Text(if never { "never" } else { "ask" }.into())).unwrap();
+            sync::set_config(&o.core, B, &sync::BoardSyncConfig { keep, online_off: off, ..Default::default() }).unwrap();
+            assert_eq!(found_blocked(&o.core, B), blocked, "never {never}, switch {keep:?}, off {off}");
+        }
+    }
+
+    #[test]
+    fn turning_keeping_or_sharing_on_by_hand_clears_the_take_down() {
+        let mut o = owner();
+        shared(&mut o.core, &id(8), Role::Editor);
+        set_online_off(&o.core, B, true);
+        turn_on(&mut o.core, B).unwrap();
+        assert!(!online_off(&o.core, B));
+        for (lan, left) in [(false, false), (true, true)] {
+            let mut o = owner();
+            shared(&mut o.core, &id(8), Role::Editor);
+            sync::set_config(&o.core, B, &sync::BoardSyncConfig { lan, online_off: true, ..Default::default() }).unwrap();
+            sync::host(&mut o.core, B);
+            assert_eq!(online_off(&o.core, B), left, "hosting again on its own (lan {lan}) is not a user action");
+        }
+    }
+
+    #[test]
+    fn a_copy_the_keeper_lacks_is_forgotten_when_seen_lately_else_gone() {
+        for (seed, away, forgotten) in [(9, KEEP_OFF_RETENTION_MS - 1, true), (9, KEEP_OFF_RETENTION_MS, false), (8, 1, false)] {
+            let (_, mut n, rec) = kept_on(seed);
+            let keep = head(&rec).keep_id;
+            n.frame(FromKeeper::Opened { keep, record: rec.clone(), state: kstate(1, 1) });
+            n.wait(away);
+            let fx = n.frame(FromKeeper::Refused { keep, why: wire::REASON_NOT_KEPT }).effects;
+            assert_eq!((is_kept(&n.core, B), closes(&fx)), (!forgotten, forgotten), "device {seed} away {away}");
+            assert_eq!(gone(&n.core, B), seed == 9 && !forgotten);
+        }
+        // Turning it on by hand founds it again.
+        let mut o = owner();
+        shared(&mut o.core, &id(8), Role::Editor);
+        let (rec, _) = keep_on(&mut o);
+        o.wait(KEEP_OFF_RETENTION_MS);
+        o.frame(FromKeeper::Refused { keep: head(&rec).keep_id, why: wire::REASON_NOT_KEPT });
+        assert!(gone(&o.core, B));
+        assert_eq!(puts(&turn_on(&mut o.core, B).unwrap()).len(), 1);
+        assert!(!gone(&o.core, B));
+    }
+
+    /// Owner with a closed, shared board holding two images.
+    fn closed_owner() -> (Node, Vec<String>) {
+        let mut o = owner_with(&[("Ana Nguyen", 8, Role::Editor)]);
+        let images = vec![add_image(&mut o), add_image_of(&mut o, b"another image")];
+        close_board(&mut o);
+        (o, images)
+    }
+
+    #[test]
+    fn a_closed_board_is_uploaded_with_its_images_and_closed_again() {
+        let (mut o, images) = closed_owner();
+        let fx = background_start(&mut o.core, B, Job::Upload).unwrap();
+        assert!(matches!(fx[0], Effect::Net(net::Out::Start { ref board, .. }) if board == B), "{fx:?}");
+        assert_eq!(job(&o), BgState::Opening);
+        let (tag, keep, rec, snap) = puts(&fx).remove(0);
+        assert!(background_start(&mut o.core, "board-2", Job::Session).is_err(), "one at a time");
+        let fx = o.frame(FromKeeper::Ack { tag, seq: 1, state: kstate(1, 1) }).effects;
+        assert_eq!((job(&o), closes(&fx)), (BgState::Uploading, false));
+        o.frame(FromKeeper::Opened { keep, record: rec.clone(), state: kstate(1, 1) });
+        let fx = o.frame(FromKeeper::Blobs { keep, ids: vec![], more: false }).effects;
+        let mut sent = uploads(&fx);
+        sent.sort();
+        let mut want = images.clone();
+        want.sort();
+        assert_eq!(sent, want);
+        let up = |o: &mut Node, hash: &String| {
+            on_net(&mut o.core, net::In::KeptBlob { board: B.into(), hash: hash.clone(), ok: true, ct_hash: [5; 32] }).effects
+        };
+        assert!(!closes(&up(&mut o, &images[0])));
+        assert_eq!(job(&o), BgState::Uploading);
+        let fx = up(&mut o, &images[1]);
+        assert!(closes(&fx) && fx.iter().any(|e| matches!(e, Effect::Net(net::Out::Leave { .. }))), "{fx:?}");
+        assert_eq!(job(&o), BgState::Done);
+        assert!(is_kept(&o.core, B) && !keeper_bound(&o.ticks(60_000)), "nothing goes on after it");
+        assert!(background_end(&mut o.core).is_empty() && background(&o.core).is_none());
+
+        // Another device opens and reads the copy.
+        let mut m = Node::new(8);
+        m.give(&id(7), &o.access());
+        m.core.board_id = Some(B.into());
+        m.peer(&rec);
+        m.frame(FromKeeper::Opened { keep, record: rec.clone(), state: kstate(1, 1) });
+        let res = give_entry(&mut m, &rec, 1, snap.unwrap());
+        assert_eq!(Board::from_snapshot(&res.accepted[0].doc, 1).unwrap().items().len(), 2);
+    }
+
+    #[test]
+    fn an_answer_after_the_close_does_not_stop_the_next_upload() {
+        let mut o = owner_with(&[("Ana Nguyen", 8, Role::Editor)]);
+        let (rec, _) = keep_on(&mut o);
+        let keep = keep_id(&o.core, B).unwrap();
+        close(&mut o.core, B);
+        o.core.board.as_mut().unwrap().commit(ref_editor::Command::Rename { title: "Later".into() }).unwrap();
+        o.frame(FromKeeper::Opened { keep, record: rec.clone(), state: kstate(1, 1) });
+        assert!(!o.core.keep.run.contains_key(B));
+        open(&mut o.core, B, None, None);
+        let mut fx = on_net(&mut o.core, net::In::KeeperUp { board: B.into() }).effects;
+        fx.extend(o.frame(FromKeeper::Opened { keep, record: rec, state: kstate(1, 1) }).effects);
+        fx.extend(o.ticks(20_000));
+        assert!(!appends(&fx).is_empty());
+    }
+
+    #[test]
+    fn comments_of_a_closed_board_go_up_with_it() {
+        let (mut o, _) = closed_owner();
+        let mut doc = crate::comments_doc::CommentsDoc::new(B, None).unwrap();
+        doc.set_style("item", Default::default()).unwrap();
+        o.core.store.write(&format!("boards/{B}/comments.loro"), &doc.snapshot().unwrap()).unwrap();
+        o.core.keep.comments_cap = true;
+        let (tag, ..) = puts(&background_start(&mut o.core, B, Job::Upload).unwrap()).remove(0);
+        let fx = o.frame(FromKeeper::Ack { tag, seq: 1, state: kstate(1, 1) }).effects;
+        assert_eq!(appends(&fx).iter().map(|(_, e)| e.kind).collect::<Vec<_>>(), [KIND_COMMENT_UPDATE]);
+    }
+
+    #[test]
+    fn a_background_session_lets_the_caller_put_a_record() {
+        let mut o = owner_with(&[("Ana Nguyen", 8, Role::Editor)]);
+        let (rec, _) = keep_on(&mut o);
+        close(&mut o.core, B);
+        close_board(&mut o);
+        let fx = background_start(&mut o.core, B, Job::Session).unwrap();
+        assert_eq!((opens(&fx).len(), job(&o)), (1, BgState::Opening));
+        let keep = head(&rec).keep_id;
+        o.frame(FromKeeper::Opened { keep, record: rec, state: kstate(1, 1) });
+        assert_eq!(job(&o), BgState::Ready);
+        let fx = access::create_link(&mut o.core, B, Role::Viewer, false).unwrap();
+        let (tag, _, rec2, snap) = puts(&fx).remove(0);
+        assert!(snap.is_none());
+        o.frame(FromKeeper::Ack { tag, seq: 1, state: kstate(1, 1) });
+        assert_eq!((o.st().rev, job(&o)), (head(&rec2).rev, BgState::Ready));
+        assert!(closes(&background_end(&mut o.core)) && background(&o.core).is_none());
+    }
+
+    #[test]
+    fn a_background_job_is_refused_or_fails_cleanly() {
+        let mut open = owner_with(&[]);
+        assert!(background_start(&mut open.core, B, Job::Upload).is_err(), "the open board");
+        let (mut o, _) = closed_owner();
+        assert!(background_start(&mut o.core, B, Job::Session).is_err(), "not kept");
+        set_online_off(&o.core, B, true);
+        assert!(background_start(&mut o.core, B, Job::Upload).is_err(), "taken down");
+        set_online_off(&o.core, B, false);
+
+        // Too big: nothing is sent.
+        SNAPSHOT_CAP.with(|c| c.set(10));
+        let fx = background_start(&mut o.core, B, Job::Upload).unwrap();
+        SNAPSHOT_CAP.with(|c| c.set(ref_keep::MAX_SNAPSHOT_BYTES));
+        assert_eq!((fx, job(&o)), (vec![Effect::View], BgState::Failed(wire::REASON_OVER_LIMIT)));
+
+        // Every refusal of record 1 ends it, and the transport is released.
+        for why in [wire::REASON_OVER_LIMIT, wire::REASON_SIGN_IN_NEEDED, wire::REASON_BUSY, wire::REASON_TURNED_OFF] {
+            let (tag, ..) = puts(&background_start(&mut o.core, B, Job::Upload).unwrap()).remove(0);
+            let fx = o.frame(FromKeeper::Nack { tag, why }).effects;
+            assert_eq!((job(&o), closes(&fx)), (BgState::Failed(why), true));
+            assert!(!keeper_bound(&o.ticks(60_000)) && !is_kept(&o.core, B));
+        }
+
+        // Signed out with a keeper that counts per account.
+        o.core.keep.level = wire::ACCOUNT_NEEDED;
+        assert!(puts(&background_start(&mut o.core, B, Job::Upload).unwrap()).is_empty());
+        assert_eq!(job(&o), BgState::Failed(wire::REASON_SIGN_IN_NEEDED));
+        assert!(o.core.keep.sign_in_wait.is_empty());
+    }
+
+    // Review devsync-w1 #2: the keeper already had record 1 (lost ack) but not the board as it is on disk now. The job
+    // sends the missing changes from the file and is not done before the keeper acknowledged them.
+    #[test]
+    fn a_closed_upload_sends_the_files_changes_the_keeper_lacks_before_it_is_done() {
+        // No images, so only the document decides when the job is done.
+        let mut o = owner_with(&[("Ana Nguyen", 8, Role::Editor)]);
+        close_board(&mut o);
+        let (tag, keep, rec, _) = puts(&background_start(&mut o.core, B, Job::Upload).unwrap()).remove(0);
+        o.frame(FromKeeper::Nack { tag, why: wire::REASON_STALE_REV });
+        // The board was edited after the copy the keeper holds (its record 1 ack was lost before the edit).
+        let path = format!("boards/{B}/doc.loro");
+        let mut doc = Board::from_snapshot(&o.store.read(&path).unwrap(), 7).unwrap();
+        doc.commit(Command::Rename { title: "edited before closing".into() }).unwrap();
+        o.store.write(&path, &doc.snapshot().unwrap()).unwrap();
+        o.core.keep.versions.borrow_mut().remove(B);
+        let fx = o.frame(FromKeeper::Opened { keep, record: rec, state: kstate(1, 1) }).effects;
+        assert_eq!(job(&o), BgState::Uploading);
+        let sent = appends(&fx);
+        assert_eq!(sent.len(), 1, "the file's changes go up: {fx:?}");
+        o.frame(FromKeeper::Blobs { keep, ids: vec![], more: false });
+        tick(&mut o.core);
+        assert_eq!(job(&o), BgState::Uploading, "not done while the Append is unanswered");
+        o.frame(FromKeeper::Ack { tag: sent[0].0, seq: 2, state: kstate(2, 1) });
+        tick(&mut o.core);
+        assert_eq!(job(&o), BgState::Done);
+    }
+
+    #[test]
+    fn an_upload_cut_by_the_connection_waits_and_goes_on_with_the_same_record() {
+        let (mut o, _) = closed_owner();
+        let (_, keep, rec, _) = puts(&background_start(&mut o.core, B, Job::Upload).unwrap()).remove(0);
+        let fx = on_net(&mut o.core, net::In::KeeperDown { board: B.into() }).effects;
+        assert_eq!((job(&o), closes(&fx)), (BgState::Failed(0), true));
+        assert!(!keeper_bound(&o.ticks(60_000)), "no upload outside a job");
+        assert_eq!(opens(&background_start(&mut o.core, B, Job::Upload).unwrap()).len(), 1);
+        let (tag, _, again, _) = puts(&on_net(&mut o.core, net::In::KeeperUp { board: B.into() }).effects).remove(0);
+        assert_eq!(again, rec);
+        // The keeper had it already (only the ack was lost): this device's own copy is opened.
+        let fx = o.frame(FromKeeper::Nack { tag, why: wire::REASON_STALE_REV }).effects;
+        assert_eq!(opens(&fx)[0].0, keep);
+        o.frame(FromKeeper::Opened { keep, record: rec, state: kstate(1, 1) });
+        assert_eq!(job(&o), BgState::Uploading);
+
+        // No answer at all also ends it, and so does opening the board (which keeps the copy open).
+        o.wait(BACKGROUND_UPLOAD_MS + 1);
+        tick(&mut o.core);
+        assert_eq!(job(&o), BgState::Failed(0));
+        background_start(&mut o.core, B, Job::Session).unwrap();
+        let bytes = o.store.read(&format!("boards/{B}/doc.loro")).unwrap();
+        o.open_board(Board::from_snapshot(&bytes, 7).unwrap());
+        assert!(!closes(&tick(&mut o.core)));
+        assert_eq!(job(&o), BgState::Failed(0));
     }
 }

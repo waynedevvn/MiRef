@@ -134,7 +134,7 @@ fn palette_tile(id: impl Into<String>, icon: String, tooltip: String, selected: 
 
 /// The icon grid every grouped dock popover opens.
 fn palette_grid(id: &str, tiles: Vec<Node>) -> Node {
-    Node::with(id, Widget::Grid { min_width: theme::SPACE_40 + theme::SPACE_32 }, tiles)
+    Node::with(id, Widget::Grid { min_width: theme::SPACE_40 + theme::SPACE_32, max_rows: None }, tiles)
 }
 
 /// Whether a node id is a variant tile in a grouped dock popover (shells draw these at the palette tile size).
@@ -204,7 +204,7 @@ fn build_select_popover(core: &Core, show_shortcuts: bool) -> Node {
         .collect();
     Node::with(
         SELECT_POPOVER,
-        Widget::Popover { trigger: Box::new(trigger), open },
+        Widget::Popover { trigger: Box::new(trigger), open, width: None },
         vec![palette_grid("dock:select:grid", tiles)],
     )
 }
@@ -275,7 +275,7 @@ fn build_draw_popover(core: &Core, disabled: bool) -> Node {
         .collect();
     Node::with(
         DRAW_POPOVER,
-        Widget::Popover { trigger: Box::new(trigger), open },
+        Widget::Popover { trigger: Box::new(trigger), open, width: None },
         vec![palette_grid("dock:draw:grid", tiles)],
     )
 }
@@ -317,7 +317,7 @@ fn build_shapes_popover(core: &Core, disabled: bool, show_shortcuts: bool) -> No
         .collect();
     Node::with(
         SHAPES_POPOVER,
-        Widget::Popover { trigger: Box::new(trigger), open },
+        Widget::Popover { trigger: Box::new(trigger), open, width: None },
         vec![palette_grid("dock:shapes:grid", tiles)],
     )
 }
@@ -355,7 +355,7 @@ fn build_sticker_popover(core: &Core, disabled: bool) -> Node {
     );
     Node::with(
         STICKER_POPOVER,
-        Widget::Popover { trigger: Box::new(trigger), open },
+        Widget::Popover { trigger: Box::new(trigger), open, width: None },
         vec![palette_grid("dock:sticker:grid", sticker_tiles(core, disabled))],
     )
 }
@@ -375,7 +375,7 @@ pub fn build(core: &Core) -> Option<Node> {
             id,
             Widget::IconButton {
                 icon: tool.icon().into(),
-                tooltip: core.shortcut_tooltip(tool.label(), Action::Tool(tool)),
+                tooltip: if tool == Tool::Frame { tr("Frame (F): group references; they move together.").into_owned() } else { core.shortcut_tooltip(tool.label(), Action::Tool(tool)) },
                 selected: active == tool,
                 disabled,
             },
@@ -443,7 +443,7 @@ fn build_compact(core: &Core) -> Option<Node> {
             id,
             Widget::IconButton {
                 icon: tool.icon().into(),
-                tooltip: tr(tool.label()).into_owned(),
+                tooltip: if tool == Tool::Frame { tr("Frame (F): group references; they move together.").into_owned() } else { tr(tool.label()).into_owned() },
                 selected: active == tool,
                 disabled: false,
             },
@@ -513,7 +513,7 @@ fn build_compact(core: &Core) -> Option<Node> {
         if !more.is_empty() {
             sheet.push(Node::with(
                 "dock:more:grid",
-                Widget::Grid { min_width: theme::SPACE_40 + theme::SPACE_32 },
+                Widget::Grid { min_width: theme::SPACE_40 + theme::SPACE_32, max_rows: None },
                 more.iter().map(|(id, tool)| menu_btn(id, *tool)).collect(),
             ));
         }
@@ -525,13 +525,13 @@ fn build_compact(core: &Core) -> Option<Node> {
             ));
             sheet.push(Node::with(
                 "dock:stickers:grid",
-                Widget::Grid { min_width: theme::SPACE_40 + theme::SPACE_8 },
+                Widget::Grid { min_width: theme::SPACE_40 + theme::SPACE_8, max_rows: None },
                 sticker_tiles(core, false),
             ));
         }
         children.push(Node::with(
             MORE_POPOVER,
-            Widget::Popover { trigger: Box::new(trigger), open: core.popover.as_deref() == Some(MORE_POPOVER) },
+            Widget::Popover { trigger: Box::new(trigger), open: core.popover.as_deref() == Some(MORE_POPOVER), width: None },
             sheet,
         ));
     }
@@ -734,7 +734,7 @@ mod tests {
             .count();
         assert_eq!(icon_count, 15);
         let select = tree.find("dock:select").unwrap();
-        let Widget::Popover { trigger, open: false } = &select.widget else {
+        let Widget::Popover { trigger, open: false, .. } = &select.widget else {
             panic!("Select is a menu popover")
         };
         assert!(matches!(
@@ -870,7 +870,7 @@ mod tests {
         let state = core.ui_state(false, false);
 
         let tree = core.panel(Panel::Dock).unwrap();
-        let Widget::Popover { trigger, open: false } = &tree.find("dock:select").unwrap().widget else {
+        let Widget::Popover { trigger, open: false, .. } = &tree.find("dock:select").unwrap().widget else {
             panic!("dock:select must be a popover")
         };
         assert!(matches!(
@@ -914,7 +914,7 @@ mod tests {
             assert_eq!(core.select_mode(), mode);
             assert!(core.popover.is_none(), "popover closes after a pick");
             let tree = core.panel(Panel::Dock).unwrap();
-            let Widget::Popover { trigger, open } = &tree.find("dock:select").unwrap().widget else { panic!() };
+            let Widget::Popover { trigger, open, .. } = &tree.find("dock:select").unwrap().widget else { panic!() };
             assert!(!open);
             assert!(matches!(&trigger.widget, Widget::IconButton { icon, selected: true, .. } if icon == select_mode_icon(mode)));
             let tile = tree.find(select_mode_id(mode)).unwrap();
@@ -969,7 +969,7 @@ mod tests {
 
         // The trigger is the line icon of the Sticker tool, matching the rest of the bar.
         let tree = core.panel(Panel::Dock).unwrap();
-        let Widget::Popover { trigger, open: false } = &tree.find("dock:sticker").unwrap().widget else {
+        let Widget::Popover { trigger, open: false, .. } = &tree.find("dock:sticker").unwrap().widget else {
             panic!("dock:sticker must be a popover")
         };
         assert!(matches!(
@@ -1001,7 +1001,7 @@ mod tests {
         assert_eq!(core.sticker_key(), "heart");
         assert!(core.popover.is_none());
         let tree = core.panel(Panel::Dock).unwrap();
-        let Widget::Popover { trigger, open } = &tree.find("dock:sticker").unwrap().widget else { panic!() };
+        let Widget::Popover { trigger, open, .. } = &tree.find("dock:sticker").unwrap().widget else { panic!() };
         assert!(!open);
         assert!(matches!(
             &trigger.widget,
@@ -1098,7 +1098,7 @@ mod tests {
             assert_eq!((group.variant)(&core), remembered, "{label}: the tap arms the remembered variant");
             assert_eq!(core.popover.as_deref(), Some(label), "{label}: the same tap opens the palette");
             let tree = core.panel(Panel::Dock).unwrap();
-            let Widget::Popover { trigger, open } = &tree.find(label).unwrap().widget else {
+            let Widget::Popover { trigger, open, .. } = &tree.find(label).unwrap().widget else {
                 panic!("{label} must be a popover")
             };
             assert!(open);

@@ -115,7 +115,7 @@ pub(crate) enum TabKind {
     Failed,
 }
 
-/// Whether a tab paints its close glyph. The button itself is always mounted so the DOM hit box
+/// Whether a tab paints its close button. The button is always mounted so its hit box
 /// matches [`Hits::closes`] (and a background tab on an unfocused window closes on the first click)
 /// and so hovering never shifts the title layout.
 fn close_shown(active: bool, hovered: bool) -> bool {
@@ -142,6 +142,8 @@ pub(crate) struct TabView {
     /// Thumbnail of the board's lead image, painted instead of the board icon (compared by
     /// board + blob hash, never by pixels).
     pub favicon: Option<Favicon>,
+    /// People waiting to be let in to this tab's board.
+    pub requests: usize,
     /// The board title is being renamed inline: the tab paints this editor instead of the title.
     pub rename: Option<Entity<gpui_kit::component::input::InputState>>,
 }
@@ -932,19 +934,17 @@ fn tab_element(
         .rounded_t(px(TAB_R))
         .pb(px(CONTENT_PAD_B))
         .bg(col(fill))
-        .when(hovered && !active, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .left(px(HOVER_INSET))
-                    .right(px(HOVER_INSET))
-                    // Centred on the content line (`CONTENT_CY`), clear of the tab's bottom.
-                    .top(px(CONTENT_CY - TAB_TOP - 12.0))
-                    .bottom(px(TAB_TOP + TAB_H - CONTENT_CY - 12.0))
-                    .rounded(px(theme::R_SM))
-                    .bg(col(theme::ISLAND_RAISED)),
-            )
-        })
+        .child(
+            div()
+                .absolute()
+                .left(px(HOVER_INSET))
+                .right(px(HOVER_INSET))
+                // Centred on the content line (`CONTENT_CY`), clear of the tab's bottom.
+                .top(px(CONTENT_CY - TAB_TOP - 12.0))
+                .bottom(px(TAB_TOP + TAB_H - CONTENT_CY - 12.0))
+                .rounded(px(theme::R_SM))
+                .when(hovered && !active, |d| d.bg(col(theme::ISLAND_RAISED))),
+        )
         .flex()
         .items_center()
         .gap(px(theme::SPACE_8))
@@ -1048,13 +1048,28 @@ fn tab_element(
                         )),
                 )),
         )
+        .when(tab.requests > 0, |d| d.child(
+            div()
+                .flex_shrink_0()
+                .min_w(px(theme::ICO))
+                .h(px(theme::ICO))
+                .px(px(theme::SPACE_4))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(col(theme::DANGER_BG))
+                .text_color(col(theme::DANGER))
+                .text_size(px(theme::TYPE_BADGE.size))
+                .child(tab.requests.to_string()),
+        ))
         .child(close_button(id, tab_id, close_shown(active, hovered), cx))
         .into_any_element()
 }
 
 /// Independent close hit box; pressing it never activates the tab.
 ///
-/// `shown` only hides the glyph of an inactive, unhovered tab; the 20×20 hit box stays mounted so
+/// An inactive, unhovered tab keeps the same close-button slot and hit box so
 /// clicking where `Hits::closes` says there is a close button always closes the tab.
 fn close_button(id: WindowId, tab: TabId, shown: bool, cx: &mut Context<WindowHost>) -> AnyElement {
     div()
@@ -1065,6 +1080,7 @@ fn close_button(id: WindowId, tab: TabId, shown: bool, cx: &mut Context<WindowHo
         .items_center()
         .justify_center()
         .flex_shrink_0()
+        .when(!shown, |d| d.opacity(0.0))
         .cursor_pointer()
         .hover(|d| d.bg(col(theme::ISLAND_RAISED)))
         .active(|d| d.opacity(theme::OPACITY_PRESSED))
@@ -1079,8 +1095,7 @@ fn close_button(id: WindowId, tab: TabId, shown: bool, cx: &mut Context<WindowHo
             svg()
                 .path("close.svg")
                 .size(px(theme::ICO_XS))
-                .text_color(col(theme::INK))
-                .when(!shown, |d| d.opacity(0.0)),
+                .text_color(col(theme::INK)),
         )
         .into_any_element()
 }
@@ -1297,12 +1312,15 @@ fn menu_elements(
 mod tests {
     #[test]
     fn context_submenu_sits_beside_trigger_row_and_flips_left() {
-        use super::super::submenu_origin;
-        let (l, t) = submenu_origin(100., 240., 236., 1200., 40.);
-        assert_eq!((l, t), (100. + 236. + theme::SPACE_6, 240.));
-        let (l, _) = submenu_origin(900., 240., 236., 1200., 40.);
-        assert_eq!(l, 900. - 236. - theme::SPACE_6);
-        assert_eq!(submenu_origin(100., 10., 236., 1200., 40.).1, 40.);
+        use super::super::place_submenu;
+        let win = [1200., 800.];
+        let p = place_submenu(100., 236., 240., 0., 236., 180., win, 40., theme::SPACE_8, theme::SPACE_6);
+        assert_eq!((p.left, p.top), (100. + 236. + theme::SPACE_6, 240.));
+        assert!(!p.flipped);
+        let flipped = place_submenu(900., 236., 240., 0., 236., 180., win, 40., theme::SPACE_8, theme::SPACE_6);
+        assert_eq!(flipped.left, 900. - 236. - theme::SPACE_6);
+        assert!(flipped.flipped);
+        assert_eq!(place_submenu(100., 236., 10., 0., 236., 180., win, 40., theme::SPACE_8, theme::SPACE_6).top, 40.);
     }
 
     use super::*;
@@ -1361,6 +1379,7 @@ mod tests {
                 active: Some(id) == active,
                 can_accept_transfer: true,
                 favicon: None,
+                requests: 0,
                 rename: None,
             })
             .collect()
@@ -1611,6 +1630,7 @@ mod tests {
             active: false,
             can_accept_transfer: true,
             favicon: None,
+            requests: 0,
             rename: None,
         };
         let rows = menu_model(&target, Some(source), false, &[]);
@@ -1651,6 +1671,7 @@ mod tests {
             active: true,
             can_accept_transfer: false,
             favicon: None,
+            requests: 0,
             rename: None,
         };
         let destinations = [(first, "Alpha".into()), (second, "Beta".into())];

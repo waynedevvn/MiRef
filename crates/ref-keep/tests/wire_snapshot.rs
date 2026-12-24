@@ -4,10 +4,10 @@
 use ref_keep::entry::{Entry, KIND_COMMENT_SNAPSHOT, KIND_COMMENT_UPDATE, KIND_SNAPSHOT, KIND_UPDATE};
 use ref_keep::record::SignedKeep;
 use ref_keep::wire::{
-    ACCOUNT_NEEDED, BlobGet, BlobGetResp, BlobPut, BlobPutResp, BlobReq, FromKeeper, Limits, LinkProof,
-    REASON_LINK_EXPIRED, REASON_OK, REASON_STALE_EPOCH, State, ToKeeper,
+    ACCOUNT_NEEDED, BlobGet, BlobGetResp, BlobPut, BlobPutResp, BlobReq, CardRow, FromKeeper, Limits, LinkProof,
+    REASON_LINK_EXPIRED, REASON_OK, REASON_STALE_EPOCH, REASON_STALE_REV, State, ToKeeper,
 };
-use ref_keep::{ALPN_KEEP, PROTOCOL_VERSION, cap_keep, cap_keep_comments, encode_hex};
+use ref_keep::{ALPN_KEEP, PROTOCOL_VERSION, cap_device_add, cap_keep, cap_keep_comments, encode_hex};
 
 fn unhex(s: &str) -> Vec<u8> {
     assert!(s.len().is_multiple_of(2));
@@ -235,4 +235,72 @@ fn unknown_future_variants_fail_to_decode_while_known_frames_still_decode() {
     assert!(postcard::from_bytes::<FromKeeper>(&unhex("0a00")).is_err());
     assert!(matches!(postcard::from_bytes::<ToKeeper>(&unhex(TO_CLOSE)).unwrap(), ToKeeper::Close { .. }));
     assert!(matches!(postcard::from_bytes::<FromKeeper>(&unhex(FROM_NACK)).unwrap(), FromKeeper::Nack { .. }));
+}
+
+// Account devices and cards, appended after `PutV2` and `FromKeeper::Account`.
+#[test]
+fn card_messages_match_wire_snapshot() {
+    const KEEP: &str = "0123456789abcdef1032547698badcfe";
+    let keep = sample_keep();
+    let card = vec![0x01, 0x02, 0x03];
+    for (msg, expected) in [
+        (ToKeeper::CardPut { keep, base: 300, rev: 301, card: card.clone() }, format!("0a{KEEP}ac02ad0203010203")),
+        (ToKeeper::CardGet { keep }, format!("0b{KEEP}")),
+        (ToKeeper::Mine, "0c".to_owned()),
+    ] {
+        assert_eq!(encode_hex(&postcard::to_stdvec(&msg).unwrap()), expected, "{msg:?}");
+        assert_eq!(postcard::from_bytes::<ToKeeper>(&unhex(&expected)).unwrap(), msg);
+    }
+    let cards = vec![CardRow { keep, rev: 5, card: card.clone() }];
+    for (msg, expected) in [
+        (FromKeeper::Mine { cards, more: true, active: 19, off: 2, limit: 20 }, format!("0a01{KEEP}050301020301130214")),
+        (FromKeeper::CardAck { keep, why: REASON_STALE_EPOCH, rev: 300 }, format!("0b{KEEP}08ac02")),
+        (FromKeeper::Card { keep, rev: 5, card }, format!("0c{KEEP}0503010203")),
+    ] {
+        assert_eq!(encode_hex(&postcard::to_stdvec(&msg).unwrap()), expected, "{msg:?}");
+        assert_eq!(postcard::from_bytes::<FromKeeper>(&unhex(&expected)).unwrap(), msg);
+    }
+    // The next free indices are still unknown (the key register and relay follow, see below).
+    assert!(postcard::from_bytes::<ToKeeper>(&unhex("1100")).is_err());
+    assert!(postcard::from_bytes::<FromKeeper>(&unhex("1200")).is_err());
+}
+
+// Account key register and add-device relay, appended after the card messages.
+#[test]
+fn device_messages_match_wire_snapshot() {
+    const KEEP: &str = "0123456789abcdef1032547698badcfe";
+    const KID: &str = "0102030405060708";
+    let id = sample_keep();
+    let kid = [1, 2, 3, 4, 5, 6, 7, 8];
+    for (msg, expected) in [
+        (ToKeeper::KeyReg { base: 0, r#gen: 300, kid }, format!("0d00ac02{KID}")),
+        (ToKeeper::DeviceAsk { id, req: vec![0xaa, 0xbb] }, format!("0e{KEEP}02aabb")),
+        (ToKeeper::DeviceAnswer { id, ans: vec![0xcc] }, format!("0f{KEEP}01cc")),
+        (ToKeeper::AccountResume { sub: "12".into() }, "10023132".to_owned()),
+    ] {
+        assert_eq!(encode_hex(&postcard::to_stdvec(&msg).unwrap()), expected, "{msg:?}");
+        assert_eq!(postcard::from_bytes::<ToKeeper>(&unhex(&expected)).unwrap(), msg);
+    }
+    for (msg, expected) in [
+        (FromKeeper::KeyReg { why: REASON_STALE_REV, r#gen: 300, kid }, format!("0d07ac02{KID}")),
+        (FromKeeper::DeviceAck { id, why: REASON_STALE_REV, left_ms: 600_000 }, format!("0e{KEEP}07c0cf24")),
+        (
+            FromKeeper::DeviceAsk { id, node: [0x11; 32], req: vec![0xaa], left_ms: 300 },
+            format!("0f{KEEP}{}01aaac02", "11".repeat(32)),
+        ),
+        (
+            FromKeeper::DeviceAnswer { id, from: [0x22; 32], ans: vec![0xcc] },
+            format!("10{KEEP}{}01cc", "22".repeat(32)),
+        ),
+        (FromKeeper::DeviceGone { id }, format!("11{KEEP}")),
+    ] {
+        assert_eq!(encode_hex(&postcard::to_stdvec(&msg).unwrap()), expected, "{msg:?}");
+        assert_eq!(postcard::from_bytes::<FromKeeper>(&unhex(&expected)).unwrap(), msg);
+    }
+}
+
+#[test]
+fn device_add_cap_is_the_named_hash() {
+    assert_eq!(&cap_device_add()[..], &blake3::hash(b"miref-cap:device-add-1").as_bytes()[..16]);
+    assert_ne!(cap_device_add(), cap_keep_comments());
 }

@@ -12,11 +12,14 @@ use crate::Core;
 /// World units added around the members on every side, one PAD per nesting level: a group's background is the
 /// union of its direct members and each child group's padded rect, plus this PAD.
 ///
-/// Measured on PureRef 2.1 against a nested group whose member images have known world sizes: both nesting levels
+/// Kept small so the frame hugs its members like PureRef's (a few px at 100% zoom, even on all sides; the old
+/// 160 left a huge empty margin around small images, Beta 55 report).
+///
+/// Earlier measurement on PureRef 2.1 against a nested group whose member images have known world sizes: both nesting levels
 /// leave 12-13 px at a zoom of about 0.077 px per world unit, i.e. ~162 world units. The padding is a constant
 /// world length per nesting level, independent of member size, group size and image resolution; earlier samples at
 /// three other zooms agree within 1 px.
-pub const PAD: f64 = 160.0;
+pub const PAD: f64 = 12.0;
 /// Corner radius in world units for a filled group's background. The same corrected zoom puts PureRef's group
 /// rounding (about 4 / 10 / 18 device px at 0.52x / 1x / 1.9x) at roughly 10 world units, and the shot's group
 /// frames read as sharp corners at 0.0771 px per world unit (10 units is 0.8 px there; the old 42 was 3.2 px).
@@ -645,6 +648,30 @@ mod tests {
     }
 
     #[test]
+    fn grouping_part_of_a_group_nests_a_new_group_inside_it() {
+        let items = vec![
+            rect("a", Some("g"), 100., 100., 1.),
+            rect("b", Some("g"), 300., 100., 2.),
+            rect("c", Some("g"), 500., 100., 3.),
+        ];
+        let mut core = core_with(items, &[("g", group(None, Some("#ff0000")))]);
+        core.selection = vec!["a".into(), "b".into()];
+        crate::ops::group(&mut core, false);
+        let board = core.board().unwrap();
+        let inner = board.get("a").unwrap().group.clone().expect("a is grouped");
+        assert_ne!(inner, "g", "a moves into a new group");
+        assert_eq!(board.get("b").unwrap().group.as_deref(), Some(inner.as_str()));
+        assert_eq!(board.get("c").unwrap().group.as_deref(), Some("g"), "c stays in the outer group");
+        assert_eq!(board.groups().get(&inner).unwrap().parent.as_deref(), Some("g"), "nested inside g");
+
+        // The whole outer group selected: nothing new to nest, it is already one group.
+        core.selection = vec!["a".into(), "b".into(), "c".into()];
+        let groups_before = core.board().unwrap().groups().len();
+        crate::ops::group(&mut core, false);
+        assert_eq!(core.board().unwrap().groups().len(), groups_before);
+    }
+
+    #[test]
     fn dropping_an_item_into_a_group_adds_it() {
         let items = vec![
             rect("a", Some("g"), 100., 100., 1.),
@@ -768,7 +795,7 @@ mod tests {
         assert_eq!(sorted(core.selection().to_vec()), ["b1", "b2"]);
         // The child's whole background is the drill target, including the padding band outside its members.
         core.selection = vec!["a".into(), "b1".into(), "b2".into()];
-        click(&mut core, [250., 140.], 1);
+        click(&mut core, [294., 140.], 1);
         assert_eq!(sorted(core.selection().to_vec()), ["b1", "b2"]);
         let (group, _) = core.selected_group_members().expect("nested group resolves");
         assert_eq!(group, "B");
@@ -794,14 +821,14 @@ mod tests {
 
         // The outer group's own exposed fill still selects the outermost group, as before: inside A's
         // frame, left of the child's padded frame and above its direct member.
-        click(&mut core, [120., 40.], 1);
+        click(&mut core, [120., 82.], 1);
         assert_eq!(sorted(core.selection().to_vec()), ["a", "b1", "b2"]);
         assert_eq!(core.fill_picker_group().as_deref(), Some("A"));
     }
 
     #[test]
     fn radius_is_world_constant_clamped_and_drives_the_hit_test() {
-        assert_eq!(PAD, 160.);
+        assert_eq!(PAD, 12.);
         let at = |rect: [f64; 4], radius: f64| FillRect { group: "g".into(), rect, color: 0, z: 0., depth: 0, radius };
         let big = at([0., 0., 1000., 1000.], GROUP_RADIUS);
         // A point inside the square corner but outside the rounded arc (radius 10): 2 * 8^2 > 10^2.
@@ -1395,7 +1422,7 @@ mod tests {
         core.set_capabilities(crate::Capabilities::all().with_canvas_first());
         core.selection = vec!["a".into(), "b".into()];
         let fill = core.group_fill_rect("g").unwrap();
-        assert!((fill[0] + fill[2] - 561.).abs() < 1e-9, "ink plus one PAD on the right: {fill:?}");
+        assert!((fill[0] + fill[2] - (401. + PAD)).abs() < 1e-9, "ink plus one PAD on the right: {fill:?}");
         let from = [fill[0] + fill[2], fill[1] + fill[3] / 2.];
         let to = [from[0] - 100., from[1]];
         let (down, mv) = (pointer(&core, from, 1), pointer(&core, to, 1));
@@ -1423,7 +1450,7 @@ mod tests {
         core.set_capabilities(crate::Capabilities::all().with_canvas_first());
         core.selection = vec!["a".into(), "b1".into(), "c1".into()];
         let fill = core.group_fill_rect("A").unwrap();
-        assert!((fill[0] + 180.).abs() < 1e-9 && (fill[0] + fill[2] - 880.).abs() < 1e-9, "three PADs around a level-2 member: {fill:?}");
+        assert!((fill[0] - (100. - PAD)).abs() < 1e-9 && (fill[0] + fill[2] - (400. + 3. * PAD)).abs() < 1e-9, "three PADs around a level-2 member: {fill:?}");
         let from = [fill[0] + fill[2], fill[1] + fill[3] / 2.];
         let to = [from[0] - 50., from[1]];
         let (down, mv) = (pointer(&core, from, 1), pointer(&core, to, 1));
@@ -1454,7 +1481,7 @@ mod tests {
 
         let cam = core.shown_camera();
         let box_ = core.multi_selection_box().expect("drawn group box");
-        assert!(f64::from(box_[2]) > 900., "the drawn box is the padded background: {box_:?}");
+        assert!(f64::from(box_[2]) > 650., "the drawn box is the padded background: {box_:?}");
         let right = f64::from(box_[0] + box_[2]);
         let mid = f64::from(box_[1] + box_[3] / 2.);
         let from = cam.to_world([right, mid]);
@@ -1510,8 +1537,8 @@ mod tests {
         let items = vec![
             rect("l1", Some("Low"), 100., 100., 1.),
             rect("l2", Some("Low"), 300., 100., 4.),
-            rect("h1", Some("High"), 300., 300., 2.),
-            rect("h2", Some("High"), 700., 300., 3.),
+            rect("h1", Some("High"), 300., 150., 2.),
+            rect("h2", Some("High"), 700., 150., 3.),
         ];
         let groups = [("Low", group(None, None)), ("High", group(None, Some("#336699")))];
         let build = || {
@@ -1519,16 +1546,16 @@ mod tests {
             core.set_capabilities(crate::Capabilities::all().with_canvas_first());
             core
         };
-        // [250, 150] is Low's empty frame, over High's exposed fill and clear of every member.
+        // [294, 145] is Low's empty frame, over High's exposed fill and clear of every member.
         let mut core = build();
         core.selection.clear();
-        click(&mut core, [250., 150.], 1);
+        click(&mut core, [294., 145.], 1);
         assert_eq!(sorted(core.selection().to_vec()), ["h1", "h2"], "the topmost fill takes the left click");
 
         // Right-click keeps the same rule instead of holding on to the covering frame.
         let mut core = build();
         core.selection = vec!["l1".into(), "l2".into()];
-        let [sx, sy] = core.camera().to_screen([250., 150.]);
+        let [sx, sy] = core.camera().to_screen([294., 145.]);
         send(&mut core, Event::Ui(ui::Panel::ContextMenu, format!("ctx:open:{sx:.0},{sy:.0}"), ui::Value::Click));
         assert_eq!(sorted(core.selection().to_vec()), ["h1", "h2"], "the fill's own menu opens");
         assert!(core.popover.as_deref().is_some_and(|p| p.starts_with("ctx:item:")), "{:?}", core.popover);
@@ -1537,11 +1564,11 @@ mod tests {
         let mut core = build();
         core.selection = vec!["l1".into(), "l2".into()];
         core.set_coarse_pointer(true);
-        let p = pointer(&core, [250., 150.], 1);
+        let p = pointer(&core, [294., 145.], 1);
         send(&mut core, Event::PointerDown(p.clone()));
         send(&mut core, Event::PointerHold(p));
         assert_eq!(sorted(core.selection().to_vec()), ["h1", "h2"], "a hold selects the fill's group");
-        let mv = pointer(&core, [350., 150.], 1);
+        let mv = pointer(&core, [394., 145.], 1);
         send(&mut core, Event::PointerMove(mv.clone()));
         send(&mut core, Event::PointerUp(mv));
         let board = core.board().unwrap();
@@ -1587,7 +1614,7 @@ mod tests {
         core.set_capabilities(crate::Capabilities::all().with_canvas_first());
         core.selection = vec!["a".into(), "b1".into(), "b2".into()];
         let fill = core.group_fill_rect("A").unwrap();
-        assert!((fill[0] + fill[2] - 760.).abs() < 1e-9, "the direct member decides the right edge: {fill:?}");
+        assert!((fill[0] + fill[2] - (600. + PAD)).abs() < 1e-9, "the direct member decides the right edge: {fill:?}");
         let from = [fill[0] + fill[2], fill[1] + fill[3] / 2.];
         let to = [from[0] - 250., from[1]];
         let (down, mv) = (pointer(&core, from, 1), pointer(&core, to, 1));
@@ -1606,18 +1633,18 @@ mod tests {
         let items = vec![
             rect("l1", Some("Low"), 100., 100., 1.),
             rect("l2", Some("Low"), 1400., 100., 2.),
-            rect("h1", Some("High"), 300., 300., 10.),
-            rect("h2", Some("High"), 700., 300., 11.),
+            rect("h1", Some("High"), 300., 150., 10.),
+            rect("h2", Some("High"), 700., 150., 11.),
         ];
         let groups = [("Low", group(None, None)), ("High", group(None, Some("#336699")))];
         let mut core = core_with(items, &groups);
         core.set_capabilities(crate::Capabilities::all().with_canvas_first());
         core.selection = vec!["l1".into(), "l2".into()];
         // Inside Low's frame, over High's exposed fill and clear of High's members.
-        click(&mut core, [550., 250.], 1);
+        click(&mut core, [550., 145.], 1);
         assert_eq!(sorted(core.selection().to_vec()), ["h1", "h2"], "the visible fill wins over Low's frame");
         // Dragging there moves High, not the group that was selected before.
-        drag(&mut core, [550., 250.], [650., 250.]);
+        drag(&mut core, [550., 145.], [650., 145.]);
         let board = core.board().unwrap();
         assert!(board.get("h1").unwrap().x > 300., "the press drags the filled group above");
         assert_eq!(board.get("l1").unwrap().x, 100.);
@@ -1627,13 +1654,13 @@ mod tests {
         let items = vec![
             rect("l1", Some("Low"), 100., 100., 1.),
             rect("l2", Some("Low"), 1400., 100., 2.),
-            rect("h1", Some("High"), 300., 300., 10.),
+            rect("h1", Some("High"), 300., 150., 10.),
         ];
         let groups = [("Low", group(None, None)), ("High", group(None, Some("#336699")))];
         let mut core = core_with(items, &groups);
         core.set_capabilities(crate::Capabilities::all().with_canvas_first());
         core.selection.clear();
-        click(&mut core, [350., 250.], 1);
+        click(&mut core, [350., 145.], 1);
         assert_eq!(core.selection(), ["h1"], "the opaque single-member fill is on top");
     }
 
@@ -1746,5 +1773,32 @@ mod tests {
         send(&mut core, Event::PointerDown(p.clone()));
         send(&mut core, Event::PointerHold(p));
         assert_eq!(sorted(core.selection().to_vec()), ["b1", "b2"]);
+    }
+
+    #[test]
+    fn the_frame_hugs_its_members_by_one_small_pad_after_every_change() {
+        let hug = |core: &Core, [x0, y0, x1, y1]: [f64; 4]| {
+            let r = core.group_fill_rect("g").unwrap();
+            let want = [x0 - PAD, y0 - PAD, x1 - x0 + 2. * PAD, y1 - y0 + 2. * PAD];
+            assert!(r.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{r:?} vs {want:?}");
+        };
+        assert!(PAD <= 16., "a few px at 100 % zoom, not a world-sized margin");
+        // Loading a board always derives the frame from the members (nothing stale is stored).
+        let items = vec![rect("a", Some("g"), 0., 0., 1.), rect("b", Some("g"), 300., 0., 2.), rect("c", Some("g"), 600., 0., 3.)];
+        let mut core = core_with(items, &[("g", group(None, Some("#336699")))]);
+        hug(&core, [0., 0., 700., 80.]);
+        // Move one member.
+        core.commit_board(Command::Put { items: vec![{
+            let mut c = core.board().unwrap().get("c").unwrap().clone();
+            c.x = 900.;
+            c
+        }] });
+        hug(&core, [0., 0., 1000., 80.]);
+        // Remove it: the frame shrinks back.
+        core.commit_board(Command::Delete { ids: vec!["c".into()] });
+        hug(&core, [0., 0., 400., 80.]);
+        // Undo restores it.
+        core.commit_board(Command::Undo);
+        hug(&core, [0., 0., 1000., 80.]);
     }
 }

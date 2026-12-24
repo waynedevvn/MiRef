@@ -89,7 +89,7 @@ fn premultiply(img: &mut RgbaImage) {
 /// Lossless PNG bytes of `img`.
 pub(crate) fn png(img: &RgbaImage) -> Option<Vec<u8>> {
     let mut out = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut out)).ok()?;
     Some(out.into_inner())
 }
 

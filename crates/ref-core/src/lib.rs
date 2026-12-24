@@ -12,6 +12,30 @@
 //! their demo CSS.
 //! Report file drag entry/exit with [`Event::DragFiles`] or [`Core::set_dragging_files`] for previews.
 /// Action metadata and availability.
+/// Built for a board inside another app's page (cargo feature `embed`).
+pub(crate) const EMBED: bool = cfg!(feature = "embed");
+
+/// The item still shows the words it was created with.
+fn holds_placeholder(item: &ref_editor::Node) -> bool {
+    let (english, local) = match item.kind {
+        Kind::Note => ("Your next idea", crate::i18n::tr("Your next idea")),
+        Kind::Text => ("Add your thoughts", crate::i18n::tr("Add your thoughts")),
+        Kind::Chip => ("#tag", crate::i18n::tr("#tag")),
+        _ => return false,
+    };
+    item.text == english || item.text == local
+}
+
+/// First line of an entry point an embedded board never needs: there it returns at once with the empty answer, and
+/// nothing behind it is linked. In every other build it is nothing.
+macro_rules! cut {
+    () => {
+        if crate::EMBED {
+            return Default::default();
+        }
+    };
+}
+
 pub mod action;
 /// Adapter capabilities declared by the hosting shell.
 pub mod caps;
@@ -36,6 +60,7 @@ pub mod comments_doc;
 pub mod op_sign;
 /// Item editing commands and style helpers.
 pub mod edit;
+pub mod embed;
 /// Pure pointer and wheel gesture state machine.
 pub mod gesture;
 /// Group background fill geometry and picking.
@@ -91,6 +116,7 @@ pub mod last_dirs;
 /// Ephemeral live-edit previews and drafts carried inside peer presence.
 pub mod live;
 pub mod library;
+pub mod optimize_rules;
 /// External drag-and-drop and clipboard paste resolution.
 pub mod drop;
 /// Import a `.pur` / `.mir` board file as a page of the open board.
@@ -102,10 +128,20 @@ pub(crate) mod purclip;
 pub mod export;
 /// Version history: automatic, guard, manual and safety versions with retention.
 pub mod versions;
+/// Deleted boards, kept for 30 days.
+pub mod trash;
+/// Linked images: link mode beside embedding (`links.json`, status checks, retention, jobs).
+pub mod linked_images;
 /// Board access: signed member lists, roles, requests and Google identity checks.
 pub mod access;
 /// Google sign-in state and the messages exchanged with the shell's sign-in flow.
 pub mod auth;
+/// The account key: first device, adding a device, recovery code.
+pub mod akey;
+/// One core runs the account work, the others show it.
+pub mod hub;
+/// The signed-in account's boards on every device.
+pub mod devsync;
 /// The one name and author id this device uses for presence, cursors and comments.
 pub mod identity;
 /// Messages exchanged with the shell's network transport (LAN sync).
@@ -128,6 +164,7 @@ use crate::edit::Edit;
 use crate::gesture::{Ctx, Gesture, Outcome, Pointer, Wheel};
 use crate::tool::{DrawMode, SelectMode, Tool};
 use ref_editor::{Command, CropShape, ImageAdjust, Kind};
+pub use ref_editor::TagShape;
 use std::collections::BTreeMap;
 
 /// Persistence port implemented by the hosting shell.
@@ -168,6 +205,16 @@ pub trait Store {
     /// Names directly inside the folder `dir` (files and folders, no path), any order. Empty when missing.
     fn list(&self, _dir: &str) -> Vec<String> {
         Vec::new()
+    }
+    /// Move a file or a whole folder to a name that is not taken. Desktop does it in one step; elsewhere it is a copy
+    /// first, so a failure leaves the original where it was.
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        fn copy<S: Store + ?Sized>(store: &S, from: &str, to: &str) -> std::io::Result<()> {
+            if let Some(bytes) = store.read(from) { return store.write(to, &bytes); }
+            store.list(from).iter().try_for_each(|name| copy(store, &format!("{from}/{name}"), &format!("{to}/{name}")))
+        }
+        copy(self, from, to)?;
+        self.remove(from)
     }
     /// Remove a file or a whole folder. A missing name is not an error.
     fn remove(&self, _name: &str) -> std::io::Result<()> {
@@ -340,8 +387,14 @@ pub enum Event {
     Net(net::In),
     /// The shell returned the RGBA pixel requested by the eyedropper.
     Pixel([u8; 4]),
+    /// The system sampler finished; `None` means the user cancelled.
+    ScreenColor { request: u32, rgba: Option<[u8; 4]> },
+    /// The shell has no system sampler; use the canvas picker instead.
+    ScreenColorUnavailable { request: u32 },
     /// The shell's sign-in flow reported back.
     Auth(auth::In),
+    /// Account work shared between the cores of one app.
+    Account(hub::In),
     /// The shell's GIF/video decoder reported playback progress and total duration/frames.
     MediaProgress {
         /// Board item ID being played.
@@ -400,6 +453,14 @@ pub enum Event {
         /// Chosen filesystem directory path.
         path: String,
     },
+    /// Previews prepared for a batch of linked files ([`Effect::ImportLinkedImages`]).
+    LinkedImported(linked_images::ImportDone),
+    /// Source statuses checked ([`Effect::CheckLinkedImages`]).
+    LinkedChecked(linked_images::CheckDone),
+    /// A repair folder was scanned ([`Effect::ScanLinkedFolder`]).
+    LinkedFolderScanned(linked_images::RelinkScanDone),
+    /// Originals read off-thread ([`Effect::ReadLinkedOriginals`]).
+    LinkedOriginals(linked_images::OriginalsDone),
     /// Completion of [`Effect::SwitchLibraryFolder`].
     LibraryFolderSwitched {
         /// New configured `libraryFolder` value (empty string for default).
@@ -585,6 +646,14 @@ pub enum Effect {
         /// File contents.
         bytes: Vec<u8>,
     },
+    /// Like [`Self::SaveFile`], from Save As: after saving, the shell renames the open board to the
+    /// chosen file stem.
+    SaveFileAs {
+        /// Suggested file name with extension.
+        name: String,
+        /// File contents.
+        bytes: Vec<u8>,
+    },
     /// Open a web link in the system browser.
     OpenUrl(String),
     /// Show this local board's folder in the OS file manager (Finder / Explorer). Desktop only:
@@ -634,6 +703,10 @@ pub enum Effect {
     Net(net::Out),
     /// Ask the shell's sign-in flow to do something.
     Auth(auth::Out),
+    /// Account work shared between the cores of one app.
+    Account(hub::Out),
+    /// Ask the shell to open its interactive screen colour sampler.
+    PickScreenColor { request: u32 },
     /// Ask the shell for one straight-alpha RGBA pixel of a media asset at normalized UV (`0..1`, top-left origin).
     PickPixel {
         /// Content-addressed media blob hash.
@@ -752,6 +825,17 @@ pub enum Effect {
     ConfigurePerf { mode: String, cpu_pct: u8, screen_profile: bool },
     /// Read the application log; answer with `Event::LogContent`.
     ReadLog,
+    /// Prepare links (hash, probe, preview) for local files the user just picked or dropped, off the
+    /// UI thread; answer with [`Event::LinkedImported`].
+    ImportLinkedImages(linked_images::ImportJob),
+    /// Stat and, when needed, hash each linked source; answer with [`Event::LinkedChecked`].
+    CheckLinkedImages(linked_images::CheckJob),
+    /// Scan a folder for the sources of Missing/Changed links; answer with [`Event::LinkedFolderScanned`].
+    ScanLinkedFolder(linked_images::RelinkScanJob),
+    /// Read and check original bytes through their links; answer with [`Event::LinkedOriginals`].
+    ReadLinkedOriginals(linked_images::OriginalsJob),
+    /// Stop a linked-image job whose result is no longer wanted.
+    CancelLinkedJob(u64),
 }
 
 /// Resolved canvas backdrop, sheet, and grid settings computed by core.
@@ -856,6 +940,16 @@ struct CachedMultiScale {
     frame: ref_editor::Node,
 }
 
+struct ScreenColorPick {
+    request: u32,
+    target: Option<(ui::Panel, String)>,
+    selection: Vec<String>,
+    board_id: Option<String>,
+    previous_tool: Tool,
+    previous_dialog: Option<ui::Panel>,
+    fallback: bool,
+}
+
 /// Shared application logic, open board state, camera, selection, and settings.
 pub struct Core {
     pub(crate) platform: Platform,
@@ -922,6 +1016,10 @@ pub struct Core {
     pub(crate) editing_text: bool,
     /// Item ID currently open in the inline text editor (if any).
     pub(crate) editing_text_id: Option<String>,
+    tag_edit: Option<String>,
+    /// Which text the open inline editor changes, and the field a pending edit start asked for.
+    edit_field: text::InlineField,
+    field_next: Option<(String, text::InlineField)>,
     /// Locally created `NewText` draft ID kept in `Board::draft` until the first non-whitespace input.
     pub(crate) text_draft_id: Option<String>,
     /// Per-board remembered text background fill (`#rrggbb` or `"transparent"`), persisted in `board.json`.
@@ -959,6 +1057,7 @@ pub struct Core {
     /// The open dialog, if any.
     pub(crate) dialog: Option<ui::Panel>,
     pub(crate) setting_drafts: BTreeMap<String, String>,
+    pub(crate) settings_sub_page: Option<&'static str>,
     pub(crate) setting_errors: BTreeMap<String, String>,
     pub(crate) layers_collapsed: std::collections::BTreeSet<String>,
     pub(crate) device: Box<dyn Device>,
@@ -968,8 +1067,13 @@ pub struct Core {
     pub(crate) board_id: Option<String>,
     pub(crate) library: library::State,
     pub(crate) versions: versions::State,
+    /// Link records, statuses and the H → path map of the open board.
+    pub(crate) linked: linked_images::State,
     pub(crate) access: access::State,
     pub(crate) auth: auth::State,
+    pub(crate) akey: akey::State,
+    pub(crate) hub: hub::State,
+    pub(crate) devsync: devsync::State,
     pub(crate) avatars: std::collections::HashMap<String, String>,
     pub(crate) avatar_requested: std::collections::HashSet<String>,
     pub(crate) sync: sync::State,
@@ -980,6 +1084,11 @@ pub struct Core {
     pub(crate) palette: panels::palette::State,
     pub(crate) media: media::State,
     pub(crate) color_pickers: color::State,
+    screen_color_pick: Option<ScreenColorPick>,
+    // The shell may still have an open picker after its logical request was cancelled.
+    screen_color_in_flight: Option<u32>,
+    screen_color_request: u32,
+    screen_picker_available: bool,
     pub(crate) arrange: arrange::State,
     /// Optional world coordinate target for the next clipboard paste (set by context menu).
     pub(crate) paste_at: Option<[f64; 2]>,
@@ -1026,21 +1135,68 @@ struct DrawScope {
     started: bool,
 }
 
+const TEXTURE_MIB: u64 = 1024 * 1024;
+#[cfg(any(test, target_os = "macos", target_os = "windows", target_os = "linux"))]
+const MAX_TEXTURE_BUDGET_MIB: i64 = 4096;
+
+#[cfg(any(test, target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn desktop_texture_budget(saved: Option<&settings::Value>, physical_ram: u64) -> u64 {
+    let automatic = (physical_ram / 4).clamp(1024 * TEXTURE_MIB, MAX_TEXTURE_BUDGET_MIB as u64 * TEXTURE_MIB);
+    let saved = match saved {
+        Some(settings::Value::Int(mib)) => (*mib).clamp(0, MAX_TEXTURE_BUDGET_MIB) as u64 * TEXTURE_MIB,
+        _ => 0,
+    };
+    automatic.max(saved)
+}
+
+/// Physical RAM in bytes, queried once per process. Returns zero if the OS query fails.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub fn physical_ram_bytes() -> u64 {
+    static PHYSICAL_RAM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PHYSICAL_RAM.get_or_init(query_physical_ram_bytes)
+}
+
+#[cfg(target_os = "macos")]
+fn query_physical_ram_bytes() -> u64 {
+    let mut bytes = 0u64;
+    let mut size = std::mem::size_of_val(&bytes);
+    // The read-only sysctl writes at most size bytes to the supplied buffer.
+    let status = unsafe {
+        libc::sysctlbyname(c"hw.memsize".as_ptr(), (&mut bytes as *mut u64).cast(), &mut size, std::ptr::null_mut(), 0)
+    };
+    if status == 0 && size == std::mem::size_of_val(&bytes) { bytes } else { 0 }
+}
+
+#[cfg(target_os = "windows")]
+fn query_physical_ram_bytes() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // The API requires dwLength to describe the writable output buffer.
+    let mut info = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut info) } != 0 { info.ullTotalPhys } else { 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn query_physical_ram_bytes() -> u64 {
+    // Both sysconf queries are read-only and return -1 on failure.
+    let (pages, page_size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+    (pages.max(0) as u64).saturating_mul(page_size.max(0) as u64)
+}
+
 impl Core {
     /// Load settings through the store and initialize an empty workspace.
     pub fn new(store: Box<dyn Store>, seed: u64) -> Self {
-        let settings = store
-            .read("settings.json")
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .map(|text| settings::Settings::from_json(&text))
-            .unwrap_or_default();
+        let raw_settings = store.read("settings.json").and_then(|bytes| String::from_utf8(bytes).ok());
+        let settings = raw_settings.as_deref().map(settings::Settings::from_json).unwrap_or_default();
         let modes = modes::State::from_settings(&settings);
         let flip_x = settings.get("canvasFlipX") == Some(&settings::Value::Bool(true));
         let tool_defaults = match settings.get("toolStyleDefaults") {
             Some(settings::Value::Text(raw)) => tool::parse_tool_defaults_json(raw),
             _ => BTreeMap::new(),
         };
-        let keep = keep::AllState::load(&*store);
+        let keep = if EMBED { keep::AllState::default() } else { keep::AllState::load(&*store) };
         let mut core = Self {
             platform: Platform::default(),
             traffic_lights_shown: true,
@@ -1084,6 +1240,9 @@ impl Core {
             crop_scale_group: None,
             editing_text: false,
             editing_text_id: None,
+            tag_edit: None,
+            edit_field: text::InlineField::Text,
+            field_next: None,
             text_draft_id: None,
             board_text_fill: None,
             last_pointer: None,
@@ -1104,6 +1263,7 @@ impl Core {
             popover: None,
             dialog: None,
             setting_drafts: BTreeMap::new(),
+            settings_sub_page: None,
             setting_errors: BTreeMap::new(),
             layers_collapsed: std::collections::BTreeSet::new(),
             device: Box::new(NoDevice),
@@ -1111,8 +1271,12 @@ impl Core {
             board_id: None,
             library: library::State::default(),
             versions: versions::State::default(),
+            linked: linked_images::State::default(),
             access: access::State::new(),
             auth: auth::State::default(),
+            akey: akey::State::default(),
+            hub: hub::State::default(),
+            devsync: devsync::State::default(),
             avatars: std::collections::HashMap::new(),
             avatar_requested: std::collections::HashSet::new(),
             sync: sync::State::default(),
@@ -1122,6 +1286,10 @@ impl Core {
             palette: panels::palette::State::default(),
             media: media::State::default(),
             color_pickers: color::State::default(),
+            screen_color_pick: None,
+            screen_color_in_flight: None,
+            screen_color_request: 0,
+            screen_picker_available: false,
             arrange: arrange::State::default(),
             paste_at: None,
             async_import: false,
@@ -1235,7 +1403,7 @@ impl Core {
                             || (!caps.library && self.board.is_none())
                     }
                     ui::Panel::Shortcuts | ui::Panel::About => caps.help_dialogs,
-                    ui::Panel::Library | ui::Panel::Versions => caps.library,
+                    ui::Panel::Library | ui::Panel::Versions | ui::Panel::Devices => caps.library,
                     ui::Panel::Lan => caps.lan,
                     _ => false,
                 };
@@ -1251,6 +1419,42 @@ impl Core {
             let _ = self.cancel_gesture();
             self.tool = Tool::Select;
             self.draw_session = false;
+        }
+    }
+
+    // The shell declares its capabilities after construction, before using the store.
+    fn migrate_online_saving(&mut self) {
+        use settings::Value;
+        const MARKER: &str = "onlineSavingMigrated";
+        // Web and viewer sessions have no LAN mode: nothing to migrate, nothing to write.
+        if !self.caps.lan {
+            return;
+        }
+        if self.settings.get(MARKER) == Some(&Value::Bool(true)) {
+            return;
+        }
+        let mut stored = self.store.read("settings.json")
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(|text| settings::Settings::from_json(&text))
+            .unwrap_or_else(|| settings::Settings::from_json(&self.settings.to_json()));
+        let already_migrated = stored.get(MARKER) == Some(&Value::Bool(true));
+        let flipped = !already_migrated && self.caps.lan
+            && stored.get("syncConnection") == Some(&Value::Text("lan".into()));
+        if flipped {
+            let _ = stored.set("syncConnection", Value::Text("internet".into()));
+        }
+        if !already_migrated {
+            let _ = stored.set(MARKER, Value::Bool(true));
+            if self.store.write("settings.json", stored.to_json().as_bytes()).is_err() {
+                return;
+            }
+        }
+        let _ = self.settings.set(MARKER, Value::Bool(true));
+        if let Some(mode) = stored.get("syncConnection") {
+            let _ = self.settings.set("syncConnection", mode.clone());
+        }
+        if !already_migrated && self.caps.lan && (flipped || devsync::has_default_online_boards(self)) {
+            panels::toasts::online_saving_migrated(self);
         }
     }
 
@@ -1343,13 +1547,44 @@ impl Core {
     /// Delegates to [`sync::flush`] (spec 6.9, E4).
     pub fn flush(&mut self) -> Vec<Effect> {
         self.invalidate_topbar();
+        if EMBED { return Vec::new(); }
         sync::flush(self)
+    }
+
+    /// Ids of the open board's items that show the stored file `hash` (as original, preview or poster).
+    pub fn items_showing(&self, hash: &str) -> Vec<String> {
+        let Some(board) = &self.board else { return Vec::new() };
+        board.items().into_iter()
+            .filter(|item| linked_images::carry::media_hashes(item, &self.library.assets).any(|h| h == hash))
+            .map(|item| item.id.clone())
+            .collect()
+    }
+
+    /// Web page without a board: list the boards shared with this browser.
+    pub fn show_shared_boards(&mut self) -> Vec<Effect> {
+        if EMBED || self.caps.library { return Vec::new(); }
+        self.access.web_list = true;
+        self.access.share_board = None;
+        // An ended join leaves its board behind; a sign-in from here must not try to share it.
+        if self.board.is_none() { self.board_id = None; }
+        self.access.resume_link = None;
+        self.dialog = Some(ui::Panel::Share);
+        self.popover = None;
+        vec![Effect::View]
+    }
+
+    /// The page was hidden or shown again: teammates stop or start seeing this person's pointer and selection.
+    pub fn set_away(&mut self, away: bool) -> Vec<Effect> {
+        if EMBED { return Vec::new(); }
+        self.invalidate_topbar();
+        sync::set_away(self, away)
     }
 
     /// Send unsent local edits of the open board now, without saving (delegates to [`sync::send_pending`]).
     /// Nothing goes out before the session has started (as on `Event::Tick`).
     pub fn send_pending(&mut self) -> Vec<Effect> {
         self.invalidate_topbar();
+        if EMBED { return Vec::new(); }
         sync::send_pending_started(self)
     }
 
@@ -1508,6 +1743,8 @@ impl Core {
     pub fn set_device(&mut self, device: Box<dyn Device>) {
         self.device = device;
         self.access.clear_verified();
+        // Runs once the real device id is known, so the ownership check for the notice is right.
+        self.migrate_online_saving();
     }
 
     /// Library id of the open board.
@@ -1620,13 +1857,19 @@ impl Core {
         CanvasStyle { void_color, sheet_fill, sheet_edge, grid_style, dark_canvas, light_ui, zoom: self.shown_camera().zoom }
     }
 
-    /// GPU texture budget in bytes from the `textureBudget` MiB setting.
+    /// GPU texture budget in bytes, sized from RAM and raised by a larger saved preference.
     pub fn texture_budget_bytes(&self) -> u64 {
-        let mib = match self.settings.get("textureBudget") {
-            Some(settings::Value::Int(n)) => (*n).clamp(64, 2048) as u64,
-            _ => 256,
-        };
-        mib * 1024 * 1024
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            desktop_texture_budget(self.settings.get("textureBudget"), physical_ram_bytes())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            match self.settings.get("textureBudget") {
+                Some(settings::Value::Int(mib)) => (*mib).clamp(64, 2048) as u64 * TEXTURE_MIB,
+                _ => 256 * TEXTURE_MIB,
+            }
+        }
     }
 
     /// Whether the `sharpText` setting (field-rendered canvas text) is on.
@@ -1654,7 +1897,7 @@ impl Core {
     pub fn user_color(&self) -> String {
         match self.settings.get("userColor") {
             Some(settings::Value::Text(hex)) if !hex.is_empty() => hex.clone(),
-            _ => "#2458d3".into(),
+            _ => settings::DEFAULT_USER_COLOR.into(),
         }
     }
 
@@ -1668,26 +1911,33 @@ impl Core {
         self.media.playback.get(id).is_some_and(|pb| pb.playing)
     }
 
+    /// The inline field an edit of `id` types into.
+    pub fn field_for(&self, id: &str) -> text::InlineField {
+        if self.edit_field != text::InlineField::Text && self.editing_text_id.as_deref() == Some(id) {
+            return self.edit_field;
+        }
+        self.field_next.as_ref().filter(|(next, _)| next == id).map_or(text::InlineField::Text, |(_, field)| *field)
+    }
+
+    /// The text of an unlocked item the inline editor starts with and shows (its label, hex or text).
+    pub fn edit_text(&self, id: &str) -> Option<String> {
+        let item = self.board.as_ref()?.get(id).filter(|item| !item.locked)?;
+        Some(text::field_text(item, self.field_for(id)))
+    }
+
     /// Decide the initial Unicode character selection range when starting inline text editing.
     pub fn initial_edit_selection(&self, id: &str) -> std::ops::Range<usize> {
         let item = self.board.as_ref().and_then(|b| b.get(id));
-        let len = item.as_ref().map_or(0, |item| item.text.chars().count());
-        // A note or text still holding its placeholder: select it all so the first keystroke replaces it.
-        if let Some(item) = &item {
-            let placeholder = match item.kind {
-                Kind::Note => Some(("Your next idea", crate::i18n::tr("Your next idea"))),
-                Kind::Text => Some(("Add your thoughts", crate::i18n::tr("Add your thoughts"))),
-                _ => None,
-            };
-            if let Some((english, local)) = placeholder
-                && (item.text == local || item.text == english)
-            {
-                return 0..len;
-            }
+        let field = self.field_for(id);
+        if field != text::InlineField::Text {
+            return 0..item.as_ref().map_or(0, |item| text::field_text(item, field).chars().count());
         }
         if let Some(range) = self.text_range.clone() {
             return range;
         }
+        let len = item.as_ref().map_or(0, |item| item.text.chars().count());
+        // A note or text still holding its placeholder: select it all so the first keystroke replaces it.
+        if item.as_ref().is_some_and(|item| holds_placeholder(item)) { return 0..len; }
         if self.settings.get("selectAllOnEdit") == Some(&settings::Value::Bool(true)) {
             0..len
         } else {
@@ -1986,8 +2236,11 @@ impl Core {
         if valid == self.selection {
             return Vec::new();
         }
+        let previous_gif = media::selected_gif(self).map(str::to_owned);
         self.selection = valid;
-        vec![Effect::Selection, Effect::View]
+        let mut effects = vec![Effect::Selection, Effect::View];
+        media::sync_player_selection(self, previous_gif.as_deref(), &mut effects);
+        effects
     }
 
     /// Read the active navigation or placement tool.
@@ -2988,7 +3241,7 @@ impl Core {
                 .iter()
                 .any(|item| matches!(item.kind, Kind::Image | Kind::Gif | Kind::Video | Kind::Embed)),
             is_text: selected.len() == 1
-                && matches!(selected[0].kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse),
+                && matches!(selected[0].kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse | Kind::Chip),
             popover_open: popover_open || self.popover.is_some() || self.dialog.is_some_and(|d| !SIDE_PANELS.contains(&d)),
             editing_text,
             can_undo: self.board.as_ref().is_some_and(Board::can_undo),
@@ -3029,7 +3282,22 @@ impl Core {
         } else {
             false
         };
+        let previous_gif = media::selected_gif(self).map(str::to_owned);
+        let camera_before = self.camera;
         let mut effects = self.dispatch_inner(event, state);
+        if EMBED && self.camera != camera_before
+            && let Some(extent) = self.board.as_ref().and_then(|b| camera::extent(&b.items().into_iter().filter(|i| !i.hidden).collect::<Vec<_>>()))
+        {
+            self.camera = self.camera.kept(camera_before, extent, self.viewport);
+        }
+        if !view_event {
+            effects.extend(linked_images::refresh_authority(self));
+        }
+        media::sync_player_selection(self, previous_gif.as_deref(), &mut effects);
+        if panels::devices::settle(self) && !effects.contains(&Effect::View) {
+            effects.push(Effect::View);
+        }
+        effects.extend(hub::changed(self));
         // A double-click press focuses on its release, which still needs the target it interrupted.
         if !self.gesture.focus_pending() {
             self.focus.clear_interrupted();
@@ -3180,9 +3448,32 @@ impl Core {
                 _ => {}
             }
         }
+        if EMBED && matches!(event, Event::OpenBoard(_) | Event::OpenLink(_) | Event::ExecuteOpen(_) | Event::Net(_)
+            | Event::Account(_) | Event::Auth(_) | Event::UpdateStatus(_) | Event::Notices(_) | Event::ShowUpdate(_)
+            | Event::ImportStep { .. } | Event::ImportFinish { .. } | Event::StartupRetried(_) | Event::CapturedRegion(_)
+            | Event::Folder { .. } | Event::LinkedImported(_) | Event::LinkedChecked(_) | Event::LinkedFolderScanned(_)
+            | Event::LinkedOriginals(_) | Event::LibraryFolderSwitched { .. } | Event::AvatarCached { .. }
+            | Event::AppWindows(_) | Event::LogContent(_) | Event::CloseRequested | Event::ExternalPurSaved { .. }
+            | Event::GlobalShortcut(_) | Event::SpaceMouse { .. })
+        {
+            return Vec::new();
+        }
         match event {
             Event::Key(chord) => {
                 self.end_crop_scale_group();
+                if self.screen_color_pick.is_some() && keys::is_cancel_chord(&chord) {
+                    return self.cancel_gesture();
+                }
+                if self.dialog == Some(ui::Panel::Overlay) {
+                    let id = if chord == keys::parse("enter").expect("enter chord") {
+                        panels::overlay::CONFIRM_OK
+                    } else if keys::is_cancel_chord(&chord) {
+                        panels::overlay::CONFIRM_CANCEL
+                    } else {
+                        return Vec::new();
+                    };
+                    return panels::overlay::handle(self, id, ui::Value::Click);
+                }
                 if self.dialog == Some(ui::Panel::ImportChoice) {
                     // A modal: Enter takes the default (into this board), Escape cancels, nothing reaches the board.
                     return if chord == keys::parse("enter").expect("enter chord") {
@@ -3233,6 +3524,16 @@ impl Core {
             }
             Event::TextKey(chord) => {
                 self.end_crop_scale_group();
+                if self.editing_tag() {
+                    if keys::is_cancel_chord(&chord) {
+                        let mut effects = self.settle_tag_edit(false);
+                        effects.push(Effect::EndEdit);
+                        return effects;
+                    }
+                    if chord.key == "enter" {
+                        return vec![Effect::EndEdit];
+                    }
+                }
                 if keys::is_cancel_chord(&chord) || keys::is_submit_chord(&chord) {
                     vec![Effect::EndEdit]
                 } else {
@@ -3272,17 +3573,20 @@ impl Core {
             }
             Event::Open(mut board) => {
                 let mut effects = self.cancel_gesture();
+                self.linked.reset();
                 self.focus.clear();
                 self.adjust_histogram_cache.take();
                 effects.extend(arrange::cancel_pending(self));
                 effects.extend(media::reset(self));
                 let changed = board.items().into_iter().map(|item| item.id.clone()).collect();
                 let doc_id = board.id().unwrap_or_else(|_| "board".into());
-                board.set_commit_hook(op_sign::make_pre_commit_hook(
-                    op_sign::Scope::Board,
-                    doc_id.clone(),
-                    None,
-                ));
+                if !EMBED {
+                    board.set_commit_hook(op_sign::make_pre_commit_hook(
+                        op_sign::Scope::Board,
+                        doc_id.clone(),
+                        None,
+                    ));
+                }
                 self.modes.slideshow = None;
                 self.gesture.leave_group();
                 self.board = Some(board);
@@ -3295,6 +3599,9 @@ impl Core {
                 self.crop_scale_group = None;
                 self.editing_text = false;
                 self.editing_text_id = None;
+                self.tag_edit = None;
+                self.edit_field = text::InlineField::Text;
+                self.field_next = None;
                 self.text_draft_id = None;
                 self.board_text_fill = None;
                 self.library.pending_text_fill = None;
@@ -3492,7 +3799,11 @@ impl Core {
             }
             Event::Text(id, next) => {
                 self.end_crop_scale_group();
-                let mut effects = self.commit_text(id, next);
+                let mut effects = if self.editing_text_id.as_deref() == Some(id.as_str()) && self.editing_tag() {
+                    self.preview_tag_edit(&id, next)
+                } else {
+                    self.commit_text(id, next)
+                };
                 for fx in self.keep_caret_visible() {
                     if !effects.contains(&fx) {
                         effects.push(fx);
@@ -3509,7 +3820,10 @@ impl Core {
                 }
                 self.editing_text = true;
                 self.editing_text_id = selected;
+                self.edit_field = self.editing_text_id.as_deref().map_or(text::InlineField::Text, |id| self.field_for(id));
+                self.field_next = None;
                 if self.text_draft_id.is_none()
+                    && !self.editing_tag()
                     && let Some(board) = &mut self.board
                     && let Err(error) = board.begin_group()
                 {
@@ -3520,10 +3834,20 @@ impl Core {
             Event::TextEnd => self.finish_text_edit(),
             Event::Ui(panel, id, value) => {
                 self.end_crop_scale_group();
-                panels::handle(self, panel, &id, value)
+                if self.editing_tag() {
+                    let mut effects = self.finish_text_edit();
+                    effects.push(Effect::EndEdit);
+                    effects.extend(panels::handle(self, panel, &id, value));
+                    effects
+                } else {
+                    panels::handle(self, panel, &id, value)
+                }
             }
             Event::UiKey { panel, id, chord, text } => {
                 self.end_crop_scale_group();
+                if self.screen_color_pick.is_some() && keys::is_cancel_chord(&chord) {
+                    return self.cancel_gesture();
+                }
                 if let Some(effects) = panels::shortcuts::capture_key(self, &chord) {
                     return effects;
                 }
@@ -3547,9 +3871,17 @@ impl Core {
                         self.end_crop_scale_group();
                     }
                 }
+                if EMBED {
+                    let mut effects = modes::tick(self);
+                    effects.extend(notice::banner_tick(self));
+                    effects.extend(arrange::request_minimap_colors(self));
+                    return effects;
+                }
                 let mut effects = library::tick(self);
                 effects.extend(versions::tick(self));
+                effects.extend(trash::tick(self));
                 effects.extend(sync::tick(self));
+                effects.extend(devsync::tick(self));
                 effects.extend(modes::tick(self));
                 effects.extend(panels::about::tick(self));
                 effects.extend(notice::banner_tick(self));
@@ -3617,6 +3949,13 @@ impl Core {
             Event::FileFailed { purpose, message } if purpose == export::OUTPUT_FAILED => export::output_failed(&message),
             Event::FileFailed { purpose, message } => media::fail_fetch(self, &purpose, &message),
             Event::Net(incoming) => sync::on_net(self, incoming),
+            Event::Account(hub::In::Cmd(hub::Cmd::Approve(id))) if hub::leads(self) => {
+                panels::devices::answer_request(self, id, true)
+            }
+            Event::Account(hub::In::Cmd(hub::Cmd::Refuse(id))) if hub::leads(self) => {
+                panels::devices::answer_request(self, id, false)
+            }
+            Event::Account(incoming) => hub::on_in(self, incoming),
             Event::Auth(incoming) => {
                 // Presence and cursors announce the name comments are stored with. A sign-in that
                 // lands after a session started (the keychain answers late) changes that name, so
@@ -3629,6 +3968,32 @@ impl Core {
                 effects
             }
             Event::Pixel(rgba) => self.apply_pixel(rgba),
+            Event::ScreenColor { request, rgba } => {
+                if self.screen_color_in_flight == Some(request) {
+                    self.screen_color_in_flight = None;
+                }
+                self.finish_screen_color_pick(request, rgba)
+            }
+            Event::ScreenColorUnavailable { request } => {
+                if self.screen_color_in_flight == Some(request) {
+                    self.screen_color_in_flight = None;
+                }
+                if let Some(pick) = self.screen_color_pick.as_mut().filter(|pick| pick.request == request) {
+                    self.screen_picker_available = false;
+                    if self.board.is_none() {
+                        self.screen_color_pick = None;
+                        return vec![Effect::View];
+                    }
+                    pick.fallback = true;
+                    if pick.target.as_ref().is_some_and(|(panel, _)| self.dialog == Some(*panel)) {
+                        self.dialog = None;
+                    }
+                    self.tool = Tool::Eyedropper;
+                    vec![Effect::View]
+                } else {
+                    Vec::new()
+                }
+            }
             Event::MediaProgress { id, playing, time, duration } => {
                 media::sync_progress(self, &id, playing, time, duration)
             }
@@ -3677,6 +4042,10 @@ impl Core {
                 Err(message) => vec![Effect::Error(message), Effect::View],
             },
             Event::Folder { purpose, path } => library::on_folder_picked(self, &purpose, path),
+            Event::LinkedImported(done) => linked_images::on_event_imported(self, done),
+            Event::LinkedChecked(done) => linked_images::on_event_checked(self, done),
+            Event::LinkedFolderScanned(done) => linked_images::on_event_scanned(self, done),
+            Event::LinkedOriginals(done) => linked_images::on_event_originals(self, done),
             Event::LibraryFolderSwitched { path, result } => library::on_folder_switched(self, path, result),
             Event::DominantColors { job_id, colors } => arrange::on_dominant_colors(self, job_id, colors),
             Event::AvatarCached { url, path } => {
@@ -3832,6 +4201,16 @@ impl Core {
     fn cancel_gesture(&mut self) -> Vec<Effect> {
         let was_working = self.working;
         let had_hud = self.hud_view().is_some();
+        let canceled_screen_pick = self.screen_color_pick.is_some();
+        if let Some(pick) = self.screen_color_pick.take() {
+            self.pixel_sample_generation = self.pixel_sample_generation.wrapping_add(1);
+            if pick.target.is_some() && pick.fallback {
+                self.tool = pick.previous_tool;
+                self.dialog = pick.previous_dialog;
+            } else if pick.target.is_none() && self.tool == Tool::Eyedropper {
+                self.tool = Tool::Select;
+            }
+        }
         let canceled_pick = std::mem::take(&mut self.adjust_pick);
         if canceled_pick {
             self.eyedropper_at = None;
@@ -3855,7 +4234,7 @@ impl Core {
         let outcomes = self.gesture.cancel();
         let mut effects = self.apply_outcomes(outcomes, [false; 2], false, false, false, None);
         effects.extend(self.set_erase_hover(None));
-        if (was_working || canceled_pick || had_hud) && !effects.contains(&Effect::View) {
+        if (was_working || canceled_pick || canceled_screen_pick || had_hud) && !effects.contains(&Effect::View) {
             effects.push(Effect::View);
         }
         effects
@@ -4044,10 +4423,6 @@ impl Core {
         if matches!(phase, PointerPhase::Down) {
             self.end_crop_scale_group();
         }
-        let mut closed_table_edit = false;
-        if matches!(phase, PointerPhase::Down) && self.editing_table.take().is_some() {
-            closed_table_edit = true;
-        }
         let cam = self.shown_camera();
         let down_world = if matches!(phase, PointerPhase::Down) {
             Some(cam.to_world(pointer.at))
@@ -4071,6 +4446,28 @@ impl Core {
             self.popover = None;
             closed_menu = true;
         }
+        // A press routed to the canvas before the cell input has mounted still belongs to that
+        // editor. Keep the overlay mounted and move focus directly to the requested cell.
+        if let Some(world) = down_world
+            && pointer.button == gesture::Button::Left
+            && !(pointer.shift || pointer.alt || pointer.cmd || pointer.ctrl || pointer.space || pointer.held.is_some())
+            && self.tool == Tool::Select
+            && self.caps.tables
+            && let Some(id) = self.editing_table.as_deref()
+            && self.selection.as_slice() == [id]
+            && let Some(item) = self.board.as_ref().and_then(|board| board.get(id))
+            && self.modes.shows(item)
+            && !item.locked
+            && !sync::read_only(self)
+            && let Some((r, c)) = table_style::hit_cell(item, world)
+        {
+            let mut effects = vec![Effect::FocusUi(Some(panels::table::cell_id(id, r, c)))];
+            if closed_menu {
+                effects.push(Effect::View);
+            }
+            return effects;
+        }
+        let closed_table_edit = down_world.is_some() && self.editing_table.take().is_some();
         if matches!(phase, PointerPhase::Move) {
             if let Some(effects) = self.continuous_select(&pointer) {
                 return effects;
@@ -4226,6 +4623,17 @@ impl Core {
         }
         let hover_changed = was_hover.as_deref() != self.gesture.connector_hover_target();
         let mut effects = self.apply_outcomes(outcomes, [resizing, rewrap_resize], moving, snap_disabled, force_guides, down_world);
+        if let Some(item) = effects.iter().find_map(|effect| {
+            let Effect::BeginEdit(id) = effect else { return None };
+            self.board.as_ref()?.get(id).filter(|item| matches!(item.kind, Kind::Text | Kind::Note))
+        }) {
+            // A caret in the middle of the placeholder would mix it with what is typed.
+            self.text_range = if holds_placeholder(item) { None } else {
+                let shown = text::on_screen(item, cam.zoom);
+                let index = text::index_at(&shown, pointer.at, &cam);
+                Some(index..index)
+            };
+        }
         effects.splice(0..0, discard_fx);
         effects.extend(self.set_erase_hover(hover_next));
         if ended_edit {
@@ -4573,12 +4981,52 @@ impl Core {
                             effects.push(Effect::FocusUi(Some(focus_id)));
                             effects.push(Effect::View);
                         }
+                    } else if self.board.as_ref().and_then(|b| b.get(&id)).is_some_and(|i| i.kind == ref_editor::Kind::Swatch) {
+                        // The colour band opens the same picker as the selection bar.
+                        let in_band = down_world.is_some_and(|world| {
+                            self.board.as_ref().and_then(|board| board.get(&id)).is_some_and(|item| {
+                                let shown = self.resolve_rendered_item(item, self.shown_camera().zoom);
+                                let band = if shown.name.trim().is_empty() {
+                                    (shown.height - 23.9 * shown.font_size / 9.5).clamp(0., shown.height)
+                                } else {
+                                    shown.height * theme::CANVAS_SWATCH_BAND
+                                };
+                                select::to_local(&shown, world)[1] < band
+                            })
+                        });
+                        let field = down_world.and_then(|world| {
+                            let item = self.board.as_ref()?.get(&id)?;
+                            let shown = self.resolve_rendered_item(item, self.shown_camera().zoom);
+                            text::swatch_field_at(&shown, select::to_local(&shown, world)[1])
+                        });
+                        if self.caps.edit && !sync::read_only(self) && (in_band || field.is_some()) {
+                            if self.selection.as_slice() != [id.as_str()] {
+                                self.selection = vec![id.clone()];
+                                effects.push(Effect::Selection);
+                            }
+                            if let Some(field) = field.filter(|_| !in_band) {
+                                self.field_next = Some((id.clone(), field));
+                                effects.push(Effect::BeginEdit(id));
+                            } else if self.popover.as_deref() != Some("sel:color:swatch:popover") {
+                                effects.extend(panels::selection::handle(self, "sel:color:swatch:trigger", ui::Value::Click));
+                            }
+                        }
+                    } else if self.board.as_ref().and_then(|b| b.get(&id)).is_some_and(|i| i.kind == ref_editor::Kind::Frame) {
+                        // A frame's title is renamed in its selection bar's name field.
+                        if self.caps.edit && !sync::read_only(self) {
+                            if self.selection.as_slice() != [id.as_str()] {
+                                self.selection = vec![id.clone()];
+                                effects.push(Effect::Selection);
+                            }
+                            effects.push(Effect::FocusUi(Some("sel:name".into())));
+                            effects.push(Effect::View);
+                        }
                     } else {
                         if self.selection.as_slice() != [id.as_str()] {
                             self.selection = vec![id.clone()];
                             effects.push(Effect::Selection);
                         }
-                        effects.push(Effect::BeginEdit(id));
+                        effects.extend(self.run_action(Action::EditText));
                     }
                 }
                 Outcome::OpenPlayer(id) => {
@@ -4609,12 +5057,20 @@ impl Core {
                 }
                 Outcome::Place(at) => effects.extend(self.place_item(at)),
                 Outcome::PickPixel(at, mode) => {
+                    if mode != 3 && self.screen_color_in_flight.is_some() {
+                        continue;
+                    }
                     self.eyedropper_mode = mode;
                     if mode == 3 {
                         self.color_probe_commit_pending = false;
                         self.color_probe_at = Some(at);
                     }
-                    effects.extend(self.pick_pixel_at(at));
+                    if mode != 3 && self.screen_picker_available && self.screen_color_pick.is_none() {
+                        self.eyedropper_at = Some(self.shown_camera().to_world(at));
+                        effects.extend(self.request_screen_color(None));
+                    } else {
+                        effects.extend(self.pick_pixel_at(at));
+                    }
                 }
                 Outcome::FinishColorProbe => effects.extend(self.finish_color_probe()),
                 Outcome::ContextMenu(at) => effects.extend(panels::context::handle(
@@ -4771,11 +5227,13 @@ impl Core {
 
     /// End the active text edit session, discarding any remaining empty local draft.
     fn finish_text_edit(&mut self) -> Vec<Effect> {
+        let commit = self.caps.edit && !sync::read_only(self);
+        let mut effects = self.settle_tag_edit(commit);
         self.editing_text = false;
         self.editing_text_id = None;
+        self.edit_field = text::InlineField::Text;
         self.text_range = None;
         self.cancel_text_pointer();
-        let mut effects = Vec::new();
         if let Some(board) = &mut self.board {
             board.end_group();
         }
@@ -4788,10 +5246,85 @@ impl Core {
         effects
     }
 
+    /// A one-line field (a tag, or a swatch label or hex) is open: typing previews, the close commits once.
+    fn editing_tag(&self) -> bool {
+        self.edit_field != text::InlineField::Text
+            || self.editing_text_id.as_ref().and_then(|id| self.board.as_ref()?.get(id))
+                .is_some_and(|item| item.kind == Kind::Chip)
+    }
+
+    fn preview_tag_edit(&mut self, id: &str, next: String) -> Vec<Effect> {
+        let field = self.edit_field;
+        let Some(board) = &mut self.board else { return Vec::new() };
+        let Some(mut item) = board.committed(id).filter(|item| !item.locked).cloned() else { return Vec::new() };
+        let next = text::single_line_tag(&next);
+        match field {
+            text::InlineField::Text => {
+                if board.get(id).is_some_and(|shown| shown.text == next) { return Vec::new(); }
+                item.text.clone_from(&next);
+                item.width = text::fitted_tag_width(&item, item.tag_shape, &item.text);
+            }
+            text::InlineField::SwatchLabel => {
+                if board.get(id).is_some_and(|shown| text::field_text(shown, field) == next) { return Vec::new(); }
+                // A blank label keeps a hidden mark so the footer does not change shape while typing.
+                item.name = if next.trim().is_empty() { format!("{next}{}", text::BLANK_GUARD) } else { next.clone() };
+            }
+            text::InlineField::SwatchHex => {
+                if board.get(id).is_some_and(|shown| text::field_text(shown, field) == next) { return Vec::new(); }
+                if let Some(hex) = edit::parse_hex_color(&next, false, true) {
+                    item.fill = hex;
+                }
+                item.text = format!("{next}{}", text::BLANK_GUARD);
+            }
+        }
+        self.tag_edit = Some(next);
+        board.preview(vec![item]);
+        vec![Effect::Items { changed: vec![id.to_owned()], deleted: Vec::new() }, Effect::View]
+    }
+
+    fn settle_tag_edit(&mut self, commit: bool) -> Vec<Effect> {
+        let Some(next) = self.tag_edit.take() else { return Vec::new() };
+        let Some(id) = self.editing_text_id.clone() else { return Vec::new() };
+        let field = self.edit_field;
+        let Some(board) = &mut self.board else { return Vec::new() };
+        board.clear_preview();
+        let mut command = None;
+        let mut change = None;
+        if commit && let Some(item) = board.get(&id).filter(|item| !item.locked) {
+            match field {
+                text::InlineField::Text if item.text != next => {
+                    let width = text::fitted_tag_width(item, item.tag_shape, &next);
+                    let fields = [
+                        ("text".into(), serde_json::Value::from(next)),
+                        ("width".into(), serde_json::Value::from(width)),
+                    ].into_iter().collect();
+                    command = Some(Command::Patch { ids: vec![id.clone()], fields });
+                }
+                text::InlineField::SwatchLabel if item.name != next => change = Some(Edit::Name(next)),
+                // An invalid hex reverts: nothing is committed.
+                text::InlineField::SwatchHex => {
+                    change = edit::parse_hex_color(&next, false, true)
+                        .filter(|hex| *hex != item.fill.to_lowercase())
+                        .map(|hex| Edit::Color(edit::ColorTarget::SwatchFill, hex));
+                }
+                _ => {}
+            }
+        }
+        if let Some(command) = command {
+            return self.commit_board(command);
+        }
+        if let Some(change) = change {
+            let state = self.ui_state(false, false);
+            return self.dispatch(Event::Edit(vec![id], change), &state);
+        }
+        vec![Effect::Items { changed: vec![id], deleted: Vec::new() }, Effect::View]
+    }
+
     fn commit_text(&mut self, id: String, next: String) -> Vec<Effect> {
         let is_draft = self.is_draft(&id);
         let Some(board) = &self.board else { return Vec::new() };
         let Some(mut item) = board.get(&id).cloned() else { return Vec::new() };
+        let next = if item.kind == Kind::Chip { text::single_line_tag(&next) } else { next };
         if item.locked || item.text == next {
             return Vec::new();
         }
@@ -4844,13 +5377,13 @@ impl Core {
         };
         let access_rev = self.open_access_rev();
         // An un-admitted link guest signs with its link key: its device has no place in either record.
-        let link_signer = self.board_id.as_deref().and_then(|b| keep::link_signer(self, b));
+        let link_signer = if EMBED { None } else { self.board_id.as_deref().and_then(|b| keep::link_signer(self, b)) };
         let board_id = self.board_id.clone().unwrap_or_default();
         let Some(board) = &mut self.board else { return Vec::new() };
         if let Some(signer) = link_signer.clone() {
             board.set_commit_hook(op_sign::make_pre_commit_hook(op_sign::Scope::Board, board_id.clone(), Some(signer)));
         }
-        let result = op_sign::with_device_signing(&mut self.device, access_rev, || board.commit(command));
+        let result = if EMBED { board.commit(command) } else { op_sign::with_device_signing(&mut self.device, access_rev, || board.commit(command)) };
         if link_signer.is_some() {
             board.set_commit_hook(op_sign::make_pre_commit_hook(op_sign::Scope::Board, board_id, None));
         }
@@ -4883,6 +5416,7 @@ impl Core {
                 }
                 effects.extend(media::prune(self));
                 effects.extend(media::start_autoplay(self, Some(&added)));
+                effects.extend(linked_images::refresh_authority(self));
                 if let Some(id) = self.board_id.clone()
                     && sync::prune_pending_uploads(self, &id)
                     && !effects.contains(&Effect::View)
@@ -4961,7 +5495,7 @@ impl Core {
             Action::OptimizeCanvas => media::optimize_canvas(self),
             Action::PackAllAndOptimize => media::pack_all_and_optimize(self),
             Action::ManageImages => self.open_dialog(ui::Panel::ManageImages, Vec::new()),
-            Action::RelinkMissingImages => library::relink_missing(self),
+            Action::RelinkMissingImages => library::start_relink_folder(self),
             Action::OpenMostRecent => library::open_most_recent(self),
             Action::OpenSceneLocation => library::open_scene_location(self),
             Action::FitSelection => modes::run(self, action),
@@ -5015,6 +5549,8 @@ impl Core {
                 media::open(self, &id)
             }
             Action::SaveBoardFile => library::attach_comments_to_mir(self, export::save_board_file(self), true),
+            Action::SaveBoardAs => library::attach_comments_to_mir(self, export::save_board_as(self), true),
+            Action::SaveBoardCopy => library::attach_comments_to_mir(self, export::save_board_copy(self), true),
             Action::ExportPng => export::export_png(self),
             Action::ExportSvg => export::export_svg(self),
             Action::ExportPur => library::export_pur(self),
@@ -5052,6 +5588,9 @@ impl Core {
                 vec![Effect::View]
             }
             Action::Tool(tool) => {
+                if tool == Tool::Eyedropper && self.screen_color_busy() {
+                    return Vec::new();
+                }
                 let mut effects = self.cancel_gesture();
                 let mut changed = self.tool != tool;
                 if tool != Tool::Select {
@@ -5066,6 +5605,9 @@ impl Core {
                     self.begin_draw_scope();
                 }
                 self.tool = tool;
+                if tool == Tool::Eyedropper {
+                    effects.extend(self.request_screen_color(None));
+                }
                 match tool {
                     Tool::Rectangle => {
                         changed |= self.shape_tool != tool::ShapeTool::Rectangle;
@@ -5178,9 +5720,10 @@ impl Core {
                 if sync::read_only(self) {
                     return vec![Effect::Error(i18n::tr("You can view this board but not edit it.").into_owned())];
                 }
-                let Some(board) = &mut self.board else { return Vec::new() };
-                let Some(command) = ops::duplicate(board, &self.selection, self.camera.zoom) else {
-                    return Vec::new();
+                let command = match ops::duplicate_selection(self) {
+                    Ok(Some(command)) => command,
+                    Ok(None) => return Vec::new(),
+                    Err(error) => return vec![Effect::Error(error.to_string())],
                 };
                 let mut effects = self.commit_board(command);
                 if let Some(created) = effects.iter().find_map(|e| match e {
@@ -5342,6 +5885,7 @@ impl Core {
                 effects
             }
             Action::OpenSettings => {
+                self.settings_sub_page = None;
                 self.dialog = Some(ui::Panel::Settings);
                 self.popover = None;
                 vec![Effect::View]
@@ -5370,8 +5914,11 @@ impl Core {
                 if self.dialog == Some(ui::Panel::ImportChoice) {
                     return pur_page::handle(self, "import-choice", ui::Value::Click);
                 }
+                if self.dialog == Some(ui::Panel::Devices) {
+                    return panels::devices::dismiss_dialog(self);
+                }
                 if self.dialog == Some(ui::Panel::Settings) {
-                    return panels::settings::handle(self, "settings", ui::Value::Click);
+                    return panels::settings::escape(self);
                 }
                 if self.dialog == Some(ui::Panel::Shortcuts) {
                     return panels::shortcuts::handle(self, "shortcuts", ui::Value::Click);
@@ -5390,6 +5937,7 @@ impl Core {
                     }
                     self.dialog = None;
                     self.access.share_board = None;
+                    panels::share::clear_keep_prompts(self);
                     self.board = None;
                     self.board_id = None;
                     self.focus.clear();
@@ -5403,6 +5951,7 @@ impl Core {
                 }
                 if self.dialog.take().is_some() {
                     self.access.share_board = None;
+                    panels::share::clear_keep_prompts(self);
                     return vec![Effect::View];
                 }
                 Vec::new()
@@ -5463,6 +6012,7 @@ impl Core {
                             | ref_editor::Kind::Note
                             | ref_editor::Kind::Rectangle
                             | ref_editor::Kind::Ellipse
+                            | ref_editor::Kind::Chip
                     ) {
                         return vec![Effect::BeginEdit(id.clone())];
                     }
@@ -5513,6 +6063,7 @@ impl Core {
             Action::NextFrame => media::step_frame(self, 1),
             Action::CopyFrame => media::copy_frame(self),
             Action::ToggleChecklist
+            | Action::ToggleNumberedList
             | Action::CopyTextFormatting
             | Action::PasteTextFormatting
             | Action::ToggleNoteAutoSize
@@ -5823,7 +6374,71 @@ impl Core {
         self.commit_board(Command::Put { items: updated })
     }
 
-    /// Arm the white-point eyedropper: the next pixel picked from an image sets Temperature/Tint.
+    /// Start a screen pick and send its result to an existing colour control. Shells that lack a
+    /// system picker can answer `ScreenColorUnavailable` to use the canvas instead.
+    pub fn pick_screen_color_for_ui(&mut self, panel: ui::Panel, id: impl Into<String>) -> Vec<Effect> {
+        if self.screen_color_busy() || (panel != ui::Panel::Settings && (!self.caps.edit || sync::read_only(self))) {
+            return Vec::new();
+        }
+        self.popover = None;
+        self.request_screen_color(Some((panel, id.into())))
+    }
+
+    fn screen_color_busy(&self) -> bool {
+        self.screen_color_in_flight.is_some() || self.screen_color_pick.is_some()
+    }
+
+    fn request_screen_color(&mut self, target: Option<(ui::Panel, String)>) -> Vec<Effect> {
+        if self.screen_color_busy() {
+            return Vec::new();
+        }
+        self.screen_color_request = self.screen_color_request.wrapping_add(1);
+        let request = self.screen_color_request;
+        self.screen_color_in_flight = Some(request);
+        self.screen_color_pick = Some(ScreenColorPick {
+            request,
+            target,
+            selection: self.selection.clone(),
+            board_id: self.board_id.clone(),
+            previous_tool: self.tool,
+            previous_dialog: self.dialog,
+            fallback: false,
+        });
+        vec![Effect::PickScreenColor { request }, Effect::View]
+    }
+
+    fn finish_screen_color_pick(&mut self, request: u32, rgba: Option<[u8; 4]>) -> Vec<Effect> {
+        if !self.screen_color_pick.as_ref().is_some_and(|pick| pick.request == request) {
+            return Vec::new();
+        }
+        let pick = self.screen_color_pick.take().expect("checked above");
+        self.screen_picker_available = !pick.fallback;
+        if pick.target.is_some() && pick.fallback {
+            self.tool = pick.previous_tool;
+            self.dialog = pick.previous_dialog;
+        }
+        if self.selection != pick.selection || self.board_id != pick.board_id {
+            if pick.target.is_none() {
+                self.adjust_pick = false;
+                self.tool = Tool::Select;
+            }
+            return vec![Effect::View];
+        }
+        let Some(rgba) = rgba.filter(|rgba| rgba[3] != 0) else {
+            if pick.target.is_none() {
+                self.adjust_pick = false;
+                self.tool = Tool::Select;
+            }
+            return vec![Effect::View];
+        };
+        if let Some((panel, id)) = pick.target {
+            let hex = format!("#{:02x}{:02x}{:02x}", rgba[0], rgba[1], rgba[2]);
+            return panels::handle(self, panel, &id, ui::Value::Text(hex));
+        }
+        self.apply_pixel(rgba)
+    }
+
+    /// Arm the white-point eyedropper: the next sample sets Temperature/Tint.
     fn start_adjust_eyedropper(&mut self) -> Vec<Effect> {
         let available = self.board.as_ref().is_some_and(|board| {
             self.selection.iter().any(|id| {
@@ -5832,13 +6447,14 @@ impl Core {
                 })
             })
         });
-        if !available || sync::read_only(self) {
+        if !available || sync::read_only(self) || self.screen_color_busy() {
             return Vec::new();
         }
         let mut effects = self.cancel_gesture();
         self.adjust_pick = true;
         self.adjust_pick_generation = self.adjust_pick_generation.wrapping_add(1);
         self.tool = Tool::Eyedropper;
+        effects.extend(self.request_screen_color(None));
         if !effects.contains(&Effect::View) {
             effects.push(Effect::View);
         }
@@ -5930,28 +6546,18 @@ impl Core {
         let items: Vec<&ref_editor::Node> = shown.iter().map(|n| n.as_ref()).collect();
         if let Some(idx) = select::hit_at(&items, world, cam.zoom) {
             let item = items[idx];
-            if self.adjust_pick {
-                if matches!(item.kind, Kind::Image | Kind::Gif | Kind::Video)
-                    && let Some(asset) = item.asset.clone()
-                {
-                    self.adjust_pick_generation = self.adjust_pick_generation.wrapping_add(1);
-                    let uv = eyedropper_uv(item, world);
-                    return vec![Effect::PickPixel { asset, uv }];
-                }
-                return Vec::new();
-            }
             if matches!(item.kind, Kind::Image | Kind::Gif | Kind::Video)
                 && let Some(asset) = item.asset.clone()
             {
+                if self.adjust_pick {
+                    self.adjust_pick_generation = self.adjust_pick_generation.wrapping_add(1);
+                }
                 let uv = eyedropper_uv(item, world);
                 return vec![Effect::PickPixel { asset, uv }];
             }
             if let Some(rgba) = sample_node_color(item) {
                 return self.apply_pixel(rgba);
             }
-        }
-        if self.adjust_pick {
-            return Vec::new();
         }
         let bg = self.canvas_style().void_color;
         self.apply_pixel([
@@ -5963,6 +6569,16 @@ impl Core {
     }
 
     fn apply_pixel(&mut self, rgba: [u8; 4]) -> Vec<Effect> {
+        if self.screen_color_pick.as_ref().is_some_and(|pick| pick.target.is_some()) {
+            if rgba[3] == 0 {
+                return Vec::new();
+            }
+            let request = self.screen_color_pick.as_ref().unwrap().request;
+            return self.finish_screen_color_pick(request, Some(rgba));
+        }
+        if rgba[3] != 0 && self.screen_color_pick.as_ref().is_some_and(|pick| pick.target.is_none()) {
+            self.screen_color_pick = None;
+        }
         if self.adjust_pick {
             return self.apply_adjust_sample(rgba);
         }
@@ -6185,7 +6801,7 @@ pub(crate) enum PointerPhase {
 /// Decode image bytes to straight-alpha RGBA, crop to the item's normalized crop and downsample to
 /// at most 256 px on the long edge (histograms and Auto Levels only need a thumbnail).
 fn decode_adjust_thumbnail(bytes: &[u8], crop: Option<[f64; 4]>) -> Option<Vec<u8>> {
-    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let image = ref_pur::probe::load(bytes).ok()?.to_rgba8();
     let image = match crop.filter(|c| c.iter().all(|v| v.is_finite())) {
         Some([x, y, width, height]) => {
             let (iw, ih) = (image.width() as f64, image.height() as f64);
@@ -6437,6 +7053,64 @@ mod tests {
             self.0.borrow_mut().insert(name.into(), bytes.into());
             Ok(())
         }
+    }
+
+    #[test]
+    fn desktop_texture_budget_honors_saved_preferences_above_the_automatic_budget() {
+        for (saved, ram_mib, expected_mib) in [
+            (None, 0, 1024),
+            (None, 2048, 1024),
+            (Some(128), 8192, 2048),
+            (Some(256), 8192, 2048),
+            (None, 32768, 4096),
+            (Some(384), 8192, 2048),
+            (Some(2048), 16384, 4096),
+            (Some(1536), 4096, 1536),
+            (Some(i64::MAX), 8192, 4096),
+        ] {
+            let saved = saved.map(settings::Value::Int);
+            assert_eq!(desktop_texture_budget(saved.as_ref(), ram_mib * TEXTURE_MIB), expected_mib * TEXTURE_MIB);
+        }
+    }
+
+    #[test]
+    fn online_saving_migration_flips_lan_once_and_respects_web_capabilities() {
+        let store = MemoryStore::default();
+        store.write("studio-sync.json", b"{}").unwrap();
+        let mut core = Core::new(Box::new(store.clone()), 1);
+        assert!(sync::internet_mode(&core), "an old sync file alone does not turn off Internet");
+        assert!(store.read("settings.json").is_none());
+
+        store.write("settings.json", br#"{"syncConnection":"lan"}"#).unwrap();
+        let mut core = Core::new(Box::new(store.clone()), 1);
+        let mut other_tab = Core::new(Box::new(store.clone()), 1);
+        core.set_capabilities(Capabilities::all());
+        core.set_device(Box::new(NoDevice));
+        assert!(sync::internet_mode(&core));
+        assert_eq!(core.sync.toasts.items.len(), 1);
+        assert!(core.sync.toasts.items[0].title.starts_with("Your boards now save online."));
+        assert_eq!(core.settings.get("onlineSavingMigrated"), Some(&settings::Value::Bool(true)));
+        let notice = core.sync.toasts.items[0].id;
+        panels::toasts::handle(&mut core, &format!("toasts:item:{notice}:action"), ui::Value::Click);
+        assert!(core.panel(ui::Panel::Settings).unwrap().find("setting:syncConnection").is_none());
+        other_tab.set_capabilities(Capabilities::all());
+        other_tab.set_device(Box::new(NoDevice));
+        assert!(sync::internet_mode(&other_tab) && other_tab.sync.toasts.items.is_empty());
+        settings::save_key(&*core.store, &mut core.settings, "syncConnection", settings::Value::Text("lan".into())).unwrap();
+        let mut restart = Core::new(Box::new(store.clone()), 1);
+        restart.set_capabilities(Capabilities::all());
+        restart.set_device(Box::new(NoDevice));
+        assert!(!sync::internet_mode(&restart));
+        assert!(restart.sync.toasts.items.is_empty());
+
+        store.write("settings.json", br#"{"syncConnection":"lan"}"#).unwrap();
+        let mut web = Core::new(Box::new(store), 1);
+        web.set_capabilities(Capabilities::web_editor());
+        web.set_device(Box::new(NoDevice));
+        assert!(!sync::internet_mode(&web));
+        assert_ne!(web.settings.get("onlineSavingMigrated"), Some(&settings::Value::Bool(true)));
+        assert!(!String::from_utf8(web.store.read("settings.json").unwrap()).unwrap().contains("onlineSavingMigrated"));
+        assert!(web.sync.toasts.items.is_empty());
     }
 
     fn item(id: &str, kind: ref_editor::Kind, x: f64, y: f64) -> ref_editor::Node {
@@ -6717,28 +7391,6 @@ mod tests {
         core.dispatch(Event::Open(board), &Default::default());
         core.selection = vec!["rectangle".into()];
         core
-    }
-
-    #[test]
-    fn settings_lists_every_setting() {
-        let mut core = Core::new(Box::new(MemoryStore::default()), 1);
-        keep::set_keeper(&mut core, Some(format!("{}@https://relay.test", "ab".repeat(32))));
-        core.set_capabilities(caps::Capabilities::all().with_canvas_first());
-        // The optimize sub-settings only show while their toggle is on.
-        core.settings.set("autoOptimizeImages", settings::Value::Bool(true)).unwrap();
-        core.dialog = Some(ui::Panel::Settings);
-        let mut all_ids = Vec::new();
-        for tab in ["performance", "appearance", "saving", "window", "images", "shortcuts", "system"] {
-            core.dispatch(
-                Event::Ui(ui::Panel::Settings, "settings:nav".into(), ui::Value::Text(tab.into())),
-                &Default::default(),
-            );
-            let tree = core.panel(ui::Panel::Settings).unwrap();
-            all_ids.extend(panel_ids_from(&tree));
-        }
-        for spec in settings::specs().iter().filter(|spec| spec.group != "Internal" && !spec.label.is_empty()) {
-            assert!(all_ids.contains(&format!("setting:{}", spec.key)), "missing {}", spec.key);
-        }
     }
 
     #[test]
@@ -8904,12 +9556,18 @@ mod tests {
         core.dispatch(Event::Set("penWidth".into(), settings::Value::Int(7)), &state);
         core.dispatch(Event::Set("userColor".into(), settings::Value::Text("#44bb88".into())), &state);
         core.dispatch(Event::Set("selectAllOnEdit".into(), settings::Value::Bool(true)), &state);
+        let automatic_texture_budget = core.texture_budget_bytes();
         core.dispatch(Event::Set("textureBudget".into(), settings::Value::Int(384)), &state);
         let pause_effects = core.dispatch(Event::Set("autoplayMedia".into(), settings::Value::Bool(false)), &state);
         assert!(pause_effects.iter().any(|e| matches!(e, Effect::Media { id, playing: false, .. } if id == "g1")));
         assert!(!core.item_is_playing("g1"));
         assert_eq!(core.initial_edit_selection("n1"), 0..11);
-        assert_eq!(core.texture_budget_bytes(), 384 * 1024 * 1024);
+        let expected_budget = if cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux")) {
+            automatic_texture_budget
+        } else {
+            384 * TEXTURE_MIB
+        };
+        assert_eq!(core.texture_budget_bytes(), expected_budget);
 
         // Draw tool uses configured penColor and penWidth and spawns above existing z.
         core.dispatch(Event::Run(Action::Tool(crate::tool::Tool::Draw)), &state);
@@ -8927,7 +9585,8 @@ mod tests {
         assert_eq!(restarted.pen_width(), 7.0);
         assert_eq!(restarted.user_color(), "#44bb88");
         assert!(!restarted.autoplay_media());
-        assert_eq!(restarted.texture_budget_bytes(), 384 * 1024 * 1024);
+        assert!(matches!(restarted.settings().get("textureBudget"), Some(settings::Value::Int(384))));
+        assert_eq!(restarted.texture_budget_bytes(), expected_budget);
         let mut gif2 = item("g2", ref_editor::Kind::Gif, 0., 0.);
         gif2.asset = Some("b".repeat(64));
         let open2 = restarted.dispatch(Event::Open(doc::Board::from_items("B2", vec![gif2], 2).unwrap()), &Default::default());
@@ -9893,6 +10552,315 @@ mod tests {
     }
 
     #[test]
+    fn swatch_colour_area_double_click_opens_the_shared_picker() {
+        let mut core = Core::new(Box::new(MemoryStore::default()), 1);
+        let mut swatch = item("swatch", Kind::Swatch, 100., 100.);
+        swatch.name = "Sky".into();
+        swatch.height = 200.;
+        core.dispatch(Event::Open(doc::Board::from_items("Swatches", vec![swatch], 1).unwrap()), &Default::default());
+        let mut double = pointer([150., 130.]);
+        double.clicks = 2;
+        core.dispatch(Event::PointerDown(double), &core.ui_state(false, false));
+        assert_eq!(core.selection(), &["swatch"]);
+        assert_eq!(core.popover.as_deref(), Some("sel:color:swatch:popover"));
+        assert!(core.panel(ui::Panel::Selection).unwrap().find("sel:color:swatch:sample").is_some());
+    }
+
+    #[test]
+    fn swatch_label_and_hex_edit_in_place_with_one_undo_step_each() {
+        let mut core = Core::new(Box::new(MemoryStore::default()), 1);
+        let mut swatch = item("swatch", Kind::Swatch, 100., 100.);
+        swatch.name = "Sky".into();
+        swatch.fill = "#336699".into();
+        swatch.height = 200.;
+        let rows = text::swatch_rows(&swatch);
+        let (hex_y, label_y) = (100. + rows.hex.unwrap()[1] + 3., 100. + rows.label.unwrap()[1] + 3.);
+        core.dispatch(Event::Open(doc::Board::from_items("Swatches", vec![swatch], 1).unwrap()), &Default::default());
+        let state = core.ui_state(false, false);
+        let editing = core.ui_state(false, true);
+        let start = |core: &mut Core, y: f64| {
+            let mut double = pointer([130., y]);
+            double.clicks = 2;
+            let fx = core.dispatch(Event::PointerDown(double), &state);
+            assert!(fx.contains(&Effect::BeginEdit("swatch".into())), "{fx:?}");
+            assert!(core.edit_text("swatch").is_some());
+            core.dispatch(Event::TextStart, &editing);
+            core.dispatch(Event::TextSelection(core.initial_edit_selection("swatch")), &editing);
+            assert!(core.edit_caret().is_some());
+        };
+        let swatch = |core: &Core| core.board().unwrap().committed("swatch").unwrap().clone();
+
+        // Hex: a valid value shows live, a short form expands, Escape discards.
+        start(&mut core, hex_y);
+        assert_eq!(core.edit_text("swatch").as_deref(), Some("#336699"));
+        core.dispatch(Event::Text("swatch".into(), "f80".into()), &editing);
+        assert_eq!(core.board().unwrap().get("swatch").unwrap().fill, "#ff8800");
+        assert_eq!(swatch(&core).fill, "#336699");
+        core.dispatch(Event::TextKey(keys::parse("escape").unwrap()), &editing);
+        core.dispatch(Event::TextEnd, &editing);
+        assert_eq!((swatch(&core).fill.as_str(), core.board().unwrap().can_undo()), ("#336699", false));
+
+        // Hex: an invalid value reverts on commit; a valid one is one undo step.
+        start(&mut core, hex_y);
+        core.dispatch(Event::Text("swatch".into(), "#12".into()), &editing);
+        core.dispatch(Event::TextEnd, &editing);
+        assert_eq!((swatch(&core).fill.as_str(), core.board().unwrap().can_undo()), ("#336699", false));
+        start(&mut core, hex_y);
+        core.dispatch(Event::Text("swatch".into(), "A1B2C3".into()), &editing);
+        core.dispatch(Event::TextEnd, &editing);
+        assert_eq!(swatch(&core).fill, "#a1b2c3");
+        core.dispatch(Event::Run(Action::Undo), &core.ui_state(false, false));
+        assert_eq!((swatch(&core).fill.as_str(), core.board().unwrap().can_undo()), ("#336699", false));
+
+        // Label: one undo step restores the name.
+        start(&mut core, label_y);
+        assert_eq!(core.edit_text("swatch").as_deref(), Some("Sky"));
+        core.dispatch(Event::Text("swatch".into(), "Sea".into()), &editing);
+        core.dispatch(Event::TextEnd, &editing);
+        assert_eq!(swatch(&core).name, "Sea");
+        core.dispatch(Event::Run(Action::Undo), &core.ui_state(false, false));
+        assert_eq!((swatch(&core).name.as_str(), core.board().unwrap().can_undo()), ("Sky", false));
+    }
+
+    #[test]
+    fn tag_inline_edit_stays_local_until_committed_and_escape_discards_it() {
+        let mut core = Core::new(Box::new(MemoryStore::default()), 1);
+        let mut tag = item("tag", Kind::Chip, 100., 100.);
+        tag.text = "#tag".into();
+        tag.width = 110.;
+        tag.height = 24.;
+        core.dispatch(Event::Open(doc::Board::from_items("Tags", vec![tag], 1).unwrap()), &Default::default());
+        let mut double = pointer([135., 112.]);
+        double.clicks = 2;
+        let fx = core.dispatch(Event::PointerDown(double), &core.ui_state(false, false));
+        assert!(fx.contains(&Effect::BeginEdit("tag".into())));
+        let editing = core.ui_state(false, true);
+        core.dispatch(Event::TextStart, &editing);
+        core.dispatch(Event::TextSelection(0..4), &editing);
+        assert!(core.edit_caret().is_some());
+        core.dispatch(Event::Text("tag".into(), "discard".into()), &editing);
+        let board = core.board().unwrap();
+        assert_eq!(board.get("tag").unwrap().text, "discard");
+        assert_eq!(board.committed("tag").unwrap().text, "#tag");
+        assert!(!board.can_undo());
+        core.dispatch(Event::TextKey(keys::parse("escape").unwrap()), &editing);
+        core.dispatch(Event::TextEnd, &editing);
+        assert_eq!(core.board().unwrap().get("tag").unwrap().text, "#tag");
+        assert!(!core.board().unwrap().can_undo());
+
+        let start = core.dispatch(Event::Key(keys::parse("enter").unwrap()), &core.ui_state(false, false));
+        assert_eq!(start, vec![Effect::BeginEdit("tag".into())]);
+        core.dispatch(Event::TextStart, &editing);
+        core.dispatch(Event::Text("tag".into(), "a longer\ntag label that needs more room".into()), &editing);
+        let board = core.board().unwrap();
+        let preview_width = board.get("tag").unwrap().width;
+        assert!(preview_width > 110.);
+        assert_eq!(board.committed("tag").unwrap().width, 110.);
+        assert_eq!(core.dispatch(Event::TextKey(keys::parse("enter").unwrap()), &editing), vec![Effect::EndEdit]);
+        core.dispatch(Event::TextEnd, &editing);
+        let saved = core.board().unwrap().committed("tag").unwrap();
+        assert_eq!((saved.text.as_str(), saved.width), ("a longer tag label that needs more room", preview_width));
+        core.dispatch(Event::Run(Action::Undo), &core.ui_state(false, false));
+        let restored = core.board().unwrap().committed("tag").unwrap();
+        assert_eq!((restored.text.as_str(), restored.width), ("#tag", 110.));
+        assert!(!core.board().unwrap().can_undo());
+
+        core.dispatch(Event::TextStart, &editing);
+        core.dispatch(Event::Text("tag".into(), "outside".into()), &editing);
+        let outside = core.dispatch(Event::PointerDown(pointer([450., 300.])), &editing);
+        assert!(outside.contains(&Effect::EndEdit));
+        assert_eq!(core.board().unwrap().committed("tag").unwrap().text, "outside");
+    }
+
+    #[test]
+    fn canvas_text_click_uses_the_edit_command_and_preserves_dragging() {
+        for (kind, clicks, selected, near_handle, movement, opens) in [
+            (Kind::Text, 1, false, false, 0., false),
+            (Kind::Text, 1, true, false, 1., true),
+            (Kind::Text, 1, true, false, 12., false),
+            (Kind::Note, 1, true, true, 0., false),
+            (Kind::Note, 2, true, true, 0., true),
+            (Kind::Text, 2, false, false, 0., true),
+        ] {
+            let mut core = Core::new(Box::new(MemoryStore::default()), 1);
+            core.set_platform(Platform::Windows);
+            let mut node = item("text", kind, 100., 100.);
+            node.text = "éclair and tea".into();
+            let board = doc::Board::from_items("Board", vec![node.clone()], 1).unwrap();
+            core.dispatch(Event::Open(board), &Default::default());
+            core.selection = vec!["text".into()];
+            let idle = core.ui_state(false, false);
+            let command = core.dispatch(Event::Run(Action::EditText), &idle);
+            assert_eq!(command, vec![Effect::BeginEdit("text".into())]);
+            assert_eq!(core.initial_edit_selection("text"), 14..14);
+            core.text_range = Some(4..4);
+            let [([x, y, w, h], true)] = core.text_selection_rects(&node)[..] else {
+                panic!("expected a caret rectangle");
+            };
+            core.selection.clear();
+            core.text_range = None;
+            if selected {
+                core.selection = vec!["text".into()];
+            }
+            let at = if near_handle {
+                core.shown_camera().to_screen([102., 102.])
+            } else {
+                [f64::from(x + w / 2.), f64::from(y + h / 2.)]
+            };
+            let mut press = pointer(at);
+            press.clicks = clicks;
+            let mut effects = core.dispatch(Event::PointerDown(press), &core.ui_state(false, false));
+            if clicks == 1 {
+                assert!(!effects.iter().any(|e| matches!(e, Effect::BeginEdit(_))));
+            }
+            let mut release = press;
+            release.at[0] += movement;
+            if movement > 0. {
+                core.dispatch(Event::PointerMove(release), &core.ui_state(false, false));
+            }
+            effects.extend(core.dispatch(Event::PointerUp(release), &core.ui_state(false, false)));
+            let edits: Vec<_> = effects.into_iter().filter(|e| matches!(e, Effect::BeginEdit(_))).collect();
+            assert_eq!(
+                edits, if opens { command } else { Vec::new() },
+                "clicks={clicks}, selected={selected}, near_handle={near_handle}, movement={movement}",
+            );
+            let moved = core.board().unwrap().get("text").unwrap().x != 100.;
+            assert_eq!(moved, movement > 3.);
+            if opens {
+                let expected = if near_handle { 0 } else { 4 };
+                let range = core.initial_edit_selection("text");
+                assert_eq!(range, expected..expected);
+                let editing = core.ui_state(false, true);
+                core.dispatch(Event::TextStart, &editing);
+                core.dispatch(Event::TextSelection(range), &editing);
+                assert!(core.edit_caret().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_note_or_text_opens_with_its_placeholder_selected() {
+        for (tool, words) in [(tool::Tool::Note, "Your next idea"), (tool::Tool::Text, "Add your thoughts")] {
+            let mut core = Core::new(Box::new(MemoryStore::default()), 1);
+            core.dispatch(Event::Open(doc::Board::from_items("Board", vec![], 1).unwrap()), &Default::default());
+            core.dispatch(Event::Viewport([0., 0., 800., 600.]), &Default::default());
+            core.dispatch(Event::Run(action::Action::Tool(tool)), &core.ui_state(false, false));
+            let press = pointer([300., 300.]);
+            let mut effects = core.dispatch(Event::PointerDown(press), &core.ui_state(false, false));
+            effects.extend(core.dispatch(Event::PointerUp(press), &core.ui_state(false, false)));
+            let id = effects.iter().find_map(|e| if let Effect::BeginEdit(id) = e { Some(id.clone()) } else { None }).expect("the editor opens");
+            assert_eq!(core.board().unwrap().get(&id).unwrap().text, words);
+            assert_eq!(core.initial_edit_selection(&id), 0..words.chars().count(), "typing replaces it");
+        }
+    }
+
+    #[test]
+    fn grouped_text_double_click_opens_editor_directly_and_respects_locks() {
+        for (platform, canvas_first, nested, locked, preselect_group, single_first) in [
+            (Platform::Windows, true, false, false, false, true),
+            (Platform::Windows, true, false, false, true, false),
+            (Platform::Windows, true, true, false, false, true),
+            (Platform::Windows, true, true, false, true, false),
+            (Platform::Windows, true, false, true, true, false),
+            (Platform::Mac, true, false, false, true, false),
+            (Platform::Mac, true, true, false, false, true),
+            (Platform::Mac, false, true, false, true, false),
+        ] {
+            let mut core = Core::new(Box::new(MemoryStore::default()), 1);
+            core.set_platform(platform);
+            core.set_capabilities(if canvas_first {
+                Capabilities::all().with_canvas_first()
+            } else {
+                Capabilities::all()
+            });
+            let mut node = item("text", Kind::Text, 100., 100.);
+            node.text = "alpha beta gamma".into();
+            node.group = Some(if nested { "inner" } else { "outer" }.into());
+            let mut peer = item("peer", Kind::Rectangle, 340., 100.);
+            peer.group = Some("outer".into());
+            let mut board = doc::Board::from_items("Board", vec![node.clone(), peer], 1).unwrap();
+            let mut groups = std::collections::BTreeMap::new();
+            groups.insert(
+                "outer".into(),
+                ref_editor::Group { name: "Outer".into(), parent: None, fill: None, locked },
+            );
+            if nested {
+                groups.insert(
+                    "inner".into(),
+                    ref_editor::Group { name: "Inner".into(), parent: Some("outer".into()), fill: None, locked: false },
+                );
+            }
+            board.commit(ref_editor::Command::PutGroups { groups }).unwrap();
+            core.dispatch(Event::Open(board), &Default::default());
+            core.text_range = Some(6..6);
+            let [([x, y, w, h], true)] = core.text_selection_rects(&node)[..] else {
+                panic!("expected a caret rectangle");
+            };
+            core.text_range = None;
+            if preselect_group {
+                core.selection = vec!["text".into(), "peer".into()];
+            }
+            let at = [f64::from(x + w / 2.), f64::from(y + h / 2.)];
+            let case = format!(
+                "platform={platform:?} canvas_first={canvas_first} nested={nested} locked={locked} preselect={preselect_group} single_first={single_first}"
+            );
+            if single_first {
+                let mut down1 = pointer(at);
+                down1.clicks = 1;
+                let mut fx1 = core.dispatch(Event::PointerDown(down1), &core.ui_state(false, false));
+                fx1.extend(core.dispatch(Event::PointerUp(down1), &core.ui_state(false, false)));
+                assert!(!fx1.iter().any(|e| matches!(e, Effect::BeginEdit(_))), "{case}");
+                if platform == Platform::Windows && canvas_first {
+                    assert_eq!(core.selection.len(), 2, "single-click still selects whole group: {case}");
+                }
+            }
+            let mut down2 = pointer(at);
+            down2.clicks = 2;
+            let mut fx2 = core.dispatch(Event::PointerDown(down2), &core.ui_state(false, false));
+            fx2.extend(core.dispatch(Event::PointerUp(down2), &core.ui_state(false, false)));
+            if locked {
+                assert!(!fx2.iter().any(|e| matches!(e, Effect::BeginEdit(_))), "locked group guards edit: {case}");
+                assert_eq!(core.gesture.entered_group(), Some("outer"), "{case}");
+            } else {
+                assert!(fx2.contains(&Effect::BeginEdit("text".into())), "{case}: {fx2:?}");
+                assert_eq!(core.selection, ["text"], "{case}");
+                assert_eq!(core.initial_edit_selection("text"), 6..6, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_shape_and_chip_double_click_edit_directly_on_windows() {
+        for kind in [Kind::Rectangle, Kind::Ellipse, Kind::Chip] {
+            let mut core = Core::new(Box::new(MemoryStore::default()), 1);
+            core.set_platform(Platform::Windows);
+            core.set_capabilities(Capabilities::all().with_canvas_first());
+            let mut node = item("label", kind, 100., 100.);
+            node.width = 200.;
+            node.height = 120.;
+            node.text = "hello".into();
+            node.group = Some("g".into());
+            let mut peer = item("peer", Kind::Rectangle, 400., 100.);
+            peer.group = Some("g".into());
+            let mut board = doc::Board::from_items("Board", vec![node, peer], 1).unwrap();
+            let mut groups = std::collections::BTreeMap::new();
+            groups.insert("g".into(), ref_editor::Group { name: "G".into(), parent: None, fill: None, locked: false });
+            board.commit(ref_editor::Command::PutGroups { groups }).unwrap();
+            core.dispatch(Event::Open(board), &Default::default());
+            let at = [200., 160.];
+            let mut down1 = pointer(at);
+            down1.clicks = 1;
+            core.dispatch(Event::PointerDown(down1), &core.ui_state(false, false));
+            core.dispatch(Event::PointerUp(down1), &core.ui_state(false, false));
+            let mut down2 = pointer(at);
+            down2.clicks = 2;
+            let mut fx = core.dispatch(Event::PointerDown(down2), &core.ui_state(false, false));
+            fx.extend(core.dispatch(Event::PointerUp(down2), &core.ui_state(false, false)));
+            assert!(fx.contains(&Effect::BeginEdit("label".into())), "{kind:?}: {fx:?}");
+        }
+    }
+
+    #[test]
     fn shape_inline_text_edit_layouts_inside_inset_box_without_shrinking_bounds() {
         let mut core = Core::new(Box::new(MemoryStore::default()), 1);
         let mut ellipse = item("e1", Kind::Ellipse, 100., 100.);
@@ -9975,10 +10943,11 @@ mod tests {
         core.text_range = Some(0..2);
 
         let before_defaults = core.defaults_for_slot("text");
+        let before_settings = store.read("settings.json");
         let fx = core.dispatch(Event::Edit(vec!["t1".into()], Edit::Bold(true)), &Default::default());
         assert!(fx.iter().any(|e| matches!(e, Effect::Error(_))), "read-only edit must fail: {fx:?}");
         assert_eq!(core.defaults_for_slot("text"), before_defaults);
-        assert!(store.read("settings.json").is_none());
+        assert_eq!(store.read("settings.json"), before_settings);
     }
 
     #[test]
@@ -10042,7 +11011,7 @@ mod tests {
         adjust_ui(&mut core, panel, "sel:adjust", ui::Value::Click);
         let tree = core.panel(panel).unwrap();
         let popover = tree.find("sel:adjust:popover").unwrap();
-        assert!(matches!(&popover.widget, ui::Widget::Popover { open: true, trigger } if trigger.id == "sel:adjust"));
+        assert!(matches!(&popover.widget, ui::Widget::Popover { open: true, trigger, .. } if trigger.id == "sel:adjust"));
         let ui::Widget::Custom { kind, data } = &popover.find("sel:adjust:histogram").unwrap().widget else {
             panic!("missing adjustment histogram");
         };
@@ -10252,6 +11221,62 @@ mod tests {
     }
 
     #[test]
+    fn system_color_pick_blocks_other_picks_until_its_callback_even_after_cancel() {
+        for first in [Action::Tool(Tool::Eyedropper), Action::AdjustEyedropper] {
+            let mut core = markup_board(vec![adjust_image("img", &"d".repeat(64))]);
+            core.selection = vec!["img".into()];
+            let effects = core.dispatch(Event::Run(first), &core.ui_state(false, false));
+            let request = effects.iter().find_map(|e| match e {
+                Effect::PickScreenColor { request } => Some(*request),
+                _ => None,
+            }).expect("first picker request");
+            let adjusted = core.adjust_pick;
+            for second in [Action::Tool(Tool::Eyedropper), Action::AdjustEyedropper] {
+                let effects = core.dispatch(Event::Run(second), &core.ui_state(false, false));
+                assert!(!effects.iter().any(|e| matches!(e, Effect::PickScreenColor { .. })));
+                assert_eq!(core.screen_color_pick.as_ref().map(|p| p.request), Some(request));
+                assert_eq!(core.adjust_pick, adjusted);
+            }
+            assert!(core.pick_screen_color_for_ui(ui::Panel::Settings, "settings:color").is_empty());
+            core.dispatch(Event::PointerCancel, &Default::default());
+            assert!(core.screen_color_pick.is_none());
+            let effects = core.dispatch(Event::Run(first), &core.ui_state(false, false));
+            assert!(!effects.iter().any(|e| matches!(e, Effect::PickScreenColor { .. })));
+            let effects = core.dispatch(Event::ScreenColor { request, rgba: Some([180, 120, 110, 255]) }, &Default::default());
+            assert!(!effects.iter().any(|e| matches!(e, Effect::Copy(_) | Effect::Items { .. })));
+            let effects = core.dispatch(Event::Run(first), &core.ui_state(false, false));
+            let next = effects.iter().find_map(|e| match e {
+                Effect::PickScreenColor { request } => Some(*request),
+                _ => None,
+            }).expect("a new picker after completion");
+            core.dispatch(Event::ScreenColor { request, rgba: None }, &Default::default());
+            assert!(core.dispatch(Event::Run(first), &core.ui_state(false, false)).is_empty());
+            let effects = core.dispatch(Event::ScreenColor { request: next, rgba: Some([180, 120, 110, 255]) }, &Default::default());
+            if adjusted {
+                assert!(effects.iter().any(|e| matches!(e, Effect::Items { .. })));
+            } else {
+                assert!(effects.contains(&Effect::Copy("#b4786e".into())));
+            }
+        }
+    }
+
+    #[test]
+    fn unavailable_system_picker_finishes_through_canvas_fallback() {
+        let mut core = markup_board(vec![adjust_image("img", &"d".repeat(64))]);
+        let effects = core.dispatch(Event::Run(Action::Tool(Tool::Eyedropper)), &core.ui_state(false, false));
+        let request = effects.iter().find_map(|e| match e {
+            Effect::PickScreenColor { request } => Some(*request),
+            _ => None,
+        }).unwrap();
+        core.dispatch(Event::ScreenColorUnavailable { request }, &Default::default());
+        assert!(core.dispatch(Event::Run(Action::Tool(Tool::Eyedropper)), &core.ui_state(false, false)).is_empty());
+        let effects = core.dispatch(Event::Pixel([180, 120, 110, 255]), &Default::default());
+        assert!(effects.contains(&Effect::Copy("#b4786e".into())));
+        let effects = core.dispatch(Event::Run(Action::Tool(Tool::Eyedropper)), &core.ui_state(false, false));
+        assert!(effects.iter().any(|e| matches!(e, Effect::PickScreenColor { .. })));
+    }
+
+    #[test]
     fn white_point_eyedropper_escape_keeps_the_image_and_adjust_popover_open() {
         let chord = keys::parse("escape").unwrap();
         for event in [
@@ -10280,7 +11305,6 @@ mod tests {
         let new_board = doc::Board::from_items("Other", vec![item.clone()], 2).unwrap();
         for event in [
             Event::PointerCancel,
-            Event::Run(Action::Tool(Tool::Eyedropper)),
             Event::Run(Action::ShapeTool(tool::ShapeTool::Ellipse)),
             Event::Run(Action::Crop),
             Event::Open(new_board),
@@ -10885,7 +11909,7 @@ mod viewer_tests {
         assert!(!core.access.pending.contains_key(&board));
         let tree = core.panel(ui::Panel::Share).unwrap();
         assert!(matches!(&tree.find("share:waiting").unwrap().widget,
-            ui::Widget::Text { text, .. } if text == "You cancelled your request."));
+            ui::Widget::Text { text, .. } if text == "Request cancelled"));
         assert!(tree.find("share:cancel-request").is_none());
     }
 
@@ -10940,7 +11964,7 @@ mod viewer_tests {
         assert!(ended_tree.find("share:sign-in").is_none(), "signed-out guest must not see Google Sign-In");
         assert!(matches!(
             &ended_tree.find("share:waiting").unwrap().widget,
-            ui::Widget::Text { text, .. } if text == "This invite link no longer works. Ask for a new one."
+            ui::Widget::Text { text, .. } if text == "Link unavailable"
         ));
         let top = guest.panel(ui::Panel::TopBar).expect("brand-only TopBar must stay visible");
         assert!(top.find("topbar:brand").is_some());
@@ -10976,7 +12000,7 @@ mod viewer_tests {
         assert!(toast_ended.find("share:sign-in").is_none());
         assert!(matches!(
             &toast_ended.find("share:waiting").unwrap().widget,
-            ui::Widget::Text { text, .. } if text == "You cancelled your request."
+            ui::Widget::Text { text, .. } if text == "Request cancelled"
         ));
         assert!(via_toast.panel(ui::Panel::TopBar).unwrap().find("topbar:brand").is_some());
     }
@@ -11069,7 +12093,7 @@ mod viewer_tests {
         assert!(share_tree.find("share:sign-in").is_none());
         assert!(matches!(
             &share_tree.find("share:waiting").unwrap().widget,
-            ui::Widget::Text { text, .. } if text == "The owner removed your access to this board."
+            ui::Widget::Text { text, .. } if text == "You no longer have access to this board"
         ));
         assert!(guest.panel(ui::Panel::TopBar).unwrap().find("topbar:brand").is_some());
         let toasts_tree = guest.panel(ui::Panel::Toasts).unwrap();

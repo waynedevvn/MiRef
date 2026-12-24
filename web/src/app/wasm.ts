@@ -1,12 +1,13 @@
 // Loads the core: the wasm built by scripts/build_web.sh (web/src/wasm), or the mock when it is not built.
 // The module is compiled here (streaming) and kept: the media worker instantiates the same compiled module
 // instead of downloading and compiling the wasm again (spec 6.5, plan review finding 13c).
-import type { App, Host, StartOptions } from '../api';
+import type { App, Host, PrepareMedia, StartOptions } from '../api';
 
 interface WasmModule {
   default: (input?: unknown) => Promise<unknown>;
   start: (host: Host, options: StartOptions) => App;
   installLocaleCatalog?: (locale: string, json: string) => void;
+  prepareMedia?: PrepareMedia;
 }
 
 // Globs so the build works with and without the generated module.
@@ -18,6 +19,9 @@ export interface Core {
   /** The compiled core, to post to workers; null with the mock. */
   module: WebAssembly.Module | null;
   start(host: Host, options: StartOptions): App;
+  prepareMedia?: PrepareMedia;
+  /** Hands the core one language's words (builds with `external-locales`). */
+  installLocale?: (locale: string, json: string) => void;
 }
 
 /** Compiles while the bytes stream in; falls back to a whole download when the server's type is not wasm. */
@@ -34,7 +38,7 @@ async function compile(url: string): Promise<WebAssembly.Module> {
 }
 
 /** Starts the download and streaming compile at once; resolves when the module is ready. */
-export async function loadCore(): Promise<Core> {
+export async function loadCore(allLocales = true): Promise<Core> {
   const load = Object.values(modules)[0];
   if (!load) {
     console.warn('miref: no wasm build, using the mock app');
@@ -46,12 +50,12 @@ export async function loadCore(): Promise<Core> {
   const [mod, compiled, catalogs] = await Promise.all([
     wasmModule,
     url ? url().then(compile) : null,
-    wasmModule.then((mod) => mod.installLocaleCatalog ? import('./localeCatalogs') : undefined),
+    wasmModule.then((mod) => allLocales && mod.installLocaleCatalog ? import('./localeCatalogs') : undefined),
   ]);
   // When a compiled module is unavailable, wasm-bindgen streams the file next to the JS module.
   await mod.default(compiled ? { module_or_path: compiled } : undefined);
   if (catalogs && mod.installLocaleCatalog) {
     catalogs.installLocaleCatalogs(mod.installLocaleCatalog);
   }
-  return { real: true, module: compiled, start: (host, options) => mod.start(host, options) };
+  return { real: true, module: compiled, start: (host, options) => mod.start(host, options), prepareMedia: mod.prepareMedia, installLocale: mod.installLocaleCatalog };
 }

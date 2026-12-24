@@ -8,6 +8,38 @@ use ref_editor::Kind;
 /// Tooltip shown on the playback speed cycle button (`player:speed`).
 pub const SPEED_TOOLTIP: &str = tr_key("Playback speed");
 
+/// Place a measured player beneath its media, or above when it does not fit below.
+/// `media_box` and `area` are screen-space `[x, y, width, height]` rectangles.
+pub fn place(media_box: [f32; 4], size: [f32; 2], area: [f32; 4]) -> [f32; 2] {
+    let gap = theme::SPACE_8;
+    let below = media_box[1] + media_box[3] + gap;
+    let y = if below + size[1] > area[1] + area[3] {
+        media_box[1] - gap - size[1]
+    } else {
+        below
+    };
+    let x = media_box[0] + (media_box[2] - size[0]) / 2.;
+    let clamp = |v: f32, min: f32, max: f32| v.round().clamp(min, max.max(min));
+    [clamp(x, area[0], area[0] + area[2] - size[0]), clamp(y, area[1], area[1] + area[3] - size[1])]
+}
+
+/// Position the player for its active media, using the same preview and camera as the canvas.
+pub fn position(core: &Core, size: [f32; 2], area: [f32; 4]) -> Option<[f32; 2]> {
+    Some(place(media_screen_box(core)?, size, area))
+}
+
+/// Active media bounds for shells that measure the player during layout.
+pub fn media_screen_box(core: &Core) -> Option<[f32; 4]> {
+    if !core.board_visible() {
+        return None;
+    }
+    let item = core.render_item_by_id(core.active_media()?)?;
+    if !core.modes().shows(&item) {
+        return None;
+    }
+    Some(crate::panels::selection::screen_box(&item, core.shown_camera()))
+}
+
 /// Build the floating media playback bar when a GIF or video item is active, or `None` otherwise.
 pub fn build(core: &Core) -> Option<Node> {
     let active_id = core.media.active.as_deref()?;
@@ -220,6 +252,48 @@ mod tests {
     use crate::Event;
 
     #[test]
+    fn player_anchor_is_below_flips_and_clamps_to_the_window() {
+        let area = [8., 8., 784., 584.];
+        let size = [160., 40.];
+        for (label, media_box, expected) in [
+            ("below", [300., 200., 200., 100.], [320., 308.]),
+            ("flip", [300., 500., 200., 70.], [320., 452.]),
+            ("off left", [-300., 200., 50., 100.], [8., 308.]),
+            ("off right", [900., 200., 50., 100.], [632., 308.]),
+            ("off top", [300., -300., 200., 70.], [320., 8.]),
+            ("off bottom", [300., 900., 200., 70.], [320., 552.]),
+        ] {
+            assert_eq!(place(media_box, size, area), expected, "{label}");
+        }
+        let fractional_area = [8.25, 8.25, 783.5, 583.5];
+        let fractional_size = [160.2, 40.2];
+        let at = place([2000., 2000., 50., 50.], fractional_size, fractional_area);
+        assert!(at[0] <= fractional_area[0] + fractional_area[2] - fractional_size[0]);
+        assert!(at[1] <= fractional_area[1] + fractional_area[3] - fractional_size[1]);
+    }
+
+    #[test]
+    fn player_anchor_tracks_active_media_camera_and_move_preview() {
+        let (mut core, _, _) = setup();
+        let video = library::item("video", Kind::Video, 200., 150.);
+        let other = library::item("other", Kind::Image, 600., 200.);
+        core.dispatch(Event::Open(Board::from_items("Board", vec![video.clone(), other], 1).unwrap()), &Default::default());
+        media::open(&mut core, "video");
+        core.selection = vec!["other".into()];
+        let area = [8., 8., 1184., 984.];
+        let size = [100., 40.];
+        core.set_camera(crate::camera::Camera { x: 0., y: 0., zoom: 1., flip_x: false });
+        assert_eq!(position(&core, size, area), Some([270., 318.]));
+        core.set_camera(crate::camera::Camera { x: 40., y: 20., zoom: 2., flip_x: false });
+        assert_eq!(position(&core, size, area), Some([630., 648.]));
+        let mut moved = video;
+        moved.x += 25.;
+        moved.y += 30.;
+        core.board.as_mut().unwrap().preview(vec![moved]);
+        assert_eq!(position(&core, size, area), Some([680., 708.]));
+    }
+
+    #[test]
     fn player_state_roundtrip() {
         let (mut core, _, _) = setup();
         let mut vid = library::item("v1", Kind::Video, 0.0, 0.0);
@@ -310,6 +384,44 @@ mod tests {
         );
         let gif_resumed = handle(&mut core, "player:toggle", Value::Click);
         assert!(gif_resumed.iter().any(|e| matches!(e, Effect::Media { playing: true, seek: Some(t), .. } if t.abs() < 1e-6)));
+    }
+
+    #[test]
+    fn selecting_a_gif_shows_a_scrubbable_player_until_deselected() {
+        let (mut core, _, _) = setup();
+        let gif = library::item("g1", Kind::Gif, 0.0, 0.0);
+        let center = [gif.width / 2.0, gif.height / 2.0];
+        let state = Default::default();
+        core.dispatch(Event::Open(Board::from_items("Board", vec![gif], 1).unwrap()), &state);
+        core.dispatch(Event::Viewport([0.0, 0.0, 800.0, 600.0]), &state);
+        core.set_camera(crate::camera::Camera { x: 0.0, y: 0.0, zoom: 1.0, flip_x: false });
+        let click = crate::gesture::Pointer {
+            at: center,
+            button: crate::gesture::Button::Left,
+            clicks: 1,
+            shift: false,
+            alt: false,
+            cmd: false,
+            ctrl: false,
+            space: false,
+            held: None,
+            pressure: None,
+        };
+        let mut effects = core.dispatch(Event::PointerDown(click), &state);
+        effects.extend(core.dispatch(Event::PointerUp(click), &state));
+        assert!(effects.iter().any(|e| matches!(e, Effect::Media { id, playing: false, .. } if id == "g1")));
+        core.dispatch(Event::MediaProgress { id: "g1".into(), playing: true, time: 0.0, duration: 4.0 }, &state);
+
+        assert!(matches!(
+            build(&core).unwrap().find("player:seek").unwrap().widget,
+            Widget::Slider { min: 0.0, max: 3.0, .. }
+        ));
+        let effects = handle(&mut core, "player:seek", Value::Number(1.8));
+        assert!(effects.iter().any(|e| matches!(e, Effect::Media { playing: false, seek: Some(2.0), .. })));
+
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Run(Action::ClearSelection), &state);
+        assert!(build(&core).is_none());
     }
 
     #[test]

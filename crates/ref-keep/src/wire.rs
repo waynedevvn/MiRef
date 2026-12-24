@@ -146,6 +146,51 @@ pub enum ToKeeper {
         snapshot: Option<Entry>,
         comment_snapshot: Option<Entry>,
     },
+    /// Store `card` (empty: delete it) if the stored card revision is `base` (0: none yet) and `rev >= base`.
+    /// Answered by `CardAck`.
+    CardPut {
+        keep: [u8; 16],
+        base: u64,
+        rev: u64,
+        card: Vec<u8>,
+    },
+    /// Ask for the stored card. Answered by `Card`, or by `CardAck` when refused.
+    CardGet {
+        keep: [u8; 16],
+    },
+    /// List the cards of the signed-in account's boards. Answered by one or more `Mine`, or by `CardAck` with an
+    /// all-zero `keep` when refused.
+    Mine,
+    /// Account key register: `gen` 0 reads, else store `(gen, kid)` if the stored `gen` is `base`. Answered by `KeyReg`.
+    KeyReg {
+        base: u32,
+        r#gen: u32,
+        kid: [u8; 8],
+    },
+    /// Ask the account's other devices to add this one (empty `req`: take the request back). Answered by `DeviceAck`.
+    DeviceAsk {
+        id: [u8; 16],
+        req: Vec<u8>,
+    },
+    /// Answer another device's request. Answered by `DeviceAck`.
+    DeviceAnswer {
+        id: [u8; 16],
+        ans: Vec<u8>,
+    },
+    /// Sign in as Google account `sub` without a token: the keeper accepts it from a device whose token of that account
+    /// it verified before, and which it heard from since. Answered by `Account`. An empty `sub` makes the keeper
+    /// forget the device (sign-out).
+    AccountResume {
+        sub: String,
+    },
+}
+
+/// One board in [`FromKeeper::Mine`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardRow {
+    pub keep: [u8; 16],
+    pub rev: u64,
+    pub card: Vec<u8>,
 }
 
 /// Keeper -> client control-stream messages. Append-only enum.
@@ -196,6 +241,57 @@ pub enum FromKeeper {
     Account {
         ok: bool,
         why: u8,
+    },
+    /// `more` is set on all but the last frame. `active` and `off` are the account's board counts and `limit` the
+    /// most it may have of each.
+    Mine {
+        cards: Vec<CardRow>,
+        more: bool,
+        active: u32,
+        off: u32,
+        limit: u32,
+    },
+    /// Result of `CardPut`, and the refusal of `CardGet` and `Mine`. `rev` is the stored card revision for
+    /// `REASON_OK` and `REASON_STALE_REV`, else 0.
+    CardAck {
+        keep: [u8; 16],
+        why: u8,
+        rev: u64,
+    },
+    /// The stored card; empty when there is none.
+    Card {
+        keep: [u8; 16],
+        rev: u64,
+        card: Vec<u8>,
+    },
+    /// The account's key register after the call (`gen` 0: none).
+    KeyReg {
+        why: u8,
+        r#gen: u32,
+        kid: [u8; 8],
+    },
+    /// Result of `DeviceAsk` and `DeviceAnswer`.
+    DeviceAck {
+        id: [u8; 16],
+        why: u8,
+        left_ms: u64,
+    },
+    /// Another device of the account (`node`) asks to be added.
+    DeviceAsk {
+        id: [u8; 16],
+        node: [u8; 32],
+        req: Vec<u8>,
+        left_ms: u64,
+    },
+    /// The answer of `from` to this device's request.
+    DeviceAnswer {
+        id: [u8; 16],
+        from: [u8; 32],
+        ans: Vec<u8>,
+    },
+    /// A request ended (answered, taken back or expired).
+    DeviceGone {
+        id: [u8; 16],
     },
 }
 

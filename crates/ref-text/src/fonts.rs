@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 const REGULAR: &[u8] = include_bytes!("../fonts/OpenSans-Regular.ttf");
 const BOLD: &[u8] = include_bytes!("../fonts/OpenSans-Bold.ttf");
 /// PureRef ships Open Sans Light, Regular and Bold; Light keeps its 300-weight notes from turning Regular.
+#[cfg(not(feature = "embed"))]
 const LIGHT: &[u8] = include_bytes!("../fonts/OpenSans-Light.ttf");
+#[cfg(feature = "embed")]
+const LIGHT: &[u8] = REGULAR;
 const BUNDLED: &str = "Open Sans";
 /// Tried first for characters the chosen font lacks, before the other installed fonts.
 const FALLBACKS: [&str; 8] = ["Noto Sans", "Segoe UI", "Arial", "Helvetica Neue", "Helvetica", "DejaVu Sans", "Liberation Sans", "Noto Sans Symbols"];

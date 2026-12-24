@@ -3,7 +3,7 @@
 //! `19-main-menu`, `20-table`, `21-comments`, `22-layers`, `23-media-player`, `25-arrange`,
 //! `26-empty-board`). All labels, icons and availability live in `ref-core`.
 use super::*;
-use ref_core::panels::{context, menu};
+use ref_core::panels::{context, menu, player};
 use ref_core::select::CanvasCursor;
 use ref_core::theme;
 use ref_core::ui::{Node as UiNode, Panel, Value, Widget};
@@ -23,6 +23,8 @@ const SUB_DROPDOWN_W: f32 = 226.;
 const CTX_ITEM_W: f32 = 242.;
 /// Width of the canvas right-click menu (`.ctx-menu-canvas` in `18-context-menu.html`).
 const CTX_CANVAS_W: f32 = 236.;
+/// Minimum width of a context submenu (`.miref-slot-context-submenu`).
+const CTX_SUBMENU_MIN_W: f32 = 210.;
 /// Width of the single-selection properties inspector (`.prop-inspector` in `17-properties.html`).
 const PROP_SINGLE_W: f32 = 304.;
 /// Width of the multi-selection properties inspector (`.multi-inspector` in `25-arrange.html`).
@@ -152,6 +154,9 @@ pub struct ShellUi {
     pub(crate) pending_focus: Option<String>,
     /// Logical window bounds of interactive overlay controls collected during prepaint while click-through is on.
     pub(crate) overlay_rects: std::rc::Rc<std::cell::RefCell<Vec<platform::InteractiveRect>>>,
+    /// Left edge of the app-menu button inside the tab strip (set by `WindowHost` each frame), so the
+    /// menu bar opens right under it.
+    pub(crate) strip_lead_x: Cell<f32>,
 }
 
 fn dropdown_left(category: &str) -> f32 {
@@ -170,8 +175,6 @@ fn menu_surface(id: &'static str, width: f32) -> Stateful<Div> {
     div()
         .id(id)
         .w(px(width))
-        .max_h(px(theme::DIALOG_MAX_H))
-        .overflow_y_scroll()
         .p(px(theme::SPACE_5))
         .rounded(px(theme::MENU_R))
         .bg(col(theme::MENU_BG))
@@ -196,6 +199,8 @@ fn submenu_offset(dropdown: &ref_core::ui::Node, anchor: Option<&str>) -> f32 {
         }
         y += match child.widget {
             ref_core::ui::Widget::Divider => theme::BORDER_W + theme::SPACE_4 * 2. + theme::SPACE_1,
+            ref_core::ui::Widget::Text { .. } if child.id == "ctx:head" || child.id.starts_with("ctx:sec:") => 22. + theme::SPACE_1,
+            ref_core::ui::Widget::Row { .. } if child.id == "ctx:reactions" => theme::CTL_SM + theme::SPACE_3 + theme::SPACE_5 + theme::SPACE_1,
             _ => theme::CTL_SM + theme::SPACE_1,
         };
     }
@@ -220,16 +225,61 @@ fn strip_actions_width(right: &UiNode) -> f32 {
     w + theme::SPACE_8
 }
 
-/// Left edge and top of a context submenu: right of the primary menu, flipped to its left when the
-/// window has no room; top aligned with the trigger row (vertical clamping happens in the layout).
-fn submenu_origin(primary_left: f32, row_top: f32, width: f32, window_w: f32, min_top: f32) -> (f32, f32) {
-    let right = primary_left + width + theme::SPACE_6;
-    let left = if right + width + theme::SPACE_8 > window_w {
-        (primary_left - width - theme::SPACE_6).max(theme::SPACE_8)
+/// Placement result for a cascading submenu beside its parent menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SubmenuPlacement {
+    pub(crate) left: f32,
+    pub(crate) top: f32,
+    pub(crate) max_h: f32,
+    pub(crate) flipped: bool,
+}
+
+/// Place a cascading submenu beside its parent menu:
+/// - Lines the submenu's first item up with the hovered row (`row_top - first_item_offset`).
+/// - Shifts UP just enough if it would overflow the bottom edge with `margin`, never down
+///   (except clamping to `min_top`).
+/// - Flips to the left side of the parent menu when there is no room on the right.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn place_submenu(
+    parent_left: f32,
+    parent_width: f32,
+    row_top: f32,
+    first_item_offset: f32,
+    sub_width: f32,
+    sub_height: f32,
+    window_size: [f32; 2],
+    min_top: f32,
+    margin: f32,
+    gap: f32,
+) -> SubmenuPlacement {
+    let right = parent_left + parent_width + gap;
+    let max_right = window_size[0] - margin;
+    let flipped = right + sub_width > max_right;
+    let raw_left = if flipped { parent_left - sub_width - gap } else { right };
+    let max_left = (max_right - sub_width).max(margin);
+    // A left flip keeps its gap to the parent before the window margin: the margin may shrink
+    // to 0 so the panels never touch.
+    let min_left = if flipped { raw_left.clamp(0.0, margin) } else { margin };
+    let left = raw_left.clamp(min_left, max_left.max(min_left));
+
+    let max_bottom = window_size[1] - margin;
+    let avail_h = (max_bottom - min_top).max(0.0);
+    let used_h = sub_height.min(avail_h);
+    let desired_top = row_top - first_item_offset;
+    let max_top = (max_bottom - used_h).max(min_top);
+    let top = desired_top.min(max_top).max(min_top);
+    let max_h = (max_bottom - top).max(0.0);
+    SubmenuPlacement { left, top, max_h, flipped }
+}
+
+/// Offset from a submenu surface's top edge to the top of its first clickable item.
+fn submenu_first_item_offset(sub: &ref_core::ui::Node) -> f32 {
+    let pad = theme::SPACE_5 + theme::BORDER_W;
+    if sub.children.first().is_some_and(|n| n.id.starts_with("ctx:sec:")) {
+        pad + 22.0 + theme::SPACE_1
     } else {
-        right
-    };
-    (left, row_top.max(min_top))
+        pad
+    }
 }
 
 fn panel_surface(id: &'static str, width: f32) -> Stateful<Div> {
@@ -247,6 +297,19 @@ fn panel_surface(id: &'static str, width: f32) -> Stateful<Div> {
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
 }
 
+impl Studio {
+    /// A click outside closes every open menu level at once (Esc still closes one level).
+    fn dismiss_all_menus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // ClosePopover drops one level per call (deepest submenu first); repeat until nothing is open.
+        for _ in 0..6 {
+            if self.core.popover_id().is_none() {
+                break;
+            }
+            self.dispatch_event(Event::Run(Action::ClosePopover), window, cx);
+        }
+    }
+}
+
 pub(crate) fn menu_dismiss_backdrop(id: &'static str, cx: &mut Context<Studio>) -> AnyElement {
     div()
         .id(id)
@@ -257,14 +320,14 @@ pub(crate) fn menu_dismiss_backdrop(id: &'static str, cx: &mut Context<Studio>) 
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
-                this.dispatch_event(Event::Run(Action::ClosePopover), window, cx);
+                this.dismiss_all_menus(window, cx);
             }),
         )
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
-                this.dispatch_event(Event::Run(Action::ClosePopover), window, cx);
+                this.dismiss_all_menus(window, cx);
             }),
         )
         .into_any_element()
@@ -324,6 +387,18 @@ impl Studio {
         let width = strip_actions_width(right);
         let el = ui_view::render(self, right, Panel::TopBar, window, cx);
         Some((el, width))
+    }
+
+    /// The app-menu button (`topbar:menu`) for the tab strip's leading edge, with its width. With the
+    /// strip shown it lives there and opens the menu downward, instead of floating over the board.
+    /// Shells with a native system menu bar (macOS) have no in-app menu button.
+    pub(crate) fn strip_lead(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<(AnyElement, f32)> {
+        if cfg!(target_os = "macos") {
+            return None;
+        }
+        let button = ref_core::panels::topbar::app_menu_button(&self.core);
+        let el = ui_view::render(self, &button, Panel::TopBar, window, cx);
+        Some((el, theme::CTL_H + theme::SPACE_8))
     }
 
     pub(crate) fn left_panel_width(&self) -> Option<f32> {
@@ -411,8 +486,16 @@ impl Studio {
         let strip_top = tab_strip::offset(self);
         let topbar = self.core.panel(Panel::TopBar).filter(|_| top_shown);
         if let Some(topbar) = &topbar {
-            if let Some(left) = topbar.children.iter().find(|n| n.id == "topbar:left") {
-                let el = ui_view::render(self, left, Panel::TopBar, window, cx);
+            // With the strip shown, the app-menu button sits in it (`strip_lead`), not here.
+            let left = topbar.children.iter().find(|n| n.id == "topbar:left").map(|left| {
+                let mut left = left.clone();
+                if tab_strip::visible(self) {
+                    left.children.retain(|c| c.id != "topbar:menu");
+                }
+                left
+            });
+            if let Some(left) = left.filter(|l| !l.children.is_empty()) {
+                let el = ui_view::render(self, &left, Panel::TopBar, window, cx);
                 out.push(
                     div()
                         .absolute()
@@ -558,20 +641,32 @@ impl Studio {
         }
 
         // Floating media playback bar (23-media-player.html).
-        if let Some(player) = self.core.panel(Panel::Player).filter(|_| bottom_shown) {
-            let rendered = ui_view::render(self, &player, Panel::Player, window, cx);
-            let el = self.track_interactive_rect(rendered);
+        if let Some(media_box) = player::media_screen_box(&self.core)
+            && let Some(node) = self.core.panel(Panel::Player)
+        {
+            let rendered = ui_view::render(self, &node, Panel::Player, window, cx);
+            let mut el = self.track_interactive_rect(rendered);
             out.push(
-                div()
-                    .absolute()
-                    .bottom(px(64.))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .when(bottom_alpha < 1., |d| d.opacity(bottom_alpha))
-                    .child(el)
-                    .into_any_element(),
+                canvas(
+                    move |bounds, window, cx| {
+                        let measured = el.layout_as_root(
+                            gpui_kit::size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                            window,
+                            cx,
+                        );
+                        let [x, y] = player::place(
+                            media_box,
+                            [measured.width.into(), measured.height.into()],
+                            [0., strip_top, bounds.size.width.into(), (f32::from(bounds.size.height) - strip_top).max(0.)],
+                        );
+                        el.prepaint_at(bounds.origin + point(px(x), px(y)), window, cx);
+                        el
+                    },
+                    |_, mut el, window, cx| el.paint(window, cx),
+                )
+                .absolute()
+                .inset_0()
+                .into_any_element(),
             );
         }
 
@@ -579,7 +674,9 @@ impl Studio {
         out.extend(self.render_side_panels(left_shown, right_shown, left_alpha, right_alpha, window, cx));
 
         // Overlay HUD and Focus mode exit hint (12-focus-mode.html, 13-overlay-mode.html).
-        if let Some(overlay) = self.core.panel(Panel::Overlay) {
+        if self.core.active_dialog() != Some(Panel::Overlay)
+            && let Some(overlay) = self.core.panel(Panel::Overlay)
+        {
             out.push(self.render_overlay_panel(&overlay, window, cx));
         }
 
@@ -1387,6 +1484,7 @@ impl Studio {
                         .h(px(total_h))
                         .flex()
                         .justify_center()
+                        .block_mouse_except_scroll()
                         .cursor(CursorStyle::ResizeLeftRight)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1424,6 +1522,7 @@ impl Studio {
                         .h(px(hit))
                         .flex()
                         .items_center()
+                        .block_mouse_except_scroll()
                         .cursor(CursorStyle::ResizeUpDown)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1532,32 +1631,46 @@ impl Studio {
         out
     }
 
-    fn render_main_menu(
+    pub(super) fn render_main_menu(
         &mut self,
         tree: &ref_core::ui::Node,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut elements = vec![menu_dismiss_backdrop("main-menu-backdrop", cx)];
-        let top_bar_y = tab_strip::offset(self) + theme::TITLEBAR_H + theme::SPACE_12;
+        // Under the floating menu button, or straight under the tab strip that holds it.
+        let in_strip = tab_strip::visible(self);
+        let top_bar_y = if in_strip {
+            tab_strip::offset(self) + theme::SPACE_6
+        } else {
+            theme::TITLEBAR_H + theme::SPACE_12
+        };
+        let bar_left = if in_strip { self.shell_ui.strip_lead_x.get() } else { theme::SPACE_14 };
         if let Some(bar) = tree.children.first() {
             let bar_el = ui_view::render(self, bar, Panel::MainMenu, window, cx);
             elements.push(
                 div()
                     .absolute()
                     .top(px(top_bar_y))
-                    .left(px(theme::SPACE_14))
+                    .left(px(bar_left))
                     .child(bar_el)
                     .into_any_element(),
             );
         }
         let cat = menu::active_category(&self.core).unwrap_or("file");
-        let drop_x = dropdown_left(cat).min((self.size[0] - MAIN_DROPDOWN_W - theme::SPACE_14).max(theme::SPACE_14));
+        let title_x = ui_view::menubar_title_x(cat).unwrap_or_else(|| dropdown_left(cat));
+        let max_menu_w = (self.size[0] - 2.0 * theme::SPACE_8).max(120.0);
+        let drop_w = tree
+            .children
+            .get(1)
+            .map(|d| ui_view::measure_menu_width(d, &[], MAIN_DROPDOWN_W, max_menu_w, window))
+            .unwrap_or(MAIN_DROPDOWN_W);
+        let drop_x = title_x.min((self.size[0] - drop_w - theme::SPACE_8).max(theme::SPACE_8));
         let drop_y = top_bar_y + theme::TITLEBAR_H;
         if let Some(dropdown) = tree.children.get(1) {
             let content = ui_view::render(self, dropdown, Panel::MainMenu, window, cx);
             elements.push(
-                menu_surface("main-dropdown", MAIN_DROPDOWN_W)
+                menu_surface("main-dropdown", drop_w)
                     .absolute()
                     .top(px(drop_y))
                     .left(px(drop_x))
@@ -1566,21 +1679,27 @@ impl Studio {
             );
         }
         if let (Some(dropdown), Some(submenu)) = (tree.children.get(1), tree.children.get(2)) {
-            let raw_x = drop_x + MAIN_DROPDOWN_W + theme::SPACE_6;
-            let sub_x = if raw_x + SUB_DROPDOWN_W + theme::SPACE_14 > self.size[0] {
-                (drop_x - SUB_DROPDOWN_W - theme::SPACE_6).max(theme::SPACE_14)
-            } else {
-                raw_x
-            };
-            let est_h = (submenu.children.len() as f32) * theme::CTL_SM + theme::SPACE_14;
-            let raw_y = drop_y + submenu_offset(dropdown, None);
-            let sub_y = raw_y.min((self.size[1] - est_h - theme::SPACE_14).max(drop_y));
+            let sub_w = ui_view::measure_menu_width(submenu, &[], SUB_DROPDOWN_W, max_menu_w, window);
+            let sub_h = crate::item_drag::menu_panel_height(submenu);
+            let row_top = drop_y + theme::SPACE_5 + theme::BORDER_W + submenu_offset(dropdown, None);
+            let place = place_submenu(
+                drop_x,
+                drop_w,
+                row_top,
+                submenu_first_item_offset(submenu),
+                sub_w,
+                sub_h,
+                self.size,
+                drop_y,
+                theme::SPACE_8,
+                theme::SPACE_6,
+            );
             let content = ui_view::render(self, submenu, Panel::MainMenu, window, cx);
             elements.push(
-                menu_surface("sub-dropdown", SUB_DROPDOWN_W)
+                menu_surface("sub-dropdown", sub_w)
                     .absolute()
-                    .top(px(sub_y))
-                    .left(px(sub_x))
+                    .top(px(place.top))
+                    .left(px(place.left))
                     .child(content)
                     .into_any_element(),
             );
@@ -1594,7 +1713,7 @@ impl Studio {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        // A trailing `ctx:submenu` child is the open submenu: painted beside the primary menu.
+        // Trailing `ctx:submenu` / `ctx:submenu2` children are open cascading columns painted beside their parent.
         let mut primary = full.clone();
         let take_col = |primary: &mut ref_core::ui::Node, id: &str| {
             primary.children.iter().position(|c| c.id == id).map(|i| primary.children.remove(i))
@@ -1605,13 +1724,19 @@ impl Studio {
         let Some(([x, y], is_item)) = context::position(&self.core) else {
             return Vec::new();
         };
-        let width = if is_item { CTX_ITEM_W } else { CTX_CANVAS_W };
-        let extra_targets = if is_item {
-            crate::item_drag::item_context_menu_target_count(self, tree, cx)
+        let min_primary_w = if is_item { CTX_ITEM_W } else { CTX_CANVAS_W };
+        let max_menu_w = (self.size[0] - 2.0 * theme::SPACE_8).max(120.0);
+        let extra_labels: Vec<String> = if is_item && self.tabs_enabled() && self.core.board_visible() && !self.core.selection().is_empty() {
+            crate::item_drag::copy_targets_for(self.tab, self.core.board_id(), cx)
+                .into_iter()
+                .map(|(_, title)| ref_core::i18n::trf("Copy to {board}", &[("board", &title)]))
+                .collect()
         } else {
-            0
+            Vec::new()
         };
-        let min_top = theme::SPACE_12 + tab_strip::offset(self);
+        let extra_targets = extra_labels.len();
+        let width = ui_view::measure_menu_width(tree, &extra_labels, min_primary_w, max_menu_w, window);
+        let min_top = theme::SPACE_8 + tab_strip::offset(self);
         let layout = crate::item_drag::context_menu_layout(
             [x, y],
             self.size,
@@ -1621,7 +1746,7 @@ impl Studio {
             extra_targets,
         );
         let content = ui_view::render(self, tree, Panel::ContextMenu, window, cx);
-        // `anchored` measures the real menu and snaps it inside the window (estimates can be short).
+        // `anchored` measures the real menu and snaps it inside the window (8px margin).
         let snap = |left: f32, top: f32, surface: Stateful<Div>| {
             anchored()
                 .position(point(px(left), px(top)))
@@ -1635,31 +1760,77 @@ impl Studio {
                 .child(surface)
                 .into_any_element()
         };
+        let surface_with_probe = |surface_id: &'static str, w: f32, content: AnyElement| {
+            let key = surface_id.to_owned();
+            menu_surface(surface_id, w)
+                .relative()
+                .child(
+                    gpui::canvas(
+                        move |bounds, window, _| {
+                            let rect = [
+                                f32::from(bounds.origin.x),
+                                f32::from(bounds.origin.y),
+                                f32::from(bounds.size.width),
+                                f32::from(bounds.size.height),
+                            ];
+                            ui_view::record_ctx_rect(key.clone(), rect, window);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .child(content)
+        };
         let mut out = vec![
             menu_dismiss_backdrop("context-menu-backdrop", cx),
             snap(
                 layout.left,
                 layout.top,
-                menu_surface("context-menu", width).max_h(px(layout.max_h)).child(content),
+                surface_with_probe("context-menu", width, content),
             ),
         ];
-        // Each open level is its own column beside the previous one, top aligned with its trigger row.
-        let mut parent: (&ref_core::ui::Node, f32, f32) = (tree, layout.left, layout.top);
+        // Each open level is its own column beside the previous one; first item lines up with the hovered row.
+        let mut parent: (&str, &ref_core::ui::Node, f32, f32, f32) = ("context-menu", tree, layout.left, layout.top, width);
         let submenu_levels = [("context-submenu", submenu.as_ref()), ("context-submenu-2", submenu2.as_ref())];
         for (surface_id, col) in submenu_levels {
             let Some(sub) = col else { break };
-            let (parent_node, parent_left, parent_top) = parent;
-            let row_top = parent_top + theme::SPACE_5 + theme::BORDER_W + submenu_offset(parent_node, sub.anchor.as_deref());
-            let (sub_left, sub_top) = submenu_origin(parent_left, row_top, width, self.size[0], min_top);
-            let sub_layout =
-                crate::item_drag::context_menu_layout([sub_left, sub_top], self.size, min_top, width, sub, 0);
+            let (parent_surface_id, parent_node, est_parent_left, est_parent_top, est_parent_w) = parent;
+            // Left/width come from our own placement: the probe rect sits inside the panel padding,
+            // which shifted every submenu by the padding (wide gap on the right, none on a left flip).
+            let parent_top = ui_view::ctx_rect(parent_surface_id).map_or(est_parent_top, |[_, y, _, _]| y);
+            let (parent_left, parent_w) = (est_parent_left, est_parent_w);
+            let row_top = sub
+                .anchor
+                .as_deref()
+                .and_then(|id| ui_view::ctx_rect(id).map(|[_, ry, _, _]| ry))
+                .unwrap_or_else(|| {
+                    parent_top + theme::SPACE_5 + theme::BORDER_W + submenu_offset(parent_node, sub.anchor.as_deref())
+                });
+            let sub_w = ui_view::measure_menu_width(sub, &[], CTX_SUBMENU_MIN_W, max_menu_w, window);
+            // Measure panel height strictly from this submenu's rows + padding (never reuse another submenu's cached height).
+            let sub_h = crate::item_drag::menu_panel_height(sub);
+            let place = place_submenu(
+                parent_left,
+                parent_w,
+                row_top,
+                submenu_first_item_offset(sub),
+                sub_w,
+                sub_h,
+                self.size,
+                min_top,
+                theme::SPACE_8,
+                theme::SPACE_6,
+            );
             let content = ui_view::render(self, sub, Panel::ContextMenu, window, cx);
-            out.push(snap(
-                sub_left,
-                sub_layout.top,
-                menu_surface(surface_id, width).max_h(px(sub_layout.max_h)).child(content),
-            ));
-            parent = (sub, sub_left, sub_layout.top);
+            out.push(
+                surface_with_probe(surface_id, sub_w, content)
+                    .absolute()
+                    .left(px(place.left))
+                    .top(px(place.top))
+                    .into_any_element(),
+            );
+            parent = (surface_id, sub, place.left, place.top, sub_w);
         }
         out
     }
@@ -1697,5 +1868,83 @@ mod strip_actions_tests {
         assert!(topbar.children.iter().find(|n| n.id == "topbar:left").is_none());
         let found = topbar.children.iter().find(|n| n.id == "topbar:right").unwrap();
         assert!(strip_actions_width(found) > 0.0);
+    }
+
+    #[test]
+    fn place_submenu_aligns_first_item_clamps_bottom_and_flips_left() {
+        let win = [1280.0, 800.0];
+        let top = super::place_submenu(200.0, 242.0, 120.0, 6.0, 220.0, 160.0, win, 12.0, 8.0, 6.0);
+        assert!(!top.flipped);
+        assert_eq!(top.left, 200.0 + 242.0 + 6.0);
+        assert_eq!(top.top, 114.0);
+        assert_eq!(top.top + 6.0, 120.0);
+
+        let headed = super::place_submenu(200.0, 242.0, 180.0, 28.0, 436.0, 320.0, win, 12.0, 8.0, 6.0);
+        assert_eq!(headed.top, 152.0);
+        assert!(!headed.flipped);
+
+        let bottom = super::place_submenu(200.0, 242.0, 700.0, 6.0, 220.0, 240.0, win, 12.0, 8.0, 6.0);
+        assert_eq!(bottom.top, 800.0 - 8.0 - 240.0);
+        assert_eq!(bottom.top + 240.0, 792.0);
+
+        let flipped = super::place_submenu(950.0, 242.0, 200.0, 6.0, 220.0, 160.0, win, 12.0, 8.0, 6.0);
+        assert!(flipped.flipped);
+        assert_eq!(flipped.left, 950.0 - 220.0 - 6.0);
+
+        let tall = super::place_submenu(200.0, 242.0, 400.0, 6.0, 220.0, 950.0, win, 12.0, 8.0, 6.0);
+        assert_eq!(tall.top, 12.0);
+        assert_eq!(tall.max_h, 800.0 - 8.0 - 12.0);
+    }
+
+    #[test]
+    fn three_row_submenu_near_window_bottom_fits_all_rows_with_8px_margin() {
+        let btn = |id: &str, label: &str, sc: Option<&str>| UiNode {
+            id: id.into(),
+            widget: Widget::Button {
+                label: label.into(),
+                icon: None,
+                shortcut: sc.map(str::to_owned),
+                selected: false,
+                danger: false,
+                disabled: false,
+                swatch: None,
+            },
+            children: Vec::new(),
+            highlight: Vec::new(),
+            anchor: None,
+            checked: None,
+        };
+        let export_sub = UiNode::with(
+            "ctx:submenu",
+            Widget::Menu,
+            vec![
+                btn("ctx:copy-as-image", "Copy as image", None),
+                btn("ctx:export-each", "Export each image…", None),
+                btn("ctx:export-png", "Export selection as PNG…", Some("⌘E")),
+            ],
+        );
+        let win = [1280.0, 800.0];
+        let min_top = theme::SPACE_8;
+        let margin = theme::SPACE_8;
+        let row_top = win[1] - 20.0;
+        let sub_h = crate::item_drag::menu_panel_height(&export_sub);
+        let min_expected_h = 3.0 * theme::CTL_SM + 2.0 * (theme::SPACE_5 + theme::BORDER_W);
+        assert!(sub_h >= min_expected_h, "sub_h {sub_h} < 3 rows + padding {min_expected_h}");
+
+        let place = super::place_submenu(
+            200.0,
+            242.0,
+            row_top,
+            super::submenu_first_item_offset(&export_sub),
+            260.0,
+            sub_h,
+            win,
+            min_top,
+            margin,
+            theme::SPACE_6,
+        );
+        assert!(place.top >= min_top);
+        assert!(place.top + sub_h <= win[1] - margin + 0.01, "bottom {} > {}", place.top + sub_h, win[1] - margin);
+        assert!(place.max_h >= sub_h - 0.01, "max_h {} < sub_h {}", place.max_h, sub_h);
     }
 }

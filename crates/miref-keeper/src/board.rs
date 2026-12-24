@@ -4,12 +4,13 @@ use crate::blobs::BlobBackend;
 use crate::limits::{AccountsMode, Limits, RateLimiter};
 use crate::store::{BoardMeta, BoardStore};
 use anyhow::Result;
+use ref_keep::account::{MAX_CARD_BYTES, cap_account};
 use ref_keep::entry::{Entry, KIND_COMMENT_SNAPSHOT, KIND_COMMENT_UPDATE, KIND_SNAPSHOT, KIND_UPDATE, verify_entry};
 use ref_keep::record::{Acl, Head, SignedKeep, verify, verify_head_next};
 use ref_keep::wire::{
-    FromKeeper, LinkProof, REASON_BAD_REQUEST, REASON_BAD_SIGNATURE, REASON_LINK_EXPIRED,
-    REASON_NO_WRITE, REASON_NOT_ALLOWED, REASON_OVER_LIMIT, REASON_RATE_LIMITED,
-    REASON_STALE_EPOCH, REASON_STALE_REV, REASON_TURNED_OFF, State, ToKeeper, verify_link_proof,
+    CardRow, FromKeeper, LinkProof, REASON_BAD_REQUEST, REASON_BAD_SIGNATURE, REASON_BUSY, REASON_LINK_EXPIRED,
+    REASON_NO_WRITE, REASON_NOT_ALLOWED, REASON_OK, REASON_OVER_LIMIT, REASON_RATE_LIMITED,
+    REASON_SIGN_IN_NEEDED, REASON_STALE_EPOCH, REASON_STALE_REV, REASON_TURNED_OFF, State, ToKeeper, verify_link_proof,
 };
 use ref_keep::PROTOCOL_VERSION;
 use std::collections::{HashMap, HashSet};
@@ -44,6 +45,8 @@ pub enum Target {
     Caller,
     Others,
     Node([u8; 32]),
+    /// Every connection of the account that sent the add-device cap, except those of `except`'s device.
+    Account { account: [u8; 16], except: [u8; 32] },
 }
 
 /// Effective rights of an open subscriber after passing auth and link-expiry checks.
@@ -56,9 +59,16 @@ pub struct CallerRight {
     pub is_link: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Subscriber {
-    link: Option<[u8; 32]>,
+/// How an open session got in. Rights are looked up in the current ACL on every use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Session {
+    /// As a listed device.
+    Node,
+    /// With a link proof for this link key.
+    Link([u8; 32]),
+    /// With a proof for the account entry's key: read-only, plus the rights of the device's own entry once it
+    /// has one.
+    Account([u8; 32]),
 }
 
 /// In-memory handle for one kept board, backed by [`BoardStore`] and [`BlobBackend`].
@@ -70,7 +80,7 @@ pub struct Board {
     head: Head,
     acl: Acl,
     state: State,
-    subscribers: HashMap<[u8; 32], Subscriber>,
+    subscribers: HashMap<[u8; 32], Session>,
     /// Nodes whose link session expired; refused with `REASON_LINK_EXPIRED` until they open again.
     expired: HashSet<[u8; 32]>,
     limits: Arc<Limits>,
@@ -152,11 +162,65 @@ impl Board {
         self.subscribers.keys().copied().collect()
     }
 
-    fn is_subscriber_expired(&self, node: &[u8; 32], sub: Subscriber, now_ms: u64) -> bool {
-        match sub.link {
-            None => self.acl.node(node).is_some_and(|n| n.expires_ms.is_some_and(|exp| now_ms >= exp)),
-            Some(link_key) => self.acl.link(&link_key).is_some_and(|l| l.expires_ms.is_some_and(|exp| now_ms >= exp)),
+    /// Rights of `node`'s `session` under the current ACL at `now_ms`, or why it has none any more.
+    fn session_right(&self, node: &[u8; 32], session: Session, now_ms: u64) -> std::result::Result<CallerRight, u8> {
+        let live = |exp: Option<u64>| if exp.is_some_and(|e| now_ms >= e) { Err(REASON_LINK_EXPIRED) } else { Ok(()) };
+        match session {
+            Session::Node => {
+                let n = self.acl.node(node).ok_or(REASON_NOT_ALLOWED)?;
+                live(n.expires_ms)?;
+                Ok(CallerRight { key: n.key, write: n.write, comment: n.comment, is_link: false })
+            }
+            Session::Link(key) => {
+                let l = self.acl.link(&key).ok_or(REASON_NOT_ALLOWED)?;
+                live(l.expires_ms)?;
+                Ok(CallerRight { key: l.key, write: l.write, comment: l.comment, is_link: true })
+            }
+            Session::Account(key) => self.session_right(node, Session::Node, now_ms).or_else(|_| {
+                if self.is_account_key(&key) {
+                    Ok(CallerRight { key, write: false, comment: false, is_link: false })
+                } else {
+                    Err(REASON_NOT_ALLOWED)
+                }
+            }),
         }
+    }
+
+    fn is_account_key(&self, key: &[u8; 32]) -> bool {
+        self.acl.account.as_ref().is_some_and(|a| &a.key == key)
+    }
+
+    /// The connection is signed in to the account this board is bound to.
+    fn check_account(&self, account: Option<[u8; 16]>) -> std::result::Result<(), u8> {
+        match account {
+            None => Err(REASON_SIGN_IN_NEEDED),
+            Some(a) if self.store.meta().account == Some(a) => Ok(()),
+            Some(_) => Err(REASON_NOT_ALLOWED),
+        }
+    }
+
+    /// True when `node`'s session rests only on the account entry, and a connection signed in to `account`
+    /// (or to none) may not use it.
+    fn account_session_lost(&self, node: &[u8; 32], account: Option<[u8; 16]>, now_ms: u64) -> bool {
+        matches!(self.subscribers.get(node), Some(Session::Account(_)))
+            && self.session_right(node, Session::Node, now_ms).is_err()
+            && self.check_account(account).is_err()
+    }
+
+    /// A connection of `node` is now signed in to `account` (or to none). A session opened with the proof of
+    /// another account goes on as the device's own entry; true when it has none and the session must end.
+    pub(crate) fn account_changed(&mut self, node: &[u8; 32], account: Option<[u8; 16]>, now_ms: u64) -> bool {
+        let lost = self.account_session_lost(node, account, now_ms);
+        if !lost && self.check_account(account).is_err()
+            && let Some(session @ Session::Account(_)) = self.subscribers.get_mut(node)
+        {
+            *session = Session::Node;
+        }
+        lost
+    }
+
+    fn is_subscriber_expired(&self, node: &[u8; 32], session: Session, now_ms: u64) -> bool {
+        self.session_right(node, session, now_ms) == Err(REASON_LINK_EXPIRED)
     }
 
     /// Evict any subscribed node whose node entry or link has reached its expiry at `now_ms`.
@@ -185,7 +249,7 @@ impl Board {
     pub fn try_bind_account(&mut self, node: &[u8; 32], account: [u8; 16]) {
         if self.limits.accounts == AccountsMode::Required
             && self.store.meta().account.is_none()
-            && self.subscribers.get(node).is_some_and(|s| s.link.is_none())
+            && self.subscribers.get(node) == Some(&Session::Node)
             && self.head.owners.contains(node)
         {
             let _ = self.store.set_account(account);
@@ -257,42 +321,29 @@ impl Board {
     }
 
     /// Check that `caller` is currently subscribed, still listed in the ACL, and
-    /// (for link callers) that the link has not expired at `now_ms`.
+    /// (for link callers) that the link has not expired at `now_ms`. A caller let in by the account entry must
+    /// also still be signed in to the board's account on this connection.
     /// Removes the subscriber on expiry or removal.
     pub fn check_subscriber(&mut self, caller: &Caller, now_ms: u64) -> std::result::Result<CallerRight, u8> {
-        let Some(sub) = self.subscribers.get(&caller.node).copied() else {
+        let Some(session) = self.subscribers.get(&caller.node).copied() else {
             if self.expired.contains(&caller.node) {
                 return Err(REASON_LINK_EXPIRED);
             }
             return Err(REASON_NOT_ALLOWED);
         };
-        match sub.link {
-            None => match self.acl.node(&caller.node) {
-                Some(n) => {
-                    if n.expires_ms.is_some_and(|exp| now_ms >= exp) {
-                        self.expire(&caller.node);
-                        return Err(REASON_LINK_EXPIRED);
-                    }
-                    Ok(CallerRight { key: n.key, write: n.write, comment: n.comment, is_link: false })
-                }
-                None => {
+        match self.session_right(&caller.node, session, now_ms) {
+            Ok(_) if self.account_session_lost(&caller.node, caller.account, now_ms) => {
+                Err(self.check_account(caller.account).err().unwrap_or(REASON_NOT_ALLOWED))
+            }
+            Ok(right) => Ok(right),
+            Err(why) => {
+                if why == REASON_LINK_EXPIRED {
+                    self.expire(&caller.node);
+                } else {
                     self.subscribers.remove(&caller.node);
-                    Err(REASON_NOT_ALLOWED)
                 }
-            },
-            Some(link_key) => match self.acl.link(&link_key) {
-                Some(l) => {
-                    if l.expires_ms.is_some_and(|exp| now_ms >= exp) {
-                        self.expire(&caller.node);
-                        return Err(REASON_LINK_EXPIRED);
-                    }
-                    Ok(CallerRight { key: l.key, write: l.write, comment: l.comment, is_link: true })
-                }
-                None => {
-                    self.subscribers.remove(&caller.node);
-                    Err(REASON_NOT_ALLOWED)
-                }
-            },
+                Err(why)
+            }
         }
     }
 
@@ -303,11 +354,11 @@ impl Board {
                 Target::Caller,
                 FromKeeper::Hello {
                     v: PROTOCOL_VERSION,
-                    caps: vec![ref_keep::cap_keep_comments()],
+                    caps: vec![ref_keep::cap_keep_comments(), cap_account(), ref_keep::cap_device_add()],
                     limits: self.limits.to_wire(),
                 },
             )],
-            ToKeeper::Account { .. } => vec![(
+            ToKeeper::Account { .. } | ToKeeper::AccountResume { .. } => vec![(
                 Target::Caller,
                 FromKeeper::Account { ok: false, why: REASON_NOT_ALLOWED },
             )],
@@ -326,7 +377,77 @@ impl Board {
             ToKeeper::PutV2 { keep, tag, record, snapshot, comment_snapshot } => {
                 self.handle_put(caller, keep, tag, record, snapshot, comment_snapshot, now_ms)
             }
+            ToKeeper::CardPut { base, rev, card, .. } => {
+                let (why, rev) = match self.put_card(&caller, base, rev, card, now_ms) {
+                    Ok(()) => (REASON_OK, rev),
+                    Err(REASON_STALE_REV) => (REASON_STALE_REV, self.store.card_rev()),
+                    Err(why) => (why, 0),
+                };
+                vec![(Target::Caller, FromKeeper::CardAck { keep: self.keep_id, why, rev })]
+            }
+            ToKeeper::CardGet { .. } => {
+                let keep = self.keep_id;
+                let reply = match self.get_card(&caller, now_ms) {
+                    Ok((rev, card)) => FromKeeper::Card { keep, rev, card },
+                    Err(why) => FromKeeper::CardAck { keep, why, rev: 0 },
+                };
+                vec![(Target::Caller, reply)]
+            }
+            // Not about one board: answered by `Keeper::handle`.
+            ToKeeper::Mine
+            | ToKeeper::KeyReg { .. }
+            | ToKeeper::DeviceAsk { .. }
+            | ToKeeper::DeviceAnswer { .. } => vec![(
+                Target::Caller,
+                FromKeeper::CardAck { keep: [0; 16], why: REASON_BAD_REQUEST, rev: 0 },
+            )],
         }
+    }
+
+    /// Only the account's own devices reach the card: signed in to the board's account on this connection, with
+    /// the board open as an owner device or with the account proof.
+    fn check_card_caller(&mut self, caller: &Caller, now_ms: u64) -> std::result::Result<(), u8> {
+        if self.head.off {
+            return Err(REASON_TURNED_OFF);
+        }
+        self.check_subscriber(caller, now_ms)?;
+        self.check_account(caller.account)?;
+        let allowed = match self.subscribers.get(&caller.node) {
+            Some(Session::Node) => self.head.owners.contains(&caller.node),
+            Some(Session::Account(key)) => self.is_account_key(key) || self.head.owners.contains(&caller.node),
+            Some(Session::Link(_)) | None => false,
+        };
+        if !allowed {
+            return Err(REASON_NOT_ALLOWED);
+        }
+        if !self.rate_allows(caller.node, now_ms) {
+            return Err(REASON_RATE_LIMITED);
+        }
+        Ok(())
+    }
+
+    /// Compare-and-swap: the first writer for a `base` wins, a later one is told the stored revision.
+    fn put_card(&mut self, caller: &Caller, base: u64, rev: u64, card: Vec<u8>, now_ms: u64) -> std::result::Result<(), u8> {
+        self.check_card_caller(caller, now_ms)?;
+        if card.len() > MAX_CARD_BYTES {
+            return Err(REASON_OVER_LIMIT);
+        }
+        if base != self.store.card_rev() || rev < base {
+            return Err(REASON_STALE_REV);
+        }
+        self.store.write_card(rev, card).map_err(|_| REASON_BUSY)
+    }
+
+    fn get_card(&mut self, caller: &Caller, now_ms: u64) -> std::result::Result<(u64, Vec<u8>), u8> {
+        self.check_card_caller(caller, now_ms)?;
+        self.store.read_card().map_err(|_| REASON_BUSY)
+    }
+
+    /// The card for a list of the account's boards (`None` when there is none), counted as use of the board.
+    pub(crate) fn list_card(&mut self, now_ms: u64) -> Option<CardRow> {
+        self.store.note_account_use(now_ms);
+        let (rev, card) = self.store.read_card().ok()?;
+        (!card.is_empty()).then_some(CardRow { keep: self.keep_id, rev, card })
     }
 
     /// Any open session at all. Pushes go to `Target::Others`; the server also delivers them to
@@ -369,28 +490,33 @@ impl Board {
             ];
         }
 
+        // The account proof is tried first: it also gives a device that is already listed access to the card, and
+        // the session keeps the rights of the device's own entry.
         // An active listed node with write rights opens as itself. Otherwise a valid link proof
         // is used when the node is not active or the link grants higher scope (e.g. a viewer
         // device holding a comment/edit link, or a commenter holding an edit link). A failed
         // proof falls back to an active node entry. A refused Open never drops an existing session.
-        let (active_node_rank, node_expired) = match self.acl.node(&caller.node) {
-            Some(n) if n.expires_ms.is_some_and(|exp| now_ms >= exp) => (None, true),
-            Some(n) => (Some(scope_rank(n.write, n.comment)), false),
-            None => (None, false),
-        };
-        let link_res: Option<std::result::Result<([u8; 32], bool, bool), u8>> = match proof {
-            Some(p) if active_node_rank != Some(2) => Some(self.check_link_proof(&p, &caller.node, now_ms)),
+        let node_right = self.session_right(&caller.node, Session::Node, now_ms);
+        let node_rank = node_right.ok().map(|r| scope_rank(r.write, r.comment));
+        let proved: Option<std::result::Result<(Session, u8), u8>> = match proof {
+            Some(p) if self.is_account_key(&p.key) => {
+                Some(self.check_account_proof(&p, &caller).map(|s| (s, u8::MAX)))
+            }
+            Some(p) if node_rank != Some(2) => Some(
+                self.check_link_proof(&p, &caller.node, now_ms)
+                    .map(|(key, write, comment)| (Session::Link(key), scope_rank(write, comment))),
+            ),
             _ => None,
         };
-        let effective_link = match (active_node_rank, link_res) {
-            (Some(nr), Some(Ok((key, lw, lc)))) if scope_rank(lw, lc) > nr => Some(key),
-            (Some(_), _) => None,
-            (None, Some(Ok((key, _, _)))) => Some(key),
+        let session = match (node_rank, proved) {
+            (Some(nr), Some(Ok((session, rank)))) if rank > nr => session,
+            (Some(_), _) => Session::Node,
+            (None, Some(Ok((session, _)))) => session,
             (None, Some(Err(why))) => return vec![(Target::Caller, FromKeeper::Refused { keep, why })],
-            (None, None) if node_expired => {
-                return vec![(Target::Caller, FromKeeper::Refused { keep, why: REASON_LINK_EXPIRED })];
+            (None, None) => {
+                let why = node_right.err().unwrap_or(REASON_NOT_ALLOWED);
+                return vec![(Target::Caller, FromKeeper::Refused { keep, why })];
             }
-            (None, None) => return vec![(Target::Caller, FromKeeper::Refused { keep, why: REASON_NOT_ALLOWED })],
         };
 
         // Assemble and validate the complete catch-up before subscribing or reporting Opened,
@@ -399,9 +525,13 @@ impl Board {
             return vec![(Target::Caller, FromKeeper::Refused { keep, why: REASON_BAD_REQUEST })];
         };
 
-        self.subscribers.insert(caller.node, Subscriber { link: effective_link });
+        self.subscribers.insert(caller.node, session);
         self.expired.remove(&caller.node);
-        let is_signer = effective_link.is_none() && self.head.signers.contains(&caller.node);
+        let is_signer = match session {
+            Session::Node => self.head.signers.contains(&caller.node),
+            Session::Link(_) => false,
+            Session::Account(_) => true,
+        };
         self.store.update_use(now_ms, is_signer);
         if let Some(acct) = caller.account {
             self.try_bind_account(&caller.node, acct);
@@ -461,6 +591,15 @@ impl Board {
         }
         frames.sort_by_key(|(seq, _)| *seq);
         Ok(frames)
+    }
+
+    /// Verify a proof made with the account entry's key, on a connection signed in to the board's account.
+    fn check_account_proof(&self, proof: &LinkProof, caller: &Caller) -> std::result::Result<Session, u8> {
+        if verify_link_proof(proof, &self.keep_id, &caller.node, &self.keeper_node).is_err() {
+            return Err(REASON_NOT_ALLOWED);
+        }
+        self.check_account(caller.account)?;
+        Ok(Session::Account(proof.key))
     }
 
     /// Verify a link proof for `node`; returns the link key and its `(write, comment)` rights.
@@ -856,31 +995,14 @@ impl Board {
         record: SignedKeep,
         now_ms: u64,
     ) -> Vec<(Target, FromKeeper)> {
-        let mut evicted: Vec<([u8; 32], u8)> = Vec::new();
-        self.subscribers.retain(|node, sub| match sub.link {
-            None => match self.acl.node(node) {
-                Some(n) if !n.expires_ms.is_some_and(|exp| now_ms >= exp) => true,
-                Some(_) => {
-                    evicted.push((*node, REASON_LINK_EXPIRED));
-                    false
-                }
-                None => {
-                    evicted.push((*node, REASON_NOT_ALLOWED));
-                    false
-                }
-            },
-            Some(link_key) => match self.acl.link(&link_key) {
-                Some(l) if !l.expires_ms.is_some_and(|exp| now_ms >= exp) => true,
-                Some(_) => {
-                    evicted.push((*node, REASON_LINK_EXPIRED));
-                    false
-                }
-                None => {
-                    evicted.push((*node, REASON_NOT_ALLOWED));
-                    false
-                }
-            },
-        });
+        let mut evicted: Vec<([u8; 32], u8)> = self
+            .subscribers
+            .iter()
+            .filter_map(|(node, session)| Some((*node, self.session_right(node, *session, now_ms).err()?)))
+            .collect();
+        for (node, _) in &evicted {
+            self.subscribers.remove(node);
+        }
         evicted.sort_unstable_by_key(|(n, _)| *n);
 
         let mut out = vec![(

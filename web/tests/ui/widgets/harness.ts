@@ -1,4 +1,5 @@
 import { mount, unmount } from 'svelte';
+import { writable } from 'svelte/store';
 import { focusUiNode, resetUnknownWarnings } from '../../../src/ui';
 import type { UiNode } from '../../../src/ui/types';
 import WidgetHost from './WidgetHost.svelte';
@@ -9,6 +10,7 @@ let mounted: Record<string, unknown> | null = null;
 let calls: Call[] = [];
 let warnings: string[] = [];
 let handledKeys = new Set<string>();
+const panelTrees = writable<Record<string, UiNode>>({});
 
 const origWarn = console.warn.bind(console);
 console.warn = (...args: unknown[]) => {
@@ -25,10 +27,11 @@ const api = {
     handledKeys = new Set(opts.handledKeys ?? []);
     const root = document.getElementById('app')!;
     root.innerHTML = '';
+    panelTrees.set(panels);
     mounted = mount(WidgetHost, {
       target: root,
       props: {
-        panels,
+        panels: panelTrees,
         touch: opts.touch ?? false,
         onUi: (panel, id, value) => calls.push({ kind: 'ui', panel, id, value }),
         onUiKey: (panel, id, key, _code, mods, text) => {
@@ -38,6 +41,7 @@ const api = {
       },
     });
   },
+  update: (panels: Record<string, UiNode>) => panelTrees.set(panels),
   calls: () => calls.slice(),
   clear: () => { calls = []; },
   warnings: () => warnings.slice(),

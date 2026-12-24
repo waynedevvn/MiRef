@@ -34,6 +34,22 @@ const CTRL_TAG_KEEP: u32 = 8;
 const CTRL_TAG_PRESENCE_LIVE: u32 = 9;
 const CTRL_TAG_COMMENTS_JOIN: u32 = 10;
 const CTRL_TAG_COMMENTS_DOC: u32 = 11;
+const CTRL_TAG_RTC: u32 = 12;
+
+/// `Ctrl::Rtc` envelope version.
+pub const RTC_VERSION: u8 = 1;
+/// Largest `Ctrl::Rtc` frame accepted, checked before the body is allocated.
+pub const MAX_RTC_FRAME: u32 = 64 * 1024;
+/// Largest session description carried by `RtcMsg::Offer` / `Answer`.
+pub const MAX_RTC_SDP: usize = 32 * 1024;
+/// Largest ICE candidate line carried by `RtcMsg::Ice`.
+pub const MAX_RTC_CANDIDATE: usize = 2 * 1024;
+/// Largest media id (`mid`) of an ICE candidate.
+pub const MAX_RTC_MID: usize = 64;
+/// Largest `RtcMsg::Abort` reason.
+pub const MAX_RTC_REASON: usize = 32;
+/// Largest board name in a `Ctrl::Rtc` envelope.
+pub const MAX_RTC_BOARD: usize = 1024;
 
 /// Per-variant frame size bound enforced after decoding the canonical postcard varint discriminant,
 /// before allocating the frame buffer. Only [`Ctrl::Doc`] and [`Ctrl::CommentsDoc`] retain [`MAX_FRAME`].
@@ -51,6 +67,7 @@ pub const fn max_ctrl_frame(tag: u32) -> u32 {
         | CTRL_TAG_KEEP => MAX_CTRL_FRAME,
         CTRL_TAG_COMMENTS_JOIN => MAX_CTRL_FRAME,
         CTRL_TAG_COMMENTS_DOC => MAX_FRAME,
+        CTRL_TAG_RTC => MAX_RTC_FRAME,
         _ => MAX_UNKNOWN_CTRL_FRAME,
     }
 }
@@ -283,6 +300,97 @@ pub enum Ctrl {
     CommentsJoin { board: String, version: Vec<u8> },
     /// Comments document update, sent only to confirmed `CAP_SHARE2` peers.
     CommentsDoc { board: String, bytes: Vec<u8> },
+    /// WebRTC upgrade signalling, sent only to peers whose `Hello` carried an RTC capability tag.
+    /// Postcard index 12; never grants access.
+    Rtc(RtcEnvelope),
+}
+
+macro_rules! bounded_string {
+    ($name:ident, $max:expr) => {
+        fn $name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<String, D::Error> {
+            struct BoundedStrVisitor;
+            impl<'de> serde::de::Visitor<'de> for BoundedStrVisitor {
+                type Value = String;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    write!(f, "a string of at most {} bytes", $max)
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<String, E> {
+                    if v.len() > $max {
+                        return Err(E::custom("rtc string exceeds limit"));
+                    }
+                    Ok(v.to_owned())
+                }
+            }
+            deserializer.deserialize_str(BoundedStrVisitor)
+        }
+    };
+}
+
+bounded_string!(rtc_board, MAX_RTC_BOARD);
+bounded_string!(rtc_sdp, MAX_RTC_SDP);
+bounded_string!(rtc_candidate, MAX_RTC_CANDIDATE);
+bounded_string!(rtc_mid, MAX_RTC_MID);
+bounded_string!(rtc_reason, MAX_RTC_REASON);
+
+/// `Abort` reasons used by the upgrade state machine. A peer may send any bounded string.
+pub const RTC_ABORT_NOT_ELIGIBLE: &str = "not-eligible";
+
+/// Private `Ctrl::Rtc` record: one signalling message of one upgrade attempt. Its `Debug` output
+/// never prints SDP, candidates or the nonce.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtcEnvelope {
+    pub version: u8,
+    #[serde(deserialize_with = "rtc_board")]
+    pub board: String,
+    pub nonce: [u8; 16],
+    pub msg: RtcMsg,
+}
+
+/// Signalling payload. `Offer` names the board (envelope) and nonce; there is no end-of-candidates message.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RtcMsg {
+    Offer {
+        #[serde(deserialize_with = "rtc_sdp")]
+        sdp: String,
+    },
+    Answer {
+        #[serde(deserialize_with = "rtc_sdp")]
+        sdp: String,
+    },
+    Ice {
+        #[serde(deserialize_with = "rtc_candidate")]
+        candidate: String,
+        #[serde(deserialize_with = "rtc_mid")]
+        mid: String,
+        index: u16,
+    },
+    Abort {
+        #[serde(deserialize_with = "rtc_reason")]
+        reason: String,
+    },
+}
+
+impl RtcMsg {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Offer { .. } => "offer",
+            Self::Answer { .. } => "answer",
+            Self::Ice { .. } => "ice",
+            Self::Abort { .. } => "abort",
+        }
+    }
+}
+
+impl std::fmt::Debug for RtcMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RtcMsg::{}", self.kind())
+    }
+}
+
+impl std::fmt::Debug for RtcEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RtcEnvelope {{ version: {}, msg: {:?} }}", self.version, self.msg)
+    }
 }
 
 /// First frame of a blob request (bi stream, client → server).
@@ -388,7 +496,7 @@ async fn read_ctrl_or_skip_from<R: FrameRead>(r: &mut R) -> Result<Option<Ctrl>>
     let (tag, tag_bytes, tag_len) = read_canonical_varint_u32(r, n).await?;
     let rem = (n as usize) - tag_len;
     let limit = max_ctrl_frame(tag);
-    if tag > CTRL_TAG_COMMENTS_DOC {
+    if tag > CTRL_TAG_RTC {
         if n > limit {
             bail!("unknown control frame (tag {tag}) too large ({n} bytes > {limit})");
         }
@@ -481,6 +589,74 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn rtc_frames_are_capped_before_allocation_and_over_cap_fields_are_skipped() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            let rtc = |msg| Ctrl::Rtc(RtcEnvelope { version: RTC_VERSION, board: "b1".into(), nonce: [7; 16], msg });
+            let follow = framed(&postcard::to_stdvec(&Ctrl::Leave { board: "after".into() }).unwrap());
+            assert_eq!(max_ctrl_frame(CTRL_TAG_RTC), MAX_RTC_FRAME);
+
+            // Every variant round-trips at its field limits, and a following frame still decodes.
+            let at_limit = [
+                RtcMsg::Offer { sdp: "s".repeat(MAX_RTC_SDP) },
+                RtcMsg::Answer { sdp: "s".repeat(MAX_RTC_SDP) },
+                RtcMsg::Ice { candidate: "c".repeat(MAX_RTC_CANDIDATE), mid: "m".repeat(MAX_RTC_MID), index: u16::MAX },
+                RtcMsg::Abort { reason: "r".repeat(MAX_RTC_REASON) },
+            ];
+            for msg in at_limit {
+                let body = postcard::to_stdvec(&rtc(msg.clone())).unwrap();
+                assert!(body.len() as u32 <= MAX_RTC_FRAME, "limits fit the 64 KiB frame");
+                let mut stream = framed(&body);
+                stream.extend_from_slice(&follow);
+                let mut reader = MockReader::new(stream);
+                let Some(Ctrl::Rtc(env)) = read_ctrl_or_skip_from(&mut reader).await.unwrap() else { panic!("expected Rtc") };
+                assert_eq!((env.version, env.board.as_str(), env.nonce, env.msg), (RTC_VERSION, "b1", [7; 16], msg));
+                assert!(matches!(read_ctrl_or_skip_from(&mut reader).await.unwrap(), Some(Ctrl::Leave { .. })));
+            }
+
+            // A field over its cap (inside the frame cap) is dropped without ending the stream.
+            let over = [
+                RtcMsg::Offer { sdp: "s".repeat(MAX_RTC_SDP + 1) },
+                RtcMsg::Ice { candidate: "c".repeat(MAX_RTC_CANDIDATE + 1), mid: "0".into(), index: 0 },
+                RtcMsg::Ice { candidate: "c".into(), mid: "m".repeat(MAX_RTC_MID + 1), index: 0 },
+                RtcMsg::Abort { reason: "r".repeat(MAX_RTC_REASON + 1) },
+            ];
+            for msg in over {
+                let mut stream = framed(&postcard::to_stdvec(&rtc(msg)).unwrap());
+                stream.extend_from_slice(&follow);
+                let mut reader = MockReader::new(stream);
+                assert!(read_ctrl_or_skip_from(&mut reader).await.unwrap().is_none());
+                assert!(matches!(read_ctrl_or_skip_from(&mut reader).await.unwrap(), Some(Ctrl::Leave { .. })));
+            }
+            let long_board = Ctrl::Rtc(RtcEnvelope {
+                version: RTC_VERSION,
+                board: "b".repeat(MAX_RTC_BOARD + 1),
+                nonce: [0; 16],
+                msg: RtcMsg::Abort { reason: "x".into() },
+            });
+            let mut reader = MockReader::new(framed(&postcard::to_stdvec(&long_board).unwrap()));
+            assert!(read_ctrl_or_skip_from(&mut reader).await.unwrap().is_none());
+
+            // A frame over 64 KiB fails right after the tag, before any body is read or allocated.
+            let mut raw = (MAX_RTC_FRAME + 1).to_be_bytes().to_vec();
+            raw.push(CTRL_TAG_RTC as u8);
+            let mut reader = MockReader::new(raw);
+            assert!(read_ctrl_or_skip_from(&mut reader).await.is_err());
+            assert_eq!(reader.pos, 5);
+
+            // Truncated bodies are undecodable records: skipped, not fatal.
+            let mut body = postcard::to_stdvec(&rtc(RtcMsg::Abort { reason: "x".into() })).unwrap();
+            body.truncate(body.len() - 3);
+            let mut stream = framed(&body);
+            stream.extend_from_slice(&follow);
+            let mut reader = MockReader::new(stream);
+            assert!(read_ctrl_or_skip_from(&mut reader).await.unwrap().is_none());
+            assert!(matches!(read_ctrl_or_skip_from(&mut reader).await.unwrap(), Some(Ctrl::Leave { .. })));
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn presence_frame_bounds_reject_before_buffering_while_doc_keeps_large_limit() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
@@ -511,8 +687,8 @@ mod tests {
             }
 
             // Unknown future variant within MAX_UNKNOWN_CTRL_FRAME is drained and skipped; next frame decodes.
-            // Both single-byte (12) and canonical multi-byte (128 = [0x80, 0x01]) unknown tags work.
-            for unk_tag in [&[12u8][..], &[0x80, 0x01]] {
+            // Both single-byte (13) and canonical multi-byte (128 = [0x80, 0x01]) unknown tags work.
+            for unk_tag in [&[13u8][..], &[0x80, 0x01]] {
                 let mut stream = Vec::new();
                 let mut unk_body = unk_tag.to_vec();
                 unk_body.extend(std::iter::repeat_n(0xCCu8, 128));
@@ -527,7 +703,7 @@ mod tests {
 
             // Oversized unknown variant (> MAX_UNKNOWN_CTRL_FRAME) is rejected before draining.
             let mut big_unk = (MAX_UNKNOWN_CTRL_FRAME + 1).to_be_bytes().to_vec();
-            big_unk.push(12);
+            big_unk.push(13);
             let mut reader = MockReader::new(big_unk);
             assert!(read_ctrl_or_skip_from(&mut reader).await.is_err());
             assert_eq!(reader.pos, 5, "oversized unknown tag must fail before draining");

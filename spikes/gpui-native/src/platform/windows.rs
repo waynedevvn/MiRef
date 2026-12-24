@@ -620,6 +620,8 @@ mod imp {
             false
         };
         let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        // GPUI presents through DirectComposition on a no-redirection HWND. Leave the
+        // compositor styles intact and pair WS_EX_TRANSPARENT with WM_NCHITTEST below.
         let has_trans = (ex & (WS_EX_TRANSPARENT as isize)) != 0;
         if pass_through != has_trans {
             let next = if pass_through {
@@ -1384,8 +1386,7 @@ mod imp {
         click_through: bool,
         opacity: f64,
     ) {
-        let on_top = level == ref_core::modes::WindowLevel::Top;
-        if on_top || transparent || (opacity - 1.0).abs() > f64::EPSILON {
+        if transparent || (opacity - 1.0).abs() > f64::EPSILON {
             WARN_FLAGS.call_once(|| {
                 eprintln!("miref: window overlay/transparency flags not yet on Windows");
             });
@@ -1698,8 +1699,12 @@ mod imp {
         hide_for_capture(window)
     }
 
-    pub fn restore_from_overlay(window: &Window, was_hidden: bool) {
-        restore_after_capture(window, was_hidden);
+    pub fn restore_from_overlay(window: &Window, activate: bool) {
+        if activate {
+            restore_after_capture(window, true);
+        } else if let Some(raw) = window_hwnd_raw(window) {
+            unsafe { ShowWindow(raw as HWND, windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNA) };
+        }
     }
 
     pub fn hide_for_capture(window: &Window) -> bool {

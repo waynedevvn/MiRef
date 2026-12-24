@@ -559,6 +559,39 @@ fn drag(app: &App, from: [f64; 2], by: [f64; 2]) {
 }
 
 #[wasm_bindgen_test]
+fn linked_preview_switches_to_the_original_on_blob_ready() {
+    use ref_canvas::protocol::{Content, Op, decode};
+    let board = "linked_display";
+    let original_bytes = png_bytes(4, 3);
+    let preview_bytes = png_bytes(2, 2);
+    let original = blake3::hash(&original_bytes).to_hex().to_string();
+    let preview = blake3::hash(&preview_bytes).to_hex().to_string();
+    let mut image = node("photo", "image", 0., 0., 150., 100., Some(&original), "");
+    image.linked_image = Some(ref_editor::LinkedImage {
+        for_asset: original.clone(),
+        preview: preview.clone(),
+        binding: "0000000000000001-1".into(),
+    });
+    let (app, host) = edit_app(board, vec![image], Role::Viewer);
+    let version = app.with_core(|c| c.core().board().unwrap().version()).unwrap();
+    let _ = app.take_frames();
+    for (hash, bytes) in [(&preview, preview_bytes), (&original, original_bytes)] {
+        host.puts.borrow_mut().push((board.into(), hash.to_string(), bytes));
+        app.blob_ready(board, hash);
+        let frames = app.take_frames();
+        let sources: Vec<_> = (0..frames.length()).flat_map(|i| {
+            let bytes = frames.get(i).dyn_into::<Uint8Array>().unwrap().to_vec();
+            decode(&bytes).unwrap().ops.into_iter().filter_map(|op| match op {
+                Op::Content(_, Content::Image(image)) => Some(image.source),
+                _ => None,
+            })
+        }).collect();
+        assert_eq!(sources.last(), Some(hash));
+    }
+    assert_eq!(app.with_core(|c| c.core().board().unwrap().version()).unwrap(), version);
+}
+
+#[wasm_bindgen_test]
 fn edit_a_editor_record_gives_the_dock_an_items_frame_and_one_doc_viewer_neither() {
     let items = vec![node("img", "image", 0.0, 0.0, 400.0, 300.0, Some(&"a".repeat(64)), "")];
     for role in [Role::Editor, Role::Viewer] {

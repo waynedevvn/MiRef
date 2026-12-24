@@ -88,7 +88,7 @@ fn update_card(core: &Core) -> Node {
                 Widget::Badge {
                     label: tr("Checking for updates…").into_owned(),
                     tone: BadgeTone::Neutral,
-                    icon: Some("refresh.svg".into()),
+                    icon: Some("spinner.svg".into()),
                     dot: false,
                 },
             );
@@ -230,6 +230,7 @@ pub const AUTO_CHECK_EVERY_MS: u64 = 6 * 60 * 60 * 1000;
 /// there is no second timer. A notice that starts or expires between checks is redrawn by the
 /// core tick (`notice::banner_tick`).
 pub fn tick(core: &mut Core) -> Vec<Effect> {
+    cut!();
     if !core.caps.updates {
         return Vec::new();
     }
@@ -254,6 +255,7 @@ pub fn tick(core: &mut Core) -> Vec<Effect> {
 
 /// The one manual update check: the About button and [`crate::Action::CheckUpdates`] both use it.
 pub fn manual_check(core: &mut Core) -> Vec<Effect> {
+    cut!();
     if !core.caps.updates || matches!(core.settings.update_status, UpdateStatus::Restarting { .. }) {
         return Vec::new();
     }
@@ -309,6 +311,7 @@ fn licence_block() -> Node {
 
 /// Build the About MiRef dialog (`05-about`) when it is open.
 pub fn build(core: &Core) -> Option<Node> {
+    cut!();
     if core.dialog != Some(Panel::About) {
         return None;
     }
@@ -365,6 +368,7 @@ pub fn build(core: &Core) -> Option<Node> {
 
 /// Open the GitHub release tag page for the pending update in the browser.
 pub(crate) fn open_whats_new(core: &Core) -> Vec<Effect> {
+    cut!();
     let version = match core.settings.update_status() {
         UpdateStatus::Available { version, .. }
         | UpdateStatus::Ready { version, .. }
@@ -374,7 +378,8 @@ pub(crate) fn open_whats_new(core: &Core) -> Vec<Effect> {
     if version.is_empty() {
         return Vec::new();
     }
-    let url = format!("{RELEASE_TAG_BASE_URL}{version}");
+    // The status holds the display label ("0.2.0 Beta 62"); the tag uses the release version.
+    let url = format!("{RELEASE_TAG_BASE_URL}{}", crate::update::version_from_label(version));
     match crate::media::validate_http_url(&url) {
         Ok(valid) => vec![Effect::OpenUrl(valid)],
         Err(msg) => vec![Effect::Error(msg)],
@@ -383,6 +388,7 @@ pub(crate) fn open_whats_new(core: &Core) -> Vec<Effect> {
 
 /// Handle update checks, release page links, and dismiss actions in the About dialog.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    cut!();
     if !core.caps.updates && id.starts_with("about:update:") {
         return Vec::new();
     }
@@ -469,6 +475,18 @@ mod tests {
     }
 
     #[test]
+    fn whats_new_opens_the_release_tag_for_a_display_label() {
+        let (mut core, _, _) = setup();
+        for (version, tag) in [("0.2.0 Beta 62", "0.2.0-beta.62"), ("0.2.0-beta.21", "0.2.0-beta.21")] {
+            core.settings.set_update_status(UpdateStatus::Ready { version: version.into(), notes: String::new() });
+            assert_eq!(
+                handle(&mut core, "about:update:whats-new", Value::Click),
+                vec![Effect::OpenUrl(format!("{RELEASE_TAG_BASE_URL}{tag}"))],
+            );
+        }
+    }
+
+    #[test]
     fn about_dialog_renders_ready_update_and_handles_actions() {
         let (mut core, _, _) = setup();
         assert!(build(&core).is_none());
@@ -538,15 +556,15 @@ mod tests {
             vec![Effect::OpenUrl("https://miref.e18.us/releases/MiRef-0.2.0-build5-macos.dmg".into())]
         );
 
-        // Invalid semver with whitespace is rejected by validate_http_url.
+        // The updater stores the display label; What's new maps it back to the release tag.
         core.settings.set_update_status(UpdateStatus::Ready {
             version: "0.2.0 Beta 4".into(),
             notes: String::new(),
         });
-        assert!(matches!(
-            handle(&mut core, "about:update:whats-new", Value::Click).as_slice(),
-            [Effect::Error(_)]
-        ));
+        assert_eq!(
+            handle(&mut core, "about:update:whats-new", Value::Click),
+            vec![Effect::OpenUrl(format!("{RELEASE_TAG_BASE_URL}0.2.0-beta.4"))]
+        );
 
         handle(&mut core, "about:update:check", Value::Click);
         assert_eq!(*core.settings.update_status(), UpdateStatus::Checking);

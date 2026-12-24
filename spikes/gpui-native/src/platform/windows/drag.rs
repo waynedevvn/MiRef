@@ -561,11 +561,16 @@ mod ole {
                 return Ok(());
             }
 
+            let linkable_paths = snapshot.linkable_local_paths();
             let ctx = self.ctx.clone();
             let _ = std::thread::Builder::new().name("miref-drop".into()).spawn(move || {
                 let payload = snapshot.finish_with_files(Vec::new(), Vec::new(), at, false);
                 if !ctx.is_revoked() {
-                    (ctx.sink)(NativeDragEvent::Dropped(payload));
+                    if linkable_paths.is_empty() {
+                        (ctx.sink)(NativeDragEvent::Dropped(payload));
+                    } else {
+                        (ctx.sink)(NativeDragEvent::DroppedWithPaths { payload, paths: linkable_paths });
+                    }
                 }
             });
             Ok(())

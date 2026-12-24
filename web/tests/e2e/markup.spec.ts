@@ -138,12 +138,12 @@ test('shapes popover and tool options bar with nothing selected', async ({ page,
   expect(widthRows.map((row) => row.label), 'width tooltips carry the exact pt value').toEqual([
     '1 pt', '2 pt', '4 pt', '6 pt', '9 pt', '14 pt', '22 pt',
   ]);
-  expect(widthRows.map((row) => row.value), 'right-aligned values name the exact width').toEqual([
+  expect(widthRows.map((row) => row.name), 'left-aligned names give the exact width').toEqual([
     '1 pt', '2 pt', '4 pt', '6 pt', '9 pt', '14 pt', '22 pt',
   ]);
   expect(widthRows.map((row) => row.strokeWidth), 'rows cap the preview thickness at 12 px').toEqual([1, 2, 4, 6, 9, 12, 12]);
-  expect(widthRows.filter((row) => row.name !== '' || row.previewWidth < 72), 'large text-free previews').toEqual([]);
-  expect(widthRows.every((row) => row.height >= 32), 'every row is 32 px tall').toBe(true);
+  expect(widthRows.filter((row) => row.value !== '' || row.previewWidth < 56), 'one label slot and a fixed-width preview').toEqual([]);
+  expect(widthRows.every((row) => row.height >= 28), 'every row is 28 px tall').toBe(true);
   expect(widthRows.filter((row) => row.checked), 'one check mark on the current width').toHaveLength(1);
   await expect(page.locator('[data-node-id="sel:line:styles"] button')).toHaveCount(4);
 });
@@ -201,7 +201,8 @@ async function emptySpot(page: Page): Promise<Pt> {
 
 /** Zoom to 100 % (⌘0 / Ctrl+0, PureRef's Reset camera zoom) and wait for the zoom pill. */
 async function actualSize(page: Page): Promise<void> {
-  await page.keyboard.press('ControlOrMeta+0');
+  // Control, not ControlOrMeta: the Desktop Chrome user agent is Windows, so the app's mod key is Ctrl even on a Mac host.
+  await page.keyboard.press('Control+0');
   await expect(page.getByText('100%', { exact: true }).first()).toBeVisible();
   await frames(page);
 }
@@ -548,6 +549,31 @@ test('adjust color: live sliders, one undo per drag, levels, Auto Levels, Reset 
   expect(await adjustOf(page), 'Esc cancels the eyedropper without changing the image').toEqual(before);
   await undo(page);
   await expect.poll(async () => (await adjustOf(page))?.[9] ?? 0, { message: 'Esc added no undo step' }).toBeCloseTo(0, 5);
+});
+
+test('shape tools: a click adds nothing and keeps the tool, a drag still creates', async ({ page, editHost, baseURL }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openLive(page, editHost.link, baseURL!);
+  await actualSize(page);
+  const o = await emptySpot(page);
+  const before = await hostItems(editHost);
+  await node(page, 'dock:shapes:trigger').click();
+  await node(page, 'dock:shape:arrow').click();
+  // A press and release without moving (and a 2 px wobble) creates nothing.
+  await page.mouse.click(o.x, o.y);
+  await page.mouse.move(o.x, o.y + 40);
+  await page.mouse.down();
+  await page.mouse.move(o.x + 2, o.y + 40);
+  await page.mouse.up();
+  await frames(page, 4);
+  expect((await newItems(editHost, before)).length, 'a click adds no item').toBe(0);
+  // The tool is still active: the next real drag creates one arrow.
+  await page.mouse.move(o.x, o.y + 80);
+  await page.mouse.down();
+  await page.mouse.move(o.x + 60, o.y + 100, { steps: 4 });
+  await page.mouse.move(o.x + 120, o.y + 120, { steps: 4 });
+  await page.mouse.up();
+  await expect.poll(async () => (await newItems(editHost, before)).length).toBe(1);
 });
 
 // ---------------------------------------------------------------- Wave D: Connector

@@ -62,8 +62,6 @@ pub(crate) struct Request {
     pub frame: usize,
     pub video: bool,
     pub cost: u64,
-    /// Optional `boards/<id>/mips/<hash>_<side>.mip` cache path when `PerfMode::Disk` is active.
-    pub disk_mip: Option<PathBuf>,
 }
 
 pub(crate) struct Decoded {
@@ -157,53 +155,33 @@ impl Work {
 type DecoderFn = Arc<dyn Fn(&Request) -> Result<(Pixels, usize, f64), String> + Send + Sync>;
 
 fn decode_request(request: &Request) -> Result<(Pixels, usize, f64), String> {
-    if let Some(mip_path) = &request.disk_mip
-        && !request.video
-        && request.frame == 0
-        && let Some(hit) = crate::assets::read_disk_mip(mip_path, crate::types::display_values())
-    {
-        return Ok(hit);
+    if !request.video && let Some(frame) = crate::anim::decode(request.renderer_id, &request.path, request.side, request.frame) {
+        return frame;
     }
-    let result = {
-        #[cfg(target_os = "macos")]
-        {
-            objc2::rc::autoreleasepool(|_| if request.video {
-                crate::macos::video::poster(&request.path, request.side).map(|pixels| (pixels, 1, 0.1))
-            } else {
-                crate::macos::raster::decode_image(&request.path, request.side, request.frame)
-            })
-        }
-        #[cfg(target_os = "windows")]
-        {
-            if request.video {
-                crate::windows::video::poster(&request.path, request.side).map(|pixels| (pixels, 1, 0.1))
-            } else {
-                crate::windows::raster::decode_image(&request.path, request.side, request.frame)
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            if request.video {
-                crate::linux::video::poster(&request.path, request.side).map(|pixels| (pixels, 1, 0.1))
-            } else {
-                crate::linux::raster::decode_image(&request.path, request.side, request.frame)
-            }
-        }
-    };
-    if let (Some(mip_path), Ok((pixels, count, delay))) = (&request.disk_mip, &result)
-        && !request.video
-        && request.frame == 0
-        && *count == 1
+    #[cfg(target_os = "macos")]
     {
-        let _ = crate::assets::write_disk_mip(
-            mip_path,
-            pixels,
-            *count,
-            *delay,
-            crate::types::display_values(),
-        );
+        objc2::rc::autoreleasepool(|_| if request.video {
+            crate::macos::video::poster(&request.path, request.side).map(|pixels| (pixels, 1, 0.1))
+        } else {
+            crate::macos::raster::decode_image(&request.path, request.side, request.frame)
+        })
     }
-    result
+    #[cfg(target_os = "windows")]
+    {
+        if request.video {
+            crate::windows::video::poster(&request.path, request.side).map(|pixels| (pixels, 1, 0.1))
+        } else {
+            crate::windows::raster::decode_image(&request.path, request.side, request.frame)
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if request.video {
+            crate::linux::video::poster(&request.path, request.side).map(|pixels| (pixels, 1, 0.1))
+        } else {
+            crate::linux::raster::decode_image(&request.path, request.side, request.frame)
+        }
+    }
 }
 
 pub(crate) struct SharedPool {
@@ -607,7 +585,6 @@ mod tests {
             frame: 0,
             video: false,
             cost,
-            disk_mip: None,
         }
     }
 
@@ -1023,15 +1000,14 @@ mod tests {
     }
 
     #[test]
-    fn decode_request_populates_and_reuses_disk_mip_cache() {
-        let root = std::env::temp_dir().join(format!("ref-canvas-disk-mip-worker-{}", std::process::id()));
+    fn decode_request_reads_the_source_without_creating_a_disk_mip() {
+        let root = std::env::temp_dir().join(format!("ref-canvas-decode-worker-{}", std::process::id()));
         let hash = "d".repeat(64);
         let blob_path = root.join("bd").join("blobs").join(&hash);
         std::fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
         let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 140, 220, 255]));
         img.save_with_format(&blob_path, image::ImageFormat::Png).unwrap();
         let mip_path = crate::assets::disk_mip_path(&root, Some("bd"), &hash, 8).expect("valid disk mip path");
-        assert!(!mip_path.exists());
 
         let req = Request {
             renderer_id: 1,
@@ -1042,17 +1018,12 @@ mod tests {
             frame: 0,
             video: false,
             cost: 1024,
-            disk_mip: Some(mip_path.clone()),
         };
-        let (first, count1, _) = decode_request(&req).expect("first decode populates disk mip");
-        assert_eq!((first.width, first.height, count1), (8, 8, 1));
-        assert!(mip_path.is_file(), "disk mip must be written under boards/<id>/mips/");
-
-        // Remove the source blob: second decode must hit the disk mip cache directly.
+        let (pixels, count, _) = decode_request(&req).expect("decode source");
+        assert_eq!((pixels.width, pixels.height, count), (8, 8, 1));
+        assert!(!mip_path.exists());
         std::fs::remove_file(&blob_path).unwrap();
-        let (cached, count2, _) = decode_request(&req).expect("second decode hits disk mip cache");
-        assert_eq!((cached.width, cached.height, count2), (8, 8, 1));
-        assert_eq!(cached.bytes, first.bytes);
+        assert!(decode_request(&req).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

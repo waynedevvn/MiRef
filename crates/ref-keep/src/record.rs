@@ -43,6 +43,9 @@ pub struct Head {
     pub off: bool,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "codec::opt_hex16")]
     pub moved: Option<[u8; 16]>,
+    /// With `off`: the owner deleted the board, and did not only stop keeping it online.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deleted: bool,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -81,6 +84,17 @@ pub struct LinkEntry {
     pub wrap: [u8; 80],
 }
 
+/// The account's own key for this board (`account::board_key`) and the board key sealed for it, so every device of
+/// the owner's account can open the board.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountEntry {
+    #[serde(with = "codec::hex32")]
+    pub key: [u8; 32],
+    #[serde(with = "codec::b64_80")]
+    pub wrap: [u8; 80],
+}
+
 /// Access list and sealed keys covered by `Head.acl_hash`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +107,9 @@ pub struct Acl {
     pub prev_keys: Vec<u8>,
     #[serde(default, with = "codec::b64_vec")]
     pub seal_vv: Vec<u8>,
+    /// Not a node or link entry: older builds re-seal when they see an unknown one, and ignore an unknown field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<AccountEntry>,
 }
 
 impl Acl {
@@ -242,6 +259,10 @@ fn same_keys(a: &[[u8; 32]], b: &[[u8; 32]]) -> bool {
     a_sorted == b_sorted
 }
 
+/// Most an `accessRev` may grow from one keep record to the next. Access records go up by one per change, so a
+/// device away for over 1000 changes re-opens instead of chaining.
+pub const MAX_ACCESS_REV_STEP: u64 = 1000;
+
 /// Check the chain transition rules from `prev` to `next` on already-verified `Head`s (spec §6.2).
 pub fn verify_head_next(prev: &Head, next: &Head) -> Result<()> {
     ensure!(next.keep_id == prev.keep_id, "keepId changed");
@@ -253,6 +274,12 @@ pub fn verify_head_next(prev: &Head, next: &Head) -> Result<()> {
         "epoch must stay the same or increment by 1"
     );
     ensure!(next.access_rev >= prev.access_rev, "accessRev must not decrease");
+    // A signer (a manager, say) must not push `accessRev` far ahead of any real access record: every device would
+    // wait for a record that never comes, and a removed manager would never be sealed out (review devsync-w1 #3).
+    ensure!(
+        next.access_rev <= prev.access_rev.saturating_add(MAX_ACCESS_REV_STEP),
+        "accessRev jumps too far"
+    );
     ensure!(!next.owners.is_empty(), "keep record owners must not be empty");
     ensure!(
         next.owners.iter().all(|o| next.signers.contains(o)),

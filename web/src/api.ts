@@ -46,6 +46,14 @@ export interface App {
   setHoverCapable?(hover: boolean): void;
   /** Dev/e2e-only local editable board fixture (absent from release builds). */
   openLocalFixture?(boardId: string, hashes: string[]): void;
+  /** Embed mode (`ref_core::embed`): items of the embedding page, no link and no sync. */
+  embedOpen?(payload: string, canEdit: boolean): void;
+  embedInsert?(payload: string, x?: number, y?: number, world?: boolean): void;
+  embedPatch?(changes: string): void;
+  embedSet?(key: string, value: string): void;
+  embedExport?(): string;
+  embedSelection?(): string[];
+  embedRevision?(): number;
   tick(nowMs: number): void;
   sendNow(nowMs: number): number;                              // send local edits now; ms to wait before retrying (0 = none)
   pointer(kind: 'down' | 'move' | 'up' | 'cancel' | 'hold', id: number, x: number, y: number,
@@ -56,9 +64,13 @@ export interface App {
   pinch(x: number, y: number, scale: number, dx: number, dy: number): void;
   key(key: string, code: string, mods: number, down: boolean): boolean;   // true: handled
   ui(panel: string, id: string, value: unknown): void;
+  screenColor?(request: number, color: string | null, available: boolean): void;
   takeFrames(): Uint8Array[];          // canvas frames, docs/native-canvas.md
   panels(): string[];                  // panels that exist now
   panel(name: string): string | null;  // ui::Node as JSON
+  /** Place the measured player within a canvas-space rectangle, in CSS pixels. */
+  playerPosition?(width: number, height: number, x: number, y: number,
+                  areaWidth: number, areaHeight: number): [number, number] | null;
   takeEffects(): ShellEffect[];        // openUrl, copy, fullscreen, wakeLock, title, media
   themeCss(): string;                  // CSS variables from ref_core::theme
   /** Colour is packed RRGGBBAA. Mixed runs bake its RGB and apply opacity at draw time. */
@@ -106,6 +118,8 @@ export interface App {
   primeMedia(hash: string, dhash: bigint | null): void;
   overlay(): string | null;                                    // ref_scene::overlay as JSON, with the cursor name
   flush(): void;                                               // save and send now
+  /** The page was hidden or shown again: others stop or start seeing this person's pointer and selection. */
+  setAway?(away: boolean): void;
   pending(): { unsent: boolean; uploads: string[]; pins?: string[] };  // uploads: hashes no peer has received yet; pins: originals only this device holds
   addFont(ttf: Uint8Array): void;                                          // Plus Jakarta Sans, IBM Plex Mono, fallbacks
   /** Redial the relay and peers now (network back, page shown again). */
@@ -153,6 +167,7 @@ export interface ImageOutput { board: string; hash: string; mime: string; name: 
 
 // Types the spec names but does not define (section 7). Shapes are the closest sound reading; W6 may adjust.
 export type ShellEffect =
+  | { kind: 'pickScreenColor'; request: number }
   | { kind: 'openUrl'; url: string }
   | { kind: 'copy'; text: string }
   /** ONE clipboard item: the MiRef payload and/or a Pixi-rendered PNG (image-only copies have an empty `text`). */
@@ -163,6 +178,8 @@ export type ShellEffect =
   | { kind: 'renderPng'; name: string; render: PngRender }
   /** Save one file via a browser download (`Effect::SaveFile`). */
   | { kind: 'download'; name: string; bytes: Uint8Array }
+  /** Ask for a file name, download under that name, and rename the open board (`Effect::SaveFileAs`). */
+  | { kind: 'downloadAs'; name: string; bytes: Uint8Array; prompt: string }
   /**
    * Per-image outputs read from the browser blob store (`Effect::ImageOutputs`): downloads, or ONE clipboard item
    * with `text` (the MiRef payload of Cmd/Ctrl+C). `fallback` renders the selection when the original is not here.

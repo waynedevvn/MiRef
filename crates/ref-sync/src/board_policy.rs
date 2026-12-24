@@ -357,6 +357,14 @@ fn strip_relays(mut addr: EndpointAddr) -> EndpointAddr {
     addr
 }
 
+/// `addr` without the addresses in `wan`, as long as a relay is left to meet on.
+pub fn without_public(mut addr: EndpointAddr, wan: &BTreeSet<std::net::SocketAddr>) -> EndpointAddr {
+    if addr.relay_urls().next().is_some() {
+        addr.addrs.retain(|a| !matches!(a, TransportAddr::Ip(ip) if wan.iter().any(|w| w.ip() == ip.ip().to_canonical())));
+    }
+    addr
+}
+
 fn lan_addr(mut addr: EndpointAddr) -> EndpointAddr {
     addr.addrs.retain(is_lan_addr);
     addr
@@ -417,6 +425,20 @@ mod tests {
 
     fn direct() -> EndpointAddr {
         EndpointAddr::new(id(1)).with_ip_addr(ip(1))
+    }
+
+    #[test]
+    fn a_ticket_from_several_lines_keeps_the_relay_and_drops_only_our_public_addresses() {
+        let ip = |a: &str| TransportAddr::Ip(a.parse().unwrap());
+        let wan: BTreeSet<SocketAddr> = ["198.51.100.1:7000", "203.0.113.9:7000"].iter().map(|a| a.parse().unwrap()).collect();
+        let mut addr = EndpointAddr::new(id(1));
+        addr.addrs.extend([ip("192.168.0.5:7000"), ip("198.51.100.1:7000"), ip("203.0.113.9:7000"), ip("100.64.0.1:7000")]);
+        assert_eq!(without_public(addr.clone(), &wan), addr, "without a relay the addresses are all there is");
+        let addr = addr.with_relay_url(relay("https://relay.example:8443"));
+        let out = without_public(addr.clone(), &wan);
+        assert_eq!(out.relay_urls().count(), 1);
+        assert_eq!(out.addrs.iter().filter(|a| a.is_ip()).cloned().collect::<BTreeSet<_>>(), [ip("192.168.0.5:7000"), ip("100.64.0.1:7000")].into());
+        assert_eq!(without_public(addr.clone(), &BTreeSet::new()), addr);
     }
 
     #[test]

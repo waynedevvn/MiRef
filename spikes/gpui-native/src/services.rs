@@ -11,7 +11,7 @@ use broker::{Broker, BrokerEvent, SubscriberId};
 use delivery::{SessionEvent, SessionSender};
 use gpui_kit::{App, Context, Window};
 use ref_core::last_dirs::{LastDirs, Slot};
-use ref_core::{Event, auth, net};
+use ref_core::{Event, auth, hub, net};
 use ref_core::library::{MAX_FILE_BYTES, MAX_MEDIA_FILE_BYTES};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,6 +34,14 @@ pub struct DropTarget {
     pub optimize: Option<ref_core::library::AutoOptimize>,
 }
 
+/// Link-mode options captured when an OS path drop starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkDropOptions {
+    pub job: u64,
+    pub max_file_bytes: u64,
+    pub max_pixels: u64,
+}
+
 /// Events delivered from background services and native drag hooks to `Studio`.
 pub enum DrainedEvent {
     Core(Event),
@@ -41,6 +49,11 @@ pub enum DrainedEvent {
     QuitForUpdate(crate::updater::Handoff),
     DragEntered(Option<(String, usize)>),
     DragExited,
+    /// An OS file drop carrying non-transient local paths alongside its payload.
+    DropWithPaths {
+        payload: ref_core::drop::DropPayload,
+        paths: Vec<PathBuf>,
+    },
     /// A drop resolved off-thread, tagged with its submission sequence. `primed` metadata must reach
     /// `Core::prime_media` before `drop` is applied. The worker may have found plain media (and stored
     /// it) or a payload that needs the ordinary drop path; both arrive here, resolved.
@@ -75,6 +88,10 @@ enum ServiceEvent {
     Core(Event),
     DragEntered(Option<(String, usize)>),
     DragExited,
+    DropWithPaths {
+        payload: ref_core::drop::DropPayload,
+        paths: Vec<PathBuf>,
+    },
 }
 
 /// Sends exactly one answer to the UI thread, or a `DropFailed` if the worker unwinds first, so the
@@ -218,6 +235,7 @@ pub struct Services {
     library_coord: Arc<Mutex<LibraryCoordinator>>,
     transfers: Arc<TransferCoordinator>,
     import_cancels: Arc<ImportCancels>,
+    linked_cancels: Arc<Mutex<std::collections::HashMap<u64, Arc<AtomicBool>>>>,
     broker: Arc<Broker>,
     sub_id: SubscriberId,
     wake_tx: async_channel::Sender<()>,
@@ -355,6 +373,9 @@ impl Services {
                 NativeDragEvent::Entered(preview) => ServiceEvent::DragEntered(preview),
                 NativeDragEvent::Exited => ServiceEvent::DragExited,
                 NativeDragEvent::Dropped(payload) => ServiceEvent::Core(Event::Drop(payload)),
+                NativeDragEvent::DroppedWithPaths { payload, paths } => {
+                    ServiceEvent::DropWithPaths { payload, paths }
+                }
             };
             let _ = drag_tx.send(mapped);
             let _ = drag_wake.try_send(());
@@ -365,6 +386,7 @@ impl Services {
             library_coord,
             transfers,
             import_cancels,
+            linked_cancels: Arc::new(Mutex::new(std::collections::HashMap::new())),
             broker,
             sub_id,
             wake_tx,
@@ -767,6 +789,16 @@ impl Services {
         self.broker.run_auth(self.sub_id, out);
     }
 
+    /// Tell the other tabs which board this one shows.
+    pub fn set_board(&self, board: Option<&str>) {
+        self.broker.set_board(self.sub_id, board);
+    }
+
+    /// Route one account-work effect: a click to the lead core, or the lead's view to the others.
+    pub fn run_account(&self, out: hub::Out) {
+        self.broker.run_account(self.sub_id, out);
+    }
+
     /// Open an owner-scoped native file picker filtered to `extensions`, read the chosen files,
     /// and dispatch `Event::File`.
     pub fn pick_file(
@@ -776,7 +808,7 @@ impl Services {
         window: &mut Window,
         cx: &mut Context<Studio>,
     ) {
-        let multiple = !matches!(purpose.as_str(), "import" | "import-page" | "replace");
+        let multiple = !matches!(purpose.as_str(), "import" | "import-page" | "replace" | ref_core::linked_images::PICK_FILE_PURPOSE);
         let slot = Slot::for_pick(&purpose);
         let start = self.start_dir(slot, None);
         let receiver = platform::open_file_dialog_for_window(Some(window), &extensions, multiple, start);
@@ -804,7 +836,7 @@ impl Services {
         sender: SessionSender,
         cx: &mut App,
     ) {
-        let multiple = !matches!(purpose.as_str(), "import" | "import-page" | "replace");
+        let multiple = !matches!(purpose.as_str(), "import" | "import-page" | "replace" | ref_core::linked_images::PICK_FILE_PURPOSE);
         let slot = Slot::for_pick(&purpose);
         let start = self.start_dir(slot, None);
         delivery::pick_file_for_session(
@@ -1219,13 +1251,17 @@ impl Services {
         if files.is_empty() {
             return;
         }
+        let root = self.library_root.read().unwrap().clone();
         cx.spawn_in(window, async move |this, cx| {
             let wrote = cx
                 .background_executor()
                 .spawn(async move {
                     let dir = std::path::PathBuf::from(&folder);
-                    for (name, bytes) in &files {
-                        std::fs::write(dir.join(name), bytes)?;
+                    let paths: Vec<_> = files.iter().map(|(name, _)| dir.join(name)).collect();
+                    let store = crate::store::FileStore::with_root(root);
+                    ref_core::linked_images::carry::check_export_destinations(&store, &paths)?;
+                    for (path, (_, bytes)) in paths.iter().zip(files) {
+                        crate::store::atomic_write_strict(path, &bytes)?;
                     }
                     Ok::<(), std::io::Error>(())
                 })
@@ -1247,6 +1283,31 @@ impl Services {
         window: &mut Window,
         cx: &mut Context<Studio>,
     ) {
+        self.save_file_inner(name, bytes, None, false, window, cx);
+    }
+
+    /// Open a native save dialog for Save As, write `bytes`, and rename the open board to the
+    /// chosen file stem when the write succeeds.
+    pub fn save_file_as(
+        &self,
+        name: String,
+        bytes: Vec<u8>,
+        board_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Studio>,
+    ) {
+        self.save_file_inner(name, bytes, board_id, true, window, cx);
+    }
+
+    fn save_file_inner(
+        &self,
+        name: String,
+        bytes: Vec<u8>,
+        board_id: Option<String>,
+        rename_on_save: bool,
+        window: &mut Window,
+        cx: &mut Context<Studio>,
+    ) {
         let slot = Slot::for_save(&name);
         let dir = self
             .start_dir(
@@ -1257,6 +1318,7 @@ impl Services {
             )
             .unwrap_or_else(|| PathBuf::from("."));
         let remember = self.remember_handle();
+        let root = self.library_root.read().unwrap().clone();
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             let receiver = platform::save_file_dialog_for_window(Some(window), &dir, &name);
@@ -1265,15 +1327,36 @@ impl Services {
                     return;
                 };
                 remember.file(slot, &path);
+                let stem = path.file_stem().and_then(|s| s.to_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
                 let wrote = cx
                     .background_executor()
-                    .spawn(async move { std::fs::write(&path, bytes) })
+                    .spawn(async move {
+                        let store = crate::store::FileStore::with_root(root);
+                        ref_core::linked_images::carry::check_export_destinations(&store, std::slice::from_ref(&path))?;
+                        crate::store::atomic_write_strict(&path, &bytes)
+                    })
                     .await;
-                if let Err(err) = wrote {
-                    let _ = this.update_in(cx, |studio, _, cx| {
+                let _ = this.update_in(cx, |studio, window, cx| match wrote {
+                    Ok(()) if rename_on_save => {
+                        if let Some(stem) = stem
+                            && studio.core.board_id() == board_id.as_deref()
+                        {
+                            studio.dispatch_event(
+                                ref_core::Event::Ui(
+                                    ref_core::ui::Panel::TopBar,
+                                    "topbar:title".into(),
+                                    ref_core::ui::Value::Text(stem),
+                                ),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(()) => {}
+                    Err(err) => {
                         studio.set_error(ref_core::i18n::trf("Could not save file: {error}", &[("error", &err.to_string())]), cx);
-                    });
-                }
+                    }
+                });
             })
             .detach();
             return;
@@ -1286,15 +1369,36 @@ impl Services {
                     return;
                 };
                 remember.file(slot, &path);
+                let stem = path.file_stem().and_then(|s| s.to_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
                 let wrote = cx
                     .background_executor()
-                    .spawn(async move { std::fs::write(&path, bytes) })
+                    .spawn(async move {
+                        let store = crate::store::FileStore::with_root(root);
+                        ref_core::linked_images::carry::check_export_destinations(&store, std::slice::from_ref(&path))?;
+                        crate::store::atomic_write_strict(&path, &bytes)
+                    })
                     .await;
-                if let Err(err) = wrote {
-                    let _ = this.update_in(cx, |studio, _, cx| {
+                let _ = this.update_in(cx, |studio, window, cx| match wrote {
+                    Ok(()) if rename_on_save => {
+                        if let Some(stem) = stem
+                            && studio.core.board_id() == board_id.as_deref()
+                        {
+                            studio.dispatch_event(
+                                ref_core::Event::Ui(
+                                    ref_core::ui::Panel::TopBar,
+                                    "topbar:title".into(),
+                                    ref_core::ui::Value::Text(stem),
+                                ),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(()) => {}
+                    Err(err) => {
                         studio.set_error(ref_core::i18n::trf("Could not save file: {error}", &[("error", &err.to_string())]), cx);
-                    });
-                }
+                    }
+                });
             })
             .detach();
         }
@@ -1446,12 +1550,18 @@ impl Services {
                 ServiceEvent::Core(event) => events.push(DrainedEvent::Core(event)),
                 ServiceEvent::DragEntered(preview) => events.push(DrainedEvent::DragEntered(preview)),
                 ServiceEvent::DragExited => events.push(DrainedEvent::DragExited),
+                ServiceEvent::DropWithPaths { payload, paths } => {
+                    events.push(DrainedEvent::DropWithPaths { payload, paths })
+                }
             }
         }
         for event in self.broker.drain(self.sub_id) {
             match event {
                 BrokerEvent::Net(incoming) => events.push(DrainedEvent::Core(Event::Net(incoming))),
                 BrokerEvent::Auth(incoming) => events.push(DrainedEvent::Core(Event::Auth(incoming))),
+                BrokerEvent::Account(incoming) => {
+                    events.push(DrainedEvent::Core(Event::Account(incoming)))
+                }
                 BrokerEvent::Update(status) => events.push(DrainedEvent::Core(Event::UpdateStatus(status))),
                 BrokerEvent::Notices(list) => events.push(DrainedEvent::Core(Event::Notices(list))),
                 BrokerEvent::OpenUrl(url) => events.push(DrainedEvent::OpenUrl(url)),
@@ -1463,8 +1573,239 @@ impl Services {
 
     /// Unsubscribe this session and shut down the shared sync endpoint if no other subscribers remain.
     pub fn shutdown(&mut self) {
+        for flag in self.linked_cancels.lock().unwrap().values() {
+            flag.store(true, Ordering::Relaxed);
+        }
         self.broker.unsubscribe(self.sub_id);
         self.broker.shutdown_if_idle();
+    }
+
+    /// Run `Effect::ImportLinkedImages` off the UI thread under `media_prep`'s worker gate.
+    pub fn import_linked_images(&self, job: ref_core::linked_images::ImportJob) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job_id = job.job;
+        self.linked_cancels.lock().unwrap().insert(job_id, cancel.clone());
+        let cancels = self.linked_cancels.clone();
+        let tx = self.media_tx.clone();
+        let wake = self.wake_tx.clone();
+        let spawned = std::thread::Builder::new().name("miref-link-import".into()).spawn(move || {
+            let done = crate::media_prep::prepare_links(&job, &cancel);
+            cancels.lock().unwrap().remove(&job_id);
+            if let Some(done) = done {
+                let _ = tx.send(ServiceEvent::Core(Event::LinkedImported(done)));
+                let _ = wake.try_send(());
+            }
+        });
+        if let Err(err) = spawned {
+            self.linked_cancels.lock().unwrap().remove(&job_id);
+            let _ = self.media_tx.send(ServiceEvent::Core(Event::LinkedImported(
+                ref_core::linked_images::ImportDone {
+                    job: job_id,
+                    board_id: String::new(),
+                    links: Vec::new(),
+                    failed: vec![ref_core::linked_images::ItemFailure {
+                        index: None,
+                        name: String::new(),
+                        message: ref_core::i18n::trf("Could not read file: {error}", &[("error", &err.to_string())]),
+                    }],
+                    at: None,
+                },
+            )));
+            let _ = self.wake_tx.try_send(());
+        }
+    }
+
+    /// Run `Effect::CheckLinkedImages` off the UI thread and report `Event::LinkedChecked`.
+    pub fn check_linked_images(&self, job: ref_core::linked_images::CheckJob) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job_id = job.job;
+        self.linked_cancels.lock().unwrap().insert(job_id, cancel.clone());
+        let cancels = self.linked_cancels.clone();
+        let tx = self.media_tx.clone();
+        let wake = self.wake_tx.clone();
+        let spawned = std::thread::Builder::new().name("miref-link-check".into()).spawn(move || {
+            let done = ref_core::linked_images::run_check(&job);
+            cancels.lock().unwrap().remove(&job_id);
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(ServiceEvent::Core(Event::LinkedChecked(done)));
+                let _ = wake.try_send(());
+            }
+        });
+        if spawned.is_err() {
+            self.linked_cancels.lock().unwrap().remove(&job_id);
+        }
+    }
+
+    /// Run `Effect::ScanLinkedFolder` off the UI thread and report `Event::LinkedFolderScanned`.
+    pub fn scan_linked_folder(&self, job: ref_core::linked_images::RelinkScanJob) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job_id = job.job;
+        self.linked_cancels.lock().unwrap().insert(job_id, cancel.clone());
+        let cancels = self.linked_cancels.clone();
+        let tx = self.media_tx.clone();
+        let wake = self.wake_tx.clone();
+        let spawned = std::thread::Builder::new().name("miref-link-scan".into()).spawn(move || {
+            let done = ref_core::linked_images::import::scan_linked_folder(
+                &job,
+                || cancel.load(Ordering::Relaxed),
+            );
+            cancels.lock().unwrap().remove(&job_id);
+            if let Some(done) = done {
+                let _ = tx.send(ServiceEvent::Core(Event::LinkedFolderScanned(done)));
+                let _ = wake.try_send(());
+            }
+        });
+        if spawned.is_err() {
+            self.linked_cancels.lock().unwrap().remove(&job_id);
+        }
+    }
+
+    /// Run `Effect::ReadLinkedOriginals` off the UI thread and report `Event::LinkedOriginals`.
+    pub fn read_linked_originals(&self, job: ref_core::linked_images::OriginalsJob) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job_id = job.job;
+        self.linked_cancels.lock().unwrap().insert(job_id, cancel.clone());
+        let cancels = self.linked_cancels.clone();
+        let root = self.library_root.read().unwrap().clone();
+        let tx = self.media_tx.clone();
+        let wake = self.wake_tx.clone();
+        let spawned = std::thread::Builder::new().name("miref-link-read".into()).spawn(move || {
+            let store = crate::store::FileStore::with_root(root);
+            let done = ref_core::linked_images::import::read_originals(
+                &job,
+                &store,
+                || cancel.load(Ordering::Relaxed),
+            );
+            cancels.lock().unwrap().remove(&job_id);
+            if let Some(done) = done {
+                let _ = tx.send(ServiceEvent::Core(Event::LinkedOriginals(done)));
+                let _ = wake.try_send(());
+            }
+        });
+        if spawned.is_err() {
+            self.linked_cancels.lock().unwrap().remove(&job_id);
+        }
+    }
+
+    /// Cancel an in-flight linked-image job so its result is dropped before reaching core.
+    pub fn cancel_linked_job(&self, job_id: u64) {
+        if let Some(flag) = self.linked_cancels.lock().unwrap().get(&job_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Prepare dropped OS paths when Link mode is active: keep each image's `PathBuf` by input
+    /// index before `read_drop_paths` loses it, embed videos, and pass board files through the
+    /// normal drop path.
+    pub fn prepare_drop_paths_linked(
+        &self,
+        paths: Vec<PathBuf>,
+        target: DropTarget,
+        seq: u64,
+        link: LinkDropOptions,
+    ) -> Result<(), (Vec<PathBuf>, std::io::Error)> {
+        let coord_job = match self.library_coord.lock().unwrap().begin_job(JobKind::Import) {
+            Ok(id) => id,
+            Err(_) => {
+                return Err((
+                    paths,
+                    std::io::Error::other(
+                        ref_core::i18n::tr("Cannot import while the library folder is moving.").into_owned(),
+                    ),
+                ));
+            }
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.linked_cancels.lock().unwrap().insert(link.job, cancel.clone());
+        let cancels = self.linked_cancels.clone();
+        let config_root = self.root.clone();
+        let coord = self.library_coord.clone();
+        let tx = self.media_tx.clone();
+        let wake = self.wake_tx.clone();
+        let reading_tx = tx.clone();
+        let reading_wake = wake.clone();
+        let held = Arc::new(Mutex::new(Some(paths)));
+        let moved = held.clone();
+        let spawned = std::thread::Builder::new().name("miref-drop-link".into()).spawn(move || {
+            let _job_guard = CoordJobGuard { coord, job_id: coord_job };
+            let answer = AnswerOnce { tx: tx.clone(), wake: wake.clone(), seq, sent: std::cell::Cell::new(false) };
+            let Some(paths) = moved.lock().unwrap().take() else {
+                cancels.lock().unwrap().remove(&link.job);
+                return;
+            };
+            let (link_inputs, embed_paths, has_board) = partition_drop_paths(&paths);
+            let store = worker_store(config_root, &target);
+            if has_board || link_inputs.is_empty() {
+                cancels.lock().unwrap().remove(&link.job);
+                let (files, errors) = read_drop_paths(&paths, |name| {
+                    let label = name.map(ref_core::panels::import_progress::reading_label);
+                    let _ = reading_tx.send(ServiceEvent::Ready(DrainedEvent::Reading(label)));
+                    let _ = reading_wake.try_send(());
+                });
+                let payload = ref_core::drop::DropPayload {
+                    items: if files.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![ref_core::drop::DropItem { local_files: files, ..Default::default() }]
+                    },
+                    errors,
+                    at: None,
+                    from_paste: false,
+                };
+                let (primed, drop) = prepare_resolved(&store, &target, payload);
+                answer.send(DrainedEvent::DropResolved { seq, target, primed, drop });
+                return;
+            }
+            let job = ref_core::linked_images::ImportJob {
+                job: link.job,
+                board_id: target.board.clone(),
+                inputs: link_inputs,
+                max_file_bytes: link.max_file_bytes,
+                max_pixels: link.max_pixels,
+                at: Some(target.target),
+            };
+            let done = crate::media_prep::prepare_links(&job, &cancel);
+            cancels.lock().unwrap().remove(&link.job);
+            let (primed, drop) = if embed_paths.is_empty() {
+                (
+                    Vec::new(),
+                    ref_core::drop::ResolvedDrop {
+                        target: Some(target.target),
+                        board: Some(target.board.clone()),
+                        ..Default::default()
+                    },
+                )
+            } else {
+                let (files, errors) = read_drop_paths(&embed_paths, |_| {});
+                let payload = ref_core::drop::DropPayload {
+                    items: if files.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![ref_core::drop::DropItem { local_files: files, ..Default::default() }]
+                    },
+                    errors,
+                    at: None,
+                    from_paste: false,
+                };
+                prepare_resolved(&store, &target, payload)
+            };
+            answer.send(DrainedEvent::DropResolved { seq, target, primed, drop });
+            if let Some(done) = done {
+                let _ = tx.send(ServiceEvent::Core(Event::LinkedImported(done)));
+                let _ = wake.try_send(());
+            }
+        });
+        match spawned {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.linked_cancels.lock().unwrap().remove(&link.job);
+                self.library_coord.lock().unwrap().finish_job(coord_job);
+                match held.lock().unwrap().take() {
+                    Some(paths) => Err((paths, err)),
+                    None => Err((Vec::new(), std::io::Error::other("drop paths were already taken"))),
+                }
+            }
+        }
     }
 
     /// Download and disk-cache a Google profile avatar off the UI thread, refreshing at most once a day.
@@ -1661,6 +2002,36 @@ async fn drop_paths_task(
     });
 }
 
+/// Partition dropped OS paths while preserving each input's original index for Link mode.
+/// Returns `(link_inputs, embed_paths, has_board_file)`. Videos always embed; `.pur`/`.mir`
+/// board files trigger the board-import path.
+pub(crate) fn partition_drop_paths(
+    paths: &[PathBuf],
+) -> (Vec<ref_core::linked_images::ImportInput>, Vec<PathBuf>, bool) {
+    let mut link_inputs = Vec::new();
+    let mut embed_paths = Vec::new();
+    let mut has_board = false;
+    for (index, path) in paths.iter().enumerate() {
+        let is_board = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "pur" | "mir"));
+        if is_board {
+            has_board = true;
+            embed_paths.push(path.clone());
+        } else if ref_core::linked_images::import::is_video_path(path) {
+            embed_paths.push(path.clone());
+        } else {
+            link_inputs.push(ref_core::linked_images::ImportInput {
+                index,
+                path: path.clone(),
+                name: ref_core::linked_images::import::basename(path),
+            });
+        }
+    }
+    (link_inputs, embed_paths, has_board)
+}
+
 async fn import_paths_task(
     this: gpui_kit::WeakEntity<Studio>,
     cx: &mut gpui_kit::AsyncWindowContext,
@@ -1669,10 +2040,45 @@ async fn import_paths_task(
     extensions: Vec<String>,
 ) {
     let multi = paths.len() > 1;
-    for path in paths {
-        if multi && !extension_allowed(&path, &extensions) {
-            continue;
+    let filtered: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|path| !multi || extension_allowed(path, &extensions))
+        .collect();
+
+    // Forward the picked local path losslessly for Manage Images Embed -> Link (never via Event::File).
+    if purpose == ref_core::linked_images::PICK_FILE_PURPOSE {
+        if let Some(path) = filtered.first() {
+            let path = path.clone();
+            let _ = this.update_in(cx, |studio, window, cx| {
+                studio.finish_link_file_pick(&path, window, cx);
+            });
         }
+        return;
+    }
+
+    // Route picked images through Link mode when enabled and allowed on the open board;
+    // videos and any other purpose always embed through the existing Event::File loop.
+    let paths = if purpose == "add-media" {
+        let (link_inputs, embed_paths, _) = partition_drop_paths(&filtered);
+        if !link_inputs.is_empty() {
+            let started = this
+                .update_in(cx, |studio, window, cx| {
+                    studio.start_linked_import(link_inputs.clone(), None, window, cx)
+                })
+                .unwrap_or(false);
+            if started {
+                embed_paths
+            } else {
+                filtered
+            }
+        } else {
+            filtered
+        }
+    } else {
+        filtered
+    };
+
+    for path in paths {
         let is_board = path
             .extension()
             .and_then(|e| e.to_str())
@@ -1770,7 +2176,7 @@ fn safe_name(raw: &str) -> String {
 fn fetch_url(url: &str) -> Result<(String, Vec<u8>), String> {
     let parsed = reqwest::Url::parse(url).map_err(|_| ref_core::i18n::tr("Invalid media URL.").into_owned())?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(ref_core::i18n::tr("Only http:// and https:// URLs are supported.").into_owned());
+        return Err(ref_core::i18n::tr("Enter a valid http:// or https:// URL.").into_owned());
     }
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::blocking::Client::builder()
@@ -2483,6 +2889,112 @@ pub fn prepare_drop_paths_for_session(
     }
 }
 
+/// Session-addressed counterpart to [`Services::prepare_drop_paths_linked`].
+#[allow(dead_code)]
+pub fn prepare_drop_paths_for_session_linked(
+    config_root: PathBuf,
+    library_coord: Arc<Mutex<LibraryCoordinator>>,
+    paths: Vec<PathBuf>,
+    target: DropTarget,
+    seq: u64,
+    link: LinkDropOptions,
+    cancel: Arc<AtomicBool>,
+    sender: SessionSender,
+) -> Result<(), (Vec<PathBuf>, std::io::Error)> {
+    let coord_job = match library_coord.lock().unwrap().begin_job(JobKind::Import) {
+        Ok(id) => id,
+        Err(_) => {
+            return Err((
+                paths,
+                std::io::Error::other(
+                    ref_core::i18n::tr("Cannot import while the library folder is moving.")
+                        .into_owned(),
+                ),
+            ));
+        }
+    };
+    let held = Arc::new(Mutex::new(Some(paths)));
+    let moved = held.clone();
+    let coord = library_coord.clone();
+    let reading_sender = sender.clone();
+    let event_sender = sender.clone();
+    let spawned = std::thread::Builder::new().name("miref-drop-link".into()).spawn(move || {
+        let _job_guard = CoordJobGuard { coord, job_id: coord_job };
+        let answer = SessionAnswerOnce::new(sender, seq);
+        let Some(paths) = moved.lock().unwrap().take() else { return };
+        let (link_inputs, embed_paths, has_board) = partition_drop_paths(&paths);
+        let store = worker_store(config_root, &target);
+        if has_board || link_inputs.is_empty() {
+            let (files, errors) = read_drop_paths(&paths, |name| {
+                let label = name.map(ref_core::panels::import_progress::reading_label);
+                let _ = reading_sender.send(SessionEvent::Reading(label));
+            });
+            let payload = ref_core::drop::DropPayload {
+                items: if files.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![ref_core::drop::DropItem { local_files: files, ..Default::default() }]
+                },
+                errors,
+                at: None,
+                from_paste: false,
+            };
+            let (primed, drop) = prepare_resolved(&store, &target, payload);
+            answer.send(SessionEvent::DropResolved { seq, target, primed, drop });
+            return;
+        }
+        let job = ref_core::linked_images::ImportJob {
+            job: link.job,
+            board_id: target.board.clone(),
+            inputs: link_inputs,
+            max_file_bytes: link.max_file_bytes,
+            max_pixels: link.max_pixels,
+            at: Some(target.target),
+        };
+        let done = crate::media_prep::prepare_links(&job, &cancel);
+        let (primed, drop) = if embed_paths.is_empty() {
+            (
+                Vec::new(),
+                ref_core::drop::ResolvedDrop {
+                    target: Some(target.target),
+                    board: Some(target.board.clone()),
+                    ..Default::default()
+                },
+            )
+        } else {
+            let (files, errors) = read_drop_paths(&embed_paths, |_| {});
+            let payload = ref_core::drop::DropPayload {
+                items: if files.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![ref_core::drop::DropItem { local_files: files, ..Default::default() }]
+                },
+                errors,
+                at: None,
+                from_paste: false,
+            };
+            prepare_resolved(&store, &target, payload)
+        };
+        answer.send(SessionEvent::DropResolved { seq, target, primed, drop });
+        if let Some(done) = done {
+            let _ = event_sender.send(SessionEvent::Core(Event::LinkedImported(done)));
+        }
+    });
+    match spawned {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            library_coord.lock().unwrap().finish_job(coord_job);
+            match held.lock().unwrap().take() {
+                Some(paths) => Err((paths, err)),
+                None => Err((
+                    Vec::new(),
+                    std::io::Error::other("drop paths were already taken"),
+                )),
+            }
+        }
+    }
+}
+
 /// Session-addressed off-thread file reader for `DeliveryFollowUp::ImportPaths`: delivers
 /// `SessionEvent::Reading`, `SessionEvent::Core(Event::File { .. })`, and `SessionEvent::Error`
 /// to `sender` regardless of tab switches or tear-off.
@@ -3075,5 +3587,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn partition_and_session_linked_drop_keep_index_and_embed_videos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img_a = tmp.path().join("a.png");
+        let vid = tmp.path().join("b.mp4");
+        let img_c = tmp.path().join("c.png");
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&[9u8; 4 * 4 * 4]).unwrap();
+        }
+        let h = blake3::hash(&png_bytes).to_hex().to_string();
+        std::fs::write(&img_a, &png_bytes).unwrap();
+        std::fs::write(&vid, b"not-real-mp4").unwrap();
+        std::fs::write(&img_c, &png_bytes).unwrap();
+
+        let (link_inputs, embed_paths, has_board) =
+            partition_drop_paths(&[img_a.clone(), vid.clone(), img_c.clone()]);
+        assert!(!has_board);
+        assert_eq!(link_inputs.len(), 2);
+        assert_eq!(link_inputs[0].index, 0);
+        assert_eq!(link_inputs[1].index, 2);
+        assert_eq!(embed_paths, vec![vid.clone()]);
+
+        let mut hub: DeliveryHub<WindowId> = DeliveryHub::new();
+        let wake = hub.wake_receiver();
+        let sender = hub.register(77, 1, None, false);
+        let session = crate::session::BoardSession::init(
+            ref_core::Core::new(Box::new(crate::store::FileStore::with_root(tmp.path().to_path_buf())), 77),
+            77,
+        );
+        let coord = Arc::new(Mutex::new(LibraryCoordinator::new(tmp.path().to_path_buf())));
+        let target = DropTarget {
+            board: "b1".into(),
+            root: tmp.path().to_path_buf(),
+            target: [10.0, 20.0],
+            optimize: None,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        prepare_drop_paths_for_session_linked(
+            tmp.path().to_path_buf(),
+            coord,
+            vec![img_a, vid, img_c],
+            target,
+            1,
+            LinkDropOptions {
+                job: 7,
+                max_file_bytes: MAX_MEDIA_FILE_BYTES,
+                max_pixels: u64::MAX,
+            },
+            cancel,
+            sender,
+        )
+        .unwrap();
+
+        let mut saw_drop = false;
+        let mut saw_linked = false;
+        while !(saw_drop && saw_linked) {
+            let _ = wake.recv_blocking().unwrap();
+            for ev in hub.drain_for_session(&session, None) {
+                match ev {
+                    SessionEvent::DropResolved { .. } => saw_drop = true,
+                    SessionEvent::Core(Event::LinkedImported(done)) => {
+                        assert_eq!(done.job, 7);
+                        assert_eq!(done.links.len(), 2);
+                        assert_eq!(done.links[0].index, 0);
+                        assert_eq!(done.links[1].index, 2);
+                        saw_linked = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            !tmp.path()
+                .join(ref_core::library::blob_path(Some("b1"), &h).unwrap())
+                .exists(),
+            "linked drop worker must not write H blob"
+        );
     }
 }

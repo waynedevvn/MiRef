@@ -3,11 +3,12 @@ use crate::board::{self, GRID, GRID_SHEET, SELECTION, SHEET};
 use crate::frame::{Draw, Frame, Node, ROOT, Shape};
 use crate::overlay::Overlay;
 use ref_core::camera::Camera;
+use ref_core::linked_images::display;
 use ref_core::select::{HandleMetrics, Marquee, SelectionOverlay};
 use ref_core::{Core, theme};
 use ref_editor::{Kind, LineEnd, Node as Item, ShapeKind, StrokeStyle, Table, TextFormat};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -65,8 +66,13 @@ fn marquee_shape<'a>(
     }
 }
 
-/// Hide the canvas table item while the native in-place DOM editor covers it at editable size.
+/// Hide the canvas table when its editor needs to replace the on-canvas drawing.
 fn hidden_editing_table(core: &Core, item: &Item) -> bool {
+    // GPUI covers an aligned table with opaque cells. Leave the canvas drawing in place so the
+    // table stays visible between frames when GPUI and the canvas present at different times.
+    if core.canvas_first() && item.rotation == 0. && !item.flip_y && item.opacity == 1. {
+        return false;
+    }
     let zoom = core.shown_camera().zoom;
     core.editing_table() == Some(item.id.as_str())
         && core.panel(ref_core::ui::Panel::Table).is_some()
@@ -189,6 +195,35 @@ fn connector_hover_subpaths(cam: &Camera, item: &Item) -> Vec<(bool, Vec<[f64; 2
     }
 }
 
+#[derive(Default, Hash)]
+struct MediaDraw<'a> {
+    source: Option<&'a str>,
+    preview: bool,
+    badge: Option<&'static str>,
+    missing: Option<&'a str>,
+}
+
+fn media_draw<'a>(core: &'a Core, item: &'a Item) -> MediaDraw<'a> {
+    let Some(hash) = item.asset.as_deref().filter(|_| is_media(item)) else {
+        return MediaDraw::default();
+    };
+    if let Some(link) = display::pixels(core, item) {
+        return MediaDraw {
+            source: link.hash,
+            preview: link.preview,
+            badge: link.badge,
+            missing: link.hash.is_none().then(|| display::missing_name(core, item)),
+        };
+    }
+    // Embedded images in the streaming web viewer continue to request their usual source.
+    if cfg!(not(target_arch = "wasm32")) && ref_editor::valid_hash(hash)
+        && !display::original_available(core, hash)
+    {
+        return MediaDraw { missing: Some(display::missing_name(core, item)), ..MediaDraw::default() };
+    }
+    MediaDraw { source: Some(hash), ..MediaDraw::default() }
+}
+
 /// Frame state one canvas keeps between sends.
 pub struct SceneBuilder {
     pub seq: u32,
@@ -215,8 +250,8 @@ pub struct SceneBuilder {
     content_hashes: RefCell<HashMap<String, (usize, [u64; 2])>>,
     /// Items the last frame lifted to the front (`bringSelectedToFront`); re-placed when that changes.
     front: RefCell<Vec<String>>,
-    /// Media whose blob is missing, drawn as placeholder cards (#32); refreshed on full sends.
-    missing: RefCell<HashMap<String, String>>,
+    /// Media slots with retained badge or missing-card children.
+    media_labels: RefCell<HashSet<usize>>,
 }
 
 impl Default for SceneBuilder {
@@ -250,7 +285,7 @@ impl SceneBuilder {
             drop_highlight_on: Cell::new(false),
             content_hashes: RefCell::new(HashMap::new()),
             front: RefCell::new(Vec::new()),
-            missing: RefCell::new(HashMap::new()),
+            media_labels: RefCell::new(HashSet::new()),
         }
     }
     /// Enable or disable transform-only item updates in [`Self::items`].
@@ -302,6 +337,7 @@ impl SceneBuilder {
         self.live_ink_serial.set(u64::MAX);
         self.live_ink_parts_sent.set(0);
         self.rendered_ids.clear();
+        self.media_labels.borrow_mut().clear();
         self.content_hashes.borrow_mut().clear();
         f.finish()
     }
@@ -402,15 +438,15 @@ impl SceneBuilder {
                 let item = &*resolve_item(core, item, cam.zoom);
                 let hide = hidden_text(&item.id);
                 let cropping = core.cropping() && core.selection().contains(&item.id);
+                let media = media_draw(core, item);
                 if board::has_box(item) && !item.keep_screen_size {
                     // Only the box's corner radius follows the zoom: no re-layout of the text.
                     board::note_box(f, index, item, style);
                 } else {
-                    board::place(f, index, item, core.modes().shows(item), cropping);
-                    board::content(f, index, item, hide, cropping, style);
+                    self.draw_item(f, index, item, &media, core.modes().shows(item), hide, cropping, style, true);
                 }
                 if let Some(hashes) = hashes.as_deref_mut() {
-                    let fp = content_fingerprint(item, hide, cropping, style);
+                    let fp = content_fingerprint(item, &media, hide, cropping, style);
                     hashes.insert(item.id.clone(), (index, fp));
                 }
             }
@@ -446,7 +482,8 @@ impl SceneBuilder {
         }
         let accent_pal = core.accent_palette();
         let accent = theme::resolve_color_with(theme::ACCENT, style.light_ui, &accent_pal);
-        let handle_fill = theme::resolve_color_with(theme::WELL_BG, style.light_ui, &accent_pal);
+        let halo = theme::selection_halo(accent);
+        let handle_fill = theme::SELECTION_HANDLE_FILL;
         let multi_fill = theme::resolve_color_with(theme::MULTI_FILL, style.light_ui, &accent_pal);
         let marquee_fill = theme::resolve_color_with(theme::ACCENT_SOFT, style.light_ui, &accent_pal);
         // Gizmo settings (#140): hide the handles, size them, fade them while another drag runs.
@@ -454,7 +491,8 @@ impl SceneBuilder {
         let base = core.handle_metrics();
         let metrics = HandleMetrics { drawn_size: base.drawn_size * gizmo_scale(core), ..base };
         let faded = setting_bool(core, "gizmoFadeInactive", true) && core.transform_dragging();
-        let (handle_fill, handle_edge) = if faded { (fade(handle_fill), fade(accent)) } else { (handle_fill, accent) };
+        let (handle_fill, handle_edge, handle_halo) =
+            if faded { (fade(handle_fill), fade(accent), fade(halo)) } else { (handle_fill, accent, halo) };
         // `imageBorders` (#142): a thin frame around every image or only the selected ones.
         let border = theme::resolve_color_with(theme::MUTED, style.light_ui, &accent_pal);
         let border_paths = image_border_paths(core, &cam);
@@ -561,17 +599,23 @@ impl SceneBuilder {
         };
         let outline_paths = outline.map(|m| marquee_subpaths(&cam, m)).unwrap_or_default();
         if let Some(path) = &group_path {
-            draws.push(Draw { shape: Shape::Path(path), fill: 0, stroke: accent, width: 1.5 });
+            push_stroked_halo(&mut draws, Shape::Path(path), 0, accent, halo, theme::SELECTION_STROKE);
         } else if let Some((r, handles)) = core.multi_selection_overlay() {
             let h = metrics.drawn_size;
-            draws.push(Draw { shape: Shape::Round(r, theme::R_CHIP), fill: multi_fill, stroke: accent, width: theme::MULTI_STROKE });
+            push_stroked_halo(&mut draws, Shape::Round(r, theme::R_CHIP), multi_fill, accent, halo, theme::MULTI_STROKE);
             // Only handles that work: none when locked, read-only or too small (`select::resize_handles`).
             for [hx, hy] in handles.into_iter().filter(|_| gizmo_on) {
-                draws.push(Draw { shape: Shape::Round([hx-h/2., hy-h/2., h, h], theme::R_XS),
-                    fill: handle_fill, stroke: handle_edge, width: theme::MULTI_STROKE });
+                push_stroked_halo(
+                    &mut draws,
+                    Shape::Round([hx - h / 2., hy - h / 2., h, h], theme::R_XS),
+                    handle_fill,
+                    handle_edge,
+                    handle_halo,
+                    theme::MULTI_STROKE,
+                );
             }
         } else if let Some(r) = core.multi_selection_box() {
-            draws.push(Draw { shape: Shape::Round(r, theme::R_CHIP), fill: multi_fill, stroke: accent, width: theme::MULTI_STROKE });
+            push_stroked_halo(&mut draws, Shape::Round(r, theme::R_CHIP), multi_fill, accent, halo, theme::MULTI_STROKE);
         }
         if !hover_target_paths.is_empty() {
             draws.push(Draw {
@@ -592,9 +636,9 @@ impl SceneBuilder {
             let [bx, by, bw, bh] = ref_core::markup::ink_bounds(item);
             if item.rotation == 0. {
                 let r = cam.rect_to_screen([item.x + bx, item.y + by, bw, bh]).map(|v| v as f32);
-                draws.push(Draw { shape: Shape::Rect(r), fill: 0, stroke: accent, width: 1.5 });
+                push_stroked_halo(&mut draws, Shape::Rect(r), 0, accent, halo, theme::SELECTION_STROKE);
             } else {
-                draws.push(Draw { shape: Shape::Path(&rotated_paths[path_idx]), fill: 0, stroke: accent, width: 1.5 });
+                push_stroked_halo(&mut draws, Shape::Path(&rotated_paths[path_idx]), 0, accent, halo, theme::SELECTION_STROKE);
                 path_idx += 1;
             }
         }
@@ -602,29 +646,31 @@ impl SceneBuilder {
             if single_is_connector {
                 let r = (metrics.drawn_size * 0.5).max(4.5);
                 for pt in &ov.handles {
-                    draws.push(Draw {
-                        shape: Shape::Ellipse([pt[0] as f32, pt[1] as f32, r, r]),
-                        fill: handle_fill,
-                        stroke: handle_edge,
-                        width: 2.0,
-                    });
+                    push_stroked_halo(
+                        &mut draws,
+                        Shape::Ellipse([pt[0] as f32, pt[1] as f32, r, r]),
+                        handle_fill,
+                        handle_edge,
+                        handle_halo,
+                        2.0,
+                    );
                 }
             } else {
-                push_selection_handles(&mut draws, ov, rot_stem.as_ref().map(|s| s.as_slice()), param_handle, metrics, handle_fill, handle_edge);
+                push_selection_handles(&mut draws, ov, rot_stem.as_ref().map(|s| s.as_slice()), param_handle, metrics, handle_fill, handle_edge, handle_halo);
             }
         }
         if let Some(m) = self.marquee {
             let r = cam.rect_to_screen(m).map(|v| v as f32);
-            draws.push(Draw { shape: Shape::Rect(r), fill: marquee_fill, stroke: accent, width: 1. });
+            push_stroked_halo(&mut draws, Shape::Rect(r), marquee_fill, accent, halo, 1.);
         }
         if let Some(marquee) = marquee.filter(|m| !matches!(m, Marquee::Rect(_)))
             && let Some(shape) = marquee_shape(&cam, marquee, &marquee_paths)
         {
-            let width = if matches!(marquee, Marquee::Lasso(_)) { 1.5 } else { 1. };
-            draws.push(Draw { shape, fill: marquee_fill, stroke: accent, width });
+            let width = if matches!(marquee, Marquee::Lasso(_)) { theme::SELECTION_STROKE } else { 1. };
+            push_stroked_halo(&mut draws, shape, marquee_fill, accent, halo, width);
         }
         if let Some(shape) = outline.and_then(|m| marquee_shape(&cam, m, &outline_paths)) {
-            draws.push(Draw { shape, fill: 0, stroke: accent, width: 1.5 });
+            push_stroked_halo(&mut draws, shape, 0, accent, halo, theme::SELECTION_STROKE);
         }
         let peer_drafts = core.peer_drafts();
         enum PeerDraftBuf {
@@ -730,6 +776,7 @@ impl SceneBuilder {
         let style = core.canvas_style();
         let Some(board) = core.board() else { return None };
         let items = board.items();
+        self.media_labels.borrow_mut().clear();
         let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
         f.reset();
         self.live_ink_visible.set(false);
@@ -743,19 +790,16 @@ impl SceneBuilder {
         let mut hashes = self.content_hashes.borrow_mut();
         hashes.clear();
         let zoom = core.shown_camera().zoom;
-        // The web viewer streams blobs outside the core's store, so only a native build can tell missing media.
-        if cfg!(not(target_arch = "wasm32")) {
-            *self.missing.borrow_mut() = ref_core::library::missing_media(core).into_iter().map(|m| (m.hash, m.name)).collect();
-        }
         *self.front.borrow_mut() = front_ids(core);
         for (index, item) in items.iter().enumerate() {
             let item = &*resolve_item(core, item, zoom);
             let hide = hidden_text(&item.id);
             let cropping = core.cropping() && core.selection().contains(&item.id);
             let visible = core.modes().shows(item) && !hidden_editing_table(core, item);
-            self.draw_item(&mut f, index, item, visible, hide, cropping, style, true);
+            let media = media_draw(core, item);
+            self.draw_item(&mut f, index, item, &media, visible, hide, cropping, style, true);
             if self.light_moves {
-                let fp = content_fingerprint(item, hide, cropping, style);
+                let fp = content_fingerprint(item, &media, hide, cropping, style);
                 hashes.insert(item.id.clone(), (index, fp));
             }
         }
@@ -763,22 +807,31 @@ impl SceneBuilder {
         self.rendered_ids = ids;
         Some(f.finish())
     }
-    /// Place one item's node and draw its content (or its missing-media card); returns the content hash.
+    /// Place an item and optionally update its retained content.
     #[allow(clippy::too_many_arguments)]
-    fn draw_item(&self, f: &mut Frame, index: usize, item: &Item, visible: bool, hide: bool, cropping: bool, style: ref_core::CanvasStyle, content: bool) {
-        let missing = self.missing.borrow();
-        let name = item.asset.as_deref().filter(|_| is_media(item)).and_then(|hash| missing.get(hash));
-        if let Some(name) = name {
+    fn draw_item(&self, f: &mut Frame, index: usize, item: &Item, media: &MediaDraw<'_>, visible: bool, hide: bool, cropping: bool, style: ref_core::CanvasStyle, content: bool) {
+        if let Some(name) = media.missing {
             let card = Item { asset: None, ..item.clone() };
             board::place(f, index, &card, visible, false);
             if content {
-                board::missing_card(f, index, &card, name);
+                board::missing_card_status(f, index, &card, name, media.badge);
+                self.media_labels.borrow_mut().insert(index);
             }
             return;
         }
         board::place(f, index, item, visible, cropping);
         if content {
-            board::content(f, index, item, hide, cropping, style);
+            if let Some(badge) = media.badge {
+                board::link_badge(f, index, item, cropping, Some(&ref_core::i18n::tr(badge)));
+                self.media_labels.borrow_mut().insert(index);
+            } else if self.media_labels.borrow_mut().remove(&index) {
+                board::link_badge(f, index, item, cropping, None);
+            }
+            if let Some(source) = media.source {
+                board::media_content(f, index, item, cropping, source, media.preview);
+            } else {
+                board::content(f, index, item, hide, cropping, style);
+            }
         }
     }
     /// The listed items plus the view parts (desktop `send_items`).
@@ -795,14 +848,15 @@ impl SceneBuilder {
                     let hide = hidden_text(id);
                     let cropping = core.cropping() && core.selection().contains(id);
                     let visible = core.modes().shows(item) && !hidden_editing_table(core, item);
+                    let media = media_draw(core, item);
                     let content = match hashes.as_deref_mut() {
                         Some(hashes) => {
-                            let fp = content_fingerprint(item, hide, cropping, style);
+                            let fp = content_fingerprint(item, &media, hide, cropping, style);
                             hashes.insert(id.clone(), (index, fp)) != Some((index, fp))
                         }
                         None => true,
                     };
-                    self.draw_item(&mut f, index, item, visible, hide, cropping, style, content);
+                    self.draw_item(&mut f, index, item, &media, visible, hide, cropping, style, content);
                 }
             }
         }
@@ -856,12 +910,11 @@ impl SceneBuilder {
         if let Some(board) = core.board() {
             for id in &changed {
                 if let (Some(index), Some(item)) = (board.index_of(id), board.get(id)) {
-                    let mut item = resolve_item(core, item, zoom);
-                    if item.asset.as_ref().is_some_and(|hash| self.missing.borrow().contains_key(hash)) {
-                        item.to_mut().asset = None;
-                    }
+                    let item = resolve_item(core, item, zoom);
+                    let media = media_draw(core, &item);
                     let cropping = core.cropping() && core.selection().contains(id);
-                    board::place(f, index, &item, core.modes().shows(&item) && !hidden_editing_table(core, &item), cropping);
+                    let visible = core.modes().shows(&item) && !hidden_editing_table(core, &item);
+                    self.draw_item(f, index, &item, &media, visible, false, cropping, core.canvas_style(), false);
                 }
             }
         }
@@ -869,6 +922,19 @@ impl SceneBuilder {
     }
 }
 
+fn push_stroked_halo<'a>(
+    draws: &mut Vec<Draw<'a>>,
+    shape: Shape<'a>,
+    fill: u32,
+    stroke: u32,
+    halo: u32,
+    width: f32,
+) {
+    draws.push(Draw { shape, fill: 0, stroke: halo, width: width + theme::SELECTION_HALO_EXTRA });
+    draws.push(Draw { shape, fill, stroke, width });
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn push_selection_handles<'a>(
     draws: &mut Vec<Draw<'a>>,
     ov: &SelectionOverlay,
@@ -877,33 +943,26 @@ pub(crate) fn push_selection_handles<'a>(
     metrics: HandleMetrics,
     handle_fill: u32,
     accent: u32,
+    halo: u32,
 ) {
     let size = metrics.drawn_size;
     let half = size / 2.0;
     for pt in &ov.handles {
         let r = [pt[0] as f32 - half, pt[1] as f32 - half, size, size];
-        draws.push(Draw {
-            shape: Shape::Round(r, 2.),
-            fill: handle_fill,
-            stroke: accent,
-            width: 1.5,
-        });
+        push_stroked_halo(draws, Shape::Round(r, 2.), handle_fill, accent, halo, theme::SELECTION_STROKE);
     }
     if let Some(rot) = ov.rotate_handle {
         if let Some(stem) = rot_stem {
-            draws.push(Draw {
-                shape: Shape::Path(stem),
-                fill: 0,
-                stroke: accent,
-                width: 1.5,
-            });
+            push_stroked_halo(draws, Shape::Path(stem), 0, accent, halo, theme::SELECTION_STROKE);
         }
-        draws.push(Draw {
-            shape: Shape::Ellipse([rot[0] as f32, rot[1] as f32, half, half]),
-            fill: handle_fill,
-            stroke: accent,
-            width: 1.5,
-        });
+        push_stroked_halo(
+            draws,
+            Shape::Ellipse([rot[0] as f32, rot[1] as f32, half, half]),
+            handle_fill,
+            accent,
+            halo,
+            theme::SELECTION_STROKE,
+        );
     }
     if let Some(pt) = param_handle {
         draws.push(Draw {
@@ -922,6 +981,7 @@ pub(crate) fn push_selection_handles<'a>(
 /// `board::content`, while pure position/rotation/flip/z/opacity updates emit `board::place` only.
 fn content_fingerprint(
     i: &Item,
+    media: &MediaDraw<'_>,
     hide_text: bool,
     cropping: bool,
     style: ref_core::CanvasStyle,
@@ -930,6 +990,8 @@ fn content_fingerprint(
     let mut h2 = Fnv1a::new();
     hash_content(i, hide_text, cropping, style, &mut h1);
     hash_content(i, hide_text, cropping, style, &mut h2);
+    media.hash(&mut h1);
+    media.hash(&mut h2);
     [h1.finish(), h2.finish()]
 }
 
@@ -1090,6 +1152,11 @@ fn hash_content<H: Hasher>(
     i.compact.hash(h);
     i.keep_screen_size.hash(h);
     i.fill.hash(h);
+    if i.kind == Kind::Chip {
+        (i.tag_shape as u8).hash(h);
+        style.sheet_fill.hash(h);
+        style.void_color.hash(h);
+    }
     i.stroke.hash(h);
     hash_f64(i.stroke_width, h);
     hash_stroke_style(i.stroke_style, h);
@@ -1199,6 +1266,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn linked_gif_uses_a_still_preview_and_retained_frames_switch_by_item() {
+        use ref_canvas::protocol::{Content, Op, decode};
+        let store = MemStore::default();
+        let h = "a".repeat(64);
+        let p = "b".repeat(64);
+        let mut linked = ref_core::tool::place(ref_core::tool::Tool::Rectangle, [10., 20.], 1., 0).unwrap();
+        linked.id = "linked".into();
+        linked.kind = Kind::Gif;
+        linked.asset = Some(h.clone());
+        linked.linked_image = Some(ref_editor::LinkedImage {
+            for_asset: h.clone(), preview: p.clone(), binding: "0000000000000001-1".into(),
+        });
+        linked.crop = Some([0.125, 0.25, 0.5, 0.5]);
+        let mut embedded = linked.clone();
+        embedded.id = "embedded".into();
+        embedded.linked_image = None;
+        let mut core = Core::new(Box::new(store.clone()), 1);
+        core.dispatch(ref_core::Event::Open(
+            ref_core::doc::Board::from_items("Linked", vec![linked, embedded], 1).unwrap(),
+        ), &Default::default());
+        let linked_slot = core.board().unwrap().index_of("linked").unwrap();
+        let embedded_slot = core.board().unwrap().index_of("embedded").unwrap();
+        let linked_body = board::body(linked_slot);
+        let embedded_body = board::body(embedded_slot);
+        let mut builder = SceneBuilder::new([800., 600.], 1.).with_light_moves(true);
+        let mut scene = ref_canvas::scene::Scene::default();
+        let p_path = ref_core::library::legacy_blob_path(&p).unwrap();
+        let h_path = ref_core::library::legacy_blob_path(&h).unwrap();
+        store.0.borrow_mut().insert(p_path.clone(), vec![1]);
+
+        scene.apply(decode(&builder.all(&core).unwrap()).unwrap()).unwrap();
+        let Content::Image(preview) = &scene.nodes[&linked_body].content else { panic!("linked preview") };
+        assert_eq!((&preview.source, preview.media, preview.crop), (&p, 0, [0.125, 0.25, 0.5, 0.5]));
+        let size = preview.size;
+        let transform = scene.nodes[&linked_body].node.transform;
+        assert!(scene.nodes[&(linked_body + 1)].node.visible);
+        assert!(matches!(scene.nodes[&embedded_body].content, Content::Graphics(_)));
+
+        store.0.borrow_mut().insert(h_path.clone(), vec![2]);
+        let ids = ["linked".to_owned(), "embedded".to_owned()];
+        scene.apply(decode(&builder.items(&core, &ids)).unwrap()).unwrap();
+        for body in [linked_body, embedded_body] {
+            let Content::Image(original) = &scene.nodes[&body].content else { panic!("original GIF") };
+            assert_eq!((&original.source, original.media, original.size), (&h, 1, size));
+        }
+        assert_eq!(scene.nodes[&linked_body].node.transform, transform);
+        assert!(!scene.nodes[&(linked_body + 1)].node.visible);
+        assert!(!decode(&builder.items(&core, &ids)).unwrap().ops.iter().any(|op|
+            matches!(op, Op::Content(_, Content::Image(_)))
+        ));
+
+        store.0.borrow_mut().remove(&h_path);
+        store.0.borrow_mut().remove(&p_path);
+        scene.apply(decode(&builder.items(&core, &ids)).unwrap()).unwrap();
+        assert!(matches!(scene.nodes[&linked_body].content, Content::Graphics(_)));
+    }
+
+    #[test]
     fn image_adjust_invalidates_retained_content() {
         let mut item = ref_core::tool::place(ref_core::tool::Tool::Rectangle, [0., 0.], 1., 0).unwrap();
         item.kind = Kind::Image;
@@ -1206,14 +1331,14 @@ mod tests {
             void_color: 0, sheet_fill: 0, sheet_edge: 0, grid_style: None,
             dark_canvas: false, light_ui: true, zoom: 1.,
         };
-        let plain = content_fingerprint(&item, false, false, style);
+        let plain = content_fingerprint(&item, &MediaDraw::default(), false, false, style);
         item.adjust = Some(ref_editor::ImageAdjust { tint: 0.25, ..Default::default() });
-        let adjusted = content_fingerprint(&item, false, false, style);
+        let adjusted = content_fingerprint(&item, &MediaDraw::default(), false, false, style);
         assert_ne!(adjusted, plain);
         item.adjust.as_mut().unwrap().tint = 0.5;
-        assert_ne!(content_fingerprint(&item, false, false, style), adjusted);
+        assert_ne!(content_fingerprint(&item, &MediaDraw::default(), false, false, style), adjusted);
         item.adjust = Some(Default::default());
-        assert_eq!(content_fingerprint(&item, false, false, style), plain);
+        assert_eq!(content_fingerprint(&item, &MediaDraw::default(), false, false, style), plain);
     }
 
     #[test]
@@ -1234,10 +1359,10 @@ mod tests {
         };
         let mut note = ref_core::tool::place(ref_core::tool::Tool::Rectangle, [0., 0.], 1., 0).unwrap();
         note.kind = Kind::Note;
-        assert_ne!(content_fingerprint(&note, false, false, style(1.)), content_fingerprint(&note, false, false, style(2.)));
-        assert_eq!(content_fingerprint(&note, false, false, style(1.)), content_fingerprint(&note, false, false, style(1.01)));
+        assert_ne!(content_fingerprint(&note, &MediaDraw::default(), false, false, style(1.)), content_fingerprint(&note, &MediaDraw::default(), false, false, style(2.)));
+        assert_eq!(content_fingerprint(&note, &MediaDraw::default(), false, false, style(1.)), content_fingerprint(&note, &MediaDraw::default(), false, false, style(1.01)));
         note.kind = Kind::Rectangle;
-        assert_eq!(content_fingerprint(&note, false, false, style(1.)), content_fingerprint(&note, false, false, style(2.)));
+        assert_eq!(content_fingerprint(&note, &MediaDraw::default(), false, false, style(1.)), content_fingerprint(&note, &MediaDraw::default(), false, false, style(2.)));
     }
 
     #[test]
@@ -1438,19 +1563,25 @@ mod tests {
             rotate_offset: 28.0,
         };
         let stem = [ov.handles[1], ov.rotate_handle.unwrap()];
+        let halo = theme::selection_halo(0x7c9c_ffff);
         let mut draws = Vec::new();
-        push_selection_handles(&mut draws, &ov, Some(&stem), None, coarse, 0x1b19_17ff, 0x7c9c_ffff);
-        // 8 square handles + 1 stem path + 1 circular rotate handle = 10 draws.
-        assert_eq!(draws.len(), 10);
-        match draws[0].shape {
+        push_selection_handles(&mut draws, &ov, Some(&stem), None, coarse, 0x1b19_17ff, 0x7c9c_ffff, halo);
+        // 8 square handles + 1 stem path + 1 circular rotate handle, each preceded by its halo.
+        assert_eq!(draws.len(), 20);
+        assert_eq!(draws[0].stroke, halo);
+        assert_eq!(draws[0].width, theme::SELECTION_STROKE + theme::SELECTION_HALO_EXTRA);
+        assert_eq!(draws[0].fill, 0);
+        match draws[1].shape {
             Shape::Round(r, radius) => {
                 assert_eq!(r, [94.0, 94.0, 12.0, 12.0]);
                 assert_eq!(radius, 2.0);
             }
             _ => panic!("expected rounded square handle"),
         }
-        assert!(matches!(draws[8].shape, Shape::Path(pts) if pts == &stem));
-        match draws[9].shape {
+        assert!(matches!(draws[16].shape, Shape::Path(pts) if pts == &stem));
+        assert!(matches!(draws[17].shape, Shape::Path(pts) if pts == &stem));
+        assert_eq!(draws[18].stroke, halo);
+        match draws[19].shape {
             Shape::Ellipse(e) => assert_eq!(e, [200.0, 72.0, 6.0, 6.0]),
             _ => panic!("expected circular rotate handle"),
         }
@@ -1462,6 +1593,38 @@ mod tests {
         let bytes = f.finish();
         let decoded = ref_canvas::protocol::decode(&bytes).expect("valid coarse-handle frame");
         assert_eq!(decoded.ops.len(), 2);
+    }
+
+    #[test]
+    fn aligned_desktop_table_stays_visible_under_its_editor() {
+        use ref_core::{Capabilities, Event, doc::Board, gesture::{Button, Pointer}, tool::{Tool, place}};
+
+        for (rotation, hidden) in [(0., false), (30., true)] {
+            let mut core = Core::new(Box::new(MemStore::default()), 1);
+            core.set_capabilities(Capabilities::all().with_canvas_first());
+            let mut table = place(Tool::Table, [300., 200.], 1., 0).unwrap();
+            table.id = "table".into();
+            table.rotation = rotation;
+            let center = [table.x + table.width / 2., table.y + table.height / 2.];
+            core.dispatch(Event::Open(Board::from_items("B", vec![table], 1).unwrap()), &Default::default());
+            let pointer = Pointer {
+                at: core.shown_camera().to_screen(center),
+                button: Button::Left,
+                clicks: 2,
+                shift: false,
+                alt: false,
+                cmd: false,
+                ctrl: false,
+                space: false,
+                held: None,
+                pressure: None,
+            };
+            core.dispatch(Event::PointerDown(pointer), &Default::default());
+            assert_eq!(core.editing_table(), Some("table"));
+            assert!(core.panel(ref_core::ui::Panel::Table).is_some());
+            let table = core.board().unwrap().get("table").unwrap();
+            assert_eq!(hidden_editing_table(&core, table), hidden, "rotation {rotation}");
+        }
     }
 
     #[test]
@@ -1534,7 +1697,7 @@ mod tests {
                     draws
                         .iter()
                         .filter_map(|d| match d.geometry {
-                            Geometry::RoundRect(r, _) => Some(r),
+                            Geometry::RoundRect(r, _) if d.fill != 0 => Some(r),
                             _ => None,
                         })
                         .collect::<Vec<_>>(),
@@ -1620,8 +1783,8 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct MemStore(std::cell::RefCell<std::collections::HashMap<String, Vec<u8>>>);
+    #[derive(Clone, Default)]
+    struct MemStore(std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Vec<u8>>>>);
     impl ref_core::Store for MemStore {
         fn read(&self, path: &str) -> Option<Vec<u8>> { self.0.borrow().get(path).cloned() }
         fn write(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
@@ -1826,5 +1989,64 @@ mod tests {
             op,
             Op::Content(SELECTION, Content::Graphics(draws)) if draws.iter().any(|d| matches!(d.geometry, Geometry::Ellipse { .. }))
         )), "peer crop ellipse draft drawn in SELECTION");
+    }
+
+    #[test]
+    fn selection_outlines_and_handles_emit_contrasting_halos() {
+        use ref_canvas::protocol::{Content, Geometry, Op, decode};
+        use ref_core::{Capabilities, Event, doc::Board, tool::{Tool, place}};
+
+        for light in [false, true] {
+            let mut core = Core::new(Box::new(MemStore::default()), 1);
+            core.set_capabilities(Capabilities::macos());
+            core.dispatch(
+                Event::Set("theme".into(), ref_core::settings::Value::Text(if light { "light" } else { "dark" }.into())),
+                &Default::default(),
+            );
+            let mut a = place(Tool::Rectangle, [100., 100.], 1., 0).unwrap();
+            a.id = "a".into();
+            a.name = "a".into();
+            let mut b = place(Tool::Rectangle, [320., 120.], 1., 0).unwrap();
+            b.id = "b".into();
+            b.name = "b".into();
+            b.rotation = 25.;
+            core.dispatch(Event::Open(Board::from_items("Halo", vec![a, b], 1).unwrap()), &Default::default());
+            core.dispatch(Event::Viewport([0., 0., 1280., 800.]), &Default::default());
+            let accent = theme::resolve_color_with(theme::ACCENT, light, &core.accent_palette());
+            let halo = theme::selection_halo(accent);
+            let mut sb = SceneBuilder::new([1280., 800.], 2.);
+
+            let selection_draws = |core: &Core, sb: &mut SceneBuilder| -> Vec<ref_canvas::protocol::Draw> {
+                let frame = decode(&sb.view(core)).unwrap();
+                frame.ops.into_iter().find_map(|op| match op {
+                    Op::Content(SELECTION, Content::Graphics(d)) => Some(d),
+                    _ => None,
+                }).unwrap_or_default()
+            };
+
+            // Single axis-aligned item, rotated item, and ungrouped multi-selection.
+            for (ids, expect_box) in [
+                (vec!["a"], "rect"),
+                (vec!["b"], "path"),
+                (vec!["a", "b"], "multi"),
+            ] {
+                ref_core::fixtures::select_named(&mut core, &ids);
+                let draws = selection_draws(&core, &mut sb);
+                assert!(draws.len() >= 2 && draws.len() % 2 == 0, "expected halo+accent pairs for {expect_box}: {draws:?}");
+                for pair in draws.chunks_exact(2) {
+                    assert_eq!(pair[0].geometry, pair[1].geometry, "halo must match geometry for {expect_box}");
+                    assert_eq!(pair[0].fill, 0, "halo must not fill for {expect_box}");
+                    assert_eq!(pair[0].stroke, halo, "halo stroke colour for {expect_box} (light={light})");
+                    assert_eq!(pair[1].stroke, accent, "accent stroke colour for {expect_box} (light={light})");
+                    assert_eq!(pair[0].stroke_width, pair[1].stroke_width + theme::SELECTION_HALO_EXTRA);
+                }
+                match expect_box {
+                    "rect" => assert!(matches!(draws[1].geometry, Geometry::Rect(_))),
+                    "path" => assert!(matches!(draws[1].geometry, Geometry::Path { .. })),
+                    "multi" => assert!(matches!(draws[1].geometry, Geometry::RoundRect(_, _))),
+                    _ => unreachable!(),
+                }
+            }
+        }
     }
 }

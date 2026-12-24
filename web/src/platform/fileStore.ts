@@ -2,9 +2,17 @@
 // writes are batched behind; `flush` (also on pagehide) hands them to IndexedDB at once and waits for them.
 import { done, readAll, type StoreName } from './db';
 
+interface DirtyEntry {
+  bytes: Uint8Array | null;
+  seq: number;
+}
+
 export class FileStore {
-  /** Writes not yet handed to IndexedDB, newest value per name (null removes). */
-  private dirty = new Map<string, Uint8Array | null>();
+  /** Writes not yet confirmed committed by IndexedDB's `oncomplete`, newest value per name (null removes). */
+  private dirty = new Map<string, DirtyEntry>();
+  /** Per-name sequence number currently handed to an active IndexedDB transaction. */
+  private inFlight = new Map<string, number>();
+  private nextSeq = 0;
   private scheduled = false;
   /** Every transaction opened so far (IndexedDB runs them in creation order). */
   private chain: Promise<void> = Promise.resolve();
@@ -37,7 +45,7 @@ export class FileStore {
     const copy = bytes ? bytes.slice() : null; // the caller (wasm) may reuse its buffer
     if (copy) this.cache.set(name, copy);
     else this.cache.delete(name);
-    this.dirty.set(name, copy);
+    this.dirty.set(name, { bytes: copy, seq: ++this.nextSeq });
     if (!this.scheduled) {
       this.scheduled = true;
       queueMicrotask(() => { this.scheduled = false; void this.flush(); });
@@ -45,27 +53,45 @@ export class FileStore {
   }
 
   /**
-   * Hands every pending write to IndexedDB in one transaction opened synchronously (so a `pagehide` handler gets
-   * them in before the page goes), and resolves when all transactions so far are done.
+   * Hands every pending write not already in flight to IndexedDB in one transaction opened synchronously (so a
+   * `pagehide` handler gets them in before the page goes). Entries stay in `dirty` until `oncomplete`; on failure
+   * they remain dirty and are retried on the next `flush()`.
    */
   flush(): Promise<void> {
-    if (this.dirty.size) {
-      const batch = this.dirty;
-      this.dirty = new Map();
+    const batch: [string, DirtyEntry][] = [];
+    for (const [name, entry] of this.dirty) {
+      if (this.inFlight.get(name) !== entry.seq) batch.push([name, entry]);
+    }
+    if (batch.length) {
+      for (const [name, entry] of batch) this.inFlight.set(name, entry.seq);
+      const settle = (ok: boolean, err?: unknown) => {
+        if (!ok && err !== undefined) this.lastError ??= err;
+        for (const [name, entry] of batch) {
+          if (this.inFlight.get(name) === entry.seq) this.inFlight.delete(name);
+          if (ok && this.dirty.get(name)?.seq === entry.seq) this.dirty.delete(name);
+        }
+      };
       let tx: IDBTransaction | null = null;
+      let failedSync = false;
       try {
         tx = this.db.transaction(this.store, 'readwrite');
         const os = tx.objectStore(this.store);
-        for (const [name, bytes] of batch) {
+        for (const [name, { bytes }] of batch) {
           if (bytes) os.put(bytes, name);
           else os.delete(name);
         }
       } catch (e) {
-        this.lastError ??= e;
+        failedSync = true;
+        settle(false, e);
+        try { tx?.abort(); } catch { /* already aborted or inactive */ }
       }
-      const t = tx;
-      const stored = t ? done(t).catch((e: unknown) => { this.lastError ??= e; }) : Promise.resolve();
-      this.chain = Promise.all([this.chain, stored]).then(() => {});
+      if (!failedSync && tx) {
+        const stored = done(tx).then(
+          () => settle(true),
+          (e: unknown) => settle(false, e),
+        );
+        this.chain = Promise.all([this.chain, stored]).then(() => {});
+      }
     }
     return this.chain;
   }

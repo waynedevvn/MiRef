@@ -7,6 +7,7 @@ use crate::{Core, Effect, Event, sync, theme};
 
 /// Build the empty board stage and/or active file drop hint overlay, or `None` when neither is shown.
 pub fn build(core: &Core) -> Option<Node> {
+    cut!();
     let show_empty = core.board.as_ref().is_some_and(|board| board.items().is_empty());
     let show_drop = core.media.dragging_files && core.caps.import && core.caps.edit;
     if !show_empty && !show_drop {
@@ -79,6 +80,18 @@ fn build_stage(core: &Core) -> Node {
                 shortcut: None,
                 kind: ButtonKind::Surface,
                 disabled: ro,
+            },
+        ));
+    }
+    if core.caps.allows(Action::LanSync) {
+        action_buttons.push(Node::leaf(
+            "empty:join",
+            Widget::ActionButton {
+                label: tr("Join a board").into_owned(),
+                icon: Some("lan-wifi.svg".into()),
+                shortcut: None,
+                kind: ButtonKind::Surface,
+                disabled: false,
             },
         ));
     }
@@ -183,6 +196,7 @@ fn build_drop_hint(core: &Core) -> Node {
 
 /// Apply a user click on the empty board buttons.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    cut!();
     if !matches!(value, Value::Click) {
         return Vec::new();
     }
@@ -197,6 +211,10 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         "empty:sample" => {
             let state = core.ui_state(false, false);
             core.dispatch(Event::Run(Action::SampleBoard), &state)
+        }
+        "empty:join" => {
+            let state = core.ui_state(false, false);
+            core.dispatch(Event::Run(Action::LanSync), &state)
         }
         _ => Vec::new(),
     }

@@ -1088,6 +1088,31 @@ describe('createFrameLoop (B7 contract)', () => {
     }
   });
 
+  it('tells others when the page is hidden and when it shows again', () => {
+    const doc = new FakeDocument();
+    const calls: string[] = [];
+    const app = {
+      tick: vi.fn(), takeFrames: vi.fn(() => []), takeEffects: vi.fn(() => [] as ShellEffect[]), panels: vi.fn(() => []),
+      flush: () => calls.push('flush'), setAway: (away: boolean) => calls.push(away ? 'away' : 'here'),
+    };
+    const loop = createFrameLoop(app, { win: new FakeWindow() as unknown as Window, doc: doc as unknown as Document });
+    loop.start();
+    doc.visibilityState = 'hidden';
+    doc.dispatch('visibilitychange');
+    expect(calls).toEqual(['flush', 'away']);
+    doc.visibilityState = 'visible';
+    doc.dispatch('visibilitychange');
+    expect(calls).toEqual(['flush', 'away', 'here']);
+    loop.destroy();
+    // Opened in a background tab.
+    calls.length = 0;
+    doc.visibilityState = 'hidden';
+    const hidden = createFrameLoop(app, { win: new FakeWindow() as unknown as Window, doc: doc as unknown as Document });
+    hidden.start();
+    expect(calls).toEqual(['away']);
+    hidden.destroy();
+  });
+
   it('pulls overlay in the same animation frame as frames and calls flush once on hide/pagehide', () => {
     vi.useFakeTimers();
     try {

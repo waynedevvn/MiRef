@@ -113,6 +113,12 @@ pub(crate) fn clean_path(name: &str) -> Option<&str> {
     if name.is_empty() || name.starts_with('/') || name.ends_with('/') || name.contains('\\') {
         return None;
     }
+    // Board-local source bindings and paths have no browser representation.
+    if let Some(rest) = name.strip_prefix("boards/")
+        && rest.split_once('/').is_some_and(|(_, file)| file == "links.json")
+    {
+        return None;
+    }
     for part in name.split('/') {
         if part.is_empty() || part == "." || part == ".." {
             return None;
@@ -314,6 +320,18 @@ mod tests {
         assert!(store.write("/abs", b"x").is_err());
         assert!(store.write("a//b", b"x").is_err());
         assert!(store.read("../escape").is_none());
+    }
+
+    #[test]
+    fn local_source_bindings_are_excluded_from_browser_storage() {
+        let path = "boards/b1/links.json";
+        let state = Rc::new(RefCell::new(StoreState::from_seed(
+            [(path.to_owned(), vec![1])].into(),
+        )));
+        let store = MemStore::new(state.clone(), Rc::new(MockHost::default()));
+        assert_eq!(state.borrow().bytes_in_memory(), 0);
+        assert!(store.read(path).is_none());
+        assert!(store.write(path, b"local metadata").is_err());
     }
 
     #[test]

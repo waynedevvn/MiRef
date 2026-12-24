@@ -32,6 +32,12 @@ url = "2"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ref-pur = { path = "../ref-pur" }
 
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+
 [features]
 default = ["cpu-export"]
 # CPU rasterizer, PNG encoding, SVG/PureRef/bundle export (desktop). Disabled on wasm where Pixi renders PNGs.
@@ -40,6 +46,9 @@ cpu-export = []
 dev-links = []
 # Production web receives the same catalogs from a separate, compressed asset.
 external-locales = []
+# A board inside another app's page: sharing, accounts, sync, the library, versions, comments and board files are cut
+# at their entry points (`EMBED`), so the linker drops what is behind them.
+embed = ["ref-import/embed", "ref-pur/embed", "ref-editor/embed", "ref-text/embed"]
 
 [dev-dependencies]
 ref-model = { path = "../ref-model" }

@@ -1,6 +1,7 @@
 //! Shared renderer types, settings, pixel mip builder, Rust text rasterizer, and pixel sampler.
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use crate::protocol::TextRun;
 
@@ -23,15 +24,26 @@ pub enum PerfMode {
     /// Keep decoded mip textures in GPU/RAM cache up to the texture budget.
     #[default]
     Memory,
-    /// Cache decoded still-image mips on disk under `boards/<id>/mips/` and keep GPU cache leaner.
+    /// Legacy disk cache mode. Desktop rendering uses `Memory`.
     Disk,
-    /// Release non-visible decoded textures immediately after draw instead of caching them.
+    /// Legacy no-cache mode. Desktop rendering uses `Memory`.
     NoCache,
     /// Bias mip/LOD selection downward when zoomed out (< 100%) to cut GPU memory and decode cost.
     LowZoom,
 }
 
 impl PerfMode {
+    pub(crate) fn from_preference(value: &str) -> Self {
+        Self::parse(value).desktop_mode()
+    }
+
+    pub(crate) fn desktop_mode(self) -> Self {
+        match self {
+            Self::Disk | Self::NoCache => Self::Memory,
+            mode => mode,
+        }
+    }
+
     pub fn parse(value: &str) -> Self {
         match value.trim() {
             "disk" => Self::Disk,
@@ -49,37 +61,19 @@ impl PerfMode {
             Self::LowZoom => "lowZoom",
         }
     }
-
-    const fn to_u8(self) -> u8 {
-        match self {
-            Self::Memory => 0,
-            Self::Disk => 1,
-            Self::NoCache => 2,
-            Self::LowZoom => 3,
-        }
-    }
-
-    const fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Disk,
-            2 => Self::NoCache,
-            3 => Self::LowZoom,
-            _ => Self::Memory,
-        }
-    }
 }
 
-static PERF_MODE: AtomicU8 = AtomicU8::new(0);
+static PERF_LOW_ZOOM: AtomicBool = AtomicBool::new(false);
 static PERF_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Sets the process-wide default performance / mip-cache mode.
 pub fn use_performance_mode(mode: PerfMode) {
-    PERF_MODE.store(mode.to_u8(), Ordering::Relaxed);
+    PERF_LOW_ZOOM.store(mode == PerfMode::LowZoom, Ordering::Relaxed);
     bump_perf_epoch();
 }
 
 pub(crate) fn performance_mode() -> PerfMode {
-    PerfMode::from_u8(PERF_MODE.load(Ordering::Relaxed))
+    if PERF_LOW_ZOOM.load(Ordering::Relaxed) { PerfMode::LowZoom } else { PerfMode::Memory }
 }
 
 pub(crate) fn bump_perf_epoch() {
@@ -211,12 +205,25 @@ impl Default for Bounds {
     fn default() -> Self { Self { width: 1., height: 1., dpr: 1. } }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Board {
     pub root: PathBuf,
     pub board: Option<String>,
     pub active: Option<String>,
     pub binding_gen: u64,
+    /// Source paths verified by the native session for this board.
+    pub linked_paths: Arc<BTreeMap<String, PathBuf>>,
+}
+
+impl std::fmt::Debug for Board {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Board")
+            .field("root", &self.root)
+            .field("board", &self.board)
+            .field("active", &self.active)
+            .field("binding_gen", &self.binding_gen)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Board {
@@ -287,6 +294,28 @@ impl Pixels {
         let first = self.half();
         let second = first.half();
         self.mips = vec![first, second];
+    }
+
+    /// A compact preview for use after the full texture is evicted.
+    pub(crate) fn thumbnail(&self) -> Option<Self> {
+        let full_side = self.width.max(self.height);
+        if full_side <= 1 { return None; }
+        let preview_side = (full_side / 2).min(64);
+        // Sample from the smallest mip to reuse the filtering done on the decoder thread.
+        let source = self.mips.last().unwrap_or(self);
+        let side = source.width.max(source.height);
+        let width = (source.width * preview_side / side).clamp(1, source.width);
+        let height = (source.height * preview_side / side).clamp(1, source.height);
+        let mut bytes = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            let sy = (2 * y + 1) * source.height / (2 * height);
+            for x in 0..width {
+                let sx = (2 * x + 1) * source.width / (2 * width);
+                let offset = ((sy * source.width + sx) * 4) as usize;
+                bytes.extend_from_slice(&source.bytes[offset..offset + 4]);
+            }
+        }
+        Some(Self { width, height, bytes, mips: Vec::new() })
     }
 }
 
@@ -486,7 +515,7 @@ mod tests {
 
     #[test]
     fn a_default_binding_gen_still_rebinds_when_the_root_or_board_changes() {
-        let current = Board { root: "/a".into(), board: Some("one".into()), active: Some("one".into()), binding_gen: 3 };
+        let current = Board { root: "/a".into(), board: Some("one".into()), active: Some("one".into()), binding_gen: 3, ..Board::default() };
         // Selecting another board inside the same tab keeps textures and decodes.
         let active_only = Board { active: Some("two".into()), ..current.clone() };
         assert!(!active_only.needs_rebind(&current, false));
@@ -601,6 +630,12 @@ mod tests {
             ("unknown", PerfMode::Memory),
         ] {
             assert_eq!(PerfMode::parse(raw), expected, "raw={raw}");
+            let desktop = if matches!(expected, PerfMode::Disk | PerfMode::NoCache) {
+                PerfMode::Memory
+            } else {
+                expected
+            };
+            assert_eq!(PerfMode::from_preference(raw), desktop, "raw={raw}");
         }
         // Premultiplied BGRA: pixel 0 opaque red (B=0,G=0,R=255,A=255), pixel 1 50% green (B=0,G=128,R=0,A=128).
         let pixels = Pixels {

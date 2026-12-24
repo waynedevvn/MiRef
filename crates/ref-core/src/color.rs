@@ -399,7 +399,7 @@ pub(crate) fn normalize_luminance_bins(histogram: &[u32; 256]) -> Vec<u8> {
 
 /// Sample a straight-alpha pixel from a still image at a core-calculated UV.
 pub fn sample_adjust_pixel(bytes: &[u8], uv: [f64; 2]) -> Option<[u8; 4]> {
-    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let image = ref_pur::probe::load(bytes).ok()?.to_rgba8();
     let x = ((uv[0] * f64::from(image.width())) as u32).min(image.width().checked_sub(1)?);
     let y = ((uv[1] * f64::from(image.height())) as u32).min(image.height().checked_sub(1)?);
     Some(image.get_pixel(x, y).0)
@@ -581,7 +581,7 @@ pub fn dominant_color_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<[u8; 
 
 /// Decode encoded image bytes, downsample to at most `32×32`, and compute its dominant colour.
 pub fn dominant_color_from_bytes(bytes: &[u8]) -> Option<[u8; 3]> {
-    let img = image::load_from_memory(bytes).ok()?;
+    let img = ref_pur::probe::load(bytes).ok()?;
     let small = if img.width() > 32 || img.height() > 32 {
         img.resize(32, 32, image::imageops::FilterType::Nearest)
     } else {

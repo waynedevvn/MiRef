@@ -10,5 +10,6 @@
   class:tone-error={widget.tone === 'error'}
   class:style-captionWrap={widget.style === 'captionWrap'}
   class:style-tabularValue={widget.style === 'tabularValue'}
+  class:style-code={widget.style === 'code'}
   data-node-id={node.id}
 >{widget.text}</span>

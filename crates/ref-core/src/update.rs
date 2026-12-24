@@ -12,6 +12,29 @@ pub const FEED_WINDOWS: &str = "https://miref.e18.us/update-studio-windows.json"
 /// Signed Linux update feed URL (unused while self-updates are disabled on Linux).
 pub const FEED_LINUX: &str = "https://miref.e18.us/update-studio-linux.json";
 /// Display label for a release version: `0.2.0-beta.4` becomes `0.2.0 Beta 4`; other versions are shown as they are.
+/// Turn a [`version_label`] back into the release version: "0.2.0 Beta 62" -> "0.2.0-beta.62".
+/// A raw version passes through unchanged.
+pub fn version_from_label(label: &str) -> String {
+    let mut parts = label.split_whitespace();
+    let Some(core) = parts.next() else { return String::new() };
+    match parts.next() {
+        Some(tag) => {
+            let rest: Vec<&str> = parts.collect();
+            let tag = tag.to_lowercase();
+            if rest.is_empty() { format!("{core}-{tag}") } else { format!("{core}-{tag}.{}", rest.join(".")) }
+        }
+        None => core.to_owned(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn version_label_round_trips() {
+    for raw in ["0.2.0-beta.62", "0.2.0-build5", "1.0.0", "0.3.0-rc.1.2"] {
+        assert_eq!(version_from_label(&version_label(raw)), raw);
+    }
+}
+
 pub fn version_label(raw: &str) -> String {
     match raw.split_once('-') {
         Some((core, pre)) => {

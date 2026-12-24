@@ -46,6 +46,7 @@ pub(super) fn sub_key(core: &Core, cat: &str, sub: &str) -> Option<&'static str>
         ("images", "arrange") if core.caps.edit => "arrange",
         ("images", "align") if core.caps.edit => "align",
         ("images", "normalize") if core.caps.edit => "normalize",
+        ("images", "layout") if core.caps.edit => "layout",
         ("images", "transform") if core.caps.edit => "transform",
         ("canvas", "grid") => "grid",
         ("canvas", "filter") => "filter",
@@ -62,7 +63,7 @@ fn pool(core: &Core, state: &action::State) -> Vec<Node> {
     out.extend(object_items(core, state, None));
     out.extend(view_items(core, state, None));
     out.extend(help_items(core));
-    for (cat, sub) in [("file", "export"), ("object", "arrange"), ("object", "align"), ("object", "equal"), ("object", "sort"), ("object", "image")] {
+    for (cat, sub) in [("file", "export"), ("object", "arrange"), ("object", "align"), ("object", "equal"), ("object", "layout"), ("object", "image")] {
         out.extend(submenu_items(core, state, cat, sub));
     }
     out
@@ -112,6 +113,7 @@ pub(super) fn dropdown_rows(core: &Core, state: &action::State, cat: &str, activ
                 command(core, "menu:file:location", "Open scene location", Action::OpenSceneLocation, false, no_board),
                 sep(1),
                 named(&p, "menu:file:save", "Save…"),
+                take(&p, "menu:file:save-copy"),
                 caps.export.then(|| sub_item("menu:sub:file:export", &tr("Export"), open("export"), !state.has_items)),
                 sep(2),
                 named(&p, "menu:file:new", "New scene"),
@@ -151,6 +153,7 @@ pub(super) fn dropdown_rows(core: &Core, state: &action::State, cat: &str, activ
             Some(sub_item("menu:sub:images:arrange", &tr("Arrange"), open("arrange"), false)),
             Some(sub_item("menu:sub:images:align", &tr("Align"), open("align"), false)),
             Some(sub_item("menu:sub:images:normalize", &tr("Normalize"), open("normalize"), false)),
+            Some(sub_item("menu:sub:images:layout", &tr("Layout"), open("layout"), false)),
             sep(2),
             command(core, "menu:images:manage", "Manage images", Action::ManageImages, false, no_board),
             named(&p, "menu:img:replace", "Replace image…"),
@@ -269,44 +272,49 @@ pub(super) fn submenu_rows(core: &Core, state: &action::State, cat: &str, sub: &
             sep(5),
             take(&p, "menu:edit:delete"),
         ]),
+        // Arrange: positions only (sizes untouched).
         ("images", "arrange") => {
             let layout = |id: &str, label: &'static str, action: Action| {
                 item(id, &tr(label), None, sc(core, action).as_deref(), false, no_layout, false)
             };
             finish(vec![
-                Some(layout("menu:arr:fit", "Optimal", Action::Arrange(Layout::Fit))),
+                take(&p, "menu:arr:pack"),
+                take(&p, "menu:align:stack"),
+                take(&p, "menu:arr:grid"),
+                take(&p, "menu:arr:row"),
+                take(&p, "menu:arr:column"),
+                take(&p, "menu:arr:inside"),
+                sep(1),
                 Some(layout("menu:arr:name", "By name", Action::Arrange(Layout::Name))),
                 Some(layout("menu:arr:path", "By path", Action::Arrange(Layout::Path))),
                 Some(layout("menu:arr:order", "By order", Action::Arrange(Layout::Order))),
                 Some(layout("menu:arr:addition", "By addition", Action::Arrange(Layout::Addition))),
                 Some(layout("menu:arr:random", "Randomly", Action::Arrange(Layout::Random))),
-                sep(1),
-                take(&p, "menu:arr:justify"),
-                take(&p, "menu:arr:pack"),
-                take(&p, "menu:arr:grid"),
-                take(&p, "menu:arr:row"),
-                take(&p, "menu:arr:column"),
-                take(&p, "menu:arr:inside"),
                 take(&p, "menu:sort:color"),
                 take(&p, "menu:sort:reverse"),
             ])
         }
+        // Align: positions on one axis only.
         ("images", "align") => finish(vec![
             named(&p, "menu:align:left", "Left"),
             named(&p, "menu:align:right", "Right"),
             named(&p, "menu:align:top", "Top"),
             named(&p, "menu:align:bottom", "Bottom"),
-            named(&p, "menu:align:stack", "Stack"),
-            named(&p, "menu:align:dist-h", "Distribute horizontal"),
-            named(&p, "menu:align:dist-v", "Distribute vertical"),
-            sep(1),
             take(&p, "menu:align:center-h"),
             take(&p, "menu:align:center-v"),
+            sep(1),
+            named(&p, "menu:align:dist-h", "Distribute horizontal"),
+            named(&p, "menu:align:dist-v", "Distribute vertical"),
+        ]),
+        // Layout: special presets that mix size and position.
+        ("images", "layout") => finish(vec![
+            take(&p, "menu:arr:fit"),
+            take(&p, "menu:arr:justify"),
         ]),
         ("images", "normalize") => {
             let first = crate::modes::setting(core, "normalizeFromFirst");
             finish(vec![
-                Some(check_item("menu:eq:from-first", &tr("From first"), None, first, false)),
+                Some(check_item("menu:eq:from-first", &tr("From first"), sc(core, Action::NormalizeFromFirst).as_deref(), first, false)),
                 Some(check_item("menu:eq:average", &tr("Average"), None, !first, false)),
                 sep(1),
                 named(&p, "menu:eq:height", "Height"),
@@ -386,7 +394,7 @@ pub(crate) fn ctx_rows(core: &Core, state: &action::State, group: &str, sub: Opt
                 .filter_map(|id| rows.iter().find(|n| n.id == *id).cloned())
                 .collect()
         }
-        "save" => from_file(&["menu:file:save", "menu:sub:file:export", "menu:file:rename"]),
+        "save" => from_file(&["menu:file:save", "menu:file:save-copy", "menu:sub:file:export", "menu:file:rename"]),
         "open" => from_file(&[
             "menu:file:open",
             "menu:sub:file:recent",

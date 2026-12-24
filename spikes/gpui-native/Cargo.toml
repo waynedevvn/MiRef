@@ -54,7 +54,7 @@ libc = "0.2"
 block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSNotification", "NSString", "NSURL"] }
-objc2-app-kit = { version = "0.3", features = ["NSResponder", "NSView", "NSWindow", "NSColor", "NSButton", "NSControl", "NSEvent", "NSWorkspace", "NSRunningApplication"] }
+objc2-app-kit = { version = "0.3", features = ["NSResponder", "NSView", "NSWindow", "NSColor", "NSColorSpace", "NSColorSampler", "block2", "NSButton", "NSControl", "NSEvent", "NSWorkspace", "NSRunningApplication"] }
 objc2-quartz-core = { version = "0.3", features = ["CALayer", "CAMetalLayer"] }
 # SpaceMouse (#54): shared open so 3DxWare can keep the device.
 hidapi = { version = "2.6", default-features = false, features = ["macos-shared-device"] }

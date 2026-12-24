@@ -4,9 +4,10 @@
 use crate::export::{self, FileFormat, ImagesOptions};
 use crate::i18n::{tr, trf};
 use crate::library::{self, ManageOp};
+use crate::linked_images::{self, ItemStorage, LinkStatus, manage};
 use crate::theme;
 use crate::ui::{BadgeTone, ButtonKind, Choice, Node, Panel, Tone, Value, Widget};
-use crate::{Core, Effect};
+use crate::{Core, Effect, sync};
 
 /// `Effect::PickFolder` purpose of the dialog's Export… button.
 pub const EXPORT_FOLDER_PURPOSE: &str = "manage-images-export";
@@ -94,6 +95,8 @@ pub fn build(core: &Core) -> Option<Node> {
     let board = core.board.as_ref()?;
     let targets = export::image_targets(board, &core.selection);
     let missing: std::collections::BTreeSet<String> = library::missing_media(core).into_iter().map(|m| m.hash).collect();
+    let wanted_links = manage::wanted_links(core);
+    let total_missing = missing.len() + wanted_links.len();
     let mut hashes = std::collections::BTreeSet::new();
     let total: u64 = targets
         .iter()
@@ -108,9 +111,9 @@ pub fn build(core: &Core) -> Option<Node> {
         trf("{count} images", &[("count", &targets.len().to_string())])
     };
     let mut summary = format!("{count} · {}", library::format_bytes(total));
-    if !missing.is_empty() {
+    if total_missing > 0 {
         summary.push_str(" · ");
-        summary.push_str(&trf("{count} missing", &[("count", &missing.len().to_string())]));
+        summary.push_str(&trf("{count} missing", &[("count", &total_missing.to_string())]));
     }
 
     let rows: Vec<Node> = targets
@@ -124,15 +127,43 @@ pub fn build(core: &Core) -> Option<Node> {
                 let kind = a.mime.rsplit('/').next().unwrap_or_default().to_uppercase();
                 format!("{kind} · {}×{} · {}", a.width.round(), a.height.round(), library::format_bytes(a.size))
             });
+            let storage = linked_images::storage_of(core, node);
+            let location = match storage {
+                ItemStorage::Embedded => tr(linked_images::text::ROW_EMBEDDED).into_owned(),
+                ItemStorage::Linked(_) => tr(linked_images::text::ROW_LINKED).into_owned(),
+                ItemStorage::PreviewOnly => tr(linked_images::text::ROW_PREVIEW_ONLY).into_owned(),
+            };
             let mut cells = vec![
                 text(format!("manageImages:row:{}:name", node.id), name, Tone::Normal),
                 text(format!("manageImages:row:{}:detail", node.id), detail, Tone::Muted),
+                text(format!("manageImages:row:{}:location", node.id), location, Tone::Muted),
             ];
-            if missing.contains(&hash) {
-                cells.push(Node::leaf(
-                    format!("manageImages:row:{}:missing", node.id),
-                    Widget::Badge { label: tr("Missing").into_owned(), tone: BadgeTone::Warn, icon: None, dot: true },
-                ));
+            match storage {
+                ItemStorage::Linked(LinkStatus::Missing) => {
+                    cells.push(Node::leaf(
+                        format!("manageImages:row:{}:missing", node.id),
+                        Widget::Badge { label: tr(linked_images::text::STATUS_MISSING).into_owned(), tone: BadgeTone::Warn, icon: None, dot: true },
+                    ));
+                }
+                ItemStorage::Linked(LinkStatus::Changed) => {
+                    cells.push(Node::leaf(
+                        format!("manageImages:row:{}:changed", node.id),
+                        Widget::Badge { label: tr(linked_images::text::STATUS_CHANGED).into_owned(), tone: BadgeTone::Warn, icon: None, dot: true },
+                    ));
+                }
+                ItemStorage::Linked(LinkStatus::Checking) => {
+                    cells.push(Node::leaf(
+                        format!("manageImages:row:{}:checking", node.id),
+                        Widget::Badge { label: tr(linked_images::text::STATUS_CHECKING).into_owned(), tone: BadgeTone::Neutral, icon: None, dot: false },
+                    ));
+                }
+                _ if missing.contains(&hash) => {
+                    cells.push(Node::leaf(
+                        format!("manageImages:row:{}:missing", node.id),
+                        Widget::Badge { label: tr(linked_images::text::STATUS_MISSING).into_owned(), tone: BadgeTone::Warn, icon: None, dot: true },
+                    ));
+                }
+                _ => {}
             }
             Node::with(format!("manageImages:row:{}", node.id), Widget::Row { gap: theme::SPACE_8 }, cells)
         })
@@ -166,18 +197,68 @@ pub fn build(core: &Core) -> Option<Node> {
                         disabled: false,
                     },
                 ),
-                text("manageImages:tokens", tr("%0 board title · %1 original name · %2 number · %3 size").into_owned(), Tone::Muted),
+                text("manageImages:tokens", tr("Use %0 for board, %1 for name, %2 for number or %3 for size.").into_owned(), Tone::Muted),
                 text("manageImages:preview", preview, Tone::Muted),
                 row(
                     "manageImages:files",
                     vec![
                         button("manageImages:export", tr("Export…").into_owned(), ButtonKind::Surface, targets.is_empty()),
-                        button("manageImages:relink", tr("Relink missing…").into_owned(), ButtonKind::Surface, missing.is_empty()),
+                        button("manageImages:relink", tr("Find…").into_owned(), ButtonKind::Surface, total_missing == 0 || !core.caps.edit || sync::read_only(core)),
                     ],
                 ),
             ],
         ),
     ];
+
+    if core.caps.edit && !sync::read_only(core) {
+        let (sel_embedded, sel_linked) = manage::explicit_linkable_ids(core, &core.selection);
+        let can_link = core.board_id.as_deref().is_some_and(|b| linked_images::link_allowed(core, b));
+        let link_busy = manage::has_pending_prompt(core);
+        let mut storage_children = Vec::new();
+        let mut buttons = Vec::new();
+        if linked_images::native_supported(core) {
+            buttons.push(button(
+                "manageImages:linkSelected",
+                tr(linked_images::text::CHOICE_LINK).into_owned(),
+                ButtonKind::Surface,
+                link_busy || !can_link || sel_embedded.is_empty(),
+            ));
+        }
+        buttons.push(button(
+            "manageImages:embedSelected",
+            tr(linked_images::text::CHOICE_COPY).into_owned(),
+            ButtonKind::Surface,
+            link_busy || sel_linked.is_empty(),
+        ));
+        storage_children.push(row("manageImages:storageActions", buttons));
+        if let Some(prompt) = manage::pending_confirm(core) {
+            let msg = match prompt {
+                manage::ConfirmKind::Link(msg) | manage::ConfirmKind::Embed(msg) => msg,
+            };
+            storage_children.push(text("manageImages:linkPendingText", msg, Tone::Normal));
+            storage_children.push(row(
+                "manageImages:linkConfirmRow",
+                vec![
+                    button("manageImages:linkCancel", tr("Cancel").into_owned(), ButtonKind::Surface, false),
+                    button("manageImages:linkApply", tr("Apply").into_owned(), ButtonKind::Gold, false),
+                ],
+            ));
+        } else if let Some(changed) = manage::pending_changed(core) {
+            storage_children.push(text("manageImages:changedText", changed.message, Tone::Normal));
+            storage_children.push(row(
+                "manageImages:changedConfirmRow",
+                vec![
+                    button("manageImages:changedSkip", tr("Keep preview").into_owned(), ButtonKind::Surface, false),
+                    button("manageImages:changedAccept", tr("Use file").into_owned(), ButtonKind::Gold, false),
+                ],
+            ));
+        }
+        children.push(Node::with(
+            "manageImages:storage",
+            Widget::Group { title: tr("Images").into_owned() },
+            storage_children,
+        ));
+    }
 
     if cfg!(feature = "cpu-export") && core.caps.media_bytes {
         let formats = [FileFormat::Png, FileFormat::Jpg, FileFormat::Bmp]
@@ -185,7 +266,9 @@ pub fn build(core: &Core) -> Option<Node> {
             .map(|f| Choice { value: f.id().into(), label: f.id().to_uppercase(), icon: None })
             .collect();
         let size_error = if size_limit(core).is_none() { tr("Enter a number from 16 to 65535.").into_owned() } else { String::new() };
+        let has_embedded_target = targets.iter().any(|n| n.linked_image.is_none());
         let busy = draft(core, PENDING_KEY).is_some();
+        let disable_change = busy || !has_embedded_target;
         let mut change = vec![
             row(
                 "manageImages:resizeRow",
@@ -198,10 +281,10 @@ pub fn build(core: &Core) -> Option<Node> {
                             placeholder: DEFAULT_SIZE.to_string(),
                             max_len: 5,
                             error: size_error,
-                            disabled: busy,
+                            disabled: disable_change,
                         },
                     ),
-                    button("manageImages:resize", tr("Resize…").into_owned(), ButtonKind::Surface, busy || size_limit(core).is_none()),
+                    button("manageImages:resize", tr("Resize…").into_owned(), ButtonKind::Surface, disable_change || size_limit(core).is_none()),
                 ],
             ),
             row(
@@ -211,10 +294,10 @@ pub fn build(core: &Core) -> Option<Node> {
                         "manageImages:format",
                         Widget::Select { label: tr("Convert to").into_owned(), options: formats, value: convert_format(core).id().into() },
                     ),
-                    button("manageImages:convert", tr("Convert…").into_owned(), ButtonKind::Surface, busy),
+                    button("manageImages:convert", tr("Convert…").into_owned(), ButtonKind::Surface, disable_change),
                 ],
             ),
-            button("manageImages:discard", tr("Discard cropped data…").into_owned(), ButtonKind::Surface, busy),
+            button("manageImages:discard", tr("Discard cropped data…").into_owned(), ButtonKind::Surface, disable_change),
         ];
         if busy {
             change.push(text("manageImages:pendingText", draft(core, PREVIEW_KEY).unwrap_or_default().to_owned(), Tone::Normal));
@@ -239,11 +322,11 @@ fn propose(core: &mut Core, op: ManageOp) -> Vec<Effect> {
     match library::plan_manage(core, op, &ids) {
         Ok(plan) if plan.changes.is_empty() => {
             clear_pending(core);
-            vec![Effect::Notice(tr("No images need this change.").into_owned()), Effect::View]
+            vec![Effect::Notice(tr("Nothing to change").into_owned()), Effect::View]
         }
         Ok(plan) => {
             let preview = trf(
-                "Rewrites {count} images: {before} → {after}. Their world size stays the same; the old files stay in history until Clean up unused media.",
+                "{count} images: {before} → {after}",
                 &[
                     ("count", &plan.changes.len().to_string()),
                     ("before", &library::format_bytes(plan.old_bytes)),
@@ -282,14 +365,32 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     match id {
         "manageImages" | "manageImages:close" => {
             clear_pending(core);
+            let mut effects = manage::cancel_pending(core);
             core.dialog = None;
-            vec![Effect::View]
+            effects.push(Effect::View);
+            effects
         }
         "manageImages:export" => {
             let opts = export_options(core);
             export::start_export_images(core, EXPORT_FOLDER_PURPOSE, &opts)
         }
         "manageImages:relink" => library::start_relink_folder(core),
+        "manageImages:linkSelected" => {
+            let selection = core.selection.clone();
+            manage::start_link_selected(core, &selection)
+        }
+        "manageImages:embedSelected" => {
+            let selection = core.selection.clone();
+            manage::stage_embed_selected(core, &selection)
+        }
+        "manageImages:linkApply" => manage::confirm_apply(core),
+        "manageImages:linkCancel" => {
+            let mut effects = manage::cancel_pending(core);
+            effects.push(Effect::View);
+            effects
+        }
+        "manageImages:changedAccept" => manage::resolve_changed_candidate(core, true),
+        "manageImages:changedSkip" => manage::resolve_changed_candidate(core, false),
         "manageImages:resize" => match size_limit(core) {
             Some(px) => propose(core, ManageOp::Resize(px)),
             None => vec![Effect::View],
@@ -349,10 +450,81 @@ mod tests {
         assert_eq!(handle(&mut core, "manageImages:resize", Value::Click), vec![Effect::View]);
         assert_eq!(core.board().unwrap().get(&id).unwrap().asset, before, "nothing changes before Apply");
         let tree = build(&core).unwrap();
-        assert!(matches!(&tree.find("manageImages:pendingText").unwrap().widget, Widget::Text { text, .. } if text.starts_with("Rewrites 1 images")));
+        assert!(matches!(&tree.find("manageImages:pendingText").unwrap().widget, Widget::Text { text, .. } if text.starts_with("1 images")));
 
         handle(&mut core, "manageImages:apply", Value::Click);
         assert_ne!(core.board().unwrap().get(&id).unwrap().asset, before);
         assert!(build(&core).unwrap().find("manageImages:apply").is_none(), "the confirmation closes");
+    }
+
+    #[test]
+    fn rows_show_location_status_and_explicit_link_controls_gate_by_selection_and_caps() {
+        let (mut core, _, _) = setup();
+        core.caps.media_bytes = true;
+        core.caps.folder_picker = true;
+        successful(library::create(&mut core, "Locations", ""));
+        let bytes = png(16, 16);
+        successful(library::file(&mut core, "add-media", "emb.png", bytes.clone()));
+        let emb_id = core.selection()[0].clone();
+
+        // Add a linked image via import worker.
+        core.settings.set(linked_images::SETTING_KEY, crate::settings::Value::Text("link".into())).unwrap();
+        let dir = std::env::temp_dir().join(format!("miref-mi-panel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("lnk.png");
+        std::fs::write(&src_path, &bytes).unwrap();
+        let job = linked_images::import::start_import(
+            &mut core,
+            vec![linked_images::ImportInput { index: 0, path: src_path.clone(), name: "lnk.png".into() }],
+            None,
+        ).unwrap().into_iter().find_map(|e| match e { Effect::ImportLinkedImages(j) => Some(j), _ => None }).unwrap();
+        let done = linked_images::import::prepare_links_job(&job, || false, || ()).unwrap();
+        successful(linked_images::on_event_imported(&mut core, done));
+        let lnk_id = core.selection()[0].clone();
+
+        // Empty selection keeps Link and Embed disabled (never expands to all).
+        core.selection.clear();
+        core.dialog = Some(Panel::ManageImages);
+        let tree = build(&core).unwrap();
+        assert!(matches!(
+            &tree.find(&format!("manageImages:row:{emb_id}:location")).unwrap().widget,
+            Widget::Text { text, .. } if text == "In board"
+        ));
+        assert!(matches!(
+            &tree.find(&format!("manageImages:row:{lnk_id}:location")).unwrap().widget,
+            Widget::Text { text, .. } if text == "On disk"
+        ));
+        assert!(matches!(
+            &tree.find("manageImages:linkSelected").unwrap().widget,
+            Widget::ActionButton { disabled: true, .. }
+        ));
+        assert!(matches!(
+            &tree.find("manageImages:embedSelected").unwrap().widget,
+            Widget::ActionButton { disabled: true, .. }
+        ));
+
+        // Selecting only the linked item disables Resize/Convert/DiscardCrop and enables Embed.
+        core.selection = vec![lnk_id.clone()];
+        let tree = build(&core).unwrap();
+        assert!(matches!(&tree.find("manageImages:embedSelected").unwrap().widget, Widget::ActionButton { disabled: false, .. }));
+        assert!(matches!(&tree.find("manageImages:resize").unwrap().widget, Widget::ActionButton { disabled: true, .. }));
+        assert!(matches!(&tree.find("manageImages:convert").unwrap().widget, Widget::ActionButton { disabled: true, .. }));
+        assert!(matches!(&tree.find("manageImages:discard").unwrap().widget, Widget::ActionButton { disabled: true, .. }));
+        assert!(tree.find("manageImages:linkConfirmRow").is_none());
+
+        // Clicking Embed stages confirmation; Cancel clears it.
+        handle(&mut core, "manageImages:embedSelected", Value::Click);
+        assert!(build(&core).unwrap().find("manageImages:linkConfirmRow").is_some());
+        handle(&mut core, "manageImages:linkCancel", Value::Click);
+        assert!(build(&core).unwrap().find("manageImages:linkConfirmRow").is_none());
+
+        // Web hides the Link button and refuses the handler.
+        core.selection = vec![emb_id];
+        core.caps = crate::Capabilities::web_editor();
+        let tree = build(&core).unwrap();
+        assert!(tree.find("manageImages:linkSelected").is_none());
+        let fx = handle(&mut core, "manageImages:linkSelected", Value::Click);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Error(_))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -195,9 +195,14 @@ impl Board {
 
     /// Create a board containing one committed Put command with cleared history.
     pub fn from_items(title: &str, items: Vec<Node>, seed: u64) -> Result<Self> {
+        Self::from_bundle(title, items, BTreeMap::new(), seed)
+    }
+
+    /// Create a board from items and the group records they belong to.
+    pub fn from_bundle(title: &str, items: Vec<Node>, groups: BTreeMap<String, Group>, seed: u64) -> Result<Self> {
         let mut editor = Editor::new("board", title)?;
-        if !items.is_empty() {
-            editor.execute(Command::Put { items })?;
+        if !items.is_empty() || !groups.is_empty() {
+            editor.execute(if groups.is_empty() { Command::Put { items } } else { Command::PutBundle { groups, items } })?;
         }
         let snapshot = editor.snapshot()?;
         let editor = Editor::from_snapshot(&snapshot)?;
@@ -809,6 +814,31 @@ impl Board {
         }
         out
     }
+
+    /// The hashes whose bytes an undo/redo step or transient preview may still need locally: the
+    /// embedded users' originals plus every preview. A hash only linked items use is not in it.
+    pub fn history_blobs(&self) -> std::collections::BTreeSet<String> {
+        let mut out = self.editor.history_embedded_assets();
+        out.extend(self.editor.history_links().into_iter().map(|link| link.preview));
+        for node in self.preview.values() {
+            if let Some(asset) = &node.asset {
+                out.insert(asset.clone());
+            }
+            if let Some(link) = &node.linked_image {
+                out.insert(link.preview.clone());
+            }
+        }
+        out
+    }
+
+    /// Link bindings reachable from the undo/redo window.
+    pub fn history_bindings(&self) -> std::collections::BTreeSet<String> {
+        self.editor.history_links().into_iter().map(|link| link.binding).collect()
+    }
+
+    pub(crate) fn history_link_items(&self) -> Result<Vec<(String, ref_editor::LinkedImage)>> {
+        self.editor.history_link_items()
+    }
 }
 
 /// Whether `candidate` is `ancestor` or a descendant of `ancestor` via `parent_id`.
@@ -849,10 +879,11 @@ fn append_descendant_transforms_with<'a>(
             children_of.entry(pid).or_default().push(*item);
         }
     }
+    let direct_count = updated.len();
+    append_frame_contents(items, &lookup_old, updated, &mut already);
     if children_of.is_empty() {
         return;
     }
-    let direct_count = updated.len();
     for idx in 0..direct_count {
         let new_p = updated[idx].clone();
         let Some(old_p) = lookup_old(&new_p.id) else { continue };
@@ -886,6 +917,67 @@ fn append_descendant_transforms_with<'a>(
             }
         }
     }
+}
+
+/// A frame that only moved (same size, rotation and flips) carries every unlocked item fully inside
+/// its old box along, nested frames included. Containment stays geometric: no parent field.
+fn append_frame_contents<'a>(
+    items: &[&'a Node],
+    lookup_old: &impl Fn(&str) -> Option<&'a Node>,
+    updated: &mut Vec<Node>,
+    already: &mut HashSet<String>,
+) {
+    let mut moved: Vec<(Node, [f64; 2])> = Vec::new();
+    for new_p in updated.iter() {
+        let Some(old_p) = lookup_old(&new_p.id) else { continue };
+        if let Some(d) = frame_translation(old_p, new_p) {
+            moved.push((old_p.clone(), d));
+        }
+    }
+    while let Some((frame, d)) = moved.pop() {
+        for kid in items {
+            if kid.locked
+                || already.contains(&kid.id)
+                || !frame_contains(&frame, kid)
+                || (kid.kind == ref_editor::Kind::Connector
+                    && (kid.start_binding.is_some() || kid.end_binding.is_some()))
+            {
+                continue;
+            }
+            already.insert(kid.id.clone());
+            let mut next = (*kid).clone();
+            next.x += d[0];
+            next.y += d[1];
+            if kid.kind == ref_editor::Kind::Frame {
+                moved.push(((*kid).clone(), d));
+            }
+            updated.push(next);
+        }
+    }
+}
+
+fn frame_translation(old_p: &Node, new_p: &Node) -> Option<[f64; 2]> {
+    if old_p.kind != ref_editor::Kind::Frame
+        || (old_p.width - new_p.width).abs() > 1e-9
+        || (old_p.height - new_p.height).abs() > 1e-9
+        || (old_p.rotation - new_p.rotation).abs() > 1e-9
+        || old_p.flip_x != new_p.flip_x
+        || old_p.flip_y != new_p.flip_y
+    {
+        return None;
+    }
+    let d = [new_p.x - old_p.x, new_p.y - old_p.y];
+    (d[0].abs() > 1e-9 || d[1].abs() > 1e-9).then_some(d)
+}
+
+/// Whether `node`'s box lies fully inside `frame`'s box.
+pub(crate) fn frame_contains(frame: &Node, node: &Node) -> bool {
+    let f = crate::arrange::bounds(frame);
+    let b = crate::arrange::bounds(node);
+    frame.id != node.id
+        && node.parent_id.is_none()
+        && b[0] >= f[0] && b[1] >= f[1]
+        && b[0] + b[2] <= f[0] + f[2] && b[1] + b[3] <= f[1] + f[3]
 }
 
 fn geometry_changed(a: &Node, b: &Node) -> bool {

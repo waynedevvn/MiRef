@@ -13,8 +13,8 @@ import {
 
 test.skip(!configured, 'IROH_RELAY / MIREF_HOST_BIN not set (run scripts/test_web_e2e.sh)');
 
-const DENIED_LINK = 'This invite link no longer works';
-const REMOVED = 'The owner removed your access to this board';
+const DENIED_LINK = 'Link unavailable';
+const REMOVED = 'You no longer have access to this board';
 
 /** The asset hash of a host item by name. */
 async function assetOf(host: Host, name: string): Promise<string> {

@@ -32,6 +32,8 @@ pub fn apply_net_out(handle: &SyncHandle, user: &UserInfo, out: net::Out) {
         net::Out::KeepOpen { board, keep, proof, after } => handle.keeper_open(&board, keep, proof, after),
         net::Out::KeepClose { board } => handle.keeper_close(&board),
         net::Out::KeepSend { board, frame } => handle.keeper_send(&board, frame),
+        net::Out::KeepAccount { addr } => handle.keeper_account(addr),
+        net::Out::KeepAccountSend { frame } => handle.keeper_account_send(frame),
         net::Out::KeepBlobs { board, blobs } => handle.keeper_blobs(&board, blobs.into_iter().map(to_sync_blob).collect()),
         net::Out::KeepRecord { board, bytes } => handle.send_keep(&board, bytes),
         net::Out::CommentsJoin { board, version } => handle.join_comments(&board, version),
@@ -66,9 +68,21 @@ pub fn map_sync_event(event: SyncEvent) -> Option<net::In> {
         SyncEvent::KeeperUp { board } => net::In::KeeperUp { board },
         SyncEvent::KeeperDown { board } => net::In::KeeperDown { board },
         SyncEvent::KeeperFrame { board, bytes } => net::In::KeeperFrame { board, bytes },
+        SyncEvent::KeeperAccountUp => net::In::KeeperAccountUp,
+        SyncEvent::KeeperAccountFrame { bytes } => net::In::KeeperAccountFrame { bytes },
         SyncEvent::KeepRecord { board, node, bytes } => net::In::KeepRecord { board, node, bytes },
         SyncEvent::KeptBlob { board, hash, ok, ct_hash } => net::In::KeptBlob { board, hash, ok, ct_hash },
         SyncEvent::PeerCaps { board, node, share2 } => net::In::PeerCaps { board, node, share2 },
+        SyncEvent::PeerPath { board, node, path } => net::In::PeerPath {
+            board,
+            node,
+            path: match path {
+                ref_sync::PeerPath::Lan => net::PeerPath::Lan,
+                ref_sync::PeerPath::Direct => net::PeerPath::Direct,
+                ref_sync::PeerPath::WebRtc => net::PeerPath::WebRtc,
+                ref_sync::PeerPath::Relay => net::PeerPath::Relay,
+            },
+        },
         SyncEvent::CommentsHello { board, node, version } => net::In::CommentsHello { board, node, version },
         SyncEvent::CommentsUpdate { board, node, bytes } => net::In::CommentsUpdate { board, node, bytes },
         SyncEvent::LiveFrame { .. } => return None,
@@ -119,6 +133,11 @@ mod tests {
     fn keeper_events_map_one_to_one() {
         let b = || "board".to_owned();
         assert!(matches!(map_sync_event(SyncEvent::KeeperUp { board: b() }), Some(net::In::KeeperUp { board }) if board == "board"));
+        assert!(matches!(map_sync_event(SyncEvent::KeeperAccountUp), Some(net::In::KeeperAccountUp)));
+        assert!(matches!(
+            map_sync_event(SyncEvent::KeeperAccountFrame { bytes: vec![4, 5] }),
+            Some(net::In::KeeperAccountFrame { bytes }) if bytes == [4, 5]
+        ));
         assert!(matches!(map_sync_event(SyncEvent::KeeperDown { board: b() }), Some(net::In::KeeperDown { .. })));
         assert!(matches!(
             map_sync_event(SyncEvent::KeeperFrame { board: b(), bytes: vec![1, 2] }),

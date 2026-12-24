@@ -1,6 +1,6 @@
-// Animated WebP frames where WebCodecs `ImageDecoder` is missing (Safari): each `ANMF` frame is rewrapped as a
-// still WebP the browser already decodes (`createImageBitmap`), then composed on a canvas with the frame's offset,
-// blend and dispose flags (WebP container spec). No decoder library: the bitstreams are copied, never parsed.
+// Animated WebP and GIF frames where WebCodecs `ImageDecoder` is missing (Safari): each frame is rewrapped as a
+// still file the browser already decodes (`createImageBitmap`), then composed on a canvas with the frame's offset,
+// blend and dispose flags (WebP container spec, GIF89a). No decoder library: the bitstreams are copied, never parsed.
 // Runs in the decode worker (`decode.worker.ts`, `anim` requests); main thread only where workers cannot start.
 
 export interface AnimFrame {
@@ -11,6 +11,8 @@ export interface AnimFrame {
   blend: boolean;
   /** Clear the frame rectangle before the next frame. */
   dispose: boolean;
+  /** Put back what the frame covered before the next one (GIF disposal 3). */
+  restore?: boolean;
   still: Blob;
 }
 
@@ -84,6 +86,54 @@ export function parseAnimatedWebP(b: Uint8Array<ArrayBuffer>): AnimInfo | null {
   return frames.length ? { width, height, frames } : null;
 }
 
+/** Frames of an animated GIF, or null for a still or a broken header. A cut file gives the whole frames it has. */
+export function parseAnimatedGif(b: Uint8Array<ArrayBuffer>): AnimInfo | null {
+  if (b.length < 13 || ascii(b, 0) !== 'GIF8') return null;
+  const u16 = (p: number) => b[p] | (b[p + 1] << 8);
+  const table = (flags: number) => (flags & 0x80 ? 3 << ((flags & 7) + 1) : 0);
+  const width = u16(6), height = u16(8);
+  if (!width || !height || width > MAX_SIDE || height > MAX_SIDE || width * height > MAX_PIXELS) return null;
+  const shared = b.subarray(13, 13 + table(b[10]));
+  /** End of a run of data blocks starting at `p`, or -1 when the file stops inside it. */
+  const blocksEnd = (p: number) => {
+    while (p < b.length && b[p]) p += b[p] + 1;
+    return p < b.length ? p + 1 : -1;
+  };
+  const frames: AnimFrame[] = [];
+  let control: Uint8Array<ArrayBuffer> | null = null;
+  for (let p = 13 + shared.length; p < b.length && frames.length < MAX_FRAMES;) {
+    if (b[p] === 0x21) {
+      const end = blocksEnd(p + 2);
+      if (end < 0) break;
+      if (b[p + 1] === 0xf9 && b[p + 2] === 4) control = b.subarray(p, end);
+      p = end;
+    } else if (b[p] === 0x2c && p + 10 < b.length) {
+      const f = { x: u16(p + 1), y: u16(p + 3), w: u16(p + 5), h: u16(p + 7) };
+      const flags = b[p + 9], own = table(flags);
+      const end = blocksEnd(p + 10 + own + 1);
+      if (end < 0) break;
+      if (f.w && f.h) {
+        // The frame alone, on a screen of its own size; a frame without colours of its own takes the shared ones.
+        const screen = new Uint8Array([...tag('GIF89a'), ...le(f.w, 2), ...le(f.h, 2), b[10], 0, 0]);
+        const place = new Uint8Array([0x2c, 0, 0, 0, 0, ...le(f.w, 2), ...le(f.h, 2), flags]);
+        const cs = control ? control[4] | (control[5] << 8) : 0; // hundredths of a second
+        const disposal = control ? (control[3] >> 2) & 7 : 0;
+        frames.push({
+          ...f,
+          duration: (cs <= 1 ? 10 : cs) * 10_000,
+          blend: true,
+          dispose: disposal === 2,
+          restore: disposal === 3,
+          still: new Blob([screen, shared, ...(control ? [control] : []), place, b.subarray(p + 10, end), new Uint8Array([0x3b])], { type: 'image/gif' }),
+        });
+      }
+      control = null;
+      p = end;
+    } else break;
+  }
+  return frames.length > 1 ? { width, height, frames } : null;
+}
+
 type Ctx2D = OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D;
 
 /** Composes frames in order; asking for an earlier frame starts again from frame 0. */
@@ -92,6 +142,7 @@ export class WebPComposer {
   private canvas: OffscreenCanvas | HTMLCanvasElement;
   private next = 0;
   private prev: AnimFrame | null = null;
+  private covered: ImageData | null = null;
 
   constructor(readonly info: AnimInfo) {
     if (typeof OffscreenCanvas !== 'undefined') this.canvas = new OffscreenCanvas(info.width, info.height);
@@ -107,7 +158,7 @@ export class WebPComposer {
     const i = Math.max(0, Math.min(this.info.frames.length - 1, index));
     if (i < this.next) {
       this.ctx.clearRect(0, 0, this.info.width, this.info.height);
-      this.next = 0; this.prev = null;
+      this.next = 0; this.prev = null; this.covered = null;
     }
     while (this.next <= i) await this.draw(this.info.frames[this.next++]);
     return createImageBitmap(this.canvas, { premultiplyAlpha: 'premultiply' });
@@ -121,12 +172,54 @@ export class WebPComposer {
   private async draw(f: AnimFrame) {
     const p = this.prev;
     if (p?.dispose) this.ctx.clearRect(p.x, p.y, p.w, p.h);
+    else if (p?.restore && this.covered) this.ctx.putImageData(this.covered, p.x, p.y);
+    this.covered = f.restore ? this.ctx.getImageData(f.x, f.y, f.w, f.h) : null;
     const bmp = await createImageBitmap(f.still);
     if (!f.blend) this.ctx.clearRect(f.x, f.y, f.w, f.h);
     this.ctx.drawImage(bmp, f.x, f.y);
     bmp.close();
     this.prev = f;
   }
+}
+
+/** Milliseconds each frame of an animated GIF or WebP stays, as written in the file. */
+export function animDelays(b: Uint8Array): number[] {
+  const out: number[] = [];
+  if (b.length < 16) return out;
+  if (ascii(b, 0) === 'RIFF') {
+    for (let p = 12; p + 8 <= b.length;) {
+      const size = u32(b, p + 4);
+      if (ascii(b, p) === 'ANMF' && p + 24 <= b.length) out.push(u24(b, p + 20));
+      p += 8 + size + (size & 1);
+    }
+    return out;
+  }
+  if (ascii(b, 0) !== 'GIF8') return out;
+  const table = (flags: number) => (flags & 0x80 ? 3 << ((flags & 7) + 1) : 0);
+  let ms = 0;
+  for (let p = 13 + table(b[10]); p < b.length;) {
+    if (b[p] === 0x21) {
+      if (b[p + 1] === 0xf9) ms = (b[p + 4] | (b[p + 5] << 8)) * 10;
+      p += 2;
+    } else if (b[p] === 0x2c) {
+      out.push(ms);
+      ms = 0;
+      p += 11 + table(b[p + 9]);
+    } else break;
+    while (p < b.length && b[p]) p += b[p] + 1;
+    p++;
+  }
+  return out;
+}
+
+/**
+ * GIF counts in hundredths of a second, so a 30 fps file says 30, 30, 40 ms (60 fps: 10, 20, 20). Those are one rate,
+ * rounded: every frame gets the average and the loop keeps its length. Null when the file means its delays.
+ */
+export function steadyDelay(ms: number[]): number | null {
+  let min = Infinity, max = 0, sum = 0;
+  for (const d of ms) { min = Math.min(min, d); max = Math.max(max, d); sum += d; }
+  return ms.length < 2 || min === max || max - min > 10 || max <= 10 ? null : sum / ms.length;
 }
 
 /** Requests the decode worker answers for animated WebP (alongside `DecodeRequest`). */
@@ -147,8 +240,9 @@ export function animHandler() {
   const open = new Map<number, WebPComposer>();
   return async (req: AnimRequest): Promise<AnimResponse> => {
     if (req.anim === 'open') {
-      const info = parseAnimatedWebP(new Uint8Array(await req.blob.arrayBuffer()));
-      if (!info) return { id: req.id, error: 'not an animated WebP' };
+      const bytes = new Uint8Array(await req.blob.arrayBuffer());
+      const info = parseAnimatedWebP(bytes) ?? parseAnimatedGif(bytes);
+      if (!info) return { id: req.id, error: 'not an animation' };
       open.set(req.id, new WebPComposer(info));
       return { id: req.id, frames: info.frames.length, width: info.width, height: info.height };
     }
@@ -187,7 +281,7 @@ function animWorker(spawn: () => Worker) {
   return (shared = s);
 }
 
-/** Animated WebP frames through a shared decode worker from `spawn` (or this thread where workers cannot start). */
+/** Animated WebP or GIF frames through a shared decode worker from `spawn` (or this thread where workers cannot start). */
 export function webpFrames(blob: Blob, spawn: () => Worker): ImageDecoderLike {
   let ask: (r: { anim: 'open'; blob: Blob } | { anim: 'frame'; key: number; index: number } | { anim: 'close'; key: number }) => Promise<AnimResponse>;
   try {

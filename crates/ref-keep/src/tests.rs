@@ -1,7 +1,8 @@
+use crate::account::{self, Card};
 use crate::blob::{self, BLOB_CHUNK, CIPHER_CHUNK, Decryptor, Encryptor, TAG_LEN};
 use crate::entry::{self, Entry, KIND_COMMENT_SNAPSHOT, KIND_COMMENT_UPDATE, KIND_SNAPSHOT, KIND_UPDATE, Payload};
 use crate::keys;
-use crate::record::{self, Acl, Head, KeeperAddr, LinkEntry, NodeEntry, SignedKeep};
+use crate::record::{self, AccountEntry, Acl, Head, KeeperAddr, LinkEntry, NodeEntry, SignedKeep};
 use crate::wire;
 use crate::{MAX_ENTRY_BYTES, MAX_PAYLOAD_NAME_CHARS, MAX_SNAPSHOT_BYTES, encode_hex};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
@@ -44,7 +45,7 @@ fn make_head(
         keeper: sample_keeper(),
         acl_hash: [0u8; 32],
         off: false,
-        moved: None,
+        moved: None, deleted: false,
     }
 }
 
@@ -67,6 +68,7 @@ fn make_acl(keep_id: &[u8; 16], epoch: u32, bck: &[u8; 32], node_pub: [u8; 32], 
         }],
         prev_keys: keys::prev_keys_seal(bck, keep_id, epoch, &[]),
         seal_vv: keys::seal_vv(bck, keep_id, epoch, b"vv-1"),
+        account: None,
     }
 }
 
@@ -896,4 +898,121 @@ fn link_proof_binding() {
     let mut other_kid = kid;
     other_kid[0] ^= 1;
     assert!(wire::verify_link_proof(&proof, &other_kid, &client, &keeper).is_err());
+}
+
+// ---------- account key and cards ----------
+
+fn sample_card() -> Card {
+    Card {
+        v: account::CARD_VERSION,
+        board: "board-1".into(),
+        title: "Sổ tay \"A\"".into(),
+        founder: [0x11; 32],
+        keeper: sample_keeper(),
+        access: vec![r#"{"rev":1}"#.into(), r#"{"rev":2}"#.into()],
+        updated_ms: 1_800_000_000_000,
+        color: Some("#aabbcc".into()),
+        swatches: vec!["#aabbcc".into()],
+    }
+}
+
+#[test]
+fn board_key_and_cap_known_answers() {
+    let ak = [0x77u8; 32];
+    let key = |board| encode_hex(&account::board_key(&ak, board).verifying_key().to_bytes());
+    assert_eq!(key("board-1"), "d4153e3d3bf8d5af8912a99cb234be4def2eefc51fecae30f0a3562e0f0e8948");
+    assert_ne!(key("board-2"), key("board-1"));
+    assert_eq!(&account::cap_account()[..], &blake3::hash(b"miref-cap:account-1").as_bytes()[..16]);
+}
+
+#[test]
+fn card_round_trips_and_is_bound_to_key_and_board() {
+    let (ak, keep) = ([0x77u8; 32], [0x42u8; 16]);
+    let tail = sample_card();
+    let one = Card { access: vec!["{}".into()], color: None, swatches: vec![], ..sample_card() };
+    for card in [&tail, &one] {
+        assert_eq!(&account::open_card(&ak, &keep, &account::seal_card(&ak, &keep, card)).unwrap(), card);
+    }
+
+    let sealed = account::seal_card(&ak, &keep, &tail);
+    assert_ne!(sealed, account::seal_card(&ak, &keep, &tail), "a fresh salt per card");
+    assert!(account::open_card(&[0x78; 32], &keep, &sealed).is_err());
+    assert!(account::open_card(&ak, &[0x43; 16], &sealed).is_err());
+    for at in [0, 1, 30, sealed.len() - 1] {
+        let mut bad = sealed.clone();
+        bad[at] ^= 1;
+        assert!(account::open_card(&ak, &keep, &bad).is_err(), "byte {at}");
+    }
+    for len in [0, 1, 25, 40] {
+        assert!(account::open_card(&ak, &keep, &sealed[..len]).is_err(), "length {len}");
+    }
+    let newer = account::seal_card(&ak, &keep, &Card { v: 2, ..sample_card() });
+    assert!(account::open_card(&ak, &keep, &newer).is_err());
+}
+
+#[test]
+fn card_size_is_padded_and_capped() {
+    let (ak, keep) = ([0x77u8; 32], [0x42u8; 16]);
+    let sealed_len = |card: &Card| account::seal_card(&ak, &keep, card).len();
+    let overhead = 1 + 24 + 16;
+    assert_eq!(sealed_len(&sample_card()), 1024 + overhead);
+    assert_eq!(sealed_len(&Card { title: "a longer title".into(), ..sample_card() }), 1024 + overhead);
+
+    let opened = |access: Vec<String>| {
+        let sealed = account::seal_card(&ak, &keep, &Card { access, ..sample_card() });
+        assert!(sealed.len() <= account::MAX_CARD_BYTES);
+        account::open_card(&ak, &keep, &sealed).unwrap().access
+    };
+    // The oldest records go first; exactly the cap still fits.
+    let record = |n: usize, c: char| c.to_string().repeat(n);
+    let third = account::MAX_CARD_ACCESS_BYTES / 3;
+    let fits = vec![record(third, 'b'), record(third, 'c'), record(third, 'd')];
+    let mut over = fits.clone();
+    over.insert(0, "a".into());
+    assert_eq!(opened(over), fits);
+    // Escaping doubles these: fewer fit than the cap on the records alone allows.
+    assert_eq!(opened(vec![record(20_000, '"'); 2]).len(), 1);
+    // The newest record always stays, even when the keeper will refuse the card.
+    assert!(sealed_len(&Card { access: vec!["old".into(), record(70_000, 'x')], ..sample_card() }) > account::MAX_CARD_BYTES);
+}
+
+#[test]
+fn acl_account_entry_is_optional_and_signed() {
+    let founder = key_from(0x21);
+    let fpub = founder.verifying_key().to_bytes();
+    let abk = account::board_key(&[0x77; 32], "board-a");
+    let abk_pub = abk.verifying_key().to_bytes();
+    let head = make_head("board-a", &founder, &founder, vec![fpub, abk_pub], vec![fpub, abk_pub], 1, 1, 1);
+    let (bck, kid) = ([0x31u8; 32], head.keep_id);
+    let without = make_acl(&kid, 1, &bck, fpub, fpub, [1; 16]);
+    let entry = AccountEntry { key: abk_pub, wrap: keys::seal(&abk_pub, &kid, 1, &bck).unwrap() };
+    let with = Acl { account: Some(entry), ..without.clone() };
+
+    for acl in [&without, &with] {
+        let signed = record::sign(&head, acl, &founder).unwrap();
+        let (_, got) = record::verify(&signed).unwrap();
+        assert_eq!(&got, acl);
+        assert_eq!(serde_json::to_vec(&got).unwrap(), signed.acl);
+    }
+    // Absent means absent: the bytes are those of a build that does not know the field.
+    assert!(!serde_json::to_string(&without).unwrap().contains("account"));
+    assert_eq!(serde_json::to_string(&Acl::default()).unwrap(), r#"{"nodes":[],"links":[],"prevKeys":"","sealVv":""}"#);
+
+    // The account opens the board key and may sign the next record.
+    assert_eq!(keys::open(&abk.to_bytes(), &kid, 1, &with.account.as_ref().unwrap().wrap).unwrap(), bck);
+    let (prev, _) = record::verify(&record::sign(&head, &with, &founder).unwrap()).unwrap();
+    let next = Head { rev: 2, signer: abk_pub, ..head };
+    record::verify_next(&prev, &record::sign(&next, &with, &abk).unwrap()).unwrap();
+}
+
+// Review devsync-w1 #3: a signer cannot push accessRev far ahead of every real access record.
+#[test]
+fn access_rev_may_not_jump_more_than_the_step() {
+    let owner = SigningKey::from_bytes(&[7u8; 32]);
+    let me = owner.verifying_key().to_bytes();
+    let prev = make_head("board-1", &owner, &owner, vec![me], vec![me], 4, 10, 1);
+    let next = |access_rev| make_head("board-1", &owner, &owner, vec![me], vec![me], 5, access_rev, 1);
+    assert!(record::verify_head_next(&prev, &next(10 + record::MAX_ACCESS_REV_STEP)).is_ok());
+    assert!(record::verify_head_next(&prev, &next(11 + record::MAX_ACCESS_REV_STEP)).is_err());
+    assert!(record::verify_head_next(&prev, &next(u64::MAX)).is_err());
 }

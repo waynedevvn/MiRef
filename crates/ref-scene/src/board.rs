@@ -1,7 +1,7 @@
 //! Reads a real board, never writes it, and draws its items by the same rules as Studio's scene.
 use crate::frame::{Draw, Frame, Node, Picture, ROOT, Run, Shape, color};
 use crate::text;
-use ref_editor::{Kind, Node as Item, ShapeKind, StrokeStyle, TextRun};
+use ref_editor::{Kind, Node as Item, ShapeKind, StrokeStyle, TagShape, TextRun};
 use ref_core::heads::HeadShape;
 use ref_core::{markup, theme};
 use std::path::Path;
@@ -25,6 +25,7 @@ const SHADOW_OFFSET: [f64; 2] = [6., 8.];
 
 
 pub fn is_text(item: &Item) -> bool { matches!(item.kind, Kind::Text | Kind::Note) }
+fn swatch_band(i: &Item) -> f64 { ref_core::text::swatch_rows(i).band }
 fn is_media(item: &Item) -> bool { matches!(item.kind, Kind::Image | Kind::Gif | Kind::Video) }
 pub(crate) fn body(index: usize) -> u32 { FIRST + index as u32 * 4 }
 
@@ -98,36 +99,87 @@ pub(crate) fn live_ink(f: &mut Frame, ink: Option<ref_core::ink::LiveInk<'_>>, p
 pub fn content(f: &mut Frame, index: usize, i: &Item, hide_text: bool, cropping: bool, style: ref_core::CanvasStyle) {
     let id = body(index);
     let (w, h) = (i.width as f32, i.height as f32);
-    if is_media(i) && i.asset.is_some() {
-        let media = match i.kind { Kind::Gif => 1, Kind::Video => 2, _ => 0 };
-        let crop = if cropping { [0., 0., 1., 1.] } else { i.crop.unwrap_or([0., 0., 1., 1.]) }.map(|v| v as f32);
-        let size = if cropping {
-            let [_, _, w, h] = ref_core::transform::crop_preview_rect(i);
-            [w as f32, h as f32]
-        } else {
-            [w, h]
-        };
-        let flags = i.nearest as u8 | (i.grayscale as u8) << 1 | ((media != 0) as u8) << 2;
-        let (crop_shape, crop_mask) = if cropping {
-            (0, None)
-        } else {
-            match i.crop_shape {
-                ref_editor::CropShape::Rect => (0, None),
-                ref_editor::CropShape::Ellipse => (1, None),
-                ref_editor::CropShape::Lasso => (2, i.crop_mask.as_deref()),
-            }
-        };
-        f.image(id, &Picture {
-            source: i.asset.as_deref().unwrap_or_default(), media, size, crop, flags,
-            crop_shape, crop_mask, adjust: i.adjust.as_ref(), radius: if i.rounded && !cropping { 12. } else { 0. },
-        });
+    if let Some(source) = i.asset.as_deref().filter(|_| is_media(i)) {
+        media_content(f, index, i, cropping, source, false);
     } else if matches!(i.kind, Kind::Table) {
         table(f, id, i);
+    } else if i.kind == Kind::Chip {
+        tag_shape(f, id, i, w, h);
     } else {
         shapes(f, id, i, w, h, style);
     }
     if is_text(i) || matches!(i.kind, Kind::Rectangle | Kind::Ellipse) { rich_text(f, id, i, hide_text); }
     else if matches!(i.kind, Kind::Frame | Kind::Page | Kind::Chip | Kind::Swatch | Kind::Embed) { label(f, id, i, style); }
+}
+
+fn tag_shape(f: &mut Frame, id: u32, item: &Item, w: f32, h: f32) {
+    let fill = color(&item.fill);
+    let rect = [0., 0., w, h];
+    let radius = (h * 0.16).min(w / 2.);
+    let flag;
+    let draw = match item.tag_shape {
+        TagShape::Pill => Draw { shape: Shape::Round(rect, (h / 2.).min(w / 2.)), fill, stroke: 0, width: 0. },
+        TagShape::Label => Draw { shape: Shape::Round(rect, radius), fill, stroke: 0, width: 0. },
+        TagShape::Flag => {
+            let tip = ref_core::text::tag_flag_tip(item);
+            let (x, y) = (f64::from(w), f64::from(h));
+            flag = [(true, vec![[0., 0.], [x - tip, 0.], [x, y / 2.], [x - tip, y], [0., y]])];
+            Draw { shape: Shape::Paths(&flag), fill, stroke: 0, width: 0. }
+        }
+        TagShape::Dot => {
+            let dot = ref_core::text::tag_dot_diameter(item) as f32;
+            let x = (item.font_size as f32 * 10. / 11.).min(w - dot);
+            Draw { shape: Shape::Ellipse([x, (h - dot) / 2., dot, dot]), fill, stroke: 0, width: 0. }
+        }
+        TagShape::Outline => {
+            let line = (item.font_size as f32 / 11.).min(w.min(h) / 2.);
+            let inset = line / 2.;
+            Draw { shape: Shape::Round([inset, inset, w - line, h - line], radius), fill: 0, stroke: fill, width: line }
+        }
+    };
+    f.graphics(id, &[draw]);
+}
+
+fn tag_ink(item: &Item, style: ref_core::CanvasStyle) -> &str {
+    if let Some(ink) = item.text_color.as_deref() {
+        return ink;
+    }
+    let board = if style.sheet_fill & 255 == 0 { style.void_color } else { style.sheet_fill };
+    let fill = if matches!(item.tag_shape, TagShape::Dot | TagShape::Outline) { 0 } else { color(&item.fill) };
+    let opacity = f64::from(fill & 255) / 255.;
+    let linear = |shift| {
+        let background = if board & 255 == 0 { if style.dark_canvas { 24. } else { 245. } } else { f64::from((board >> shift) & 255u32) };
+        let srgb = (f64::from((fill >> shift) & 255u32) * opacity + background * (1. - opacity)) / 255.;
+        if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
+    };
+    let luminance = 0.2126 * linear(24) + 0.7152 * linear(16) + 0.0722 * linear(8);
+    if luminance > 0.179 { "#000000" } else { "#ffffff" }
+}
+
+/// Draw image pixels using the item's geometry and the resolved source's media type.
+pub(crate) fn media_content(f: &mut Frame, index: usize, i: &Item, cropping: bool, source: &str, preview: bool) {
+    let media = match (preview, i.kind) { (false, Kind::Gif) => 1, (false, Kind::Video) => 2, _ => 0 };
+    let crop = if cropping { [0., 0., 1., 1.] } else { i.crop.unwrap_or([0., 0., 1., 1.]) }.map(|v| v as f32);
+    let size = if cropping {
+        let [_, _, w, h] = ref_core::transform::crop_preview_rect(i);
+        [w as f32, h as f32]
+    } else {
+        [i.width as f32, i.height as f32]
+    };
+    let flags = i.nearest as u8 | (i.grayscale as u8) << 1 | ((media != 0) as u8) << 2;
+    let (crop_shape, crop_mask) = if cropping {
+        (0, None)
+    } else {
+        match i.crop_shape {
+            ref_editor::CropShape::Rect => (0, None),
+            ref_editor::CropShape::Ellipse => (1, None),
+            ref_editor::CropShape::Lasso => (2, i.crop_mask.as_deref()),
+        }
+    };
+    f.image(body(index), &Picture {
+        source, media, size, crop, flags,
+        crop_shape, crop_mask, adjust: i.adjust.as_ref(), radius: if i.rounded && !cropping { 12. } else { 0. },
+    });
 }
 
 fn to_subpaths<'a>(
@@ -165,12 +217,31 @@ const NOTE_RADIUS_COMPACT: f32 = 8.;
 /// Zoomed out, PureRef's note corners shrink with the note (nearly square), not pills: cap at 8% of its height.
 const NOTE_RADIUS_MAX_FRACTION: f32 = 0.08;
 
+/// Fill, border colour and border width of a frame: its own where set, else a soft default.
+fn frame_look(i: &Item, fill: u32, stroke: u32, line: f32, style: ref_core::CanvasStyle) -> (u32, u32, f32) {
+    let border = if stroke != 0 && line > 0. {
+        stroke
+    } else if fill & 0xff != 0 {
+        fill | 0xff
+    } else {
+        color("#a3aebe")
+    };
+    let line = if line > 0. && stroke != 0 { line } else { (1.5 / style.zoom.max(0.05)) as f32 };
+    // The tint stays faint whatever colour the picker stored.
+    // A compact frame is a screen of a layout, not a section: its fill is its background.
+    let alpha = if fill & 0xff == 0 { 0x14 } else if i.compact { fill & 0xff } else { (fill & 0xff).min(0x24) };
+    let base = if fill & 0xff != 0 { fill } else { border };
+    ((base & 0xffff_ff00) | alpha, border, line)
+}
+
 fn shapes(f: &mut Frame, id: u32, i: &Item, w: f32, h: f32, style: ref_core::CanvasStyle) {
     // A text item uses `fill` as its ink until it has `textColor`; only then is `fill` a box behind the text.
     let boxed = matches!(i.kind, Kind::Note) || (matches!(i.kind, Kind::Text) && i.text_color.is_some());
     let fill = if matches!(i.kind, Kind::Text) && !boxed { 0 } else { color(&i.fill) };
     let (stroke, line) = if i.stroke_width > 0. { (color(&i.stroke), i.stroke_width as f32) } else { (0, 0.) };
-    let radius = if is_text(i) { (h * NOTE_RADIUS_MAX_FRACTION).min(if i.compact { NOTE_RADIUS_COMPACT } else { NOTE_RADIUS } / ref_core::group_fill::radius_zoom(style.zoom) as f32) } else if matches!(i.kind, Kind::Chip) { h / 2. } else if i.rounded { 12. } else { 0. };
+    // A frame is a section: it always shows a border and a faint tint, even when saved with neither.
+    let (fill, stroke, line) = if i.kind == Kind::Frame { frame_look(i, fill, stroke, line, style) } else { (fill, stroke, line) };
+    let radius = if is_text(i) { (h * NOTE_RADIUS_MAX_FRACTION).min(if i.compact { NOTE_RADIUS_COMPACT } else { NOTE_RADIUS } / ref_core::group_fill::radius_zoom(style.zoom) as f32) } else if i.rounded { 12. } else { 0. };
     let rect = [0., 0., w, h];
 
     let is_shape = matches!(i.kind, Kind::Rectangle | Kind::Ellipse);
@@ -293,8 +364,8 @@ fn shapes(f: &mut Frame, id: u32, i: &Item, w: f32, h: f32, style: ref_core::Can
         }
         Kind::Swatch => {
             // `.swatch-tile`: a colour band over a foot that carries the code and name.
-            let r = 4. * w / 62.;
-            let band = h * ref_core::theme::CANVAS_SWATCH_BAND as f32;
+            let band = swatch_band(i) as f32;
+            let r = (4. * i.font_size as f32 / 9.5).min(w / 2.).min(band / 2.);
             let foot = theme::resolve_color(theme::CANVAS_SWATCH_FOOT, style.light_ui);
             draws.push(Draw { shape: Shape::Round(rect, r), fill: foot, stroke, width: line });
             draws.push(Draw { shape: Shape::Round([0., 0., w, band], r), fill, stroke: 0, width: 0. });
@@ -385,9 +456,39 @@ fn rich_text(f: &mut Frame, id: u32, i: &Item, hide: bool) {
 const MISSING_FILL: u32 = 0x2b30_38ff;
 const MISSING_EDGE: u32 = 0x5a63_70ff;
 
+/// The badge follows the media's retained node, including crop preview transforms.
+pub(crate) fn link_badge(f: &mut Frame, index: usize, item: &Item, cropping: bool, label: Option<&str>) {
+    let id = body(index);
+    child(f, id + 2, id, 1, label.is_some(), 1., IDENTITY);
+    child(f, id + 1, id, 3, label.is_some(), 2., IDENTITY);
+    let Some(label) = label else { return };
+    let [w, h] = if cropping {
+        let [_, _, w, h] = ref_core::transform::crop_preview_rect(item);
+        [w, h]
+    } else {
+        [item.width, item.height]
+    };
+    let font = (w.min(h) / 12.).min(22.);
+    let pad = font * 0.4;
+    let label = fit_label(label, font, (w - 4. * pad).max(0.), 0.65);
+    let width = (label.chars().count() as f64 * font * 0.65 + 2. * pad).min(w - pad);
+    f.graphics(id + 2, &[Draw {
+        shape: Shape::Round([pad as f32, pad as f32, width as f32, (font + 2. * pad) as f32], pad as f32),
+        fill: 0x2b30_38ee, stroke: 0, width: 0.,
+    }]);
+    f.text(id + 1, &[Run {
+        text: &label, family: "", size: font as f32, weight: 600, italic: false,
+        color: 0xffff_ffff, spacing: 0., x: (2. * pad) as f32, baseline: (font + pad) as f32,
+    }]);
+}
+
 /// The placeholder for media whose blob is missing (#32): a dark slate card naming the file and
 /// saying "Missing" (`Relink…` finds it again). Call [`place`] with `asset` cleared first.
 pub fn missing_card(f: &mut Frame, index: usize, i: &Item, name: &str) {
+    missing_card_status(f, index, i, name, None);
+}
+
+pub(crate) fn missing_card_status(f: &mut Frame, index: usize, i: &Item, name: &str, status: Option<&'static str>) {
     let id = body(index);
     let (w, h) = (i.width as f32, i.height as f32);
     let edge = (w.min(h) / 200.).max(1.);
@@ -396,7 +497,7 @@ pub fn missing_card(f: &mut Frame, index: usize, i: &Item, name: &str) {
     card.kind = Kind::Text;
     card.asset = None;
     card.text_format = None;
-    card.text = format!("{name}\nMissing");
+    card.text = format!("{name}\n{}", ref_core::i18n::tr(status.unwrap_or("Missing")));
     card.text_scale = 1.;
     card.font_size = (i.height / 12.).clamp(8., 96.);
     card.text_color = Some(hex(0xc8cf_d9ff));
@@ -429,10 +530,6 @@ const UI_FONT: &str = "Plus Jakarta Sans";
 const MONO_FONT: &str = "IBM Plex Mono";
 fn hex(rgba: u32) -> String { format!("#{rgba:08x}") }
 
-/// Average glyph advance as a fraction of the font size, per canvas label family.
-const UI_ADVANCE: f64 = 0.52;
-const MONO_ADVANCE: f64 = 0.60;
-
 /// Shorten `text` with an ellipsis so its estimated width fits `max_w` at `size` points.
 ///
 /// Canvas labels are drawn with exact run positions and no layout box (`write_runs`), so a name
@@ -455,6 +552,23 @@ fn fit_label(text: &str, size: f64, max_w: f64, advance: f64) -> String {
     out
 }
 
+fn fit_canvas_label(text: &str, size: f64, max_w: f64, family: &str, weight: u16) -> String {
+    if max_w <= 0. || text.is_empty() {
+        return String::new();
+    }
+    let style = ref_text::Style { family: family.into(), size, weight, italic: false, spacing: 0. };
+    if ref_text::measure(text, &style) <= max_w {
+        return text.to_owned();
+    }
+    if ref_text::measure("…", &style) > max_w {
+        return String::new();
+    }
+    let ends: Vec<_> = text.char_indices().map(|(end, _)| end).collect();
+    let shortened = |end| format!("{}…", text[..end].trim_end());
+    let fits = ends.partition_point(|&end| ref_text::measure(&shortened(end), &style) <= max_w);
+    shortened(ends[fits - 1])
+}
+
 /// Canvas labels follow `.art-heading`, `.swatch-foot` and `.tag-chip` of the approved board demo.
 fn label(f: &mut Frame, id: u32, i: &Item, style: ref_core::CanvasStyle) {
     use ref_core::theme;
@@ -464,24 +578,34 @@ fn label(f: &mut Frame, id: u32, i: &Item, style: ref_core::CanvasStyle) {
         Kind::Frame | Kind::Page => {
             let k = i.text_scale;
             let ink = i.text_color.clone().unwrap_or_else(|| hex(theme::resolve_color(theme::CANVAS_HEADING, !style.dark_canvas)));
-            rows.push((i.name.clone(), 2. * k, -25. * k, 11.5 * k, 600, ink, UI_FONT));
+            if i.kind == Kind::Frame && i.name.trim().is_empty() {
+                // An unnamed frame reads "Frame", dimmed.
+                let dim = hex(theme::resolve_color(theme::SUBTLE, style.light_ui));
+                rows.push((ref_core::i18n::tr("Frame").into_owned(), 2. * k, -25. * k, 11.5 * k, 600, dim, UI_FONT));
+            } else {
+                rows.push((i.name.clone(), 2. * k, -25. * k, 11.5 * k, 600, ink, UI_FONT));
+            }
         }
         Kind::Swatch => {
-            let k = i.width / 62.;
-            let top = i.height * theme::CANVAS_SWATCH_BAND + 5. * k;
-            // `.swatch-foot` keeps 6k padding on both sides; the code and the name must fit the card
-            // (QA: the default "Colour swatch" name ran past the tile).
-            let max_w = i.width - 12. * k;
-            let code = fit_label(&i.fill.to_lowercase(), 9. * k, max_w, MONO_ADVANCE);
-            let name = fit_label(&i.name, 9.5 * k, max_w, UI_ADVANCE);
-            rows.push((code, 6. * k, top, 9. * k, 400, hex(theme::resolve_color(theme::INK, style.light_ui)), MONO_FONT));
-            rows.push((name, 6. * k, top + 13. * k, 9.5 * k, 400, hex(theme::resolve_color(theme::SUBTLE, style.light_ui)), UI_FONT));
+            use ref_core::text::{field_text, swatch_rows, InlineField, BLANK_GUARD};
+            let sw = swatch_rows(i);
+            if let Some([x, top, w, _]) = sw.hex {
+                let code = fit_canvas_label(&field_text(i, InlineField::SwatchHex), sw.hex_size, w, MONO_FONT, 400);
+                rows.push((code, x, top, sw.hex_size, 400, hex(theme::resolve_color(theme::INK, style.light_ui)), MONO_FONT));
+            }
+            if let Some([x, top, w, _]) = sw.label {
+                let name = fit_canvas_label(&i.name.replace(BLANK_GUARD, ""), sw.label_size, w, UI_FONT, 400);
+                rows.push((name, x, top, sw.label_size, 400, hex(theme::resolve_color(theme::SUBTLE, style.light_ui)), UI_FONT));
+            }
         }
         Kind::Chip => {
             let size = i.font_size;
-            let ink = i.text_color.clone().unwrap_or_else(|| "#1b2432".into());
-            // `.tag-chip`: 10px side padding on a 21.4px pill.
-            rows.push((i.text.clone(), i.height * 10. / 21.4, ((i.height - size * 1.3) / 2.).max(0.), size, 500, ink, UI_FONT));
+            let line = size * 1.3;
+            if line <= i.height {
+                let [left, right] = ref_core::text::tag_insets(i);
+                let label = fit_canvas_label(&ref_core::text::single_line_tag(&i.text), size, i.width - left - right, UI_FONT, 500);
+                rows.push((label, left, (i.height - line) / 2., size, 500, tag_ink(i, style).into(), UI_FONT));
+            }
         }
         _ => {
             let k = i.text_scale;
@@ -634,6 +758,49 @@ mod tests {
     }
 
     #[test]
+    fn swatch_render_compacts_empty_label_without_changing_colour_area() {
+        use ref_canvas::protocol::Geometry;
+        use ref_core::edit::{Edit, apply};
+
+        let mut swatch = item(ref_core::tool::Tool::Swatch);
+        swatch.width = 300.;
+        swatch.height = 400.;
+        swatch.name = "Sky".into();
+        let render = |item: &Item| {
+            let mut frame = Frame::new(1, 600., 600., 1., 0, false);
+            content(&mut frame, 0, item, false, false, style());
+            let decoded = decode(&frame.finish()).unwrap();
+            let band = decoded.ops.iter().find_map(|op| match op {
+                Op::Content(_, Content::Graphics(draws)) => match draws[1].geometry {
+                    Geometry::RoundRect(rect, _) => Some(rect[3]),
+                    _ => None,
+                },
+                _ => None,
+            }).unwrap();
+            let runs = decoded.ops.into_iter().find_map(|op| match op {
+                Op::Content(_, Content::Text(runs)) => Some(runs),
+                _ => None,
+            }).unwrap();
+            (band, runs)
+        };
+        let (band, labeled) = render(&swatch);
+        assert_eq!(labeled.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), ["#9fceff", "Sky"]);
+        apply(&mut swatch, &Edit::Name(String::new()));
+        let (compact_band, compact) = render(&swatch);
+        assert!((band - compact_band).abs() < 0.001);
+        assert_eq!(compact.len(), 1);
+        assert_eq!(compact[0].text, "#9fceff");
+
+        let k = swatch.font_size / 9.5;
+        let mut run = text::plain_run(9. * k, 400, "#000000");
+        run.font = MONO_FONT.into();
+        let (ascent, descent) = text::metrics(&run);
+        let line_top = f64::from(compact[0].baseline) - ascent - (9. * k * 1.3 - ascent - descent) / 2.;
+        let expected = f64::from(compact_band) + (swatch.height - f64::from(compact_band) - 9. * k * 1.3) / 2.;
+        assert!((line_top - expected).abs() < 0.001, "hex line is centred in the compact foot");
+    }
+
+    #[test]
     fn table_status_canvas_matches_inline_cell_layout() {
         let mut item = item(ref_core::tool::Tool::Table);
         item.name.clear();
@@ -713,39 +880,93 @@ mod tests {
     }
 
     #[test]
-    fn markup_render_swatch_label_fits_inside_the_card() {
-        let mut swatch = item(ref_core::tool::Tool::Swatch);
-        (swatch.width, swatch.height) = (240., 330.);
-        swatch.name = "Colour swatch".into();
-        let k = swatch.width / 62.;
-        let max_w = swatch.width - 12. * k;
-        let expected = fit_label("Colour swatch", 9.5 * k, max_w, UI_ADVANCE);
-        assert!(expected.chars().count() < "Colour swatch".chars().count(), "{expected:?}");
-        assert!(expected.ends_with('…'), "{expected:?}");
-
-        let mut frame = Frame::new(1, 400., 400., 1., 0, false);
-        content(&mut frame, 0, &swatch, false, false, style());
-        let decoded = decode(&frame.finish()).unwrap();
-        let runs: Vec<_> = decoded
-            .ops
-            .iter()
-            .filter_map(|op| match op {
-                Op::Content(_, Content::Text(runs)) => Some(runs.as_slice()),
+    fn swatch_and_tag_labels_keep_their_size_and_anchor_when_resized() {
+        use ref_core::{resize::resize, select::Handle, tool::Tool};
+        let render = |item: &Item| {
+            let mut frame = Frame::new(1, 600., 400., 1., 0, false);
+            content(&mut frame, 0, item, false, false, style());
+            let decoded = decode(&frame.finish()).unwrap();
+            assert!(decoded.ops.iter().any(|op| matches!(op, Op::Node(n)
+                if n.id == body(0) + 1 && n.transform.0 == IDENTITY)));
+            decoded.ops.into_iter().find_map(|op| match op {
+                Op::Content(_, Content::Text(runs)) => Some(runs),
                 _ => None,
-            })
-            .flatten()
-            .collect();
-        let name = runs.iter().find(|run| run.text == expected).expect("the fitted name is drawn");
-        let width = name.text.chars().count() as f64 * f64::from(name.size) * UI_ADVANCE;
-        assert!(
-            f64::from(name.x) + width <= swatch.width - 6. * k + 1e-6,
-            "{width} at {} must fit {}",
-            name.x,
-            swatch.width
-        );
-        // Short labels and cards are untouched.
-        assert_eq!(fit_label("Ink", 12., 100., UI_ADVANCE), "Ink");
-        assert_eq!(fit_label("Colour swatch", 9.5, 0., UI_ADVANCE), "");
+            }).unwrap()
+        };
+        for tool in [Tool::Swatch, Tool::Chip] {
+            let mut original = item(tool);
+            let caption = "WWW Colour Palette";
+            original.name = caption.into();
+            original.text = caption.into();
+            let wide = resize(&original, Handle::Right, [0., 0.], [400., 0.], false);
+            let narrow = resize(&original, Handle::Right, [0., 0.], [90. - original.width, 0.], false);
+            let short = resize(&original, Handle::Bottom, [0., 0.], [0., 4. - original.height], false);
+            let wide_runs = render(&wide);
+            let narrow_runs = render(&narrow);
+            assert_eq!(wide_runs.last().unwrap().text, caption, "{tool:?}");
+            assert!(narrow_runs.last().unwrap().text.ends_with('…'), "{tool:?}");
+            assert_eq!(wide_runs.len(), narrow_runs.len());
+            for (wide_run, narrow_run) in wide_runs.iter().zip(&narrow_runs) {
+                assert_eq!((wide_run.size, wide_run.x, wide_run.baseline),
+                    (narrow_run.size, narrow_run.x, narrow_run.baseline), "{tool:?}");
+                let spec = ref_text::Style {
+                    family: narrow_run.family.clone(), size: narrow_run.size.into(),
+                    weight: narrow_run.weight, italic: false, spacing: 0.,
+                };
+                let width = ref_text::measure(&narrow_run.text, &spec);
+                assert!(width + f64::from(narrow_run.x) <= narrow.width, "{tool:?}");
+            }
+            assert!(render(&short).is_empty(), "{tool:?}");
+        }
+    }
+
+    #[test]
+    fn tag_label_prefers_its_text_colour_over_automatic_contrast() {
+        let mut item = item(ref_core::tool::Tool::Chip);
+        item.fill = "#112244".into();
+        item.text_color = Some("#e58958".into());
+        for shape in [TagShape::Pill, TagShape::Dot] {
+            item.tag_shape = shape;
+            assert_eq!(tag_ink(&item, style()), "#e58958");
+        }
+    }
+
+    #[test]
+    fn tag_shapes_draw_distinct_geometry_and_keep_their_font_size() {
+        use ref_canvas::protocol::Geometry;
+        let mut item = item(ref_core::tool::Tool::Chip);
+        item.fill = "#112244".into();
+        let mut style = style();
+        style.sheet_fill = 0xffffffff;
+        for shape in [TagShape::Pill, TagShape::Label, TagShape::Flag, TagShape::Dot, TagShape::Outline] {
+            item.tag_shape = shape;
+            for width in [120., 240.] {
+                item.width = width;
+                let mut frame = Frame::new(1, 600., 400., 1., 0, false);
+                content(&mut frame, 0, &item, false, false, style);
+                let decoded = decode(&frame.finish()).unwrap();
+                let draw = decoded.ops.iter().find_map(|op| match op {
+                    Op::Content(id, Content::Graphics(draws)) if *id == body(0) => draws.first(),
+                    _ => None,
+                }).unwrap();
+                match (shape, &draw.geometry) {
+                    (TagShape::Pill, Geometry::RoundRect(_, radius)) => assert_eq!(*radius, item.height as f32 / 2.),
+                    (TagShape::Label, Geometry::RoundRect(_, radius)) => assert!(*radius > 0. && *radius < item.height as f32 / 2.),
+                    (TagShape::Flag, Geometry::Path { paths, .. }) => assert_eq!(paths[0].points[2], [width as f32, item.height as f32 / 2.]),
+                    (TagShape::Dot, Geometry::Ellipse([_, _, w, h])) => assert_eq!(w, h),
+                    (TagShape::Outline, Geometry::RoundRect(_, _)) => assert_eq!((draw.fill, draw.stroke), (0, 0x112244ff)),
+                    _ => panic!("unexpected geometry for {shape:?}: {:?}", draw.geometry),
+                }
+                if shape != TagShape::Outline { assert_eq!((draw.fill, draw.stroke), (0x112244ff, 0)); }
+                let runs = decoded.ops.iter().find_map(|op| match op {
+                    Op::Content(_, Content::Text(runs)) => Some(runs),
+                    _ => None,
+                }).unwrap();
+                assert_eq!(runs[0].size, item.font_size as f32);
+                let ink = if matches!(shape, TagShape::Dot | TagShape::Outline) { 0x000000ff } else { 0xffffffff };
+                assert_eq!(runs[0].color, ink);
+            }
+        }
     }
 
     #[test]

@@ -312,12 +312,18 @@ pub const fn traffic_light_clear_w(platform: crate::Platform) -> f32 {
         crate::Platform::Windows | crate::Platform::Linux => TRAFFIC_LIGHT_CLEAR_W_WIN,
     }
 }
-/// Windows 11 standard caption button width (`46px`, WinUI 3 TitleBar caption controls).
-pub const WIN_CAPTION_BTN_W: f32 = 46.0;
-/// Windows 11 standard caption button height (`32px`, WinUI 3 TitleBar caption controls).
-pub const WIN_CAPTION_BTN_H: f32 = 32.0;
-/// Total width of the three Windows 11 caption buttons (minimise, maximise/restore, close = `138px`).
-pub const WIN_CAPTION_BAR_W: f32 = WIN_CAPTION_BTN_W * 3.0;
+/// Windows caption button hit column width (MiRef's own buttons, not the system's).
+pub const WIN_CAPTION_BTN_W: f32 = 40.0;
+/// Windows caption button height: the whole titlebar row, so the top edge is still a hit.
+pub const WIN_CAPTION_BTN_H: f32 = TITLEBAR_H;
+/// The rounded hover pill inside a caption button.
+pub const WIN_CAPTION_PILL_W: f32 = 32.0;
+/// Height of the caption hover pill (same as the strip's other buttons).
+pub const WIN_CAPTION_PILL_H: f32 = 28.0;
+/// Gap between the last caption button and the window's right edge.
+pub const WIN_CAPTION_EDGE_PAD: f32 = 4.0;
+/// Room the three caption buttons take at the strip's right edge.
+pub const WIN_CAPTION_BAR_W: f32 = WIN_CAPTION_BTN_W * 3.0 + WIN_CAPTION_EDGE_PAD;
 /// Windows 11 caption glyph size (`10px`, crisp 1px stroke).
 pub const WIN_CAPTION_ICON_SIZE: f32 = 10.0;
 /// Per-platform top-right caption-button clearance (`138px` on Windows, `0px` on macOS and Linux).
@@ -553,6 +559,13 @@ pub const TYPE_MONO_MEDIUM: TextStyle =
 /// Keyboard shortcut keycap (`kbd`, `.kbd`, `.kbd-box`: 10.5px, 500, 1.0, 0, mono).
 pub const TYPE_KBD: TextStyle =
     TextStyle { size: 10.5, weight: 500, line_height: 1.0, letter_spacing_em: 0.0, mono: true };
+/// Hotkey text on the right of a menu row (13px, 500, mono; each key uses its own glyph advance).
+pub const TYPE_KBD_MENU: TextStyle =
+    TextStyle { size: TEXT_SM, weight: 500, line_height: 1.0, letter_spacing_em: 0.0, mono: true };
+/// Gap between adjacent menu hotkey cells.
+pub const MENU_KBD_CELL_GAP: f32 = 1.0;
+/// Smallest gap between a menu label and its hotkey text.
+pub const MENU_KBD_GAP: f32 = SPACE_24;
 
 // ============================================================================
 // Icon sizes, spacing, radii & widget geometry from tokens.css / demo CSS
@@ -613,14 +626,10 @@ pub const SPACE_22: f32 = 22.0;
 pub const SPACE_24: f32 = 24.0;
 /// 32px spacing unit (page horizontal padding).
 pub const SPACE_32: f32 = 32.0;
-/// `.video-badge`, `.gif-badge` background rgba(16, 14, 12, 0.84).
+/// `.video-badge` background rgba(16, 14, 12, 0.84).
 pub const MEDIA_BADGE_BG: u32 = 0x100e_0cd6;
 /// `.video-badge` height 24px, padding 0 9px, radius 6px, inset 12px from the item's bottom-left.
 pub const VIDEO_BADGE: [f32; 4] = [24., 9., 6., 12.];
-/// `.gif-badge` height 22px, padding 0 8px, radius 5px, inset 10px from the item's bottom-right.
-pub const GIF_BADGE: [f32; 4] = [22., 8., 5., 10.];
-/// `.gif-badge` mono 10.5px.
-pub const GIF_BADGE_TEXT: f32 = 10.5;
 /// `.miref-overlay-win` border 1px dashed rgba(246, 235, 218, 0.18).
 pub const OVERLAY_FRAME_LINE: u32 = 0xf6eb_da2e;
 /// `.miref-overlay-win` background rgba(23, 21, 19, 0.10).
@@ -690,8 +699,8 @@ pub const KBD_MIN_W: f32 = 22.0;
 pub const BADGE_H: f32 = 20.0;
 /// Compact version tag height (`18px`, `.v-tag`).
 pub const TAG_H: f32 = 18.0;
-/// Toast icon container size (`32px`, `.toast-ico`).
-pub const TOAST_ICO_SIZE: f32 = 32.0;
+/// Toast icon container size (`24px`, `.toast-ico`).
+pub const TOAST_ICO_SIZE: f32 = 24.0;
 /// Toast card width (`376px`, `.toast-stack`).
 pub const TOAST_W: f32 = 376.0;
 /// Colour swatch button size (`24px`, `.pop-swatch`).
@@ -709,7 +718,7 @@ pub const TEXT_ROW_MAX_W: f32 = 140.0;
 /// Stepper value cell minimum width (`34px`).
 pub const STEPPER_VALUE_W: f32 = 34.0;
 /// Fixed slot for the line trigger's width text (`256 pt` fits), so changing the width never resizes the bar.
-pub const STROKE_VALUE_W: f32 = 48.0;
+pub const STROKE_VALUE_W: f32 = 44.0;
 /// Fixed slot for the line trigger's arrow glyph, reserved even while the line has no arrow ends.
 pub const STROKE_ARROW_W: f32 = 14.0;
 /// Width of the floating bar's drag grip.
@@ -723,18 +732,22 @@ pub const SELECT_LIST_MAX_H: f32 = 240.0;
 /// Popover menu width (`196px`).
 pub const POPOVER_MENU_W: f32 = 196.0;
 pub const SELECT_POPOVER_W: f32 = 248.0;
-/// Line popover width: a 72px stroke column plus the name, value and check gutters (`260px`).
-pub const LINE_POPOVER_W: f32 = 260.0;
-/// Length of the stroke preview in each line-popover row (`72px`).
-pub const LINE_PREVIEW_LEN: f32 = 72.0;
-/// Inset keeping thick strokes and arrow wings inside a line-popover row (`8px`).
-pub const LINE_PREVIEW_INSET: f32 = 8.0;
+/// Line popover width: 8px padding, a 56px stroke column, the label and a 16px check column (`220px`).
+pub const LINE_POPOVER_W: f32 = 220.0;
+/// Line popover row height (`28px`), the same on desktop and web.
+pub const LINE_ROW_H: f32 = 28.0;
+/// Length of the stroke preview in each line-popover row (`56px`).
+pub const LINE_PREVIEW_LEN: f32 = 56.0;
+/// Inset of the stroke preview inside its box: none, so the line starts at the row's content edge.
+pub const LINE_PREVIEW_INSET: f32 = 0.0;
 /// Tallest a width-row stroke preview may draw (`12px`); the value still names the real width.
 pub const LINE_PREVIEW_MAX_W: f32 = 12.0;
-/// Length of the live stroke preview inside the toolbar line trigger (`40px`).
-pub const LINE_TRIGGER_LEN: f32 = 40.0;
+/// Length of the live stroke preview inside the toolbar line trigger (`28px`).
+pub const LINE_TRIGGER_LEN: f32 = 28.0;
 /// Default modal dialog width (`460px`).
 pub const DIALOG_W: f32 = 460.0;
+/// Compact one-step confirm alert width (`420px`).
+pub const DIALOG_CONFIRM_W: f32 = 420.0;
 /// Default modal dialog inner content width (`420px`).
 pub const DIALOG_INNER_W: f32 = 420.0;
 /// Default modal dialog maximum height (`620px`).
@@ -769,8 +782,6 @@ pub const CHROME_EDGE_TRIGGER: f32 = 14.0;
 pub const CHROME_EDGE_LEAVE_MS: u64 = 180;
 /// Opacity fade duration for auto-hiding chrome (`150ms`).
 pub const CHROME_EDGE_FADE_MS: u128 = 150;
-/// Height of the bottom edge reveal zone when the media player bar is open (`120px`).
-pub const PLAYER_BAR_ZONE_H: f32 = 120.0;
 /// Version graph row minimum height (`48px`).
 pub const VERSION_ROW_MIN_H: f32 = 48.0;
 /// Version graph rail width (`24px`).
@@ -946,6 +957,7 @@ mod tests {
     #[test]
     fn theme_matches_tokens_css() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/design/final/tokens.css");
+        if !path.exists() { eprintln!("skipped: the private design tokens are not in this checkout"); return; }
         let css = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         let css_vars = parse_root_vars(&css);
@@ -1091,6 +1103,13 @@ mod tests {
             assert_eq!(p.light.focus_ring & 0xff, 0x3d);
         }
     }
+
+    #[test]
+    fn selection_halo_is_a_soft_light_hairline() {
+        assert_eq!(selection_halo(ACCENT), SELECTION_HALO);
+        assert_eq!(SELECTION_HALO >> 8, 0xff_ffff);
+        assert!((SELECTION_HALO & 0xff) < 0xff);
+    }
 }
 
 /// `11-board-working.html .receded` opacity.
@@ -1193,6 +1212,10 @@ pub const COLOR_READOUT_W: f32 = 28.;
 
 /// `25-arrange.html` `.multi-bbox`: 1.5px gold border.
 pub const MULTI_STROKE: f32 = 1.5;
+/// Stroke width for selection outlines and handles (logical px).
+pub const SELECTION_STROKE: f32 = 1.5;
+/// Extra stroke width added to a selection halo behind the accent stroke (1 px on each side).
+pub const SELECTION_HALO_EXTRA: f32 = 2.0;
 /// `25-arrange.html` `.g-handle`: 8px square.
 pub const MULTI_HANDLE: f32 = 8.;
 
@@ -1227,8 +1250,6 @@ pub const LIVE_LABEL_LINE: u32 = 0x0000_0000;
 pub const MEDIA_STATE_W: f32 = 44.0;
 /// `23-media-player.html` `.video-badge`: min width for `"0:08 / 0:18"` up to `"59:59 / 59:59"`.
 pub const MEDIA_TIME_SPAN_W: f32 = 82.0;
-/// `23-media-player.html` `.gif-badge`: min width for `"GIF Frame 14/24"` up to `"GIF Frame 999/999"`.
-pub const GIF_BADGE_MIN_W: f32 = 124.0;
 /// `23-media-player.html` `.media-time`: min width for `"0:08"` up to `"59:59"`.
 pub const PLAYER_TIME_W: f32 = 38.0;
 /// `23-media-player.html` `.media-time`: min width for `"Frame 14/24"` up to `"Frame 999/999"`.
@@ -1609,6 +1630,17 @@ pub fn contrast_ratio(a: u32, b: u32) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// Soft light hairline behind a selection accent stroke: it keeps outlines and handles readable
+/// on fills that match the accent (blue, mid-grey) without the heavy black rim a solid halo gives.
+pub fn selection_halo(_accent: u32) -> u32 {
+    SELECTION_HALO
+}
+
+/// Translucent white (~60 %) for [`selection_halo`].
+pub const SELECTION_HALO: u32 = 0xffff_ff99;
+/// Selection handle fill: white squares with an accent rim, readable on any background.
+pub const SELECTION_HANDLE_FILL: u32 = 0xffff_ffff;
+
 fn with_alpha(rgb_rgba: u32, alpha: u32) -> u32 {
     (rgb_rgba & 0xffff_ff00) | (alpha & 0xff)
 }
@@ -1972,11 +2004,12 @@ fn window_effect(core: &Core, percent: i64) -> Effect {
     }
 }
 
-/// Open the pen colour control for draw mode (`⌘T`): Settings > Drawing & text.
+/// Open the pen colour control for draw mode (`⌘T`): Settings > Canvas.
 ///
 /// The colour row writes `penColor`, which already updates the `draw:pen` tool defaults.
 pub fn open_pen_color(core: &mut Core) -> Vec<Effect> {
-    core.settings.ui_section = Some("drawing".into());
+    core.settings.ui_section = Some("canvas".into());
+    core.settings_sub_page = None;
     core.dialog = Some(crate::ui::Panel::Settings);
     core.popover = None;
     vec![Effect::View]
@@ -2332,13 +2365,14 @@ mod appearance_tests {
     }
 
     #[test]
-    fn pen_color_action_opens_the_drawing_settings() {
+    fn pen_color_action_opens_canvas_settings() {
         let (mut core, _) = core();
         let state = core.ui_state(false, false);
         let effects = core.dispatch(Event::Run(crate::action::Action::PenColor), &state);
         assert!(effects.contains(&Effect::View), "{effects:?}");
         assert_eq!(core.dialog, Some(crate::ui::Panel::Settings));
-        assert_eq!(core.settings.ui_section.as_deref(), Some("drawing"));
+        assert_eq!(core.settings.ui_section.as_deref(), Some("canvas"));
+        assert!(core.panel(crate::ui::Panel::Settings).unwrap().find("setting:penColor").is_some());
         assert_eq!(core.popover, None);
     }
 

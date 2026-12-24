@@ -113,7 +113,7 @@ async function hostTexts(host: Host): Promise<string[]> {
   return ((await host.state()).items as { text: string }[]).map((i) => i.text);
 }
 
-const GUEST_LINE = 'The owner is offline. Your changes are saved online.';
+const GUEST_LINE = 'Owner offline';
 
 // Plan K9 items 1 and 5: an edit link opens the kept board (items and an image drawn, never waiting, edit tools on,
 // the guest line of spec 12), and an edit only the keeper confirms clears "Not synced yet" on screen.
@@ -168,6 +168,35 @@ test('owner stopped: an edit link with k= opens the kept board with the edit too
       await expect(dock(page).first(), 'the edit tools are on').toBeVisible({ timeout: SYNC });
     } finally {
       await kept.host.dispose();
+    }
+  });
+
+test('the owner deletes the board: an open page is told, and an old link says so', { tag: '@webkit' },
+  async ({ relay, keeper, browser, baseURL }) => {
+    test.slow();
+    const host = await Host.start({ relay: relay.url, role: 'edit', keeper: keeper.addr });
+    try {
+      await host.cmd('keep on');
+      const link = (await host.cmd('link view')).url as string;
+      await expect.poll(async () => (await host.cmd('keep-state')).status, { timeout: KEPT }).toBe('kept');
+      const visit = async () => {
+        const page = await (await browser.newContext()).newPage();
+        await withCsp(page);
+        await page.goto(keeperLink(link, baseURL!, keeper.addr));
+        return page;
+      };
+      const open = await visit();
+      await expectPainted(open);
+      await expect(open.getByText(/deleted this board/)).toHaveCount(0);
+      await host.cmd('keep deleted');
+      await expect(open.getByText(/deleted this board/)).toBeVisible({ timeout: SYNC });
+      await expectPainted(open);
+      await host.stop();
+      const late = await visit();
+      await expect(late.getByText('This board was deleted')).toBeVisible({ timeout: SYNC });
+      for (const page of [open, late]) await page.context().close();
+    } finally {
+      await host.dispose();
     }
   });
 

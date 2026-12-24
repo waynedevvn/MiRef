@@ -327,7 +327,7 @@ fn reorder_commits_preview_in_caption_insets_and_below_the_strip() {
     for (at, slot, index) in [
         (Point::new(60., 22.), 0, 0),
         (Point::new(590., 22.), 2, 1),
-        (Point::new(120., 84.), 0, 0),
+        (Point::new(120., crate::shell::tab_strip::STRIP_H + 44.), 0, 0),
     ] {
         let origin = layout(&fixture.tabs, fixture.source);
         assert!(!origin.strip.contains(at));
@@ -360,8 +360,8 @@ fn tear_off_and_dock_preserve_the_live_session() {
     fixture.detach_and_bind();
 
     let target = layout(&fixture.tabs, destination);
-    let near = Point::new(target.tabs[0].rect.center_x() + 20., 52.);
-    let approach = PointerFrame::new(Point::new(1200., 52.), Some((&target, near)), None);
+    let near = Point::new(target.tabs[0].rect.center_x() + 20., crate::shell::tab_strip::STRIP_H + 12.);
+    let approach = PointerFrame::new(Point::new(1200., crate::shell::tab_strip::STRIP_H + 12.), Some((&target, near)), None);
     assert_eq!(
         drag.moved(&approach),
         [DragEffect::Insertion {

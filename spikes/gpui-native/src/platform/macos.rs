@@ -4,6 +4,7 @@ mod drag;
 pub mod tab_pointer;
 pub mod activation;
 mod levels;
+mod native_lights;
 
 pub use drag::DragHookGuard;
 
@@ -35,6 +36,32 @@ use std::time::Duration;
 
 pub type CanvasSurface = Retained<CAMetalLayer>;
 
+fn retain_until_callback<T: 'static, A>(value: T, finish: impl Fn(A) + 'static) -> impl Fn(A) + 'static {
+    let value = std::cell::RefCell::new(Some(value));
+    move |result| {
+        let _retained = value.borrow_mut().take();
+        finish(result);
+    }
+}
+
+/// AppKit's interactive sampler reads other apps without screen-recording permission.
+pub fn pick_screen_color(finish: impl Fn(Option<[u8; 4]>) + 'static) {
+    use objc2_app_kit::{NSColor, NSColorSampler, NSColorSpace};
+    let sampler = NSColorSampler::new();
+    // The callback owns the sampler until it runs, including when the user cancels.
+    let finish = retain_until_callback(sampler.clone(), finish);
+    let handler = RcBlock::new(move |color: *mut NSColor| {
+        let rgba = unsafe { color.as_ref() }
+            .and_then(|color| color.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace()))
+            .map(|color| {
+                let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                [channel(color.redComponent()), channel(color.greenComponent()), channel(color.blueComponent()), 255]
+            });
+        finish(rgba);
+    });
+    unsafe { sampler.showSamplerWithSelectionHandler(&handler); }
+}
+
 pub const UPDATE_FEED: &str = update::FEED_MACOS;
 pub const UPDATE_PLATFORM: &str = update::PLATFORM_MACOS;
 
@@ -58,6 +85,7 @@ const DEFAULT_TITLED_STYLE_MASK: usize = NS_WINDOW_STYLE_MASK_TITLED
 
 unsafe extern "C" {
     fn gpui_macos_set_custom_cursor(cursor: *mut AnyObject);
+    fn gpui_macos_set_render_while_occluded(window: *mut AnyObject, enabled: bool);
     fn gpui_macos_set_custom_cursor_for_window(window: *mut AnyObject, cursor: *mut AnyObject);
     fn gpui_macos_set_style_reconcile_hook(
         hook: Option<extern "C" fn(*mut AnyObject, *mut AnyObject)>,
@@ -292,6 +320,7 @@ pub fn init_process() {
         gpui_macos_set_window_closed_hook(Some(on_gpui_window_closed), std::ptr::null_mut());
         gpui_macos_set_style_reconcile_hook(Some(on_gpui_window_style_reconcile));
     }
+    keep_size_across_displays();
 }
 
 /// Tear down a window's macOS surface registrations as soon as AppKit closes it.
@@ -316,24 +345,16 @@ pub fn render_window_controls(
     hidden: bool,
     explicit_locked: bool,
 ) -> Option<gpui_kit::AnyElement> {
-    if hidden || window.is_fullscreen() || !is_square_window(window) {
+    let show = !hidden && !window.is_fullscreen() && is_square_window(window);
+    native_lights::sync_native_lights(window, show);
+    if !show {
         return None;
     }
-    use gpui_kit::{InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div, px, rgba};
-    let active = window.is_window_active();
-    let dot = |id: &'static str, color: u32, inactive: u32| {
-        let fill = if active { color } else { inactive };
-        div()
-            .id(id)
-            .w(px(12.0))
-            .h(px(12.0))
-            .rounded_full()
-            .bg(rgba(fill))
-            .border_1()
-            .border_color(rgba(0x00000028))
-            .hover(|s| s.opacity(0.85))
-    };
-    let close_btn = dot("mac-square-close", 0xff5f57ff, 0x555555ff).on_mouse_down(
+    use gpui_kit::{InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div, px};
+    // Transparent hit areas: AppKit's own traffic lights sit on top (`native_lights`) and replay
+    // their clicks here.
+    let dot = |id: &'static str| div().id(id).w(px(12.0)).h(px(12.0));
+    let close_btn = dot("mac-square-close").on_mouse_down(
         MouseButton::Left,
         |_e, window, cx| {
             // `windowShouldClose:` re-enters GPUI (`on_window_should_close` borrows the app and the
@@ -359,19 +380,22 @@ pub fn render_window_controls(
             .detach();
         },
     );
-    let min_btn = dot("mac-square-min", 0xfebc2eff, 0x555555ff).on_mouse_down(
+    let min_btn = dot("mac-square-min").on_mouse_down(
         MouseButton::Left,
         |_e, window, _cx| {
             window.minimize_window();
         },
     );
-    let zoom_btn = dot("mac-square-zoom", 0x28c840ff, 0x555555ff).on_mouse_down(
+    let zoom_btn = dot("mac-square-zoom")
+        // AppKit's green button shows the tile menu on hover; square windows have no system buttons.
+        .on_mouse_down(
         MouseButton::Left,
         move |_e, window, cx| {
             // Same as `Action::MaximizeWindow` / title-bar double-click: only an explicit lock
             // blocks maximize; the maximized-only lock is released so a zoomed window restores.
             if !explicit_locked && super::window_locked(window) {
-                set_window_locked(window, false);
+                // The shared lock registry (`super::window_locked`), not only the AppKit one.
+                super::set_window_locked(window, false);
             }
             super::toggle_maximize_window(window, cx);
         },
@@ -436,6 +460,10 @@ thread_local! {
     /// Windows configured to maximize in their own macOS Space (`maximizeOverTaskbar`, `#130`).
     static MAXIMIZE_OWN_SPACE: std::cell::RefCell<std::collections::HashSet<usize>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
+    /// Frame of a square window before it was maximized: AppKit forgets its own "user frame" when
+    /// `zoom:` runs under a temporary Titled mask, so the second zoom would not restore it.
+    static PRE_ZOOM_FRAME: std::cell::RefCell<HashMap<usize, NSRect>> =
+        std::cell::RefCell::new(HashMap::new());
     /// Original non-fullscreen base `styleMask` (without `Resizable`) saved before switching to
     /// borderless square mode so toggling back to rounded restores the exact AppKit mask.
     static SAVED_STYLE_MASK: std::cell::RefCell<HashMap<usize, usize>> =
@@ -545,6 +573,14 @@ pub(crate) fn primary_screen_height() -> Option<f64> {
     }
 }
 
+/// The system's id of the display the window is on.
+pub(crate) fn window_display(window: &Window) -> Option<u32> {
+    let ns_window = ns_window_from_window(window)?;
+    // SAFETY: a live window, asked on the main thread.
+    let screen: Option<Retained<AnyObject>> = unsafe { msg_send![&*ns_window, screen] };
+    screen_display_number(&*screen?)
+}
+
 pub(crate) fn screen_display_number(screen: &AnyObject) -> Option<u32> {
     unsafe {
         let desc: Option<Retained<AnyObject>> = msg_send![screen, deviceDescription];
@@ -629,8 +665,7 @@ pub fn query_window_bounds(window: &Window) -> Option<RestoredWindowBounds> {
     let key = Retained::as_ptr(&ns_window) as usize;
     let style_mask: usize = unsafe { msg_send![&*ns_window, styleMask] };
     let is_fullscreen = (style_mask & NS_WINDOW_STYLE_MASK_FULL_SCREEN) != 0;
-    let is_zoomed: Bool = unsafe { msg_send![&*ns_window, isZoomed] };
-    let maximized = is_zoomed.as_bool() || window.is_maximized();
+    let maximized = window_is_maximized(window);
 
     if is_fullscreen {
         if let Some(cached) = cached_restored_bounds(key, &ns_window) {
@@ -922,10 +957,9 @@ pub fn window_minimized(window: &Window) -> bool {
 
 /// Whether the window is zoomed (maximized) on macOS.
 pub fn window_is_maximized(window: &Window) -> bool {
-    ns_window_from_window(window).is_some_and(|ns_window| {
-        let is_zoomed: Bool = unsafe { msg_send![&*ns_window, isZoomed] };
-        is_zoomed.as_bool() || zoom_fills_work_area(&ns_window)
-    }) || window.is_maximized()
+    // Never `isZoomed` alone: AppKit answers YES for every non-resizable window, so a window locked
+    // while maximized stayed "maximized" and locked for good after it was made small again.
+    ns_window_from_window(window).is_some_and(|w| zoom_fills_work_area(&w)) || window.is_maximized()
 }
 
 /// macOS/Linux minimize through the platform window (`SW_MINIMIZE` style repair is Windows-only).
@@ -1209,6 +1243,23 @@ pub fn set_maximize_over_taskbar(window: &Window, own_space: bool) {
     }
 }
 
+/// Keep a window's size when it is dragged to another display.
+///
+/// AppKit remembers one frame per display and puts the remembered size back when a window arrives
+/// there, unless the user resized the window since. It only learns of a resize from its own edge
+/// tracking; square windows are resized with `setFrame:` (`handle_edge_resize_event`), so they got
+/// an old size back on every drop. Process-only default; call before the first window opens.
+fn keep_size_across_displays() {
+    let key = NSString::from_str("NSScreenLayoutAdjustOnWindowMove");
+    // SAFETY: main thread at startup; plain Foundation calls with live objects.
+    unsafe {
+        let off: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: Bool::NO];
+        let dict: *mut AnyObject = msg_send![class!(NSDictionary), dictionaryWithObject: off, forKey: &*key];
+        let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
+        let _: () = msg_send![defaults, registerDefaults: dict];
+    }
+}
+
 /// Store the logical resize border width (`#133`) for borderless square edge dragging.
 pub fn set_resize_border_width(window: &Window, width_px: u32) {
     let Some(key) = ns_window_key(window) else { return };
@@ -1234,9 +1285,14 @@ struct EdgeResizeManager {
     cursor_window_key: Option<usize>,
 }
 
+/// Height of the top resize band, and how far a corner reaches along its two edges (points).
+const TOP_RESIZE_BAND: i32 = 8;
+const CORNER_RESIZE_REACH: i32 = 24;
+
 /// Hit-test a local top-left logical point inside a square borderless window of `size = [w, h]`.
-/// Caps the top edge band at 6 pt so the hover-revealed tab strip (`TAB_TOP = 6`) and traffic
-/// lights (`LIGHTS_Y = 13.5`) remain directly clickable.
+/// Caps the top edge band at `TOP_RESIZE_BAND` so the tab strip and traffic lights (`LIGHTS_Y = 13.5`)
+/// remain directly clickable. A corner reaches `CORNER_RESIZE_REACH` along both of its edges, inside
+/// their bands, so a diagonal resize does not need a pixel-exact aim.
 pub(crate) fn hit_test_square_resize_edge(
     size: [i32; 2],
     pt: [i32; 2],
@@ -1248,13 +1304,22 @@ pub(crate) fn hit_test_square_resize_edge(
         return None;
     }
     let b = border_px.min(w / 2).min(h / 2).max(1);
-    let top_b = b.min(6);
+    let top_b = b.min(TOP_RESIZE_BAND);
     // Keep the hover-revealed traffic lights (left edge `LIGHTS_X`) clickable at any border width.
     let side_b = b.min(crate::shell::tab_strip::LIGHTS_X as i32);
     let on_left = x < side_b;
     let on_right = x >= w - b;
     let on_top = y < top_b;
     let on_bottom = y >= h - b;
+    let reach = CORNER_RESIZE_REACH.max(b).min(w / 2).min(h / 2);
+    let (near_left, near_right) = (x < reach, x >= w - reach);
+    let (near_top, near_bottom) = (y < reach, y >= h - reach);
+    let (on_left, on_right, on_top, on_bottom) = (
+        on_left || (near_left && (on_top || on_bottom)),
+        on_right || (near_right && (on_top || on_bottom)),
+        on_top || (near_top && (on_left || on_right)),
+        on_bottom || (near_bottom && (on_left || on_right)),
+    );
     match (on_left, on_right, on_top, on_bottom) {
         (true, _, true, _) => Some(super::ResizeEdge::TopLeft),
         (_, true, true, _) => Some(super::ResizeEdge::TopRight),
@@ -1546,6 +1611,27 @@ pub fn set_window_locked(window: &Window, locked: bool) {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum SquareZoom {
+    Zoom,
+    Restore(NSRect),
+}
+
+/// Next step of the green-dot zoom toggle for a square window: restore the saved frame when the
+/// window fills its screen's visible frame, otherwise zoom (and remember the frame).
+pub(crate) fn square_zoom_step(frame: NSRect, visible: Option<NSRect>, saved: Option<NSRect>) -> SquareZoom {
+    let fills = visible.is_some_and(|v| {
+        (frame.origin.x - v.origin.x).abs() <= 2.0
+            && (frame.origin.y - v.origin.y).abs() <= 2.0
+            && (frame.size.width - v.size.width).abs() <= 2.0
+            && (frame.size.height - v.size.height).abs() <= 2.0
+    });
+    match saved {
+        Some(prev) if fills => SquareZoom::Restore(prev),
+        _ => SquareZoom::Zoom,
+    }
+}
+
 /// Toggle macOS window maximize (`zoom:` in current Space, or native fullscreen Space when
 /// `maximizeOverTaskbar` / own Space is enabled, `#130`), temporarily re-enabling resizable style if locked.
 pub fn toggle_maximize_window(window: &Window, cx: &mut gpui_kit::App) {
@@ -1562,6 +1648,21 @@ pub fn toggle_maximize_window(window: &Window, cx: &mut gpui_kit::App) {
     if own_space {
         window.toggle_fullscreen();
         return;
+    }
+    if SQUARE_WINDOWS.with(|set| set.borrow().contains(&key)) {
+        let frame = ns_window.frame();
+        let visible = ns_window.screen().map(|s| s.visibleFrame());
+        let saved = PRE_ZOOM_FRAME.with(|m| m.borrow().get(&key).copied());
+        match square_zoom_step(frame, visible, saved) {
+            SquareZoom::Restore(prev) => {
+                PRE_ZOOM_FRAME.with(|m| m.borrow_mut().remove(&key));
+                ns_window.setFrame_display_animate(prev, true, true);
+                return;
+            }
+            SquareZoom::Zoom => {
+                PRE_ZOOM_FRAME.with(|m| m.borrow_mut().insert(key, frame));
+            }
+        }
     }
     let locked = LOCKED_WINDOWS.with(|set| set.borrow().contains(&key));
     if !locked {
@@ -1615,6 +1716,11 @@ pub fn window_work_area(window: &Window, cx: &gpui_kit::App) -> Option<[f32; 4]>
         .into_iter()
         .next()
         .map(|a| [a.visible.x, a.visible.y, a.visible.width, a.visible.height])
+}
+
+/// Whether any mouse button is down right now (a window drag or resize may be in progress).
+pub(crate) fn mouse_button_held() -> bool {
+    NSEvent::pressedMouseButtons() != 0
 }
 
 /// Move and resize `window` to global top-left logical rectangle `[x, y, w, h]`.
@@ -1943,6 +2049,8 @@ fn sync_macos_click_through() {
 
 fn update_click_through_monitoring(ns_window: &Retained<NSWindow>, content: &NSView, active: bool) {
     let key = Retained::as_ptr(ns_window) as usize;
+    // The AppKit window stays ordered in and can keep presenting when a click raises another app.
+    unsafe { gpui_macos_set_render_while_occluded(key as *mut AnyObject, active) };
     let win_weak = Weak::from_retained(ns_window);
     // SAFETY: `content` is a live NSView on the main thread.
     let view_weak = unsafe { Retained::retain(content as *const NSView as *mut NSView) }
@@ -2707,9 +2815,12 @@ pub fn hide_for_overlay(window: &Window) -> bool {
     hide_for_capture(window)
 }
 
-/// Restore the host window when per-image overlay exits (`#101`).
-pub fn restore_from_overlay(window: &Window, was_hidden: bool) {
-    restore_after_capture(window, was_hidden);
+pub fn restore_from_overlay(window: &Window, activate: bool) {
+    if activate {
+        restore_after_capture(window, true);
+    } else if let Some(ns_window) = ns_window_from_window(window) {
+        ns_window.orderFront(None);
+    }
 }
 
 /// Hide the host window before interactive capture unless it is in native fullscreen.
@@ -3217,6 +3328,37 @@ pub fn warm_activation_wake() -> async_channel::Receiver<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn screen_color_sampler_is_retained_through_completion() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct Resource(Rc<Cell<bool>>);
+        impl Drop for Resource {
+            fn drop(&mut self) { self.0.set(true); }
+        }
+        let dropped = Rc::new(Cell::new(false));
+        let during_callback = dropped.clone();
+        let handler = block2::RcBlock::new(super::retain_until_callback(Resource(dropped.clone()), move |_: i32| {
+            assert!(!during_callback.get());
+        }));
+        assert!(!dropped.get());
+        handler.call((0,));
+        assert!(dropped.get());
+    }
+
+    #[test]
+    fn square_zoom_restores_the_saved_frame_only_when_filling_the_screen() {
+        use super::{SquareZoom, square_zoom_step};
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+        let r = |x: f64, y: f64, w: f64, h: f64| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        let visible = Some(r(0.0, 0.0, 2304.0, 1266.0));
+        let small = r(432.0, 183.0, 1440.0, 900.0);
+        assert_eq!(square_zoom_step(small, visible, None), SquareZoom::Zoom);
+        assert_eq!(square_zoom_step(r(0.0, 1.0, 2304.0, 1265.0), visible, Some(small)), SquareZoom::Restore(small));
+        // Moved/resized by hand after zooming: zoom again instead of jumping back.
+        assert_eq!(square_zoom_step(r(10.0, 10.0, 900.0, 700.0), visible, Some(small)), SquareZoom::Zoom);
+    }
     #[test]
     fn traffic_lights_land_at_the_strip_spot() {
         let (oy, h, xs) = super::traffic_light_layout(900., 14., 16., 6., 13., 13.5);
@@ -3727,12 +3869,20 @@ mod tests {
         use super::super::ResizeEdge as E;
         assert_eq!(hit_test_square_resize_edge([800, 600], [3, 300], 10), Some(E::Left));
         assert_eq!(hit_test_square_resize_edge([800, 600], [795, 595], 10), Some(E::BottomRight));
-        // Top edge caps at 6 pt so tab strip / traffic lights remain clickable.
+        // Top edge caps at 8 pt so tab strip / traffic lights remain clickable.
         assert_eq!(hit_test_square_resize_edge([800, 600], [200, 4], 10), Some(E::Top));
         assert_eq!(hit_test_square_resize_edge([800, 600], [200, 8], 10), None);
         // A wide border never covers the Close dot (starts at x = LIGHTS_X = 13, y 13.5..25.5).
         assert_eq!(hit_test_square_resize_edge([800, 600], [14, 20], 24), None);
         assert_eq!(hit_test_square_resize_edge([800, 600], [12, 300], 24), Some(E::Left));
+        // Corners reach 24 pt along both edges, but only inside the edge bands.
+        assert_eq!(hit_test_square_resize_edge([800, 600], [20, 3], 10), Some(E::TopLeft));
+        assert_eq!(hit_test_square_resize_edge([800, 600], [3, 20], 10), Some(E::TopLeft));
+        assert_eq!(hit_test_square_resize_edge([800, 600], [780, 3], 10), Some(E::TopRight));
+        assert_eq!(hit_test_square_resize_edge([800, 600], [797, 580], 10), Some(E::BottomRight));
+        assert_eq!(hit_test_square_resize_edge([800, 600], [20, 595], 10), Some(E::BottomLeft));
+        assert_eq!(hit_test_square_resize_edge([800, 600], [780, 580], 10), None);
+        assert_eq!(hit_test_square_resize_edge([800, 600], [30, 595], 10), Some(E::Bottom));
 
         let start = [100.0, 200.0, 800.0, 600.0];
         let min = [720.0, 480.0];
@@ -3742,6 +3892,27 @@ mod tests {
         assert_eq!(resize_appkit_frame_for_edge(start, E::Bottom, 0.0, -50.0, min), [100.0, 150.0, 800.0, 650.0]);
         // Dragging TopRight corner outward (+30, +40) grows width and height while anchoring (100, 200).
         assert_eq!(resize_appkit_frame_for_edge(start, E::TopRight, 30.0, 40.0, min), [100.0, 200.0, 830.0, 640.0]);
+    }
+
+    #[test]
+    fn only_a_screen_filling_window_counts_as_maximized() {
+        let work = [0.0, 0.0, 1728.0, 1084.0];
+        assert!(super::frame_fills(work, work));
+        // "Fill" with tiled-window margins, and the window after it was made small again: neither
+        // may be locked by `lockWindowMaximized`.
+        assert!(!super::frame_fills([6.0, 2.0, 1715.0, 1075.0], work));
+        assert!(!super::frame_fills([206.0, 77.0, 1264.0, 776.0], work));
+    }
+
+    #[test]
+    fn appkit_does_not_put_back_a_remembered_size_on_another_display() {
+        super::keep_size_across_displays();
+        let key = NSString::from_str("NSScreenLayoutAdjustOnWindowMove");
+        let (value, on): (*mut AnyObject, Bool) = unsafe {
+            let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
+            (msg_send![defaults, objectForKey: &*key], msg_send![defaults, boolForKey: &*key])
+        };
+        assert!(!value.is_null() && !on.as_bool());
     }
 
     #[test]

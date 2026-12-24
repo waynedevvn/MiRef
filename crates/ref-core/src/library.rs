@@ -188,7 +188,7 @@ pub fn accepts_file(core: &Core, name: &str, size: u64) -> std::result::Result<(
         return Ok(());
     }
     if !core.caps.import || !core.caps.edit || crate::sync::read_only(core) {
-        return Err(tr("You have view access to this board.").into_owned());
+        return Err(tr("View only").into_owned());
     }
     validate_media_size_for(core, size)?;
     if !ext.is_empty() {
@@ -344,6 +344,13 @@ pub struct State {
     next_id: u64,
     /// Cached Home library index (summaries + corrupt boards); invalidated on library mutations.
     cache: std::cell::RefCell<Option<LibraryIndex>>,
+    /// The list of deleted boards, with the catalog generation it was read at.
+    pub(crate) trash: std::cell::RefCell<Option<(u64, std::rc::Rc<Vec<crate::trash::Entry>>)>>,
+    pub(crate) trash_swept: u64,
+    /// Home shows the trash instead of the boards.
+    pub(crate) show_trash: bool,
+    /// The board whose name is being edited on its card.
+    pub(crate) renaming: Option<String>,
 }
 
 /// Result of removing unreferenced local blobs from a board folder.
@@ -433,7 +440,7 @@ fn preview_tiles(items: &[Node], assets: &BTreeMap<String, Asset>) -> Vec<Previe
     let mut shown: Vec<(&Node, Option<String>, Option<String>)> = items.iter().filter(|n| inside(n) && n.width > 0. && n.height > 0.)
         .filter_map(|n| {
             let blob = match n.kind {
-                Kind::Image | Kind::Gif => n.asset.clone(),
+                Kind::Image | Kind::Gif => crate::linked_images::display::thumbnail_hash(n).map(str::to_owned),
                 Kind::Video => n.asset.as_deref().and_then(|id| assets.get(id)).and_then(|a| a.poster.clone()),
                 _ => None,
             }.filter(|h| valid_hash(h));
@@ -488,7 +495,7 @@ pub struct ImportSource {
 }
 
 /// Library row using Studio's JSON field names.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Summary {
     /// Folder and document identifier.
@@ -643,7 +650,7 @@ fn safe_filename(name: &str) -> bool {
     !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != ".."
 }
 
-fn valid_hash(hash: &str) -> bool {
+pub(crate) fn valid_hash(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -663,7 +670,7 @@ fn preview_from_items(items: &[Node], assets: &BTreeMap<String, Asset>) -> Board
     let mut ranked: Vec<(f64, String)> = Vec::new();
     for node in items {
         let hash = match node.kind {
-            Kind::Image | Kind::Gif => node.asset.as_deref(),
+            Kind::Image | Kind::Gif => crate::linked_images::display::thumbnail_hash(node),
             Kind::Video => node
                 .asset
                 .as_deref()
@@ -835,16 +842,19 @@ fn index(core: &Core) -> LibraryIndex {
 
 /// List readable editor snapshots sorted by last update, then title (cached until invalidated).
 pub fn list(core: &Core) -> Vec<Summary> {
+    cut!();
     index(core).boards
 }
 
 /// List unreadable or damaged board folders on disk so Home can surface them instead of hiding them.
 pub fn corrupt_boards(core: &Core) -> Vec<CorruptBoard> {
+    cut!();
     index(core).corrupt
 }
 
 /// Compute thumbnail preview data (first image blob hashes and palette fills) for one board.
 pub fn thumbnail(core: &Core, board_id: &str) -> Option<BoardPreview> {
+    cut!();
     if !valid_id(board_id) {
         return None;
     }
@@ -863,11 +873,12 @@ pub fn board_blob(core: &Core, board_id: &str, hash: &str) -> Option<Vec<u8>> {
     if !valid_id(board_id) {
         return None;
     }
-    blob_for(core, Some(board_id), hash)
+    blob_for(core, Some(board_id), hash).or_else(|| crate::trash::blob(core, board_id, hash))
 }
 
 /// Read recents with pinned boards first, preserving Studio's seconds-based timestamps.
 pub fn recents(core: &Core) -> Vec<Recent> {
+    cut!();
     let mut recent: Vec<Recent> = serde_json::from_value(json(core, "studio-sync.json")["recent"].clone())
         .unwrap_or_default();
     recent.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.opened.cmp(&a.opened)));
@@ -896,6 +907,7 @@ fn note_recent(core: &Core, id: &str, title: &str) -> Result<()> {
 
 /// Toggle a recent board's pin, retaining unrelated sync settings.
 pub fn toggle_pin(core: &mut Core, id: &str) -> Vec<Effect> {
+    cut!();
     let result = (|| -> Result<()> {
         if !recents(core).iter().any(|r| r.id == id)
             && let Some(board) = list(core).iter().find(|b| b.id == id)
@@ -909,6 +921,7 @@ pub fn toggle_pin(core: &mut Core, id: &str) -> Vec<Effect> {
 
 /// Clear unpinned recents, preserving pinned boards.
 pub fn clear_recent(core: &mut Core) -> Vec<Effect> {
+    cut!();
     view_or_errors(write_recents(core, &recents(core).into_iter().filter(|r| r.pinned).collect::<Vec<_>>()))
 }
 
@@ -918,6 +931,7 @@ pub fn clear_recent(core: &mut Core) -> Vec<Effect> {
 /// open is routed through [`Core::open_or_intent`] so a tabbed desktop host picks the tab, exactly like a
 /// click in the board library.
 pub fn open_most_recent(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let current = core.board_id.clone();
     let existing: std::collections::BTreeSet<String> = list(core).into_iter().map(|board| board.id).collect();
     let next = recents(core)
@@ -934,6 +948,7 @@ pub fn open_most_recent(core: &mut Core) -> Vec<Effect> {
 /// Desktop only: the shell resolves `<library>/boards/<id>` for [`Effect::RevealBoard`], and the web shell
 /// never receives this action (`Capabilities::allows` gates it on `import && library`).
 pub fn open_scene_location(core: &Core) -> Vec<Effect> {
+    cut!();
     match core.board_id.clone().filter(|_| core.caps.folder_picker) {
         Some(id) => vec![Effect::RevealBoard(id)],
         None => vec![Effect::Notice(tr("Open a board first to show its location.").into_owned()), Effect::View],
@@ -969,6 +984,9 @@ fn persist(core: &Core, id: &str, title: &str, snapshot: &[u8]) -> Result<()> {
         meta["textFill"] = serde_json::json!(fill);
     }
     core.store.write(&format!("boards/{id}/doc.loro"), snapshot)?;
+    if let Ok(snap_v) = crate::doc::end_version(snapshot) {
+        clear_pending_edits_if_covered(core, id, &snap_v);
+    }
     crate::keep::doc_saved(core, id, snapshot);
     crate::sync::doc_saved(core, id);
     write_json(core, &path, &meta)?;
@@ -980,13 +998,13 @@ fn persist(core: &Core, id: &str, title: &str, snapshot: &[u8]) -> Result<()> {
 pub(crate) fn persist_snapshot(core: &Core, id: &str, title: &str, snapshot: &[u8]) -> Result<()> {
     ensure!(valid_id(id), "Invalid board id");
     let _lock = if core.board_id.as_deref() == Some(id) && core.library.local_lock.is_some() {
-        ensure!(has_local_claim(core, id), "{}", tr("You have view access to this board."));
+        ensure!(has_local_claim(core, id), "{}", tr("View only"));
         ensure!(!locks_supported(core) || read_lock(core, id).is_some_and(|lock| owns_lock(core, &lock)),
-            "{}", tr("You have view access to this board."));
+            "{}", tr("View only"));
         None
     } else {
         try_claim_board(core, id, core.device.now_ms(), false)
-            .map_err(|_| anyhow::anyhow!("{}", tr("You have view access to this board.")))?
+            .map_err(|_| anyhow::anyhow!("{}", tr("View only")))?
     };
     persist(core, id, title, snapshot)
 }
@@ -1424,10 +1442,17 @@ fn existing_board_mutation_lock(core: &mut Core, board_id: &str) -> Result<Optio
     board_claim(core, board_id)
 }
 
+pub(crate) fn with_existing_board_claim<T>(
+    core: &mut Core, board: &str, action: impl FnOnce(&mut Core) -> Result<T>,
+) -> Result<T> {
+    let _claim = existing_board_mutation_lock(core, board)?;
+    action(core)
+}
+
 fn board_claim(core: &mut Core, board_id: &str) -> Result<Option<LocalBoardLock>> {
     if core.board_id.as_deref() == Some(board_id) {
         if core.library.locked_by.is_some() {
-            anyhow::bail!("{}", tr("You have view access to this board."));
+            anyhow::bail!("{}", tr("View only"));
         }
         if core.library.folder_busy {
             anyhow::bail!("{}", tr("Could not save board. Try again."));
@@ -1436,7 +1461,7 @@ fn board_claim(core: &mut Core, board_id: &str) -> Result<Option<LocalBoardLock>
             WriteClaim::Owned => {}
             WriteClaim::Foreign(owner) => {
                 make_read_only(core, board_id, owner);
-                anyhow::bail!("{}", tr("You have view access to this board."));
+                anyhow::bail!("{}", tr("View only"));
             }
             WriteClaim::Unverified => {
                 anyhow::bail!("{}", tr("Could not save board. Try again."));
@@ -1452,7 +1477,7 @@ fn board_claim(core: &mut Core, board_id: &str) -> Result<Option<LocalBoardLock>
         return Err(anyhow::anyhow!("{}", tr("Close this board in its other tab first")));
     }
     try_claim_board(core, board_id, core.device.now_ms(), false)
-        .map_err(|_| anyhow::anyhow!("{}", tr("You have view access to this board.")))
+        .map_err(|_| anyhow::anyhow!("{}", tr("View only")))
 }
 
 /// Machine name to show for a board another writer holds (falls back to this machine).
@@ -1509,6 +1534,7 @@ pub fn session_id(core: &Core) -> u64 {
 /// A board owned by another live tab of this process is never taken over: two writers would keep
 /// separate undo histories over one document, so the workspace focuses that tab instead.
 pub fn open_anyway(core: &mut Core) -> Vec<Effect> {
+    cut!();
     if core.library.locked_by.is_none() {
         return Vec::new();
     }
@@ -1643,6 +1669,77 @@ pub(crate) fn save_comments(core: &mut Core) -> Result<()> {
     Ok(())
 }
 
+const PENDING_EDITS_FILE: &str = "pending.loro";
+
+pub(crate) fn pending_edits_path(id: &str) -> String {
+    format!("boards/{id}/{PENDING_EDITS_FILE}")
+}
+
+/// Record local edits since the last confirmed `doc.loro` snapshot in `boards/<id>/pending.loro`.
+/// Skips read-only/locked boards, empty deltas, or boards without a saved snapshot base.
+pub(crate) fn record_pending_edits(core: &Core, id: &str) {
+    if !valid_id(id)
+        || core.board_id.as_deref() != Some(id)
+        || core.library.locked_by.is_some()
+        || core.library.folder_busy
+        || core.library.saved.is_empty()
+    {
+        return;
+    }
+    let Some(board) = core.board.as_ref() else { return };
+    let Ok(base) = crate::doc::end_version(&core.library.saved) else { return };
+    let version = board.version();
+    if crate::sync::same_version(&base, &version) {
+        return;
+    }
+    let Ok(bytes) = board.updates_since(&base) else { return };
+    if bytes.is_empty() {
+        return;
+    }
+    let path = pending_edits_path(id);
+    if core.store.read(&path).as_deref() == Some(bytes.as_slice()) {
+        return;
+    }
+    let _ = core.store.write(&path, &bytes);
+}
+
+/// Remove `boards/<id>/pending.loro` only when `covered_version` holds every operation inside it
+/// (or when the file is unreadable/corrupt).
+pub(crate) fn clear_pending_edits_if_covered(core: &Core, id: &str, covered_version: &[u8]) {
+    if !valid_id(id) {
+        return;
+    }
+    let path = pending_edits_path(id);
+    if !core.store.exists(&path) {
+        return;
+    }
+    let covered = match core.store.read(&path) {
+        Some(bytes) => match crate::doc::end_version(&bytes) {
+            Ok(end) => crate::keep::includes(covered_version, &end),
+            Err(_) => true,
+        },
+        None => false,
+    };
+    if covered {
+        let _ = core.store.remove(&path);
+    }
+}
+
+/// Replay any saved `boards/<id>/pending.loro` updates onto `board`. Returns `true` if new ops
+/// were imported. Never removes the pending file; it is cleared only after a confirmed save or ack.
+pub(crate) fn replay_pending_edits(core: &Core, id: &str, board: &mut Board) -> bool {
+    if !valid_id(id) {
+        return false;
+    }
+    let path = pending_edits_path(id);
+    let Some(bytes) = core.store.read(&path) else { return false };
+    let before = board.version();
+    if board.import_batch(&[bytes]).is_err() {
+        return false;
+    }
+    !crate::sync::same_version(&before, &board.version())
+}
+
 /// Save a board, then update version history. History failures never undo the board save.
 pub fn save(core: &mut Core) -> Vec<Effect> {
     let was_writable = core.library.locked_by.is_none();
@@ -1651,6 +1748,9 @@ pub fn save(core: &mut Core) -> Vec<Effect> {
         Ok(()) if core.library.locked_by.is_some() || core.library.folder_busy => Vec::new(),
         Ok(()) => versions::note_saved(core),
         Err(error) => {
+            if let Some(id) = core.board_id.clone() {
+                record_pending_edits(core, &id);
+            }
             core.library.save_failed = true;
             vec![Effect::Error(error.to_string()), Effect::View]
         }
@@ -1659,6 +1759,7 @@ pub fn save(core: &mut Core) -> Vec<Effect> {
 
 /// Save on a tick after the one-second delay, also detecting commands that bypass the dirty flag.
 pub fn tick(core: &mut Core) -> Vec<Effect> {
+    cut!();
     if core.board.is_none() || core.library.locked_by.is_some() || core.library.folder_busy {
         return Vec::new();
     }
@@ -1687,6 +1788,7 @@ pub fn tick(core: &mut Core) -> Vec<Effect> {
 
 /// Load a library snapshot and emit the ordinary Open effects plus BoardChanged.
 pub fn open(core: &mut Core, id: &str) -> Vec<Effect> {
+    cut!();
     open_with_lock(core, id, false)
 }
 
@@ -1704,11 +1806,12 @@ fn open_with_lock(core: &mut Core, id: &str, force: bool) -> Vec<Effect> {
         let keep_writer = prev_id.as_deref() == Some(id) && core.library.lock_refreshed_at.is_some();
         let claim = if keep_writer { Ok(None) } else { try_claim_board(core, id, now, force) };
         if force && claim.is_err() {
-            return Ok(vec![Effect::Error(tr("You have view access to this board.").into_owned()), Effect::View]);
+            return Ok(vec![Effect::Error(tr("View only").into_owned()), Effect::View]);
         }
         // Read after the claim so a local writer cannot save between this read and our claim.
         let bytes = core.store.read(&path).context("Board not found on device")?;
-        let board = Board::from_snapshot(&bytes, core.seed)?;
+        let mut board = Board::from_snapshot(&bytes, core.seed)?;
+        let replayed = replay_pending_edits(core, id, &mut board);
         if let Some(prev) = prev_id.as_deref().filter(|prev| *prev != id) {
             release_writer(core, prev);
         }
@@ -1719,7 +1822,7 @@ fn open_with_lock(core: &mut Core, id: &str, force: bool) -> Vec<Effect> {
         core.board_text_fill = load_board_text_fill(core, id);
         core.library.saved = bytes.clone();
         core.library.observed = bytes;
-        core.library.dirty = false;
+        core.library.dirty = replayed;
         core.library.save_failed = false;
         core.library.changed_at = None;
         core.library.saved_at = now;
@@ -1736,6 +1839,7 @@ fn open_with_lock(core: &mut Core, id: &str, force: bool) -> Vec<Effect> {
         core.popover = None;
         effects.push(Effect::BoardChanged);
         effects.extend(versions::opened(core));
+        effects.extend(crate::linked_images::on_board_opened(core));
         if core.library.locked_by.is_none()
             && let Err(error) = note_recent(core, id, core.board.as_ref().unwrap().title())
         {
@@ -1842,6 +1946,7 @@ fn create_items(core: &mut Core, title: &str, items: Vec<Node>) -> Result<String
 
 /// Create a deterministic board for a shell screen fixture.
 pub fn create_fixture(core: &mut Core, title: &str, items: Vec<Node>) -> Vec<Effect> {
+    cut!();
     match create_items(core, title, items) {
         Ok(id) => open(core, &id),
         Err(error) => vec![Effect::Error(error.to_string())],
@@ -1866,13 +1971,14 @@ pub fn create(core: &mut Core, title: &str, template: &str) -> Vec<Effect> {
 
 /// Rename a library board, saving document and metadata together through the port.
 pub fn rename(core: &mut Core, id: &str, title: &str) -> Vec<Effect> {
+    cut!();
     let result = (|| -> Result<()> {
         ensure!(valid_id(id), "Invalid board id");
         let _lock = existing_board_mutation_lock(core, id)?;
         let title = title.trim();
         ensure!(!title.is_empty(), "{}", tr("Give this board a name."));
         if core.board_id.as_deref() == Some(id) {
-            ensure!(!crate::sync::read_only(core), "{}", tr("You have view access to this board."));
+            ensure!(!crate::sync::read_only(core), "{}", tr("View only"));
             core.board.as_mut().context(tr("No board is open."))?.commit(Command::Rename { title: title.into() })?;
             core.library.dirty = true;
             save_result(core)?;
@@ -1900,112 +2006,176 @@ pub fn rename(core: &mut Core, id: &str, title: &str) -> Vec<Effect> {
 
 /// Duplicate a library board (document, assets, and blobs) into a new board on this device.
 pub fn duplicate_board(core: &mut Core, id: &str) -> Vec<Effect> {
-    let result = (|| -> Result<String> {
-        ensure!(valid_id(id), "Invalid board id");
-        if core.board_id.as_deref() == Some(id) && (core.library.dirty || core.comments_dirty) {
-            save_result(core)?;
-            if core.comments_dirty {
-                save_comments(core)?;
-            }
-        }
-        let bytes = core.store.read(&format!("boards/{id}/doc.loro")).context(tr("Board not found on device"))?;
-        let view = Editor::from_snapshot(&bytes)?.view()?;
-        let new_id = fresh_id(core);
-        let untitled = tr("Untitled board");
-        let base_title = if view.title.trim().is_empty() { untitled.as_ref() } else { view.title.trim() };
-        let new_title = trf("{title} copy", &[("title", base_title)]);
-        let mut editor = Editor::new(&new_id, &new_title)?;
-        if !view.items.is_empty() {
-            editor.execute(Command::Put { items: view.items.clone() })?;
-        }
-        if !view.groups.is_empty() {
-            editor.execute(Command::PutGroups { groups: view.groups.clone() })?;
-        }
-        if !view.comment.is_empty() {
-            editor.execute(Command::Comment { comment: view.comment.clone() })?;
-        }
-        let src_comments = if core.board_id.as_deref() == Some(id) {
-            if core.comments_load_failed {
-                anyhow::bail!("Comments snapshot could not be loaded");
-            }
-            core.comments
-                .as_ref()
-                .map(|c| c.snapshot().and_then(|b| CommentsDoc::from_snapshot(&b, Some(id), None)))
-                .transpose()?
-        } else {
-            let path = format!("boards/{id}/comments.loro");
-            if core.store.exists(&path) {
-                let b = core.store.read(&path).context("Could not read comments snapshot")?;
-                Some(CommentsDoc::from_snapshot(&b, Some(id), None)?)
-            } else {
-                None
-            }
-        };
-        let cloned_comments = if let Some(src_c) = src_comments {
-            op_sign::with_device_signing(&mut core.device, 0, || {
-                src_c.clone_for_board(&new_id, Some(&view), None)
-            })?
-        } else {
-            let empty = CommentsDoc::new_with_device(id, &mut core.device, 0)?;
-            op_sign::with_device_signing(&mut core.device, 0, || {
-                empty.clone_for_board(&new_id, Some(&view), None)
-            })?
-        };
-        let assets: BTreeMap<String, Asset> = core
-            .store
-            .read(&format!("boards/{id}/assets.json"))
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        let mut copied_blobs = std::collections::BTreeSet::new();
-        for blob_name in core.store.list(&format!("boards/{id}/blobs")) {
-            if valid_hash(&blob_name)
-                && let Some(data) = core.store.read(&format!("boards/{id}/blobs/{blob_name}"))
-            {
-                write_blob(core, Some(&new_id), &blob_name, &data)?;
-                copied_blobs.insert(blob_name);
-            }
-        }
-        for hash in assets.keys() {
-            if valid_hash(hash)
-                && !copied_blobs.contains(hash)
-                && let Some(data) = board_blob(core, id, hash)
-            {
-                write_blob(core, Some(&new_id), hash, &data)?;
-                copied_blobs.insert(hash.clone());
-            }
-        }
-        if !assets.is_empty() {
-            write_json(core, &format!("boards/{new_id}/assets.json"), &assets)?;
-        }
-        persist(core, &new_id, &new_title, &editor.snapshot()?)?;
-        if !cloned_comments.is_empty() {
-            core.store
-                .write(&format!("boards/{new_id}/comments.loro"), &cloned_comments.snapshot()?)?;
-        }
-        let src_meta = json(core, &format!("boards/{id}/board.json"));
-        let dropped = src_meta.get("importDropped").filter(|v| v.is_object());
-        let text_fill = src_meta.get("textFill").filter(|v| v.is_string());
-        if dropped.is_some() || text_fill.is_some() {
-            let mut dst_meta = json(core, &format!("boards/{new_id}/board.json"));
-            if let Some(dropped) = dropped {
-                dst_meta["importDropped"] = dropped.clone();
-            }
-            if let Some(text_fill) = text_fill {
-                dst_meta["textFill"] = text_fill.clone();
-            }
-            write_json(core, &format!("boards/{new_id}/board.json"), &dst_meta)?;
-            invalidate_cache(core);
-        }
-        Ok(new_title)
-    })();
-    match result {
-        Ok(new_title) => vec![Effect::Notice(trf("Duplicated as {title}", &[("title", &new_title)])), Effect::View],
+    cut!();
+    match copy_as_new(core, id, None) {
+        Ok((_, title)) => vec![Effect::Notice(trf("Duplicated as {title}", &[("title", &title)])), Effect::View],
         Err(error) => vec![Effect::Error(error.to_string())],
     }
 }
 
-/// Delete the board folder and forget its access record and recent entry.
+fn save_open(core: &mut Core, id: &str) -> Result<()> {
+    if core.board_id.as_deref() == Some(id) && (core.library.dirty || core.comments_dirty) {
+        save_result(core)?;
+        if core.comments_dirty { save_comments(core)?; }
+    }
+    Ok(())
+}
+
+/// Copy board `id` into a new board that is only this person's: its id and title. Without a `title` the copy says that
+/// it is one. With one it is the same board under a new id (the old one goes): history and links to files come along.
+pub(crate) fn copy_as_new(core: &mut Core, id: &str, title: Option<&str>) -> Result<(String, String)> {
+    ensure!(!crate::EMBED, "No library");
+    ensure!(valid_id(id), "Invalid board id");
+    save_open(core, id)?;
+    copy_folder(core, id, &format!("boards/{id}"), title)
+}
+
+/// [`copy_as_new`] of board `id` whose files are in the folder `src`.
+pub(crate) fn copy_folder(core: &mut Core, id: &str, src: &str, title: Option<&str>) -> Result<(String, String)> {
+    let mut bytes = core.store.read(&format!("{src}/doc.loro")).context(tr("Board not found on device"))?;
+    // Edits a failed save left beside the document.
+    if let Some(pending) = core.store.read(&format!("{src}/{PENDING_EDITS_FILE}")) {
+        let mut board = Board::from_snapshot(&bytes, core.seed)?;
+        if board.import_batch(&[pending]).is_ok() { bytes = board.snapshot()?; }
+    }
+    let view = Editor::from_snapshot(&bytes)?.view()?;
+    let new_id = fresh_id(core);
+    let untitled = tr("Untitled board");
+    let base_title = if view.title.trim().is_empty() { untitled.as_ref() } else { view.title.trim() };
+    let new_title = match title {
+        Some(_) => base_title.to_owned(),
+        None => trf("{title} copy", &[("title", base_title)]),
+    };
+    let mut items = view.items.clone();
+    let dst_links = if title.is_some() { Default::default() } else {
+        crate::linked_images::manage::rekey_links_for_duplicate(core, id, &mut items)
+    };
+    let mut editor = Editor::new(&new_id, &new_title)?;
+    if !items.is_empty() {
+        editor.execute(Command::Put { items })?;
+    }
+    if !view.groups.is_empty() {
+        editor.execute(Command::PutGroups { groups: view.groups.clone() })?;
+    }
+    if !view.comment.is_empty() {
+        editor.execute(Command::Comment { comment: view.comment.clone() })?;
+    }
+    let src_comments = if core.board_id.as_deref() == Some(id) {
+        if core.comments_load_failed {
+            anyhow::bail!("Comments snapshot could not be loaded");
+        }
+        core.comments
+            .as_ref()
+            .map(|c| c.snapshot().and_then(|b| CommentsDoc::from_snapshot(&b, Some(id), None)))
+            .transpose()?
+    } else {
+        let path = format!("{src}/comments.loro");
+        if core.store.exists(&path) {
+            let b = core.store.read(&path).context("Could not read comments snapshot")?;
+            Some(CommentsDoc::from_snapshot(&b, Some(id).filter(|id| valid_id(id)), None)?)
+        } else {
+            None
+        }
+    };
+    let cloned_comments = if let Some(src_c) = src_comments {
+        op_sign::with_device_signing(&mut core.device, 0, || {
+            src_c.clone_for_board(&new_id, Some(&view), None)
+        })?
+    } else {
+        let empty = CommentsDoc::new_with_device(id, &mut core.device, 0)?;
+        op_sign::with_device_signing(&mut core.device, 0, || {
+            empty.clone_for_board(&new_id, Some(&view), None)
+        })?
+    };
+    let assets: BTreeMap<String, Asset> = core
+        .store
+        .read(&format!("{src}/assets.json"))
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let mut copied_blobs = std::collections::BTreeSet::new();
+    for blob_name in core.store.list(&format!("{src}/blobs")) {
+        if valid_hash(&blob_name)
+            && let Some(data) = core.store.read(&format!("{src}/blobs/{blob_name}"))
+        {
+            write_blob(core, Some(&new_id), &blob_name, &data)?;
+            copied_blobs.insert(blob_name);
+        }
+    }
+    for hash in assets.keys() {
+        if valid_hash(hash)
+            && !copied_blobs.contains(hash)
+            && let Some(data) = board_blob(core, id, hash)
+        {
+            write_blob(core, Some(&new_id), hash, &data)?;
+            copied_blobs.insert(hash.clone());
+        }
+    }
+    if !assets.is_empty() {
+        write_json(core, &format!("boards/{new_id}/assets.json"), &assets)?;
+    }
+    persist(core, &new_id, &new_title, &editor.snapshot()?)?;
+    if !dst_links.links.is_empty() {
+        crate::linked_images::write_links(core.store.as_ref(), &new_id, &dst_links)?;
+    }
+    if !cloned_comments.is_empty() {
+        core.store
+            .write(&format!("boards/{new_id}/comments.loro"), &cloned_comments.snapshot()?)?;
+    }
+    let src_meta = json(core, &format!("{src}/board.json"));
+    let dropped = src_meta.get("importDropped").filter(|v| v.is_object());
+    let text_fill = src_meta.get("textFill").filter(|v| v.is_string());
+    if dropped.is_some() || text_fill.is_some() {
+        let mut dst_meta = json(core, &format!("boards/{new_id}/board.json"));
+        if let Some(dropped) = dropped {
+            dst_meta["importDropped"] = dropped.clone();
+        }
+        if let Some(text_fill) = text_fill {
+            dst_meta["textFill"] = text_fill.clone();
+        }
+        write_json(core, &format!("boards/{new_id}/board.json"), &dst_meta)?;
+        invalidate_cache(core);
+    }
+    if title.is_some() {
+        for name in core.store.list(&format!("{src}/versions")) {
+            if let Some(bytes) = core.store.read(&format!("{src}/versions/{name}")) {
+                core.store.write(&format!("boards/{new_id}/versions/{name}"), &bytes)?;
+            }
+        }
+        if let Some(bytes) = core.store.read(&format!("{src}/links.json")) {
+            core.store.write(&crate::linked_images::links_path(&new_id), &bytes)?;
+        }
+    }
+    Ok((new_id, new_title))
+}
+
+/// Whether [`delete`] would go through now: the board is here, and no other tab or device holds it.
+pub(crate) fn can_delete(core: &mut Core, id: &str) -> Result<()> {
+    ensure!(valid_id(id), "Invalid board id");
+    existing_board_mutation_lock(core, id).map(drop)
+}
+
+/// Where a deleted board goes.
+enum Bin {
+    /// Nowhere: it was never this person's, or they said "forever".
+    None,
+    Trash(crate::trash::Kind),
+}
+
+/// Delete the board folder for good and forget its access record and recent entry.
 pub fn delete(core: &mut Core, id: &str) -> Vec<Effect> {
+    cut!();
+    remove_board(core, id, Bin::None)
+}
+
+/// Move a board to the trash, see [`crate::trash`].
+pub(crate) fn trash(core: &mut Core, id: &str, kind: crate::trash::Kind) -> Vec<Effect> {
+    cut!();
+    // What was drawn in the last second goes with it. A board that cannot be saved is kept as it is on disk.
+    let _ = save_open(core, id);
+    remove_board(core, id, Bin::Trash(kind))
+}
+
+fn remove_board(core: &mut Core, id: &str, bin: Bin) -> Vec<Effect> {
     let result = (|| -> Result<()> {
         ensure!(valid_id(id), "Invalid board id");
         let lock = existing_board_mutation_lock(core, id)?;
@@ -2018,11 +2188,15 @@ pub fn delete(core: &mut Core, id: &str) -> Vec<Effect> {
         } else {
             release_board(core, id);
         }
-        if let Err(error) = core.store.remove(&format!("boards/{id}")) {
+        let gone = match &bin {
+            Bin::None => core.store.remove(&format!("boards/{id}")).map_err(Into::into),
+            Bin::Trash(kind) => crate::trash::put(core, id, kind),
+        };
+        if let Err(error) = gone {
             if was_writer && core.store.exists(&format!("boards/{id}/doc.loro")) {
                 claim_open_board(core, id);
             }
-            return Err(error.into());
+            return Err(error);
         }
         core.sync.pending_blobs.remove(id);
         crate::sync::clear_held_updates(core, id);
@@ -2222,10 +2396,19 @@ pub struct MissingMedia {
 /// PureRef's Images ▸ Relink missing images repairs media that is referenced but absent on disk; MiRef
 /// embeds media, so this is only reachable after a partial sync, import or store repair.
 pub fn missing_media(core: &Core) -> Vec<MissingMedia> {
+    cut!();
     let Some(board) = &core.board else { return Vec::new() };
+    let can_link = core.board_id.as_deref().is_some_and(|id| crate::linked_images::link_allowed(core, id));
     let mut out: BTreeMap<String, MissingMedia> = BTreeMap::new();
     for node in board.items() {
         let Some(hash) = node.asset.as_deref().filter(|hash| valid_blob_hash(hash)) else { continue };
+        // Linked items with a local entry (and PreviewOnly items when Link is allowed) are repaired
+        // through `linked_images::manage`, not embedded-blob relink.
+        match crate::linked_images::storage_of(core, node) {
+            crate::linked_images::ItemStorage::Linked(_) => continue,
+            crate::linked_images::ItemStorage::PreviewOnly if can_link => continue,
+            _ => {}
+        }
         if has_blob(core, core.board_id.as_deref(), hash) { continue; }
         let entry = out.entry(hash.to_owned()).or_insert_with(|| MissingMedia {
             hash: hash.to_owned(),
@@ -2248,13 +2431,14 @@ pub fn missing_media(core: &Core) -> Vec<MissingMedia> {
 /// The shell asks for one file and echoes the old hash in the pick purpose, so the chosen bytes repair
 /// that asset without any pending state on [`Core`]. Pressing the shortcut again repairs the next one.
 pub fn relink_missing(core: &mut Core) -> Vec<Effect> {
+    cut!();
     if core.board.is_none() { return Vec::new(); }
     if crate::sync::read_only(core) {
-        return vec![Effect::Error(tr("You have view access to this board.").into_owned()), Effect::View];
+        return vec![Effect::Error(tr("View only").into_owned()), Effect::View];
     }
     let missing = missing_media(core);
     let Some(first) = missing.first() else {
-        return vec![Effect::Notice(tr("No missing media files.").into_owned()), Effect::View];
+        return vec![Effect::Notice(tr("No missing files").into_owned()), Effect::View];
     };
     let mut extensions: Vec<String> = crate::media::MEDIA_EXTENSIONS.iter().map(|ext| (*ext).to_owned()).collect();
     extensions.extend(["mov".to_owned(), "m4v".to_owned()]);
@@ -2267,9 +2451,10 @@ pub fn relink_missing(core: &mut Core) -> Vec<Effect> {
 /// gains that asset under the old file's name, and every item using the old hash is repointed in one undo
 /// step. A hash nothing references any more leaves the catalog so the store can clean it later.
 pub fn relink_file(core: &mut Core, old_hash: &str, name: &str, bytes: Vec<u8>) -> Vec<Effect> {
+    cut!();
     let result = (|| -> Result<Vec<Effect>> {
         ensure!(valid_blob_hash(old_hash), "{}", tr("Unsupported media format"));
-        ensure!(!crate::sync::read_only(core), "{}", tr("You have view access to this board."));
+        ensure!(!crate::sync::read_only(core), "{}", tr("View only"));
         let users: Vec<Node> = match &core.board {
             Some(board) => board
                 .items()
@@ -2279,7 +2464,7 @@ pub fn relink_file(core: &mut Core, old_hash: &str, name: &str, bytes: Vec<u8>) 
                 .collect(),
             None => Vec::new(),
         };
-        ensure!(!users.is_empty(), "{}", tr("No missing media files."));
+        ensure!(!users.is_empty(), "{}", tr("No missing files"));
         validate_media_bytes(core, &bytes).map_err(anyhow::Error::msg)?;
         // Keep the original file name: exports and the media catalog stay stable across a relink.
         let file_name = core
@@ -2305,7 +2490,7 @@ pub fn relink_file(core: &mut Core, old_hash: &str, name: &str, bytes: Vec<u8>) 
         if !still_used && core.library.assets.remove(old_hash).is_some() {
             flush_assets(core)?;
         }
-        effects.push(Effect::Notice(tr("Relinked 1 media file.").into_owned()));
+        effects.push(Effect::Notice(tr("File found").into_owned()));
         if !effects.contains(&Effect::View) { effects.push(Effect::View); }
         Ok(effects)
     })();
@@ -2337,7 +2522,7 @@ fn catalog_transaction<T>(core: &Core, board_id: &str, run: impl FnOnce() -> Res
 ///
 /// Silently treating a damaged catalog as empty would let the next merge replace it with only this
 /// session's entries, dropping every asset another tab recorded.
-fn read_asset_catalog(core: &Core, board_id: &str) -> Result<BTreeMap<String, Asset>> {
+pub(crate) fn read_asset_catalog(core: &Core, board_id: &str) -> Result<BTreeMap<String, Asset>> {
     let path = format!("boards/{board_id}/assets.json");
     match core.store.read(&path) {
         Some(bytes) => serde_json::from_slice(&bytes)
@@ -2504,6 +2689,9 @@ pub(crate) fn record_stored_asset(core: &mut Core, asset: Asset, flush: bool) ->
         if crate::sync::is_shared_board(core, &board) {
             crate::sync::note_pending_upload(core, &board, &id);
         }
+    } else if core.board.is_some() {
+        // A board inside another app's page has no id and no files here: the page reads the catalog (`embed::export`).
+        core.library.assets.insert(asset.id.clone(), asset.clone());
     }
     Ok(asset)
 }
@@ -2616,6 +2804,13 @@ fn blob_for(core: &Core, board_id: Option<&str>, hash: &str) -> Option<Vec<u8>> 
     })
 }
 
+/// The board's local copy of `hash`, only when its bytes really hash to it (a partial or corrupt
+/// blob is never served as the original).
+pub(crate) fn read_blob_checked(core: &Core, board_id: &str, hash: &str) -> Option<Vec<u8>> {
+    let bytes = blob_for(core, Some(board_id), hash)?;
+    (blake3::hash(&bytes).to_hex().as_str() == hash).then_some(bytes)
+}
+
 /// Format a byte count using compact binary units (`B`, `KiB`, `MiB`, `GiB`).
 pub fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -2652,52 +2847,18 @@ pub fn cleanup_board_blobs(core: &mut Core, board_id: &str) -> Result<CleanupRep
         // catalog and cleanup never deletes a poster a sibling just recorded.
         flush_assets(core)?;
     }
-    let (assets, removed_hashes, bytes_freed) = catalog_transaction(core, board_id, || {
-        let mut referenced = std::collections::BTreeSet::new();
-        if is_open {
-            let board = core.board.as_ref().context(tr("No board is open."))?;
-            for item in board.items() {
-                if let Some(asset) = &item.asset {
-                    referenced.insert(asset.to_ascii_lowercase());
-                }
-            }
-            for hash in board.history_assets() {
-                referenced.insert(hash.to_ascii_lowercase());
-            }
-        } else {
-            let bytes = core
-                .store
-                .read(&format!("boards/{board_id}/doc.loro"))
-                .context(tr("Board not found on device"))?;
-            let view = Editor::from_snapshot(&bytes)?.view()?;
-            for item in view.items {
-                if let Some(asset) = item.asset {
-                    referenced.insert(asset.to_ascii_lowercase());
-                }
-            }
-        }
-        // Legacy import sources are no longer kept: their blobs are unreferenced.
-        // Every saved version snapshot must be inspected; fail closed if any cannot be read.
-        for hash in versions::referenced_assets(core, board_id)? {
-            referenced.insert(hash.to_ascii_lowercase());
-        }
+    let (assets, removed_hashes, bytes_freed, kept_bindings) = catalog_transaction(core, board_id, || {
+        // Catalogue references (every H and P) differ from the blobs that must stay local: a linked
+        // item keeps only P's bytes, an embedded twin keeps H's. Fails closed on unreadable history.
+        let retention = crate::linked_images::retention(core, board_id)?;
         let mut assets = read_asset_catalog(core, board_id)?;
-        // Preserve poster blobs for any referenced video assets.
-        let initial: Vec<String> = referenced.iter().cloned().collect();
-        for hash in initial {
-            if let Some(poster) = assets.get(&hash).and_then(|a| a.poster.as_deref())
-                && valid_blob_hash(poster)
-            {
-                referenced.insert(poster.to_ascii_lowercase());
-            }
-        }
 
         let blobs_dir = format!("boards/{board_id}/blobs");
         let mut removed_hashes = Vec::new();
         let mut bytes_freed = 0u64;
         for name in core.store.list(&blobs_dir) {
             let hash = name.to_ascii_lowercase();
-            if !valid_blob_hash(&hash) || referenced.contains(&hash) {
+            if !valid_blob_hash(&hash) || retention.needs_blob(&hash) {
                 continue;
             }
             let path = format!("{blobs_dir}/{name}");
@@ -2711,14 +2872,16 @@ pub fn cleanup_board_blobs(core: &mut Core, board_id: &str) -> Result<CleanupRep
         // same transaction that listed the blobs, so a concurrent import's entry is never dropped.
         let catalogued: Vec<String> = removed_hashes
             .iter()
-            .filter(|hash| assets.contains_key(*hash))
+            .filter(|hash| assets.contains_key(*hash) && !retention.catalog.contains(*hash))
             .cloned()
             .collect();
         if !catalogued.is_empty() {
             assets = merge_asset_catalog(core, board_id, &BTreeMap::new(), &catalogued)?;
         }
-        Ok((assets, removed_hashes, bytes_freed))
+        Ok((assets, removed_hashes, bytes_freed, retention.bindings))
     })?;
+    // Only this cleanup prunes link records, for bindings nothing references; a source file is never touched.
+    crate::linked_images::prune_links(core, board_id, &kept_bindings)?;
 
     if !removed_hashes.is_empty() {
         if is_open {
@@ -2746,6 +2909,7 @@ pub fn cleanup_board_blobs(core: &mut Core, board_id: &str) -> Result<CleanupRep
 /// "Clean up unused media": a copied item keeps pointing at its source board's blobs, so an
 /// automatic cleanup could empty a cut-and-paste between boards.
 pub fn close_board(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let mut effects = Vec::new();
     if let Some(id) = core.board_id.clone() {
         if core.library.locked_by.is_none() && core.library.dirty {
@@ -2771,6 +2935,7 @@ pub fn release_open_board(core: &mut Core) {
 
 /// Ask confirmation before resetting the library folder to the default app data directory.
 pub(crate) fn request_folder_reset(core: &mut Core) -> Vec<Effect> {
+    cut!();
     if core.library.folder_busy || core.library_folder().is_empty() {
         return Vec::new();
     }
@@ -2780,6 +2945,7 @@ pub(crate) fn request_folder_reset(core: &mut Core) -> Vec<Effect> {
 
 /// Handle a folder selected via [`Effect::PickFolder`].
 pub(crate) fn on_folder_picked(core: &mut Core, purpose: &str, path: String) -> Vec<Effect> {
+    cut!();
     if purpose == "export-images" {
         return crate::export::on_export_folder(core, path);
     }
@@ -2796,7 +2962,18 @@ pub(crate) fn on_folder_picked(core: &mut Core, purpose: &str, path: String) -> 
         return crate::export::export_images_to(core, folder, &opts);
     }
     if purpose == RELINK_FOLDER_PURPOSE {
-        return relink_folder(core, path.trim());
+        let folder = path.trim();
+        let mut effects = crate::linked_images::manage::start_repair_scan(core, folder);
+        if !missing_media(core).is_empty() {
+            effects.extend(relink_folder(core, folder));
+        } else if effects.is_empty() && !folder.is_empty() && core.board.is_some() {
+            effects.push(Effect::Notice(tr("No missing files").into_owned()));
+            effects.push(Effect::View);
+        }
+        return effects;
+    }
+    if purpose == crate::linked_images::PICK_FOLDER_PURPOSE {
+        return crate::linked_images::manage::on_link_folder_picked(core, path.trim());
     }
     if purpose != "library-folder" || core.library.folder_busy {
         return Vec::new();
@@ -2821,6 +2998,7 @@ pub(crate) fn on_folder_picked(core: &mut Core, purpose: &str, path: String) -> 
 
 /// Confirm the pending library folder change, either moving boards there or using existing ones.
 pub(crate) fn confirm_folder_switch(core: &mut Core, move_boards: bool) -> Vec<Effect> {
+    cut!();
     let Some(pending) = core.library.pending_folder.take() else {
         return Vec::new();
     };
@@ -2841,6 +3019,7 @@ pub(crate) fn confirm_folder_switch(core: &mut Core, move_boards: bool) -> Vec<E
 
 /// Switch immediately back to the default library folder from a startup storage error.
 pub(crate) fn use_default_folder(core: &mut Core) -> Vec<Effect> {
+    cut!();
     if core.library.folder_busy {
         return Vec::new();
     }
@@ -2853,6 +3032,7 @@ pub(crate) fn use_default_folder(core: &mut Core) -> Vec<Effect> {
 
 /// Finalize [`Effect::SwitchLibraryFolder`]: persist `libraryFolder` on success, or keep old folder on error.
 pub(crate) fn on_folder_switched(core: &mut Core, path: String, result: Result<(), String>) -> Vec<Effect> {
+    cut!();
     core.library.folder_busy = false;
     if matches!(core.media.busy.as_deref(), Some("Moving library…" | "Switching library folder…")) {
         core.media.busy = None;
@@ -2909,6 +3089,7 @@ pub(crate) fn on_folder_switched(core: &mut Core, path: String, result: Result<(
 
 /// Remove unreferenced media blobs from the open board and report bytes freed.
 pub fn clean_unused_media(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let Some(board_id) = core.board_id.clone() else {
         return vec![Effect::Error(tr("Open a board before cleaning up unused media.").into_owned()), Effect::View];
     };
@@ -2917,6 +3098,7 @@ pub fn clean_unused_media(core: &mut Core) -> Vec<Effect> {
 
 /// Remove unreferenced media blobs from `board_id` and report bytes freed.
 pub fn clean_unused_media_for(core: &mut Core, board_id: &str) -> Vec<Effect> {
+    cut!();
     let result = (|| -> Result<CleanupReport> {
         ensure!(valid_id(board_id), "Invalid board id");
         let _lock = existing_board_mutation_lock(core, board_id)?;
@@ -2970,9 +3152,10 @@ pub fn file(core: &mut Core, purpose: &str, name: &str, bytes: Vec<u8>) -> Vec<E
     }
     let result = (|| -> Result<Vec<Effect>> {
         let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-        if purpose == "import"
-            || (purpose == "drop" && matches!(ext.as_str(), "pur" | "mir"))
-        {
+        if crate::EMBED && matches!(ext.as_str(), "pur" | "mir") {
+            anyhow::bail!("{}", tr("Board files can only be imported in the desktop app."));
+        }
+        if !crate::EMBED && (purpose == "import" || (purpose == "drop" && matches!(ext.as_str(), "pur" | "mir"))) {
             ensure!(
                 core.caps.library,
                 "{}",
@@ -3010,7 +3193,7 @@ pub fn file(core: &mut Core, purpose: &str, name: &str, bytes: Vec<u8>) -> Vec<E
         }
         ensure!(matches!(purpose, "drop" | "add-media" | "paste" | "capture"), "Unknown file purpose");
         if core.board.is_some() {
-            ensure!(!crate::sync::read_only(core), "{}", tr("You have view access to this board."));
+            ensure!(!crate::sync::read_only(core), "{}", tr("View only"));
         } else if purpose != "drop" {
             anyhow::bail!("{}", tr("Open a board before adding media."));
         }
@@ -3196,6 +3379,7 @@ fn template_items(template: &str) -> Result<Vec<Node>> {
 /// PureRef cannot represent video, shapes or drawings; the caller receives a notice.
 #[cfg(feature = "cpu-export")]
 pub fn export_pur(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let Some(board) = core.board.as_ref() else { return vec![Effect::Error(tr("No board is open.").into_owned())] };
     export_contents(core, board, core.board_id.as_deref(), false)
 }
@@ -3208,6 +3392,7 @@ pub fn export_pur(_core: &mut Core) -> Vec<Effect> { Vec::new() }
 /// originals never change).
 #[cfg(feature = "cpu-export")]
 pub fn export_pur_legacy(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let Some(board) = core.board.as_ref() else { return vec![Effect::Error(tr("No board is open.").into_owned())] };
     export_contents(core, board, core.board_id.as_deref(), true)
 }
@@ -3223,6 +3408,7 @@ pub fn legacy_converts(bytes: &[u8], grayscale: bool) -> bool {
 /// Export a library row without replacing the current document or selection.
 #[cfg(feature = "cpu-export")]
 pub fn export_board(core: &mut Core, id: &str) -> Vec<Effect> {
+    cut!();
     if core.board_id.as_deref() == Some(id) { return export_pur(core) }
     let result = (|| -> Result<Board> {
         ensure!(valid_id(id), "Invalid board id");
@@ -3283,7 +3469,9 @@ fn export_contents(core: &Core, board: &Board, board_id: Option<&str>, legacy: b
     let mut image_groups: Vec<Option<String>> = Vec::new();
     let mut text_groups: Vec<Option<String>> = Vec::new();
 
-    for node in board.items() {
+    let nodes = board.items();
+    let originals = crate::export::linked_originals(core, board_id, nodes.iter().copied().filter(|node| !node.hidden))?;
+    for node in nodes {
         if node.hidden {
             continue;
         }
@@ -3295,7 +3483,7 @@ fn export_contents(core: &Core, board: &Board, board_id: Option<&str>, legacy: b
                     warnings.push(format!("{}: no local media attached", if node.name.is_empty() { "Image" } else { &node.name }));
                     continue;
                 };
-                let Some(bytes) = blob_for(core, board_id, asset_id) else {
+                let Some(bytes) = originals.get(asset_id).cloned().or_else(|| blob_for(core, board_id, asset_id)) else {
                     *dropped_counts.entry("missing image").or_default() += 1;
                     warnings.push(format!("{}: missing local blob", if node.name.is_empty() { asset_id } else { &node.name }));
                     continue;
@@ -3599,7 +3787,7 @@ fn export_contents(core: &Core, board: &Board, board_id: Option<&str>, legacy: b
         // `generateSceneThumbnails` (#155): only the open board's blobs are reachable for the render.
         #[cfg(not(target_arch = "wasm32"))]
         let thumbnail = (board_id == core.board_id.as_deref())
-            .then(|| crate::export::scene_thumbnail_png(core, &board.items().into_iter().cloned().collect::<Vec<_>>()))
+            .then(|| crate::export::scene_thumbnail_with_originals(core, &board.items().into_iter().cloned().collect::<Vec<_>>(), &originals))
             .flatten();
         #[cfg(target_arch = "wasm32")]
         let thumbnail: Option<Vec<u8>> = None;
@@ -3656,7 +3844,7 @@ fn pur_payload(bytes: Vec<u8>) -> Option<(Vec<u8>, &'static str, bool)> {
             ref_pur::probe::decode_upright(&bytes).ok()?
         };
         let mut png = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+        img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).ok()?;
         Some((png, "png", true))
     }
     #[cfg(target_arch = "wasm32")]
@@ -3793,7 +3981,7 @@ pub(super) fn png_for(i: &PurImage) -> Result<(Vec<u8>, u32, u32)> {
         img = image::DynamicImage::ImageLumaA8(img.to_luma_alpha8());
     }
     let mut out = Vec::new();
-    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)?;
+    img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut out))?;
     Ok((out, img.width(), img.height()))
 }
 
@@ -4255,6 +4443,7 @@ pub(crate) fn attach_comments_to_mir(
     effects: Vec<Effect>,
     include_board_thread: bool,
 ) -> Vec<Effect> {
+    cut!();
     let Some(comments) = core.comments.as_ref() else {
         return effects;
     };
@@ -4268,6 +4457,12 @@ pub(crate) fn attach_comments_to_mir(
                 match rewrite_mir_comments(comments, &bytes, include_board_thread) {
                     Ok(updated) => Effect::SaveFile { name, bytes: updated },
                     Err(_) => Effect::SaveFile { name, bytes },
+                }
+            }
+            Effect::SaveFileAs { name, bytes } if name.ends_with(".mir") => {
+                match rewrite_mir_comments(comments, &bytes, include_board_thread) {
+                    Ok(updated) => Effect::SaveFileAs { name, bytes: updated },
+                    Err(_) => Effect::SaveFileAs { name, bytes },
                 }
             }
             other => other,
@@ -4376,6 +4571,7 @@ pub(crate) fn start_import(
 
 /// Toast action "Import a new copy": import the same `.pur` again as a separate board.
 pub(crate) fn import_new_copy(core: &mut Core, name: &str, bytes: Vec<u8>) -> Vec<Effect> {
+    cut!();
     let hash = import_hash(&bytes);
     start_import(core, None, Some(hash), name, bytes)
         .unwrap_or_else(|e| vec![Effect::Error(e.to_string())])
@@ -4748,6 +4944,7 @@ pub fn move_library_dir_with_hook(
     let mut rel_files = Vec::new();
     collect_library_files(src_root, std::path::Path::new("boards"), &mut rel_files)?;
     collect_library_files(src_root, std::path::Path::new("blobs"), &mut rel_files)?;
+    collect_library_files(src_root, std::path::Path::new("trash"), &mut rel_files)?;
     let sync_rel = std::path::PathBuf::from("studio-sync.json");
     if src_root.join(&sync_rel).is_file() {
         rel_files.push(sync_rel);
@@ -4803,9 +5000,11 @@ pub fn move_library_dir_with_hook(
     if old_boards.exists() {
         let _ = std::fs::remove_dir_all(&old_boards);
     }
-    let old_blobs = src_root.join("blobs");
-    if old_blobs.exists() {
-        let _ = std::fs::remove_dir_all(&old_blobs);
+    for name in ["blobs", "trash"] {
+        let old = src_root.join(name);
+        if old.exists() {
+            let _ = std::fs::remove_dir_all(&old);
+        }
     }
     let old_sync = src_root.join("studio-sync.json");
     if old_sync.is_file() {
@@ -4899,12 +5098,16 @@ pub(crate) mod tests {
         pub files: Rc<RefCell<BTreeMap<String, Vec<u8>>>>,
         /// Fail writes while this flag is set.
         pub fail: Rc<Cell<bool>>,
+        doc_writes: Rc<Cell<usize>>,
     }
 
     impl Store for Memory {
         fn read(&self, name: &str) -> Option<Vec<u8>> { self.files.borrow().get(name).cloned() }
         fn write(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
             if self.fail.get() { return Err(std::io::Error::other("Disk full")) }
+            if name.ends_with("/doc.loro") {
+                self.doc_writes.set(self.doc_writes.get() + 1);
+            }
             self.files.borrow_mut().insert(name.into(), bytes.to_vec());
             Ok(())
         }
@@ -5476,7 +5679,7 @@ pub(crate) mod tests {
         assert!(missing_media(&core).is_empty(), "a stored blob is not missing");
         assert_eq!(
             relink_missing(&mut core),
-            vec![Effect::Notice("No missing media files.".into()), Effect::View]
+            vec![Effect::Notice("No missing files".into()), Effect::View]
         );
 
         // A partial sync leaves the item pointing at a blob this device no longer holds.
@@ -5494,7 +5697,7 @@ pub(crate) mod tests {
         // The picked file is a different image: the item is repointed in one undo step and the old asset leaves the catalog.
         let replacement = png_4x4(10, 200, 10);
         let effects = file(&mut core, &format!("relink:{old}"), "shot.png", replacement.clone());
-        assert!(effects.iter().any(|e| matches!(e, Effect::Notice(m) if m == "Relinked 1 media file.")), "{effects:?}");
+        assert!(effects.iter().any(|e| matches!(e, Effect::Notice(m) if m == "File found")), "{effects:?}");
         let new = core.board().unwrap().get(&item_id).unwrap().asset.clone().unwrap();
         assert_ne!(new, old);
         assert_eq!(blob(&core, &new).unwrap(), replacement);
@@ -5589,6 +5792,21 @@ pub(crate) mod tests {
             let group = imported.groups.values().find(|g| g.name == name).unwrap();
             assert_eq!(group.fill.as_deref(), fill, "{name}");
         }
+    }
+
+    #[test]
+    fn opening_a_legacy_snapshot_does_not_write_the_document() {
+        let (mut core, store, _) = setup();
+        let snapshot = Editor::new("legacy", "Legacy board").unwrap().snapshot().unwrap();
+        let path = "boards/legacy/doc.loro";
+        store.write(path, &snapshot).unwrap();
+        let writes = store.doc_writes.get();
+        successful(open(&mut core, "legacy"));
+        let reloaded = core.board().unwrap().snapshot().unwrap();
+        assert_eq!(Editor::from_snapshot(&reloaded).unwrap().view().unwrap().version, 2);
+        assert_eq!(Editor::from_snapshot(&reloaded).unwrap().oplog_vv(), Editor::from_snapshot(&snapshot).unwrap().oplog_vv());
+        assert_eq!(store.doc_writes.get(), writes);
+        assert_eq!(store.read(path).unwrap(), snapshot);
     }
 
     #[test]
@@ -6749,7 +6967,7 @@ pub(crate) mod tests {
         let cleaned = menu(&mut home, format!("board:{board_id}:clean-media"), crate::ui::Value::Click);
         assert!(cleaned.iter().any(|effect| matches!(effect, Effect::Error(_))), "{cleaned:?}");
         assert!(blob_exists(&undo_hash), "cleanup from another tab must not delete the owner's undo media");
-        let renamed = menu(&mut home, format!("board:{board_id}:rename"), crate::ui::Value::Text("Hijacked".into()));
+        let renamed = menu(&mut home, format!("board:{board_id}:rename"), crate::ui::Value::Click);
         assert!(renamed.iter().any(|effect| matches!(effect, Effect::Error(_))), "{renamed:?}");
         let deleted = menu(&mut home, format!("board:{board_id}:delete"), crate::ui::Value::Click);
         assert!(deleted.iter().any(|effect| matches!(effect, Effect::Error(_))), "{deleted:?}");
@@ -7056,6 +7274,7 @@ pub fn pur_lossy_items(core: &Core) -> usize {
 /// `.pur` (library boards already autosave) and ignores the effect otherwise. Before the first save of a scene
 /// with items `.pur` simplifies it warns once.
 pub fn tick_periodic_save(core: &mut Core, now_ms: u64) -> Vec<Effect> {
+    cut!();
     if core.board.is_none() || !crate::export::setting_bool(core, "periodicSave", false) {
         return Vec::new();
     }
@@ -7115,9 +7334,9 @@ fn with_ext(name: &str, ext: &str) -> String {
     format!("{}.{ext}", if stem.trim().is_empty() { "image" } else { stem })
 }
 
-/// The opt-in "Auto optimize imported images" rules (`autoOptimize*` settings). Copyable, so a shell can
+/// The opt-in "Reduce imported image size" rules (`autoOptimize*` settings). Copyable, so a shell can
 /// hand it to its media-prep worker thread.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AutoOptimize {
     /// Longest side in pixels; larger images are scaled down to it (never up).
     pub max_side: u32,
@@ -7125,6 +7344,9 @@ pub struct AutoOptimize {
     pub format: crate::export::FileFormat,
     /// JPEG quality `50..=100`.
     pub jpg_quality: u8,
+    /// Custom rules (`autoOptimizeRules`); when not empty the first matching rule decides and the three
+    /// fields above are not used. Empty = the classic behaviour.
+    pub rules: Vec<crate::optimize_rules::Rule>,
 }
 
 impl AutoOptimize {
@@ -7143,6 +7365,7 @@ impl AutoOptimize {
             max_side: setting_int(core, "autoOptimizeMaxSize", 4096).clamp(256, 16384) as u32,
             format,
             jpg_quality: setting_int(core, "autoOptimizeJpgQuality", 90).clamp(50, 100) as u8,
+            rules: crate::optimize_rules::load(core),
         })
     }
 }
@@ -7152,19 +7375,52 @@ impl AutoOptimize {
 /// within the max size and in the target format.
 #[cfg(feature = "cpu-export")]
 pub fn optimize_import(name: &str, bytes: &[u8], opts: &AutoOptimize) -> Option<(String, Vec<u8>)> {
-    use crate::export::{FileFormat, decode_upright_rgba, encode_as_quality};
-    let mime = sniff_mime_and_dims(bytes).0;
+    use crate::export::FileFormat;
+    use crate::optimize_rules::{Facts, Outcome, first_match};
+    let (mime, w, h) = sniff_mime_and_dims(bytes);
     if !is_supported_image_mime(&mime) || mime == "image/gif" || is_animated(&mime, bytes) {
         return None;
     }
-    let own = match mime.as_str() {
+    if opts.rules.is_empty() {
+        return optimize_with(name, bytes, &mime, opts.max_side, opts.format, opts.jpg_quality);
+    }
+    let facts = Facts {
+        width: w,
+        height: h,
+        bytes: bytes.len(),
+        format: mime.strip_prefix("image/").unwrap_or("").replace("jpeg", "jpg"),
+    };
+    match first_match(&opts.rules, &facts)? {
+        Outcome::Keep => None,
+        Outcome::Downscale(px) => optimize_with(name, bytes, &mime, px, FileFormat::Original, 90),
+        Outcome::Convert(jpg, q) => {
+            let format = if jpg { FileFormat::Jpg } else { FileFormat::Png };
+            optimize_with(name, bytes, &mime, u32::MAX, format, q)
+        }
+    }
+}
+
+/// Resize to `max_side` and / or convert to `format`; `None` when nothing would change.
+#[cfg(feature = "cpu-export")]
+fn optimize_with(
+    name: &str,
+    bytes: &[u8],
+    mime: &str,
+    max_side: u32,
+    format: crate::export::FileFormat,
+    jpg_quality: u8,
+) -> Option<(String, Vec<u8>)> {
+    use crate::export::{FileFormat, decode_upright_rgba, encode_as_quality};
+    let opts = AutoOptimize { max_side, format, jpg_quality, rules: Vec::new() };
+    let opts = &opts;
+    let own = match mime {
         "image/jpeg" => FileFormat::Jpg,
         "image/bmp" => FileFormat::Bmp,
         _ => FileFormat::Png,
     };
     let convert = match opts.format {
         FileFormat::Original => false,
-        f => f.mime() != Some(mime.as_str()),
+        f => f.mime() != Some(mime),
     };
     let image = decode_upright_rgba(bytes).ok()?;
     let longest = image.width().max(image.height());
@@ -7201,7 +7457,7 @@ pub fn plan_manage(core: &Core, op: ManageOp, ids: &[String]) -> Result<ManagePl
     let mut counted_old = std::collections::BTreeSet::new();
     let mut counted_new = std::collections::BTreeSet::new();
     for id in ids {
-        let Some(node) = board.get(id).filter(|n| n.kind == Kind::Image) else { continue };
+        let Some(node) = board.get(id).filter(|n| n.kind == Kind::Image && n.linked_image.is_none()) else { continue };
         let Some(hash) = node.asset.clone() else { continue };
         let asset = core.library.assets.get(&hash);
         if asset.is_some_and(|a| a.animated) {
@@ -7277,10 +7533,10 @@ pub fn plan_manage(core: &Core, op: ManageOp, ids: &[String]) -> Result<ManagePl
 #[cfg(feature = "cpu-export")]
 pub fn apply_manage(core: &mut Core, op: ManageOp, ids: &[String]) -> Vec<Effect> {
     let result = (|| -> Result<Vec<Effect>> {
-        ensure!(!crate::sync::read_only(core), "{}", tr("You have view access to this board."));
+        ensure!(!crate::sync::read_only(core), "{}", tr("View only"));
         let plan = plan_manage(core, op, ids)?;
         if plan.changes.is_empty() {
-            return Ok(vec![Effect::Notice(tr("No images need this change.").into_owned()), Effect::View]);
+            return Ok(vec![Effect::Notice(tr("Nothing to change").into_owned()), Effect::View]);
         }
         let mut items = Vec::with_capacity(plan.changes.len());
         for (mut node, name, bytes) in plan.changes {
@@ -7307,14 +7563,18 @@ pub const RELINK_FOLDER_PURPOSE: &str = "relink-folder";
 
 /// Relink from a folder where the platform has a folder picker, else one file at a time.
 pub fn start_relink_folder(core: &mut Core) -> Vec<Effect> {
+    cut!();
     if !core.caps.folder_picker {
         return relink_missing(core);
     }
     if core.board.is_none() {
         return Vec::new();
     }
-    if missing_media(core).is_empty() {
-        return vec![Effect::Notice(tr("No missing media files.").into_owned()), Effect::View];
+    if crate::sync::read_only(core) {
+        return vec![Effect::Error(tr("View only").into_owned()), Effect::View];
+    }
+    if missing_media(core).is_empty() && crate::linked_images::manage::wanted_links(core).is_empty() {
+        return vec![Effect::Notice(tr("No missing files").into_owned()), Effect::View];
     }
     vec![Effect::PickFolder { purpose: RELINK_FOLDER_PURPOSE.into() }]
 }
@@ -7359,12 +7619,13 @@ fn scan_folder(folder: &std::path::Path, wanted: &std::collections::BTreeSet<Str
 /// wins over other files of the same name. Each relink keeps the picked file's original bytes.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn relink_folder(core: &mut Core, folder: &str) -> Vec<Effect> {
+    cut!();
     if folder.is_empty() || core.board.is_none() {
         return Vec::new();
     }
     let missing = missing_media(core);
     if missing.is_empty() {
-        return vec![Effect::Notice(tr("No missing media files.").into_owned()), Effect::View];
+        return vec![Effect::Notice(tr("No missing files").into_owned()), Effect::View];
     }
     let base = |name: &str| name.rsplit(['/', '\\']).next().unwrap_or(name).trim().to_lowercase();
     let wanted = missing.iter().map(|m| base(&m.name)).filter(|n| !n.is_empty()).collect();
@@ -7405,6 +7666,7 @@ pub fn relink_folder(core: &mut Core, folder: &str) -> Vec<Effect> {
 /// Browsers cannot read folders: relink goes one picked file at a time there.
 #[cfg(target_arch = "wasm32")]
 pub fn relink_folder(_core: &mut Core, _folder: &str) -> Vec<Effect> {
+    cut!();
     Vec::new()
 }
 
@@ -7480,8 +7742,33 @@ mod v2_tests {
     }
 
     #[test]
+    fn auto_optimize_rules_setting_empty_or_bad_keeps_classic_options() {
+        use crate::settings::Value as V;
+        let img = png(400, 200, [10, 20, 30, 255]);
+        for json in [None, Some(""), Some("[]"), Some("{broken"), Some("[{\"field\":\"zzz\"}]")] {
+            let (mut core, _, _) = setup();
+            core.settings.set("autoOptimizeImages", V::Bool(true)).unwrap();
+            core.settings.set("autoOptimizeMaxSize", V::Int(256)).unwrap();
+            if let Some(j) = json {
+                core.settings.set("autoOptimizeRules", V::Text(j.into())).unwrap();
+            }
+            let o = AutoOptimize::from_core(&core).unwrap();
+            assert!(o.rules.is_empty(), "{json:?}");
+            let (_, out) = optimize_import("a.png", &img, &o).unwrap();
+            assert_eq!(sniff_mime_and_dims(&out).1, 256.0, "{json:?}");
+        }
+        let (mut core, _, _) = setup();
+        core.settings.set("autoOptimizeImages", V::Bool(true)).unwrap();
+        let rules = r#"[{"field":"width","op":"gt","value":"100","action":"downscale","px":64}]"#;
+        core.settings.set("autoOptimizeRules", V::Text(rules.into())).unwrap();
+        let o = AutoOptimize::from_core(&core).unwrap();
+        let (_, out) = optimize_import("a.png", &img, &o).unwrap();
+        assert_eq!(sniff_mime_and_dims(&out).1, 64.0);
+    }
+
+    #[test]
     fn auto_optimize_resizes_converts_and_leaves_the_rest() {
-        let opts = |max_side, format| AutoOptimize { max_side, format, jpg_quality: 80 };
+        let opts = |max_side, format| AutoOptimize { max_side, format, jpg_quality: 80, rules: Vec::new() };
         let big = png(400, 200, [10, 20, 30, 255]);
         let small_jpg = encoded(40, 20, image::ImageFormat::Jpeg);
         let gif = encoded(400, 200, image::ImageFormat::Gif);
@@ -7698,5 +7985,161 @@ mod v2_tests {
         core.dialog = Some(crate::ui::Panel::Layers);
         let layers_tree = crate::panels::layers::build(&core).unwrap();
         assert!(layers_tree.find(&format!("layers:status:comment:{item_id}")).is_some());
+    }
+
+    #[test]
+    fn duplicate_board_rekeys_links_json_and_keeps_inert_descriptors_inert() {
+        let (mut core, store, _) = setup();
+        core.caps.media_bytes = true;
+        core.caps.folder_picker = true;
+        successful(create(&mut core, "LinksDup", ""));
+        let board_id = core.board_id.clone().unwrap();
+        core.settings.set(crate::linked_images::SETTING_KEY, crate::settings::Value::Text("link".into())).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("miref-dup-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_bytes = png(10, 10, [10, 120, 220, 255]);
+        let src_path = dir.join("ref.png");
+        std::fs::write(&src_path, &src_bytes).unwrap();
+        let fx = crate::linked_images::import::start_import(
+            &mut core,
+            vec![crate::linked_images::ImportInput { index: 0, path: src_path.clone(), name: "ref.png".into() }],
+            None,
+        ).unwrap();
+        let job = fx.into_iter().find_map(|e| match e { Effect::ImportLinkedImages(j) => Some(j), _ => None }).unwrap();
+        let done = crate::linked_images::import::prepare_links_job(&job, || false, || ()).unwrap();
+        successful(crate::linked_images::on_event_imported(&mut core, done));
+
+        let item_id = core.selection()[0].clone();
+        let linked = core.board().unwrap().get(&item_id).unwrap().clone();
+        let old_b = linked.linked_image.as_ref().unwrap().binding.clone();
+        let orig_h = linked.asset.clone().unwrap();
+        let prev_p = linked.linked_image.as_ref().unwrap().preview.clone();
+
+        // Add an inert linked item with no links.json entry.
+        let mut inert = linked.clone();
+        inert.id = "inert-item".into();
+        inert.linked_image.as_mut().unwrap().binding = "1111111111111111-0".into();
+        successful(core.commit_board(Command::Put { items: vec![inert] }));
+        successful(save(&mut core));
+
+        let dup_fx = duplicate_board(&mut core, &board_id);
+        assert!(!dup_fx.iter().any(|e| matches!(e, Effect::Error(_))), "{dup_fx:?}");
+        let copy_id = list(&core).into_iter().find(|s| s.id != board_id).unwrap().id;
+        let snap = crate::Store::read(&store, &format!("boards/{copy_id}/doc.loro")).unwrap();
+        let copied_view = Editor::from_snapshot(&snap).unwrap().view().unwrap();
+        let copied_linked = copied_view.items.iter().find(|n| n.id == item_id).unwrap();
+        let new_b = copied_linked.linked_image.as_ref().unwrap().binding.clone();
+        assert_ne!(new_b, old_b, "binding must be re-keyed on duplicate");
+
+        let (dst_links, dst_state) = crate::linked_images::read_links(&store, &copy_id);
+        assert_eq!(dst_state, crate::linked_images::LinksState::Ok);
+        assert_eq!(dst_links.links.len(), 1, "only authorized local link entry copied");
+        let entry = &dst_links.links[&new_b];
+        assert_eq!(entry.item, item_id);
+        assert_eq!(entry.asset, orig_h);
+        assert_eq!(entry.preview, prev_p);
+        assert_eq!(entry.path.to_path().unwrap(), src_path);
+        assert!(crate::Store::read(&store, &blob_path(Some(&copy_id), &orig_h).unwrap()).is_none(), "no H blob copied");
+        assert!(crate::Store::read(&store, &blob_path(Some(&copy_id), &prev_p).unwrap()).is_some(), "P blob copied");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_media_and_plan_manage_exclude_linked_items_and_shortcut_uses_folder_repair() {
+        let (mut core, store, _) = setup();
+        core.caps.media_bytes = true;
+        core.caps.folder_picker = true;
+        successful(create(&mut core, "Guards", ""));
+        let board_id = core.board_id.clone().unwrap();
+        let bytes = png(32, 32, [90, 40, 20, 255]);
+        successful(file(&mut core, "add-media", "twin.png", bytes.clone()));
+        let twin_id = core.selection()[0].clone();
+
+        // Also add a linked copy of the exact same bytes.
+        core.settings.set(crate::linked_images::SETTING_KEY, crate::settings::Value::Text("link".into())).unwrap();
+        let dir = std::env::temp_dir().join(format!("miref-guard-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("twin.png");
+        std::fs::write(&src_path, &bytes).unwrap();
+        let fx = crate::linked_images::import::start_import(
+            &mut core,
+            vec![crate::linked_images::ImportInput { index: 0, path: src_path.clone(), name: "twin.png".into() }],
+            None,
+        ).unwrap();
+        let job = fx.into_iter().find_map(|e| match e { Effect::ImportLinkedImages(j) => Some(j), _ => None }).unwrap();
+        let done = crate::linked_images::import::prepare_links_job(&job, || false, || ()).unwrap();
+        successful(crate::linked_images::on_event_imported(&mut core, done));
+        let linked_id = core.selection()[0].clone();
+        let h = core.board().unwrap().get(&linked_id).unwrap().asset.clone().unwrap();
+
+        // plan_manage skips linked items even when an embedded twin supplies H.
+        let plan = plan_manage(&core, ManageOp::Resize(16), &[linked_id.clone()]).unwrap();
+        assert!(plan.changes.is_empty(), "linked item must require Embed first");
+        let plan_emb = plan_manage(&core, ManageOp::Resize(16), &[twin_id.clone()]).unwrap();
+        assert_eq!(plan_emb.changes.len(), 1);
+
+        // Removing H blob marks the embedded twin missing, never the healthy linked item.
+        crate::Store::remove(&store, &blob_path(Some(&board_id), &h).unwrap()).unwrap();
+        let missing = missing_media(&core);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].items, vec![twin_id]);
+
+        // ⌥⇧⌘R (Action::RelinkMissingImages) routes through start_relink_folder.
+        let state = core.ui_state(false, false);
+        let fx = core.dispatch(Event::Run(crate::action::Action::RelinkMissingImages), &state);
+        assert!(matches!(fx.as_slice(), [Effect::PickFolder { purpose }] if purpose == RELINK_FOLDER_PURPOSE), "{fx:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_edits_survive_failed_save_replay_on_reopen_and_clear_on_confirm() {
+        let (mut core, store, _now) = setup();
+        let id = "pend-board";
+        let initial = Board::from_items("Initial", vec![], 1).unwrap();
+        persist_snapshot(&core, id, "Initial", &initial.snapshot().unwrap()).unwrap();
+        let _ = open(&mut core, id);
+        assert!(!core.store.exists(&pending_edits_path(id)));
+
+        // Make an edit and record pending updates without committing doc.loro.
+        core.board.as_mut().unwrap().commit(Command::Rename { title: "Edited 1".into() }).unwrap();
+        core.library.dirty = true;
+        record_pending_edits(&core, id);
+        assert!(core.store.exists(&pending_edits_path(id)));
+
+        // Simulated failed doc.loro write leaves pending.loro intact.
+        store.fail.set(true);
+        let fx = save(&mut core);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Error(_))));
+        assert!(core.store.exists(&pending_edits_path(id)));
+        store.fail.set(false);
+
+        // Reopen into a fresh core: pending.loro replays and stays until a confirmed save or ack.
+        let (mut reopened, _, _) = setup();
+        reopened.store = Box::new(store.clone());
+        let _ = open(&mut reopened, id);
+        assert_eq!(reopened.board.as_ref().unwrap().title(), "Edited 1");
+        assert!(reopened.library.dirty);
+        assert!(reopened.store.exists(&pending_edits_path(id)));
+
+        // A second edit while pending exists: an ack covering only the first edit must NOT clear it.
+        let v1 = reopened.board.as_ref().unwrap().version();
+        reopened.board.as_mut().unwrap().commit(Command::Rename { title: "Edited 2".into() }).unwrap();
+        record_pending_edits(&reopened, id);
+        clear_pending_edits_if_covered(&reopened, id, &v1);
+        assert!(reopened.store.exists(&pending_edits_path(id)));
+
+        // A confirmed save covering the latest edits clears pending.loro.
+        save_result(&mut reopened).unwrap();
+        assert!(!reopened.store.exists(&pending_edits_path(id)));
+        assert!(!reopened.library.dirty);
+
+        // Confirm keeper-ack clearing directly when covered.
+        reopened.board.as_mut().unwrap().commit(Command::Rename { title: "Edited 3".into() }).unwrap();
+        record_pending_edits(&reopened, id);
+        assert!(reopened.store.exists(&pending_edits_path(id)));
+        let v3 = reopened.board.as_ref().unwrap().version();
+        clear_pending_edits_if_covered(&reopened, id, &v3);
+        assert!(!reopened.store.exists(&pending_edits_path(id)));
     }
 }

@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { SelectWidget, UiNode } from '../types';
   import { getUiContext, stopCanvasEvent } from '../context';
+  import { computePopoverPlacement } from '../popoverPosition';
   import { keepTextFocus } from './focus';
   import Icon from './Icon.svelte';
 
@@ -14,6 +15,7 @@
   let listEl = $state<HTMLDivElement | null>(null);
 
   const current = $derived(widget.options.find((o) => o.value === widget.value) ?? null);
+  const inPeopleList = $derived(/^share:(member|guest):.*:role$/.test(node.id));
   const listId = $derived(`select-list-${node.id}`);
   const optId = (i: number) => `select-opt-${node.id}-${i}`;
 
@@ -74,9 +76,30 @@
     window.addEventListener('pointerdown', onDown, true);
     return () => window.removeEventListener('pointerdown', onDown, true);
   });
+
+  $effect(() => {
+    if (!inPeopleList || !rootEl || !listEl) return;
+    const list = listEl;
+    const anchor = rootEl.getBoundingClientRect();
+    const { left, top, maxHeight } = computePopoverPlacement({
+      anchor, popW: list.offsetWidth, popH: list.offsetHeight,
+      minLeft: 4, maxRight: window.innerWidth - 4,
+      minTop: 4, maxBottom: window.innerHeight - 4, gap: 4, preferRight: true,
+    });
+    Object.assign(list.style, { left: `${left}px`, top: `${top}px`, maxHeight: `${maxHeight}px` });
+    const closeOnScroll = (event: Event) => {
+      if (event.target !== list) setOpen(false);
+    };
+    window.addEventListener('scroll', closeOnScroll, true);
+    window.addEventListener('resize', closeOnScroll);
+    return () => {
+      window.removeEventListener('scroll', closeOnScroll, true);
+      window.removeEventListener('resize', closeOnScroll);
+    };
+  });
 </script>
 
-<div class="miref-select" data-node-id={node.id} bind:this={rootEl} onfocusout={handleFocusOut}>
+<div class="miref-select" class:has-label={Boolean(widget.label)} data-node-id={node.id} bind:this={rootEl} onfocusout={handleFocusOut}>
   {#if widget.label}
     <span class="miref-select-label" id={`select-label-${node.id}`}>{widget.label}</span>
   {/if}
@@ -89,6 +112,7 @@
     aria-controls={listId}
     aria-activedescendant={open ? optId(active) : undefined}
     aria-labelledby={widget.label ? `select-label-${node.id} select-value-${node.id}` : undefined}
+    aria-label={!widget.label ? (current?.label ?? widget.value) : undefined}
     onpointerdown={handlePointerDown}
     onmousedown={keepTextFocus}
     onclick={() => setOpen(!open)}
@@ -98,11 +122,12 @@
       <Icon name={current.icon} size="sm" />
     {/if}
     <span class="miref-select-value" id={`select-value-${node.id}`}>{current?.label ?? widget.value}</span>
-    <Icon name="chevron-down.svg" size="sm" />
+    <span class="miref-select-chevron"><Icon name={open ? 'chevron-up.svg' : 'chevron-down.svg'} size="sm" /></span>
   </button>
   {#if open}
     <div
       class="miref-select-list"
+      class:people-role-menu={inPeopleList}
       role="listbox"
       id={listId}
       tabindex="-1"
@@ -147,8 +172,11 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    width: 100%;
+    width: auto;
     min-width: 0;
+  }
+  .miref-select.has-label {
+    width: 100%;
   }
   .miref-select-label {
     min-width: 0;
@@ -184,6 +212,12 @@
     white-space: nowrap;
     text-align: start;
   }
+  .miref-select-chevron {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    color: var(--muted);
+  }
   .miref-select-list {
     position: absolute;
     z-index: 30;
@@ -197,6 +231,11 @@
     border-radius: var(--r-md);
     background: var(--menu-bg);
     box-shadow: var(--shadow-popover);
+  }
+  .miref-select-list.people-role-menu {
+    position: fixed;
+    inset: auto;
+    min-width: 160px;
   }
   .miref-select-opt {
     display: flex;
@@ -219,6 +258,19 @@
   }
   .miref-select-opt.is-chosen {
     color: var(--ink-strong);
+  }
+  .miref-select-opt[data-option-value='__expires__'] {
+    margin-top: 4px;
+    padding-top: 4px;
+    border-top: 1px solid var(--line);
+    border-radius: 0 0 var(--r-xs) var(--r-xs);
+  }
+  .miref-select-opt[data-option-value='__remove__'] {
+    color: var(--danger);
+  }
+  .miref-select-opt[data-option-value='__remove__'].is-active {
+    background: var(--danger-bg);
+    color: var(--danger);
   }
   :global(.miref-panels[data-touch='true']) .miref-select-trigger,
   :global(.miref-panels[data-touch='true']) .miref-select-opt {

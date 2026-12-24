@@ -21,12 +21,17 @@
 !ifndef OUTFILE
   !define OUTFILE "MiRef-${VERSION}-setup.exe"
 !endif
+; makensis runs from this folder, so relative paths (icon, STAGE, OUTFILE) start here.
+!ifndef ICON
+  !define ICON "icon.ico"
+!endif
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
 
 Name "MiRef"
+Caption "MiRef ${VERSION} Setup"
 OutFile "${OUTFILE}"
 Unicode true
 SetCompressor /SOLID lzma
@@ -38,8 +43,19 @@ InstallDirRegKey HKCU "Software\MiRef" "InstallDir"
 !define THUMB_IFACE "{e357fccd-a995-4576-b01f-234630154e96}"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MiRef"
 
+!define MUI_ICON "${ICON}"
+!define MUI_UNICON "${ICON}"
+!define MUI_ABORTWARNING
+
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+; Finish page: open MiRef now, and (the "readme" checkbox, reused) add a Desktop shortcut.
+!define MUI_FINISHPAGE_RUN "$INSTDIR\MiRef.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Open MiRef"
+!define MUI_FINISHPAGE_SHOWREADME ""
+!define MUI_FINISHPAGE_SHOWREADME_TEXT "Add a shortcut to the Desktop"
+!define MUI_FINISHPAGE_SHOWREADME_FUNCTION DesktopShortcut
+!insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
@@ -56,8 +72,27 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 
+Function DesktopShortcut
+  CreateShortcut "$DESKTOP\MiRef.lnk" "$INSTDIR\MiRef.exe"
+FunctionEnd
+
+; Windows locks a running exe: ask the person to close MiRef instead of failing half way.
+Function WaitForClosedApp
+  ${If} ${FileExists} "$INSTDIR\MiRef.exe"
+    retry:
+    ClearErrors
+    FileOpen $0 "$INSTDIR\MiRef.exe" a
+    ${If} ${Errors}
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "MiRef is open. Close it, then click Retry." /SD IDCANCEL IDRETRY retry
+      Abort
+    ${EndIf}
+    FileClose $0
+  ${EndIf}
+FunctionEnd
+
 Section "MiRef"
   SetOutPath "$INSTDIR"
+  Call WaitForClosedApp
   File "${STAGE}\MiRef.exe"
   File "${STAGE}\MiRefUpdater.exe"
   File "${STAGE}\miref_thumbs_win.dll"
@@ -79,6 +114,8 @@ Section "MiRef"
 
   WriteRegStr SHCTX "${UNINST_KEY}" "DisplayName" "MiRef"
   WriteRegStr SHCTX "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr SHCTX "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\MiRef.exe,0"
+  WriteRegStr SHCTX "${UNINST_KEY}" "Publisher" "MiRef"
   WriteRegStr SHCTX "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr SHCTX "${UNINST_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr SHCTX "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
@@ -91,6 +128,20 @@ Section "MiRef"
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
 
+Function un.WaitForClosedApp
+  retry:
+  ClearErrors
+  FileOpen $0 "$INSTDIR\MiRef.exe" a
+  ${If} ${Errors}
+    ${If} ${FileExists} "$INSTDIR\MiRef.exe"
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "MiRef is open. Close it, then click Retry." /SD IDCANCEL IDRETRY retry
+      Abort
+    ${EndIf}
+  ${Else}
+    FileClose $0
+  ${EndIf}
+FunctionEnd
+
 ; A machine-wide install registered itself under HKLM: remove from there, not from the HKCU of
 ; whoever runs the uninstaller.
 Function un.onInit
@@ -102,12 +153,14 @@ Function un.onInit
 FunctionEnd
 
 Section "Uninstall"
+  Call un.WaitForClosedApp
   Delete "$INSTDIR\MiRef.exe"
   Delete "$INSTDIR\MiRefUpdater.exe"
   Delete "$INSTDIR\miref_thumbs_win.dll"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\MiRef\MiRef.lnk"
+  Delete "$DESKTOP\MiRef.lnk"
   RMDir "$SMPROGRAMS\MiRef"
   DeleteRegKey SHCTX "Software\Classes\CLSID\${CLSID}"
   DeleteRegKey SHCTX "Software\Classes\.mir"

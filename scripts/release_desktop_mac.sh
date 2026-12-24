@@ -6,6 +6,7 @@
 # MIREF_NOTICE_URL (the published signed notice.json URL, baked into the app).
 # Reads the signing keychain from ~/.config/miref/apple-signing, the release key from ~/.config/miref/release-key.pem,
 # notary and Google OAuth values from MIREF_SECRETS (required; points to the release secrets directory). Never prints them.
+# MIREF_PREBUILT=<dir> packages binaries from build_desktop_parts.sh instead of compiling (with MIREF_PARTS_COMMIT, their commit).
 # Builds local artifacts only; it never publishes. MIREF_LOCAL_TEST_APP=1 stops after signing (no notarization).
 set +x
 set -euo pipefail
@@ -68,14 +69,23 @@ cleanup() { security list-keychains -d user -s "${ORIGINAL_KEYCHAINS[@]}"; rm -r
 trap cleanup EXIT
 security list-keychains -d user -s "${ORIGINAL_KEYCHAINS[@]}" "$SIGNING_KEYCHAIN"
 
-APP_TARGET="$ROOT/spikes/gpui-native/target"
-HELPER_TARGET="$ROOT/target/studio-helper"
-for triple in aarch64-apple-darwin x86_64-apple-darwin; do
-  (cd "$ROOT/spikes/gpui-native" && MACOSX_DEPLOYMENT_TARGET=12.0 cargo build --release --target "$triple")
-  CARGO_TARGET_DIR="$HELPER_TARGET" MACOSX_DEPLOYMENT_TARGET=12.0 cargo build -p miref-updater --release --features studio --target "$triple"
-done
-lipo -create -output "$STAGE/miref-studio" "$APP_TARGET/aarch64-apple-darwin/release/miref-gpui" "$APP_TARGET/x86_64-apple-darwin/release/miref-gpui"
-lipo -create -output "$STAGE/MiRefUpdater" "$HELPER_TARGET/aarch64-apple-darwin/release/MiRefUpdater" "$HELPER_TARGET/x86_64-apple-darwin/release/MiRefUpdater"
+if [[ -n "${MIREF_PREBUILT:-}" ]]; then
+  # Binaries from build_desktop_parts.sh, compiled elsewhere: this run only packages, signs and notarizes them.
+  python3 "$ROOT/scripts/check_desktop_parts.py" "$MIREF_PREBUILT" aarch64-apple-darwin x86_64-apple-darwin
+  for bin in miref-gpui MiRefUpdater; do
+    lipo -create -output "$STAGE/$bin" "$MIREF_PREBUILT/aarch64-apple-darwin/$bin" "$MIREF_PREBUILT/x86_64-apple-darwin/$bin"
+  done
+  mv "$STAGE/miref-gpui" "$STAGE/miref-studio"
+else
+  APP_TARGET="$ROOT/spikes/gpui-native/target"
+  HELPER_TARGET="$ROOT/target/studio-helper"
+  for triple in aarch64-apple-darwin x86_64-apple-darwin; do
+    (cd "$ROOT/spikes/gpui-native" && MACOSX_DEPLOYMENT_TARGET=12.0 cargo build --release --target "$triple")
+    CARGO_TARGET_DIR="$HELPER_TARGET" MACOSX_DEPLOYMENT_TARGET=12.0 cargo build -p miref-updater --release --features studio --target "$triple"
+  done
+  lipo -create -output "$STAGE/miref-studio" "$APP_TARGET/aarch64-apple-darwin/release/miref-gpui" "$APP_TARGET/x86_64-apple-darwin/release/miref-gpui"
+  lipo -create -output "$STAGE/MiRefUpdater" "$HELPER_TARGET/aarch64-apple-darwin/release/MiRefUpdater" "$HELPER_TARGET/x86_64-apple-darwin/release/MiRefUpdater"
+fi
 
 THUMB_SRC="$ROOT/spikes/gpui-native/platform-ext/macos/MiRefThumbnail"
 MACOS_SDK="$(xcrun --sdk macosx --show-sdk-path)"

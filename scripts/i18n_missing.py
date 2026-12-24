@@ -22,10 +22,38 @@ def skip_string(src: str, i: int) -> int:
         if src[i] == "\\":
             i += 2
             continue
+        if src[i] == "'":
+            end = skip_char_literal(src, i)
+            if end is not None:
+                i = end
+                continue
         if src[i] == '"':
             return i + 1
         i += 1
     return n
+
+
+def skip_char_literal(src: str, i: int):
+    n = len(src)
+    if i + 1 >= n:
+        return None
+    if src[i + 1] == "\\":
+        k = i + 2
+        if k >= n:
+            return None
+        if src[k] == "u" and k + 1 < n and src[k + 1] == "{":
+            end = src.find("}", k + 2)
+            if end != -1 and end + 1 < n and src[end + 1] == "'":
+                return end + 2
+            return None
+        if src[k] == "x" and k + 3 < n and src[k + 3] == "'":
+            return k + 4
+        if k + 1 < n and src[k + 1] == "'":
+            return k + 2
+        return None
+    if i + 2 < n and src[i + 2] == "'" and src[i + 1] not in "\r\n":
+        return i + 3
+    return None
 
 
 def skip_raw_string(src: str, i: int):
@@ -132,10 +160,9 @@ def strip_test_modules(src: str) -> str:
                         if end is not None:
                             p = end; continue
                     if src[p] == "'":
-                        if p + 3 < n and src[p + 1] == "\\" and src[p + 3] == "'":
-                            p += 4; continue
-                        if p + 2 < n and src[p + 2] == "'":
-                            p += 3; continue
+                        end = skip_char_literal(src, p)
+                        if end is not None:
+                            p = end; continue
                     if src.startswith("//", p):
                         nl = src.find("\n", p)
                         p = n if nl == -1 else nl
@@ -183,6 +210,11 @@ def scan_source_keys(src: str, out: set):
                 else:
                     i += 1
             continue
+        if src[i] == "'":
+            end = skip_char_literal(src, i)
+            if end is not None:
+                i = end
+                continue
         if src[i] == '"':
             i = skip_string(src, i)
             continue

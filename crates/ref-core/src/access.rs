@@ -1,5 +1,5 @@
 //! Owner-signed board access records and Google identity verification, compatible with Studio.
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use crate::{auth, net, Core, Effect};
 use anyhow::{anyhow, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 const SIGNING_CONTEXT: &[u8] = b"miref-board-access-v1\0";
 const OWNER_PIN_CONTEXT: &[u8] = b"miref-owner-pin-v1\0";
 const TOKEN_MAX_AGE_SECS: i64 = 14 * 24 * 3600;
+/// A token this close to its end may be refused by the time it arrives.
+const TOKEN_MARGIN_SECS: i64 = 60;
 const CERTS_RETRY_MS: u64 = 5 * 60 * 1000;
 const MAX_REQUESTS: usize = 50;
 const REQUEST_TTL_MS: u64 = 30 * 24 * 3600 * 1000;
@@ -282,7 +284,12 @@ enum Message {
         approval_status: bool,
     },
     Record(SignedAccess),
-    Denied { reason: String },
+    Denied {
+        reason: String,
+        /// The owner could not confirm the Google account: a fresh sign-in answers it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sign_in: bool,
+    },
     /// Ask for the records after `since` when a pushed record skips revisions.
     Need { since: u64 },
     /// Consecutive records, oldest first.
@@ -300,7 +307,13 @@ enum Message {
     },
     AwaitingApproval { link: Option<String> },
     /// Prove a recovery key: `signature` by `key` over the recovery challenge for this node.
-    Recover { key: String, signature: String },
+    Recover {
+        key: String,
+        signature: String,
+        /// The asking device has the record of this revision: answer with the ones after it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<u64>,
+    },
     /// Link requires a hand-typed password in addition to the URL secret.
     PasswordRequired { link: String },
     /// Admitted Viewer/Commenter asking signers for a higher role without losing current access.
@@ -311,6 +324,10 @@ enum Message {
     },
     /// Signer declined a `RequestUpgrade`; requester keeps current access.
     UpgradeDenied { reason: String },
+    /// A member who cannot invite asks the signers for a link to pass on.
+    AskInvite,
+    /// A signer's answer to `AskInvite`: a link the member may pass on (their own role at most).
+    InviteLink { url: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -388,6 +405,8 @@ struct LocalHd {
 pub(crate) struct VerifiedId {
     pub(crate) user: auth::User,
     pub(crate) hd: Option<String>,
+    /// When Google issued the token, seconds since the epoch.
+    pub(crate) iat: i64,
 }
 
 #[derive(Clone)]
@@ -442,6 +461,12 @@ pub struct State {
     /// `MIREF_WEB_OAUTH_CLIENT_ID`, and `MIREF_OAUTH_LEGACY_CLIENT_IDS`.
     legacy_client_ids: Vec<String>,
     pub(crate) token: Option<String>,
+    /// A sign-in for a token is under way: a `Status` that arrives meanwhile must not start another.
+    pub(crate) token_asked: bool,
+    /// Pending joins that wait for a fresh Google sign-in, and whether their owner is connected.
+    pub(crate) sign_in: BTreeMap<String, bool>,
+    /// An owner refused the token the shell may still hold: the next sign-in must bring a new one.
+    pub(crate) token_refused: bool,
     pub(crate) pending_token: Option<String>,
     pub(crate) resume_host: Option<String>,
     pub(crate) resume_link: Option<String>,
@@ -453,6 +478,8 @@ pub struct State {
     last_request: BTreeMap<(String, String), u64>,
     /// Last `(rev, now_ms)` at which a removal record was sent to a formerly-admitted peer on `PeerSeen`.
     last_removed_notice: BTreeMap<(String, String), (u64, u64)>,
+    /// When a peer was last asked for newer records with the account's key (board, node).
+    join_asked: BTreeMap<(String, String), u64>,
     /// Guest link URL secrets this device created, so it can copy them again (board -> link id -> url secret).
     pub(crate) link_secrets: BTreeMap<String, BTreeMap<String, String>>,
     /// Derived auth secrets for links this device created (board -> link id -> auth secret).
@@ -465,6 +492,12 @@ pub struct State {
     link_url_secrets: BTreeMap<String, String>,
     /// In-flight role upgrade requests sent by this device (board -> requested role).
     pub(crate) upgrade_pending: BTreeMap<String, Role>,
+    /// Boards where this device asked for a link to pass on and has no answer yet.
+    pub(crate) invite_asked: BTreeSet<String>,
+    /// Links a signer sent this device to pass on (board -> URL).
+    pub(crate) invite_links: BTreeMap<String, String>,
+    /// Members asking this signer for a link to pass on (board -> asking nodes).
+    pub(crate) invite_asks: BTreeMap<String, BTreeSet<String>>,
     /// Per-board peer `CAP_SHARE2` capability map (board -> node -> share2).
     peer_share2: BTreeMap<String, BTreeMap<String, bool>>,
     /// Expired member/guest nodes already handled by `tick_pending` for each board.
@@ -483,6 +516,16 @@ pub struct State {
     pub(crate) certs_in_flight: bool,
     pub(crate) certs_fetch_failed: bool,
     deferred: BTreeMap<(String, String), DeferredAuth>,
+    /// The `Shared` list of `Your boards` is showing.
+    pub(crate) list_shared: bool,
+    /// The web page shows the boards shared with this browser instead of one board.
+    pub(crate) web_list: bool,
+    /// Disk scan behind [`shared_list`], keyed by the access and library change counters.
+    scan: std::cell::RefCell<Option<((u64, u64), std::rc::Rc<Scan>)>>,
+    /// Joins this core saved as waiting: a missing file means another tab cancelled them.
+    noted_waiting: BTreeSet<String>,
+    /// Change counter [`adopt_saved`] last acted on.
+    seen_epoch: u64,
     /// Cache of the latest verified `(me, record, pin)` per board so repeated permission checks
     /// skip redundant Ed25519 verifications while the record and pin are unchanged.
     verified: std::cell::RefCell<BTreeMap<String, VerifiedAccess>>,
@@ -533,6 +576,7 @@ impl State {
 }
 
 pub(crate) fn clear_session_state(core: &mut Core) {
+    cut!();
     core.access.local_hd = None;
     core.access.request_meta.clear();
     core.access.requests_loaded.clear();
@@ -542,15 +586,19 @@ pub(crate) fn clear_session_state(core: &mut Core) {
     core.access.upgrade_pending.clear();
     core.access.peer_share2.clear();
     core.access.handled_expired.clear();
+    core.access.list_shared = false;
+    core.access.noted_waiting.clear();
 }
 
 /// Record whether a connected peer on `board` advertises `CAP_SHARE2`.
 pub(crate) fn set_peer_share2(core: &mut Core, board: &str, node: &str, share2: bool) {
+    cut!();
     core.access.peer_share2.entry(board.into()).or_default().insert(node.into(), share2);
 }
 
 /// Drop a disconnected peer's `CAP_SHARE2` state.
 pub(crate) fn clear_peer_share2(core: &mut Core, board: &str, node: &str) {
+    cut!();
     if let Some(map) = core.access.peer_share2.get_mut(board) {
         map.remove(node);
     }
@@ -569,6 +617,7 @@ pub(crate) fn has_share2_peer(core: &Core, board: &str) -> bool {
 }
 
 pub(crate) fn clear_board_peer_caps(core: &mut Core, board: &str) {
+    cut!();
     core.access.peer_share2.remove(board);
 }
 
@@ -626,7 +675,8 @@ fn hex(bytes: &str) -> Option<Vec<u8>> {
         .map(|i| u8::from_str_radix(bytes.get(i..i + 2)?, 16).ok()).collect()
 }
 
-fn node_key(node: &str) -> Option<[u8; 32]> {
+pub(crate) fn node_key(node: &str) -> Option<[u8; 32]> {
+    cut!();
     if node.len() == 64 {
         if node.bytes().any(|b| b.is_ascii_uppercase()) { return None; }
         return hex(node)?.try_into().ok();
@@ -790,10 +840,18 @@ fn verify_next_chain(prev: &SignedAccess, next: &SignedAccess, now_ms: Option<u6
 }
 
 pub(crate) fn record(core: &Core, board: &str) -> Option<SignedAccess> {
+    cut!();
     if !crate::sync::valid_board_id(board) { return None; }
-    let record = core.access.records.get(board).cloned().or_else(|| {
-        serde_json::from_slice(&core.store.read(&format!("access/{board}.json"))?).ok()
-    })?;
+    let record = core.access.records.get(board).cloned().or_else(|| saved_record(core, board))?;
+    verified_record(core, board, record)
+}
+
+fn saved_record(core: &Core, board: &str) -> Option<SignedAccess> {
+    serde_json::from_slice(&core.store.read(&format!("access/{board}.json"))?).ok()
+}
+
+/// `record` when it is signed by the owner this device trusts for `board`.
+fn verified_record(core: &Core, board: &str, record: SignedAccess) -> Option<SignedAccess> {
     let me = core.device.node_id();
     let pin = if record.body.owner_node == me {
         None
@@ -899,6 +957,7 @@ fn admit_domain_member(
 
 /// Permission for a device: its account's role, or its guest role (ignoring per-person expiry).
 pub fn role_of(record: &SignedAccess, node: &str) -> Option<Role> {
+    cut!();
     record.body.members.iter().find(|m| m.nodes.iter().any(|n| n == node)).map(|m| m.role)
         .or_else(|| record.body.guests.iter().find(|g| g.node == node).map(|g| g.role))
 }
@@ -906,6 +965,7 @@ pub fn role_of(record: &SignedAccess, node: &str) -> Option<Role> {
 /// Active permission for a device at `now_ms`, returning `None` once a member or guest's
 /// `expires_ms` has passed (`Role::Owner` never expires).
 pub fn active_role_of(record: &SignedAccess, node: &str, now_ms: u64) -> Option<Role> {
+    cut!();
     if let Some(member) = record.body.members.iter().find(|m| m.nodes.iter().any(|n| n == node)) {
         return (!member_expired(member, now_ms)).then_some(member.role);
     }
@@ -968,6 +1028,7 @@ pub(crate) fn has_device_access(core: &Core, board: &str) -> bool {
 
 /// Identity for this device from `board`'s signed access record when Google status is absent.
 pub(crate) fn device_peer_user(core: &Core, board: &str) -> Option<net::PeerUser> {
+    cut!();
     let me = core.device.node_id();
     if me.is_empty() { return None; }
     let rec = record(core, board)?;
@@ -977,6 +1038,7 @@ pub(crate) fn device_peer_user(core: &Core, board: &str) -> Option<net::PeerUser
 
 /// Name, email and picture of a device: its account, or the name a guest typed (no email, no picture).
 pub(crate) fn identity(record: &SignedAccess, node: &str) -> Option<(String, String, String)> {
+    cut!();
     match record.body.members.iter().find(|m| m.nodes.iter().any(|n| n == node)) {
         Some(m) => Some((m.name.clone(), m.email.clone(), m.picture.clone())),
         None => record.body.guests.iter().find(|g| g.node == node)
@@ -986,6 +1048,7 @@ pub(crate) fn identity(record: &SignedAccess, node: &str) -> Option<(String, Str
 
 /// A viewer (no board library) whose join ended stays on the join dialog, which shows `notice`.
 pub(crate) fn show_ended(core: &mut Core, board: &str, notice: String) -> Vec<Effect> {
+    cut!();
     core.access.notice.insert(board.into(), notice);
     if let Some(id) = core.board_id.clone() {
         crate::library::release_writer(core, &id);
@@ -998,8 +1061,20 @@ pub(crate) fn show_ended(core: &mut Core, board: &str, notice: String) -> Vec<Ef
     vec![Effect::BoardChanged, Effect::View]
 }
 
+/// What this device has saved about sharing `board`, besides an open question to join it.
+pub(crate) fn state_files(board: &str) -> [String; 7] {
+    [
+        format!("access/{board}.json"), format!("access/{board}.log.json"), format!("access/{board}.pin.json"),
+        requests_path(board), link_secrets_path(board), join_link_path(board), format!("keep/{board}.json"),
+    ]
+}
+
+/// Saved access state changed behind this module's back.
+pub(crate) fn changed() { touch(); }
+
 /// Drop all access state belonging to a deleted board.
 pub fn forget(core: &mut Core, board: &str) {
+    cut!();
     if !crate::sync::valid_board_id(board) { return; }
     core.access.records.remove(board);
     core.access.pins.remove(board);
@@ -1016,6 +1091,7 @@ pub fn forget(core: &mut Core, board: &str) {
     core.access.dismissed_alert.remove(board);
     core.access.last_request.retain(|(b, _), _| b != board);
     core.access.last_removed_notice.retain(|(b, _), _| b != board);
+    core.access.join_asked.retain(|(b, _), _| b != board);
     core.access.deferred.retain(|(b, _), _| b != board);
     core.access.link_secrets.remove(board);
     core.access.link_auth_secrets.remove(board);
@@ -1025,29 +1101,30 @@ pub fn forget(core: &mut Core, board: &str) {
     core.access.upgrade_pending.remove(board);
     core.access.peer_share2.remove(board);
     core.access.handled_expired.remove(board);
-    let _ = core.store.remove(&format!("access/{board}.json"));
-    let _ = core.store.remove(&format!("access/{board}.log.json"));
-    let _ = core.store.remove(&format!("access/{board}.pin.json"));
-    let _ = core.store.remove(&requests_path(board));
-    let _ = core.store.remove(&link_secrets_path(board));
-    let _ = core.store.remove(&join_link_path(board));
+    core.access.noted_waiting.remove(board);
+    let _ = core.store.remove(&waiting_path(board));
+    for name in state_files(board) { let _ = core.store.remove(&name); }
     drop_peer_ticket(core, board);
     crate::keep::forget(core, board);
+    touch();
 }
 
 /// Verified `Name (email)` of a device, suitable for version history labels.
 pub fn person(core: &Core, board: &str, node: &str) -> Option<String> {
+    cut!();
     let (name, email, _) = identity(&record(core, board)?, node)?;
     Some(display(&name, &email)).filter(|s| !s.trim().is_empty())
 }
 
 pub(crate) fn person_name(core: &Core, board: &str, node: &str) -> Option<String> {
+    cut!();
     let (name, email, _) = identity(&record(core, board)?, node)?;
     Some(display_name(&name, &email)).filter(|s| !s.trim().is_empty())
 }
 
 /// "Name (email)" for a board member known by name, so a version author shows who exactly made it.
 pub(crate) fn person_by_name(core: &Core, board: &str, name: &str) -> Option<String> {
+    cut!();
     let record = record(core, board)?;
     match record.body.members.iter().find(|m| m.name.trim() == name.trim()) {
         Some(member) => Some(display(&member.name, &member.email)),
@@ -1060,6 +1137,7 @@ pub(crate) fn display_name(name: &str, email: &str) -> String {
 }
 
 pub(crate) fn owner_info(core: &Core, board: &str) -> Option<(String, String)> {
+    cut!();
     let record = record(core, board)?;
     let owner = record.body.members.iter().find(|m| m.role == Role::Owner)?;
     Some((display_name(&owner.name, &owner.email), owner.email.clone()))
@@ -1074,7 +1152,7 @@ pub(crate) fn board_title(core: &Core, board: &str) -> String {
     crate::library::list(core)
         .into_iter()
         .find(|summary| summary.id == board && !summary.title.trim().is_empty())
-        .map_or_else(|| board.to_owned(), |summary| summary.title)
+        .map_or_else(|| tr("Shared board").into_owned(), |summary| summary.title)
 }
 
 pub(crate) fn initials(name: &str, email: &str) -> String {
@@ -1120,6 +1198,7 @@ pub(crate) fn allow(core: &Core, board: &str) -> Effect {
 /// While a link join waits for admission, the held ticket of the pending inviter stands in instead, so a
 /// transport restart (retry) dials the same addresses as the first join, with nothing saved yet.
 pub(crate) fn dial_peers(core: &Core, board: &str) -> Vec<String> {
+    cut!();
     let nodes = dial_nodes(core, board);
     let held = core.access.link_peers.get(board).and_then(|ticket| {
         let node = crate::sync::peer_node(ticket)?;
@@ -1131,10 +1210,11 @@ pub(crate) fn dial_peers(core: &Core, board: &str) -> Vec<String> {
 
 /// Node ids behind [`dial_peers`], without the saved ticket.
 pub(crate) fn dial_nodes(core: &Core, board: &str) -> Vec<String> {
+    cut!();
     let me = core.device.node_id();
     let now = core.device.now_ms();
     if let Some(r) = record(core, board) {
-        if active_role_of(&r, &me, now).is_some() {
+        if active_role_of(&r, &me, now).is_some() || can_join(core, board) {
             return active_member_nodes(&r, now).into_iter().filter(|n| *n != me).collect();
         }
         return Vec::new();
@@ -1194,9 +1274,36 @@ pub(crate) fn fixture_owner(core: &mut Core, board: &str, editors: &[(&str, Stri
     save(core, signed)
 }
 
+/// Demo data of the Shared tab: two shared boards, three people asking and one join that waits.
+pub(crate) fn fixture_shared(core: &mut Core, boards: [&str; 2]) -> Result<()> {
+    fixture_owner(core, boards[0], &[("Ana Nguyen", "fixture-ana".into()), ("Minh Le", "fixture-minh".into())])?;
+    fixture_owner(core, boards[1], &[])?;
+    create_link(core, boards[1], Role::Viewer, false)?;
+    let link = record(core, boards[1]).and_then(|r| r.body.links.first().map(|l| l.id.clone()));
+    let now = core.device.now_ms();
+    for (board, node, name, email, link) in [
+        (boards[0], "fixture-an", "An N.", "an.n@example.com", None),
+        (boards[0], "fixture-linh", "Linh P.", "linh.p@example.com", None),
+        (boards[1], "fixture-guest", "", "", link),
+    ] {
+        let user = auth::User { sub: String::new(), email: email.into(), name: name.into(), picture: String::new() };
+        core.access.requests.entry(board.into()).or_default().insert(node.into(), Request {
+            node: node.into(), verified: link.is_none(), link, user,
+        });
+        core.access.request_meta.entry(board.into()).or_default().insert(node.into(), RequestMeta {
+            requested_role: Role::Viewer, upgrade: false, at_ms: now,
+        });
+        save_requests(core, board);
+    }
+    note_waiting(core, "fixture-waiting", &crate::sync::make_link("fixture-waiting", Some("4f8a9c1b7e2d6f0a")));
+    core.access.list_shared = true;
+    Ok(())
+}
+
 const HISTORY_KEEP: usize = 128;
 
 pub(crate) fn history(core: &Core, board: &str) -> Vec<SignedAccess> {
+    cut!();
     core.store.read(&format!("access/{board}.log.json"))
         .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
@@ -1247,7 +1354,15 @@ fn save(core: &mut Core, record: SignedAccess) -> Result<()> {
     if log.len() > HISTORY_KEEP { log.drain(..log.len() - HISTORY_KEEP); }
     core.store.write(&format!("access/{board}.json"), &serde_json::to_vec(&record)?)?;
     core.store.write(&format!("access/{board}.log.json"), &serde_json::to_vec(&log)?)?;
-    core.access.records.insert(board, record);
+    let me = core.device.node_id();
+    let given = core.access.records.get(&board).is_some_and(|prev| is_owner(prev, &me)) && !is_owner(&record, &me);
+    let owner = owner_of(&record.body).map(|m| display_name(&m.name, &m.email));
+    core.access.records.insert(board.clone(), record);
+    touch();
+    if given && let Some(name) = owner {
+        let title = board_title(core, &board);
+        crate::panels::toasts::push_notice(core, trf("{name} owns {board} now", &[("name", &name), ("board", &title)]), "");
+    }
     Ok(())
 }
 
@@ -1256,6 +1371,7 @@ fn pin_owner(core: &mut Core, board: &str, owner: &str) -> Result<()> {
     ensure!(valid_pin(core, &pin, board), "Device signing failed");
     core.store.write(&format!("access/{board}.pin.json"), &serde_json::to_vec(&pin)?)?;
     core.access.pins.insert(board.into(), pin);
+    touch();
     Ok(())
 }
 
@@ -1290,23 +1406,27 @@ pub fn prepare_host(core: &mut Core, board: &str) -> Result<Vec<Effect>> {
     let me = core.device.node_id();
     let now = core.device.now_ms();
     if let Some(current) = record(core, board) {
-        ensure!(active_role_of(&current, &me, now).is_some(), "{}", tr("You no longer have access to this board."));
+        ensure!(active_role_of(&current, &me, now).is_some() || can_join(core, board), "{}",
+            tr("Access removed"));
         if can_manage_at(&current, &me, now) {
             load_requests(core, board);
         }
     } else {
         // A guest that reached the board through the keeper has no record yet: it never becomes an owner.
         ensure!(join_link(core, board).is_none() && !crate::keep::holds(core, board), "{}",
-            tr("Ask the board owner for a new invite link."));
+            tr("Ask the board owner for a new link."));
         let user = core.auth.user.as_ref().context(tr("Sign in with Google to share or join boards."))?;
-        ensure!(core.access.token.is_some(), "{}", tr("Confirm your Google account"));
+        ensure!(confirmed(core), "{}", tr("Confirm your Google account"));
         let owner = Member {
             email: user.email.trim().to_lowercase(), name: user.name.clone(), role: Role::Owner,
             nodes: vec![me.clone()], picture: clean_picture(&user.picture),
             expires_ms: None, sub: String::new(),
         };
-        let signed = sign(core, AccessBody { board: board.into(), owner_node: me, rev: 1, members: vec![owner], ..Default::default() })?;
+        let entry = account_public(core, board);
+        let recovery = entry.iter().cloned().collect();
+        let signed = sign(core, AccessBody { board: board.into(), owner_node: me, rev: 1, members: vec![owner], recovery, ..Default::default() })?;
         save(core, signed)?;
+        if let Some(entry) = entry { crate::devsync::remember_entry(core, board, &entry); }
     }
     core.access.notice.remove(board);
     Ok(vec![allow(core, board)])
@@ -1325,10 +1445,11 @@ fn removal_record(core: &Core, board: &str, node: &str, current: &SignedAccess) 
 
 fn request_join(core: &mut Core, board: &str, node: &str) -> Vec<Effect> {
     let fallback_name = crate::identity::author_name(core);
+    drop_stale_token(core);
     let Some(pending) = core.access.pending.get(board) else { return Vec::new() };
     let message = if let Some((key_board, secret)) = &core.access.recovery_key && key_board == board {
         let (key, signature) = recovery_proof(secret, board, &core.device.node_id());
-        Message::Recover { key, signature }
+        Message::Recover { key, signature, since: None }
     } else if let Some((link, secret)) = &pending.grant {
         let typed = core.access.guest_name.trim();
         // A name typed on the join screen wins; otherwise join under the same name presence and
@@ -1342,7 +1463,7 @@ fn request_join(core: &mut Core, board: &str, node: &str) -> Vec<Effect> {
     } else if let Some(token) = &core.access.token {
         Message::Request { token: token.clone(), approval_status: true }
     } else {
-        return Vec::new();
+        return need_sign_in(core, board);
     };
     let now = core.device.now_ms();
     let pending = core.access.pending.get_mut(board).expect("pending join");
@@ -1351,7 +1472,72 @@ fn request_join(core: &mut Core, board: &str, node: &str) -> Vec<Effect> {
     vec![send(board, node, &message)]
 }
 
+/// Forget a Google token that expired (or is about to): the board owner would refuse it.
+pub(crate) fn drop_stale_token(core: &mut Core) {
+    #[derive(Deserialize)]
+    struct Expiry { exp: i64 }
+    let expiry = core.access.token.as_deref().and_then(|token| token.split('.').nth(1))
+        .and_then(|body| URL_SAFE_NO_PAD.decode(body).ok())
+        .and_then(|body| serde_json::from_slice::<Expiry>(&body).ok());
+    if expiry.is_some_and(|e| e.exp <= (core.device.now_ms() / 1000) as i64 + TOKEN_MARGIN_SECS) {
+        core.access.token = None;
+    }
+}
+
+/// Whether `board` (the one the Share dialog is about) waits for this person to sign in with Google.
+pub(crate) fn join_needs_sign_in(core: &Core, board: Option<&str>) -> bool {
+    if core.access.token.is_some() { return false; }
+    board.is_some_and(|b| waits_for_sign_in(core, b))
+        || (core.access.resume_link.is_some()
+            && (core.auth.user.is_none() || board.is_none_or(|b| !has_device_access(core, b))))
+}
+
+fn waits_for_sign_in(core: &Core, board: &str) -> bool {
+    core.access.sign_in.contains_key(board) && core.access.pending.contains_key(board)
+}
+
+/// Whether any join goes on once this person signed in.
+pub(crate) fn joins_wait_for_sign_in(core: &Core) -> bool {
+    core.access.sign_in.keys().any(|board| core.access.pending.contains_key(board))
+}
+
+/// The join of `board` needs a fresh Google sign-in. It stays pending, quietly: the open join card offers the sign-in,
+/// a join in the background says it once in a toast, and [`continue_joins`] goes on with all of them.
+fn need_sign_in(core: &mut Core, board: &str) -> Vec<Effect> {
+    core.access.token = None;
+    if let Some(pending) = core.access.pending.get_mut(board) {
+        pending.asked_at = None;
+        pending.retried = false;
+    }
+    let known = core.access.sign_in.insert(board.to_owned(), true).is_some();
+    if core.board_id.as_deref() != Some(board) && !known {
+        ask_sign_in_later(core);
+    }
+    vec![Effect::View]
+}
+
+/// The toast of a join in the background that needs a sign-in; its Retry signs in.
+pub(crate) fn ask_sign_in_later(core: &mut Core) {
+    core.auth.error = tr("Sign in again").into_owned();
+    core.auth.error_dismissed = false;
+    core.auth.retry = Some(auth::RetryAction::Joins);
+}
+
+/// Go on with every join that waited for the sign-in: ask the owners who are connected, the others once they are.
+pub(crate) fn continue_joins(core: &mut Core) -> Vec<Effect> {
+    let now = core.device.now_ms();
+    let mut effects = Vec::new();
+    for (board, connected) in std::mem::take(&mut core.access.sign_in) {
+        let Some(pending) = core.access.pending.get_mut(&board) else { continue };
+        pending.since = now;
+        let owner = pending.owner.clone();
+        if connected { effects.extend(request_join(core, &board, &owner)); }
+    }
+    effects
+}
+
 pub(crate) fn peer_seen(core: &mut Core, board: &str, node: &str) -> Vec<Effect> {
+    cut!();
     if let Some(pending) = core.access.pending.get(board) {
         if pending.owner != node || pending.asked_at.is_some()
             || core.access.password_required.contains_key(board)
@@ -1362,6 +1548,7 @@ pub(crate) fn peer_seen(core: &mut Core, board: &str, node: &str) -> Vec<Effect>
     } else if let Some(current) = record(core, board) {
         let now = core.device.now_ms();
         let share2 = peer_has_share2(core, board, node);
+        if can_join(core, board) { return ask_newer(core, board, node, &current); }
         if active_role_of(&current, node, now).is_some() {
             if !current.body.uses_v2() || share2 {
                 return vec![send(board, node, &Message::Record(current))];
@@ -1392,6 +1579,12 @@ pub(crate) fn peer_seen(core: &mut Core, board: &str, node: &str) -> Vec<Effect>
 }
 
 pub(crate) fn peer_down(core: &mut Core, board: &str, node: &str) {
+    cut!();
+    if core.access.pending.get(board).is_some_and(|p| p.owner == node)
+        && let Some(connected) = core.access.sign_in.get_mut(board)
+    {
+        *connected = false;
+    }
     if let Some(pending) = core.access.pending.get_mut(board)
         && pending.owner == node
         && pending.asked_at.take().is_some()
@@ -1403,6 +1596,11 @@ pub(crate) fn peer_down(core: &mut Core, board: &str, node: &str) {
 }
 
 pub(crate) fn tick_pending(core: &mut Core) -> Vec<Effect> {
+    cut!();
+    let mut effects = adopt_saved(core);
+    effects.extend(show_share_next(core));
+    effects.extend(take_answers(core));
+    say_waiting(core);
     let now = core.device.now_ms();
     let retries: Vec<_> = core.access.pending.iter()
         .filter(|(board, p)| !core.access.password_required.contains_key(*board)
@@ -1410,7 +1608,6 @@ pub(crate) fn tick_pending(core: &mut Core) -> Vec<Effect> {
             && p.asked_at.is_some_and(|at| now.saturating_sub(at) >= JOIN_RETRY_MS))
         .map(|(board, p)| (board.clone(), p.owner.clone()))
         .collect();
-    let mut effects = Vec::new();
     for (board, owner) in retries {
         effects.extend(request_join(core, &board, &owner));
     }
@@ -1462,25 +1659,16 @@ pub(crate) fn tick_pending(core: &mut Core) -> Vec<Effect> {
 }
 
 pub(crate) fn waiting_text(core: &Core, board: &str) -> Option<String> {
-    if core.access.password_required.contains_key(board) {
-        return Some(tr("This link is password protected").into_owned());
-    }
-    if let Some(notice) = core.access.notice.get(board) { return Some(notice.clone()); }
+    cut!();
+    let asked = core.access.password_required.contains_key(board) || core.access.notice.contains_key(board);
     // Open through the keeper: the status note shows the quiet line instead (spec section 12).
-    if crate::keep::link_role(core, board).is_some() { return None; }
-    if crate::keep::link_refused(core, board) { return Some(tr("This invite link no longer works. Ask for a new one.").into_owned()); }
-    core.access.pending.get(board).map(|p| {
-        if is_unreachable(core, p) {
-            tr("The board owner is unreachable. Ask them to open MiRef, then reopen the invite link.").into_owned()
-        } else if p.waiting_for_approval(core.device.now_ms()) {
-            tr("Waiting for the board owner to let you in.").into_owned()
-        } else {
-            tr("Connecting").into_owned()
-        }
-    })
+    if !asked && crate::keep::link_role(core, board).is_some() { return None; }
+    (asked || core.access.pending.contains_key(board) || crate::keep::link_refused(core, board))
+        .then(|| crate::panels::share::guest_state(core, board).heading)
 }
 
 pub(crate) fn queue_board_avatars(core: &mut Core, board: &str, effects: &mut Vec<Effect>) {
+    cut!();
     if let Some(rec) = record(core, board) {
         for member in &rec.body.members {
             core.queue_avatar_fetch(&member.picture, effects);
@@ -1500,7 +1688,7 @@ pub(crate) fn queue_board_avatars(core: &mut Core, board: &str, effects: &mut Ve
 fn publish(core: &mut Core, current: &SignedAccess, mut body: AccessBody) -> Result<Vec<Effect>> {
     let me = core.device.node_id();
     let now = core.device.now_ms();
-    ensure!(can_manage_at(current, &me, now), "{}", tr("Only the board owner or a manager can change access."));
+    ensure!(can_manage_at(current, &me, now), "{}", tr("Only owners and managers can change access."));
     body.rev = current.body.rev.checked_add(1).context("Access revision overflow")?;
     // Keep v1 byte compatibility (`at_ms = None`, empty `Member.sub`) while no v2 feature is used
     // and not all connected peers are confirmed `CAP_SHARE2`.
@@ -1519,9 +1707,50 @@ fn publish(core: &mut Core, current: &SignedAccess, mut body: AccessBody) -> Res
     }
     let signed = sign(core, body)?;
     verify_next_at(current, &signed, now)?;
-    save(core, signed.clone())?;
     let board = signed.body.board.clone();
-    let mut effects = broadcast(core, current, signed);
+    let mut effects = Vec::new();
+    if crate::linked_images::native_supported(core)
+        && !crate::linked_images::is_shared(core, &board)
+        && (signed.body.members.len() != 1 || !signed.body.links.is_empty()
+            || !signed.body.guests.is_empty() || !signed.body.domains.is_empty()
+            || !signed.body.pending_owner.is_empty())
+    {
+        let guest_link_added = signed.body.links.len() > current.body.links.len();
+        let ids = if core.board_id.as_deref() == Some(board.as_str()) {
+            core.board.as_ref().context(tr("No board is open."))?.items().into_iter()
+                .filter(|node| crate::linked_images::carry::active_link(node).is_some())
+                .map(|node| node.id.clone()).collect::<Vec<_>>()
+        } else {
+            let bytes = core.store.read(&format!("boards/{board}/doc.loro")).context(tr("Board not found on device"))?;
+            let doc = ref_editor::Editor::from_snapshot(&bytes)?.view()?;
+            ensure!(!doc.items.iter().any(|node| crate::linked_images::carry::active_link(node).is_some()),
+                "{}", tr("Open a library board before sharing it."));
+            Vec::new()
+        };
+        if !ids.is_empty() {
+            // New guest links must finish their worker before entering publication.
+            if guest_link_added {
+                let names = ids.iter().filter_map(|id| {
+                    let node = core.board.as_ref()?.get(id)?;
+                    let link = crate::linked_images::carry::active_link(node)?;
+                    Some(crate::linked_images::carry::original_source(core, &board, node, link).name)
+                }).collect::<Vec<_>>().join(", ");
+                anyhow::bail!("{}", crate::linked_images::trf_dyn(
+                    crate::linked_images::text::SHARE_REFUSED, &[("names", &names)],
+                ));
+            }
+            let embed = crate::linked_images::embed_items(core, &ids).map_err(|error| anyhow::anyhow!(
+                crate::linked_images::trf_dyn(crate::linked_images::text::SHARE_REFUSED, &[("names", &error.to_string())])
+            ))?;
+            effects.extend(embed);
+            crate::linked_images::carry::save_before_sharing(core, &board)?;
+        } else if guest_link_added && core.board_id.as_deref() == Some(board.as_str()) && core.library.dirty {
+            // An earlier worker may have embedded the items before a failed save.
+            crate::linked_images::carry::save_before_sharing(core, &board)?;
+        }
+    }
+    save(core, signed.clone())?;
+    effects.extend(broadcast(core, current, signed));
     // An endorsing commit made by `save` goes out now, after `Allow` (never to the one who lost access).
     effects.extend(crate::sync::send_unsent(core, &board));
     queue_board_avatars(core, &board, &mut effects);
@@ -1554,20 +1783,20 @@ fn owner_record(core: &Core, board: &str) -> Result<SignedAccess> {
     ensure!(
         can_manage_at(&current, &core.device.node_id(), core.device.now_ms()),
         "{}",
-        tr("Only the board owner or a manager can change access.")
+        tr("Only owners and managers can change access.")
     );
     Ok(current)
 }
 
 /// Invite an account by Google email, without admitting any unverified device.
 pub fn invite(core: &mut Core, board: &str, email: &str, role: Role) -> Result<Vec<Effect>> {
-    ensure!(role != Role::Owner, "{}", tr("A board has one owner."));
+    ensure!(role != Role::Owner, "{}", tr("One owner per board"));
     let email = email.trim().to_lowercase();
     ensure!(email.len() <= 254 && !email.contains(char::is_whitespace)
         && email.split_once('@').is_some_and(|(a, b)| !a.is_empty() && b.contains('.')),
         "{}", tr("Enter a valid email address."));
     let current = owner_record(core, board)?;
-    ensure!(current.body.members.iter().all(|m| m.email != email), "{}", tr("That person already has access."));
+    ensure!(current.body.members.iter().all(|m| m.email != email), "{}", tr("Access already granted"));
     let mut body = current.body.clone();
     body.members.push(Member {
         email, name: String::new(), role, nodes: vec![], picture: String::new(),
@@ -1578,12 +1807,12 @@ pub fn invite(core: &mut Core, board: &str, email: &str, role: Role) -> Result<V
 
 /// Change an existing non-owner account's permission.
 pub fn set_role(core: &mut Core, board: &str, email: &str, role: Role) -> Result<Vec<Effect>> {
-    ensure!(role != Role::Owner, "{}", tr("A board has one owner."));
+    ensure!(role != Role::Owner, "{}", tr("One owner per board"));
     let current = owner_record(core, board)?;
     let mut body = current.body.clone();
     let member = body.members.iter_mut().find(|m| m.email == email.trim().to_lowercase())
-        .context(tr("That person has no access."))?;
-    ensure!(member.role != Role::Owner, "{}", tr("The owner's access cannot be changed."));
+        .context(tr("No access"))?;
+    ensure!(member.role != Role::Owner, "{}", tr("Owner access is required."));
     member.role = role;
     publish(core, &current, body)
 }
@@ -1593,7 +1822,7 @@ pub fn set_member_expiry(core: &mut Core, board: &str, email: &str, expires_ms: 
     let current = owner_record(core, board)?;
     let mut body = current.body.clone();
     let member = body.members.iter_mut().find(|m| m.email == email.trim().to_lowercase())
-        .context(tr("That person has no access."))?;
+        .context(tr("No access"))?;
     ensure!(member.role != Role::Owner, "The owner's access cannot expire.");
     member.expires_ms = expires_ms;
     publish(core, &current, body)
@@ -1604,7 +1833,7 @@ pub fn set_guest_expiry(core: &mut Core, board: &str, node: &str, expires_ms: Op
     let current = owner_record(core, board)?;
     let mut body = current.body.clone();
     let guest = body.guests.iter_mut().find(|g| g.node == node)
-        .context(tr("That person has no access."))?;
+        .context(tr("No access"))?;
     guest.expires_ms = expires_ms;
     publish(core, &current, body)
 }
@@ -1643,7 +1872,7 @@ pub fn remove(core: &mut Core, board: &str, email: &str) -> Result<Vec<Effect>> 
     let current = owner_record(core, board)?;
     let mut body = current.body.clone();
     let index = body.members.iter().position(|m| m.email == email.trim().to_lowercase())
-        .context(tr("That person has no access."))?;
+        .context(tr("No access"))?;
     ensure!(body.members[index].role != Role::Owner, "{}", tr("The owner cannot be removed."));
     body.members.remove(index);
     publish(core, &current, body)
@@ -1652,6 +1881,7 @@ pub fn remove(core: &mut Core, board: &str, email: &str) -> Result<Vec<Effect>> 
 fn requests_path(board: &str) -> String { format!("access/{board}.requests.json") }
 
 fn save_requests(core: &Core, board: &str) {
+    touch();
     let Some(reqs) = core.access.requests.get(board) else {
         let _ = core.store.remove(&requests_path(board));
         return;
@@ -1668,7 +1898,7 @@ fn save_requests(core: &Core, board: &str) {
             let meta = meta_map.and_then(|m| m.get(&r.node));
             let requested_role = meta
                 .map(|m| m.requested_role)
-                .or_else(|| core.access.request_roles.get(&r.node).copied())
+                .or_else(|| core.access.request_roles.get(&role_key(board, &r.node)).copied())
                 .unwrap_or(Role::Viewer);
             PersistedRequest {
                 node: r.node.clone(),
@@ -1692,7 +1922,11 @@ fn save_requests(core: &Core, board: &str) {
 
 /// Load persisted pending join/upgrade requests for `board` (once), then prune the queue: the 30-day
 /// deadline and stale upgrades are enforced on every call, not only on the first load.
+/// The role picked for one request: the same device may ask for several boards.
+pub(crate) fn role_key(board: &str, node: &str) -> String { format!("{board}/{node}") }
+
 pub(crate) fn load_requests(core: &mut Core, board: &str) {
+    cut!();
     if !crate::sync::valid_board_id(board) {
         return;
     }
@@ -1711,7 +1945,10 @@ pub(crate) fn load_requests(core: &mut Core, board: &str) {
                 if reqs.len() >= MAX_REQUESTS && !reqs.contains_key(&item.node) {
                     break;
                 }
-                core.access.request_roles.entry(item.node.clone()).or_insert(item.requested_role);
+                // A plain request names no role; the dialog's default applies, as when it arrived.
+                if item.upgrade || item.link.is_some() {
+                    core.access.request_roles.entry(role_key(board, &item.node)).or_insert(item.requested_role);
+                }
                 metas.entry(item.node.clone()).or_insert(RequestMeta {
                     requested_role: item.requested_role,
                     upgrade: item.upgrade,
@@ -1729,9 +1966,23 @@ pub(crate) fn load_requests(core: &mut Core, board: &str) {
     prune_requests(core, board);
 }
 
+/// Whether a queued request, `(asked at, upgrade, wanted role)`, no longer waits for an answer.
+fn stale_request(current: Option<&SignedAccess>, node: &str, meta: Option<(u64, bool, Role)>, now: u64) -> bool {
+    if meta.is_some_and(|(at, ..)| at > 0 && now.saturating_sub(at) >= REQUEST_TTL_MS) {
+        return true;
+    }
+    let Some(record) = current else { return false };
+    let active = active_role_of(record, node, now);
+    match meta {
+        Some((_, true, wanted)) => active.is_none_or(|role| role_rank(role) >= role_rank(wanted)),
+        _ => active.is_some(),
+    }
+}
+
 /// Drop expired and no-longer-applicable requests from a running `Core` and persist the removal, so
 /// a stale request can neither hold one of the 50 slots nor still be approved.
 pub(crate) fn prune_requests(core: &mut Core, board: &str) {
+    cut!();
     let now = core.device.now_ms();
     let current = record(core, board);
     let Some(reqs) = core.access.requests.get(board) else { return };
@@ -1739,18 +1990,9 @@ pub(crate) fn prune_requests(core: &mut Core, board: &str) {
     let stale: Vec<String> = reqs
         .values()
         .filter(|r| {
-            let meta = metas.and_then(|m| m.get(&r.node));
-            if meta.is_some_and(|m| m.at_ms > 0 && now.saturating_sub(m.at_ms) >= REQUEST_TTL_MS) {
-                return true;
-            }
-            let Some(rec) = &current else { return false };
-            let active = active_role_of(rec, &r.node, now);
-            if meta.is_some_and(|m| m.upgrade) {
-                let Some(cur) = active else { return true };
-                role_rank(cur) >= role_rank(meta.map_or(Role::Viewer, |m| m.requested_role))
-            } else {
-                active.is_some()
-            }
+            let meta = metas.and_then(|m| m.get(&r.node))
+                .map(|m| (m.at_ms, m.upgrade, m.requested_role));
+            stale_request(current.as_ref(), &r.node, meta, now)
         })
         .map(|r| r.node.clone())
         .collect();
@@ -1788,7 +2030,7 @@ pub(crate) fn is_upgrade_request(core: &Core, board: &str, node: &str) -> bool {
 
 /// Admit a verified pending device with the selected permission, or upgrade an existing person in place.
 pub fn approve(core: &mut Core, board: &str, node: &str, role: Role) -> Result<Vec<Effect>> {
-    ensure!(role != Role::Owner, "{}", tr("A board has one owner."));
+    ensure!(role != Role::Owner, "{}", tr("One owner per board"));
     let current = owner_record(core, board)?;
     load_requests(core, board);
     let request = core.access.requests.get(board).and_then(|r| r.get(node)).cloned()
@@ -1807,7 +2049,7 @@ pub fn approve(core: &mut Core, board: &str, node: &str, role: Role) -> Result<V
         if let Some(member) = body.members.iter_mut().find(|m| {
             m.nodes.iter().any(|n| n == node) || member_identity_matches(m, &request.user)
         }) {
-            ensure!(member.role != Role::Owner, "{}", tr("The owner's access cannot be changed."));
+            ensure!(member.role != Role::Owner, "{}", tr("Owner access is required."));
             member.role = role;
             if member_expired(member, now) {
                 member.expires_ms = None;
@@ -1826,7 +2068,7 @@ pub fn approve(core: &mut Core, board: &str, node: &str, role: Role) -> Result<V
                 guest.expires_ms = None;
             }
         } else {
-            anyhow::bail!("{}", tr("That person has no access."));
+            anyhow::bail!("{}", tr("No access"));
         }
     } else {
         if let Some(link) = &request.link
@@ -1902,7 +2144,8 @@ pub fn deny(core: &mut Core, board: &str, node: &str) -> Result<Vec<Effect>> {
         })
     } else {
         send(board, node, &Message::Denied {
-            reason: tr("The owner declined your request.").into_owned(),
+            reason: tr("Request declined").into_owned(),
+            sign_in: false,
         })
     };
     Ok(vec![msg, Effect::View])
@@ -1918,7 +2161,7 @@ pub fn request_upgrade(core: &mut Core, board: &str, role: Role) -> Result<Vec<E
     let me = core.device.node_id();
     let now = core.device.now_ms();
     let my_role = active_role_of(&current, &me, now)
-        .context(tr("You no longer have access to this board."))?;
+        .context(tr("Access removed"))?;
     ensure!(role_rank(role) > role_rank(my_role), "You already have this level of access.");
     let msg = Message::RequestUpgrade {
         role,
@@ -1932,6 +2175,35 @@ pub fn request_upgrade(core: &mut Core, board: &str, role: Role) -> Result<Vec<E
     core.access.upgrade_pending.insert(board.into(), role);
     effects.push(Effect::View);
     Ok(effects)
+}
+
+/// Ask the board's signers for a link this device may pass on.
+pub(crate) fn ask_invite(core: &mut Core, board: &str) -> Result<Vec<Effect>> {
+    let current = record(core, board).context(tr("This board is not shared yet."))?;
+    let me = core.device.node_id();
+    let mut effects: Vec<Effect> = signers(&current.body)
+        .into_iter()
+        .filter(|n| n != &me)
+        .map(|n| send(board, &n, &Message::AskInvite))
+        .collect();
+    core.access.invite_asked.insert(board.into());
+    effects.push(Effect::View);
+    Ok(effects)
+}
+
+/// A signer sends `node` a link to pass on.
+pub(crate) fn send_invite_link(board: &str, node: &str, url: &str) -> Vec<Effect> {
+    cut!();
+    vec![send(board, node, &Message::InviteLink { url: url.to_owned() })]
+}
+
+/// Forget one member's ask (answered or dismissed).
+pub(crate) fn drop_invite_ask(core: &mut Core, board: &str, node: &str) {
+    cut!();
+    if let Some(asks) = core.access.invite_asks.get_mut(board) {
+        asks.remove(node);
+        if asks.is_empty() { core.access.invite_asks.remove(board); }
+    }
 }
 
 fn handle_request_upgrade(
@@ -2054,7 +2326,7 @@ fn handle_request_upgrade(
             node.into(),
             RequestMeta { requested_role: role, upgrade: true, at_ms: now },
         );
-        core.access.request_roles.insert(node.into(), role);
+        core.access.request_roles.insert(role_key(board, node), role);
         core.access.dismissed_alert.remove(board);
         core.queue_avatar_fetch(&pic, &mut effects);
         save_requests(core, board);
@@ -2083,6 +2355,7 @@ pub(crate) fn on_message(core: &mut Core, board: &str, node: &str, bytes: &[u8])
                         Ok(vec![send(board, node, &Message::Denied {
                             reason: tr("Google could not confirm your account. \
                                 Sign in again, then reopen the invite link.").into_owned(),
+                            sign_in: true,
                         })])
                     }
                 }
@@ -2152,6 +2425,34 @@ pub(crate) fn on_message(core: &mut Core, board: &str, node: &str, bytes: &[u8])
             if rate_limited(core, board, node) { return Ok(vec![]); }
             handle_request_upgrade(core, board, node, &current, role, token, true)
         }
+        Message::AskInvite => {
+            let Some(current) = record(core, board) else { return Ok(vec![]) };
+            let now = core.device.now_ms();
+            if !can_manage_at(&current, &core.device.node_id(), now) || active_role_of(&current, node, now).is_none() {
+                return Ok(vec![]);
+            }
+            if rate_limited(core, board, node) { return Ok(vec![]); }
+            let asks = core.access.invite_asks.entry(board.into()).or_default();
+            if asks.len() < MAX_REQUESTS { asks.insert(node.into()); }
+            Ok(vec![Effect::View])
+        }
+        Message::InviteLink { url } => {
+            // Only a signer of this board may hand out its links, and only one of this board.
+            if !record(core, board).is_some_and(|r| can_manage(&r, node))
+                || !url.starts_with(&format!("{}{board}#", crate::sync::LINK_BASE))
+                || url.len() > 4096
+            {
+                return Ok(vec![]);
+            }
+            core.access.invite_asked.remove(board);
+            core.access.invite_links.insert(board.into(), url);
+            crate::panels::toasts::push_notice(
+                core,
+                tr("Link ready"),
+                tr("You got a link to pass on. Copy it in Share."),
+            );
+            Ok(vec![Effect::View])
+        }
         Message::UpgradeDenied { reason } => {
             if !record(core, board).is_some_and(|r| can_manage(&r, node)) {
                 return Ok(vec![]);
@@ -2161,39 +2462,68 @@ pub(crate) fn on_message(core: &mut Core, board: &str, node: &str, bytes: &[u8])
             crate::panels::toasts::push_notice(core, "Access request declined", message);
             Ok(vec![Effect::View])
         }
-        Message::Recover { key, signature } => {
+        Message::Recover { key, signature, since } => {
             let Some(current) = record(core, board) else { return Ok(vec![]) };
             if rate_limited(core, board, node) { return Ok(vec![]); }
             let challenge = recovery_challenge(board, node);
             if current.body.recovery.contains(&key) && verify_node_signature(&key, &challenge, &signature) {
                 // A legacy peer cannot deserialize or re-sign a v2 record: withhold it like `peer_seen`.
                 if !current.body.uses_v2() || peer_has_share2(core, board, node) {
-                    return Ok(vec![send(board, node, &Message::Record(current))]);
+                    let Some(since) = since else { return Ok(vec![send(board, node, &Message::Record(current))]) };
+                    return Ok(history_after(core, board, &current, since).into_iter()
+                        .map(|list| send(board, node, &Message::History(list))).collect());
                 }
                 return Ok(vec![]);
             }
-            Ok(vec![send(board, node, &Message::Denied { reason: tr("That recovery key does not belong to this board.").into_owned() })])
+            Ok(vec![send(board, node, &Message::Denied { reason: tr("Key for another board").into_owned(), sign_in: false })])
         }
-        Message::Denied { reason } => {
-            if core.access.pending.get(board).is_none_or(|p| p.owner != node) { return Ok(vec![]); }
+        Message::Denied { .. } if !core.access.pending.contains_key(board) && crate::devsync::joining(core, board) => {
+            // The answer to this account's `Recover`. Only people who may change access can tell.
+            let knows = record(core, board).is_some_and(|r| can_manage_at(&r, node, core.device.now_ms()));
+            Ok(if knows { crate::devsync::join_lost(core, board) } else { Vec::new() })
+        }
+        Message::Denied { reason, sign_in } => {
+            let Some(pending) = core.access.pending.get(board).filter(|p| p.owner == node) else { return Ok(vec![]) };
+            // Older owners send only the text, in their own language.
+            let unconfirmed = "Google could not confirm your account. Sign in again, then reopen the invite link.";
+            if pending.grant.is_none() && !pending.approval_confirmed
+                && (sign_in || crate::i18n::is_text(&reason, unconfirmed))
+            {
+                core.access.token_refused = true;
+                return Ok(need_sign_in(core, board));
+            }
+            let declined = "The owner declined your request.";
+            let heading = if pending.approval_confirmed || reason == declined || reason == tr("Request declined") {
+                tr("Request declined").into_owned()
+            } else if pending.grant.is_some() {
+                // Nobody looked at this join: the link itself expired or was turned off.
+                tr("Link unavailable").into_owned()
+            } else {
+                reason.chars().take(200).collect()
+            };
             core.access.auto_open.remove(board);
             core.access.password_required.remove(board);
             core.access.password_error.remove(board);
             core.access.link_url_secrets.remove(board);
             let mut effects = crate::sync::leave(core, board);
-            let message: String = reason.chars().take(200).collect();
-            core.access.notice.insert(board.into(), message.clone());
-            crate::panels::toasts::push_error(core, tr("Access declined"), message.clone());
+            core.access.notice.insert(board.into(), heading.clone());
+            // The join card says it when it is open; a join waiting in the background says it in a toast.
+            let card = core.caps.library && core.dialog == Some(crate::ui::Panel::Share)
+                && core.access.share_board.as_deref().or(core.board_id.as_deref()) == Some(board);
+            if !card {
+                let detail = crate::panels::share::ended_detail(&heading).unwrap_or_default();
+                crate::panels::toasts::push_warn(core, heading.clone(), detail);
+            }
             if core.board_id.as_deref() == Some(board) && !core.caps.library {
-                effects.extend(show_ended(core, board, message));
+                effects.extend(show_ended(core, board, heading));
             } else if core.board_id.as_deref() == Some(board) {
                 crate::library::release_writer(core, board);
                 core.board = None;
                 core.board_id = None;
                 core.selection.clear();
                 core.popover = None;
-                if core.dialog == Some(crate::ui::Panel::Share) {
-                    core.dialog = None;
+                if card {
+                    core.access.share_board = Some(board.to_owned());
                 }
                 effects.push(Effect::BoardChanged);
             }
@@ -2335,6 +2665,13 @@ fn apply_records(core: &mut Core, board: &str, sender: &str, mut list: Vec<Signe
     let Some(incoming) = current.filter(|c| before.as_ref().is_none_or(|b| b.body.rev < c.body.rev)) else {
         return Ok(effects);
     };
+    record_applied(core, board, sender, before, incoming, effects)
+}
+
+/// What follows a record of another device that was saved: peers, the transport, and this device's own rights.
+fn record_applied(core: &mut Core, board: &str, sender: &str, before: Option<SignedAccess>, incoming: SignedAccess,
+    mut effects: Vec<Effect>) -> Result<Vec<Effect>> {
+    let me = core.device.node_id();
     for member in &incoming.body.members {
         core.queue_avatar_fetch(&member.picture, &mut effects);
     }
@@ -2343,6 +2680,7 @@ fn apply_records(core: &mut Core, board: &str, sender: &str, mut list: Vec<Signe
     let admitted = my_role_now.is_some();
     let was_pending = core.access.pending.remove(board).is_some();
     if admitted {
+        forget_waiting(core, board);
         let _ = core.store.remove(&join_link_path(board));
         core.access.password_required.remove(board);
         core.access.password_error.remove(board);
@@ -2395,8 +2733,15 @@ fn apply_records(core: &mut Core, board: &str, sender: &str, mut list: Vec<Signe
         if !my_role_now.is_some_and(Role::comments) && comments_unsent {
             effects.extend(crate::sync::discard_unsent_comments(core, board, true));
         }
+        // The board went to another account: its card goes while the keep record still names this device an owner.
+        effects.extend(crate::devsync::card_delete(core, board));
         // Held keep records may be trusted now; a signer device brings the keep record in step.
         effects.extend(crate::keep::reconcile(core, board));
+    } else if can_join(core, board) {
+        // Newer records for a device of this account that is about to join: `devsync` goes on from them.
+        effects.extend(crate::keep::reconcile(core, board));
+    } else if crate::devsync::joining(core, board) {
+        effects.extend(crate::devsync::join_lost(core, board));
     } else {
         let expired = role_of(&incoming, &me).is_some();
         let had_unsent = !core.caps.library
@@ -2410,7 +2755,7 @@ fn apply_records(core: &mut Core, board: &str, sender: &str, mut list: Vec<Signe
                 tr("Your changes made offline were not saved because your access changed.").into_owned(),
             )
         } else {
-            (tr("Access removed"), tr("The owner removed your access to this board.").into_owned())
+            (tr("Access removed"), tr("You no longer have access to this board").into_owned())
         };
         effects.extend(end_local_access(core, board, &title, message, had_unsent));
     }
@@ -2425,6 +2770,7 @@ fn forget_record(core: &mut Core, board: &str) {
     let _ = core.store.remove(&format!("access/{board}.json"));
     let _ = core.store.remove(&format!("access/{board}.log.json"));
     let _ = core.store.remove(&format!("access/{board}.pin.json"));
+    touch();
 }
 
 pub(crate) fn sha256_hex(text: &str) -> String { hex_of(&Sha256::digest(text.as_bytes())) }
@@ -2463,6 +2809,7 @@ pub fn derive_link_auth(board: &str, link_id: &str, url_secret: &str, password: 
 
 /// Submit a hand-typed password for a pending password-protected link join and retry the join request.
 pub fn submit_link_password(core: &mut Core, board: &str, password: &str) -> Vec<Effect> {
+    cut!();
     let Some((owner, link_id, current_secret)) = core
         .access
         .pending
@@ -2520,7 +2867,8 @@ fn link_join(
         .cloned();
     let Some(entry) = candidate else {
         return Ok(vec![send(board, node, &Message::Denied {
-            reason: tr("This invite link no longer works. Ask for a new one.").into_owned(),
+            reason: tr("Link unavailable").into_owned(),
+            sign_in: false,
         })]);
     };
     if entry.secret_hash != sha256_hex(secret) {
@@ -2528,7 +2876,8 @@ fn link_join(
             return Ok(vec![send(board, node, &Message::PasswordRequired { link: entry.id })]);
         }
         return Ok(vec![send(board, node, &Message::Denied {
-            reason: tr("This invite link no longer works. Ask for a new one.").into_owned(),
+            reason: tr("Link unavailable").into_owned(),
+            sign_in: false,
         })]);
     }
     if active_role_of(current, node, now).is_some() {
@@ -2602,7 +2951,7 @@ fn link_join(
                 node.into(),
                 RequestMeta { requested_role: entry.role, upgrade: false, at_ms: now },
             );
-            core.access.request_roles.insert(node.into(), entry.role);
+            core.access.request_roles.insert(role_key(board, node), entry.role);
             core.access.dismissed_alert.remove(board);
             core.queue_avatar_fetch(&pic, &mut effects);
             save_requests(core, board);
@@ -2627,12 +2976,14 @@ fn join_link_path(board: &str) -> String { format!("access/{board}.join") }
 /// The guest link this device opened for `board` and was not admitted by yet. Reopening the board opens it
 /// again, so a guest that only reached the board through the keeper stays a guest.
 pub(crate) fn join_link(core: &Core, board: &str) -> Option<String> {
+    cut!();
     core.store.read(&join_link_path(board)).and_then(|b| String::from_utf8(b).ok())
 }
 
 /// Save the grant link of `board` with its inviter ticket cut down to the inviter's node id: the ticket's
 /// addresses are unverified until a signed record admits this device, so a replay never dials them.
 pub(crate) fn save_join_link(core: &Core, board: &str, link: &str) {
+    cut!();
     let link = match crate::sync::parse_board_link(link).ok().and_then(|l| l.peer) {
         Some(ticket) => match crate::sync::peer_node(&ticket) {
             Some(node) => link.replacen(&ticket, &node, 1),
@@ -2645,9 +2996,16 @@ pub(crate) fn save_join_link(core: &Core, board: &str, link: &str) {
 
 fn peer_ticket_path(board: &str) -> String { format!("access/{board}.peer") }
 
+/// The inviter ticket this device joined `board` with, while the join is still held.
+pub(crate) fn held_link_ticket<'a>(core: &'a Core, board: &str) -> Option<&'a str> {
+    cut!();
+    core.access.link_peers.get(board).map(String::as_str)
+}
+
 /// Hold the dial ticket of the device whose link opened `board` (its addresses at that time) until
 /// [`confirm_peer_ticket`] can save it. A link alone proves nothing: it may be modified or not yet admitted.
 pub(crate) fn offer_peer_ticket(core: &mut Core, board: &str, ticket: &str) {
+    cut!();
     core.access.link_peers.insert(board.to_owned(), ticket.to_owned());
     confirm_peer_ticket(core, board);
 }
@@ -2655,6 +3013,7 @@ pub(crate) fn offer_peer_ticket(core: &mut Core, board: &str, ticket: &str) {
 /// Save the held inviter ticket of `board` once a verified access record lists this device and the
 /// ticket's node as a current member.
 pub(crate) fn confirm_peer_ticket(core: &mut Core, board: &str) {
+    cut!();
     let Some(ticket) = core.access.link_peers.get(board) else { return };
     let Some(node) = crate::sync::peer_node(ticket) else {
         core.access.link_peers.remove(board);
@@ -2674,12 +3033,14 @@ pub(crate) fn confirm_peer_ticket(core: &mut Core, board: &str) {
 
 /// Forget the held and saved inviter ticket of `board` (leave, sign-out).
 pub(crate) fn drop_peer_ticket(core: &mut Core, board: &str) {
+    cut!();
     core.access.link_peers.remove(board);
     let _ = core.store.remove(&peer_ticket_path(board));
 }
 
 /// Forget every held and saved inviter ticket, of open and closed boards alike (sign-out).
 pub(crate) fn drop_all_peer_tickets(core: &mut Core) {
+    cut!();
     core.access.link_peers.clear();
     for name in core.store.list("access") {
         if name.ends_with(".peer") {
@@ -2742,6 +3103,7 @@ fn save_link_secrets(core: &Core, board: &str) -> Result<()> {
 /// URL secret for `link` (carried in `#s=`), if created on this device.
 #[allow(dead_code)]
 pub(crate) fn link_url_secret(core: &Core, board: &str, link: &str) -> Option<String> {
+    cut!();
     if let Some(map) = core.access.link_secrets.get(board) {
         return map.get(link).cloned();
     }
@@ -2755,6 +3117,7 @@ pub(crate) fn link_url_secret(core: &Core, board: &str, link: &str) -> Option<St
 /// Derived auth secret for `link` (used for `secret_hash` and keeper `link_key`), if created on this device.
 #[allow(dead_code)]
 pub(crate) fn link_auth_secret(core: &Core, board: &str, link: &str) -> Option<String> {
+    cut!();
     if let Some(auth) = core.access.link_auth_secrets.get(board).and_then(|m| m.get(link)) {
         return Some(auth.clone());
     }
@@ -2770,6 +3133,7 @@ pub(crate) fn link_auth_secret(core: &Core, board: &str, link: &str) -> Option<S
 
 /// The full guest link for a link this device created, or `None` when its secret is not here.
 pub(crate) fn guest_link_url(core: &mut Core, board: &str, link: &str) -> Option<String> {
+    cut!();
     load_link_secrets(core, board);
     let secret = core.access.link_secrets.get(board)?.get(link)?.clone();
     let peer = crate::sync::ticket_for(core, board)
@@ -2790,13 +3154,7 @@ pub(crate) fn guest_link_url(core: &mut Core, board: &str, link: &str) -> Option
     Some(url)
 }
 
-fn create_link_inner(
-    core: &mut Core,
-    board: &str,
-    role: Role,
-    approval: bool,
-    expiry: LinkExpiry,
-) -> Result<(String, Vec<Effect>)> {
+fn check_new_link(core: &Core, board: &str, role: Role) -> Result<SignedAccess> {
     ensure!(
         matches!(role, Role::Editor | Role::Commenter | Role::Viewer),
         "{}",
@@ -2806,8 +3164,26 @@ fn create_link_inner(
     ensure!(
         current.body.links.iter().filter(|l| !l.revoked).count() < 20,
         "{}",
-        tr("Revoke an old link before creating another.")
+        tr("Turn off an old link first.")
     );
+    Ok(current)
+}
+
+pub(crate) fn before_guest_link(
+    core: &mut Core, board: &str, role: Role, after: crate::linked_images::carry::ShareAfter,
+) -> Result<Option<Vec<Effect>>> {
+    check_new_link(core, board, role)?;
+    Ok(crate::linked_images::carry::before_share(core, board, after))
+}
+
+fn create_link_inner(
+    core: &mut Core,
+    board: &str,
+    role: Role,
+    approval: bool,
+    expiry: LinkExpiry,
+) -> Result<(String, Vec<Effect>)> {
+    let current = check_new_link(core, board, role)?;
     let id = hex_of(&random_bytes(core, "link-id")[..6]);
     let secret = hex_of(&random_bytes(core, "link-secret")[..20]);
     let mut body = current.body.clone();
@@ -2840,12 +3216,17 @@ fn create_link_inner(
 
 /// Create a guest link (expires in 7 days) and copy it.
 pub fn create_link(core: &mut Core, board: &str, role: Role, approval: bool) -> Result<Vec<Effect>> {
+    if let Some(effects) = before_guest_link(
+        core, board, role, crate::linked_images::carry::ShareAfter::CreateLink(role, approval),
+    )? {
+        return Ok(effects);
+    }
     let (id, mut effects) = create_link_inner(core, board, role, approval, LinkExpiry::Days7)?;
     if let Some(url) = guest_link_url(core, board, &id) {
         crate::panels::toasts::push_notice(
             core,
-            tr("Guest link copied"),
-            tr("Anyone with this link can join until it expires or you revoke it."),
+            tr("Link copied"),
+            "",
         );
         effects.push(Effect::Copy(url));
     }
@@ -2874,7 +3255,7 @@ pub fn set_link_expiry(core: &mut Core, board: &str, link: &str, expiry: LinkExp
     let current = owner_record(core, board)?;
     let mut body = current.body.clone();
     let entry = body.links.iter_mut().find(|l| l.id == link && !l.revoked)
-        .context(tr("That link no longer exists."))?;
+        .context(tr("Link unavailable"))?;
     entry.expires_ms = expiry.expires_at(core.device.now_ms());
     publish(core, &current, body)
 }
@@ -2884,7 +3265,7 @@ pub fn set_link_approval(core: &mut Core, board: &str, link: &str, approval: boo
     let current = owner_record(core, board)?;
     let mut body = current.body.clone();
     let entry = body.links.iter_mut().find(|l| l.id == link && !l.revoked)
-        .context(tr("That link no longer exists."))?;
+        .context(tr("Link unavailable"))?;
     entry.approval = approval;
     publish(core, &current, body)
 }
@@ -2905,7 +3286,7 @@ pub fn set_link_password(core: &mut Core, board: &str, link: &str, password: Opt
     let auth_secret = derive_link_auth(board, link, &url_secret, pw);
     let mut body = current.body.clone();
     let entry = body.links.iter_mut().find(|l| l.id == link && !l.revoked)
-        .context(tr("That link no longer exists."))?;
+        .context(tr("Link unavailable"))?;
     entry.secret_hash = sha256_hex(&auth_secret);
     entry.has_password = !pw.is_empty();
     let prev_auth = core
@@ -2933,7 +3314,7 @@ pub fn set_link_password(core: &mut Core, board: &str, link: &str, password: Opt
 pub fn revoke_link(core: &mut Core, board: &str, link: &str) -> Result<Vec<Effect>> {
     let current = owner_record(core, board)?;
     let mut body = current.body.clone();
-    let entry = body.links.iter_mut().find(|l| l.id == link).context(tr("That link no longer exists."))?;
+    let entry = body.links.iter_mut().find(|l| l.id == link).context(tr("Link unavailable"))?;
     entry.revoked = true;
     publish(core, &current, body)
 }
@@ -2947,7 +3328,7 @@ pub fn set_guest_role(core: &mut Core, board: &str, node: &str, role: Role) -> R
     );
     let current = owner_record(core, board)?;
     let mut body = current.body.clone();
-    body.guests.iter_mut().find(|g| g.node == node).context(tr("That person has no access."))?.role = role;
+    body.guests.iter_mut().find(|g| g.node == node).context(tr("No access"))?.role = role;
     publish(core, &current, body)
 }
 
@@ -2957,27 +3338,49 @@ pub fn remove_guest(core: &mut Core, board: &str, node: &str) -> Result<Vec<Effe
     let mut body = current.body.clone();
     let before = body.guests.len();
     body.guests.retain(|g| g.node != node);
-    ensure!(body.guests.len() < before, "{}", tr("That person has no access."));
+    ensure!(body.guests.len() < before, "{}", tr("No access"));
     publish(core, &current, body)
+}
+
+/// The people `board` can be given to: email, name, and whether they have opened it (only then they can take it).
+pub(crate) fn heirs(core: &Core, board: &str) -> Vec<(String, String, bool)> {
+    let Some(record) = record(core, board) else { return Vec::new() };
+    let now = core.device.now_ms();
+    record.body.members.iter()
+        .filter(|m| m.role != Role::Owner && !m.email.is_empty() && !member_expired(m, now))
+        .map(|m| (m.email.clone(), display_name(&m.name, &m.email), !m.nodes.is_empty()))
+        .collect()
+}
+
+/// Who was asked to take `board` over and has not answered.
+pub(crate) fn offered_to(core: &Core, board: &str) -> Option<String> {
+    let record = record(core, board)?;
+    let email = &record.body.pending_owner;
+    if email.is_empty() { return None; }
+    Some(record.body.members.iter().find(|m| m.email == *email)
+        .map_or_else(|| email.clone(), |m| display_name(&m.name, &m.email)))
 }
 
 /// Offer ownership to a member who has signed in on at least one device.
 pub fn transfer(core: &mut Core, board: &str, email: &str) -> Result<Vec<Effect>> {
     let current = owner_record(core, board)?;
-    ensure!(is_owner(&current, &core.device.node_id()), "{}", tr("Only the owner can transfer the board."));
+    ensure!(is_owner(&current, &core.device.node_id()), "{}", tr("Only the owner can transfer this board."));
     let email = email.trim().to_lowercase();
-    let member = current.body.members.iter().find(|m| m.email == email).context(tr("That person has no access."))?;
-    ensure!(member.role != Role::Owner, "{}", tr("That person already owns this board."));
-    ensure!(!member.nodes.is_empty(), "{}", tr("They need to open the board once before it can be transferred."));
+    let member = current.body.members.iter().find(|m| m.email == email).context(tr("No access"))?;
+    ensure!(member.role != Role::Owner, "{}", tr("Already the owner"));
+    ensure!(!member.nodes.is_empty(), "{}", tr("Ask them to open the board first."));
     let mut body = current.body.clone();
     body.pending_owner = email;
+    // The account's other devices must not act as the owner once the board is given away.
+    let linked = account_entries(core, board);
+    body.recovery.retain(|k| !linked.contains(k));
     publish(core, &current, body)
 }
 
 /// Withdraw an ownership offer that has not been accepted yet.
 pub fn cancel_transfer(core: &mut Core, board: &str) -> Result<Vec<Effect>> {
     let current = owner_record(core, board)?;
-    ensure!(is_owner(&current, &core.device.node_id()), "{}", tr("Only the owner can transfer the board."));
+    ensure!(is_owner(&current, &core.device.node_id()), "{}", tr("Only the owner can transfer this board."));
     let mut body = current.body.clone();
     body.pending_owner.clear();
     publish(core, &current, body)
@@ -2993,7 +3396,7 @@ pub fn accept_transfer(core: &mut Core, board: &str) -> Result<Vec<Effect>> {
         .members
         .iter()
         .any(|m| m.email == current.body.pending_owner && m.nodes.contains(&me) && !member_expired(m, now));
-    ensure!(!current.body.pending_owner.is_empty() && mine, "{}", tr("No ownership offer is waiting for you."));
+    ensure!(!current.body.pending_owner.is_empty() && mine, "{}", tr("No ownership offer"));
     let mut body = current.body.clone();
     for m in &mut body.members {
         if m.role == Role::Owner { m.role = Role::Manager; }
@@ -3042,11 +3445,13 @@ fn recovery_proof(secret: &[u8; 32], board: &str, node: &str) -> (String, String
 /// Make a recovery key for a board this device owns and hand it to the user as a text file.
 pub fn create_recovery(core: &mut Core, board: &str) -> Result<Vec<Effect>> {
     let current = owner_record(core, board)?;
-    ensure!(is_owner(&current, &core.device.node_id()), "{}", tr("Only the owner can make a recovery key."));
+    ensure!(is_owner(&current, &core.device.node_id()), "{}", tr("Ask the owner for a recovery key."));
     let secret = random_bytes(core, "recovery");
     let public = hex_of(ed25519_dalek::SigningKey::from_bytes(&secret).verifying_key().as_bytes());
     let mut body = current.body.clone();
-    body.recovery = vec![public];
+    let linked = account_entries(core, board);
+    body.recovery.retain(|k| linked.contains(k));
+    body.recovery.push(public);
     let mut effects = publish(core, &current, body)?;
     let title = board_title(core, board);
     let key: Vec<String> = hex_of(&secret).as_bytes().chunks(8).map(|c| String::from_utf8_lossy(c).into_owned()).collect();
@@ -3061,7 +3466,7 @@ pub fn create_recovery(core: &mut Core, board: &str) -> Result<Vec<Effect>> {
 /// Read a recovery key file: returns the board id and secret.
 pub fn parse_recovery(text: &str) -> Result<(String, [u8; 32])> {
     let field = |name: &str| text.lines().find_map(|l| l.trim().strip_prefix(name).map(|v| v.trim().to_owned()));
-    let invalid = || anyhow::anyhow!("{}", tr("This is not a MiRef recovery key."));
+    let invalid = || anyhow::anyhow!("{}", tr("Invalid recovery key"));
     let board = field("Board id:").filter(|b| crate::sync::valid_board_id(b)).ok_or_else(invalid)?;
     let digits: String = field("Key:").ok_or_else(invalid)?.chars().filter(char::is_ascii_hexdigit).collect();
     let secret: [u8; 32] = hex(&digits.to_lowercase()).and_then(|b| b.try_into().ok()).ok_or_else(invalid)?;
@@ -3070,6 +3475,7 @@ pub fn parse_recovery(text: &str) -> Result<(String, [u8; 32])> {
 
 /// Read a recovery key file the user picked.
 pub(crate) fn recover_file(core: &mut Core, bytes: Vec<u8>) -> Vec<Effect> {
+    cut!();
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(16 * 1024)]).into_owned();
     recover(core, &text).unwrap_or_else(|e| {
         crate::panels::toasts::push_error(core, tr("Recovery key"), e.to_string());
@@ -3088,9 +3494,9 @@ pub fn recover(core: &mut Core, text: &str) -> Result<Vec<Effect>> {
             return Ok(broadcast(core, &current, own));
         }
         core.access.recovery_key = None;
-        anyhow::bail!("{}", tr("That recovery key does not belong to this board."));
+        anyhow::bail!("{}", tr("Key for another board"));
     }
-    crate::panels::toasts::push_notice(core, tr("Recovery key loaded"), tr("Open any invite link to this board to take back ownership."));
+    crate::panels::toasts::push_notice(core, tr("Recovery key loaded"), tr("Open any link to this board to take back ownership."));
     Ok(vec![Effect::View])
 }
 
@@ -3099,20 +3505,309 @@ fn recover_into(core: &mut Core, board: &str) -> Result<Option<SignedAccess>> {
     let Some((key_board, secret)) = core.access.recovery_key.clone() else { return Ok(None) };
     if key_board != board { return Ok(None); }
     let Some(current) = record(core, board) else { return Ok(None) };
-    let (public, _) = recovery_proof(&secret, board, "");
-    if !current.body.recovery.contains(&public) { return Ok(None); }
-    let me = core.device.node_id();
-    let mut body = current.body.clone();
-    let owner = body.members.iter_mut().find(|m| m.role == Role::Owner).context("Board has no owner")?;
-    if !owner.nodes.contains(&me) { owner.nodes.push(me); }
-    body.guests.retain(|g| !owner_nodes_contains(&current.body, &g.node));
-    body.rev = current.body.rev + 1;
-    let signed = sign_with_key(&secret, body)?;
-    verify_next_at(&current, &signed, core.device.now_ms())?;
+    let Some(signed) = with_this_device(core, &current, &secret)? else { return Ok(None) };
     save(core, signed.clone())?;
     core.access.recovery_key = None;
     crate::panels::toasts::push_notice(core, tr("Ownership restored"), tr("This device now owns the board."));
     Ok(Some(signed))
+}
+
+/// The revision after `current` with this device as the owner's, signed with a key of `recovery`. Not saved.
+fn with_this_device(core: &Core, current: &SignedAccess, secret: &[u8; 32]) -> Result<Option<SignedAccess>> {
+    let (public, _) = recovery_proof(secret, &current.body.board, "");
+    if !current.body.recovery.contains(&public) { return Ok(None); }
+    let me = core.device.node_id();
+    let now = core.device.now_ms();
+    let mut body = current.body.clone();
+    let owner = body.members.iter_mut().find(|m| m.role == Role::Owner).context("Board has no owner")?;
+    if !owner.nodes.contains(&me) { owner.nodes.push(me.clone()); }
+    body.guests.retain(|g| g.node != me && !owner_nodes_contains(&current.body, &g.node));
+    body.rev = current.body.rev.checked_add(1).context("Access revision overflow")?;
+    if body.at_ms.is_some() { body.at_ms = Some(now); }
+    let signed = sign_with_key(secret, body)?;
+    verify_next_at(current, &signed, now)?;
+    Ok(Some(signed))
+}
+
+// ---------- the account's own key in the record (devsync, plan 2.1) ----------
+
+/// This account's key for `board`, while the account key is here.
+pub(crate) fn account_signer(core: &Core, board: &str) -> Option<ed25519_dalek::SigningKey> {
+    cut!();
+    core.auth.user.as_ref()?;
+    core.auth.account_key.as_ref().map(|k| ref_keep::account::board_key(&k.key, board))
+}
+
+/// Public half of [`account_signer`], as `recovery` lists it.
+pub(crate) fn account_public(core: &Core, board: &str) -> Option<String> {
+    cut!();
+    account_signer(core, board).map(|k| hex_of(k.verifying_key().as_bytes()))
+}
+
+/// The keys of `recovery` that belong to an account and not to a recovery key the user made: this account's own one,
+/// and the one this device last wrote (when it wrote none, the one the trusted keep record names).
+pub(crate) fn account_entries(core: &Core, board: &str) -> BTreeSet<String> {
+    let written = crate::devsync::remembered_entry(core, board)
+        .or_else(|| crate::keep::account_entry_key(core, board).map(|k| hex_of(&k)));
+    account_public(core, board).into_iter().chain(written).collect()
+}
+
+/// Whether the user made a recovery key for `board` (the account's own entry does not count).
+pub fn has_user_recovery(core: &Core, board: &str) -> bool {
+    let linked = account_entries(core, board);
+    record(core, board).is_some_and(|r| r.body.recovery.iter().any(|k| !linked.contains(k)))
+}
+
+/// `board` belongs to the signed-in account: its owner has that email, and not another Google subject.
+pub(crate) fn owned_by_account(core: &Core, body: &AccessBody) -> bool {
+    let Some(user) = core.auth.user.as_ref() else { return false };
+    let owner = body.members.iter().find(|m| m.role == Role::Owner);
+    owner.is_some_and(|m| {
+        !user.email.trim().is_empty() && m.email.eq_ignore_ascii_case(user.email.trim())
+            && (m.sub.is_empty() || user.sub.is_empty() || m.sub == user.sub)
+    })
+}
+
+/// The account entry of `board` is missing or an older one. Never while an ownership offer is open.
+pub(crate) fn needs_account_link(core: &Core, board: &str) -> bool {
+    let (Some(rec), Some(own)) = (record(core, board), account_public(core, board)) else { return false };
+    rec.body.pending_owner.is_empty() && owned_by_account(core, &rec.body)
+        && is_owner(&rec, &core.device.node_id())
+        && (!rec.body.recovery.contains(&own)
+            || account_entries(core, board).iter().any(|k| *k != own && rec.body.recovery.contains(k)))
+}
+
+/// Publish a revision that lists this account's key instead of an older one.
+pub(crate) fn link_account(core: &mut Core, board: &str) -> Result<Vec<Effect>> {
+    if !needs_account_link(core, board) { return Ok(Vec::new()); }
+    let current = owner_record(core, board)?;
+    let own = account_public(core, board).context("No account key")?;
+    let linked = account_entries(core, board);
+    let mut body = current.body.clone();
+    body.recovery.retain(|k| !linked.contains(k));
+    body.recovery.push(own.clone());
+    let effects = publish(core, &current, body)?;
+    crate::devsync::remember_entry(core, board, &own);
+    Ok(effects)
+}
+
+// ---------- this device joins a board of its account (devsync, plan 2.5) ----------
+
+/// `body` lets a device of the signed-in account become an owner device: the account owns it, no ownership offer is
+/// open, and the account's key is one of its recovery keys.
+fn joinable(core: &Core, body: &AccessBody) -> bool {
+    body.pending_owner.is_empty() && owned_by_account(core, body)
+        && account_public(core, &body.board).is_some_and(|own| body.recovery.contains(&own))
+}
+
+/// This device is not an owner of the board yet, and its account's key can make it one.
+pub(crate) fn can_join(core: &Core, board: &str) -> bool {
+    if core.auth.user.is_none() || core.auth.account_key.is_none() { return false; }
+    let me = core.device.node_id();
+    record(core, board).is_some_and(|r| !is_owner(&r, &me) && joinable(core, &r.body))
+}
+
+/// The newest record of a card, when a device of this account can join with it. Only for records out of a card: the
+/// account key sealed it, so the root key it names can be trusted on first sight.
+pub(crate) fn join_base(core: &Core, board: &str, list: Vec<SignedAccess>) -> Option<SignedAccess> {
+    cut!();
+    let newest = list.into_iter().max_by_key(|r| r.body.rev)?;
+    let root = record(core, board).map_or_else(|| newest.body.owner_node.clone(), |r| r.body.owner_node);
+    (node_key(&root).is_some() && is_authentic(&newest, board, &root) && joinable(core, &newest.body)).then_some(newest)
+}
+
+/// Save the records of a card on a device that is not an owner there. Nothing of its own can be lost: such a device
+/// never signed a record. False when they are older than the saved one, or do not let this account in.
+pub(crate) fn take_join_base(core: &mut Core, board: &str, list: Vec<SignedAccess>) -> Result<bool> {
+    let Some(newest) = join_base(core, board, list.clone()) else { return Ok(false) };
+    let root = newest.body.owner_node.clone();
+    let mine = record(core, board);
+    if mine.as_ref().is_some_and(|m| m.body.rev > newest.body.rev) { return Ok(false); }
+    if mine.as_ref() == Some(&newest) { return Ok(true); }
+    if mine.is_none() && root != core.device.node_id() { pin_owner(core, board, &root)?; }
+    let mut list: Vec<_> = list.into_iter().filter(|r| is_authentic(r, board, &root)).collect();
+    list.sort_by_key(|r| r.body.rev);
+    let from = mine.map_or(0, |m| m.body.rev);
+    for rec in list.into_iter().filter(|r| r.body.rev >= from) { save(core, rec)?; }
+    if let Some(own) = account_public(core, board) { crate::devsync::remember_entry(core, board, &own); }
+    Ok(true)
+}
+
+/// The next revision with this device as an owner, signed with the account's key and not saved: the card decides
+/// first whether it counts.
+pub(crate) fn sign_join(core: &Core, board: &str) -> Result<Option<SignedAccess>> {
+    if !can_join(core, board) { return Ok(None); }
+    let (Some(current), Some(key)) = (record(core, board), account_signer(core, board)) else { return Ok(None) };
+    with_this_device(core, &current, &key.to_bytes())
+}
+
+/// The card with `signed` was accepted: save it and tell the others.
+pub(crate) fn save_join(core: &mut Core, board: &str, signed: SignedAccess) -> Result<Vec<Effect>> {
+    let current = record(core, board).context("No record")?;
+    verify_next_at(&current, &signed, core.device.now_ms())?;
+    save(core, signed.clone())?;
+    let me = core.device.node_id();
+    record_applied(core, board, &me, Some(current), signed, Vec::new())
+}
+
+/// Ask a peer for the records this device missed, with the account's key as the proof.
+fn ask_newer(core: &mut Core, board: &str, node: &str, current: &SignedAccess) -> Vec<Effect> {
+    let now = core.device.now_ms();
+    let key = (board.to_owned(), node.to_owned());
+    if role_of(current, node).is_none()
+        || core.access.join_asked.get(&key).is_some_and(|at| now.saturating_sub(*at) < JOIN_RETRY_MS)
+    {
+        return Vec::new();
+    }
+    let Some(secret) = account_signer(core, board) else { return Vec::new() };
+    core.access.join_asked.insert(key, now);
+    let (key, signature) = recovery_proof(&secret.to_bytes(), board, &core.device.node_id());
+    vec![send(board, node, &Message::Recover { key, signature, since: Some(current.body.rev) })]
+}
+
+/// The records after `since` up to `current`, as many of the first ones as one message holds. `None`: nothing newer.
+fn history_after(core: &Core, board: &str, current: &SignedAccess, since: u64) -> Option<Vec<SignedAccess>> {
+    let mut room = 200 * 1024usize;
+    let list: Vec<_> = history(core, board).into_iter()
+        .filter(|r| r.body.rev > since && r.body.rev <= current.body.rev)
+        .take_while(|r| {
+            let size = serde_json::to_vec(r).map_or(usize::MAX, |b| b.len());
+            let fits = size <= room;
+            room = room.saturating_sub(size);
+            fits
+        }).collect();
+    (!list.is_empty()).then_some(list)
+}
+
+fn owner_of(body: &AccessBody) -> Option<&Member> {
+    body.members.iter().find(|m| m.role == Role::Owner)
+}
+
+/// What a record says, without what changes on every signature. `owners` replaces the owner's devices.
+fn content(body: &AccessBody, owners: &BTreeSet<String>) -> AccessBody {
+    let mut out = body.clone();
+    (out.rev, out.at_ms) = (0, None);
+    out.signer.clear();
+    for m in &mut out.members {
+        m.sub.clear();
+        if m.role == Role::Owner { m.nodes = owners.iter().cloned().collect(); }
+    }
+    out.guests.retain(|g| !owners.contains(&g.node));
+    out.recovery.sort();
+    out
+}
+
+fn devices(body: &AccessBody) -> BTreeSet<String> {
+    owner_of(body).map(|m| m.nodes.iter().cloned().collect()).unwrap_or_default()
+}
+
+/// The records of a card that belong to this board under the root this device trusts, oldest first.
+fn card_records(core: &Core, board: &str, mut list: Vec<SignedAccess>) -> Option<(SignedAccess, Vec<SignedAccess>)> {
+    let mine = record(core, board)?;
+    list.retain(|r| is_authentic(r, board, &mine.body.owner_node));
+    list.sort_by_key(|r| r.body.rev);
+    let newest = list.last()?;
+    let same_owner = owner_of(&newest.body).map(|m| &m.email) == owner_of(&mine.body).map(|m| &m.email);
+    (same_owner && owned_by_account(core, &mine.body) && owned_by_account(core, &newest.body)).then_some((mine, list))
+}
+
+/// First revision where this device's records and a card's differ. `acked` is the revision of the card this device
+/// last read or wrote: later ones of its own are in no card yet.
+fn fork_rev(core: &Core, board: &str, mine: &SignedAccess, list: &[SignedAccess], acked: u64) -> Option<u64> {
+    let log = history(core, board);
+    let own = |rev: u64| if rev == mine.body.rev { Some(mine) } else { log.iter().find(|r| r.body.rev == rev) };
+    list.iter().find(|r| own(r.body.rev).is_some_and(|o| o != *r)).map(|r| r.body.rev).or_else(|| {
+        let overlap = list.first().is_some_and(|r| r.body.rev <= mine.body.rev);
+        (!overlap && acked > 0 && mine.body.rev > acked).then_some(acked + 1)
+    })
+}
+
+/// Whether the card's records leave this device's own ones out (another device wrote the card first).
+pub(crate) fn card_forks(core: &Core, board: &str, list: Vec<SignedAccess>, acked: u64) -> bool {
+    card_records(core, board, list).is_some_and(|(mine, list)| fork_rev(core, board, &mine, &list, acked).is_some())
+}
+
+/// Take over the newer access records of a card (plan 2.9): through the chain, or the newest one directly when this
+/// device missed more revisions than the card holds. Never an equal or lower revision, and never one that does not
+/// list this device as the owner's.
+pub(crate) fn adopt_records(core: &mut Core, board: &str, list: Vec<SignedAccess>) -> Result<Vec<Effect>> {
+    let me = core.device.node_id();
+    let Some((mine, list)) = card_records(core, board, list) else { return Ok(Vec::new()) };
+    let newest = list.last().cloned().context("No record")?;
+    if newest.body.rev <= mine.body.rev || !devices(&newest.body).contains(&me) { return Ok(Vec::new()); }
+    let now = core.device.now_ms();
+    let mut tip = mine.clone();
+    for next in list.iter().filter(|r| r.body.rev > mine.body.rev) {
+        if verify_next_at(&tip, next, now).is_err() { break; }
+        tip = next.clone();
+    }
+    if tip.body.rev == newest.body.rev {
+        return apply_records(core, board, &me, list);
+    }
+    save(core, newest.clone())?;
+    record_applied(core, board, &me, Some(mine), newest, Vec::new())
+}
+
+/// Another device of the account wrote the card first: its newest record W wins over this device's own ones since the
+/// last common record (plan 2.9). Signs the next revision on top of W, so peers that hold either line accept it.
+/// `None` when nothing could be signed; the flag says that a change made here by hand was dropped.
+pub(crate) fn settle_lost(core: &mut Core, board: &str, list: Vec<SignedAccess>, acked: u64)
+    -> Result<Option<(Vec<Effect>, bool)>> {
+    let me = core.device.node_id();
+    let Some((mine, list)) = card_records(core, board, list) else { return Ok(None) };
+    let Some(fork) = fork_rev(core, board, &mine, &list, acked) else { return Ok(None) };
+    let winner = list.last().cloned().context("No record")?;
+    let log = history(core, board);
+    let base = log.iter().find(|r| r.body.rev + 1 == fork).cloned();
+    let (w, l) = (&winner.body, &mine.body);
+    let same = content(l, &devices(l)) == content(w, &devices(w));
+    let joined_only = base.as_ref().is_some_and(|p| {
+        let mut owners = devices(&p.body);
+        owners.insert(me.clone());
+        content(&p.body, &owners) == content(l, &devices(l))
+    });
+    let winner_joined = base.as_ref().is_some_and(|p| {
+        devices(&p.body).is_subset(&devices(w)) && content(&p.body, &devices(w)) == content(w, &devices(w))
+    });
+    let mut owners = devices(w);
+    owners.insert(me.clone());
+    let keep_mine = winner_joined && !joined_only && !same;
+    let mut body = if keep_mine {
+        owners.extend(devices(l));
+        l.clone()
+    } else {
+        w.clone()
+    };
+    for m in body.members.iter_mut().filter(|m| m.role == Role::Owner) {
+        m.nodes = m.nodes.iter().cloned().chain(owners.iter().cloned()).fold(Vec::new(), |mut all, n| {
+            if !all.contains(&n) { all.push(n); }
+            all
+        });
+    }
+    body.guests.retain(|g| !owners.contains(&g.node));
+    let dropped = !keep_mine && !joined_only && !same
+        && log.iter().chain([&mine]).any(|r| r.body.rev >= fork && signer_of(&r.body) == me);
+    let now = core.device.now_ms();
+    body.at_ms = (body.has_v2_features() || w.at_ms.is_some()).then_some(now);
+    // Past this device's own last revision too: a peer that holds it takes the next one only.
+    let mut signed = vec![winner.clone()];
+    for rev in w.rev + 1..=w.rev.max(l.rev) + 1 {
+        body.rev = rev;
+        let prev = signed.last().expect("not empty");
+        let next = if owner_nodes(&prev.body).contains(&me) {
+            sign(core, body.clone())?
+        } else {
+            let Some(key) = account_signer(core, board) else { return Ok(None) };
+            sign_with_key(&key.to_bytes(), body.clone())?
+        };
+        if verify_next_at(prev, &next, now).is_err() { return Ok(None); }
+        signed.push(next);
+    }
+    let last = signed.last().cloned().expect("not empty");
+    for r in list.into_iter().filter(|r| r.body.rev >= fork && r.body.rev < winner.body.rev).chain(signed) {
+        save(core, r)?;
+    }
+    Ok(Some((record_applied(core, board, &me, Some(mine), last, Vec::new())?, dropped)))
 }
 
 fn owner_nodes_contains(body: &AccessBody, node: &str) -> bool { owner_nodes(body).contains(node) }
@@ -3211,6 +3906,7 @@ pub fn clean_picture(url: &str) -> String {
 
 /// Normalize a validated Google avatar URL to request a `96px` image (`s96`).
 pub fn avatar_fetch_url(url: &str) -> Option<String> {
+    cut!();
     let (host, after_auth) = parse_google_avatar_url(url)?;
     let path_and_query = after_auth.split('#').next().unwrap_or(after_auth);
     if let Some((path, query)) = path_and_query.split_once('?') {
@@ -3236,6 +3932,7 @@ pub fn avatar_fetch_url(url: &str) -> Option<String> {
 
 /// Validate and normalize a Google Workspace domain (`hd` claim), rejecting consumer Gmail domains.
 pub fn valid_workspace_domain(raw: &str) -> Option<String> {
+    cut!();
     let domain = raw.trim().to_ascii_lowercase();
     if domain.is_empty() || domain.len() > 253 || !domain.contains('.') {
         return None;
@@ -3307,7 +4004,9 @@ fn check_claims(
     let email = claims.email.trim().to_lowercase();
     let name = if claims.name.trim().is_empty() { email.clone() } else { claims.name.trim().into() };
     let hd = if claims.email_verified { valid_workspace_domain(&claims.hd) } else { None };
+    let iat = claims.iat;
     Ok(VerifiedId {
+        iat,
         user: auth::User { sub: claims.sub, email, name, picture: clean_picture(&claims.picture) },
         hd,
     })
@@ -3321,6 +4020,7 @@ struct Jwk { kid: String, n: String, e: String }
 struct Jwks { keys: Vec<Jwk> }
 
 pub(crate) fn persist_local_hd(core: &mut Core, sub: &str, hd: Option<String>) {
+    cut!();
     core.access.local_hd = hd.clone();
     match hd {
         Some(domain) if !sub.is_empty() => {
@@ -3335,6 +4035,7 @@ pub(crate) fn persist_local_hd(core: &mut Core, sub: &str, hd: Option<String>) {
 }
 
 pub(crate) fn load_local_hd(core: &mut Core) {
+    cut!();
     let Some(sub) = core.auth.user.as_ref().map(|u| u.sub.clone()).filter(|s| !s.is_empty()) else {
         core.access.local_hd = None;
         return;
@@ -3358,6 +4059,7 @@ pub(crate) fn load_local_hd(core: &mut Core) {
 }
 
 pub(crate) fn clear_local_hd(core: &mut Core, remove_file: bool) {
+    cut!();
     core.access.local_hd = None;
     if remove_file {
         let _ = core.store.remove(LOCAL_HD_PATH);
@@ -3372,7 +4074,7 @@ pub(crate) fn verify_local_identity(core: &mut Core, token: &str) -> Result<auth
     Ok(id.user)
 }
 
-fn verify_peer_identity(core: &Core, token: &str, node: &str) -> Result<VerifiedId> {
+pub(crate) fn verify_peer_identity(core: &Core, token: &str, node: &str) -> Result<VerifiedId> {
     verify_identity(core, token, node, &core.access.legacy_client_ids)
 }
 
@@ -3404,6 +4106,7 @@ fn verify_identity(core: &Core, token: &str, node: &str, legacy_audiences: &[Str
 }
 
 pub(crate) fn fetch_certs(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let now = core.device.now_ms();
     if core.access.certs_fetched.is_some_and(|last| now.saturating_sub(last) < CERTS_RETRY_MS) { return vec![]; }
     core.access.certs_fetched = Some(now);
@@ -3415,6 +4118,7 @@ pub(crate) fn fetch_certs(core: &mut Core) -> Vec<Effect> {
 /// User-initiated local sign-in retry: bypasses the 5-minute throttle after a failed fetch while
 /// keeping unsolicited peer requests throttled in [`fetch_certs`].
 pub(crate) fn fetch_certs_for_sign_in(core: &mut Core) -> Vec<Effect> {
+    cut!();
     if core.access.certs_in_flight {
         return vec![];
     }
@@ -3468,13 +4172,13 @@ pub(crate) fn receive_certs(core: &mut Core, bytes: &[u8]) -> Result<Vec<Effect>
     Ok(effects)
 }
 
-fn role_word(role: Role) -> &'static str {
+fn role_word(role: Role) -> std::borrow::Cow<'static, str> {
     match role {
-        Role::Owner => "Owner",
-        Role::Manager => "Manager",
-        Role::Editor => "Editor",
-        Role::Commenter => "Commenter",
-        Role::Viewer => "Viewer",
+        Role::Owner => tr("Owner"),
+        Role::Manager => tr("Manager"),
+        Role::Editor => tr("Editor"),
+        Role::Commenter => tr("Commenter"),
+        Role::Viewer => tr("Viewer"),
     }
 }
 
@@ -3507,9 +4211,9 @@ fn actor_of(prev: Option<&SignedAccess>, next: &SignedAccess) -> String {
     signer.chars().take(8).collect()
 }
 
-fn diff_summary(prev: Option<&SignedAccess>, next: &SignedAccess) -> String {
+fn diff_summary(prev: Option<&SignedAccess>, next: &SignedAccess, linked: &BTreeSet<String>) -> String {
     let Some(prev) = prev else {
-        return "Shared the board".into();
+        return tr("Shared the board").into_owned();
     };
     let (p, n) = (&prev.body, &next.body);
     let mut parts: Vec<String> = Vec::new();
@@ -3520,68 +4224,72 @@ fn diff_summary(prev: Option<&SignedAccess>, next: &SignedAccess) -> String {
     let ownership_transferred = prev_owner != next_owner;
     if ownership_transferred {
         if let Some(old) = prev_owner {
-            parts.push(format!("Accepted ownership from {old}"));
+            parts.push(trf("Accepted ownership from {email}", &[("email", old)]));
         } else {
-            parts.push("Transferred ownership".into());
+            parts.push(tr("Transferred ownership").into_owned());
         }
     } else if p.pending_owner != n.pending_owner {
         if !n.pending_owner.is_empty() {
-            parts.push(format!("Offered ownership to {}", n.pending_owner));
+            parts.push(trf("Offered ownership to {email}", &[("email", &n.pending_owner)]));
         } else {
-            parts.push(format!("Cancelled ownership transfer to {}", p.pending_owner));
+            parts.push(trf("Cancelled ownership transfer to {email}", &[("email", &p.pending_owner)]));
         }
     }
 
     let signer = signer_of(n);
-    if p.recovery.iter().any(|k| k == signer) && !ownership_transferred {
-        parts.push("Restored ownership with recovery key".into());
+    if p.recovery.iter().any(|k| k == signer) && !linked.contains(signer) && !ownership_transferred {
+        parts.push(tr("Restored ownership with recovery key").into_owned());
     }
-    if p.recovery != n.recovery {
-        if !n.recovery.is_empty() {
-            parts.push("Created a recovery key".into());
-        } else {
-            parts.push("Removed recovery key".into());
-        }
+    let user_keys = |b: &AccessBody| -> Vec<String> { b.recovery.iter().filter(|k| !linked.contains(*k)).cloned().collect() };
+    let (old_keys, new_keys) = (user_keys(p), user_keys(n));
+    if new_keys.iter().any(|k| !old_keys.contains(k)) {
+        parts.push(tr("Created a recovery key").into_owned());
+    } else if new_keys.is_empty() && !old_keys.is_empty() {
+        parts.push(tr("Removed recovery key").into_owned());
+    }
+    if n.recovery.iter().any(|k| linked.contains(k) && !p.recovery.contains(k)) {
+        parts.push(tr("Linked this board to your account").into_owned());
     }
 
     // Members.
     for m in &n.members {
         match p.members.iter().find(|old| old.email == m.email) {
             None => {
+                let who = member_label(m);
+                let role = role_word(m.role);
                 if m.nodes.is_empty() {
-                    parts.push(format!("Invited {} as {}", member_label(m), role_word(m.role)));
+                    parts.push(trf("Invited {name} as {role}", &[("name", &who), ("role", &role)]));
                 } else {
-                    parts.push(format!("Added {} as {}", member_label(m), role_word(m.role)));
+                    parts.push(trf("Added {name} as {role}", &[("name", &who), ("role", &role)]));
                 }
             }
             Some(old) => {
+                let who = member_label(m);
                 let skip_swap = ownership_transferred
                     && (Some(m.email.as_str()) == prev_owner || Some(m.email.as_str()) == next_owner);
                 if !skip_swap && old.role != m.role {
-                    parts.push(format!(
-                        "Changed {} from {} to {}",
-                        member_label(m),
-                        role_word(old.role),
-                        role_word(m.role)
-                    ));
+                    let from = role_word(old.role);
+                    let to = role_word(m.role);
+                    parts.push(trf("Changed {name} from {from} to {to}", &[("name", &who), ("from", &from), ("to", &to)]));
                 }
                 if !skip_swap && old.expires_ms != m.expires_ms {
                     match (old.expires_ms, m.expires_ms) {
-                        (None, Some(_)) => parts.push(format!("Set expiry for {}", member_label(m))),
-                        (Some(_), None) => parts.push(format!("Removed expiry for {}", member_label(m))),
-                        (Some(_), Some(_)) => parts.push(format!("Updated expiry for {}", member_label(m))),
+                        (None, Some(_)) => parts.push(trf("Set expiry for {name}", &[("name", &who)])),
+                        (Some(_), None) => parts.push(trf("Removed expiry for {name}", &[("name", &who)])),
+                        (Some(_), Some(_)) => parts.push(trf("Updated expiry for {name}", &[("name", &who)])),
                         (None, None) => {}
                     }
                 }
                 if old.role == m.role && old.expires_ms == m.expires_ms && m.nodes.len() > old.nodes.len() && parts.is_empty() {
-                    parts.push(format!("Admitted device for {}", member_label(m)));
+                    parts.push(trf("Admitted device for {name}", &[("name", &who)]));
                 }
             }
         }
     }
     for old in &p.members {
         if !n.members.iter().any(|m| m.email == old.email) {
-            parts.push(format!("Removed {}", member_label(old)));
+            let who = member_label(old);
+            parts.push(trf("Removed {name}", &[("name", &who)]));
         }
     }
 
@@ -3589,22 +4297,22 @@ fn diff_summary(prev: Option<&SignedAccess>, next: &SignedAccess) -> String {
     for g in &n.guests {
         match p.guests.iter().find(|old| old.node == g.node) {
             None => {
-                parts.push(format!("{} joined as {} via #{}", guest_label(g), role_word(g.role), g.link));
+                let who = guest_label(g);
+                let role = role_word(g.role);
+                parts.push(trf("{name} joined as {role} via #{link}", &[("name", &who), ("role", &role), ("link", &g.link)]));
             }
             Some(old) => {
+                let who = guest_label(g);
                 if old.role != g.role {
-                    parts.push(format!(
-                        "Changed guest {} from {} to {}",
-                        guest_label(g),
-                        role_word(old.role),
-                        role_word(g.role)
-                    ));
+                    let from = role_word(old.role);
+                    let to = role_word(g.role);
+                    parts.push(trf("Changed guest {name} from {from} to {to}", &[("name", &who), ("from", &from), ("to", &to)]));
                 }
                 if old.expires_ms != g.expires_ms {
                     match (old.expires_ms, g.expires_ms) {
-                        (None, Some(_)) => parts.push(format!("Set expiry for guest {}", guest_label(g))),
-                        (Some(_), None) => parts.push(format!("Removed expiry for guest {}", guest_label(g))),
-                        (Some(_), Some(_)) => parts.push(format!("Updated expiry for guest {}", guest_label(g))),
+                        (None, Some(_)) => parts.push(trf("Set expiry for guest {name}", &[("name", &who)])),
+                        (Some(_), None) => parts.push(trf("Removed expiry for guest {name}", &[("name", &who)])),
+                        (Some(_), Some(_)) => parts.push(trf("Updated expiry for guest {name}", &[("name", &who)])),
                         (None, None) => {}
                     }
                 }
@@ -3613,57 +4321,64 @@ fn diff_summary(prev: Option<&SignedAccess>, next: &SignedAccess) -> String {
     }
     for old in &p.guests {
         if !n.guests.iter().any(|g| g.node == old.node) {
-            parts.push(format!("Removed guest {}", guest_label(old)));
+            let who = guest_label(old);
+            parts.push(trf("Removed guest {name}", &[("name", &who)]));
         }
     }
 
     // Workspace domains.
     for d in &n.domains {
         match p.domains.iter().find(|old| old.domain == d.domain) {
-            None => parts.push(format!("Shared with @{} as {}", d.domain, role_word(d.role))),
+            None => {
+                let role = role_word(d.role);
+                parts.push(trf("Shared with @{domain} as {role}", &[("domain", &d.domain), ("role", &role)]));
+            }
             Some(old) if old.role != d.role => {
-                parts.push(format!("Changed @{} from {} to {}", d.domain, role_word(old.role), role_word(d.role)));
+                let from = role_word(old.role);
+                let to = role_word(d.role);
+                parts.push(trf("Changed @{domain} from {from} to {to}", &[("domain", &d.domain), ("from", &from), ("to", &to)]));
             }
             Some(_) => {}
         }
     }
     for old in &p.domains {
         if !n.domains.iter().any(|d| d.domain == old.domain) {
-            parts.push(format!("Removed @{} domain access", old.domain));
+            parts.push(trf("Removed @{domain} domain access", &[("domain", &old.domain)]));
         }
     }
 
     // Links.
     for l in &n.links {
+        let role = role_word(l.role);
         match p.links.iter().find(|old| old.id == l.id) {
             None => {
-                parts.push(format!("Created {} link #{}", role_word(l.role), l.id));
+                parts.push(trf("Created {role} link #{link}", &[("role", &role), ("link", &l.id)]));
             }
             Some(old) => {
                 if !old.revoked && l.revoked {
-                    parts.push(format!("Revoked {} link #{}", role_word(l.role), l.id));
+                    parts.push(trf("Revoked {role} link #{link}", &[("role", &role), ("link", &l.id)]));
                 }
                 if old.expires_ms != l.expires_ms {
                     if l.expires_ms.is_none() {
-                        parts.push(format!("Set {} link #{} to never expire", role_word(l.role), l.id));
+                        parts.push(trf("Set {role} link #{link} to never expire", &[("role", &role), ("link", &l.id)]));
                     } else {
-                        parts.push(format!("Updated expiry on {} link #{}", role_word(l.role), l.id));
+                        parts.push(trf("Updated expiry on {role} link #{link}", &[("role", &role), ("link", &l.id)]));
                     }
                 }
                 if old.has_password != l.has_password || (l.has_password && old.secret_hash != l.secret_hash) {
                     if !old.has_password && l.has_password {
-                        parts.push(format!("Set password on {} link #{}", role_word(l.role), l.id));
+                        parts.push(trf("Set password on {role} link #{link}", &[("role", &role), ("link", &l.id)]));
                     } else if old.has_password && !l.has_password {
-                        parts.push(format!("Removed password on {} link #{}", role_word(l.role), l.id));
+                        parts.push(trf("Removed password on {role} link #{link}", &[("role", &role), ("link", &l.id)]));
                     } else {
-                        parts.push(format!("Changed password on {} link #{}", role_word(l.role), l.id));
+                        parts.push(trf("Changed password on {role} link #{link}", &[("role", &role), ("link", &l.id)]));
                     }
                 }
                 if old.approval != l.approval {
                     if l.approval {
-                        parts.push(format!("Enabled approval on {} link #{}", role_word(l.role), l.id));
+                        parts.push(trf("Enabled approval on {role} link #{link}", &[("role", &role), ("link", &l.id)]));
                     } else {
-                        parts.push(format!("Disabled approval on {} link #{}", role_word(l.role), l.id));
+                        parts.push(trf("Disabled approval on {role} link #{link}", &[("role", &role), ("link", &l.id)]));
                     }
                 }
             }
@@ -3671,7 +4386,7 @@ fn diff_summary(prev: Option<&SignedAccess>, next: &SignedAccess) -> String {
     }
 
     if parts.is_empty() {
-        "Updated access".into()
+        tr("Updated access").into_owned()
     } else {
         parts.join("; ")
     }
@@ -3679,6 +4394,7 @@ fn diff_summary(prev: Option<&SignedAccess>, next: &SignedAccess) -> String {
 
 /// Build the verified access activity log for `board` from `access/<board>.log.json`, newest first.
 pub fn activity(core: &Core, board: &str) -> Vec<AccessEvent> {
+    cut!();
     let Some(current) = record(core, board) else { return Vec::new() };
     let root = current.body.owner_node.clone();
     let log = history(core, board);
@@ -3701,6 +4417,7 @@ pub fn activity(core: &Core, board: &str) -> Vec<AccessEvent> {
         chain.push(prev.clone());
     }
     chain.reverse();
+    let linked = account_entries(core, board);
     let mut events = Vec::with_capacity(chain.len());
     for (idx, rec) in chain.iter().enumerate() {
         let prev = idx.checked_sub(1).and_then(|i| chain.get(i));
@@ -3708,14 +4425,20 @@ pub fn activity(core: &Core, board: &str) -> Vec<AccessEvent> {
             rev: rec.body.rev,
             at_ms: rec.body.at_ms,
             actor: actor_of(prev, rec),
-            summary: diff_summary(prev, rec),
+            summary: diff_summary(prev, rec, &linked),
         });
     }
     events.reverse();
     events
 }
 
+/// The signed-in account was confirmed by Google on this device: a token is here, or the keeper saw one.
+pub(crate) fn confirmed(core: &Core) -> bool {
+    core.access.token.is_some() || crate::akey::remembered(core)
+}
+
 pub(crate) fn require_token(core: &mut Core) -> Vec<Effect> {
+    cut!();
     if core.auth.busy { return vec![]; }
     if core.auth.configured == Some(false) {
         let msg = tr(auth::UNCONFIGURED_MSG).into_owned();
@@ -3726,10 +4449,421 @@ pub(crate) fn require_token(core: &mut Core) -> Vec<Effect> {
     core.auth.busy = true;
     core.auth.error.clear();
     let node = core.device.node_id();
-    if !node.is_empty() {
+    // The shell answers a token request from its cache while that token looks valid here; a refused one does not help.
+    if !node.is_empty() && !core.access.token_refused {
+        core.access.token_asked = true;
         vec![Effect::Auth(auth::Out::Token { nonce: identity_nonce(&node) })]
     } else {
         vec![Effect::Auth(auth::Out::SignIn)]
+    }
+}
+
+/// Bumped whenever an access record, request queue or waiting join changes on disk, in any tab.
+static SHARED_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The board whose Share dialog opens as soon as a tab has it open, and when that was asked.
+static SHARE_NEXT: std::sync::Mutex<Option<(String, u64)>> = std::sync::Mutex::new(None);
+
+/// "Share…" on a closed board: whichever tab opens it shows the Share dialog.
+pub(crate) fn share_once_open(core: &Core, board: &str) {
+    if let Ok(mut next) = SHARE_NEXT.lock() { *next = Some((board.into(), core.device.now_ms())); }
+}
+
+fn show_share_next(core: &mut Core) -> Vec<Effect> {
+    if core.board.is_none() || core.dialog.is_some_and(|d| d != crate::ui::Panel::Library) { return Vec::new(); }
+    let Ok(mut next) = SHARE_NEXT.lock() else { return Vec::new() };
+    let Some((board, at)) = next.as_ref() else { return Vec::new() };
+    if core.board_id.as_deref() != Some(board.as_str()) { return Vec::new(); }
+    let late = core.device.now_ms().saturating_sub(*at) >= TAB_REPLY_MS;
+    *next = None;
+    if late { return Vec::new(); }
+    core.popover = None;
+    core.access.share_board = None;
+    core.dialog = Some(crate::ui::Panel::Share);
+    vec![Effect::View]
+}
+
+fn touch() {
+    SHARED_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A join this device asked for and has no answer to (`access/<board>.waiting.json`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WaitingJoin {
+    pub(crate) board: String,
+    pub(crate) link: String,
+    pub(crate) asked_ms: u64,
+    /// Email of the account that asked; empty for a guest without one.
+    #[serde(default)]
+    pub(crate) account: String,
+}
+
+fn waiting_path(board: &str) -> String { format!("access/{board}.waiting.json") }
+
+fn saved_waiting(core: &Core, board: &str) -> Option<WaitingJoin> {
+    serde_json::from_slice::<WaitingJoin>(&core.store.read(&waiting_path(board))?).ok()
+        .filter(|w| w.board == board)
+}
+
+/// Remember a join that was just asked, keeping the time of the first ask.
+pub(crate) fn note_waiting(core: &mut Core, board: &str, link: &str) {
+    cut!();
+    if !crate::sync::valid_board_id(board) { return; }
+    let asked_ms = saved_waiting(core, board).map_or_else(|| core.device.now_ms(), |w| w.asked_ms);
+    let account = core.auth.user.as_ref().map(|u| u.email.clone()).unwrap_or_default();
+    let entry = WaitingJoin { board: board.into(), link: link.into(), asked_ms, account };
+    if let Ok(bytes) = serde_json::to_vec(&entry)
+        && core.store.write(&waiting_path(board), &bytes).is_ok()
+    {
+        core.access.noted_waiting.insert(board.into());
+        touch();
+    }
+}
+
+fn forget_waiting(core: &mut Core, board: &str) {
+    core.access.noted_waiting.remove(board);
+    if core.store.exists(&waiting_path(board)) && core.store.remove(&waiting_path(board)).is_ok() {
+        touch();
+    }
+}
+
+/// A pending join was cancelled or declined: neither the row nor its saved link stays.
+pub(crate) fn drop_waiting(core: &mut Core, board: &str) {
+    cut!();
+    if !crate::sync::valid_board_id(board) { return; }
+    forget_waiting(core, board);
+    let _ = core.store.remove(&join_link_path(board));
+}
+
+/// The account left this device: its waiting joins go with it.
+pub(crate) fn forget_all_waiting(core: &mut Core) {
+    cut!();
+    for name in core.store.list("access") {
+        if let Some(board) = name.strip_suffix(".waiting.json") {
+            forget_waiting(core, board);
+        }
+    }
+}
+
+/// Cancel a join from anywhere, live in this tab or only saved on disk.
+pub(crate) fn cancel_join(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
+    let current = core.board_id.as_deref() == Some(board) && core.waiting_for_access();
+    core.access.notice.remove(board);
+    core.access.sign_in.remove(board);
+    core.access.auto_open.remove(board);
+    core.access.password_required.remove(board);
+    core.access.password_error.remove(board);
+    core.access.link_url_secrets.remove(board);
+    let link = saved_waiting(core, board).map(|w| w.link);
+    if link.is_some() && core.access.resume_link == link {
+        core.access.resume_link = None;
+    }
+    let mut effects = if core.access.pending.contains_key(board) {
+        crate::sync::leave(core, board)
+    } else {
+        Vec::new()
+    };
+    drop_waiting(core, board);
+    if current {
+        crate::library::release_writer(core, board);
+        core.board = None;
+        core.board_id = None;
+        core.selection.clear();
+        core.popover = None;
+        effects.push(Effect::BoardChanged);
+    }
+    effects.push(Effect::View);
+    effects
+}
+
+/// Another tab changed what is saved: take its newer records (and pass them on to the peers of this tab),
+/// and end joins it cancelled.
+fn adopt_saved(core: &mut Core) -> Vec<Effect> {
+    let epoch = SHARED_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    if core.access.seen_epoch == epoch { return Vec::new(); }
+    core.access.seen_epoch = epoch;
+    let mut effects = Vec::new();
+    let newer: Vec<(SignedAccess, SignedAccess)> = core.access.records.iter()
+        .filter_map(|(board, cached)| {
+            let saved = saved_record(core, board).filter(|r| r.body.rev > cached.body.rev)?;
+            Some((cached.clone(), verified_record(core, board, saved)?))
+        })
+        .collect();
+    for (before, saved) in newer {
+        let board = saved.body.board.clone();
+        core.access.records.insert(board.clone(), saved.clone());
+        prune_requests(core, &board);
+        if core.sync.sessions.contains_key(&board) {
+            effects.extend(broadcast(core, &before, saved));
+            effects.extend(crate::keep::reconcile(core, &board));
+        }
+    }
+    let cancelled: Vec<String> = core.access.noted_waiting.iter()
+        .filter(|board| core.access.pending.contains_key(*board) && !core.store.exists(&waiting_path(board)))
+        .cloned()
+        .collect();
+    for board in cancelled {
+        if has_device_access(core, &board) {
+            // Not cancelled but let in, in another tab: that one has the board.
+            core.access.noted_waiting.remove(&board);
+            core.access.pending.remove(&board);
+            core.access.sign_in.remove(&board);
+            core.access.auto_open.remove(&board);
+            effects.push(Effect::View);
+        } else {
+            effects.extend(cancel_join(core, &board));
+        }
+    }
+    // Requests this tab only remembers: another one may have answered them.
+    let idle: Vec<String> = core.access.requests_loaded.iter().filter(|b| !core.sync.sessions.contains_key(*b)).cloned().collect();
+    for board in idle {
+        core.access.requests.remove(&board);
+        core.access.request_meta.remove(&board);
+        core.access.requests_loaded.remove(&board);
+        load_requests(core, &board);
+    }
+    effects
+}
+
+/// What [`shared_list`] reads from disk.
+struct Scan {
+    boards: Vec<(SignedAccess, Vec<PersistedRequest>)>,
+    waiting: Vec<WaitingJoin>,
+}
+
+fn scan(core: &Core) -> std::rc::Rc<Scan> {
+    let key = (SHARED_EPOCH.load(std::sync::atomic::Ordering::Relaxed), crate::library::catalog_epoch());
+    if let Some((cached, scan)) = core.access.scan.borrow().as_ref()
+        && *cached == key
+    {
+        return scan.clone();
+    }
+    let mut boards = Vec::new();
+    let mut waiting = Vec::new();
+    for name in core.store.list("access") {
+        if let Some(board) = name.strip_suffix(".waiting.json") {
+            waiting.extend(saved_waiting(core, board));
+        } else if let Some(board) = name.strip_suffix(".json")
+            && crate::sync::valid_board_id(board)
+            && let Some(record) = saved_record(core, board).and_then(|r| verified_record(core, board, r))
+            && record.body.board == board
+        {
+            let requests = core.store.read(&requests_path(board))
+                .and_then(|bytes| serde_json::from_slice::<Vec<PersistedRequest>>(&bytes).ok())
+                .unwrap_or_default();
+            boards.push((record, requests));
+        }
+    }
+    let scan = std::rc::Rc::new(Scan { boards, waiting });
+    *core.access.scan.borrow_mut() = Some((key, scan.clone()));
+    scan
+}
+
+/// Someone asking to join a board this account may manage.
+#[derive(Clone, Debug)]
+pub(crate) struct AskingEntry {
+    pub(crate) board: String,
+    pub(crate) node: String,
+    pub(crate) name: String,
+    pub(crate) email: String,
+    /// Came through a link without a verified account.
+    pub(crate) guest: bool,
+    pub(crate) upgrade: bool,
+    /// What "Let in" gives.
+    pub(crate) role: Role,
+    pub(crate) at_ms: u64,
+}
+
+/// A board this account shares, or one shared with it.
+#[derive(Clone, Debug)]
+pub(crate) struct SharedEntry {
+    pub(crate) board: String,
+    /// The owner, the members and the guests, as `(name, email)`.
+    pub(crate) people: Vec<(String, String)>,
+    /// A link still admits people.
+    pub(crate) link: bool,
+    pub(crate) owner: String,
+    /// This person's role.
+    pub(crate) role: Role,
+    /// Owner device to dial when the board is not on this device.
+    pub(crate) owner_node: String,
+}
+
+/// Everything behind the `Shared` list of `Your boards`, for the signed-in person only.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedList {
+    pub(crate) asking: Vec<AskingEntry>,
+    pub(crate) waiting: Vec<WaitingJoin>,
+    pub(crate) by_me: Vec<SharedEntry>,
+    pub(crate) with_me: Vec<SharedEntry>,
+}
+
+impl SharedList {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.asking.is_empty() && self.waiting.is_empty() && self.by_me.is_empty() && self.with_me.is_empty()
+    }
+}
+
+/// This person's live role in `record`: a member entry counts only for the account it names.
+pub(crate) fn my_role(core: &Core, record: &SignedAccess, now: u64) -> Option<Role> {
+    let me = core.device.node_id();
+    if let Some(member) = record.body.members.iter().find(|m| m.nodes.contains(&me)) {
+        let user = core.auth.user.as_ref()?;
+        // A record made before the first sign-in names no address.
+        let same = (member.email.is_empty() || member.email.eq_ignore_ascii_case(&user.email))
+            && (member.sub.is_empty() || user.sub.is_empty() || member.sub == user.sub);
+        return (same && !member_expired(member, now)).then_some(member.role);
+    }
+    record.body.guests.iter().find(|g| g.node == me && !guest_expired(g, now)).map(|g| g.role)
+}
+
+/// The boards, requests and waiting joins of the signed-in person. Cheap to call on every frame: the disk
+/// is read again only after something changed.
+pub(crate) fn shared_list(core: &Core) -> SharedList {
+    cut!();
+    let scan = scan(core);
+    let now = core.device.now_ms();
+    let me = core.device.node_id();
+    let mut list = SharedList::default();
+    let mut admitted = BTreeSet::new();
+    for (record, requests) in &scan.boards {
+        let body = &record.body;
+        let Some(role) = my_role(core, record, now) else { continue };
+        admitted.insert(body.board.as_str());
+        let before = list.asking.len();
+        if matches!(role, Role::Owner | Role::Manager) && can_manage_at(record, &me, now) {
+            for request in requests {
+                let meta = (request.at_ms, request.upgrade, request.requested_role);
+                if stale_request(Some(record), &request.node, Some(meta), now)
+                    || answered(&body.board, &request.node, now) { continue; }
+                list.asking.push(AskingEntry {
+                    board: body.board.clone(),
+                    node: request.node.clone(),
+                    name: request_name(&request.user, request.verified),
+                    email: request.user.email.clone(),
+                    role: if request.upgrade || request.link.is_some() { request.requested_role } else { Role::Editor },
+                    guest: request.link.is_some() && !request.verified,
+                    upgrade: request.upgrade,
+                    at_ms: request.at_ms,
+                });
+            }
+        }
+        let mut people: Vec<(String, String)> = body.members.iter()
+            .filter(|m| !member_expired(m, now))
+            .map(|m| (m.name.clone(), m.email.clone()))
+            .collect();
+        people.extend(body.guests.iter().filter(|g| !guest_expired(g, now)).map(|g| (g.name.clone(), String::new())));
+        let link = body.links.iter().any(|l| {
+            !l.revoked && l.expires_ms.is_none_or(|at| at > now) && l.max_uses.is_none_or(|max| l.uses < max)
+        });
+        let entry = SharedEntry {
+            board: body.board.clone(),
+            people,
+            link,
+            owner: owner_of(body).map(|m| display_name(&m.name, &m.email)).unwrap_or_default(),
+            role,
+            owner_node: body.owner_node.clone(),
+        };
+        if role != Role::Owner {
+            list.with_me.push(entry);
+        } else if entry.people.len() > 1 || entry.link || list.asking.len() > before {
+            list.by_me.push(entry);
+        }
+    }
+    list.asking.sort_by_key(|a| a.at_ms);
+    let email = core.auth.user.as_ref().map(|u| u.email.as_str()).unwrap_or_default();
+    list.waiting = scan.waiting.iter()
+        .filter(|w| !admitted.contains(w.board.as_str())
+            && (w.account.is_empty() || w.account.eq_ignore_ascii_case(email)))
+        .cloned()
+        .collect();
+    list.waiting.sort_by_key(|w| w.asked_ms);
+    list
+}
+
+/// Forget what this core cached of `board`, so an answer given from the list starts from what is saved
+/// (another tab may have hosted the board since).
+pub(crate) fn reread(core: &mut Core, board: &str) {
+    cut!();
+    core.access.records.remove(board);
+    core.access.requests.remove(board);
+    core.access.request_meta.remove(board);
+    core.access.requests_loaded.remove(board);
+    let mine = role_key(board, "");
+    core.access.request_roles.retain(|key, _| !key.starts_with(&mine));
+}
+
+/// Name of someone who asks. Anyone can type a name on a link: those say so.
+pub(crate) fn request_name(user: &auth::User, verified: bool) -> String {
+    let name = display_name(&user.name, &user.email);
+    if verified { name } else if name.trim().is_empty() { tr("Guest").into_owned() } else { format!("{name} ({})", tr("Guest")) }
+}
+
+/// An answer given in the Shared list while another tab has the board: only that tab can deliver it.
+struct Answer { board: String, node: String, let_in: Option<Role>, at_ms: u64 }
+static ANSWERS: std::sync::Mutex<Vec<Answer>> = std::sync::Mutex::new(Vec::new());
+/// Joins that wait in the background of a tab, and when that tab last said so.
+static WAITING_TABS: std::sync::Mutex<BTreeMap<String, u64>> = std::sync::Mutex::new(BTreeMap::new());
+/// How long another tab may take (it ticks once a second).
+const TAB_REPLY_MS: u64 = 10_000;
+
+/// Answer a request from the Shared list: here when the board is closed, else in the tab that has it open.
+pub(crate) fn answer_request(core: &mut Core, board: &str, node: &str, let_in: Option<Role>) -> Result<Vec<Effect>> {
+    if core.board_id.as_deref() != Some(board) && crate::hub::open_elsewhere(core, board) {
+        let at_ms = core.device.now_ms();
+        if let Ok(mut answers) = ANSWERS.lock() {
+            answers.push(Answer { board: board.into(), node: node.into(), let_in, at_ms });
+        }
+        return Ok(vec![Effect::View]);
+    }
+    if core.board_id.as_deref() != Some(board) { reread(core, board); }
+    load_requests(core, board);
+    match let_in {
+        Some(role) => approve(core, board, node, role),
+        None => deny(core, board, node),
+    }
+}
+
+fn answered(board: &str, node: &str, now: u64) -> bool {
+    ANSWERS.lock().is_ok_and(|answers| answers.iter()
+        .any(|a| a.board == board && a.node == node && now.saturating_sub(a.at_ms) < TAB_REPLY_MS))
+}
+
+/// Give the answers other tabs left for the board open here.
+fn take_answers(core: &mut Core) -> Vec<Effect> {
+    let now = core.device.now_ms();
+    let Some(open) = core.board_id.clone().filter(|b| core.sync.sessions.contains_key(b)) else { return Vec::new() };
+    let mut mine = Vec::new();
+    if let Ok(mut answers) = ANSWERS.lock() {
+        let (take, keep) = std::mem::take(&mut *answers).into_iter().partition(|a| a.board == open);
+        (mine, *answers) = (take, keep);
+    }
+    let mut effects = Vec::new();
+    for answer in mine {
+        if now.saturating_sub(answer.at_ms) >= TAB_REPLY_MS { continue; }
+        load_requests(core, &open);
+        let result = match answer.let_in {
+            Some(role) => approve(core, &open, &answer.node, role),
+            None => deny(core, &open, &answer.node),
+        };
+        effects.extend(result.unwrap_or_else(|error| vec![Effect::Error(error.to_string()), Effect::View]));
+    }
+    effects
+}
+
+/// Whether some tab keeps waiting for `board` in the background: it opens there once this person is let in.
+pub(crate) fn waits_in_a_tab(core: &Core, board: &str) -> bool {
+    let now = core.device.now_ms();
+    WAITING_TABS.lock().is_ok_and(|tabs| tabs.get(board).is_some_and(|at| now.saturating_sub(*at) < TAB_REPLY_MS))
+}
+
+fn say_waiting(core: &Core) {
+    let now = core.device.now_ms();
+    let waits = core.access.auto_open.iter().filter(|b| core.access.pending.contains_key(*b));
+    if let Ok(mut tabs) = WAITING_TABS.lock() {
+        for board in waits { tabs.insert(board.clone(), now); }
     }
 }
 
@@ -3777,6 +4911,14 @@ pub(crate) mod tests {
         core_with_clock(seed).0
     }
 
+    /// A dial ticket: the node id followed by one relay URL.
+    pub(crate) fn relay_test_ticket(node: &str, url: &str) -> String {
+        let mut bytes: Vec<u8> = (0..64).step_by(2).map(|i| u8::from_str_radix(&node[i..i + 2], 16).unwrap()).collect();
+        bytes.extend([1, 0, url.len() as u8]);
+        bytes.extend(url.bytes());
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     pub(crate) fn core_with_clock(seed: u8) -> (Core, Rc<Cell<u64>>) {
         let clock = Rc::new(Cell::new(1_000_100_000));
         let mut core = Core::new(Box::new(Memory::default()), seed as u64);
@@ -3785,6 +4927,9 @@ pub(crate) mod tests {
         core.auth.user = Some(auth::User {
             email: format!("user{seed}@example.com"), name: format!("User {seed}"), ..Default::default()
         });
+        // Internet is the default Connection: an open board already has its relay ticket (a relay-less one
+        // would block the owner's copy, see `share::owner_copy_blocked`).
+        core.sync.ticket = relay_test_ticket(&core.device.node_id(), "https://relay.test/");
         (core, clock)
     }
 
@@ -3802,6 +4947,29 @@ pub(crate) mod tests {
         let signed = sign(core, body).unwrap();
         save(core, signed.clone()).unwrap();
         signed
+    }
+
+    /// [`shared`] with the record's owner signed in, as in the app.
+    pub(crate) fn shared_by_me(core: &mut Core, peer: &str, role: Role) {
+        shared(core, peer, role);
+        core.auth.user.as_mut().unwrap().email = "owner@example.com".into();
+    }
+
+    /// The record after `prev`, changed by `edit` and signed by `key`.
+    pub(crate) fn signed_with(key: &ed25519_dalek::SigningKey, prev: &SignedAccess, edit: impl FnOnce(&mut AccessBody)) -> SignedAccess {
+        let mut body = prev.body.clone();
+        body.rev += 1;
+        edit(&mut body);
+        sign_with_key(&key.to_bytes(), body).unwrap()
+    }
+
+    /// [`signed_with`] the device key of `seed`.
+    pub(crate) fn signed_by(seed: u8, prev: &SignedAccess, edit: impl FnOnce(&mut AccessBody)) -> SignedAccess {
+        signed_with(&ed25519_dalek::SigningKey::from_bytes(&[seed; 32]), prev, edit)
+    }
+
+    pub(crate) fn pin(core: &mut Core, board: &str, owner: &str) {
+        pin_owner(core, board, owner).unwrap();
     }
 
     /// A record for board-1 that names `owner` as `owner_node` and lists the device `seed` as the owner, signed by it.
@@ -3992,7 +5160,7 @@ pub(crate) mod tests {
         }))
     }
 
-    fn token_claims(core: &Core, claims: serde_json::Value) -> String {
+    pub(crate) fn token_claims(core: &Core, claims: serde_json::Value) -> String {
         use rsa::traits::PublicKeyParts;
         let key = rsa_key();
         let jwks = serde_json::json!({ "keys": [{ "kid": "test", "n": URL_SAFE_NO_PAD.encode(key.n().to_bytes_be()),
@@ -4149,6 +5317,149 @@ pub(crate) mod tests {
         assert!(effects.contains(&Effect::Error("token was issued for another app".into())));
         assert!(guest.auth.user.is_none());
         assert!(guest.access.token.is_none());
+    }
+
+    /// A guest signed in with an account link, waiting for the owner; its Google token ends at `exp` (seconds).
+    fn account_guest(owner: &Core, seed: u8, exp: i64) -> Core {
+        let mut guest = core(seed);
+        guest.caps = crate::caps::Capabilities::web_editor();
+        guest.auth.user = Some(auth::User { sub: "guest-sub".into(), email: "guest@example.com".into(), name: "Guest".into(), picture: String::new() });
+        let now = (guest.device.now_ms() / 1000) as i64;
+        guest.access.token = Some(token_claims(owner, serde_json::json!({
+            "iss": "https://accounts.google.com", "aud": "app", "iat": now, "exp": now + 3600,
+            "nonce": identity_nonce(&guest.device.node_id()), "email": "guest@example.com", "email_verified": true, "sub": "guest-sub"
+        })));
+        crate::sync::open_link(&mut guest, &crate::sync::make_link("board-1", Some(&owner.device.node_id())));
+        assert!(guest.access.pending.contains_key("board-1"), "a usable token joins without asking");
+        let kept = token_claims(owner, serde_json::json!({ "exp": exp }));
+        guest.access.token = Some(kept);
+        guest
+    }
+
+    fn sign_in_card(core: &Core) -> bool {
+        crate::panels::share::build(core).is_some_and(|tree| tree.find("share:signin-card").is_some())
+    }
+
+    #[test]
+    fn a_join_whose_sign_in_ran_out_offers_one_click_and_goes_on_with_the_new_token() {
+        let owner = core(7);
+        let mut guest = account_guest(&owner, 8, 1);
+        let node = guest.device.node_id();
+        // The owner comes online after the token ended: nothing goes out that they would refuse.
+        let effects = peer_seen(&mut guest, "board-1", &owner.device.node_id());
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Net(net::Out::Access { .. }))), "{effects:?}");
+        assert!(guest.access.token.is_none() && guest.auth.user.is_some());
+        assert!(sign_in_card(&guest), "signed in on screen, yet it asks for the sign-in it needs");
+        let state = guest.ui_state(false, false);
+        let effects = guest.dispatch(crate::Event::Ui(crate::ui::Panel::Share, "share:sign-in".into(), crate::ui::Value::Click), &state);
+        let nonce = identity_nonce(&node);
+        assert!(effects.contains(&Effect::Auth(auth::Out::Token { nonce: nonce.clone() })), "{effects:?}");
+        guest.access.client_id = "app".into();
+        let fresh = token(&owner, &node);
+        guest.store.write("sync/google-certs.json", &owner.store.read("sync/google-certs.json").unwrap()).unwrap();
+        let effects = auth::on_auth(&mut guest, auth::In::Token { nonce, token: fresh });
+        assert!(guest.access.pending.contains_key("board-1") && !sign_in_card(&guest), "the join goes on by itself");
+        let request = sent_to(&effects, &owner.device.node_id());
+        assert!(matches!(serde_json::from_slice::<Message>(&request).unwrap(), Message::Request { .. }));
+    }
+
+    #[test]
+    fn an_owner_who_cannot_confirm_the_account_leads_to_a_new_sign_in_not_a_dead_end() {
+        // `None`: an owner whose app marks the reason; else an older one that answers in its own language.
+        for old_text in [None, Some("en"), Some("fr")] {
+            let mut owner = core(7);
+            shared(&mut owner, "existing-peer", Role::Viewer);
+            // The guest's clock is behind: only the owner sees that the token ended.
+            let mut guest = account_guest(&owner, 8, 1_000_000_000_000);
+            let (node, sender) = (guest.device.node_id(), owner.device.node_id());
+            let request = sent_to(&peer_seen(&mut guest, "board-1", &sender), &sender);
+            let mut reply = sent_to(&on_message(&mut owner, "board-1", &node, &request).unwrap(), &node);
+            if let Some(lang) = old_text {
+                let mut old: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+                let denied = old["denied"].as_object_mut().unwrap();
+                denied.remove("sign_in").expect("the reason is marked");
+                if lang == "fr" {
+                    let fr: BTreeMap<String, String> = serde_json::from_str(include_str!("../locales/fr.json")).unwrap();
+                    denied["reason"] = fr[denied["reason"].as_str().unwrap()].clone().into();
+                }
+                reply = serde_json::to_vec(&old).unwrap();
+            }
+            on_message(&mut guest, "board-1", &sender, &reply).unwrap();
+            assert!(guest.access.token.is_none(), "the refused token is never sent again");
+            assert!(sign_in_card(&guest));
+            let state = guest.ui_state(false, false);
+            let effects = guest.dispatch(crate::Event::Ui(crate::ui::Panel::Share, "share:sign-in".into(), crate::ui::Value::Click), &state);
+            assert!(effects.contains(&Effect::Auth(auth::Out::SignIn)), "a new sign-in, not the shell's cached token: {effects:?}");
+        }
+    }
+
+    #[test]
+    fn joins_in_the_background_ask_for_one_sign_in_and_all_go_on_after_it() {
+        let owner = core(7);
+        let sender = owner.device.node_id();
+        let mut guest = account_guest(&owner, 8, 1);
+        guest.access.pending.insert("board-2".into(), Pending {
+            owner: sender.clone(), since: 0, asked_at: None, approval_confirmed: false, retried: false, grant: None,
+        });
+        (guest.board_id, guest.dialog) = (None, None);
+        peer_seen(&mut guest, "board-1", &sender);
+        peer_seen(&mut guest, "board-2", &sender);
+        assert!(guest.dialog.is_none(), "no dialog over other work");
+        let nonce = identity_nonce(&guest.device.node_id());
+        assert!(auth::retry(&mut guest).contains(&Effect::Auth(auth::Out::Token { nonce: nonce.clone() })));
+        // One owner went away meanwhile: that join waits for the next connection.
+        peer_down(&mut guest, "board-2", &sender);
+        guest.access.client_id = "app".into();
+        let fresh = token(&owner, &guest.device.node_id());
+        guest.store.write("sync/google-certs.json", &owner.store.read("sync/google-certs.json").unwrap()).unwrap();
+        let effects = auth::on_auth(&mut guest, auth::In::Token { nonce, token: fresh });
+        let asked = |fx: &[Effect]| fx.iter().filter_map(|e| match e {
+            Effect::Net(net::Out::Access { board, .. }) => Some(board.clone()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(asked(&effects), ["board-1"]);
+        assert_eq!(asked(&peer_seen(&mut guest, "board-2", &sender)), ["board-2"]);
+    }
+
+    #[test]
+    fn another_account_never_continues_what_the_last_one_opened() {
+        let owner = core(7);
+        let link = crate::sync::make_link("board-1", Some(&owner.device.node_id()));
+        let user = |mail: &str| auth::User { sub: mail.into(), email: mail.into(), name: "Guest".into(), picture: String::new() };
+        for (shared_first, next) in [(false, None), (true, None), (false, Some(user("b@example.com")))] {
+            let mut guest = core(8);
+            guest.auth.user = Some(user("a@example.com"));
+            guest.access.token = None;
+            crate::sync::open_link(&mut guest, &link);
+            assert!(guest.access.resume_link.is_some() && guest.access.token_asked);
+            // A sibling tab signs out or in as someone else; the two reports may come in either order.
+            if shared_first { auth::apply_shared(&mut guest, next.clone(), "app"); }
+            auth::on_auth(&mut guest, auth::In::Status { user: next.clone(), client_id: "app".into() });
+            auth::apply_shared(&mut guest, next, "app");
+            assert!(guest.access.resume_link.is_none() && !guest.access.token_asked && !guest.auth.busy);
+            assert!(guest.access.pending.is_empty() && guest.access.sign_in.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_status_that_arrives_while_a_link_waits_for_its_token_starts_no_second_sign_in() {
+        let owner = core(7);
+        let link = crate::sync::make_link("board-1", Some(&owner.device.node_id()));
+        let user = auth::User { sub: "guest-sub".into(), email: "guest@example.com".into(), name: "Guest".into(), picture: String::new() };
+        for account in [Some(user), None] {
+            // A tab that just opened: the stored account is not known yet.
+            let mut guest = core(8);
+            (guest.auth.user, guest.access.token) = (None, None);
+            let asks = |effects: &[Effect]| effects.iter().filter(|e| matches!(e, Effect::Auth(auth::Out::Token { .. } | auth::Out::SignIn))).count();
+            assert_eq!(asks(&crate::sync::open_link(&mut guest, &link)), 1);
+            let effects = auth::on_auth(&mut guest, auth::In::Status { user: account, client_id: "app".into() });
+            assert_eq!(asks(&effects), 0, "one browser page, not two");
+            assert_eq!(guest.access.resume_link.as_deref(), Some(link.as_str()));
+            let node = guest.device.node_id();
+            let fresh = token(&guest, &node);
+            auth::on_auth(&mut guest, auth::In::Token { nonce: identity_nonce(&node), token: fresh });
+            assert!(guest.access.pending.contains_key("board-1") && !guest.auth.busy, "the join goes on after the sign-in");
+        }
     }
 
     #[test]
@@ -4312,6 +5623,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_board_is_given_from_the_delete_question_and_taken_on_the_board() {
+        use crate::ui::{Panel, Value, Widget};
+        let mut owner = core(7);
+        let mut heir = core(8);
+        heir.auth.user = Some(auth::User { email: "peer@example.com".into(), name: "Peer".into(), ..Default::default() });
+        shared(&mut owner, &heir.device.node_id(), Role::Editor);
+        crate::library::persist_snapshot(&owner, "board-1", "Mood", &crate::doc::Board::from_items("Mood", vec![], 1).unwrap().snapshot().unwrap()).unwrap();
+        crate::library::invalidate_cache(&owner);
+        let press = |core: &mut Core, id: &str| crate::panels::devices::handle(core, id, Value::Click).unwrap();
+        crate::panels::devices::ask_delete(&mut owner, "board-1");
+        press(&mut owner, "devices:delete:give");
+        let ask = |core: &Core| match core.panel(Panel::Devices).unwrap().find("devices:give:ask").unwrap().widget.clone() {
+            Widget::ActionButton { disabled, .. } => !disabled,
+            _ => unreachable!(),
+        };
+        assert!(!ask(&owner), "nobody chosen yet");
+        press(&mut owner, "devices:give:to:peer@example.com");
+        assert!(ask(&owner));
+        press(&mut owner, "devices:give:ask");
+        assert_eq!(offered_to(&owner, "board-1").as_deref(), Some("Peer"));
+
+        let offered = record(&owner, "board-1").unwrap();
+        save_trusted(&mut heir, &owner, offered);
+        heir.board = Some(crate::doc::Board::from_items("Mood", vec![], 2).unwrap());
+        heir.board_id = Some("board-1".into());
+        let alert = |core: &Core| core.panel(Panel::Toasts).is_some_and(|t| t.find("toasts:board-offer").is_some());
+        assert!(alert(&heir));
+        crate::panels::toasts::handle(&mut heir, "toasts:board-offer:take", Value::Click);
+        let after = record(&heir, "board-1").unwrap();
+        assert!(is_owner(&after, &heir.device.node_id()) && !alert(&heir));
+        // The one who gave it hears that it was taken.
+        save(&mut owner, after).unwrap();
+        assert_eq!(owner.sync.toasts.items.last().unwrap().title, "Peer owns Mood now");
+    }
+
+    #[test]
     fn recovery_key_restores_ownership_on_a_new_device() {
         let mut owner = core(7);
         shared(&mut owner, "peer", Role::Viewer);
@@ -4390,6 +5737,233 @@ pub(crate) mod tests {
             picture: String::new(),
         });
         core
+    }
+
+    fn click(core: &mut Core, id: &str) -> Vec<Effect> {
+        crate::panels::library::handle(core, id, crate::ui::Value::Click)
+    }
+
+    /// The `Shared` tab of `Your boards`, as the shells get it.
+    fn shared_tab(core: &mut Core) -> crate::ui::Node {
+        crate::panels::library::handle(core, "library:tab", crate::ui::Value::Text("shared".into()));
+        crate::panels::library::build(core).unwrap()
+    }
+
+    /// Make Mai the signed-in owner of a library board that is not open.
+    fn closed_own_board(core: &mut Core) -> String {
+        core.auth.user.as_mut().unwrap().email = "mai@example.com".into();
+        crate::library::create_fixture(core, "Moodboard", vec![]);
+        let board = core.board_id.take().unwrap();
+        crate::library::release_writer(core, &board);
+        core.board = None;
+        fixture_owner(core, &board, &[]).unwrap();
+        board
+    }
+
+    #[test]
+    fn an_auto_saved_board_is_not_shared() {
+        let store = Memory::default();
+        let mut owner = core_with_store(60, store, Rc::new(Cell::new(1_000_100_000)));
+        let board = closed_own_board(&mut owner);
+        assert!(shared_list(&owner).is_empty(), "the owner record of online saving alone");
+        assert!(shared_tab(&mut owner).find("library:shared:empty:help").is_some());
+        invite(&mut owner, &board, "friend@example.com", Role::Editor).unwrap();
+        assert_eq!(shared_list(&owner).by_me.len(), 1, "the invite refreshes the cached list");
+        assert!(shared_tab(&mut owner).find(&format!("board:{board}")).is_some());
+        owner.auth.user = None;
+        assert!(shared_list(&owner).is_empty(), "nothing of the account after sign-out");
+    }
+
+    #[test]
+    fn an_answer_from_the_list_is_given_by_the_tab_that_has_the_board_open() {
+        for let_in in [true, false] {
+            let seed = if let_in { 65 } else { 66 };
+            let (store, clock) = (Memory::default(), Rc::new(Cell::new(1_000_100_000)));
+            let mut host = core_with_store(seed, store.clone(), clock.clone());
+            let board = closed_own_board(&mut host);
+            crate::library::open(&mut host, &board);
+            host.sync.sessions.insert(board.clone(), Default::default());
+            let node = core(67).device.node_id();
+            let tok = token(&host, &node);
+            let ask = Message::Request { token: tok, approval_status: true };
+            on_message(&mut host, &board, &node, &serde_json::to_vec(&ask).unwrap()).unwrap();
+
+            let mut home = core_with_store(seed, store.clone(), clock.clone());
+            home.auth.user.as_mut().unwrap().email = "mai@example.com".into();
+            crate::hub::on_in(&mut home, crate::hub::In::Role { lead: false, others: true, open: vec![board.clone()] });
+            shared_tab(&mut home);
+            let verb = if let_in { "let-in" } else { "decline" };
+            let effects = click(&mut home, &format!("library:shared:{verb}:{board}:{node}"));
+            assert!(!effects.iter().any(|e| matches!(e, Effect::Net(_))), "this tab cannot deliver it");
+            assert!(shared_list(&home).asking.is_empty(), "the row goes at once");
+            let effects = tick_pending(&mut host);
+            let sent = effects.iter().any(|e| matches!(e, Effect::Net(net::Out::Access { node: to, .. }) if *to == node));
+            assert!(sent, "{effects:?}");
+            assert_eq!(role_of(&record(&host, &board).unwrap(), &node), let_in.then_some(Role::Editor), "the role the row names");
+            assert!(host.access.requests.get(&board).is_none_or(BTreeMap::is_empty));
+            clock.set(clock.get() + TAB_REPLY_MS);
+            tick_pending(&mut home);
+            assert!(shared_list(&home).asking.is_empty(), "answered for good");
+        }
+    }
+
+    #[test]
+    fn a_join_that_waits_in_one_tab_is_not_opened_twice_and_ends_quietly_when_let_in() {
+        let owner = core(7);
+        let (store, clock) = (Memory::default(), Rc::new(Cell::new(1_000_100_000)));
+        let mut first = core_with_store(68, store.clone(), clock.clone());
+        first.access.token = Some("tok".into());
+        let link = crate::sync::make_link("two-tabs", Some(&owner.device.node_id()));
+        crate::sync::open_link(&mut first, &link);
+        first.access.auto_open.insert("two-tabs".into());
+        tick_pending(&mut first);
+        let mut second = core_with_store(68, store.clone(), clock.clone());
+        shared_tab(&mut second);
+        let effects = click(&mut second, "library:shared:continue:two-tabs");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::OpenIntent(_))), "the first tab still waits");
+        clock.set(clock.get() + TAB_REPLY_MS);
+        let effects = click(&mut second, "library:shared:continue:two-tabs");
+        assert!(effects.iter().any(|e| matches!(e, Effect::OpenIntent(_))), "that tab is gone");
+    }
+
+    #[test]
+    fn the_same_person_asking_for_two_boards_gets_the_role_of_each() {
+        let mut owner = core(69);
+        owner.access.request_roles.insert(role_key("board-a", "n"), Role::Editor);
+        let user = auth::User { name: "boss@example.com".into(), ..Default::default() };
+        owner.access.requests.entry("board-b".into()).or_default().insert("n".into(), Request { node: "n".into(), user: user.clone(), link: Some("l".into()), verified: false });
+        owner.access.request_meta.entry("board-b".into()).or_default().insert("n".into(), RequestMeta { requested_role: Role::Viewer, upgrade: false, at_ms: 1 });
+        assert_eq!(crate::panels::share::request_role(&owner, "board-b", "n"), Role::Viewer);
+        assert_eq!(request_name(&user, false), "boss@example.com (Guest)", "a typed name is no address");
+    }
+
+    #[test]
+    fn a_new_tab_opens_no_sign_in_page_for_a_join_that_waits() {
+        let owner = core(7);
+        let mut guest = account_guest(&owner, 8, 1);
+        peer_seen(&mut guest, "board-1", &owner.device.node_id());
+        assert!(joins_wait_for_sign_in(&guest));
+        let status = auth::In::Status { user: guest.auth.user.clone(), client_id: "app".into() };
+        let effects = auth::on_auth(&mut guest, status.clone());
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Auth(auth::Out::Token { .. } | auth::Out::SignIn))), "{effects:?}");
+        assert!(effects.iter().any(|e| matches!(e, Effect::Auth(auth::Out::TokenQuiet { .. }))));
+        guest.access.token_refused = true;
+        auth::on_auth(&mut guest, status);
+        assert!(guest.access.token_refused, "still the token an owner refused");
+    }
+
+    #[test]
+    fn the_demo_library_fills_the_shared_tab() {
+        let mut core = core_with_store(64, Memory::default(), Rc::new(Cell::new(1_000_100_000)));
+        crate::fixtures::sign_in_demo(&mut core);
+        crate::fixtures::home_library(&mut core);
+        crate::fixtures::shared_boards(&mut core);
+        let list = shared_list(&core);
+        assert_eq!((list.asking.len(), list.waiting.len(), list.by_me.len()), (3, 1, 2));
+        let tree = crate::panels::library::build(&core).unwrap();
+        assert!(tree.find("library:shared:asking").is_some() && tree.find("library:shared:waiting").is_some());
+    }
+
+    #[test]
+    fn share_in_your_boards_shows_the_dialog_and_opens_the_board_only_for_a_first_link() {
+        let mut owner = core_with_store(63, Memory::default(), Rc::new(Cell::new(1_000_100_000)));
+        let board = closed_own_board(&mut owner);
+        invite(&mut owner, &board, "friend@example.com", Role::Editor).unwrap();
+        shared_tab(&mut owner);
+        click(&mut owner, &format!("library:shared:share:{board}"));
+        assert_eq!((owner.dialog, owner.board_id.as_deref()), (Some(crate::ui::Panel::Share), None), "the dialog, not the board");
+        // Its first link needs the board: the tab the shell picks opens it, with the dialog.
+        crate::panels::share::tests::internet(&mut owner, true);
+        let effects = owner.dispatch(crate::Event::Ui(crate::ui::Panel::Share, "share:links:role".into(), crate::ui::Value::Text("viewer".into())), &Default::default());
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Error(_))), "{effects:?}");
+        let effects = owner.dispatch(crate::Event::Ui(crate::ui::Panel::Share, "share:copy".into(), crate::ui::Value::Click), &Default::default());
+        assert!(effects.iter().any(|e| matches!(e, Effect::OpenIntent(i) if i.source == crate::OpenSource::Board(board.clone()))), "{effects:?}");
+        crate::library::open(&mut owner, &board);
+        owner.dialog = None;
+        tick_pending(&mut owner);
+        assert_eq!(owner.dialog, Some(crate::ui::Panel::Share));
+        owner.dialog = None;
+        tick_pending(&mut owner);
+        assert!(owner.dialog.is_none(), "once, not on every tick");
+    }
+
+    #[test]
+    fn a_request_of_a_closed_board_is_let_in_after_a_restart() {
+        let store = Memory::default();
+        let clock = Rc::new(Cell::new(1_000_100_000));
+        let mut owner = core_with_store(61, store.clone(), clock.clone());
+        let board = closed_own_board(&mut owner);
+        let node = core(62).device.node_id();
+        let tok = token(&owner, &node);
+        let ask = Message::Request { token: tok, approval_status: true };
+        on_message(&mut owner, &board, &node, &serde_json::to_vec(&ask).unwrap()).unwrap();
+
+        let mut reloaded = core_with_store(61, store.clone(), clock);
+        reloaded.auth.user.as_mut().unwrap().email = "mai@example.com".into();
+        let id = format!("{board}:{node}");
+        assert!(shared_tab(&mut reloaded).find(&format!("library:shared:row:ask:{id}")).is_some());
+        click(&mut reloaded, &format!("library:shared:let-in:{id}"));
+        let signed = record(&reloaded, &board).unwrap();
+        assert!(role_of(&signed, &node).is_some(), "the signed record admits the device");
+        assert!(store.read(&requests_path(&board)).is_none());
+        assert!(shared_list(&reloaded).asking.is_empty());
+    }
+
+    #[test]
+    fn a_waiting_join_survives_a_restart_and_goes_with_its_answer() {
+        let owner = core(63).device.node_id();
+        let link = crate::sync::make_link("board-1", Some(&owner));
+        let clock = Rc::new(Cell::new(1_000_100_000));
+        let asked = |store: &Memory| {
+            let mut guest = core_with_store(64, store.clone(), clock.clone());
+            guest.access.token = Some(token_claims(&guest, serde_json::json!({ "exp": 2_000_000 })));
+            crate::sync::open_link(&mut guest, &link);
+            save_join_link(&guest, "board-1", &link);
+            assert_eq!(shared_list(&guest).waiting.len(), 1);
+            guest
+        };
+        let restarted = |store: &Memory| core_with_store(64, store.clone(), clock.clone());
+        let gone = |store: &Memory| store.read(&waiting_path("board-1")).is_none();
+
+        // Restart: listed again, and continuing without a token goes through the sign-in path.
+        let store = Memory::default();
+        asked(&store);
+        let mut again = restarted(&store);
+        assert!(shared_tab(&mut again).find("library:shared:continue:board-1").is_some());
+        for effect in click(&mut again, "library:shared:continue:board-1") {
+            if let Effect::OpenIntent(crate::OpenIntent { source: crate::OpenSource::Link(link), .. }) = effect {
+                crate::sync::open_link(&mut again, &link);
+            }
+        }
+        assert_eq!(again.access.resume_link.as_deref(), Some(link.as_str()));
+        assert_eq!(shared_list(&again).waiting.len(), 1);
+        // Cancelled from the list after the restart.
+        click(&mut again, "library:shared:cancel:board-1");
+        assert!(gone(&store) && join_link(&again, "board-1").is_none() && again.access.resume_link.is_none());
+
+        // Declined: the session is left.
+        let store = Memory::default();
+        let mut guest = asked(&store);
+        let deny = serde_json::to_vec(&Message::Denied { reason: "no".into(), sign_in: false }).unwrap();
+        guest.access.pending.get_mut("board-1").unwrap().approval_confirmed = true;
+        on_message(&mut guest, "board-1", &owner, &deny).unwrap();
+        assert!(gone(&store) && join_link(&guest, "board-1").is_none());
+
+        // Signed out.
+        let store = Memory::default();
+        let mut guest = asked(&store);
+        auth::sign_out(&mut guest);
+        assert!(gone(&store));
+
+        // Admitted.
+        let store = Memory::default();
+        let mut guest = asked(&store);
+        let mut host = core(63);
+        let node = guest.device.node_id();
+        let signed = shared(&mut host, &node, Role::Editor);
+        let admit = serde_json::to_vec(&Message::Record(signed)).unwrap();
+        on_message(&mut guest, "board-1", &owner, &admit).unwrap();
+        assert!(!guest.access.pending.contains_key("board-1") && gone(&store));
     }
 
     #[test]
@@ -4860,7 +6434,7 @@ pub(crate) mod tests {
         assert_eq!(viewer.access.upgrade_pending.get("board-1"), Some(&Role::Editor));
         let owner_fx = on_message(&mut owner, "board-1", &viewer_node, &sent_to(&req_fx, &owner_node)).unwrap();
         assert!(is_upgrade_request(&owner, "board-1", &viewer_node));
-        assert_eq!(owner.access.request_roles.get(&viewer_node), Some(&Role::Editor));
+        assert_eq!(owner.access.request_roles.get(&role_key("board-1", &viewer_node)), Some(&Role::Editor));
         let awaiting = sent_to(&owner_fx, &viewer_node);
         assert!(matches!(serde_json::from_slice::<Message>(&awaiting).unwrap(), Message::AwaitingApproval { link: None }));
 
@@ -4947,6 +6521,18 @@ pub(crate) mod tests {
             "Cancelled ownership transfer to peer@example.com",
         ] {
             assert!(joined.iter().any(|s| s.contains(needle)), "missing activity {needle:?} in {joined:?}");
+        }
+
+        let prev_lang = crate::i18n::lang();
+        crate::i18n::set_lang(crate::i18n::Lang::Vi);
+        let vi_events = activity(&owner, "board-1");
+        crate::i18n::set_lang(prev_lang);
+        let vi_joined: Vec<&str> = vi_events.iter().map(|e| e.summary.as_str()).collect();
+        for needle in [
+            "Đã chia sẻ bảng",
+            "Đã mời alice@example.com với quyền Người bình luận",
+        ] {
+            assert!(vi_joined.iter().any(|s| s.contains(needle)), "missing vi activity {needle:?} in {vi_joined:?}");
         }
 
         // Tampering with rev 10 on disk truncates the verified suffix at rev 11.
@@ -5098,14 +6684,14 @@ pub(crate) mod tests {
         let legacy = core(63).device.node_id();
         set_peer_share2(&mut owner, "board-1", &legacy, false);
         let (key, signature) = recovery_proof(&secret, "board-1", &legacy);
-        let fx = on_message(&mut owner, "board-1", &legacy, &serde_json::to_vec(&Message::Recover { key, signature }).unwrap()).unwrap();
+        let fx = on_message(&mut owner, "board-1", &legacy, &serde_json::to_vec(&Message::Recover { key, signature, since: None }).unwrap()).unwrap();
         assert!(!fx.iter().any(|e| matches!(e, Effect::Net(net::Out::Access { node, .. }) if node == &legacy)));
 
         // A `CAP_SHARE2` peer still receives the current record.
         let current = core(64).device.node_id();
         set_peer_share2(&mut owner, "board-1", &current, true);
         let (key, signature) = recovery_proof(&secret, "board-1", &current);
-        let fx = on_message(&mut owner, "board-1", &current, &serde_json::to_vec(&Message::Recover { key, signature }).unwrap()).unwrap();
+        let fx = on_message(&mut owner, "board-1", &current, &serde_json::to_vec(&Message::Recover { key, signature, since: None }).unwrap()).unwrap();
         let bytes = sent_to(&fx, &current);
         assert!(matches!(serde_json::from_slice::<Message>(&bytes).unwrap(), Message::Record(_)));
     }

@@ -143,6 +143,8 @@ pub fn action_for_id(id: &str) -> Option<Action> {
         "menu:view:next-tab" => Action::NextTab,
         "menu:view:prev-tab" => Action::PrevTab,
         "menu:file:save" => Action::SaveBoardFile,
+        "menu:file:save-as" => Action::SaveBoardAs,
+        "menu:file:save-copy" => Action::SaveBoardCopy,
         "menu:file:versions" => Action::VersionHistory,
         "menu:file:share" => Action::Share,
         "menu:file:lan" => Action::LanSync,
@@ -298,6 +300,10 @@ pub fn action_for_id(id: &str) -> Option<Action> {
     })
 }
 
+/// `core.popover` while the menu bar is open with no menu dropped down. Not a category, so
+/// `active_category` is `None`, yet `menu_open()` holds and the bar stays.
+pub(crate) const BAR_ONLY: &str = "menu:bar";
+
 /// Return the first visible top-level menu category for the current capabilities.
 pub(crate) fn first_category(core: &Core) -> Option<&'static str> {
     categories(core).iter().find(|(k, _)| category_visible(core, k)).map(|(k, _)| *k)
@@ -329,7 +335,7 @@ fn submenu_visible(core: &Core, cat: &str, sub: &str) -> bool {
     match (cat, sub) {
         ("file", "recent") | ("file", "templates") => core.caps.library,
         ("file", "export") => core.caps.export,
-        ("object", "arrange" | "align" | "equal" | "sort" | "image") => core.caps.edit,
+        ("object", "arrange" | "align" | "equal" | "layout" | "image") => core.caps.edit,
         ("view", "filter") => true,
         _ => false,
     }
@@ -357,7 +363,7 @@ pub fn active_submenu(core: &Core) -> Option<(&'static str, usize)> {
         ("object", "arrange") => "arrange",
         ("object", "align") => "align",
         ("object", "equal") => "equal",
-        ("object", "sort") => "sort",
+        ("object", "layout") => "layout",
         ("object", "image") => "image",
         ("view", "filter") => "filter",
         _ => return None,
@@ -462,7 +468,8 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     if let Some(cat) = id.strip_prefix("menu:top:") {
         if categories(core).iter().any(|(k, _)| *k == cat) && category_visible(core, cat) {
             if active_category(core) == Some(cat) {
-                core.popover = None;
+                // Folds the menu back up; the bar stays until a click outside or Esc.
+                core.popover = Some(BAR_ONLY.into());
             } else {
                 core.popover = Some(format!("menu:{cat}"));
             }
@@ -646,6 +653,12 @@ fn file_items(core: &Core, state: &action::State, active_sub: Option<&str>) -> V
     if caps.allows(Action::SaveBoardFile) {
         rows.push(item("menu:file:save", &tr("Save board file…"), None, sc(core, Action::SaveBoardFile).as_deref(), false, !has_board, false));
     }
+    if caps.allows(Action::SaveBoardAs) {
+        rows.push(item("menu:file:save-as", &tr("Save As…"), None, sc(core, Action::SaveBoardAs).as_deref(), false, !has_board, false));
+    }
+    if caps.allows(Action::SaveBoardCopy) {
+        rows.push(item("menu:file:save-copy", &tr("Save a copy…"), None, sc(core, Action::SaveBoardCopy).as_deref(), false, !has_board, false));
+    }
     if caps.folder_picker && caps.library {
         rows.push(item("menu:file:reveal", &crate::panels::library::reveal_label(core.platform()), None, None, false, !has_board, false));
     }
@@ -660,7 +673,7 @@ fn file_items(core: &Core, state: &action::State, active_sub: Option<&str>) -> V
         rows.push(item("menu:file:share", &tr("Share…"), None, sc(core, Action::Share).as_deref(), false, !has_board, false));
     }
     if caps.allows(Action::LanSync) {
-        rows.push(item("menu:file:lan", &tr("LAN sync…"), None, sc(core, Action::LanSync).as_deref(), false, !has_board, false));
+        rows.push(item("menu:file:lan", &tr("Join a board…"), None, sc(core, Action::LanSync).as_deref(), false, false, false));
     }
     if caps.allows(Action::CleanUnusedMedia) {
         rows.push(item("menu:file:clean-media", &tr("Clean up unused media"), None, sc(core, Action::CleanUnusedMedia).as_deref(), false, !has_board, false));
@@ -795,10 +808,10 @@ fn object_items(core: &Core, state: &action::State, active_sub: Option<&str>) ->
             false,
         ),
         Node::leaf("menu:obj:sep-2", Widget::Divider),
-        sub_item("menu:sub:object:arrange", &tr("Arrange & pack"), active_sub == Some("arrange"), false),
-        sub_item("menu:sub:object:align", &tr("Align & distribute"), active_sub == Some("align"), false),
-        sub_item("menu:sub:object:equal", &tr("Equal size"), active_sub == Some("equal"), false),
-        sub_item("menu:sub:object:sort", "Sort", active_sub == Some("sort"), false),
+        sub_item("menu:sub:object:arrange", &tr("Arrange"), active_sub == Some("arrange"), false),
+        sub_item("menu:sub:object:align", &tr("Align"), active_sub == Some("align"), false),
+        sub_item("menu:sub:object:equal", &tr("Normalize"), active_sub == Some("equal"), false),
+        sub_item("menu:sub:object:layout", &tr("Layout"), active_sub == Some("layout"), false),
         sub_item(
             "menu:sub:object:image",
             &tr("Image & transform"),
@@ -964,10 +977,10 @@ fn submenu_items(core: &Core, state: &action::State, cat: &str, sub: &str) -> Ve
             item("menu:tpl:demo", &tr("Demo board"), Some("sparkle.svg"), None, false, false, false),
         ],
         ("file", "export") => vec![
-            item("menu:export:png", &tr("Export PNG…"), None, None, false, !state.has_items, false),
-            item("menu:export:svg", &tr("Export SVG…"), None, None, false, !state.has_items, false),
-            item("menu:export:pur", &tr("Export PureRef (.pur)…"), None, None, false, !state.has_items, false),
-            item("menu:export:pur-legacy", &tr("Export PureRef 1.x scene…"), None, None, false, !state.has_items, false),
+            item("menu:export:png", &tr("Export PNG…"), None, sc(core, Action::ExportPng).as_deref(), false, !state.has_items, false),
+            item("menu:export:svg", &tr("Export SVG…"), None, sc(core, Action::ExportSvg).as_deref(), false, !state.has_items, false),
+            item("menu:export:pur", &tr("Export PureRef (.pur)…"), None, sc(core, Action::ExportPur).as_deref(), false, !state.has_items, false),
+            item("menu:export:pur-legacy", &tr("Export PureRef 1.x scene…"), None, sc(core, Action::ExportPurLegacy).as_deref(), false, !state.has_items, false),
             item("menu:export:scene", &tr("Export scene…"), None, sc(core, Action::ExportSceneDialog).as_deref(), false, !state.has_items, false),
             item("menu:export:images", &tr("Export images…"), None, sc(core, Action::ExportImagesDialog).as_deref(), false, !state.has_items, false),
             Node::leaf("menu:export:sep", Widget::Divider),
@@ -980,58 +993,54 @@ fn submenu_items(core: &Core, state: &action::State, cat: &str, sub: &str) -> Ve
                 !state.has_selection,
                 false,
             ),
-            item("menu:export:folder", &tr("Export board folder…"), None, None, false, !state.has_items, false),
-            item("menu:export:media", &tr("Export original media…"), None, None, false, !state.has_items, false),
+            item("menu:export:folder", &tr("Export board folder…"), None, sc(core, Action::ExportBoardFolder).as_deref(), false, !state.has_items, false),
+            item("menu:export:media", &tr("Export original media…"), None, sc(core, Action::ExportMedia).as_deref(), false, !state.has_items, false),
         ],
-        ("object", "arrange") => vec![
-            item("menu:arr:fit", &tr("Smart fit"), Some("arrange-fit.svg"), None, false, no_layout, false),
-            item("menu:arr:justify", &tr("Justified rows"), Some("arrange-justify.svg"), None, false, no_layout, false),
-            item("menu:arr:pack", &tr("Pack selection"), Some("arrange-pack.svg"), None, false, no_layout, false),
-            item("menu:arr:grid", &tr("Grid"), Some("arrange-grid.svg"), None, false, no_layout, false),
-            item("menu:arr:row", &tr("Row"), Some("arrange-row.svg"), None, false, no_layout, false),
-            item("menu:arr:column", &tr("Column"), Some("arrange-column.svg"), None, false, no_layout, false),
-            Node::leaf("menu:arr:sep-1", Widget::Divider),
-            item("menu:arr:inside", &tr("Inside frame"), Some("tool-frame.svg"), None, false, no_sel, false),
-        ],
-        ("object", "sort") => {
-            let mut rows = Vec::new();
+        // Arrange: positions only (sizes untouched).
+        ("object", "arrange") => {
+            let mut rows = vec![
+                item("menu:arr:pack", &tr("Pack selection"), Some("arrange-pack.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Pack)).as_deref(), false, no_layout, false),
+                item("menu:align:stack", &tr("Stack"), Some("layers.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Stack)).as_deref(), false, no_layout, false),
+                item("menu:arr:grid", &tr("Grid"), Some("arrange-grid.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Grid)).as_deref(), false, no_layout, false),
+                item("menu:arr:row", &tr("Row"), Some("arrange-row.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Row)).as_deref(), false, no_layout, false),
+                item("menu:arr:column", &tr("Column"), Some("arrange-column.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Column)).as_deref(), false, no_layout, false),
+                item("menu:arr:inside", &tr("Inside frame"), Some("tool-frame.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Inside)).as_deref(), false, no_sel, false),
+                Node::leaf("menu:arr:sep-1", Widget::Divider),
+            ];
             if core.caps.allows(Action::Arrange(crate::arrange::Layout::Color)) {
-                rows.push(item("menu:sort:color", "Sort by colour", Some("tool-swatch.svg"), None, false, no_layout, false));
+                rows.push(item("menu:sort:color", &tr("Sort by colour"), Some("tool-swatch.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Color)).as_deref(), false, no_layout, false));
             }
             rows.extend([
-                item("menu:sort:name", "Sort by name", Some("tool-text.svg"), None, false, no_layout, false),
-                item("menu:sort:addition", "Sort by date added", Some("history.svg"), None, false, no_layout, false),
-                item("menu:sort:random", "Shuffle", Some("refresh.svg"), None, false, no_layout, false),
-                Node::leaf("menu:sort:sep-1", Widget::Divider),
-                item("menu:sort:reverse", "Reverse order", Some("switch-type.svg"), None, false, no_layout, false),
+                item("menu:sort:name", &tr("Sort by name"), Some("tool-text.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Name)).as_deref(), false, no_layout, false),
+                item("menu:sort:addition", &tr("Sort by date added"), Some("history.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Addition)).as_deref(), false, no_layout, false),
+                item("menu:sort:random", &tr("Shuffle"), Some("refresh.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Random)).as_deref(), false, no_layout, false),
+                item("menu:sort:reverse", &tr("Reverse order"), Some("switch-type.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Reverse)).as_deref(), false, no_layout, false),
             ]);
             trim_dividers(rows)
         }
+        // Layout: special presets that mix size and position.
+        ("object", "layout") => vec![
+            item("menu:arr:fit", &tr("Smart fit"), Some("arrange-fit.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Fit)).as_deref(), false, no_layout, false),
+            item("menu:arr:justify", &tr("Justified rows"), Some("arrange-justify.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Justify)).as_deref(), false, no_layout, false),
+        ],
+        // Align: positions on one axis only.
         ("object", "align") => vec![
-            item("menu:align:left", &tr("Align left"), Some("align-left.svg"), None, false, no_sel, false),
-            item("menu:align:right", &tr("Align right"), Some("align-right.svg"), None, false, no_sel, false),
-            item("menu:align:top", &tr("Align top"), Some("align-top.svg"), None, false, no_sel, false),
-            item("menu:align:bottom", &tr("Align bottom"), Some("align-bottom.svg"), None, false, no_sel, false),
-            item("menu:align:center-h", &tr("Centre horizontally"), Some("align-center-h.svg"), None, false, no_sel, false),
-            item("menu:align:center-v", &tr("Centre vertically"), Some("align-center-v.svg"), None, false, no_sel, false),
-            item("menu:align:stack", &tr("Stack"), Some("layers.svg"), None, false, no_sel, false),
+            item("menu:align:left", &tr("Align left"), Some("align-left.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Left)).as_deref(), false, no_layout, false),
+            item("menu:align:right", &tr("Align right"), Some("align-right.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Right)).as_deref(), false, no_layout, false),
+            item("menu:align:top", &tr("Align top"), Some("align-top.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Top)).as_deref(), false, no_layout, false),
+            item("menu:align:bottom", &tr("Align bottom"), Some("align-bottom.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Bottom)).as_deref(), false, no_layout, false),
+            item("menu:align:center-h", &tr("Centre horizontally"), Some("align-center-h.svg"), sc(core, Action::Arrange(crate::arrange::Layout::CenterH)).as_deref(), false, no_layout, false),
+            item("menu:align:center-v", &tr("Centre vertically"), Some("align-center-v.svg"), sc(core, Action::Arrange(crate::arrange::Layout::CenterV)).as_deref(), false, no_layout, false),
             Node::leaf("menu:align:sep-1", Widget::Divider),
-            item("menu:align:dist-h", &tr("Distribute horizontally"), Some("distribute-h.svg"), None, false, no_sel, false),
-            item("menu:align:dist-v", &tr("Distribute vertically"), Some("distribute-v.svg"), None, false, no_sel, false),
-            Node::leaf("menu:align:sep-2", Widget::Divider),
-            item("menu:align:eq-size", &tr("Equal size"), Some("fit-all.svg"), None, false, no_sel, false),
-            item("menu:align:eq-width", &tr("Equal width"), Some("arrange-row.svg"), None, false, no_sel, false),
-            item("menu:align:eq-height", &tr("Equal height"), Some("arrange-column.svg"), None, false, no_sel, false),
-            item("menu:align:eq-area", &tr("Equal area"), Some("arrange-pack.svg"), None, false, no_sel, false),
-            item("menu:align:eq-scale", &tr("Equal scale"), Some("fit-all.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Scale)).as_deref(), false, no_sel, false),
-            check_item("menu:align:eq-from-first", &tr("From first"), None, crate::modes::setting(core, "normalizeFromFirst"), false),
+            item("menu:align:dist-h", &tr("Distribute horizontally"), Some("distribute-h.svg"), sc(core, Action::Arrange(crate::arrange::Layout::DistributeH)).as_deref(), false, no_layout, false),
+            item("menu:align:dist-v", &tr("Distribute vertically"), Some("distribute-v.svg"), sc(core, Action::Arrange(crate::arrange::Layout::DistributeV)).as_deref(), false, no_layout, false),
         ],
         ("object", "equal") => vec![
-            item("menu:eq:width", &tr("Equal width"), Some("arrange-row.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Width)).as_deref(), false, no_sel, false),
-            item("menu:eq:height", &tr("Equal height"), Some("arrange-column.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Height)).as_deref(), false, no_sel, false),
-            item("menu:eq:size", &tr("Equal size"), Some("fit-all.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Size)).as_deref(), false, no_sel, false),
-            item("menu:eq:area", &tr("Equal area"), Some("arrange-pack.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Area)).as_deref(), false, no_sel, false),
-            item("menu:eq:scale", &tr("Equal scale"), Some("fit-all.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Scale)).as_deref(), false, no_sel, false),
+            item("menu:eq:width", &tr("Equal width"), Some("arrange-row.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Width)).as_deref(), false, no_layout, false),
+            item("menu:eq:height", &tr("Equal height"), Some("arrange-column.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Height)).as_deref(), false, no_layout, false),
+            item("menu:eq:size", &tr("Equal size"), Some("fit-all.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Size)).as_deref(), false, no_layout, false),
+            item("menu:eq:area", &tr("Equal area"), Some("arrange-pack.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Area)).as_deref(), false, no_layout, false),
+            item("menu:eq:scale", &tr("Equal scale"), Some("fit-all.svg"), sc(core, Action::Arrange(crate::arrange::Layout::Scale)).as_deref(), false, no_layout, false),
             Node::leaf("menu:eq:sep-1", Widget::Divider),
             check_item("menu:eq:from-first", &tr("From first"), None, crate::modes::setting(core, "normalizeFromFirst"), false),
         ],
@@ -1070,12 +1079,12 @@ fn submenu_items(core: &Core, state: &action::State, cat: &str, sub: &str) -> Ve
             let no_sel = !state.has_selection || locked;
             let transform_disabled = read_only || state.group_locked.unwrap_or(no_sel);
             let mut rows = vec![
-                item("menu:img:raw", &tr("Reset to raw size (1:1)"), Some("fit-all.svg"), None, false, read_only || !can_raw, false),
+                item("menu:img:raw", &tr("Reset to raw size (1:1)"), Some("fit-all.svg"), sc(core, Action::RawSize).as_deref(), false, read_only || !can_raw, false),
                 item(
                     "menu:img:ratio",
                     &tr("Keep aspect ratio"),
                     Some("aspect-ratio.svg"),
-                    None,
+                    sc(core, Action::ToggleRatio).as_deref(),
                     keep_ratio,
                     read_only || no_media,
                     false,
@@ -1092,14 +1101,14 @@ fn submenu_items(core: &Core, state: &action::State, cat: &str, sub: &str) -> Ve
                 ),
             ];
             if core.caps.allows(Action::ReplaceMedia) {
-                rows.push(item("menu:img:replace", &tr("Replace media…"), Some("replace-media.svg"), None, false, read_only || no_replace, false));
+                rows.push(item("menu:img:replace", &tr("Replace media…"), Some("replace-media.svg"), sc(core, Action::ReplaceMedia).as_deref(), false, read_only || no_replace, false));
             }
             rows.extend([
                 item(
                     "menu:img:source",
                     &tr("Open source URL"),
                     Some("external-link.svg"),
-                    None,
+                    sc(core, Action::OpenSourceUrl).as_deref(),
                     false,
                     !crate::media::has_source_url(core),
                     false,
@@ -1127,11 +1136,11 @@ fn submenu_items(core: &Core, state: &action::State, cat: &str, sub: &str) -> Ve
                 item("menu:img:flip-v", &tr("Flip vertically"), Some("flip-vertical.svg"), sc(core, Action::FlipVertical).as_deref(), false, transform_disabled, false),
                 item("menu:img:rotate-left", &tr("Rotate 90° left"), Some("rotate-left.svg"), sc(core, Action::RotateLeft).as_deref(), false, rotate_disabled, false),
                 item("menu:img:rotate-right", &tr("Rotate 90° right"), Some("rotate-right.svg"), sc(core, Action::RotateRight).as_deref(), false, rotate_disabled, false),
-                item("menu:img:reset-rotation", &tr("Reset rotation"), Some("reset.svg"), None, false, rotate_disabled || !any_rotated, false),
+                item("menu:img:reset-rotation", &tr("Reset rotation"), Some("reset.svg"), sc(core, Action::ResetRotation).as_deref(), false, rotate_disabled || !any_rotated, false),
                 Node::leaf("menu:img:sep-2", Widget::Divider),
-                item("menu:img:match-width", &tr("Match width"), Some("arrange-row.svg"), None, false, read_only || !can_match, false),
-                item("menu:img:match-height", &tr("Match height"), Some("arrange-column.svg"), None, false, read_only || !can_match, false),
-                item("menu:img:match-area", &tr("Match area"), Some("equal-size.svg"), None, false, read_only || !can_match, false),
+                item("menu:img:match-width", &tr("Match width"), Some("arrange-row.svg"), sc(core, Action::MatchWidth).as_deref(), false, read_only || !can_match, false),
+                item("menu:img:match-height", &tr("Match height"), Some("arrange-column.svg"), sc(core, Action::MatchHeight).as_deref(), false, read_only || !can_match, false),
+                item("menu:img:match-area", &tr("Match area"), Some("equal-size.svg"), sc(core, Action::MatchArea).as_deref(), false, read_only || !can_match, false),
                 Node::leaf("menu:img:sep-3", Widget::Divider),
                 item("menu:img:reset", &tr("Reset transform"), Some("reset.svg"), sc(core, Action::ResetTransform).as_deref(), false, transform_disabled, false),
             ]);
@@ -1296,7 +1305,10 @@ mod tests {
         };
         assert_eq!(&labels(&sub("images", "normalize"))[..3], ["From first", "Average", "Height"]);
         assert_eq!(labels(&sub("canvas", "grid"))[..3], ["None", "Lines", "Dots"]);
-        assert_eq!(labels(&sub("images", "arrange"))[..2], ["Optimal", "By name"]);
+        // Arrange moves, Align aligns, Normalize resizes, Layout mixes: each mode lives in its own submenu.
+        assert_eq!(labels(&sub("images", "arrange"))[..2], ["Pack selection", "Stack"]);
+        assert_eq!(labels(&sub("images", "align"))[..4], ["Left", "Right", "Top", "Bottom"]);
+        assert_eq!(labels(&sub("images", "layout")), ["Smart fit", "Justified rows"]);
         // No id appears twice, so no command sits in two menus; menus stay short.
         let mut ids = Vec::new();
         fn collect(items: &[PlatformMenuItem], ids: &mut Vec<String>) {
@@ -1374,8 +1386,12 @@ mod tests {
         let tree = core.panel(Panel::MainMenu).unwrap();
         assert!(matches!(
             &tree.find("menu:align:center-h").unwrap().widget,
-            Widget::Button { label, disabled: true, .. } if label == "Centre horizontally"
-        ));
+            Widget::Button { label, disabled: false, .. } if label == "Centre horizontally"
+        ), "with no selection Align acts on every image, so it stays enabled");
+        assert!(matches!(
+            &tree.find("menu:align:left").unwrap().widget,
+            Widget::Button { shortcut: Some(sc), .. } if !sc.is_empty()
+        ), "Align left shows its PureRef hotkey");
 
         core.selection = vec!["r1".into()];
         let tree = core.panel(Panel::MainMenu).unwrap();
@@ -1384,12 +1400,17 @@ mod tests {
             Widget::Button { disabled: false, .. }
         ));
 
-        // Clicking a different top category switches; clicking the active one closes.
+        // Clicking a different top category switches; clicking the active one folds it up
+        // and leaves the bar open.
         core.dispatch(Event::Ui(Panel::MainMenu, "menu:top:edit".into(), Value::Click), &state);
         assert_eq!(active_category(&core), Some("edit"));
         core.dispatch(Event::Ui(Panel::MainMenu, "menu:top:edit".into(), Value::Click), &state);
         assert_eq!(active_category(&core), None);
-        assert!(!core.menu_open());
+        assert!(core.menu_open());
+        let tree = core.panel(Panel::MainMenu).unwrap();
+        assert!(tree.find("menu:bar").is_some() && tree.find("menu:dropdown").is_none());
+        core.dispatch(Event::Ui(Panel::MainMenu, "menu:top:edit".into(), Value::Click), &state);
+        assert_eq!(active_category(&core), Some("edit"));
 
         // View menu checkmarks reflect Layers and Comments panel state.
         core.dialog = Some(Panel::Layers);

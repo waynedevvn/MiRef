@@ -27,6 +27,6 @@ if ! RELAY_BIN="$(find_relay)"; then
 fi
 
 cd "$REPO_ROOT"
-# tests/keeper.rs starts the keeper binary; cargo does not build another package's binary for this one.
+# tests/it/keeper.rs starts the keeper binary; cargo does not build another package's binary for this one.
 cargo build -p miref-keeper --bin miref-keeper
 IROH_RELAY="$RELAY_BIN" cargo test -p miref-host "$@"

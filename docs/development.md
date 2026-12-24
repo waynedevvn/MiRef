@@ -67,6 +67,15 @@ Google sign-in is off unless you build with your own Desktop OAuth client: put t
 A few tests open large real-world `.pur` boards that cannot be published. They look for them in `fixtures/` and are
 skipped when the file is missing; `fixtures/note-styles.pur` is included.
 
+## WebRTC direct path (opt-in)
+
+Direct WebRTC data channels between web and web/desktop peers are **off by default**. Configuration is read once when a sync node starts; restart the desktop app or reload the browser tab to apply changes. Invalid values fail closed (stay off).
+
+- Native: `MIREF_WEBRTC=1` enables it (`0` or unset disables it); `MIREF_WEBRTC_STUN` sets the STUN server list.
+- Web: `localStorage.setItem("miref.webrtc", "1")` enables it (`"0"` or unset disables it); `localStorage.setItem("miref.webrtc.stun", ...)` sets the STUN server list. Unavailable `localStorage` leaves it off without blocking boot.
+
+`MIREF_WEBRTC_STUN` / `miref.webrtc.stun` accepts up to four comma-separated `stun:host[:port]` URLs (no credentials, query strings, paths, `stuns:`, or `turn:`). Leave unset for the default (`stun:stun.cloudflare.com:3478`); set to an empty string for host candidates only (useful in local tests).
+
 ## Installers
 
 `packaging/windows/installer.nsi` (NSIS) and `packaging/linux/package_linux.sh` (`.deb`/`.rpm`) wrap an already built app; they are not release scripts. Silent installs: Windows `MiRef-setup.exe /S [/ALLUSERS] [/D=<dir>]`, Debian `sudo apt-get install -y ./miref_<ver>_amd64.deb`, Fedora `sudo dnf install -y ./miref-<ver>-1.x86_64.rpm`. See `packaging/README.md`.

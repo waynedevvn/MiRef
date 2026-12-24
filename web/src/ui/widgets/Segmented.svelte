@@ -36,6 +36,16 @@
   );
 </script>
 
+{#if panel === 'settings' && widget.showLabel && widget.label}
+  <div class="miref-settings-segmented">
+    <span>{widget.label}</span>
+    {@render control()}
+  </div>
+{:else}
+  {@render control()}
+{/if}
+
+{#snippet control()}
 <div
   class="miref-segmented"
   role="radiogroup"
@@ -62,7 +72,7 @@
         {#if opt.icon}
           <Icon name={opt.icon} size="sm" />
         {:else}
-          <span>{opt.label}</span>
+          <span class="miref-segmented-label">{opt.label}</span>
         {/if}
       </button>
       {#if opt.icon && !ctx.isTouch()}
@@ -71,24 +81,26 @@
     </span>
   {/each}
 </div>
+{/snippet}
 
 <style>
   .miref-segmented {
     pointer-events: auto;
-    display: inline-flex;
+    display: inline-grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
     align-items: stretch;
     gap: 2px;
     padding: 2px;
     border-radius: var(--r-sm);
     background: var(--well-bg);
+    width: max-content;
     max-width: 100%;
   }
   .miref-segmented-anchor {
-    flex: 1 1 0;
     min-width: 0;
   }
   .miref-segmented-opt {
-    flex: 1 1 0;
     width: 100%;
     display: inline-flex;
     align-items: center;
@@ -103,6 +115,11 @@
     font: inherit;
     white-space: nowrap;
     cursor: pointer;
+  }
+  .miref-segmented-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .miref-segmented-opt:hover {
     color: var(--ink-strong);

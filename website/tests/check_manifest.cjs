@@ -20,6 +20,8 @@ const manifest = {
       { name: 'invalid size', value: { ...manifest, size: null }, unavailable: true },
       { name: 'unsafe download', value: { ...manifest, url: 'javascript:alert(1)' }, unavailable: true },
       { name: 'unsafe changelog', value: { ...manifest, changelog_url: 'http://example.test/notes' }, unavailable: true },
+      { name: 'windows installer', value: { ...manifest, installer_url: 'https://example.test/releases/miref-setup.exe' }, href: 'https://example.test/releases/miref-setup.exe' },
+      { name: 'unsafe installer', value: { ...manifest, installer_url: 'javascript:alert(1)' } },
     ]) {
       const page = await browser.newPage();
       await page.route('https://example.test/**', async (route) => {
@@ -43,12 +45,13 @@ const manifest = {
       assert.equal(await page.locator('[data-download="macos"]').getAttribute('href'), 'https://example.test/releases/MiRef-build4.dmg', scenario.name);
       if (scenario.unavailable) {
         assert.equal(await page.locator('#hero-version').textContent(), 'release unavailable', scenario.name);
-        assert.equal(await page.locator('#windows-download').getAttribute('href'), '/releases/MiRef-0.1.0-build6-windows-x86_64.zip', scenario.name);
+        assert.equal(await page.locator('#windows-download').getAttribute('href'), 'https://dl.e18.us/miref/releases/MiRef-0.2.0-beta.23-windows-x86_64.zip', scenario.name);
         assert.match(await page.locator('#changelog-list').textContent(), /could not be checked/i, scenario.name);
       } else {
         assert.equal(await page.locator('#hero-version').textContent(), 'v0.1.0');
-        assert.equal(await page.locator('#windows-download').getAttribute('href'), manifest.url);
-        assert.equal(await page.locator('[data-download="windows"]').getAttribute('href'), manifest.url);
+        const href = scenario.href || manifest.url;
+        assert.equal(await page.locator('#windows-download').getAttribute('href'), href, scenario.name);
+        assert.equal(await page.locator('[data-download="windows"]').getAttribute('href'), href, scenario.name);
         assert.match(await page.locator('#changelog-list').textContent(), /^Version 0\.1\.0, published /);
         assert.equal(await page.locator('script', { hasText: 'alert(1)' }).count(), 0);
       }

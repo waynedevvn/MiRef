@@ -3,6 +3,7 @@
   import { NodeRenderer } from '../../../src/ui';
   import { setUiContext, warnUnknownOnce } from '../../../src/ui/context';
   import type { UiNode, UiValue } from '../../../src/ui/types';
+  import type { Readable } from 'svelte/store';
 
   let {
     panels,
@@ -10,7 +11,7 @@
     onUi,
     onUiKey,
   }: {
-    panels: Record<string, UiNode>;
+    panels: Readable<Record<string, UiNode>>;
     touch?: boolean;
     onUi: (panel: string, id: string, value: UiValue) => void;
     onUiKey: (panel: string, id: string, key: string, code: string, mods: number, text: string) => boolean;
@@ -27,7 +28,7 @@
 </script>
 
 <div class="miref-panels" data-touch={touch ? 'true' : 'false'}>
-  {#each Object.entries(panels) as [name, tree] (name)}
+  {#each Object.entries($panels) as [name, tree] (name)}
     <div class="widget-test-slot" data-panel={name}>
       <NodeRenderer node={tree} panel={name} />
     </div>

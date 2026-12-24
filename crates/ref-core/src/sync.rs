@@ -13,11 +13,31 @@ pub struct BoardSyncConfig {
     pub lan: bool,
     /// Optional relay preference retained for the transport adapter.
     pub relay_url: String,
+    /// The owner's explicit Save online preference, if they made one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep: Option<bool>,
+    /// Earliest time the owner can save a deleted online copy again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again_ms: Option<u64>,
+    /// An owner took the online copy down (`keep::online_off`): nothing uploads the board again by itself.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub online_off: bool,
+    /// The "off" record that set `online_off` (a hash).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) off_record: Option<String>,
+    /// "Off" records the user overruled by turning the board on again: seeing them again changes nothing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) off_dismissed: Vec<String>,
+    /// The owner deleted the board (`keep::deleted_by_owner`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) deleted: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Session {
     pub(crate) peers: BTreeMap<String, net::PeerUser>,
+    /// Current path to each joined peer; shown in the People list.
+    pub(crate) peer_paths: BTreeMap<String, net::PeerPath>,
     pub(crate) presence: BTreeMap<String, net::Presence>,
     /// Decoded, validated live previews/drafts per peer node: `(arrival_seq, received_at_ms, live)`.
     pub(crate) peer_live: BTreeMap<String, (u64, u64, crate::live::LivePresence)>,
@@ -29,6 +49,8 @@ pub(crate) struct Session {
     /// immediately; overlapping gestures inside the send gap merge on top without dropping earlier commits).
     held_live: Option<crate::live::LivePresence>,
     pub(crate) progress: BTreeMap<String, (u64, u64)>,
+    /// Pictures are arriving: since when, and when the last piece came (ms).
+    arriving: Option<(u64, u64)>,
     sent: Vec<u8>,
     /// Version vector last known to have been confirmed by at least one peer (persisted in `boards/<id>/synced-version.bin`).
     synced: Option<Vec<u8>>,
@@ -59,6 +81,7 @@ type KeepProbe = (u64, Option<[u8; 16]>, Option<String>);
 /// Active transport sessions, peer identities, versions and blob progress.
 #[derive(Default)]
 pub struct State {
+    pub(crate) share_read: Option<crate::linked_images::carry::ShareRead>,
     pub(crate) ticket: String,
     /// Per-board dial tickets reported by `net::In::Started { board, .. }`.
     pub(crate) tickets: BTreeMap<String, String>,
@@ -73,7 +96,13 @@ pub struct State {
     pub(crate) import_media: crate::panels::import_media::State,
     pub(crate) import_progress: Option<crate::panels::import_progress::Progress>,
     pub(crate) auto_host_failed: BTreeSet<String>,
+    /// Boards whose relay failed while hosted: they share on the local network only until Connection changes,
+    /// the owner retries, or the board is left.
+    pub(crate) lan_fallback: BTreeSet<String>,
     pub(crate) local_cursor: Option<[f64; 2]>,
+    pub(crate) loading_shown: bool,
+    /// The page is hidden: teammates see neither a pointer nor a selection until it shows again.
+    pub(crate) away: bool,
     pub(crate) local_drag_rect: Option<[f64; 4]>,
     pub(crate) following: Option<String>,
     pub(crate) started_relay: Option<String>,
@@ -354,6 +383,12 @@ fn parse_board_link_in(link: &str, dev: bool) -> Result<BoardLink> {
     Ok(BoardLink { board: id.into(), peer, grant, keep, keeper, password_hint })
 }
 
+/// Whether `href` is the web page without a board: the list of boards shared with this browser.
+pub fn is_boards_page(href: &str) -> bool {
+    href.split(['?', '#']).next().and_then(|path| path.split_once("://")).and_then(|(_, rest)| rest.split_once('/'))
+        .is_some_and(|(_, path)| matches!(path.trim_end_matches('/'), "b" | "b/index.html"))
+}
+
 /// Parse a board link into its board id and inviter ticket.
 pub fn parse_link(link: &str) -> Result<(String, Option<String>)> {
     let parsed = parse_board_link(link)?;
@@ -479,6 +514,7 @@ pub(crate) fn local_peer_user(core: &Core) -> net::PeerUser {
 
 /// Push updated local profile settings (`displayName` / `userColor`) to an active transport.
 pub(crate) fn update_user(core: &Core) -> Vec<Effect> {
+    cut!();
     if !core.sync.started {
         return Vec::new();
     }
@@ -541,6 +577,9 @@ pub fn effective_relay(core: &Core, board: Option<&str>) -> Option<String> {
 }
 
 fn effective_relay_with_default(core: &Core, board: Option<&str>, build_default: &str) -> Option<String> {
+    if board.is_some_and(|id| core.sync.lan_fallback.contains(id)) {
+        return None;
+    }
     let per_board = board.map(|id| config(core, id).relay_url).unwrap_or_default();
     let per_board = per_board.trim();
     if !per_board.is_empty() {
@@ -705,6 +744,8 @@ fn start_for_inner(core: &mut Core, board: Option<&str>, restart_keeper: bool) -
 
 /// Apply changes to global `syncConnection` or `syncRelayUrl` immediately on active sessions.
 pub(crate) fn on_sync_settings_changed(core: &mut Core) -> Vec<Effect> {
+    cut!();
+    core.sync.lan_fallback.clear();
     let mut effects = restart_for_settings(core);
     let known: Vec<String> = core.sync.tickets.keys().cloned().chain(core.board_id.clone()).collect();
     for board in known {
@@ -743,6 +784,7 @@ fn restart_for_settings(core: &mut Core) -> Vec<Effect> {
         let mut stale_previews = Vec::new();
         if let Some(session) = core.sync.sessions.get_mut(&board) {
             session.peers.clear();
+            session.peer_paths.clear();
             session.presence.clear();
             had_live = !session.peer_live.is_empty();
             session.peer_live.clear();
@@ -799,6 +841,7 @@ fn restart_board_transport(core: &mut Core, board: &str) -> Vec<Effect> {
     let mut stale_previews = Vec::new();
     if let Some(session) = core.sync.sessions.get_mut(board) {
         session.peers.clear();
+        session.peer_paths.clear();
         session.presence.clear();
         session.peer_live.clear();
         session.held_live = None;
@@ -836,13 +879,17 @@ fn restart_board_transport(core: &mut Core, board: &str) -> Vec<Effect> {
 
 /// Retry starting the sync transport for `board` using its saved relay configuration.
 pub fn retry_connect(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
+    core.sync.lan_fallback.remove(board);
     core.sync.board_errors.remove(board);
     if core.board_id.as_deref() == Some(board) {
         core.sync.last_error.clear();
     }
     core.sync.auto_host_failed.remove(board);
     if core.sync.sessions.contains_key(board) {
-        return restart_board_transport(core, board);
+        let mut effects = restart_board_transport(core, board);
+        effects.extend(keep::gate_changed(core));
+        return effects;
     }
     if core.board_id.as_deref() == Some(board) && core.board.is_some() {
         return host(core, board);
@@ -852,6 +899,7 @@ pub fn retry_connect(core: &mut Core, board: &str) -> Vec<Effect> {
 
 /// Validate, save, and apply a custom relay URL for `board`, restarting active sync if needed.
 pub fn set_relay_url(core: &mut Core, board: &str, raw: &str) -> Vec<Effect> {
+    cut!();
     let clean = match validate_relay_url(raw) {
         Ok(url) => url,
         Err(message) => {
@@ -886,6 +934,16 @@ pub fn set_relay_url(core: &mut Core, board: &str, raw: &str) -> Vec<Effect> {
 
 /// Host the open board, using a valid stored access record when present or requesting Google sign-in.
 pub fn host(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
+    host_impl(core, board, true)
+}
+
+pub(crate) fn host_for_device_sync(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
+    host_impl(core, board, false)
+}
+
+fn host_impl(core: &mut Core, board: &str, embed_links: bool) -> Vec<Effect> {
     if !valid_board_id(board) || core.board_id.as_deref() != Some(board) || core.board.is_none() {
         return vec![Effect::Error(tr("Open a library board before sharing it.").into_owned())];
     }
@@ -895,14 +953,17 @@ pub fn host(core: &mut Core, board: &str) -> Vec<Effect> {
             return open_link(core, &link);
         }
         if keep::holds(core, board) {
-            return vec![Effect::Error(tr("Ask the board owner for a new invite link.").into_owned())];
+            return vec![Effect::Error(tr("Ask the board owner for a new link.").into_owned())];
         }
     }
     let has_access = access::has_device_access(core, board);
-    if !has_access && access::record(core, board).is_none() && core.access.token.is_none() {
+    if !has_access && access::record(core, board).is_none() && !access::confirmed(core) {
         core.access.resume_host = Some(board.into());
         core.access.resume_link = None;
         return access::require_token(core);
+    }
+    if embed_links && let Some(effects) = crate::linked_images::carry::before_host(core, board) {
+        return effects;
     }
     // A board shared for the first time: every original it holds so far exists only on this device
     // until a peer or Keeper confirms it, so it stays pinned (and counted as sending) after the flip.
@@ -910,6 +971,10 @@ pub fn host(core: &mut Core, board: &str) -> Vec<Effect> {
     let result = (|| -> Result<Vec<Effect>> {
         let access_effects = access::prepare_host(core, board)?;
         let version = core.board.as_ref().context("No board open")?.version();
+        // Sharing was off here and is turned on by hand (a restart or reconnect finds it on already).
+        if !config(core, board).lan {
+            keep::set_online_off(core, board, false);
+        }
         let mut cfg = config(core, board);
         cfg.lan = true;
         set_config(core, board, &cfg)?;
@@ -1014,6 +1079,7 @@ fn keep_open(core: &mut Core, board: &str, hint: Option<[u8; 16]>, ticket_node: 
 
 /// Resume keeper opening after the user submits a link password (`submit_link_password`).
 pub(crate) fn resume_keep_after_password(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
     let (hint, ticket_node) = core.sync.keep_probe.remove(board)
         .map(|(_, hint, node)| (hint, node))
         .unwrap_or((None, None));
@@ -1050,6 +1116,7 @@ fn keep_probe_tick(core: &mut Core) -> Vec<Effect> {
 }
 
 pub(crate) fn refresh_join(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
     if !core.sync.sessions.contains_key(board) { return vec![]; }
     let version = if core.board_id.as_deref() == Some(board) {
         core.board.as_ref().map(Board::version).unwrap_or_default()
@@ -1057,8 +1124,80 @@ pub(crate) fn refresh_join(core: &mut Core, board: &str) -> Vec<Effect> {
     vec![Effect::Net(net::Out::Join { board: board.into(), version, peers: access::dial_peers(core, board) })]
 }
 
+/// The owner stops sharing `board`: its online copy is taken down, then the session ends. The signed "off" waits
+/// on this device until the keeper has it.
+pub fn stop_sharing(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
+    let mut effects = Vec::new();
+    if keep::is_kept(core, board) {
+        match keep::take_down(core, board, false) {
+            Ok(fx) => {
+                effects.extend(fx);
+                let mut cfg = config(core, board);
+                cfg.keep = Some(true);
+                let _ = set_config(core, board, &cfg);
+            }
+            // Never say "stopped" while links still open the online copy.
+            Err(error) => return vec![Effect::Error(error.to_string()), Effect::View],
+        }
+    } else {
+        // Not online yet: no automatic step shares it again, also one of a later sign-in.
+        keep::set_online_off(core, board, true);
+    }
+    keep::cancel_waiting(core, board);
+    effects.extend(leave(core, board));
+    effects
+}
+
+/// A take-down the keeper has not confirmed, on a board that is open but not shared any more: start the transport
+/// for it, so the online copy does not stay up (say the app quit before the answer).
+fn resume_take_down(core: &mut Core, board: &str) -> Vec<Effect> {
+    if !keep::take_down_waits(core, board) || core.sync.auto_host_failed.contains(board) { return Vec::new(); }
+    let mut effects = start_for(core, Some(board));
+    effects.extend(keep::open(core, board, None, None));
+    effects
+}
+
+/// Start the transport for a background keeper job on a board that is not open. The flag says whether this call
+/// started it for that board (then [`background_transport_end`] releases it).
+pub(crate) fn background_transport(core: &mut Core, board: &str) -> (Vec<Effect>, bool) {
+    cut!();
+    if core.sync.started_relays.contains_key(board) { return (Vec::new(), false); }
+    (start_for(core, Some(board)), true)
+}
+
+/// Release the transport of a background job. A session that began on the board meanwhile keeps it.
+pub(crate) fn background_transport_end(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
+    if core.sync.sessions.contains_key(board) { return Vec::new(); }
+    core.sync.started_relays.remove(board);
+    core.sync.tickets.remove(board);
+    core.sync.board_errors.remove(board);
+    if core.sync.started_relays.is_empty() && core.sync.sessions.is_empty() {
+        core.sync.started = false;
+        core.sync.started_relay = None;
+    }
+    vec![Effect::Net(net::Out::Leave { board: board.into() })]
+}
+
+/// The owner asked to send a failed take-down again: clear the error and the auto-host block, then reconnect only
+/// for the take-down (the board is not shared again).
+pub(crate) fn retry_take_down(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
+    core.sync.board_errors.remove(board);
+    core.sync.auto_host_failed.remove(board);
+    if core.board_id.as_deref() == Some(board) {
+        core.sync.last_error.clear();
+    }
+    let mut effects = resume_take_down(core, board);
+    effects.push(Effect::View);
+    effects
+}
+
 /// Leave a session and disable its automatic LAN setting.
 pub fn leave(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
+    core.sync.lan_fallback.remove(board);
     let removed = core.sync.sessions.remove(board);
     access::clear_board_peer_caps(core, board);
     clear_held_updates(core, board);
@@ -1068,7 +1207,10 @@ pub fn leave(core: &mut Core, board: &str) -> Vec<Effect> {
     core.sync.keep_probe.remove(board);
     core.sync.confirmed_blobs.remove(board);
     core.sync.auto_host_failed.remove(board);
-    core.access.pending.remove(board);
+    // Leaving a join still unanswered cancels it (or it was declined).
+    if core.access.pending.remove(board).is_some() {
+        access::drop_waiting(core, board);
+    }
     access::drop_peer_ticket(core, board);
     if core.sync.started_relays.is_empty() && core.sync.sessions.is_empty() {
         core.sync.started = false;
@@ -1115,6 +1257,7 @@ pub(crate) fn invalidate_removed_session_live(core: &Core, board: &str, removed:
 /// Drop remote live previews/drafts belonging to peers that can no longer write `board`
 /// (e.g. after Editor→Viewer demotion or revocation) and invalidate affected open-board items.
 pub(crate) fn prune_unwritable_live(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
     let unwritable: Vec<String> = core
         .sync
         .sessions
@@ -1147,6 +1290,7 @@ pub(crate) fn prune_unwritable_live(core: &mut Core, board: &str) -> Vec<Effect>
 /// Append bound connectors for any committed item in `changed` that currently has an active remote preview
 /// (e.g. locking an item locally snaps it and its bound connectors back immediately).
 pub(crate) fn append_bound_connectors_for_remote_previews(core: &Core, board: &Board, changed: &mut Vec<String>) {
+    cut!();
     let Some(board_id) = core.board_id.as_deref() else { return };
     let Some(session) = core.sync.sessions.get(board_id) else { return };
     if session.remote_previews.is_empty() {
@@ -1239,6 +1383,8 @@ fn rebuild_remote_previews(session: &mut Session, board: Option<&Board>) -> Vec<
 }
 
 pub(crate) fn build_presence(core: &Core) -> net::Presence {
+    // Zero visible area marks a hidden page; older apps just stop drawing the pointer and selection.
+    if core.sync.away { return net::Presence::default(); }
     let zoom = core.camera.zoom.max(1e-6);
     let a = core.camera.to_world([core.viewport[0], core.viewport[1]]);
     let b = core.camera.to_world([core.viewport[0] + core.viewport[2], core.viewport[1] + core.viewport[3]]);
@@ -1268,6 +1414,27 @@ pub(crate) fn build_presence(core: &Core) -> net::Presence {
         viewport: [top_left[0], top_left[1], core.viewport[2] / zoom, core.viewport[3] / zoom],
         live,
     }
+}
+
+/// One colour per person for the pointer, the selection and drafts: the one they chose, else the one of their avatar.
+/// The default setting is nobody's choice; drawing it made one person look like two.
+fn peer_color(index: usize, peer: &net::PeerUser) -> u32 {
+    let colors = crate::theme::PEER_COLORS;
+    crate::theme::parse_hex_rgba(&peer.color)
+        .filter(|_| !peer.color.eq_ignore_ascii_case(crate::settings::DEFAULT_USER_COLOR))
+        .unwrap_or(colors[(index + 1) % colors.len()])
+}
+
+/// Whether a teammate's page is hidden: it then announces no visible area at all.
+pub(crate) fn peer_away(presence: &net::Presence) -> bool {
+    presence.viewport == [0.; 4] && presence.cursor.is_none() && presence.selection.is_empty()
+}
+
+/// The page was hidden or shown again.
+pub(crate) fn set_away(core: &mut Core, away: bool) -> Vec<Effect> {
+    if core.sync.away == away { return Vec::new(); }
+    core.sync.away = away;
+    presence_effect(core).into_iter().collect()
 }
 
 pub(crate) fn presence_effect(core: &Core) -> Option<Effect> {
@@ -1362,7 +1529,11 @@ pub fn jump_or_follow(core: &mut Core, node: &str) -> Vec<Effect> {
 
 /// Flush local updates and announce the current view, without echoing imported remote operations.
 pub fn tick(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let mut effects = crate::panels::toasts::tick(core);
+    // The loading line comes after a moment and goes when nothing arrives any more.
+    let loading = load_progress(core).is_some();
+    if std::mem::replace(&mut core.sync.loading_shown, loading) != loading { effects.push(Effect::View); }
     effects.extend(crate::panels::import_progress::tick(core));
     // Catch-up entries whose last one did not come: import them before the keep state is saved.
     for entry in keep::take_held(core) {
@@ -1372,8 +1543,10 @@ pub fn tick(core: &mut Core) -> Vec<Effect> {
         }
     }
     effects.extend(keep::tick(core));
+    effects.extend(crate::akey::tick(core));
     effects.extend(keep_probe_tick(core));
     effects.extend(access::tick_pending(core));
+    effects.extend(crate::panels::share::tick(core));
     if core.access.pending.keys().any(|id| Some(id.as_str()) != core.board_id.as_deref()) {
         effects.push(Effect::View);
     }
@@ -1385,6 +1558,8 @@ pub fn tick(core: &mut Core) -> Vec<Effect> {
             && (access::has_device_access(core, &id) || core.auth.user.is_some())
         {
             effects.extend(host(core, &id));
+        } else {
+            effects.extend(resume_take_down(core, &id));
         }
         return effects;
     }
@@ -1410,6 +1585,7 @@ pub fn tick(core: &mut Core) -> Vec<Effect> {
             }
         };
         if let Some(since) = send_since {
+            crate::library::record_pending_edits(core, &id);
             match core.board.as_ref().unwrap().updates_since(&since) {
                 Ok(bytes) => {
                     let session = core.sync.sessions.get_mut(&id).unwrap();
@@ -1470,7 +1646,7 @@ pub fn read_only(core: &Core) -> bool {
         return true;
     }
     let Some(board) = core.board_id.as_deref() else { return false; };
-    if !core.sync.sessions.contains_key(board) { return false; }
+    if !core.sync.sessions.contains_key(board) { return crate::devsync::joining(core, board); }
     if core.access.pending.contains_key(board) {
         // A first-time guest of an edit link may edit the copy it opened from the keeper (spec 8.2).
         return keep::link_role(core, board) != Some(access::Role::Editor);
@@ -1485,7 +1661,7 @@ pub fn can_comment(core: &Core) -> bool {
         return false;
     }
     let Some(board) = core.board_id.as_deref() else { return true; };
-    if !core.sync.sessions.contains_key(board) { return true; }
+    if !core.sync.sessions.contains_key(board) { return !crate::devsync::joining(core, board); }
     if core.access.pending.contains_key(board) {
         return keep::link_role(core, board).is_some_and(access::Role::comments);
     }
@@ -1494,12 +1670,14 @@ pub fn can_comment(core: &Core) -> bool {
 
 /// Join a Studio share link, pinning the owner's key before accepting a record or document.
 pub fn open_link(core: &mut Core, link: &str) -> Vec<Effect> {
+    cut!();
     open_link_in(core, link, dev_links())
 }
 
 fn open_link_in(core: &mut Core, link: &str, dev: bool) -> Vec<Effect> {
     let result = (|| -> Result<Vec<Effect>> {
         let BoardLink { board: id, peer, grant, keep: keep_hint, keeper, password_hint } = parse_board_link_in(link, dev)?;
+        core.access.web_list = false;
         let current = access::record(core, &id);
         let me = core.device.node_id();
         let role = current.as_ref().and_then(|r| access::role_of(r, &me));
@@ -1510,6 +1688,9 @@ fn open_link_in(core: &mut Core, link: &str, dev: bool) -> Vec<Effect> {
             && let Some(saved) = access::join_link(core, &id).filter(|l| l != link)
         {
             return Ok(open_link_in(core, &saved, dev));
+        }
+        if !admitted && grant.is_none() && !recovering {
+            access::drop_stale_token(core);
         }
         if !admitted && grant.is_none() && !recovering && core.access.token.is_none() {
             core.access.resume_link = Some(link.into());
@@ -1523,7 +1704,7 @@ fn open_link_in(core: &mut Core, link: &str, dev: bool) -> Vec<Effect> {
             return Ok(access::require_token(core));
         }
         let owner = current.as_ref().map(|r| r.body.owner_node.clone())
-            .or_else(|| peer.as_deref().and_then(peer_node)).context(tr("Ask the board owner for a new invite link."))?;
+            .or_else(|| peer.as_deref().and_then(peer_node)).context(tr("Ask the board owner for a new link."))?;
         ensure!(admitted || owner != me, "{}", tr("This board has no access list on this device."));
         let mut effects = Vec::new();
         if core.board_id.as_deref() != Some(&id) {
@@ -1549,9 +1730,13 @@ fn open_link_in(core: &mut Core, link: &str, dev: bool) -> Vec<Effect> {
             {
                 core.access.password_required.insert(id.clone(), link_id.clone());
             }
+            core.access.sign_in.remove(&id);
             core.access.pending.insert(id.clone(), access::Pending {
                 owner, since: core.device.now_ms(), asked_at: None, approval_confirmed: false, retried: false, grant,
             });
+            if !recovering {
+                access::note_waiting(core, &id, link);
+            }
             core.selection.clear();
             core.popover = None;
             core.dialog = Some(crate::ui::Panel::Share);
@@ -1680,8 +1865,15 @@ fn authorized(core: &Core, board: &str, node: &str) -> bool {
 
 /// Handle transport events; peers never acquire write access through their announced identity.
 pub fn on_net(core: &mut Core, incoming: net::In) -> Vec<Effect> {
+    cut!();
     let result = on_net_inner(core, incoming);
     result.unwrap_or_else(|error| vec![Effect::Error(error.to_string())])
+}
+
+/// A connection error in plain words. The raw text goes out as `Effect::Error`, which only reaches the log because a
+/// toast is queued already.
+fn push_net_error(core: &mut Core) {
+    crate::panels::toasts::push_error(core, tr("Can't connect"), tr("Check your internet."));
 }
 
 fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
@@ -1707,6 +1899,9 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
                     core.sync.ticket = clean_ticket;
                     core.sync.last_error.clear();
                 }
+                let mut effects = crate::panels::share::finish_copy(core, &board);
+                effects.push(Effect::View);
+                return Ok(effects);
             } else {
                 let clean_ticket = if let Some(active) = core.board_id.as_deref()
                     && !uses_relay(core, Some(active))
@@ -1723,7 +1918,12 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
                 core.sync.ticket = clean_ticket;
                 core.sync.last_error.clear();
             }
-            Ok(vec![Effect::View])
+            let mut effects = match core.board_id.clone() {
+                Some(active) => crate::panels::share::finish_copy(core, &active),
+                None => Vec::new(),
+            };
+            effects.push(Effect::View);
+            Ok(effects)
         }
         net::In::FirewallBlocked(blocked) => {
             if core.sync.firewall_blocked != blocked {
@@ -1734,6 +1934,35 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
             }
         }
         net::In::BoardError { board, message } => {
+            crate::panels::share::drop_copy(core, &board);
+            keep::background_failed(core, &board, 0);
+            // The relay failed under a board this device hosts: keep sharing on the local network instead of
+            // leaving it. Its tickets stay relay-less, so invite links are not copyable (see share.rs).
+            if uses_relay(core, Some(&board))
+                && core.sync.sessions.contains_key(&board)
+                && core.board_id.as_deref() == Some(board.as_str())
+                && access::record(core, &board).is_some_and(|r| r.body.owner_node == core.device.node_id())
+            {
+                core.sync.lan_fallback.insert(board.clone());
+                core.sync.sessions.remove(&board);
+                core.sync.started_relays.remove(&board);
+                core.sync.tickets.remove(&board);
+                core.sync.ticket.clear();
+                crate::panels::toasts::push_warn(
+                    core,
+                    tr("Can't connect"),
+                    tr("Check your internet.").into_owned(),
+                );
+                let mut effects = host(core, &board);
+                if !effects.iter().any(|e| matches!(e, Effect::Error(_))) {
+                    // A toast is queued already, so this line only reaches the log.
+                    effects.push(Effect::Notice(message));
+                    return Ok(effects);
+                }
+                // Hosting on the LAN failed too: fall through to the plain error below.
+                effects.clear();
+                core.sync.lan_fallback.remove(&board);
+            }
             core.sync.auto_host_failed.insert(board.clone());
             let removed = core.sync.sessions.remove(&board);
             core.sync.started_relays.remove(&board);
@@ -1748,7 +1977,7 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
                 core.sync.following = None;
                 core.sync.ticket.clear();
                 core.sync.last_error = message.clone();
-                crate::panels::toasts::push_error(core, tr("LAN sync error"), message.clone());
+                push_net_error(core);
                 let mut effects = vec![Effect::Error(message), Effect::View];
                 if let Some(session) = removed && !session.remote_previews.is_empty() {
                     let mut changed: Vec<String> = session.remote_previews.into_keys().collect();
@@ -1785,7 +2014,7 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
             core.sync.started = false;
             core.sync.started_relay = None;
             core.sync.last_error = error.clone();
-            crate::panels::toasts::push_error(core, tr("LAN sync error"), error.clone());
+            push_net_error(core);
             let mut effects = vec![Effect::Error(error), Effect::View];
             if !active_changed.is_empty() {
                 let mut changed = active_changed;
@@ -1807,6 +2036,12 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
             let confirmed = session.peers.contains_key(&node);
             access::set_peer_share2(core, &board, &node, share2);
             Ok(if share2 && confirmed { comments_join(core, &board) } else { Vec::new() })
+        }
+        net::In::PeerPath { board, node, path } => {
+            let Some(session) = core.sync.sessions.get_mut(&board) else { return Ok(vec![]) };
+            if !session.peers.contains_key(&node) { return Ok(vec![]); }
+            let changed = session.peer_paths.insert(node, path) != Some(path);
+            Ok(if changed { vec![Effect::View] } else { Vec::new() })
         }
         net::In::CommentsHello { board, node, version } => Ok(on_comments_hello(core, &board, &node, &version)),
         net::In::CommentsUpdate { board, node, bytes } => Ok(on_comments_update(core, &board, &node, &bytes)),
@@ -1858,6 +2093,7 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
             let mut changed = Vec::new();
             if let Some(session) = core.sync.sessions.get_mut(&board) {
                 session.peers.remove(&node);
+                session.peer_paths.remove(&node);
                 session.presence.remove(&node);
                 session.peer_versions.remove(&node);
                 if session.peer_live.remove(&node).is_some() {
@@ -1997,18 +2233,23 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
             } else { Ok(vec![]) }
         }
         net::In::BlobProgress { board, hash, done, total } => {
+            let now = core.device.now_ms();
             if let Some(session) = core.sync.sessions.get_mut(&board) && session.want.contains(&hash) {
+                note_arriving(session, now);
                 session.progress.insert(hash, (done.min(total), total));
             }
             Ok(vec![Effect::View])
         }
         net::In::BlobReady { board, hash } => {
+            let now = core.device.now_ms();
             if let Some(session) = core.sync.sessions.get_mut(&board) {
                 session.progress.remove(&hash);
-                session.want.remove(&hash);
+                if session.want.remove(&hash) { note_arriving(session, now); }
                 session.on_demand.retain(|h| h != &hash);
             }
-            confirm_pending_upload(core, &board, &hash);
+            if !crate::linked_images::carry::has_local_link(core, &board, &hash) {
+                confirm_pending_upload(core, &board, &hash);
+            }
             let is_open = core.board_id.as_deref() == Some(&board);
             if is_open {
                 core.invalidate_adjust_histogram(&hash);
@@ -2025,11 +2266,20 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
                 Some(record) => access::role_of(&record, &node).is_some_and(|r| r != access::Role::Viewer),
                 None => true,
             };
-            if serves && confirm_pending_upload(core, &board, &hash) {
+            if serves && !crate::linked_images::carry::has_local_link(core, &board, &hash)
+                && confirm_pending_upload(core, &board, &hash) {
                 Ok(vec![Effect::View])
             } else {
                 Ok(vec![])
             }
+        }
+        net::In::KeeperAccountUp => Ok(crate::akey::on_up(core)),
+        net::In::KeeperAccountFrame { bytes } => {
+            let Ok(msg) = ref_keep::wire::decode(&bytes) else { return Ok(vec![]) };
+            let mut effects = crate::akey::on_frame(core, &msg).unwrap_or_default();
+            effects.extend(crate::devsync::on_frame(core, None, &msg));
+            effects.extend(crate::panels::devices::on_request_frame(core, &msg));
+            Ok(effects)
         }
         // Keeper events: nothing from here reaches the access store (spec section 18).
         incoming @ (net::In::KeeperUp { .. } | net::In::KeeperDown { .. } | net::In::KeeperFrame { .. }
@@ -2039,17 +2289,25 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
                 (status_note(core), core.board_id.as_deref().map(|b| keep::status(core, b)))
             };
             let before = shown(core);
+            let connection_changed = matches!(&incoming, net::In::KeeperUp { .. } | net::In::KeeperDown { .. });
             // An image that went up (or was refused) changes the image counts of the Share dialog.
             let image_done = matches!(&incoming, net::In::KeptBlob { board, .. } if core.board_id.as_deref() == Some(board));
             if let net::In::KeptBlob { board, hash, ok: true, .. } = &incoming {
                 confirm_pending_upload(core, board, hash);
             }
+            let board = match &incoming {
+                net::In::KeeperFrame { board, .. } => Some(board.clone()),
+                _ => None,
+            };
             let outcome = keep::on_net(core, incoming);
             let mut effects = outcome.effects;
+            for msg in &outcome.account {
+                effects.extend(crate::devsync::on_frame(core, board.as_deref(), msg));
+            }
             for entry in outcome.accepted {
                 effects.extend(import_kept(core, entry)?);
             }
-            if (image_done || shown(core) != before) && !effects.contains(&Effect::View) {
+            if (connection_changed || image_done || shown(core) != before) && !effects.contains(&Effect::View) {
                 effects.push(Effect::View);
             }
             Ok(effects)
@@ -2183,7 +2441,7 @@ pub(crate) fn verifier(core: &Core, board: &str, sender: Option<&str>) -> (Board
 // ---------- comments document sync (`CAP_SHARE2` peers) ----------
 
 /// The comments document of `board`: the open one, or the saved `comments.loro`.
-fn stored_comments(core: &Core, board: &str) -> Option<crate::comments_doc::CommentsDoc> {
+pub(crate) fn stored_comments(core: &Core, board: &str) -> Option<crate::comments_doc::CommentsDoc> {
     let bytes = core.store.read(&format!("boards/{board}/comments.loro"))?;
     crate::comments_doc::CommentsDoc::from_snapshot(&bytes, Some(board), None).ok()
 }
@@ -2206,6 +2464,7 @@ fn comments_join(core: &mut Core, board: &str) -> Vec<Effect> {
 
 /// Send local comment changes nobody was sent yet to every `CAP_SHARE2` peer (after a local comment write).
 pub(crate) fn comments_changed(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let Some(board) = core.board_id.clone() else { return Vec::new() };
     if !access::has_share2_peer(core, &board)
         || !access::can_comment(core, &board, &core.device.node_id()) {
@@ -2223,6 +2482,7 @@ pub(crate) fn comments_changed(core: &mut Core) -> Vec<Effect> {
 
 /// Send the open board's local changes (and comment changes) no peer was sent yet, e.g. an endorsing commit.
 pub(crate) fn send_unsent(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
     if core.board_id.as_deref() != Some(board) || !access::can_write(core, board, &core.device.node_id()) {
         return comments_changed(core);
     }
@@ -2280,6 +2540,7 @@ fn note_comments_elsewhere(core: &Core, board: &str, version: &[u8]) {
 /// The comment right of this device on `board` is gone (demotion, expiry, removal): its comment changes nobody has
 /// are dropped, like unsent board writes. The comments document is fetched again from peers (and the keeper).
 pub(crate) fn discard_unsent_comments(core: &mut Core, board: &str, show_notice: bool) -> Vec<Effect> {
+    cut!();
     let _ = core.store.remove(&format!("boards/{board}/comments.loro"));
     let _ = core.store.remove(&comments_synced_path(board));
     core.sync.held_comments.remove(board);
@@ -2657,6 +2918,7 @@ fn load_pending_uploads_only(core: &mut Core, board: &str) {
 /// Load a board's persisted `pending-blobs.json` into memory so `pending_uploads` and `status_note` are O(1),
 /// and refresh active-board ticket/error views when opening `board`.
 pub(crate) fn load_pending_uploads(core: &mut Core, board: &str) {
+    cut!();
     load_pending_uploads_only(core, board);
     if core.board_id.as_deref() == Some(board) {
         sync_active_board_views(core, board);
@@ -2681,11 +2943,21 @@ pub(crate) fn note_pending_upload(core: &mut Core, board: &str, hash: &str) {
     }
 }
 
-fn confirm_pending_upload(core: &mut Core, board: &str, hash: &str) -> bool {
+/// Persist a Keeper upload pin before publishing an original. A peer acknowledgement does not supersede it.
+pub(crate) fn pin_keeper_original(core: &mut Core, board: &str, hash: &str) -> Result<()> {
+    ensure!(valid_board_id(board) && crate::library::valid_blob_hash(hash), "Invalid original");
+    let mut pending = core.sync.pending_blobs.get(board).cloned().unwrap_or_else(|| read_pending_uploads(core, board));
+    if pending.insert(hash.to_owned()) {
+        core.store.write(&pending_blobs_path(board), &serde_json::to_vec(&pending)?)?;
+        core.sync.pending_blobs.insert(board.to_owned(), pending);
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_pending_upload(core: &mut Core, board: &str, hash: &str) -> bool {
     if !valid_board_id(board) || !crate::library::valid_blob_hash(hash) {
         return false;
     }
-    core.sync.confirmed_blobs.entry(board.to_owned()).or_default().insert(hash.to_owned());
     if !core.sync.pending_blobs.contains_key(board) {
         load_pending_uploads_only(core, board);
     }
@@ -2700,6 +2972,55 @@ fn confirm_pending_upload(core: &mut Core, board: &str, hash: &str) -> bool {
     true
 }
 
+fn confirm_pending_upload(core: &mut Core, board: &str, hash: &str) -> bool {
+    if !valid_board_id(board) || !crate::library::valid_blob_hash(hash) {
+        return false;
+    }
+    core.sync.confirmed_blobs.entry(board.to_owned()).or_default().insert(hash.to_owned());
+    remove_pending_upload(core, board, hash)
+}
+
+/// Pictures of the open board that are here, of how many, and how far along the rest is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LoadProgress {
+    pub(crate) loaded: usize,
+    pub(crate) total: usize,
+    pub(crate) percent: u32,
+}
+
+/// A load shorter than this says nothing: one pasted picture is there before anyone could read it.
+const LOAD_SHOW_MS: u64 = 800;
+/// Nothing came for this long (everyone left, or the rest is off screen in a browser): no more progress to show.
+const LOAD_QUIET_MS: u64 = 10_000;
+
+fn note_arriving(session: &mut Session, now: u64) {
+    let since = session.arriving.filter(|(_, last)| now.saturating_sub(*last) < LOAD_QUIET_MS).map_or(now, |(since, _)| since);
+    session.arriving = Some((since, now));
+}
+
+/// Progress of the pictures coming in from others, while they do.
+pub(crate) fn load_progress(core: &Core) -> Option<LoadProgress> {
+    cut!();
+    if core.board.is_none() || core.waiting_for_access() { return None; }
+    let session = core.sync.sessions.get(core.board_id.as_deref()?)?;
+    let (since, last) = session.arriving?;
+    let now = core.device.now_ms();
+    if session.want.is_empty() || now.saturating_sub(since) < LOAD_SHOW_MS || now.saturating_sub(last) >= LOAD_QUIET_MS {
+        return None;
+    }
+    // Counted from what is on the board now: a picture deleted while it loads leaves both numbers.
+    let on_board = referenced_blobs(core);
+    let missing = on_board.iter().filter(|hash| session.want.contains(*hash)).count();
+    if missing == 0 { return None; }
+    let (total, loaded) = (on_board.len(), on_board.len() - missing);
+    let partly: f64 = session.progress.iter()
+        .filter(|(hash, (_, size))| *size > 0 && on_board.contains(*hash) && session.want.contains(*hash))
+        .map(|(_, (done, size))| *done as f64 / *size as f64)
+        .sum();
+    let percent = ((loaded as f64 + partly) * 100. / total as f64) as u32;
+    Some(LoadProgress { loaded, total, percent: percent.min(99) })
+}
+
 /// Blob hashes the open board's items (and their asset posters) reference.
 fn referenced_blobs(core: &Core) -> BTreeSet<String> {
     let mut referenced = BTreeSet::new();
@@ -2707,16 +3028,7 @@ fn referenced_blobs(core: &Core) -> BTreeSet<String> {
         return referenced;
     };
     for item in doc.items() {
-        if let Some(asset_id) = item.asset.as_deref()
-            && crate::library::valid_blob_hash(asset_id)
-        {
-            referenced.insert(asset_id.to_owned());
-            if let Some(poster) = core.library.assets.get(asset_id).and_then(|a| a.poster.as_deref())
-                && crate::library::valid_blob_hash(poster)
-            {
-                referenced.insert(poster.to_owned());
-            }
-        }
+        referenced.extend(crate::linked_images::carry::media_hashes(item, &core.library.assets).map(str::to_owned));
     }
     referenced
 }
@@ -2738,6 +3050,7 @@ pub fn unreplicated_blobs(core: &Core) -> Vec<String> {
 /// Remove pending upload hashes that no item (or its asset poster) on `board` currently references.
 /// Returns `true` when at least one unreferenced hash was pruned.
 pub(crate) fn prune_pending_uploads(core: &mut Core, board: &str) -> bool {
+    cut!();
     if !valid_board_id(board) || core.board_id.as_deref() != Some(board) || core.board.is_none() {
         return false;
     }
@@ -2765,6 +3078,7 @@ pub(crate) fn prune_pending_uploads(core: &mut Core, board: &str) -> bool {
 }
 
 pub(crate) fn clear_pending_uploads(core: &mut Core, board: &str) {
+    cut!();
     core.sync.pending_blobs.remove(board);
     if valid_board_id(board) {
         let _ = core.store.remove(&pending_blobs_path(board));
@@ -2785,12 +3099,16 @@ pub(crate) fn pending_uploads_for(core: &Core, board: &str) -> Vec<String> {
 /// Contract (spec 6.9, E4): saves via `library::save_result` when dirty and emits pending
 /// `net::Out::Doc` updates only when this device can write (`caps.edit && access::can_write`).
 pub fn flush(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let mut effects = Vec::new();
     if read_only(core) {
         return effects;
     }
     if crate::library::needs_save(core) {
         if let Err(error) = crate::library::save_result(core) {
+            if let Some(id) = core.board_id.clone() {
+                crate::library::record_pending_edits(core, &id);
+            }
             core.library.save_failed = true;
             effects.push(Effect::Error(error.to_string()));
             effects.push(Effect::View);
@@ -2808,6 +3126,7 @@ pub fn flush(core: &mut Core) -> Vec<Effect> {
 /// [`send_pending`] once the session has started (nothing goes out before, as on `Event::Tick`).
 /// A kept board with no live peer also sends the edit to the keeper now, not on a later tick (spec 8.1).
 pub fn send_pending_started(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let started = core.board_id.as_deref().is_some_and(|id| board_started(core, id));
     let mut effects = if started { send_pending(core) } else { Vec::new() };
     effects.extend(keep::send_now(core));
@@ -2820,6 +3139,7 @@ pub fn send_pending_started(core: &mut Core) -> Vec<Effect> {
 /// 1 Hz `Event::Tick`. Same rule as [`flush`]: only when this device can write the board; imported
 /// remote operations are never echoed (`apply_update` advances `sent` past them).
 pub fn send_pending(core: &mut Core) -> Vec<Effect> {
+    cut!();
     let mut effects = Vec::new();
     if let Some(id) = core.board_id.clone()
         && let Some(board) = core.board.as_ref()
@@ -2839,6 +3159,7 @@ pub fn send_pending(core: &mut Core) -> Vec<Effect> {
             }
         };
         if let Some(since) = send_since {
+            crate::library::record_pending_edits(core, &id);
             match core.board.as_ref().unwrap().updates_since(&since) {
                 Ok(bytes) => {
                     let session = core.sync.sessions.get_mut(&id).unwrap();
@@ -2984,6 +3305,7 @@ pub fn status_note(core: &Core) -> Option<String> {
 /// Discard local edits when this device was demoted to Viewer, request the authoritative
 /// document from peers with an empty version vector, and optionally raise the access-changed notice.
 pub(crate) fn discard_unsent_for_viewer(core: &mut Core, board: &str, show_notice: bool) -> Vec<Effect> {
+    cut!();
     discard_unsent_for_viewer_inner(core, board, true, show_notice)
 }
 
@@ -3113,7 +3435,11 @@ fn import_kept(core: &mut Core, entry: keep::Accepted) -> Result<Vec<Effect>> {
     let was_visible = core.board.is_some();
     let mut docs = entry.earlier;
     docs.push(entry.doc);
-    let mut effects = import_updates(core, &board, &node, &docs, Some((name, entry.persist)))?;
+    let mut effects = match import_updates(core, &board, &node, &docs, Some((name, entry.persist))) {
+        // It builds on an entry held until a newer access record is here: both are fetched again then.
+        Err(error) if ref_editor::is_missing_history(&error) && keep::pinned(core, &board) => return Ok(Vec::new()),
+        result => result?,
+    };
     // A live peer's update that came before this history goes in now.
     effects.extend(retry_held_docs(core, &board));
     // A first-time link guest (spec 8.2): the kept copy opens the board; `pending` stays and the device keeps
@@ -3153,6 +3479,7 @@ pub(crate) fn apply_update(core: &mut Core, id: &str, node: &str, bytes: &[u8]) 
 
 /// Import the held board updates of `board` whose history has arrived, until none more goes in.
 pub(crate) fn retry_held_docs(core: &mut Core, board: &str) -> Vec<Effect> {
+    cut!();
     let mut effects = Vec::new();
     loop {
         let Some(held) = core.sync.held_docs.remove(board) else { return effects };
@@ -3398,8 +3725,9 @@ fn import_updates(
             }
             board
         };
+        let replayed_pending = crate::library::replay_pending_edits(core, id, &mut board);
         let version = board.version();
-        let imported_remote = !had_local || !same_version(&pre_version, &version);
+        let imported_remote = !had_local || !same_version(&pre_version, &version) || replayed_pending;
         let pending_auto_open = !active && core.access.auto_open.contains(id);
         if !imported_remote {
             // The board file holds every entry already.
@@ -3474,9 +3802,8 @@ fn blobs(core: &mut Core, id: &str) -> Vec<Effect> {
 
 fn peer_blobs(core: &mut Core, id: &str) -> Vec<Effect> {
     let pruned = prune_pending_uploads(core, id);
-    let Some(board) = core.board.as_ref() else { return vec![]; };
-    let hashes: BTreeSet<_> = board.items().iter().filter_map(|item| item.asset.clone())
-        .filter(|h| crate::library::valid_blob_hash(h)).collect();
+    let hashes = referenced_blobs(core);
+    let local_links = crate::linked_images::carry::local_link_only_hashes(core, id);
     let present: BTreeSet<_> = hashes.iter()
         .filter(|hash| crate::library::has_blob(core, Some(id), hash))
         .cloned()
@@ -3488,6 +3815,10 @@ fn peer_blobs(core: &mut Core, id: &str) -> Vec<Effect> {
             session.want.remove(&hash);
             session.progress.remove(&hash);
             if session.have.insert(hash.clone()) { have.push(hash); }
+        } else if local_links.contains(&hash) {
+            session.want.remove(&hash);
+            session.progress.remove(&hash);
+            session.have.remove(&hash);
         } else if session.want.insert(hash.clone()) { want.push(hash); }
     }
     let mut effects = Vec::new();
@@ -3504,17 +3835,11 @@ fn peer_blobs(core: &mut Core, id: &str) -> Vec<Effect> {
 /// shell no longer has them). It leaves `have`, joins `want` and goes first in `WantBlobs` / `PrioritizeBlobs`,
 /// and the keeper list is recomputed. Ignored for another board, an unknown hash or a board without a session.
 pub fn request_blob(core: &mut Core, board: &str, hash: &str) -> Vec<Effect> {
+    cut!();
     if core.board_id.as_deref() != Some(board) || !crate::library::valid_blob_hash(hash) {
         return vec![];
     }
-    let on_board = core.board.as_ref().is_some_and(|doc| {
-        doc.items().iter().any(|item| {
-            item.asset.as_deref() == Some(hash)
-                || item.asset.as_deref()
-                    .and_then(|a| core.library.assets.get(a))
-                    .is_some_and(|a| a.poster.as_deref() == Some(hash))
-        })
-    });
+    let on_board = referenced_blobs(core).contains(hash);
     if !on_board || crate::library::has_blob(core, Some(board), hash) {
         return vec![];
     }
@@ -3537,10 +3862,13 @@ fn visible_wanted(core: &Core, id: &str) -> Vec<String> {
     let mut out: Vec<String> = session.on_demand.iter().filter(|h| session.want.contains(*h)).cloned().collect();
     for item in board.items() {
         if !core.modes.shows(item) { continue; }
-        let Some(hash) = item.asset.as_ref().filter(|h| session.want.contains(*h)) else { continue };
         let r = core.camera.rect_to_screen([item.x, item.y, item.width, item.height]);
-        if r[0] + r[2] >= vx && r[1] + r[3] >= vy && r[0] <= vx + vw && r[1] <= vy + vh && !out.contains(hash) {
-            out.push(hash.clone());
+        if r[0] + r[2] >= vx && r[1] + r[3] >= vy && r[0] <= vx + vw && r[1] <= vy + vh {
+            for hash in crate::linked_images::carry::media_hashes(item, &core.library.assets) {
+                if session.want.contains(hash) && !out.iter().any(|h| h == hash) {
+                    out.push(hash.to_owned());
+                }
+            }
         }
     }
     out
@@ -3841,6 +4169,7 @@ pub(crate) mod tests {
         let mut owner = core(7);
         let owner_node = owner.device.node_id();
         let mut guest = core(8);
+        guest.settings.set("syncConnection", crate::settings::Value::Text("lan".into())).unwrap();
         let guest_node = guest.device.node_id();
         let record = shared(&mut owner, &guest_node, Role::Editor);
         guest.access.token = Some("fixture-token".into());
@@ -4258,7 +4587,7 @@ pub(crate) mod tests {
         owner.board = Some(board());
         owner.access.token = None;
         owner.auth.user = None;
-        set_config(&owner, "board-1", &BoardSyncConfig { lan: true, relay_url: String::new() }).unwrap();
+        set_config(&owner, "board-1", &BoardSyncConfig { lan: true, relay_url: String::new(), ..Default::default() }).unwrap();
 
         let effects = owner.dispatch(crate::Event::Tick, &Default::default());
         assert!(!effects.iter().any(|e| matches!(e, Effect::Auth(_))));
@@ -4272,7 +4601,7 @@ pub(crate) mod tests {
         owner.board_id = Some("board-new".into());
         owner.board = Some(board());
         owner.access.token = None;
-        set_config(&owner, "board-new", &BoardSyncConfig { lan: true, relay_url: String::new() }).unwrap();
+        set_config(&owner, "board-new", &BoardSyncConfig { lan: true, relay_url: String::new(), ..Default::default() }).unwrap();
 
         // First tick asks for a token once.
         let first = owner.dispatch(crate::Event::Tick, &Default::default());
@@ -4288,8 +4617,6 @@ pub(crate) mod tests {
             assert!(!later.iter().any(|e| matches!(e, Effect::Auth(_))));
         }
         assert!(owner.panel(crate::ui::Panel::Toasts).unwrap().find("toasts:auth-error:retry").is_some());
-        owner.dialog = Some(crate::ui::Panel::Lan);
-        assert!(owner.panel(crate::ui::Panel::Lan).unwrap().find("lan:retry").is_some());
 
         // Explicit Retry starts sign-in again once.
         let retried = owner.dispatch(
@@ -4297,6 +4624,73 @@ pub(crate) mod tests {
             &Default::default(),
         );
         assert!(retried.iter().any(|e| matches!(e, Effect::Auth(crate::auth::Out::Token { .. }))));
+    }
+
+    #[test]
+    fn loading_pictures_are_counted_while_they_arrive_and_only_then() {
+        let (mut guest, clock) = access::tests::core_with_clock(8);
+        let hash = |c: char| c.to_string().repeat(64);
+        let picture = |id: &str, c: char| {
+            let mut item = crate::library::item(id, ref_editor::Kind::Image, 0., 0.);
+            item.asset = Some(hash(c));
+            item
+        };
+        // Four files; one is used twice and one is here already.
+        let items = vec![picture("a", 'a'), picture("a2", 'a'), picture("b", 'b'), picture("c", 'c'), picture("d", 'd')];
+        guest.board_id = Some("board-1".into());
+        guest.board = Some(Board::from_items("Shared", items, 1).unwrap());
+        let session = Session { want: ['b', 'c', 'd'].map(hash).into(), ..Default::default() };
+        guest.sync.sessions.insert("board-1".into(), session);
+        assert_eq!(load_progress(&guest), None, "nothing arrives yet");
+        let progress = |core: &mut Core, c: char, done: u64| {
+            on_net(core, net::In::BlobProgress { board: "board-1".into(), hash: hash(c), done, total: 100 });
+        };
+        progress(&mut guest, 'b', 50);
+        assert_eq!(load_progress(&guest), None, "not for a moment's work");
+        clock.set(clock.get() + LOAD_SHOW_MS);
+        assert_eq!(load_progress(&guest), Some(LoadProgress { loaded: 1, total: 4, percent: 37 }));
+        assert!(tick(&mut guest).contains(&Effect::View), "the line appears");
+        let tree = crate::panels::toasts::build(&guest).unwrap();
+        assert!(matches!(&tree.find("toasts:loading:count").unwrap().widget, crate::ui::Widget::TextStyled { text, .. } if text == "1/4"));
+        // The others leave: the line goes, and comes back with the next piece.
+        clock.set(clock.get() + LOAD_QUIET_MS);
+        assert_eq!(load_progress(&guest), None);
+        progress(&mut guest, 'b', 60);
+        clock.set(clock.get() + LOAD_SHOW_MS);
+        assert!(load_progress(&guest).is_some());
+        guest.sync.sessions.get_mut("board-1").unwrap().want.clear();
+        assert_eq!(load_progress(&guest), None, "all here");
+    }
+
+    #[test]
+    fn a_person_has_one_colour_for_pointer_and_selection_and_is_marked_while_their_page_is_hidden() {
+        let mut owner = core(7);
+        let node = core(8).device.node_id();
+        shared(&mut owner, &node, Role::Editor);
+        let mut item = crate::library::item("item-1", ref_editor::Kind::Rectangle, 400., 300.);
+        (item.width, item.height) = (200., 120.);
+        owner.board_id = Some("board-1".into());
+        owner.board = Some(Board::from_items("Shared", vec![item], 1).unwrap());
+        owner.dispatch(crate::Event::Viewport([0., 0., 1200., 800.]), &Default::default());
+        owner.sync.started = true;
+        owner.sync.sessions.insert("board-1".into(), Session::default());
+        let default = crate::settings::DEFAULT_USER_COLOR;
+        for (chosen, expected) in [
+            (default, crate::theme::PEER_COLORS[1]), ("", crate::theme::PEER_COLORS[1]),
+            ("#44bb88", crate::theme::parse_hex_rgba("#44bb88").unwrap()),
+        ] {
+            let user = net::PeerUser { name: "An".into(), color: chosen.into(), ..Default::default() };
+            on_net(&mut owner, net::In::PeerUp { board: "board-1".into(), node: node.clone(), user });
+            on_net(&mut owner, net::In::Presence { board: "board-1".into(), node: node.clone(), presence: net::Presence {
+                cursor: Some([10., 10.]), selection: vec!["item-1".into()], viewport: [0., 0., 800., 600.], ..Default::default()
+            }});
+            assert_eq!((owner.peer_cursors()[0].color, owner.peer_selections()[0].color), (expected, expected), "{chosen:?}");
+        }
+        let dot = |core: &Core| crate::panels::topbar::peer_avatars(core)[0].online;
+        assert_eq!(dot(&owner), None);
+        on_net(&mut owner, net::In::Presence { board: "board-1".into(), node: node.clone(), presence: Default::default() });
+        assert!(owner.peer_cursors().is_empty() && owner.peer_selections().is_empty());
+        assert_eq!(dot(&owner), Some(false), "still connected, not looking");
     }
 
     #[test]
@@ -4336,6 +4730,18 @@ pub(crate) mod tests {
         )));
         owner.dispatch(crate::Event::PointerUp(crate::gesture::Pointer { at: [180., 160.], ..ptr }), &Default::default());
         assert_eq!(owner.sync.local_drag_rect, None);
+
+        // A hidden page shows neither pointer nor selection to others, and takes both back when it shows again.
+        let sent = |fx: Vec<Effect>| fx.into_iter().find_map(|e| match e {
+            Effect::Net(net::Out::Presence { presence, .. }) => Some(presence),
+            _ => None,
+        }).expect("presence goes out at once");
+        let selected = std::mem::replace(&mut owner.selection, vec!["item-1".into()]);
+        assert!(peer_away(&sent(owner.set_away(true))));
+        assert!(owner.set_away(true).is_empty());
+        let back = sent(owner.set_away(false));
+        assert!(!peer_away(&back) && back.cursor.is_some() && back.selection == ["item-1"]);
+        owner.selection = selected;
 
         // Remote peer connects and announces selection + viewport + cursor.
         on_net(&mut owner, net::In::PeerUp {
@@ -4396,31 +4802,15 @@ pub(crate) mod tests {
         shared(&mut owner, "peer-a", Role::Editor);
         owner.board_id = Some("board-1".into());
         owner.board = Some(board());
-        owner.dialog = Some(crate::ui::Panel::Lan);
         let _ = host(&mut owner, "board-1");
 
         // Invalid relay URL is rejected without overwriting saved config.
-        let _ = owner.dispatch(
-            crate::Event::Ui(crate::ui::Panel::Lan, "lan:relay-url".into(), crate::ui::Value::Text("ftp://bad".into())),
-            &Default::default(),
-        );
+        let _ = set_relay_url(&mut owner, "board-1", "ftp://bad");
         assert!(config(&owner, "board-1").relay_url.is_empty());
         assert!(!owner.sync.relay_error.is_empty());
-        let tree = owner.panel(crate::ui::Panel::Lan).unwrap();
-        assert!(matches!(
-            &tree.find("lan:relay-url").unwrap().widget,
-            crate::ui::Widget::Field { error, .. } if !error.is_empty()
-        ));
 
         // Valid relay URL saves and restarts transport with the relay URL.
-        let effects = owner.dispatch(
-            crate::Event::Ui(
-                crate::ui::Panel::Lan,
-                "lan:relay-url".into(),
-                crate::ui::Value::Text("https://relay.example.com".into()),
-            ),
-            &Default::default(),
-        );
+        let effects = set_relay_url(&mut owner, "board-1", "https://relay.example.com");
         assert!(owner.sync.relay_error.is_empty());
         assert_eq!(config(&owner, "board-1").relay_url, "https://relay.example.com");
         assert!(effects.iter().any(|e| matches!(
@@ -4428,39 +4818,16 @@ pub(crate) mod tests {
             Effect::Net(net::Out::Start { relay_url: Some(url), .. }) if url == "https://relay.example.com"
         )));
 
-        // Transport connect failure clears sessions, surfaces in LAN dialog, suppresses presence ticks, and offers Retry.
+        // Transport connect failure clears sessions, suppresses presence ticks, and Retry restarts it.
         let _ = on_net(&mut owner, net::In::Error("Could not connect to relay.".into()));
         assert!(owner.sync.sessions.is_empty());
         let after_err_tick = tick(&mut owner);
         assert!(!after_err_tick.iter().any(|e| matches!(e, Effect::Net(net::Out::Presence { .. }))));
-        let tree = owner.panel(crate::ui::Panel::Lan).unwrap();
-        assert!(matches!(
-            &tree.find("lan:enabled").unwrap().widget,
-            crate::ui::Widget::Toggle { value: false, .. }
-        ));
-        assert!(matches!(
-            &tree.find("lan:net-error").unwrap().widget,
-            crate::ui::Widget::Text { text, tone: crate::ui::Tone::Error } if text == "Could not connect to relay."
-        ));
-        assert!(matches!(
-            &tree.find("lan:state").unwrap().widget,
-            crate::ui::Widget::Badge { tone: crate::ui::BadgeTone::Danger, .. }
-        ));
-        assert!(matches!(
-            &tree.find("lan:foot-status").unwrap().widget,
-            crate::ui::Widget::Badge { label, tone: crate::ui::BadgeTone::Danger, .. } if label == "Connection error"
-        ));
-        let retried = owner.dispatch(
-            crate::Event::Ui(crate::ui::Panel::Lan, "lan:retry-connect".into(), crate::ui::Value::Click),
-            &Default::default(),
-        );
+        let retried = retry_connect(&mut owner, "board-1");
         assert!(retried.iter().any(|e| matches!(
             e,
             Effect::Net(net::Out::Start { relay_url: Some(url), .. }) if url == "https://relay.example.com"
         )));
-        let node = owner.device.node_id();
-        let _ = on_net(&mut owner, net::In::Started { board: "board-1".into(), node, ticket: "abc".into() });
-        assert!(owner.panel(crate::ui::Panel::Lan).unwrap().find("lan:net-error").is_none());
     }
 
     #[test]
@@ -4586,6 +4953,7 @@ pub(crate) mod tests {
     fn internet_setting_enables_relay_fallback_custom_url_and_share_join_flow() {
         let mut owner = core(7);
         let mut guest = core(8);
+        for c in [&mut owner, &mut guest] { c.settings.set("syncConnection", crate::settings::Value::Text("lan".into())).unwrap(); }
         let owner_node = owner.device.node_id();
         let guest_node = guest.device.node_id();
         owner.board_id = Some("board-net".into());
@@ -4624,13 +4992,14 @@ pub(crate) mod tests {
         assert!(bad_fx.iter().any(|e| matches!(e, Effect::Error(_))));
         assert_eq!(configured_relay_url(&owner), "https://relay.e18.us.");
 
-        // Share dialog disables copy until transport reports its relay ticket, then copies link with relay ticket.
+        // The link is ready once the transport reports its relay ticket; Copy then copies it.
         owner.dialog = Some(crate::ui::Panel::Share);
         let pending_share = crate::panels::share::build(&owner).unwrap();
         assert!(matches!(
-            pending_share.find("share:copy").unwrap().widget,
-            crate::ui::Widget::ActionButton { disabled: true, .. }
+            &pending_share.find("share:status").unwrap().widget,
+            crate::ui::Widget::Badge { label, .. } if label == "Connecting…"
         ));
+        crate::panels::share::handle(&mut owner, "share:links:role", crate::ui::Value::Text("viewer".into()));
         let ticket = encode_relay_ticket(&owner_node, "https://relay.e18.us./");
         assert_eq!(peer_ticket_relay(&ticket).as_deref(), Some("https://relay.e18.us./"));
         let _ = on_net(&mut owner, net::In::Started { board: "board-net".into(), node: owner_node.clone(), ticket: ticket.clone() });
@@ -4639,7 +5008,7 @@ pub(crate) mod tests {
             Effect::Copy(link) => Some(link.clone()),
             _ => None,
         }).expect("invite link copied");
-        assert_eq!(copied_link, make_link("board-net", Some(&ticket)));
+        assert!(copied_link.starts_with(&make_link("board-net", Some(&ticket))), "{copied_link}");
 
         // Guest (still in default LAN-only global setting) opens the invite link:
         // adopts the https:// relay for this board, pins owner, and starts transport with that relay.
@@ -4686,6 +5055,7 @@ pub(crate) mod tests {
 
         // Untrusted http:// relay inside a ticket is not auto-adopted in LAN-only mode, and malformed hex is rejected.
         let mut other = core(9);
+        other.settings.set("syncConnection", crate::settings::Value::Text("lan".into())).unwrap();
         other.access.token = Some("t".into());
         let http_ticket = encode_relay_ticket(&owner_node, "http://127.0.0.1:3340/");
         let http_fx = open_link(&mut other, &make_link("board-http", Some(&http_ticket)));
@@ -5291,12 +5661,13 @@ pub(crate) mod tests {
                 }],
                 prev_keys: Vec::new(),
                 seal_vv: Vec::new(),
+                ..Default::default()
             };
             let head = ref_keep::record::Head {
                 v: 1, keep_id: kid, salt, founder, rev: 1, access_rev: 1, epoch: 1, signer: founder,
                 signers: vec![founder], owners: vec![founder],
                 keeper: ref_keep::record::KeeperAddr { node: keeper_node, relay: "https://relay.test".into() },
-                acl_hash: [0; 32], off: false, moved: None,
+                acl_hash: [0; 32], off: false, moved: None, deleted: false,
             };
             let signed_keep = ref_keep::record::sign_with(&head, &acl, |b| {
                 ref_keep::decode_hex_exact::<64>(&o.device.sign(b)).map_err(|e| anyhow::anyhow!("{e}"))
@@ -6097,11 +6468,12 @@ pub(crate) mod tests {
             let url = access::guest_link_url(&mut t.o.core, B, &t.link).unwrap();
             for previous_relay in ["", "https://old.relay.test/"] {
                 let mut g = access::tests::core(10);
+                g.settings.set("syncConnection", crate::settings::Value::Text("lan".into())).unwrap();
                 keep::set_keeper(&mut g, Some(keeper_addr()));
                 keep::hello_came(&mut g);
                 assert!(!internet_mode(&g));
                 if !previous_relay.is_empty() {
-                    set_config(&g, B, &BoardSyncConfig { lan: true, relay_url: previous_relay.into() }).unwrap();
+                    set_config(&g, B, &BoardSyncConfig { lan: true, relay_url: previous_relay.into(), ..Default::default() }).unwrap();
                 }
 
                 let fx = g.execute_open(crate::OpenSource::Link(url.clone()));
@@ -6116,9 +6488,10 @@ pub(crate) mod tests {
             }
 
             let mut guest = access::tests::core(10);
-            set_config(&guest, B, &BoardSyncConfig { lan: true, relay_url: relay.into() }).unwrap();
+            guest.settings.set("syncConnection", crate::settings::Value::Text("lan".into())).unwrap();
+            set_config(&guest, B, &BoardSyncConfig { lan: true, relay_url: relay.into(), ..Default::default() }).unwrap();
             t.o.core.sync.ticket = t.o.id();
-            set_config(&t.o.core, B, &BoardSyncConfig { lan: true, relay_url: String::new() }).unwrap();
+            set_config(&t.o.core, B, &BoardSyncConfig { lan: true, relay_url: String::new(), ..Default::default() }).unwrap();
             let url = access::guest_link_url(&mut t.o.core, B, &t.link).unwrap();
             let effects = open_link_in(&mut guest, &url, false);
             assert!(effects.iter().any(|e| matches!(e,
@@ -6186,6 +6559,7 @@ pub(crate) mod tests {
     #[test]
     fn board_scoped_start_started_and_errors_isolate_lan_and_relay_boards() {
         let mut owner = core(7);
+        owner.settings.set("syncConnection", crate::settings::Value::Text("lan".into())).unwrap();
         let me = owner.device.node_id();
         owner.access.token = Some("tok".into());
         owner.board_id = Some("board-lan".into());
@@ -6213,6 +6587,7 @@ pub(crate) mod tests {
         set_config(&owner, "board-net", &BoardSyncConfig {
             lan: true,
             relay_url: "https://relay.example:8443/".into(),
+            ..Default::default()
         }).unwrap();
         owner.sync.sessions.insert("board-net".into(), Session::default());
         let fx_net = start_for(&mut owner, Some("board-net"));
@@ -6282,6 +6657,7 @@ pub(crate) mod tests {
         set_config(&owner, "board-net", &BoardSyncConfig {
             lan: true,
             relay_url: custom.into(),
+            ..Default::default()
         }).unwrap();
 
         let fx1 = host(&mut owner, "board-net");
@@ -6331,6 +6707,7 @@ pub(crate) mod tests {
     #[test]
     fn switching_boards_and_clearing_relay_never_leaks_relay_ticket_or_error() {
         let mut owner = core(13);
+        owner.settings.set("syncConnection", crate::settings::Value::Text("lan".into())).unwrap();
         let me = owner.device.node_id();
         owner.access.token = Some("tok".into());
         let custom = "https://private.relay:8443/";
@@ -6346,6 +6723,7 @@ pub(crate) mod tests {
         set_config(&owner, &board_net, &BoardSyncConfig {
             lan: true,
             relay_url: custom.into(),
+            ..Default::default()
         }).unwrap();
         let _ = host(&mut owner, &board_net);
         let relay_ticket = encode_relay_ticket(&me, custom);
@@ -7956,12 +8334,10 @@ impl crate::Core {
         }
         let Some(board_id) = self.board_id.as_deref() else { return Vec::new() };
         let Some(session) = self.sync.sessions.get(board_id) else { return Vec::new() };
-        let colors = crate::theme::PEER_COLORS;
         let mut out = Vec::new();
         for (index, (node, peer)) in session.peers.iter().enumerate() {
             let Some((_, _, live)) = session.peer_live.get(node) else { continue };
-            let color = crate::theme::parse_hex_rgba(&peer.color)
-                .unwrap_or_else(|| colors[(index + 1) % colors.len()]);
+            let color = peer_color(index, peer);
             if let Some(crate::live::LivePreview::GhostBox(rect)) = &live.preview {
                 out.push(PeerDraft { color, kind: PeerDraftKind::GhostBox(*rect) });
             }
@@ -7992,13 +8368,11 @@ impl crate::Core {
         if self.waiting_for_access() || self.modes.slideshow.is_some() { return Vec::new(); }
         let Some(board) = self.board_id.as_deref() else { return Vec::new() };
         let Some(session) = self.sync.sessions.get(board) else { return Vec::new() };
-        let colors = crate::theme::PEER_COLORS;
         let receded = self.chrome_receded();
         session.peers.iter().enumerate().filter_map(|(index, (node, peer))| {
             let cursor = session.presence.get(node)?.cursor?;
             let name = if peer.name.trim().is_empty() { peer.email.trim() } else { peer.name.trim() };
-            let color = crate::theme::parse_hex_rgba(&peer.color)
-                .unwrap_or_else(|| colors[(index + 1) % colors.len()]);
+            let color = peer_color(index, peer);
             Some(PeerCursor { name: name.into(), color, at: self.shown_camera().to_screen(cursor), receded })
         }).collect()
     }
@@ -8009,12 +8383,11 @@ impl crate::Core {
         let Some(board_id) = self.board_id.as_deref() else { return Vec::new() };
         if self.board.is_none() { return Vec::new(); }
         let Some(session) = self.sync.sessions.get(board_id) else { return Vec::new() };
-        let colors = crate::theme::PEER_COLORS;
         let mut out = Vec::new();
         for (index, (node, peer)) in session.peers.iter().enumerate() {
             let Some(presence) = session.presence.get(node) else { continue };
             let name = if peer.name.trim().is_empty() { peer.email.trim() } else { peer.name.trim() };
-            let color = colors[(index + 1) % colors.len()];
+            let color = peer_color(index, peer);
             if !presence.selection.is_empty() {
                 let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(
                     presence.selection.len().min(crate::live::MAX_PEER_SELECTION_IDS),

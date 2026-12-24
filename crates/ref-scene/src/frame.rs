@@ -1,6 +1,7 @@
 //! Writes the canvas frame format described in docs/native-canvas.md.
 pub const ROOT: u32 = 0;
 pub struct Node { pub id: u32, pub parent: u32, pub kind: u8, pub visible: bool, pub z: f64, pub order: u32, pub m: [f64; 6], pub alpha: f32 }
+#[derive(Clone, Copy)]
 pub enum Shape<'a> { Rect([f32; 4]), Round([f32; 4], f32), Ellipse([f32; 4]), Path(&'a [[f64; 2]]), Paths(&'a [(bool, Vec<[f64; 2]>)]), WindingPaths(&'a [(bool, Vec<[f64; 2]>)]) }
 pub struct Draw<'a> { pub shape: Shape<'a>, pub fill: u32, pub stroke: u32, pub width: f32 }
 pub struct Run<'a> { pub text: &'a str, pub family: &'a str, pub size: f32, pub weight: u16, pub italic: bool, pub color: u32, pub spacing: f32, pub x: f32, pub baseline: f32 }

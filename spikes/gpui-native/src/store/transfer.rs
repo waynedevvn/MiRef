@@ -54,6 +54,7 @@ pub fn collect_media_hashes(refs: &[MediaRef]) -> Result<Vec<String>, TransferEr
 /// Parameters for one bounded cross-board blob transfer batch.
 #[derive(Clone, Debug)]
 pub struct TransferSpec {
+    pub(crate) originals: std::collections::BTreeMap<String, Vec<u8>>,
     /// Pinned source library root directory.
     pub source_root: PathBuf,
     /// Source board ID (`None` restricts lookups to legacy `<source_root>/blobs/<hash>`).
@@ -79,6 +80,7 @@ impl TransferSpec {
         hashes: Vec<String>,
     ) -> Self {
         Self {
+            originals: Default::default(),
             source_root: library_root.clone(),
             source_board,
             target_root: library_root,
@@ -664,29 +666,22 @@ where
             continue;
         }
 
-        // Open and pin the source file descriptor before streaming so concurrent cleanup cannot
-        // pull the bytes out from under us mid-copy.
-        let mut source_file = open_source_blob(
-            &spec.source_root,
-            spec.source_board.as_deref(),
-            &hash,
-        )?;
-        let meta = source_file.metadata().map_err(|source| TransferError::Io {
-            hash: Some(hash.clone()),
-            source,
-        })?;
-        if !meta.is_file() {
-            return Err(TransferError::Io {
-                hash: Some(hash.clone()),
-                source: io::Error::new(io::ErrorKind::InvalidData, "source blob is not a regular file"),
-            });
-        }
-        if meta.len() > spec.max_blob_bytes {
-            return Err(TransferError::TooLarge {
-                hash,
-                size: meta.len(),
-                limit: spec.max_blob_bytes,
-            });
+        // The link worker already checked these bytes. Other media comes from a pinned blob handle.
+        let mut local;
+        let mut linked;
+        let (source, size): (&mut dyn Read, u64) = if let Some(bytes) = spec.originals.get(&hash) {
+            linked = bytes.as_slice();
+            (&mut linked, bytes.len() as u64)
+        } else {
+            local = open_source_blob(&spec.source_root, spec.source_board.as_deref(), &hash)?;
+            let meta = local.metadata().map_err(|source| transfer_io(Some(&hash), source))?;
+            if !meta.is_file() {
+                return Err(transfer_io(Some(&hash), io::Error::new(io::ErrorKind::InvalidData, "source blob is not a regular file")));
+            }
+            (&mut local, meta.len())
+        };
+        if size > spec.max_blob_bytes {
+            return Err(TransferError::TooLarge { hash, size, limit: spec.max_blob_bytes });
         }
 
         batch.check_target()?;
@@ -703,7 +698,7 @@ where
             if is_cancelled(cancelled) {
                 return Err(TransferError::Cancelled);
             }
-            let n = match source_file.read(&mut buf) {
+            let n = match source.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -933,7 +928,7 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
-        assert_eq!(names, published.into_iter().collect());
+        assert_eq!(names, published.into_iter().collect::<HashSet<_>>());
         assert_eq!(fs::read(dst_blobs.join(&video_hash)).unwrap(), video_bytes);
         assert_eq!(fs::read(dst_blobs.join(lowercase)).unwrap(), video_bytes);
         assert_eq!(fs::read(dst_blobs.join(&poster_hash)).unwrap(), poster_bytes);

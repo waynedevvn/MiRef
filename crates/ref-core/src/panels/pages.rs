@@ -12,6 +12,7 @@ const PAGE_SHEET: &str = "pages:sheet";
 
 /// Build the bottom-left page bar island when the open board has at least one page.
 pub fn build(core: &Core) -> Option<Node> {
+    cut!();
     let board = core.board.as_ref()?;
     let pages = ordered_pages(board.items());
     if pages.is_empty() {
@@ -107,7 +108,7 @@ fn build_compact(core: &Core, options: Vec<Choice>, active: &str) -> Option<Node
     let open = core.popover.as_deref() == Some(PAGE_SHEET);
     let sheet = Node::with(
         PAGE_SHEET,
-        Widget::Popover { trigger: Box::new(trigger), open },
+        Widget::Popover { trigger: Box::new(trigger), open, width: None },
         vec![
             Node::leaf("pages:sheet:title", Widget::Text { text: tr("Pages").into_owned(), tone: Tone::Muted }),
             Node::with("pages:list", Widget::Menu, rows),
@@ -118,6 +119,7 @@ fn build_compact(core: &Core, options: Vec<Choice>, active: &str) -> Option<Node
 
 /// Apply a page selection or Add page click.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    cut!();
     if core.compact {
         match (id, &value) {
             ("pages:chip" | "pages:sheet", Value::Click) => {
@@ -170,6 +172,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
 }
 
 pub(crate) fn ordered_pages<'a>(items: Vec<&'a BoardNode>) -> Vec<&'a BoardNode> {
+    cut!();
     let mut pages: Vec<_> = items.into_iter().filter(|item| item.kind == Kind::Page).collect();
     pages.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)).then(a.id.cmp(&b.id)));
     pages
@@ -196,6 +199,7 @@ fn active_page(core: &Core, pages: &[&BoardNode]) -> String {
 }
 
 pub(crate) fn focus_page(core: &mut Core, page_id: &str) -> Vec<Effect> {
+    cut!();
     if crate::modes::camera_locked(core) {
         return Vec::new();
     }

@@ -310,6 +310,7 @@ fn inspector(core: &Core, meta: &VersionMeta, now: u64, read_only: bool) -> Node
 
 /// Build the Version history dialog (`30-versions`) using Studio's graph metadata.
 pub fn build(core: &Core) -> Option<Node> {
+    cut!();
     if core.dialog != Some(Panel::Versions) {
         return None;
     }
@@ -527,6 +528,7 @@ pub fn build(core: &Core) -> Option<Node> {
 
 /// Apply graph selections, draft names, saves, and restores.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    cut!();
     match (id, value) {
         ("versions", Value::Click) => {
             core.dialog = None;

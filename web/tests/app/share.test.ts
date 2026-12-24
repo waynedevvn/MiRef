@@ -32,6 +32,28 @@ it('offers browser opening for a member invite and skips the guest name', () => 
   expect(element('name-form').hidden).toBe(true);
 });
 
+it('starts at once without a board in the address, and for a board opened from that list', () => {
+  const invite = readFileSync(new URL('../../../website/b/boot.js', import.meta.url), 'utf8');
+  for (const [pathname, search, hash, starts] of [
+    ['/b/', '', '', true], ['/b/board', '?web', '#t=inviter', true], ['/b/board', '', '#t=inviter', false], ['/b/board', '', '', false],
+  ] as const) {
+    const window: { mirefBoot?: object } = {};
+    const element = () => Object.assign(new EventTarget(), { hidden: true, style: {} });
+    const document = Object.assign(new EventTarget(), {
+      getElementById: element,
+      querySelector: (selector: string) => selector === 'main.invite' ? element() : {
+        content: '/web/dev/', getAttribute: (name: string) => ({ 'data-entry': 'entry.js', 'data-build': 'dev' })[name],
+      },
+    });
+    runInNewContext(invite, {
+      window, document, navigator: { userAgent: 'Desktop' }, setTimeout: vi.fn(),
+      location: { pathname, search, hash, origin: 'https://test.example' },
+    });
+    document.dispatchEvent(new Event('DOMContentLoaded'));
+    expect(Boolean(window.mirefBoot), pathname + search + hash).toBe(starts);
+  }
+});
+
 function effectHarness(open: () => object | null) {
   const origin = 'https://test.example';
   const window = Object.assign(new EventTarget(), { location: { origin }, open });
@@ -109,15 +131,76 @@ it('flushes and warns about pending comments when the canvas is read-only', () =
   const window = new EventTarget();
   vi.stubGlobal('window', window);
   const flush = vi.fn();
+  const flushFiles = vi.fn();
   const editing = createEditing({
     app: { flush, pending: () => ({ unsent: true, uploads: [] }) },
-    platform: { blobs: {} },
+    platform: { blobs: {}, files: { flush: flushFiles } },
     surface: new EventTarget(),
   } as unknown as Parameters<typeof createEditing>[0]);
   const event = new Event('beforeunload', { cancelable: true });
   Object.defineProperty(event, 'returnValue', { value: undefined, writable: true });
   window.dispatchEvent(event);
   expect(flush).toHaveBeenCalledOnce();
+  expect(flushFiles).toHaveBeenCalledOnce();
   expect(event.defaultPrevented).toBe(true);
   editing.destroy();
+});
+
+it('retries dirty fileStore writes on beforeunload even when app.pending().unsent is false', () => {
+  const window = new EventTarget();
+  vi.stubGlobal('window', window);
+  const flush = vi.fn();
+  const flushFiles = vi.fn();
+  const editing = createEditing({
+    app: { flush, pending: () => ({ unsent: false, uploads: [] }) },
+    platform: { blobs: {}, files: { flush: flushFiles, pendingWrites: 1 } },
+    surface: new EventTarget(),
+  } as unknown as Parameters<typeof createEditing>[0]);
+  const event = new Event('beforeunload', { cancelable: true });
+  Object.defineProperty(event, 'returnValue', { value: undefined, writable: true });
+  window.dispatchEvent(event);
+  expect(flush).not.toHaveBeenCalled();
+  expect(flushFiles).toHaveBeenCalledOnce();
+  expect(event.defaultPrevented).toBe(false);
+  editing.destroy();
+});
+
+it('prompts and renames on downloadAs, but skips rename on cancel or plain download', () => {
+  vi.stubGlobal('window', new EventTarget());
+  const downloads: string[] = [];
+  const doc = Object.assign(new EventTarget(), {
+    createElement: () => ({ href: '', download: '', rel: '', style: {}, click() { downloads.push(this.download); }, remove() {} }),
+    body: { appendChild() {} },
+  });
+  vi.stubGlobal('document', doc);
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: () => 'blob:test', revokeObjectURL: () => {} }));
+  const ui = vi.fn();
+  const onChange = vi.fn();
+  const askName = vi.fn<(prompt: string, value: string) => string | null>();
+  const effects = createEffects({} as HTMLElement, { key: vi.fn(), ui }, onChange, undefined, undefined, askName);
+  const bytes = new Uint8Array([1, 2, 3]);
+
+  try {
+    askName.mockReturnValueOnce(null);
+    effects.run([{ kind: 'downloadAs', name: 'Old.mir', bytes, prompt: 'Save As…' }]);
+    expect(ui).not.toHaveBeenCalled();
+    expect(downloads).toEqual([]);
+
+    effects.run([{ kind: 'download', name: 'Old copy.mir', bytes }]);
+    expect(ui).not.toHaveBeenCalled();
+    expect(downloads).toEqual(['Old copy.mir']);
+
+    askName.mockReturnValueOnce('Renamed Board');
+    effects.run([{ kind: 'downloadAs', name: 'Old.mir', bytes, prompt: 'Save As…' }]);
+    expect(askName).toHaveBeenLastCalledWith('Save As…', 'Old.mir');
+    expect(downloads).toEqual(['Old copy.mir', 'Renamed Board.mir']);
+    expect(ui).toHaveBeenCalledExactlyOnceWith('topBar', 'topbar:title', 'Renamed Board');
+    expect(onChange).toHaveBeenCalledOnce();
+  } finally {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+    effects.destroy();
+  }
 });

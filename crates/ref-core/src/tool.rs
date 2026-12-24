@@ -4,6 +4,15 @@ use ref_editor::{Kind, LineEnd, Node, ShapeKind, StrokeStyle, TextFormat, TextPa
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Screen pixels a press must travel before a drag-to-create tool makes anything. A shorter press and
+/// release (an accidental click) creates nothing. Measured on screen, so it ignores the zoom.
+pub const CREATE_DRAG_MIN_PX: f64 = 4.0;
+
+/// Whether a press at screen point `a` released at `b` is a real drag-to-create (not an accidental click).
+pub fn is_create_drag(a: [f64; 2], b: [f64; 2]) -> bool {
+    (a[0] - b[0]).hypot(a[1] - b[1]) >= CREATE_DRAG_MIN_PX
+}
+
 /// macOS Preview-style stroke width presets in points.
 pub const LINE_WIDTH_PRESETS: [f64; 7] = [1.0, 2.0, 4.0, 6.0, 9.0, 14.0, 22.0];
 
@@ -1061,6 +1070,7 @@ pub fn place(tool: Tool, at: [f64; 2], zoom: f64, pages: usize) -> Option<Node> 
         Kind::Swatch => {
             item.fill = "#9fceff".into();
             item.name = tr("Colour swatch").into_owned();
+            item.font_size = 9.5 * width / 62. * scale;
         }
         Kind::Chip => {
             item.text = "#tag".into();

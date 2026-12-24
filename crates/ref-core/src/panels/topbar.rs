@@ -29,16 +29,21 @@ const MORE_MENU: &str = "topbar:more";
 /// Faces shown in the compact top bar before a "+N" chip.
 const COMPACT_FACES: usize = 2;
 
-/// Build the top-left and top-right board islands, or `None` when no board is open.
+/// Build the top-left and top-right islands for the current board or empty workspace.
 pub fn build(core: &Core) -> Option<Node> {
-    if core.waiting_for_access() || (!core.caps.library && core.board.is_none()) {
+    cut!();
+    let waiting = core.waiting_for_access();
+    if waiting || core.board.is_none() {
         // Canvas-first chrome drops the brand here too.
         let mut left_children = Vec::new();
-        if !core.canvas_first() {
+        if !core.canvas_first() && (waiting || !core.caps.library) {
             left_children.push(Node::leaf("topbar:brand", Widget::Brand { kind: crate::ui::BrandKind::Mark }));
         }
-        if core.caps.library {
+        if waiting && core.caps.library {
             left_children.push(Node::leaf("topbar:waiting-home", Widget::Text { text: tr("Your boards").into_owned(), tone: Tone::Normal }));
+        }
+        if !waiting && (core.caps.edit || core.caps.library) && !core.caps.system_menu {
+            left_children.push(app_menu_button(core));
         }
         let mut children = Vec::new();
         if !left_children.is_empty() {
@@ -48,7 +53,7 @@ pub fn build(core: &Core) -> Option<Node> {
                 left_children,
             ));
         }
-        if let Some(user) = &core.auth.user {
+        if let Some(user) = &core.auth.user && (waiting || !core.caps.library) {
             let mut right_items = vec![Node::leaf(
                 "topbar:self-avatar",
                 Widget::Avatar {
@@ -78,7 +83,7 @@ pub fn build(core: &Core) -> Option<Node> {
             );
             children.push(right);
         }
-        return Some(Node::with("topbar", Widget::Row { gap: 0. }, children));
+        return (!children.is_empty()).then(|| Node::with("topbar", Widget::Row { gap: 0. }, children));
     }
     let board = core.board.as_ref()?;
     if uses_compact_topbar(core) {
@@ -104,7 +109,7 @@ pub fn build(core: &Core) -> Option<Node> {
     // The web viewer has no main menu panel; its few actions sit in the top bar instead.
     // Shells with a native system menu bar (macOS) omit the in-app hamburger button.
     if (caps.edit || caps.library) && !caps.system_menu {
-        left_children.push(icon_btn("topbar:menu", "menu.svg", &tr("App menu"), core.menu_open(), false));
+        left_children.push(app_menu_button(core));
     }
     if !canvas_first {
         left_children.push(Node::leaf("topbar:sep-title", Widget::Divider));
@@ -121,7 +126,7 @@ pub fn build(core: &Core) -> Option<Node> {
         ));
     }
     if caps.library || caps.edit {
-        // Saving is automatic, so a settled save shows nothing; only "Saving…", a failure or a note appear.
+        // Saving is automatic, so a settled save shows nothing; only "Saving online…", a failure or a note appear.
         if !save_label.is_empty() {
             left_children.push(Node::leaf("topbar:save", Widget::Text { text: save_label, tone: save_tone }));
         }
@@ -206,6 +211,7 @@ pub fn build(core: &Core) -> Option<Node> {
                 disabled: false,
             },
         ));
+        right_children.extend(request_badge(core));
     }
     if !caps.library && core.auth.user.is_some() {
         right_children.push(Node::leaf("topbar:sep-account", Widget::Divider));
@@ -231,6 +237,15 @@ pub fn build(core: &Core) -> Option<Node> {
     children.push(right);
     children.extend(following_island(core));
     Some(Node::with("topbar", Widget::Row { gap: 0. }, children))
+}
+
+/// How many people are waiting to be let in to this board, next to Share.
+fn request_badge(core: &Core) -> Option<Node> {
+    let count = super::toasts::request_count(core, core.board_id.as_deref()?);
+    (count > 0).then(|| Node::leaf(
+        "topbar:share-count",
+        Widget::Badge { label: count.to_string(), tone: BadgeTone::Danger, icon: None, dot: false },
+    ))
 }
 
 /// Outer window width as the user sees it: `Event::Viewport` carries the canvas working area the shell
@@ -439,10 +454,14 @@ fn build_compact(core: &Core, board: &crate::doc::Board) -> Node {
             },
         ));
     }
+    // Share sits in the More menu here: the count stays visible beside it.
+    if caps.allows(Action::Share) {
+        right_children.extend(request_badge(core));
+    }
     let trigger = icon_btn("topbar:more:trigger", "more.svg", &tr("More"), false, false);
     right_children.push(Node::with(
         MORE_MENU,
-        Widget::Popover { trigger: Box::new(trigger), open: core.popover.as_deref() == Some(MORE_MENU) },
+        Widget::Popover { trigger: Box::new(trigger), open: core.popover.as_deref() == Some(MORE_MENU), width: None },
         vec![Node::with("topbar:more:list", Widget::Menu, rows)],
     ));
     let right = Node::with("topbar:right", Widget::Island { solid: false, gap: theme::SPACE_3 }, right_children);
@@ -454,6 +473,7 @@ fn build_compact(core: &Core, board: &crate::doc::Board) -> Node {
 
 /// Apply a user interaction from the top-left or top-right board islands.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    cut!();
     if uses_compact_topbar(core) && matches!(value, Value::Click) {
         if matches!(id, "topbar:more" | "topbar:more:trigger") {
             core.popover = if core.popover.as_deref() == Some(MORE_MENU) { None } else { Some(MORE_MENU.into()) };
@@ -478,7 +498,9 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             if core.menu_open() {
                 core.popover = None;
             } else if let Some(first) = super::menu::first_category(core) {
-                core.popover = Some(format!("menu:{first}"));
+                // The bar alone: a title click drops its menu down. A phone has no bar, only the one sheet, so it
+                // opens the first category (15343c6c left the sheet empty there).
+                core.popover = Some(if core.compact { format!("menu:{first}") } else { super::menu::BAR_ONLY.into() });
             }
             vec![Effect::View]
         }
@@ -507,7 +529,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
         ("topbar:comments" | "topbar:comments:unread", Value::Click) => run(core, Action::BoardComments),
         ("topbar:layers", Value::Click) => run(core, Action::ToggleLayers),
         ("topbar:pin", Value::Click) => run(core, Action::PinToolbars),
-        ("topbar:share" | "topbar:share:live", Value::Click) => run(core, Action::Share),
+        ("topbar:share" | "topbar:share:live" | "topbar:keep", Value::Click) => run(core, Action::Share),
         ("topbar:request-edit", Value::Click) => super::share::request_edit(core),
         ("topbar:sign-out", Value::Click) if !core.caps.library && core.auth.user.is_some() => {
             crate::auth::sign_out(core)
@@ -550,7 +572,7 @@ fn run(core: &mut Core, action: Action) -> Vec<Effect> {
     core.dispatch(Event::Run(action), &state)
 }
 
-fn peer_avatars(core: &Core) -> Vec<AvatarItem> {
+pub(crate) fn peer_avatars(core: &Core) -> Vec<AvatarItem> {
     let Some(board_id) = core.board_id.as_deref() else { return Vec::new() };
     let Some(session) = core.sync.sessions.get(board_id) else { return Vec::new() };
     let following = core.sync.following.as_deref();
@@ -577,7 +599,8 @@ fn peer_avatars(core: &Core) -> Vec<AvatarItem> {
                 initials: initials(label),
                 peer_index: ((index + 1) % theme::PEER_COLORS.len()) as u8,
                 name: tip,
-                online: None,
+                // Connected with the page hidden: here, but not looking.
+                online: session.presence.get(node).filter(|p| crate::sync::peer_away(p)).map(|_| false),
                 active,
                 image: core.avatar_image(&peer.picture),
             }
@@ -620,7 +643,7 @@ fn save_status_text(core: &Core, status_note: Option<String>) -> String {
     } else if let Some(note) = status_note {
         note
     } else if saving(core) {
-        tr("Saving…").into_owned()
+        tr("Saving online…").into_owned()
     } else {
         // Every change saves on its own (owner feedback 29/11): a settled save needs no label.
         String::new()
@@ -628,7 +651,7 @@ fn save_status_text(core: &Core, status_note: Option<String>) -> String {
 }
 
 /// A local save normally lands within about a second of an edit, so the badge keeps saying "Saved" through
-/// strokes and drags; it only says "Saving…" when a change has waited longer than that (owner feedback 25/11:
+/// strokes and drags; it only says "Saving online…" when a change has waited longer than that (owner feedback 25/11:
 /// the badge flickering on every stroke was noise). A failed save says "Save failed" instead.
 const SAVING_VISIBLE_AFTER_MS: u64 = 3000;
 
@@ -657,26 +680,64 @@ fn guest_offline_note(core: &Core) -> Option<String> {
     if member_online {
         return None;
     }
-    Some(tr("The owner is offline. Your changes are saved online.").into_owned())
+    Some(tr("Owner offline").into_owned())
 }
 
 /// Cloud-status mark for a kept board in the top bar (kept, behind, problem; greyed in LAN-only mode).
 fn keep_badge(core: &Core, compact: bool) -> Option<Node> {
     let id = core.board_id.as_deref()?;
     let kept = keep::is_kept(core, id);
+    if (crate::devsync::enabled(core) || kept)
+        && let Some(word) = crate::devsync::online_word(core, id)
+    {
+        use crate::devsync::OnlineWord;
+        let label = super::devices::online_word_label(word);
+        let icon = match word {
+            OnlineWord::Saved => "shield-check.svg",
+            OnlineWord::Saving => "upload.svg",
+            OnlineWord::Offline | OnlineWord::OnlyHere => "alert-triangle.svg",
+            OnlineWord::Off => "lan-wifi.svg",
+        };
+        let disabled = !core.caps.allows(Action::Share);
+        if compact {
+            return Some(icon_btn("topbar:keep", icon, &label, false, disabled));
+        }
+        return Some(Node::leaf("topbar:keep", Widget::ActionButton {
+            label,
+            icon: Some(icon.into()),
+            shortcut: None,
+            kind: ButtonKind::Ghost,
+            disabled,
+        }));
+    }
     let (label, tone, icon) = match keep::status(core, id) {
         KeepStatus::Off => return None,
         KeepStatus::LanOnly => {
             if !kept {
                 return None;
             }
-            (tr("Kept online (LAN only)").into_owned(), BadgeTone::Neutral, "lan-wifi.svg")
+            let label = super::share::paused_copy_label();
+            // Share is where Internet is turned on again, so the mark leads there.
+            if core.caps.allows(Action::Share) {
+                return Some(if compact {
+                    icon_btn("topbar:keep", "lan-wifi.svg", &label, false, false)
+                } else {
+                    Node::leaf("topbar:keep", Widget::ActionButton {
+                        label, icon: Some("lan-wifi.svg".into()), shortcut: None, kind: ButtonKind::Ghost, disabled: false,
+                    })
+                });
+            }
+            (label, BadgeTone::Neutral, "lan-wifi.svg")
         }
-        KeepStatus::Kept => (tr("Kept online").into_owned(), BadgeTone::Live, "shield-check.svg"),
+        // A board nobody was invited to is simply saved online, not shared.
+        KeepStatus::Kept if crate::panels::share::saved_online_only(core, id) => {
+            (tr("Saved online").into_owned(), BadgeTone::Live, "shield-check.svg")
+        }
+        KeepStatus::Kept => (tr("Saved online").into_owned(), BadgeTone::Live, "shield-check.svg"),
         KeepStatus::TurningOn | KeepStatus::Behind | KeepStatus::Pending => {
             (tr("Saving online…").into_owned(), BadgeTone::Gold, "upload.svg")
         }
-        KeepStatus::Problem(_) => (tr("Online copy problem").into_owned(), BadgeTone::Danger, "alert-triangle.svg"),
+        KeepStatus::Problem(_) => (tr("Not saved online").into_owned(), BadgeTone::Danger, "alert-triangle.svg"),
     };
     Some(Node::leaf(
         "topbar:keep",
@@ -699,6 +760,11 @@ fn icon_btn(id: &str, icon: &str, tooltip: &str, selected: bool, disabled: bool)
             disabled,
         },
     )
+}
+
+/// App menu control for the top bar or a desktop window's tab strip.
+pub fn app_menu_button(core: &Core) -> Node {
+    icon_btn("topbar:menu", "menu.svg", &tr("App menu"), core.menu_open(), false)
 }
 
 #[cfg(test)]
@@ -733,6 +799,9 @@ mod tests {
             for compact in [false, true] {
                 let (mut owner, mut guest) = super::super::share::tests::joined_guest(role);
                 guest.set_compact_layout(compact);
+                owner.auth.user.as_mut().unwrap().email = access::record(&owner, "board-1").unwrap().body.members[0].email.clone();
+                owner.board_id = Some("board-1".into());
+                owner.board = Some(Board::from_items("Board", vec![], 1).unwrap());
                 let tree = build(&guest).unwrap();
                 assert!(tree.find("topbar:request-edit").is_some());
                 let fx = handle(&mut guest, "topbar:request-edit", Value::Click);
@@ -742,7 +811,11 @@ mod tests {
                 super::super::share::tests::deliver(&mut guest, &mut owner, &fx);
                 let node = guest.device.node_id();
                 assert!(owner.access.requests.get("board-1").unwrap().contains_key(&node));
+                let count = |core: &Core| build(core).and_then(|t| t.find("topbar:share-count").map(|n| n.widget.clone()));
+                assert!(matches!(count(&owner), Some(Widget::Badge { label, .. }) if label == "1"));
+                assert!(count(&guest).is_none(), "the person asking sees no count");
                 let fx = super::super::share::handle(&mut owner, &format!("share:request:{node}:approve"), Value::Click);
+                assert!(count(&owner).is_none(), "the count clears once answered");
                 super::super::share::tests::deliver(&mut owner, &mut guest, &fx);
                 assert!(access::can_write(&guest, "board-1", &node));
                 assert!(build(&guest).unwrap().find("topbar:request-edit").is_none());
@@ -812,7 +885,7 @@ mod tests {
         let tree = core.panel(Panel::TopBar).unwrap();
         assert!(matches!(
             &tree.find("topbar:save").unwrap().widget,
-            Widget::Text { text, .. } if text == "Saving…"
+            Widget::Text { text, .. } if text == "Saving online…"
         ));
         core.working = false;
 
@@ -824,6 +897,16 @@ mod tests {
             tree.find("topbar:menu").unwrap().widget,
             Widget::IconButton { selected: true, .. }
         ));
+    }
+
+    #[test]
+    fn phone_menu_button_opens_a_category_sheet_not_the_bare_bar() {
+        let mut core = core_with_board();
+        core.compact = true;
+        let state = core.ui_state(false, false);
+        core.dispatch(Event::Ui(Panel::TopBar, "topbar:menu".into(), Value::Click), &state);
+        let menu = core.panel(Panel::MainMenu).unwrap();
+        assert!(menu.children.len() > 1, "the phone sheet needs a dropdown, a lone bar shows nothing");
     }
 
     fn title_shown(core: &Core) -> String {
@@ -957,6 +1040,22 @@ mod tests {
     }
 
     #[test]
+    fn topbar_menu_is_available_without_a_board() {
+        for caps in [crate::Capabilities::all(), crate::Capabilities::web_editor()] {
+            let mut core = Core::new(Box::new(NullStore), 1);
+            core.set_capabilities(caps);
+            let tree = core.panel(Panel::TopBar).unwrap();
+            assert!(matches!(
+                tree.find("topbar:menu").unwrap().widget,
+                Widget::IconButton { disabled: false, .. }
+            ));
+            core.dispatch(Event::Ui(Panel::TopBar, "topbar:menu".into(), Value::Click), &Default::default());
+            assert!(core.menu_open());
+            assert!(core.panel(Panel::MainMenu).is_some());
+        }
+    }
+
+    #[test]
     fn topbar_hides_menu_button_with_system_menu_capability() {
         let mut core = core_with_board();
         assert!(core.panel(Panel::TopBar).unwrap().find("topbar:menu").is_some());
@@ -981,7 +1080,7 @@ mod tests {
         core.dispatch(Event::Wheel(wheel), &state)
     }
 
-    /// (says "Saving…", Share button kind is gold) of the top bar as built now.
+    /// (says "Saving online…", Share button kind is gold) of the top bar as built now.
     fn save_and_share(core: &Core) -> (bool, bool) {
         let tree = core.panel(Panel::TopBar).unwrap();
         let gold = matches!(&tree.find("topbar:share").unwrap().widget, Widget::ActionButton { kind: ButtonKind::Gold, .. });
@@ -1046,7 +1145,7 @@ mod tests {
         wheel(&mut core, -40.);
         assert!(core.last_event_view_only());
         assert_eq!(save_and_share(&core).0, true);
-        // A save that happens outside `dispatch` (the shell's flush or send timer) must not leave "Saving…" cached.
+        // A save that happens outside `dispatch` (the shell's flush or send timer) must not leave "Saving online…" cached.
         core.library.dirty = false;
         core.send_pending();
         assert_eq!(save_and_share(&core).0, false, "Saved shows, not the cached Saving");
@@ -1133,19 +1232,74 @@ mod tests {
     }
 
     #[test]
+    fn owned_board_badge_uses_online_words_and_opens_share() {
+        use crate::panels::share::tests::{internet, keep_owner, kept, KB};
+        let mut core = keep_owner();
+        core.auth.user = Some(crate::auth::User { email: "owner@example.com".into(), ..Default::default() });
+        core.auth.account_key = Some(crate::auth::AccountKey { key: [4; 32], key_gen: 1 });
+        core.devsync.view.enabled = true;
+        let label = |core: &Core| match keep_badge(core, false).unwrap().widget {
+            Widget::ActionButton { label, .. } => label,
+            other => panic!("expected a clickable badge, got {other:?}"),
+        };
+        assert_eq!(label(&core), "Saving online…");
+        kept(&mut core);
+        assert_eq!(label(&core), "Saved online");
+        core.sync.lan_fallback.insert(KB.into());
+        assert_eq!(label(&core), "Offline");
+        core.sync.lan_fallback.clear();
+        internet(&mut core, false);
+        assert_eq!(label(&core), "Only on this device");
+        keep::set_online_off(&core, KB, true);
+        assert_eq!(label(&core), "Online saving off");
+        core.dialog = None;
+        handle(&mut core, "topbar:keep", Value::Click);
+        assert_eq!(core.dialog, Some(Panel::Share));
+        assert!(keep::online_off(&core, KB));
+    }
+
+    #[test]
     fn kept_board_carries_a_cloud_mark_greyed_in_lan_only_mode() {
-        use crate::panels::share::tests::{internet, keep_owner, kept};
+        use crate::panels::share::tests::{internet, keep_owner, kept, KB};
         let mut core = keep_owner();
         assert!(build(&core).unwrap().find("topbar:keep").is_none());
         kept(&mut core);
         assert!(matches!(
             &build(&core).unwrap().find("topbar:keep").unwrap().widget,
-            Widget::Badge { tone: BadgeTone::Live, label, .. } if label == "Kept online"
+            Widget::Badge { tone: BadgeTone::Live, label, .. } if label == "Saved online"
         ));
         internet(&mut core, false);
         assert!(matches!(
             &build(&core).unwrap().find("topbar:keep").unwrap().widget,
-            Widget::Badge { tone: BadgeTone::Neutral, icon: Some(icon), .. } if icon == "lan-wifi.svg"
+            Widget::ActionButton { label, icon: Some(icon), disabled: false, .. } if label == "Offline" && icon == "lan-wifi.svg"
+        ));
+        // The mark opens Share, which has no network-mode shortcut.
+        handle(&mut core, "topbar:keep", Value::Click);
+        assert_eq!(core.dialog, Some(Panel::Share));
+        assert!(core.panel(Panel::Share).unwrap().find("share:open-settings").is_none());
+        core.dialog = None;
+        core.set_compact_layout(true);
+        assert!(matches!(
+            &build(&core).unwrap().find("topbar:keep").unwrap().widget,
+            Widget::IconButton { tooltip, .. } if tooltip == "Offline"
+        ));
+        // Internet is on but this board cannot reach it: the mark must not say it is off.
+        core.set_compact_layout(false);
+        internet(&mut core, true);
+        core.sync.lan_fallback.insert(KB.into());
+        assert!(matches!(
+            &build(&core).unwrap().find("topbar:keep").unwrap().widget,
+            Widget::ActionButton { label, .. } if label == "Offline"
+        ));
+
+        // A board nobody was invited to is simply saved online, not shared.
+        let mut alone = keep_owner();
+        let me = alone.device.node_id();
+        alone.access.records.insert(KB.into(), crate::access::tests::forged_owner_record(7, &me));
+        kept(&mut alone);
+        assert!(matches!(
+            &build(&alone).unwrap().find("topbar:keep").unwrap().widget,
+            Widget::Badge { tone: BadgeTone::Live, label, .. } if label == "Saved online"
         ));
     }
 
@@ -1180,7 +1334,7 @@ mod tests {
         assert!(crate::keep::is_kept(&guest, KB));
         assert_eq!(
             guest_offline_note(&guest).as_deref(),
-            Some("The owner is offline. Your changes are saved online.")
+            Some("Owner offline")
         );
 
         // A member device online: as today.

@@ -332,6 +332,11 @@ pub fn tr_str(key: &str) -> Cow<'_, str> {
     Cow::Borrowed(key)
 }
 
+/// Whether `text` is `key` in any shipped language: what another person's app says in theirs.
+pub(crate) fn is_text(text: &str, key: &str) -> bool {
+    text == key || Lang::ALL_NON_EN.iter().any(|&lang| catalog(lang).and_then(|map| map.get(key)).is_some_and(|val| val == text))
+}
+
 /// Translate `key` and substitute `{name}` placeholders in a single pass.
 pub fn trf(key: &'static str, args: &[(&str, &str)]) -> String {
     let template = tr(key);
@@ -432,6 +437,13 @@ mod tests {
                 }
                 continue;
             }
+            // Skip char literals (e.g. '"', '\'', '\x22', '\u{0022}') without eating lifetimes.
+            if bytes[i] == b'\''
+                && let Some(end) = skip_char_literal(&src, i)
+            {
+                i = end;
+                continue;
+            }
             // Skip string literals that are not arguments we're parsing directly
             if bytes[i] == b'"' {
                 i = skip_string(bytes, i);
@@ -517,15 +529,11 @@ mod tests {
                                 p = end;
                                 continue;
                             }
-                            if bytes[p] == b'\'' {
-                                if p + 2 < len && bytes[p + 1] == b'\\' && p + 3 < len && bytes[p + 3] == b'\'' {
-                                    p += 4;
-                                    continue;
-                                }
-                                if p + 2 < len && bytes[p + 2] == b'\'' {
-                                    p += 3;
-                                    continue;
-                                }
+                            if bytes[p] == b'\''
+                                && let Some(end) = skip_char_literal(src, p)
+                            {
+                                p = end;
+                                continue;
                             }
                             if p + 1 < len && bytes[p] == b'/' && bytes[p + 1] == b'/' {
                                 while p < len && bytes[p] != b'\n' { p += 1; }
@@ -559,6 +567,35 @@ mod tests {
             i += ch.len_utf8();
         }
         out
+    }
+
+    fn skip_char_literal(src: &str, start: usize) -> Option<usize> {
+        let bytes = src.as_bytes();
+        let len = bytes.len();
+        if start + 1 >= len {
+            return None;
+        }
+        if bytes[start + 1] == b'\\' {
+            let k = start + 2;
+            if k >= len {
+                return None;
+            }
+            if bytes[k] == b'u' && k + 1 < len && bytes[k + 1] == b'{' {
+                let end = src[k + 2..].find('}')?;
+                let close = k + 2 + end + 1;
+                return (close < len && bytes[close] == b'\'').then_some(close + 1);
+            }
+            if bytes[k] == b'x' && k + 3 < len && bytes[k + 3] == b'\'' {
+                return Some(k + 4);
+            }
+            return (k + 1 < len && bytes[k + 1] == b'\'').then_some(k + 2);
+        }
+        let ch = src[start + 1..].chars().next()?;
+        if ch == '\r' || ch == '\n' {
+            return None;
+        }
+        let close = start + 1 + ch.len_utf8();
+        (close < len && bytes[close] == b'\'').then_some(close + 1)
     }
 
     fn skip_string(bytes: &[u8], start: usize) -> usize {
@@ -650,6 +687,22 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn scanner_skips_char_literal_quote_and_keeps_lifetimes() {
+        let src = r#"
+            fn f<'a>(c: char) -> &'a str {
+                if matches!(c, '"' | '\'' | '\x22' | '\u{0022}' | 'é') {
+                    return tr("After char quote");
+                }
+                tr("Second key")
+            }
+        "#;
+        let mut keys = BTreeSet::new();
+        scan_source_keys(src, &mut keys);
+        assert!(keys.contains("After char quote"), "{keys:?}");
+        assert!(keys.contains("Second key"), "{keys:?}");
     }
 
     #[test]

@@ -15,11 +15,11 @@ use miref_keeper::store::BoardMeta;
 use ref_keep::blob::{Encryptor, blob_id, blob_key};
 use ref_keep::entry::{Entry, KIND_SNAPSHOT, KIND_UPDATE, Payload, open_entry, seal_entry};
 use ref_keep::keys::{keep_id, keep_salt, prev_keys_seal, seal, seal_vv};
-use ref_keep::record::{Acl, Head, KeeperAddr, NodeEntry, SignedKeep, sign};
+use ref_keep::record::{AccountEntry, Acl, Head, KeeperAddr, NodeEntry, SignedKeep, sign};
 use ref_keep::wire::{
     self as kwire, ACCOUNT_NEEDED, ACCOUNT_OFF, BlobGet, BlobGetResp, BlobPut, BlobPutResp,
-    BlobReq, FromKeeper, REASON_BANNED, REASON_NO_WRITE, REASON_NOT_ALLOWED, REASON_NOT_KEPT,
-    REASON_OK, REASON_OVER_LIMIT, REASON_SIGN_IN_NEEDED, ToKeeper,
+    BlobReq, CardRow, FromKeeper, REASON_BANNED, REASON_NO_WRITE, REASON_NOT_ALLOWED, REASON_NOT_KEPT,
+    REASON_OK, REASON_OVER_LIMIT, REASON_SIGN_IN_NEEDED, REASON_STALE_REV, ToKeeper,
 };
 use ref_keep::{ALPN_KEEP, PROTOCOL_VERSION, encode_hex};
 use rsa::traits::PublicKeyParts;
@@ -212,13 +212,14 @@ fn make_record(
         keeper: KeeperAddr { node: keeper_node, relay: "https://relay.example:8443".into() },
         acl_hash: [0u8; 32],
         off: false,
-        moved: None,
+        moved: None, deleted: false,
     };
     let acl = Acl {
         nodes: node_entries,
         links: Vec::new(),
         prev_keys,
         seal_vv: seal_vv_bytes,
+        account: None,
     };
     (kid, sign(&head, &acl, founder).unwrap())
 }
@@ -1372,4 +1373,228 @@ async fn test_15_k12_token_never_appears_in_server_logs() {
         find_bytes_in_dir(&data_dir, secret_sub.as_bytes()).is_none(),
         "raw Google sub appeared in data folder"
     );
+}
+
+// Devsync: a second device of the account lists, opens and updates a board over the wire; the session ends when the
+// connection changes account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_16_second_device_of_the_account_reaches_the_board() {
+    let dir = tempdir().unwrap();
+    let certs_path = dir.path().join("certs.json");
+    write_test_certs(&certs_path);
+    let limits = Limits { accounts: AccountsMode::Required, ..test_limits() };
+    let account = AccountConfig {
+        client_id: TEST_CLIENT_ID.into(),
+        account_key_path: dir.path().join("account.key"),
+        certs_path: Some(certs_path),
+    };
+    let server =
+        start_server_with_account(&dir.path().join("data"), &dir.path().join("node.key"), limits, Some(account)).await;
+
+    let (a, b, bck) = (signing_key(160), signing_key(161), [0xd4u8; 32]);
+    let abk = ref_keep::account::board_key(&[0x77; 32], "sync-board");
+    let (kid, plain) = make_record("sync-board", &a, server.node_id(), 1, 1, 1, &bck, &[], &[(&a, true)]);
+    let (head, mut acl) = ref_keep::record::verify(&plain).unwrap();
+    let key = pubkey(&abk);
+    acl.account = Some(AccountEntry { key, wrap: seal(&key, &kid, 1, &bck).unwrap() });
+    let rec = sign(&head, &acl, &a).unwrap();
+    let snap = make_entry(&kid, KIND_SNAPSHOT, 1, 0, &a, &bck, b"snap");
+    let ok = FromKeeper::Account { ok: true, why: REASON_OK };
+
+    let mut ca = TestClient::connect(&a, server.endpoint_addr()).await.unwrap();
+    ca.send(&ToKeeper::Hello { v: PROTOCOL_VERSION, caps: vec![] }).await.unwrap();
+    let hello = ca.recv().await.unwrap();
+    assert!(matches!(hello, FromKeeper::Hello { caps, .. } if caps.contains(&ref_keep::account::cap_account())));
+    ca.send(&ToKeeper::Account { token: make_id_token(&a, "sub-alice") }).await.unwrap();
+    assert_eq!(ca.recv().await.unwrap(), ok);
+    found_and_open(&mut ca, kid, rec, snap).await;
+    ca.send(&ToKeeper::CardPut { keep: kid, base: 0, rev: 1, card: b"card-1".to_vec() }).await.unwrap();
+    assert_eq!(ca.recv().await.unwrap(), FromKeeper::CardAck { keep: kid, why: REASON_OK, rev: 1 });
+
+    let mut cb = TestClient::connect(&b, server.endpoint_addr()).await.unwrap();
+    cb.send(&ToKeeper::Mine).await.unwrap();
+    assert_eq!(cb.recv().await.unwrap(), FromKeeper::CardAck { keep: [0; 16], why: REASON_SIGN_IN_NEEDED, rev: 0 });
+    cb.send(&ToKeeper::Account { token: make_id_token(&b, "sub-alice") }).await.unwrap();
+    assert_eq!(cb.recv().await.unwrap(), ok);
+    cb.send(&ToKeeper::Mine).await.unwrap();
+    let cards = vec![CardRow { keep: kid, rev: 1, card: b"card-1".to_vec() }];
+    assert_eq!(cb.recv().await.unwrap(), FromKeeper::Mine { cards, more: false, active: 1, off: 0, limit: 20 });
+
+    // The card needs the board open on this connection.
+    cb.send(&ToKeeper::CardGet { keep: kid }).await.unwrap();
+    assert_eq!(cb.recv().await.unwrap(), FromKeeper::CardAck { keep: kid, why: REASON_NOT_ALLOWED, rev: 0 });
+    let proof = kwire::link_proof(&abk, &kid, &pubkey(&b), &server.node_id());
+    cb.send(&ToKeeper::Open { keep: kid, proof: Some(proof), after: 0 }).await.unwrap();
+    assert!(matches!(cb.recv().await.unwrap(), FromKeeper::Opened { .. }));
+    assert!(matches!(cb.recv().await.unwrap(), FromKeeper::Entry { seq: 0, .. }));
+    cb.send(&ToKeeper::CardGet { keep: kid }).await.unwrap();
+    assert_eq!(cb.recv().await.unwrap(), FromKeeper::Card { keep: kid, rev: 1, card: b"card-1".to_vec() });
+    cb.send(&ToKeeper::CardPut { keep: kid, base: 0, rev: 2, card: b"late".to_vec() }).await.unwrap();
+    assert_eq!(cb.recv().await.unwrap(), FromKeeper::CardAck { keep: kid, why: REASON_STALE_REV, rev: 1 });
+
+    // Another account on the same connection ends the session: A's next edit is not pushed to it.
+    cb.send(&ToKeeper::Account { token: make_id_token(&b, "sub-bob") }).await.unwrap();
+    assert_eq!(cb.recv().await.unwrap(), ok);
+    assert_eq!(cb.recv().await.unwrap(), FromKeeper::Refused { keep: kid, why: REASON_NOT_ALLOWED });
+    let upd = make_entry(&kid, KIND_UPDATE, 1, 0, &a, &bck, b"private");
+    ca.send(&ToKeeper::Append { keep: kid, tag: 2, entry: upd }).await.unwrap();
+    assert!(matches!(ca.recv().await.unwrap(), FromKeeper::Ack { tag: 2, .. }));
+    cb.send(&ToKeeper::Mine).await.unwrap();
+    assert_eq!(cb.recv().await.unwrap(), FromKeeper::Mine { cards: vec![], more: false, active: 0, off: 0, limit: 20 });
+
+    ca.close().await;
+    cb.close().await;
+    server.shutdown().await;
+}
+
+// Devsync: the key register and the add-device relay over the wire; only connections that sent the cap and verified
+// the same account see requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_17_add_device_relay_reaches_only_capable_devices_of_the_account() {
+    let dir = tempdir().unwrap();
+    let certs_path = dir.path().join("certs.json");
+    write_test_certs(&certs_path);
+    let limits = Limits { accounts: AccountsMode::Required, ..test_limits() };
+    let account = AccountConfig {
+        client_id: TEST_CLIENT_ID.into(),
+        account_key_path: dir.path().join("account.key"),
+        certs_path: Some(certs_path),
+    };
+    let server =
+        start_server_with_account(&dir.path().join("data"), &dir.path().join("node.key"), limits, Some(account)).await;
+    let ok = FromKeeper::Account { ok: true, why: REASON_OK };
+    let cap = ref_keep::cap_device_add();
+
+    async fn join(
+        server: &KeeperServer,
+        seed: u8,
+        sub: &str,
+        caps: Vec<[u8; 16]>,
+    ) -> (SigningKey, TestClient) {
+        let sk = signing_key(seed);
+        let mut c = TestClient::connect(&sk, server.endpoint_addr()).await.unwrap();
+        c.send(&ToKeeper::Hello { v: PROTOCOL_VERSION, caps }).await.unwrap();
+        assert!(matches!(c.recv().await.unwrap(), FromKeeper::Hello { caps, .. } if caps.contains(&ref_keep::cap_device_add())));
+        c.send(&ToKeeper::Account { token: make_id_token(&sk, sub) }).await.unwrap();
+        assert_eq!(c.recv().await.unwrap(), FromKeeper::Account { ok: true, why: REASON_OK });
+        (sk, c)
+    }
+
+    let (a, mut ca) = join(&server, 170, "sub-alice", vec![cap]).await;
+    let (_b, mut cb) = join(&server, 171, "sub-alice", vec![cap]).await;
+    let (_c, mut cc) = join(&server, 172, "sub-alice", vec![]).await;
+    let (_d, mut cd) = join(&server, 173, "sub-carol", vec![cap]).await;
+    let id = [0x42u8; 16];
+
+    // The key register: read, set once, a second first-writer loses.
+    ca.send(&ToKeeper::KeyReg { base: 0, r#gen: 0, kid: [0; 8] }).await.unwrap();
+    assert_eq!(ca.recv().await.unwrap(), FromKeeper::KeyReg { why: REASON_OK, r#gen: 0, kid: [0; 8] });
+    ca.send(&ToKeeper::KeyReg { base: 0, r#gen: 1, kid: [5; 8] }).await.unwrap();
+    assert_eq!(ca.recv().await.unwrap(), FromKeeper::KeyReg { why: REASON_OK, r#gen: 1, kid: [5; 8] });
+    cb.send(&ToKeeper::KeyReg { base: 0, r#gen: 1, kid: [6; 8] }).await.unwrap();
+    assert_eq!(cb.recv().await.unwrap(), FromKeeper::KeyReg { why: REASON_STALE_REV, r#gen: 1, kid: [5; 8] });
+    // A device that did not send the cap gets no register and no relay.
+    cc.send(&ToKeeper::KeyReg { base: 0, r#gen: 0, kid: [0; 8] }).await.unwrap();
+    assert_eq!(cc.recv().await.unwrap(), FromKeeper::KeyReg { why: REASON_NOT_ALLOWED, r#gen: 0, kid: [0; 8] });
+
+    // A asks: B hears it; C (no cap) and D (another account) hear nothing, which their next reply proves.
+    ca.send(&ToKeeper::DeviceAsk { id, req: b"hello".to_vec() }).await.unwrap();
+    assert_eq!(ca.recv().await.unwrap(), FromKeeper::DeviceAck { id, why: REASON_OK, left_ms: ref_keep::DEVICE_ASK_TTL_MS });
+    assert_eq!(
+        cb.recv().await.unwrap(),
+        FromKeeper::DeviceAsk { id, node: pubkey(&a), req: b"hello".to_vec(), left_ms: ref_keep::DEVICE_ASK_TTL_MS }
+    );
+    for c in [&mut cc, &mut cd] {
+        c.send(&ToKeeper::Hello { v: PROTOCOL_VERSION, caps: vec![cap] }).await.unwrap();
+        assert!(matches!(c.recv().await.unwrap(), FromKeeper::Hello { .. }));
+    }
+    // D cannot answer another account's request.
+    cd.send(&ToKeeper::DeviceAnswer { id, ans: b"x".to_vec() }).await.unwrap();
+    assert_eq!(cd.recv().await.unwrap(), FromKeeper::DeviceAck { id, why: REASON_NOT_KEPT, left_ms: 0 });
+
+    // B answers: A gets the answer, B is acked and told the request is gone.
+    cb.send(&ToKeeper::DeviceAnswer { id, ans: b"sealed".to_vec() }).await.unwrap();
+    let mut got = vec![cb.recv().await.unwrap(), cb.recv().await.unwrap()];
+    got.sort_by_key(|m| matches!(m, FromKeeper::DeviceGone { .. }));
+    assert_eq!(got[0], FromKeeper::DeviceAck { id, why: REASON_OK, left_ms: 0 });
+    assert_eq!(got[1], FromKeeper::DeviceGone { id });
+    assert!(matches!(ca.recv().await.unwrap(), FromKeeper::DeviceAnswer { id: i, ans, .. } if i == id && ans == b"sealed"));
+    cb.send(&ToKeeper::DeviceAnswer { id, ans: b"again".to_vec() }).await.unwrap();
+    assert_eq!(cb.recv().await.unwrap(), FromKeeper::DeviceAck { id, why: REASON_NOT_KEPT, left_ms: 0 });
+
+    // A new device that signs in while a request is open gets it right after its Account.
+    let id2 = [0x43u8; 16];
+    ca.send(&ToKeeper::DeviceAsk { id: id2, req: b"again".to_vec() }).await.unwrap();
+    assert!(matches!(ca.recv().await.unwrap(), FromKeeper::DeviceAck { why: REASON_OK, .. }));
+    let f = signing_key(174);
+    let mut cf = TestClient::connect(&f, server.endpoint_addr()).await.unwrap();
+    cf.send(&ToKeeper::Hello { v: PROTOCOL_VERSION, caps: vec![cap] }).await.unwrap();
+    assert!(matches!(cf.recv().await.unwrap(), FromKeeper::Hello { .. }));
+    cf.send(&ToKeeper::Account { token: make_id_token(&f, "sub-alice") }).await.unwrap();
+    assert_eq!(cf.recv().await.unwrap(), ok);
+    assert!(matches!(cf.recv().await.unwrap(), FromKeeper::DeviceAsk { id: i, req, .. } if i == id2 && req == b"again"));
+
+    // Nothing of it is in the data folder.
+    assert!(find_bytes_in_dir(&dir.path().join("data"), b"sealed").is_none());
+    assert!(find_bytes_in_dir(&dir.path().join("data"), b"again").is_none());
+
+    for c in [ca, cb, cc, cd, cf] {
+        c.close().await;
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_18_a_device_that_showed_a_token_signs_in_without_one_until_it_signs_out() {
+    let dir = tempdir().unwrap();
+    let certs_path = dir.path().join("certs.json");
+    write_test_certs(&certs_path);
+    let limits = Limits { accounts: AccountsMode::Required, ..test_limits() };
+    let account = AccountConfig {
+        client_id: TEST_CLIENT_ID.into(),
+        account_key_path: dir.path().join("account.key"),
+        certs_path: Some(certs_path),
+    };
+    let server =
+        start_server_with_account(&dir.path().join("data"), &dir.path().join("node.key"), limits, Some(account)).await;
+    let no = FromKeeper::Account { ok: false, why: REASON_SIGN_IN_NEEDED };
+    let ok = FromKeeper::Account { ok: true, why: REASON_OK };
+    let resume = |sub: &str| ToKeeper::AccountResume { sub: sub.into() };
+
+    async fn connect(server: &KeeperServer, sk: &SigningKey) -> TestClient {
+        let mut c = TestClient::connect(sk, server.endpoint_addr()).await.unwrap();
+        c.send(&ToKeeper::Hello { v: PROTOCOL_VERSION, caps: vec![] }).await.unwrap();
+        assert!(matches!(c.recv().await.unwrap(), FromKeeper::Hello { .. }));
+        c
+    }
+
+    let (a, b) = (signing_key(180), signing_key(181));
+    let mut c = connect(&server, &a).await;
+    c.send(&resume("sub-alice")).await.unwrap();
+    assert_eq!(c.recv().await.unwrap(), no, "never showed a token");
+    c.send(&ToKeeper::Account { token: make_id_token(&a, "sub-alice") }).await.unwrap();
+    assert_eq!(c.recv().await.unwrap(), ok);
+    drop(c);
+
+    let mut c = connect(&server, &a).await;
+    c.send(&ToKeeper::Mine).await.unwrap();
+    assert!(matches!(c.recv().await.unwrap(), FromKeeper::CardAck { .. }), "not signed in yet");
+    c.send(&resume("sub-alice")).await.unwrap();
+    assert_eq!(c.recv().await.unwrap(), ok);
+    c.send(&ToKeeper::Mine).await.unwrap();
+    assert!(matches!(c.recv().await.unwrap(), FromKeeper::Mine { .. }));
+    // Naming another account signs the connection out.
+    c.send(&resume("sub-carol")).await.unwrap();
+    assert_eq!(c.recv().await.unwrap(), no);
+    c.send(&ToKeeper::Mine).await.unwrap();
+    assert!(matches!(c.recv().await.unwrap(), FromKeeper::CardAck { .. }));
+
+    let mut other = connect(&server, &b).await;
+    other.send(&resume("sub-alice")).await.unwrap();
+    assert_eq!(other.recv().await.unwrap(), no, "another device knows only the id");
+
+    c.send(&resume("")).await.unwrap();
+    assert_eq!(c.recv().await.unwrap(), no);
+    c.send(&resume("sub-alice")).await.unwrap();
+    assert_eq!(c.recv().await.unwrap(), no, "signed out");
 }

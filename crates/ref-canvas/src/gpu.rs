@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,8 +23,56 @@ fn canonical_key(key: &str, got: u32) -> String {
 /// The source a texture key belongs to: `source@side#frame` minus its rightmost side and frame, or
 /// `source` unchanged when it carries neither. A source containing `@` or `#` still matches exactly.
 fn key_source(key: &str) -> &str {
+    if let Some(source) = key.strip_prefix("preview:") { return source; }
     let head = key.rsplit_once('#').map_or(key, |(head, _frame)| head);
     head.rsplit_once('@').map_or(head, |(source, _side)| source)
+}
+
+#[derive(Default)]
+struct ImageLod {
+    zoom_side: u32,
+    side: u32,
+}
+
+impl ImageLod {
+    fn update(&mut self, needed: f64, native: u32, fair: f64) -> u32 {
+        let needed = needed.max(1.);
+        let fair = fair.max(1.);
+        let previous = f64::from(self.zoom_side);
+        let zoom_side = if needed >= previous * 0.45 && needed <= previous * 1.10 {
+            self.zoom_side
+        } else {
+            2f64.powf(needed.log2().ceil()).clamp(1., 4096.) as u32
+        };
+        let wanted = zoom_side.min(native);
+        let retained = self.side.min(wanted);
+        let fair_side = fair.min(4096.) as u32;
+        let affordable = if fair_side >= wanted { wanted } else { 1 << fair_side.ilog2() };
+        // Memory scales with the square of the side. Keep the current mip until its fair
+        // share falls below half its byte cost. An upgrade must fit the full share.
+        let tolerated_side = (fair * std::f64::consts::SQRT_2) as u32;
+        self.side = if tolerated_side < retained {
+            1 << tolerated_side.ilog2()
+        } else {
+            retained.max(affordable)
+        };
+        self.zoom_side = zoom_side;
+        self.side
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ViewportProximity { Offscreen, Near, Visible }
+
+fn viewport_proximity(bounds: WorldBounds, viewport: WorldBounds, margin: WorldBounds) -> ViewportProximity {
+    if bounds.intersects(viewport) { ViewportProximity::Visible }
+    else if bounds.intersects(margin) { ViewportProximity::Near }
+    else { ViewportProximity::Offscreen }
+}
+
+fn viewport_margin(viewport: WorldBounds) -> WorldBounds {
+    let [w, h] = [viewport.max[0] - viewport.min[0], viewport.max[1] - viewport.min[1]];
+    WorldBounds::rect(viewport.min[0] - w / 2., viewport.min[1] - h / 2., w * 2., h * 2.)
 }
 
 /// File one decoded frame against the animation that asked for it: its frame count and delay belong
@@ -220,6 +268,7 @@ pub(crate) struct Gpu {
     multisample_pipeline: wgpu::RenderPipeline, multisample_target: Option<wgpu::TextureView>,
     linear: wgpu::Sampler, bilinear: wgpu::Sampler, nearest: wgpu::Sampler,
     textures: HashMap<String,Picture>, image_keys: HashMap<u32,String>, previous: HashMap<u32,(String,Instant)>,
+    image_lods: HashMap<u32,(String,ImageLod)>, near_sources: HashSet<String>,
     gifs: HashMap<u32,Gif>, videos: HashMap<u32,Video>, failures: HashSet<String>, visible_keys: HashSet<String>,
     media: HashMap<u32,Media>, media_last: HashMap<u32,(bool,f64,f64,Instant)>,
     renderer_id: u64,
@@ -244,11 +293,13 @@ pub(crate) struct Gpu {
     /// Frame log only: how long the last `draw` waited for a drawable (vsync back-pressure, not work).
     pub(crate) acquire_wait: Duration,
     text_rects: HashMap<String,TextTexture>, has_text: bool, text_live: HashSet<String>, native_sides: HashMap<String,u32>, blob_paths: HashMap<String,std::path::PathBuf>, video_frame: bool,
+    linked_paths: Arc<BTreeMap<String, PathBuf>>,
     image_nodes: Vec<ImageNode>, image_revision: u64,
     lod_pending: bool,
     /// MIREF_TIMING only: (images in view, all of them final and nothing queued, media_revision last presented).
     timing: (usize, bool, u64),
     gif_keys: HashSet<String>,
+    follower: crate::beat::Follower,
     texture_budget: u64,
     text_mode: TextMode,
     glyphs: Option<Glyphs>,
@@ -888,13 +939,15 @@ impl Gpu {
             pipeline, scene_layout, texture_layout, linear, bilinear, nearest,
             multisample_pipeline, multisample_target: None,
             textures:HashMap::new(),image_keys:HashMap::new(),previous:HashMap::new(),gifs:HashMap::new(),videos:HashMap::new(),failures:HashSet::new(),visible_keys:HashSet::new(),media:HashMap::new(),media_last:HashMap::new(),renderer_id,
+            image_lods: HashMap::new(), near_sources: HashSet::new(),
             supported_color_spaces,
             screen_color_profile: initial_screen_profile,
             perf_mode: initial_perf_mode,
             cached_perf_epoch: initial_perf_epoch,
             pool,
             bounds:Bounds::default(),batches:vec![],cached_revision:u64::MAX,cached_structure:u64::MAX,media_revision:0,cached_media:u64::MAX,start:Instant::now(),
-            last_view:View::default(),camera_changed:Instant::now(),backdrop:color(DEFAULT_BACKDROP,1.,u32::MAX),board_key:None,glyph_rebuild_pending:false,text_pending:false,text_last:HashMap::new(),text_more:false,text_owed:false,acquire_wait:Duration::ZERO,text_rects:HashMap::new(),text_live:HashSet::new(),native_sides:HashMap::new(),blob_paths:HashMap::new(),video_frame:false,has_text:false,image_nodes:vec![],image_revision:u64::MAX,lod_pending:false,timing:(0,false,u64::MAX),gif_keys:HashSet::new(),texture_budget:TEXTURE_BUDGET,
+            linked_paths: Arc::default(),
+            last_view:View::default(),camera_changed:Instant::now(),backdrop:color(DEFAULT_BACKDROP,1.,u32::MAX),board_key:None,glyph_rebuild_pending:false,text_pending:false,text_last:HashMap::new(),text_more:false,text_owed:false,acquire_wait:Duration::ZERO,text_rects:HashMap::new(),text_live:HashSet::new(),native_sides:HashMap::new(),blob_paths:HashMap::new(),video_frame:false,has_text:false,image_nodes:vec![],image_revision:u64::MAX,lod_pending:false,timing:(0,false,u64::MAX),gif_keys:HashSet::new(),follower:Default::default(),texture_budget:TEXTURE_BUDGET,
             parked_boards: VecDeque::new(),
             text_mode: initial_text_mode, glyphs, cached_glyph_epoch: u64::MAX,
             cached_text_fonts: ref_text::font_epoch(),
@@ -957,15 +1010,10 @@ impl Gpu {
         self.perf_mode
     }
     pub(crate) fn set_performance_mode(&mut self, mode: PerfMode) -> bool {
+        let mode = mode.desktop_mode();
         if self.perf_mode == mode { return false; }
         self.perf_mode = mode;
-        if matches!(mode, PerfMode::NoCache | PerfMode::Disk) {
-            self.parked_boards.clear();
-        }
-        self.trim_textures(None, 0);
-        if mode == PerfMode::NoCache {
-            media::release_memory();
-        }
+        self.image_lods.clear();
         self.cached_revision = u64::MAX;
         self.media_revision = self.media_revision.wrapping_add(1);
         true
@@ -995,13 +1043,6 @@ impl Gpu {
         changed |= self.set_performance_mode(performance_mode());
         changed |= self.set_screen_color_profile(screen_color_profile());
         changed
-    }
-    fn effective_texture_budget(&self) -> u64 {
-        match self.perf_mode {
-            PerfMode::Disk => (self.texture_budget / 2).max(MIN_TEXTURE_BUDGET),
-            PerfMode::NoCache => MIN_TEXTURE_BUDGET,
-            PerfMode::Memory | PerfMode::LowZoom => self.texture_budget,
-        }
     }
     pub(crate) fn set_bounds(&mut self, bounds: Bounds) -> bool {
         if self.bounds.width == bounds.width && self.bounds.height == bounds.height && self.bounds.dpr == bounds.dpr { return false; }
@@ -1215,12 +1256,41 @@ impl Gpu {
         self.textures.insert(key,picture);
         self.media_revision = self.media_revision.wrapping_add(1);
     }
+
+    fn cache_preview(&mut self, decoded_key: &str, pixels: &Pixels) {
+        // Keep one preview per asset. For animations it is the first frame.
+        if !decoded_key.ends_with("#0") && !decoded_key.starts_with("poster:") { return; }
+        let key = format!("preview:{}", key_source(decoded_key));
+        if !self.textures.contains_key(&key) {
+            if let Some(preview) = pixels.thumbnail() {
+                self.upload(key.clone(), preview);
+                self.textures.get_mut(&key).unwrap().born = -1.;
+            }
+        }
+    }
+
+    fn cached_first_frames(&self) -> HashMap<String, (u32, String)> {
+        let mut cached = HashMap::new();
+        for (key, picture) in &self.textures {
+            if !key.ends_with("#0") { continue; }
+            let source = key_source(key);
+            if let Some((side, best)) = cached.get_mut(source) {
+                if picture.side > *side { (*side, *best) = (picture.side, key.clone()); }
+            } else {
+                cached.insert(source.to_owned(), (picture.side, key.clone()));
+            }
+        }
+        cached
+    }
     /// Drops the canvas cache: per-board textures (keeping glyph pages in field mode), media players,
     /// decode records, batches and text rasters. Media commands and the binding are left to the caller.
     fn clear_canvas_state(&mut self, drop_glyphs: bool) {
         self.native_sides.clear();
         self.blob_paths.clear();
+        self.linked_paths = Arc::default();
         self.image_keys.clear();
+        self.image_lods.clear();
+        self.near_sources.clear();
         self.previous.clear();
         self.gifs.clear();
         self.gif_keys.clear();
@@ -1287,32 +1357,7 @@ impl Gpu {
     }
 
     fn trim_textures(&mut self, replacing: Option<&str>, required: u64) {
-        if self.perf_mode == PerfMode::NoCache {
-            let mut evicted = !self.parked_boards.is_empty();
-            self.parked_boards.clear();
-            let before = self.textures.len();
-            self.textures.retain(|key, _| {
-                let keep = key.is_empty()
-                    || key.starts_with("glyphs:")
-                    || Some(key.as_str()) == replacing
-                    || self.visible_keys.contains(key)
-                    || self.text_live.contains(key);
-                if !keep {
-                    self.text_rects.remove(key);
-                    self.gif_keys.remove(key);
-                }
-                keep
-            });
-            if self.textures.len() != before {
-                evicted = true;
-                self.media_revision = self.media_revision.wrapping_add(1);
-            }
-            if evicted {
-                media::release_memory();
-            }
-            return;
-        }
-        let budget = self.effective_texture_budget();
+        let budget = self.texture_budget;
         let active: u64 = self.textures.iter()
             .filter(|(key, _)| Some(key.as_str()) != replacing)
             .map(|(_, picture)| picture.bytes).sum();
@@ -1321,20 +1366,24 @@ impl Gpu {
         total -= self.drop_stale_text_rasters(replacing);
         if total <= budget { return; }
 
-        // Evict by last use across parked and off-screen active textures. Visible textures may
-        // go over budget briefly. A single old picture can make enough room for a new upload.
+        // Start with parked and fully off-screen textures, then trim the viewport margin.
+        // At each distance, keep inexpensive previews longer than full textures.
         let mut candidates = Vec::new();
         for (index, (_, board)) in self.parked_boards.iter().enumerate() {
-            candidates.extend(board.textures.iter().map(|(key, picture)| (picture.touched, Some(index), key.clone())));
+            candidates.extend(board.textures.iter().map(|(key, picture)| {
+                (false, key.starts_with("preview:"), picture.touched, Some(index), key.clone())
+            }));
         }
         candidates.extend(self.textures.iter().filter(|(key, _)| {
             !key.is_empty() && !key.starts_with("glyphs:") && Some(key.as_str()) != replacing
                 && !self.visible_keys.contains(*key) && !self.text_live.contains(*key)
-        }).map(|(key, picture)| (picture.touched, None, key.clone())));
+        }).map(|(key, picture)| {
+            (self.near_sources.contains(key_source(key)), key.starts_with("preview:"), picture.touched, None, key.clone())
+        }));
         candidates.sort_unstable();
 
         let mut trimmed_boards = HashSet::new();
-        for (_, parked, key) in candidates {
+        for (_, _, _, parked, key) in candidates {
             if total <= budget { break; }
             if let Some(index) = parked {
                 let board = &mut self.parked_boards[index].1;
@@ -1358,10 +1407,6 @@ impl Gpu {
     }
 
     fn park_current_board(&mut self) {
-        if matches!(self.perf_mode, PerfMode::NoCache | PerfMode::Disk) {
-            self.board_key.take();
-            return;
-        }
         if let Some((root, Some(board), _)) = self.board_key.take() {
             let textures: HashMap<_, _> = self.textures.extract_if(|key, picture| {
                 let keep = !key.is_empty() && !["glyphs:", "text:", "video:", "export:"]
@@ -1431,6 +1476,16 @@ impl Gpu {
         if board_changed {
             self.rebind(board);
         }
+        if !Arc::ptr_eq(&self.linked_paths, &board.linked_paths) {
+            if self.linked_paths != board.linked_paths {
+                let changed = |hash: &str| self.linked_paths.get(hash) != board.linked_paths.get(hash);
+                self.blob_paths.retain(|hash, _| !changed(hash));
+                self.failures.retain(|key| !changed(key_source(key)));
+                // Rebuild the decode queue using the current authority and scene.
+                self.pool.as_ref().unwrap().schedule(board.binding_gen, Vec::new());
+            }
+            self.linked_paths = board.linked_paths.clone();
+        }
         if std::mem::take(&mut self.glyph_rebuild_pending) {
             if self.text_mode == TextMode::Field {
                 if let Some(glyphs) = &mut self.glyphs {
@@ -1449,6 +1504,85 @@ impl Gpu {
             if glyph_epoch_changed || received || stale_epoch {
                 self.media_revision = self.media_revision.wrapping_add(1);
             }
+        }
+        let viewport = WorldBounds::rect(0.,0.,self.bounds.width,self.bounds.height);
+        let margin = viewport_margin(viewport);
+        let content_changed = self.image_revision != scene.content_revision;
+        if content_changed {
+            self.image_nodes.clear();
+            let mut tree: HashMap<u32,(u32,Transform,bool)> = HashMap::new();
+            for &id in scene.draw_order() {
+                let entry = &scene.nodes[&id]; let node = &entry.node;
+                let (root,local,visible) = if node.parent == 0 { (id,Transform::IDENTITY,node.visible && node.alpha > 0.) }
+                    else if scene.camera == Some(id) { (id,Transform::IDENTITY,scene.world(id).is_some_and(|(_,alpha,_)| alpha > 0.)) }
+                    else if let Some(&(root,parent,visible)) = tree.get(&node.parent) { (root,parent.then(node.transform),visible && node.visible && node.alpha > 0.) }
+                    else { continue; };
+                tree.insert(id,(root,local,visible));
+                if visible { if let Content::Image(image) = &entry.content {
+                    self.image_nodes.push(ImageNode { id,root,local,bounds:WorldBounds::rect(0.,0.,image.size[0] as f64,image.size[1] as f64).transformed(local) });
+                } }
+            }
+            self.image_revision = scene.content_revision;
+        }
+        let mut root_views: HashMap<u32,(Transform,WorldBounds)> = HashMap::new();
+        for root in scene.roots().iter().copied().chain(scene.camera) {
+            let camera = scene.world(root).map_or(Transform::IDENTITY,|world| world.0);
+            root_views.insert(root,(camera,margin.transformed(camera.inverse().unwrap_or(Transform::IDENTITY))));
+        }
+        let mut visible = Vec::new();
+        self.near_sources.clear();
+        self.visible_keys.clear();
+        self.visible_keys.extend(self.text_live.iter().cloned());
+        for node in &self.image_nodes {
+            let id = node.id;
+            let (camera,local_view) = root_views[&node.root];
+            if !node.bounds.intersects(local_view) { continue; }
+            let entry = &scene.nodes[&id];
+            let Content::Image(image) = &entry.content else { continue; };
+            let world = camera.then(node.local);
+            let bounds = node.bounds.transformed(camera);
+            let proximity = viewport_proximity(bounds, viewport, margin);
+            if proximity == ViewportProximity::Offscreen { continue; }
+            if image.source_kind == 0 {
+                if image.media == 2 {
+                    self.near_sources.insert(format!("video:{id}"));
+                    self.near_sources.insert(format!("poster:{}", image.source));
+                } else if !self.near_sources.contains(&image.source) {
+                    self.near_sources.insert(image.source.clone());
+                }
+            }
+            if proximity == ViewportProximity::Near { continue; }
+            // Protect on-screen fallbacks before any decode or video upload can trim the cache.
+            if let Some(key) = self.image_keys.get(&id) {
+                if self.textures.contains_key(key) { self.visible_keys.insert(key.clone()); }
+            }
+            if let Some((key, since)) = self.previous.get(&id) {
+                if since.elapsed() < Duration::from_millis(120) { self.visible_keys.insert(key.clone()); }
+            }
+            let preview = if image.media == 2 {
+                format!("preview:poster:{}", image.source)
+            } else {
+                format!("preview:{}", image.source)
+            };
+            if let Some(picture) = self.textures.get_mut(&preview) {
+                picture.touched = Instant::now();
+                self.visible_keys.insert(preview);
+            }
+            let w = (bounds.max[0]-bounds.min[0])*self.bounds.dpr;
+            let h = (bounds.max[1]-bounds.min[1])*self.bounds.dpr;
+            visible.push((id,image,world,w,h,w*h));
+        }
+        visible.sort_unstable_by(|a,b| b.5.total_cmp(&a.5));
+        // Only the camera or the window counts as motion: drags, selection and sync packets keep text sharp.
+        let view = View::of(scene,self.bounds);
+        let moving = view != self.last_view;
+        if moving { self.camera_changed = Instant::now(); self.last_view = view; self.text_pending = self.has_text; }
+        if self.text_mode == TextMode::Field {
+            if self.text_pending && self.camera_changed.elapsed() >= Duration::from_millis(180) {
+                self.text_pending = false; self.video_frame = true;
+            }
+        } else if self.text_owed || ((self.text_pending || self.text_more) && self.camera_changed.elapsed() >= Duration::from_millis(180)) {
+            self.cached_revision = u64::MAX; self.text_pending = false; self.text_more = false; self.text_owed = false; self.media_revision += 1;
         }
         let upload_start = Instant::now();
         // Uploads get more of a still frame, so a board fills in quickly without hurting a pan.
@@ -1475,6 +1609,7 @@ impl Gpu {
                         self.gif_keys.insert(decoded_key.clone());
                     }
                     let key = decoded_key;
+                    self.cache_preview(&key, &pixels);
                     self.upload(key.clone(),pixels);
                     if let Some(picture) = self.textures.get_mut(&key) {
                         picture.delay = delay;
@@ -1486,61 +1621,12 @@ impl Gpu {
             // Decoders wait on this queue, so leftover work must bring the renderer back.
             if upload_start.elapsed() >= upload_budget { mailbox.wake(); break; }
         }
-        let viewport = WorldBounds::rect(0.,0.,self.bounds.width,self.bounds.height);
-        let content_changed = self.image_revision != scene.content_revision;
-        if content_changed {
-            self.image_nodes.clear();
-            let mut tree: HashMap<u32,(u32,Transform,bool)> = HashMap::new();
-            for &id in scene.draw_order() {
-                let entry = &scene.nodes[&id]; let node = &entry.node;
-                let (root,local,visible) = if node.parent == 0 { (id,Transform::IDENTITY,node.visible && node.alpha > 0.) }
-                    else if scene.camera == Some(id) { (id,Transform::IDENTITY,scene.world(id).is_some_and(|(_,alpha,_)| alpha > 0.)) }
-                    else if let Some(&(root,parent,visible)) = tree.get(&node.parent) { (root,parent.then(node.transform),visible && node.visible && node.alpha > 0.) }
-                    else { continue; };
-                tree.insert(id,(root,local,visible));
-                if visible { if let Content::Image(image) = &entry.content {
-                    self.image_nodes.push(ImageNode { id,root,local,bounds:WorldBounds::rect(0.,0.,image.size[0] as f64,image.size[1] as f64).transformed(local) });
-                } }
-            }
-            self.image_revision = scene.content_revision;
-        }
-        let mut root_views: HashMap<u32,(Transform,WorldBounds)> = HashMap::new();
-        for root in scene.roots().iter().copied().chain(scene.camera) {
-            let camera = scene.world(root).map_or(Transform::IDENTITY,|world| world.0);
-            root_views.insert(root,(camera,viewport.transformed(camera.inverse().unwrap_or(Transform::IDENTITY))));
-        }
-        let mut visible = Vec::new();
-        for node in &self.image_nodes {
-            let id = node.id;
-            let (camera,local_view) = root_views[&node.root];
-            if !node.bounds.intersects(local_view) { continue; }
-            let entry = &scene.nodes[&id];
-            let Content::Image(image) = &entry.content else { continue; };
-            let world = camera.then(node.local);
-            let bounds = node.bounds.transformed(camera);
-            if !bounds.intersects(viewport) { continue; }
-            let w = (bounds.max[0]-bounds.min[0])*self.bounds.dpr;
-            let h = (bounds.max[1]-bounds.min[1])*self.bounds.dpr;
-            visible.push((id,image,world,w,h,w*h));
-        }
-        visible.sort_unstable_by(|a,b| b.5.total_cmp(&a.5));
-        // Only the camera or the window counts as motion: drags, selection and sync packets keep text sharp.
-        let view = View::of(scene,self.bounds);
-        let moving = view != self.last_view;
-        if moving { self.camera_changed = Instant::now(); self.last_view = view; self.text_pending = self.has_text; }
-        if self.text_mode == TextMode::Field {
-            if self.text_pending && self.camera_changed.elapsed() >= Duration::from_millis(180) {
-                self.text_pending = false; self.video_frame = true;
-            }
-        } else if self.text_owed || ((self.text_pending || self.text_more) && self.camera_changed.elapsed() >= Duration::from_millis(180)) {
-            self.cached_revision = u64::MAX; self.text_pending = false; self.text_more = false; self.text_owed = false; self.media_revision += 1;
-        }
+        let beat = self.follower.beat();
         let mut requests = Vec::new(); let mut playing = HashSet::new(); let mut video_playing = HashSet::new(); let mut video_pixels: f64 = 0.;
-        self.visible_keys.clear();
-        self.visible_keys.extend(self.text_live.iter().cloned());
         let count = visible.len().max(1) as f64;
         self.lod_pending = false;
         let mut live_ids = HashSet::new();
+        let mut cached_first_frames = None;
         let timing = crate::timing::enabled() && !crate::timing::seen(crate::timing::ALL_VISIBLE);
         let (mut timing_shown, mut timing_waiting) = (0usize, 0usize);
         for (id,image,world,w,h,_) in visible {
@@ -1553,6 +1639,7 @@ impl Gpu {
             if image.media == 2 {
                 let key = format!("video:{id}");
                 let poster = format!("poster:{}",image.source);
+                let preview = format!("preview:{poster}");
                 let command = self.media.get(&id).cloned();
                 let need_seek = command.as_ref().and_then(|c| c.seek).filter(|t| t.is_finite());
                 let want_play = image.flags & 4 != 0 && w.min(h) >= 48. && command.as_ref().is_some_and(|c| c.playing)
@@ -1597,27 +1684,34 @@ impl Gpu {
                 } else if self.textures.contains_key(&poster) {
                     if self.image_keys.insert(id,poster.clone()).as_ref() != Some(&poster) { self.media_revision += 1; }
                     self.visible_keys.insert(poster.clone());
-                } else if self.image_keys.get(&id) != Some(&key) && self.image_keys.remove(&id).is_some() {
+                } else if self.textures.contains_key(&preview) {
+                    if self.image_keys.insert(id,preview.clone()).as_ref() != Some(&preview) { self.media_revision += 1; }
+                } else if self.image_keys.remove(&id).is_some() {
                     self.media_revision += 1;
                 }
                 if !self.textures.contains_key(&key) && !self.textures.contains_key(&poster) && !self.failures.contains(&poster) {
                     if timing { timing_waiting += 1; }
                     if let Some(path) = self.blob(board,&image.source) {
                         let side = w.max(h).ceil().clamp(1.,2048.) as u32;
-                        requests.push(Request { renderer_id:self.renderer_id,binding_gen:board.binding_gen,key:format!("poster:{}",image.source),path,side,frame:0,video:true,cost:decode_cost(image.native,side),disk_mip:None });
+                        requests.push(Request { renderer_id:self.renderer_id,binding_gen:board.binding_gen,key:format!("poster:{}",image.source),path,side,frame:0,video:true,cost:decode_cost(image.native,side) });
                     }
                 }
                 continue;
             }
-            let old = self.image_keys.get(&id).and_then(|key| self.textures.get(key)).map_or(0,|p| p.side);
+            let preview = format!("preview:{}", image.source);
             let scale = (world.0[0].hypot(world.0[1])).max(world.0[2].hypot(world.0[3]));
             let crop = image.crop[2].min(image.crop[3]).max(1e-6) as f64;
             let native = image.native[0].max(image.native[1]).max(1).min(self.native_sides.get(&image.source).copied().unwrap_or(u32::MAX));
-            let wanted = assets::lod_side_biased(image.size[0] as f64/crop,image.size[1] as f64/crop,scale,old,self.bounds.dpr,native,self.perf_mode == PerfMode::LowZoom);
+            let bias = if self.perf_mode == PerfMode::LowZoom && scale < 1. { 0.5 } else { 1. };
+            let needed = f64::from(image.size[0].max(image.size[1])) / crop * scale * self.bounds.dpr * bias;
             let aspect = short_side_ratio(image.native);
-            let fair = (self.effective_texture_budget() as f64*0.9/(count*aspect*(4.*4./3.))).sqrt();
-            let fair = 2f64.powf(fair.max(1.).log2().floor()).clamp(1.,4096.) as u32;
-            let side = wanted.min(fair).min(4096);
+            let fair = (self.texture_budget as f64*0.9/(count*aspect*(4.*4./3.))).sqrt();
+            let (lod_source, lod) = self.image_lods.entry(id).or_default();
+            if *lod_source != image.source {
+                lod_source.clone_from(&image.source);
+                *lod = ImageLod::default();
+            }
+            let side = lod.update(needed, native, fair);
             let source = format!("{}@{side}",image.source);
             let command = self.media.get(&id).cloned();
             let animate = image.media == 1 && image.flags & 4 != 0 && w.min(h) >= 48.
@@ -1649,7 +1743,7 @@ impl Gpu {
                 if animate {
                     playing.insert(source.clone());
                     let rate = cmd.speed.clamp(0.25, 4.0);
-                    if gif.count > 1 && Instant::now() >= gif.due {
+                    if gif.count > 1 && crate::beat::is_due(gif.due, beat, Instant::now()) {
                         if !cmd.looping && gif.index + 1 >= gif.count {
                             if let Some(entry) = self.media.get_mut(&id) { entry.playing = false; }
                         } else {
@@ -1658,7 +1752,7 @@ impl Gpu {
                             if self.textures.contains_key(&next_key) {
                                 gif.index = next;
                                 gif.delay = self.textures[&next_key].delay;
-                                gif.due = Instant::now() + Duration::from_secs_f64((gif.delay / rate).max(0.01));
+                                gif.due = crate::beat::next_due(gif.due, gif.delay, rate, Instant::now(), beat);
                                 self.media_revision += 1;
                             }
                         }
@@ -1667,14 +1761,25 @@ impl Gpu {
                 gif.index
             } else { 0 };
             let key = format!("{source}#{frame}");
-            let keep_existing = (moving || self.camera_changed.elapsed() < Duration::from_millis(180)) && old != 0 && old <= fair && image.media == 0;
+            let current = self.image_keys.get(&id)
+                .filter(|key| key_source(key) == image.source && self.textures.contains_key(*key));
+            let keep_existing = self.camera_changed.elapsed() < Duration::from_millis(180)
+                && image.media == 0 && current.is_some_and(|key| !key.starts_with("preview:"));
             if keep_existing && !self.textures.contains_key(&key) && !self.failures.contains(&key) { self.lod_pending = true; }
             let selected = if self.textures.contains_key(&key) { Some(key.clone()) }
-                else { self.image_keys.get(&id).filter(|key| key_source(key) == image.source && self.textures.contains_key(*key)).cloned() };
+                else if let Some(current) = current { Some(current.clone()) }
+                else {
+                    cached_first_frames.get_or_insert_with(|| self.cached_first_frames())
+                        .get(&image.source).map(|(_, key)| key).filter(|key| self.textures.contains_key(*key))
+                        .cloned().or_else(|| self.textures.contains_key(&preview).then_some(preview))
+                };
             if let Some(selected) = selected {
                 if self.image_keys.get(&id) != Some(&selected) {
-                    if image.media == 0 { if let Some(old) = self.image_keys.insert(id,selected.clone()) { self.previous.insert(id,(old,Instant::now())); } }
-                    else { self.image_keys.insert(id,selected.clone()); }
+                    if image.media == 0 {
+                        if let Some(old) = current { self.previous.insert(id,(old.clone(),Instant::now())); }
+                        else { self.previous.remove(&id); }
+                    }
+                    self.image_keys.insert(id,selected.clone());
                     self.media_revision += 1;
                 }
                 self.visible_keys.insert(selected.clone());
@@ -1683,23 +1788,18 @@ impl Gpu {
             let needs = !self.textures.contains_key(&key) && !self.failures.contains(&key) && !keep_existing;
             // Final = the texture at the side wanted for this zoom and budget is uploaded (or its decode failed).
             if timing && !self.textures.contains_key(&key) && !self.failures.contains(&key) { timing_waiting += 1; }
-            let next_missing = animate && self.gifs.get(&id).is_some_and(|gif| !self.textures.contains_key(&format!("{source}#{}",(gif.index+1)%gif.count)));
+            // The next few frames, so a slow one is ready before it is due.
+            let ahead: Vec<usize> = self.gifs.get(&id).filter(|gif| animate && gif.count > 0)
+                .map_or_else(Vec::new, |gif| (1..=crate::anim::AHEAD.min(gif.count - 1).max(1)).map(|step| (gif.index + step) % gif.count).collect());
+            let next_missing = ahead.iter().any(|next| !self.textures.contains_key(&format!("{source}#{next}")));
+            for next in &ahead { self.visible_keys.insert(format!("{source}#{next}")); }
             if needs || next_missing {
                 if let Some(path) = self.blob(board,&image.source) {
-                    let disk_mip = if self.perf_mode == PerfMode::Disk && image.media == 0 && frame == 0 {
-                        assets::disk_mip_path(&board.root, board.board.as_deref(), &image.source, side)
-                    } else {
-                        None
-                    };
-                    if needs { requests.push(Request { renderer_id:self.renderer_id,binding_gen:board.binding_gen,key:key.clone(),path:path.clone(),side,frame,video:false,cost:decode_cost(image.native,side),disk_mip }); }
-                    if animate {
-                        if let Some(gif) = self.gifs.get(&id) {
-                            let next = (gif.index+1)%gif.count;
-                            let next_key = format!("{source}#{next}");
-                            self.visible_keys.insert(next_key.clone());
-                            if !self.textures.contains_key(&next_key) && !self.failures.contains(&next_key) && !requests.iter().any(|r| r.key == next_key) {
-                                requests.push(Request { renderer_id:self.renderer_id,binding_gen:board.binding_gen,key:next_key,path,side,frame:next,video:false,cost:decode_cost(image.native,side),disk_mip:None });
-                            }
+                    if needs { requests.push(Request { renderer_id:self.renderer_id,binding_gen:board.binding_gen,key:key.clone(),path:path.clone(),side,frame,video:false,cost:decode_cost(image.native,side) }); }
+                    for next in ahead {
+                        let next_key = format!("{source}#{next}");
+                        if !self.textures.contains_key(&next_key) && !self.failures.contains(&next_key) && !requests.iter().any(|r| r.key == next_key) {
+                            requests.push(Request { renderer_id:self.renderer_id,binding_gen:board.binding_gen,key:next_key,path:path.clone(),side,frame:next,video:false,cost:decode_cost(image.native,side) });
                         }
                     }
                 }
@@ -1708,9 +1808,10 @@ impl Gpu {
         self.gifs.retain(|id,_| live_ids.contains(id));
         self.videos.retain(|id,_| live_ids.contains(id));
         if content_changed {
+            self.image_lods.retain(|id, _| scene.nodes.get(id).is_some_and(|entry| matches!(entry.content, Content::Image(_))));
             let old_keys = self.image_keys.len();
             self.image_keys.retain(|id,key| scene.nodes.get(id).is_some_and(|entry| match &entry.content {
-                Content::Image(image) => image.source_kind == 0 && if image.media == 2 { key.starts_with("video:") || key == &format!("poster:{}",image.source) } else { key_source(key) == image.source },
+                Content::Image(image) => image.source_kind == 0 && if image.media == 2 { key.starts_with("video:") || key_source(key) == format!("poster:{}",image.source) } else { key_source(key) == image.source },
                 _ => false,
             }));
             if old_keys != self.image_keys.len() { self.media_revision += 1; }
@@ -1764,9 +1865,11 @@ impl Gpu {
     }
     fn blob(&mut self, board: &Board, id: &str) -> Option<std::path::PathBuf> {
         if let Some(path) = self.blob_paths.get(id).filter(|path| path.is_file()) { return Some(path.clone()); }
-        let path = assets::find_blob(&board.root,board.board.as_deref(),board.active.as_deref(),id)?;
-        self.blob_paths.insert(id.to_owned(),path.clone());
-        Some(path)
+        if let Some(path) = assets::find_blob(&board.root, board.board.as_deref(), board.active.as_deref(), id) {
+            self.blob_paths.insert(id.to_owned(), path.clone());
+            return Some(path);
+        }
+        assets::linked_blob(board, id)
     }
     fn base_shape(t: Transform, alpha: f32, tint: u32, _origin: [f64;2]) -> Shape {
         let [a,b,c,d,x,y] = t.0;
@@ -1826,12 +1929,21 @@ impl Gpu {
                     shape.params[1] = 1.;
                 }
                 Geometry::Path { holes, paths } => {
+                    // Use hardware 4x MSAA for filled paths instead of displaced feather skirts:
+                    // averaged boundary normals fold small triangles at tight curves and corners,
+                    // while zero-area sliver normals lose AA entirely. Strokes keep feathering for
+                    // subpixel thinning coverage.
+                    let msaa_fill = draw.fill & 255 != 0;
                     let tess = {
                         let _span = crate::timing::frame::span("c.tessellate");
-                        tessellate(paths, *holes, draw.fill, draw.stroke, draw.stroke_width, true)
+                        tessellate(paths, *holes, draw.fill, draw.stroke, draw.stroke_width, !msaa_fill)
                     };
                     for (points, ink, is_stroke) in tess {
+                        if points.is_empty() { continue; }
                         let mut path_shape = shape;
+                        if !is_stroke && msaa_fill {
+                            build.multisampled = true;
+                        }
                         path_shape.params[1] = 4.;
                         path_shape.params[2] = if is_stroke { draw.stroke_width } else { 0. };
                         path_shape.fill = color(ink, alpha, tint);
@@ -2337,6 +2449,21 @@ impl Gpu {
         self.previous.values().any(|(_,born)| born.elapsed() < Duration::from_millis(120)) ||
             self.visible_keys.iter().filter_map(|key| self.textures.get(key)).any(|p| self.start.elapsed().as_secs_f32()-p.born < 0.12)
     }
+    /// How long the render loop may sleep while it is active: until the next animation frame is due, at most a tick.
+    pub(crate) fn nap(&self) -> Duration {
+        let tick = Duration::from_millis(if self.animating() { 8 } else { 16 });
+        let now = Instant::now();
+        // A frame already due waits for its decode, which wakes the loop itself.
+        let beat = self.follower.beat();
+        self.gifs.values().filter(|gif| gif.count > 1 && !crate::beat::is_due(gif.due, beat, now))
+            .map(|gif| crate::beat::sleep_until(gif.due, beat, now)).min()
+            .map_or(tick, |due| due.min(tick).max(Duration::from_micros(200)))
+    }
+    /// Follow the window's display while a GIF plays here; `awake`: the render loop runs.
+    pub(crate) fn follow_display(&mut self, awake: bool, display: u32) {
+        self.follower.follow(awake && self.plays_gif(), display);
+    }
+    pub(crate) fn plays_gif(&self) -> bool { self.gifs.values().any(|gif| gif.count > 1) }
     /// Work is pending that may produce a frame later.
     pub(crate) fn busy(&self) -> bool {
         self.text_pending || self.text_more || self.lod_pending || self.glyphs.as_ref().is_some_and(|g| g.pending()) || self.gifs.values().any(|gif| gif.count > 1) || !self.videos.is_empty() || self.pool.as_ref().is_some_and(|p| p.pending() > 0)
@@ -2514,9 +2641,6 @@ impl Gpu {
 
     pub(crate) fn release_idle(&mut self) {
         self.multisample_target = None;
-        if self.perf_mode == PerfMode::NoCache {
-            self.trim_textures(None, 0);
-        }
         // No intermediate render targets or CPU pixel cache are retained. Poll once
         // to retire completed queue staging allocations, then sleep without polling.
         let _ = self.device.poll(wgpu::PollType::Poll);
@@ -2725,6 +2849,52 @@ fn feather(vertices: &[[f32;2]], indices: &[u32]) -> Vec<PathVertex> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_margin_extends_half_a_viewport_on_each_axis() {
+        let viewport = WorldBounds::rect(0., 0., 100., 80.);
+        let margin = viewport_margin(viewport);
+        for (x, y, expected) in [
+            (99., 79., ViewportProximity::Visible),
+            (-51., 20., ViewportProximity::Near),
+            (-52., 20., ViewportProximity::Offscreen),
+            (150., 20., ViewportProximity::Near),
+            (151., 20., ViewportProximity::Offscreen),
+            (10., -41., ViewportProximity::Near),
+            (10., -42., ViewportProximity::Offscreen),
+            (10., 120., ViewportProximity::Near),
+            (10., 121., ViewportProximity::Offscreen),
+        ] {
+            assert_eq!(viewport_proximity(WorldBounds::rect(x, y, 1., 1.), viewport, margin), expected);
+        }
+    }
+
+    #[test]
+    fn mip_side_stays_stable_during_pan_and_small_zoom_changes() {
+        let mut lod = ImageLod::default();
+        for (needed, fair, expected) in [
+            (500., 540., 512),
+            (500., 500., 512), // More images enter the viewport.
+            (520., 600., 512), // A small zoom crosses the nominal rounding threshold.
+            (500., 350., 256),
+            (500., 511., 256), // Recovery waits until the larger mip fits in full.
+            (500., 512., 512), // Panning into open space restores quality at the same zoom.
+            (570., 1800., 1024),
+            (500., 1800., 1024),
+            (440., 1800., 512),
+        ] {
+            assert_eq!(lod.update(needed, 4096, fair), expected);
+        }
+    }
+
+    #[test]
+    fn mip_shrinks_when_the_fair_share_falls_below_half_its_byte_cost() {
+        let mut lod = ImageLod::default();
+        let half_byte_cost_side = 512. * std::f64::consts::FRAC_1_SQRT_2;
+        assert_eq!(lod.update(500., 4096, 512.), 512);
+        assert_eq!(lod.update(500., 4096, half_byte_cost_side + 0.01), 512);
+        assert_eq!(lod.update(500., 4096, half_byte_cost_side - 0.01), 256);
+    }
     #[test]
     fn short_side_ratio_stays_in_unit_range_for_unknown_and_real_sizes() {
         assert_eq!(short_side_ratio([16384, 16384]), 1.);
@@ -2891,6 +3061,77 @@ mod tests {
         let expected = [64, 128, 192, 128];
         for (got, want) in image.rgba[center..center + 4].iter().zip(expected) {
             assert!(got.abs_diff(want) <= 2, "export pixel {:?}", &image.rgba[center..center + 4]);
+        }
+    }
+
+    #[test]
+    fn filled_path_uses_multisampled_aa_without_feather_displacement() {
+        let paths = vec![Subpath {
+            closed: true,
+            points: vec![[10., 10.], [50., 10.], [50., 50.], [10., 50.]],
+        }];
+        let draw = Draw { geometry: Geometry::Path { holes: false, paths }, fill: 0xfdd2_0aff, stroke: 0, stroke_width: 0. };
+        let mut build = Build::default();
+        Gpu::build_graphics(&mut build, Shape::zeroed(), std::slice::from_ref(&draw), 1., u32::MAX);
+        assert!(build.multisampled);
+        assert!(build.vertices.iter().all(|v| v.edge == 1. && v.normal == [0.; 2]));
+    }
+
+    #[test]
+    fn dump_stickers_gpu_offscreen_when_requested() {
+        let dump = std::env::var_os("MIREF_DUMP_STICKERS").is_some();
+        let mut gpu = match Gpu::new(None) {
+            Ok(gpu) => gpu,
+            Err(error) => { eprintln!("Skipping sticker GPU readback: {error}"); return; }
+        };
+        let mut scene = Scene::default();
+        let mut render_one = |gpu: &mut Gpu, key: &str, px: u32| -> Option<RenderedImage> {
+            let scale = px as f64 / 120.0;
+            let draws: Vec<Draw> = ref_core::sticker::pieces(key).into_iter().map(|p| {
+                let paths = p.paths.into_iter().map(|(closed, pts)| Subpath {
+                    closed,
+                    points: pts.into_iter().map(|q| [(q[0] * scale) as f32, (q[1] * scale) as f32]).collect(),
+                }).collect();
+                Draw {
+                    geometry: Geometry::Path { holes: false, paths },
+                    fill: p.fill,
+                    stroke: p.stroke,
+                    stroke_width: (p.width * scale) as f32,
+                }
+            }).collect();
+            let mut frame = decode(&crate::protocol::packet(&[])).unwrap();
+            (frame.header.width, frame.header.height, frame.header.dpr, frame.header.clear) =
+                (px as f32, px as f32, 1., 0x2d2d_32ff);
+            frame.ops = vec![
+                Op::Node(Node { id: 1, parent: 0, kind: 1, visible: true, z: 0., order: 0,
+                    transform: Transform::IDENTITY, alpha: 1., tint: u32::MAX }),
+                Op::Content(1, Content::Graphics(draws)),
+            ];
+            // Reuse one Scene so content_revision increments on every sticker render.
+            scene.apply(frame).unwrap();
+            gpu.export(&scene, &Board::default()).ok()
+        };
+        // Always verify MSAA anti-aliasing on a diagonal sticker edge (intermediate coverage pixels).
+        let fire = render_one(&mut gpu, "fire", 160).expect("fire render");
+        let bg = [0x2du8, 0x2d, 0x32];
+        let white = [0xffu8, 0xff, 0xff];
+        let blended = fire.rgba.chunks_exact(4).filter(|p| {
+            let near_bg = p[0].abs_diff(bg[0]) <= 3 && p[1].abs_diff(bg[1]) <= 3 && p[2].abs_diff(bg[2]) <= 3;
+            let near_w = p[0].abs_diff(white[0]) <= 3 && p[1].abs_diff(white[1]) <= 3 && p[2].abs_diff(white[2]) <= 3;
+            // Gray pixels between the dark background and white outer border indicate AA coverage.
+            !near_bg && !near_w && p[0].abs_diff(p[1]) <= 10 && p[1].abs_diff(p[2]) <= 12 && p[0] > 60 && p[0] < 240
+        }).count();
+        assert!(blended >= 40, "expected anti-aliased sticker outer edge, found only {blended} blended pixels");
+
+        if !dump { return; }
+        let out_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sticker-check");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        for (key, _, _) in ref_core::sticker::STICKERS {
+            for (pct, px) in [(100u32, 160u32), (400, 640), (1600, 2560)] {
+                let img = render_one(&mut gpu, key, px).expect("sticker render");
+                let png_bytes = encode_rgba_png(img.width, img.height, img.rgba).expect("encode png");
+                std::fs::write(out_dir.join(format!("gpu_{key}_{pct}.png")), png_bytes).unwrap();
+            }
         }
     }
 
@@ -3642,10 +3883,11 @@ mod tests {
         assert!(gpu.stats().gpu_bytes <= MIN_TEXTURE_BUDGET, "off-screen textures must evict down to 16 MiB floor");
     }
 
-    fn image_scene(source: &str, media: u8) -> Scene {
+    fn image_scene(source: &str, media: u8) -> Scene { image_scene_of(source, media, 0, [64., 64.]) }
+    fn image_scene_of(source: &str, media: u8, flags: u8, size: [f64; 2]) -> Scene {
         let mut f = decode(&crate::protocol::packet(&[])).unwrap();
-        f.header.width = 64.;
-        f.header.height = 64.;
+        f.header.width = size[0] as _;
+        f.header.height = size[1] as _;
         f.header.dpr = 1.;
         f.header.clear = 0;
         f.ops = vec![
@@ -3654,8 +3896,8 @@ mod tests {
                 transform: Transform::IDENTITY, alpha: 1., tint: u32::MAX,
             }),
             Op::Content(1, Content::Image(Image {
-                source_kind: 0, media, source: source.into(), native: [64, 64],
-                size: [64., 64.], crop: [0., 0., 1., 1.], flags: 0, lasso: None, adjust: None, radius: 0.,
+                source_kind: 0, media, source: source.into(), native: size.map(|v| v as _),
+                size: size.map(|v| v as _), crop: [0., 0., 1., 1.], flags, lasso: None, adjust: None, radius: 0.,
             })),
         ];
         let mut scene = Scene::default();
@@ -3693,6 +3935,38 @@ mod tests {
         assert_eq!(gpu.image_keys.get(&1), Some(&key));
         assert_eq!(gpu.textures[&key].born, -1.);
         assert_eq!(gpu.stats().gpu_bytes, bytes);
+    }
+
+    #[test]
+    fn a_cached_preview_is_drawn_until_an_evicted_texture_is_replaced() {
+        let Ok(mut gpu) = Gpu::new(None) else { return; };
+        let source = "a".repeat(64);
+        let board = Board { binding_gen: 1, ..Board::default() };
+        let mailbox = Arc::new(Mailbox::default());
+        let mut scene = image_scene(&source, 0);
+        let Content::Image(image) = &mut scene.nodes.get_mut(&1).unwrap().content else { unreachable!() };
+        image.native = [128, 128];
+        let key = format!("{source}@128#0");
+        let preview = format!("preview:{source}");
+        let pixels = || Pixels { width: 128, height: 128, bytes: vec![255; 128 * 128 * 4], mips: vec![] };
+
+        gpu.set_bounds(Bounds { width: 128., height: 128., dpr: 2. });
+        gpu.rebind(&board);
+        gpu.cache_preview(&key, &pixels());
+        // Force just enough eviction to remove the full texture while the image is off screen.
+        gpu.upload(key.clone(), pixels());
+        gpu.visible_keys.clear();
+        gpu.trim_textures(None, gpu.texture_budget - gpu.textures[&preview].bytes - gpu.textures[""].bytes);
+        assert!(!gpu.textures.contains_key(&key));
+
+        gpu.update_media(&scene, &board, mailbox.clone());
+        assert_eq!(gpu.image_keys[&1], preview);
+        assert!(gpu.visible_keys.contains(&preview));
+
+        gpu.upload(key.clone(), pixels());
+        gpu.update_media(&scene, &board, mailbox);
+        assert_eq!(gpu.image_keys[&1], key);
+        assert_eq!(gpu.previous[&1].0, preview);
     }
 
     #[test]
@@ -3816,25 +4090,28 @@ mod tests {
     }
 
     #[test]
-    fn texture_budget_evicts_stale_rasters_and_older_active_textures_first() {
+    fn texture_budget_evicts_stale_rasters_and_offscreen_textures_before_the_margin() {
         let Ok(mut gpu) = Gpu::new(None) else { return; };
         let a = Board { root: "/library".into(), board: Some("a".into()), binding_gen: 1, ..Board::default() };
         gpu.rebind(&a);
         gpu.upload("parked@1536#0".into(), budget_test_pixels());
         let parked_touched = gpu.textures["parked@1536#0"].touched;
         gpu.rebind(&Board { board: Some("b".into()), binding_gen: 2, ..a.clone() });
-        for key in ["offscreen@1536#0", "visible@1536#0", "text:stale"] {
+        for key in ["offscreen@1536#0", "near@1536#0", "text:stale"] {
             gpu.upload(key.into(), budget_test_pixels());
         }
         gpu.textures.get_mut("offscreen@1536#0").unwrap().touched = parked_touched - Duration::from_secs(1);
+        gpu.textures.get_mut("near@1536#0").unwrap().touched = parked_touched - Duration::from_secs(2);
         gpu.textures.get_mut("text:stale").unwrap().touched = parked_touched + Duration::from_secs(1);
         gpu.visible_keys.remove("offscreen@1536#0");
+        gpu.visible_keys.remove("near@1536#0");
         gpu.visible_keys.remove("text:stale");
+        gpu.near_sources.insert("near".into());
 
         gpu.set_texture_budget(MIN_TEXTURE_BUDGET);
         assert!(!gpu.textures.contains_key("offscreen@1536#0"));
         assert!(!gpu.textures.contains_key("text:stale"));
-        assert!(gpu.textures.contains_key("visible@1536#0"));
+        assert!(gpu.textures.contains_key("near@1536#0"));
         gpu.rebind(&Board { binding_gen: 3, ..a });
         assert!(gpu.textures.contains_key("parked@1536#0"));
     }
@@ -3934,7 +4211,7 @@ mod tests {
         gpu.pool = Some(Pool::from_shared(shared, gpu.renderer_id, mailbox.clone(), 1));
 
         let scene_a = image_scene(&hash, 0);
-        let board_a = Board { root: root.clone(), board: Some("same-board".into()), active: Some("same-board".into()), binding_gen: 1 };
+        let board_a = Board { root: root.clone(), board: Some("same-board".into()), active: Some("same-board".into()), binding_gen: 1, ..Board::default() };
 
         // The render loop binds the new board first, then applies its media commands, then updates
         // media: commands queued for the new binding must survive that tick instead of being wiped.
@@ -3969,7 +4246,7 @@ mod tests {
         // The sole worker must process the stale completion before it can start this probe.
         gpu.pool.as_ref().unwrap().schedule(3, vec![Request {
             renderer_id: gpu.renderer_id, binding_gen: 3, key: "probe".into(),
-            path: blobs.join(&hash), side: 1, frame: 0, video: false, cost: 4, disk_mip: None,
+            path: blobs.join(&hash), side: 1, frame: 0, video: false, cost: 4,
         }]);
         {
             let (lock, cv) = &*gate;
@@ -4050,7 +4327,7 @@ mod tests {
         }));
         let generation = 3;
         gpu.pool = Some(Pool::from_shared(shared, gpu.renderer_id, mailbox, generation));
-        gpu.rebind(&Board { root: "/root".into(), board: Some("board".into()), active: None, binding_gen: generation });
+        gpu.rebind(&Board { root: "/root".into(), board: Some("board".into()), active: None, binding_gen: generation, ..Board::default() });
         gpu.set_media(vec![Media { id: "1".into(), playing: true, time: 1.5, seek: None, looping: true, muted: true, volume: 0., speed: 1. }]);
         gpu.media_last.insert(1, (true, 1.5, 10.0, Instant::now()));
         gpu.upload("img:gif@64#0".into(), Pixels { width: 2, height: 2, bytes: vec![9; 16], mips: vec![] });
@@ -4064,7 +4341,7 @@ mod tests {
         assert!(gpu.media.contains_key(&1), "playback commands must survive, or GIFs and videos stop");
         assert_eq!(gpu.media_last.len(), 1, "playback state must survive a purge");
         // The next tick uploads the visible images again rather than treating the board as new.
-        gpu.update_media(&Scene::default(), &Board { root: "/root".into(), board: Some("board".into()), active: None, binding_gen: generation },
+        gpu.update_media(&Scene::default(), &Board { root: "/root".into(), board: Some("board".into()), active: None, binding_gen: generation, ..Board::default() },
             Arc::new(Mailbox::default()));
         assert!(gpu.board_key.is_some());
         assert_eq!(gpu.media.len(), 1);
@@ -4119,40 +4396,71 @@ mod tests {
     }
 
     #[test]
-    fn performance_modes_control_eviction_parking_and_disk_mip_budget() {
+    fn legacy_desktop_modes_keep_the_memory_budget_and_parked_textures() {
         let Ok(mut gpu) = Gpu::new(None) else { return; };
         let board = Board { root: "/library".into(), board: Some("a".into()), binding_gen: 1, ..Board::default() };
         gpu.rebind(&board);
-        gpu.upload("visible@4#0".into(), Pixels { width: 4, height: 4, bytes: vec![1; 64], mips: vec![] });
-        gpu.upload("offscreen@4#0".into(), Pixels { width: 4, height: 4, bytes: vec![2; 64], mips: vec![] });
-        gpu.visible_keys.clear();
-        gpu.visible_keys.insert("visible@4#0".into());
-
-        // In Memory mode (well below 256 MiB budget), off-screen textures stay cached.
-        gpu.trim_textures(None, 0);
-        assert!(gpu.textures.contains_key("offscreen@4#0"));
-
-        // Switching to NoCache evicts non-visible textures immediately while keeping visible ones.
-        assert!(gpu.set_performance_mode(PerfMode::NoCache));
-        assert!(gpu.textures.contains_key("visible@4#0"));
-        assert!(!gpu.textures.contains_key("offscreen@4#0"), "NoCache must release off-screen textures immediately");
-        // NoCache does not park board textures across tab switches.
-        gpu.park(2);
-        assert!(gpu.parked_boards.is_empty());
-
-        // Disk mode also skips VRAM parking (reloads mips from boards/<id>/mips/) and halves GPU cache budget.
-        let board2 = Board { root: "/library".into(), board: Some("b".into()), binding_gen: 3, ..Board::default() };
-        gpu.rebind(&board2);
         gpu.set_texture_budget(64 * 1024 * 1024);
-        assert!(gpu.set_performance_mode(PerfMode::Disk));
-        assert_eq!(gpu.effective_texture_budget(), 32 * 1024 * 1024);
-        gpu.upload("disk_img@4#0".into(), Pixels { width: 4, height: 4, bytes: vec![3; 64], mips: vec![] });
-        gpu.park(4);
-        assert!(gpu.parked_boards.is_empty(), "Disk mode should not retain parked VRAM boards");
+        let key = "offscreen@4#0";
+        gpu.upload(key.into(), Pixels { width: 4, height: 4, bytes: vec![2; 64], mips: vec![] });
+        gpu.textures.get_mut(key).unwrap().bytes = 48 * 1024 * 1024;
+        gpu.visible_keys.clear();
+        for legacy in [PerfMode::Disk, PerfMode::NoCache] {
+            assert!(gpu.set_performance_mode(PerfMode::LowZoom));
+            assert_eq!(gpu.performance_mode(), PerfMode::LowZoom);
+            assert!(gpu.set_performance_mode(legacy));
+            assert_eq!(gpu.performance_mode(), PerfMode::Memory);
+            gpu.trim_textures(None, 0);
+            assert!(gpu.textures.contains_key(key));
+        }
+        gpu.park(2);
+        assert!(gpu.parked_boards[0].1.textures.contains_key(key));
+    }
 
-        // LowZoom switches mode cleanly and biases LOD downward at zoom < 1.0 (tested in assets.rs).
-        assert!(gpu.set_performance_mode(PerfMode::LowZoom));
-        assert_eq!(gpu.performance_mode(), PerfMode::LowZoom);
+    /// The render loop on a real GIF file and the real displays: `MIREF_GIF=<file>`, `MIREF_DISPLAYS=<id>,<id>`.
+    #[test]
+    #[ignore = "Measures against real displays for some seconds"]
+    fn a_gif_keeps_the_beat_of_each_display() {
+        let file = std::env::var("MIREF_GIF").expect("MIREF_GIF");
+        let root = std::env::temp_dir().join(format!("ref-canvas-gif-beat-{}", std::process::id()));
+        let hash = "e".repeat(64);
+        let blobs = root.join("bd").join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::copy(file, blobs.join(&hash)).unwrap();
+        for display in std::env::var("MIREF_DISPLAYS").unwrap_or("0".into()).split(',').map(|id| id.parse::<u32>().unwrap()) {
+            for follow in [false, true] {
+                let mut gpu = Gpu::new(None).expect("GPU device");
+                let board = Board { root: root.clone(), board: Some("bd".into()), active: Some("bd".into()), binding_gen: 1, ..Board::default() };
+                let scene = image_scene_of(&hash, 1, 4, [900., 700.]);
+                gpu.set_bounds(Bounds { width: 900., height: 700., dpr: 2. });
+                gpu.rebind(&board);
+                gpu.set_media(vec![Media { id: "1".into(), playing: true, time: 0., seek: None, looping: true, muted: true, volume: 0., speed: 1. }]);
+                let mailbox = Arc::new(Mailbox::default());
+                let mut watch = crate::beat::Follower::default();
+                watch.follow(true, display);
+                let (mut index, mut shown) = (0, Vec::new());
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(5) {
+                    gpu.follow_display(follow, display);
+                    let _ = mailbox.receive(Some(gpu.nap()));
+                    gpu.update_media(&scene, &board, mailbox.clone());
+                    let Some(gif) = gpu.gifs.get(&1) else { continue };
+                    if gif.index != index && start.elapsed() > Duration::from_secs(1) {
+                        // The refresh it appears on, at this display.
+                        if let Some(beat) = watch.beat() { shown.push((beat.next(Instant::now()), beat.period)); }
+                    }
+                    index = gif.index;
+                }
+                let mut gaps = std::collections::BTreeMap::new();
+                for pair in shown.windows(2) {
+                    let refreshes = ((pair[1].0 - pair[0].0).as_secs_f64() / pair[1].1.as_secs_f64()).round() as u32;
+                    *gaps.entry(refreshes).or_insert(0) += 1;
+                }
+                println!("display {display}, {:.1} Hz, beat {follow}: {:.1} frames/s, refreshes between frames {gaps:?}",
+                    shown.last().map_or(0., |s| 1. / s.1.as_secs_f64()), shown.len() as f64 / 4.);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -4184,7 +4492,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&root);
             return;
         };
-        let board = Board { root: root.clone(), board: Some("bd".into()), active: Some("bd".into()), binding_gen: 1 };
+        let board = Board { root: root.clone(), board: Some("bd".into()), active: Some("bd".into()), binding_gen: 1, ..Board::default() };
         let scene = image_scene(&hash, 1);
         gpu.set_bounds(Bounds { width: 128., height: 128., dpr: 1. });
         gpu.rebind(&board);

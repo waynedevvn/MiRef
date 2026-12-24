@@ -16,6 +16,7 @@ fn log_text(core: &Core) -> Option<&str> {
 
 /// Build the log viewer tree while it is open.
 pub fn build(core: &Core) -> Option<Node> {
+    cut!();
     if core.dialog != Some(Panel::LogViewer) {
         return None;
     }
@@ -67,6 +68,7 @@ pub fn build(core: &Core) -> Option<Node> {
 
 /// Handle a change made inside the log viewer.
 pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
+    cut!();
     if !matches!(value, Value::Click) {
         return Vec::new();
     }
@@ -87,6 +89,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
 
 /// `Event::LogContent`: show the log text read by the shell (the newest [`MAX_LINES`] lines).
 pub fn on_log_content(core: &mut Core, text: String) -> Vec<Effect> {
+    cut!();
     if core.dialog != Some(Panel::LogViewer) {
         return Vec::new();
     }

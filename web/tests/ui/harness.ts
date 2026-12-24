@@ -79,7 +79,7 @@ const api = {
     const app = createPanelApp(panels, css);
     mounted = mount(PanelHost, {
       target: root,
-      props: { app, touch: opts.touch },
+      props: { app, touch: opts.touch, iconBase: '/icons/' },
     });
   },
   unmount() {

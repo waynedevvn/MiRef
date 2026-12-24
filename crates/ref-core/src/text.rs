@@ -142,7 +142,174 @@ pub struct Layout {
     pub height: f64,
 }
 
+pub fn single_line_tag(text: &str) -> String {
+    text.replace("\r\n", " ").replace(['\r', '\n', '\u{2028}', '\u{2029}'], " ")
+}
+
+/// The text an inline editor is changing. A tag edits its own text; a swatch edits its label or its hex.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InlineField {
+    #[default]
+    Text,
+    SwatchLabel,
+    SwatchHex,
+}
+
+/// Zero-width mark that keeps a live preview non-blank without showing anything.
+pub const BLANK_GUARD: char = '\u{200b}';
+
+/// Footer rows of a swatch as `[x, top, width, height]` plus the font size of each row.
+pub struct SwatchRows {
+    pub band: f64,
+    pub hex: Option<[f64; 4]>,
+    pub label: Option<[f64; 4]>,
+    pub hex_size: f64,
+    pub label_size: f64,
+}
+
+/// Row geometry of a swatch, shared by the canvas painter and the inline editor.
+pub fn swatch_rows(i: &Item) -> SwatchRows {
+    let k = i.font_size / 9.5;
+    let pad = 6. * k;
+    let blank = i.name.trim().is_empty();
+    let band = if blank {
+        (i.height - 23.9 * k).clamp(0., i.height)
+    } else {
+        i.height * crate::theme::CANVAS_SWATCH_BAND
+    };
+    let max_w = (i.width - 2. * pad).max(1.);
+    let code = 9. * k;
+    let top = if blank { band + (i.height - band - code * 1.3) / 2. } else { band + 5. * k };
+    let hex = (top + code * 1.3 <= i.height).then_some([pad, top, max_w, code * 1.3]);
+    let name_top = top + 13. * k;
+    let label = (!blank && name_top + i.font_size * 1.3 <= i.height).then_some([pad, name_top, max_w, i.font_size * 1.3]);
+    SwatchRows { band, hex, label, hex_size: code, label_size: i.font_size }
+}
+
+/// The field a double-click at swatch-local `y` edits (`None` in the colour band or with no row).
+pub fn swatch_field_at(i: &Item, y: f64) -> Option<InlineField> {
+    let rows = swatch_rows(i);
+    if y < rows.band {
+        return None;
+    }
+    match (rows.hex, rows.label) {
+        (Some(_), Some(label)) => Some(if y >= label[1] - 2. { InlineField::SwatchLabel } else { InlineField::SwatchHex }),
+        (Some(_), None) => Some(InlineField::SwatchHex),
+        (None, Some(_)) => Some(InlineField::SwatchLabel),
+        (None, None) => None,
+    }
+}
+
+/// The text shown in an inline field of `item`: what the editor starts with and what it types into.
+pub fn field_text(item: &Item, field: InlineField) -> String {
+    match field {
+        InlineField::Text => item.text.clone(),
+        InlineField::SwatchLabel => item.name.replace(BLANK_GUARD, ""),
+        // Only a live preview carries the typed hex (it always ends with the guard mark).
+        InlineField::SwatchHex if !item.text.contains(BLANK_GUARD) => item.fill.to_lowercase(),
+        InlineField::SwatchHex => item.text.replace(BLANK_GUARD, ""),
+    }
+}
+
+/// A one-line text item laid over the swatch row being edited, so the caret and selection use the text layout.
+pub fn swatch_edit_item(i: &Item, field: InlineField) -> Option<Item> {
+    let rows = swatch_rows(i);
+    let (row, size, font, weight) = match field {
+        InlineField::SwatchHex => (rows.hex?, rows.hex_size, "IBM Plex Mono", 400),
+        InlineField::SwatchLabel => (rows.label?, rows.label_size, "Plus Jakarta Sans", 400),
+        InlineField::Text => return None,
+    };
+    let buffer = field_text(i, field);
+    let mut run = plain_run(size, weight, "#000000");
+    run.font = font.into();
+    run.len = buffer.chars().count() as u32;
+    let mut proxy = i.clone();
+    let (sin, cos) = i.rotation.to_radians().sin_cos();
+    let (dx, dy) = (row[0] + row[2] / 2. - i.width / 2., row[1] + row[3] / 2. - i.height / 2.);
+    let centre = [i.x + i.width / 2. + dx * cos - dy * sin, i.y + i.height / 2. + dx * sin + dy * cos];
+    proxy.kind = Kind::Text;
+    proxy.text = buffer;
+    proxy.x = centre[0] - row[2] / 2.;
+    proxy.y = centre[1] - row[3] / 2.;
+    proxy.width = row[2];
+    proxy.height = row[3];
+    proxy.font_size = size;
+    proxy.text_scale = 1.;
+    proxy.text_box = None;
+    proxy.keep_screen_size = false;
+    proxy.text_format = Some(TextFormat { runs: vec![run], paras: Vec::new(), padding: [0., 0.] });
+    Some(proxy)
+}
+
+pub fn tag_run(item: &Item) -> TextRun {
+    let mut run = plain_run(item.font_size, 500, "#000000");
+    run.font = "Plus Jakarta Sans".into();
+    run
+}
+
+const TAG_PADDING_SCALE: f64 = 10. / 11.;
+const TAG_DOT_SCALE: f64 = 0.65;
+const TAG_FLAG_HEIGHT_SCALE: f64 = 0.42;
+const TAG_FLAG_WIDTH_SCALE: f64 = 0.4;
+
+pub fn tag_insets(item: &Item) -> [f64; 2] {
+    use ref_editor::TagShape;
+    let pad = item.font_size * TAG_PADDING_SCALE;
+    let left = if item.tag_shape == TagShape::Dot { pad + tag_dot_diameter(item) + pad / 2. } else { pad };
+    let right = if item.tag_shape == TagShape::Flag { pad + tag_flag_tip(item) } else { pad };
+    [left, right]
+}
+
+pub fn tag_dot_diameter(item: &Item) -> f64 {
+    (item.font_size * TAG_DOT_SCALE).min(item.height).min(item.width)
+}
+
+pub fn tag_flag_tip(item: &Item) -> f64 {
+    (item.height * TAG_FLAG_HEIGHT_SCALE).min(item.width * TAG_FLAG_WIDTH_SCALE)
+}
+
+pub(crate) fn measure_tag(text: &str, run: &TextRun) -> f64 {
+    ref_text::measure(text, &style_of(run))
+}
+
+pub(crate) fn fitted_tag_width(item: &Item, shape: ref_editor::TagShape, label: &str) -> f64 {
+    use ref_editor::TagShape;
+    let pad = item.font_size * TAG_PADDING_SCALE;
+    let base = measure_tag(&single_line_tag(label), &tag_run(item)) + 2. * pad + 1.;
+    let width = match shape {
+        TagShape::Dot => base + (item.font_size * TAG_DOT_SCALE).min(item.height) + pad / 2.,
+        // The tip is capped by height or by a fraction of the final width.
+        TagShape::Flag => (base + item.height * TAG_FLAG_HEIGHT_SCALE).min(base / (1. - TAG_FLAG_WIDTH_SCALE)),
+        _ => base,
+    };
+    item.width.max(width)
+}
+
 fn laid_out(i: &Item) -> (Vec<TextRun>, Laid) {
+    if i.kind == Kind::Chip {
+        let run = tag_run(i);
+        let style = style_of(&run);
+        let text = single_line_tag(&i.text);
+        let spans = [Span { style: style.clone(), len: text.chars().count() as u32 }];
+        let [left, _] = tag_insets(i);
+        let mut laid = ref_text::layout(&Block {
+            text: &text, spans: &spans, base: &style, paras: &[], padding: [left, 0.], size: None, center_y: false,
+        });
+        if let Some(line) = laid.lines.first() {
+            let (ascent, descent) = metrics(&run);
+            let dy = (i.height + ascent - descent) / 2. - line.baseline;
+            for piece in &mut laid.pieces {
+                piece.y += dy;
+                piece.baseline += dy;
+            }
+            for line in &mut laid.lines {
+                line.y += dy;
+                line.baseline += dy;
+                line.caret_y += dy;
+            }
+        }
+        return (vec![run], laid);
+    }
     let base = base_run(i);
     let format = i.text_format.as_ref();
     let runs: Vec<TextRun> = format
@@ -185,9 +352,8 @@ fn laid_out(i: &Item) -> (Vec<TextRun>, Laid) {
     } else {
         ([0.0, 0.0], i.text_box, padding(i))
     };
-    let center_y = !is_shape
-        && matches!(i.kind, Kind::Text | Kind::Note)
-        && !i.compact
+    // A shape's label sits at the top unless the shape is marked compact: a button, its words in the middle.
+    let center_y = (if is_shape { i.compact } else { matches!(i.kind, Kind::Text | Kind::Note) && !i.compact })
         && !paras.is_empty()
         && paras.iter().all(|p| p.align == 1);
     let mut laid = ref_text::layout(&Block {
@@ -575,13 +741,26 @@ pub fn index_at(item: &Item, screen: [f64; 2], camera: &crate::camera::Camera) -
 }
 
 impl crate::Core {
-    fn edited_text_item(&self) -> Option<Item> {
+    pub fn edited_text_item(&self) -> Option<Item> {
         let [id] = self.selection.as_slice() else { return None };
         let item = self.board.as_ref()?.get(id)?;
-        if !matches!(item.kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse) || item.locked {
+        if item.kind == Kind::Swatch && !item.locked {
+            return swatch_edit_item(item, self.field_for(id));
+        }
+        if !matches!(item.kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse | Kind::Chip) || item.locked {
             return None;
         }
-        Some(on_screen(item, self.camera.zoom).into_owned())
+        Some(on_screen(item, self.shown_camera().zoom).into_owned())
+    }
+
+    /// Whether `screen` falls inside the item currently being edited.
+    pub fn is_editing_text_body_at(&self, screen: [f64; 2]) -> bool {
+        if self.dialog.is_some() || self.popover.is_some() {
+            return false;
+        }
+        let Some(item) = self.edited_text_item() else { return false };
+        let world = self.shown_camera().to_world(screen);
+        crate::select::point_in_item(&item, world)
     }
 
     fn sync_text_state(&mut self, total_chars: usize) {
@@ -1043,8 +1222,15 @@ impl crate::Core {
     /// toolbar buttons:
     ///
     /// - `Cmd`/`Ctrl`+`B`, `I`, `U` toggle bold, italic and underline;
+    /// - `Cmd`/`Ctrl`+`\` clears formatting to the base style;
     /// - `Alt`+`Shift`+`S` toggles strikethrough;
+    /// - `Alt`+`Shift`+`C` / `V` copy and paste text formatting;
     /// - `Shift`+`Cmd`/`Ctrl`+`L`/`E`/`R`/`J` set left, centre, right and justified paragraph alignment;
+    /// - `Shift`+`Cmd`/`Ctrl`+`C` / `B` / `N` toggle checklist, bulleted list and numbered list;
+    /// - `Enter` on a numbered list line continues with the next number (or ends the list when empty);
+    /// - `Shift`+`Cmd`/`Ctrl`+`A` toggles note auto size;
+    /// - `Shift`+`Cmd`/`Ctrl`+`H` toggles text highlight;
+    /// - `Shift`+`Cmd`/`Ctrl`+`Y` toggles note style (plain / boxed);
     /// - `Shift`+`Cmd`/`Ctrl`+`.` / `,` increase and decrease font size;
     /// - `Alt`+`Cmd`/`Ctrl`+`.` / `,` cycle next and previous font family;
     /// - `Cmd`/`Ctrl`+`Tab` / `Shift`+`Cmd`/`Ctrl`+`Tab` indent and outdent paragraphs;
@@ -1055,6 +1241,9 @@ impl crate::Core {
         let primary = match self.platform { crate::Platform::Mac => chord.cmd && !chord.ctrl, _ => chord.ctrl && !chord.cmd };
         if self.selection.len() != 1 { return Vec::new() }
         let Some(item) = self.board.as_ref().and_then(|b| b.get(&self.selection[0])).filter(|i| !i.locked && matches!(i.kind, Kind::Text | Kind::Note | Kind::Rectangle | Kind::Ellipse)).cloned() else { return Vec::new() };
+        if !chord.cmd && !chord.ctrl && !chord.alt && !chord.shift && chord.key == "enter" {
+            return self.numbered_enter_key(&item);
+        }
         if primary && !chord.alt && !chord.shift && chord.key == "k" {
             return self.link_key(&item);
         }
@@ -1068,17 +1257,32 @@ impl crate::Core {
                 "b" => Edit::Bold(!s.bold),
                 "i" => Edit::Italic(!s.italic),
                 "u" => Edit::Underline(!s.underline),
+                "\\" => Edit::ResetStyle,
                 "tab" => Edit::Indent { delta: INDENT_STEP, para_range: overlapping_paras(&item.text, self.text_range.as_ref()) },
                 _ => return Vec::new(),
             }
-        } else if chord.alt && chord.shift && !primary && chord.key == "s" {
-            Edit::Strike(!s.strike)
+        } else if chord.alt && chord.shift && !primary {
+            match chord.key.as_str() {
+                "s" => Edit::Strike(!s.strike),
+                "c" => return note_action(self, crate::action::Action::CopyTextFormatting),
+                "v" => return note_action(self, crate::action::Action::PasteTextFormatting),
+                _ => return Vec::new(),
+            }
         } else if chord.shift && primary && !chord.alt {
             match chord.key.as_str() {
                 "l" => Edit::Align(0),
                 "e" => Edit::Align(1),
                 "r" => Edit::Align(2),
                 "j" => Edit::Align(3),
+                "c" => return note_action(self, crate::action::Action::ToggleChecklist),
+                "b" => Edit::Bullets,
+                "n" => return self.toggle_numbered_key(&item),
+                "a" => return note_action(self, crate::action::Action::ToggleNoteAutoSize),
+                "h" => {
+                    let next = if s.highlight.is_some() { None } else { Some(crate::panels::selection::HIGHLIGHTS[0].0.into()) };
+                    Edit::Highlight(next)
+                }
+                "y" => return note_action(self, crate::action::Action::ToggleNoteStyle),
                 "." | ">" => {
                     let step = if s.size < 14.0 { 1.0 } else { 2.0 };
                     Edit::FontSize((s.size + step).clamp(1.0, 4096.0))
@@ -1102,6 +1306,56 @@ impl crate::Core {
         };
         let ids = vec![item.id.clone()];
         self.dispatch(crate::Event::Edit(ids, change), &Default::default())
+    }
+
+    /// Toggle numbered list prefixes on the selected lines (or all lines when no selection is set)
+    /// while editing a note (`⇧⌘N` / `Ctrl+Shift+N`).
+    fn toggle_numbered_key(&mut self, item: &Item) -> Vec<crate::Effect> {
+        let mut next = item.clone();
+        let para_range = overlapping_paras(&next.text, self.text_range.as_ref());
+        let next_sel = crate::edit::toggle_numbered_range(&mut next, para_range, self.text_range.clone());
+        let next_text = next.text;
+        let mut effects = self.commit_text(item.id.clone(), next_text);
+        if let Some(range) = next_sel {
+            self.text_range = Some(range.clone());
+            self.text_state.anchor = range.start;
+            self.text_state.focus = range.end;
+            self.text_state.direction = Direction::Forward;
+            self.text_state.last_synced_range = self.text_range.clone();
+        }
+        for fx in self.keep_caret_visible() {
+            if !effects.contains(&fx) {
+                effects.push(fx);
+            }
+        }
+        if effects.is_empty() {
+            effects.push(crate::Effect::View);
+        }
+        effects
+    }
+
+    /// Plain `Enter` inside a note: continue a numbered list item with the next number (renumbering
+    /// consecutive lines), or strip an empty numbered item's prefix to end the list.
+    fn numbered_enter_key(&mut self, item: &Item) -> Vec<crate::Effect> {
+        let Some(range) = self.text_range.clone() else { return Vec::new() };
+        let Some((next_text, next_caret)) = crate::edit::continue_numbered_on_enter(&item.text, range) else {
+            return Vec::new();
+        };
+        let mut effects = self.commit_text(item.id.clone(), next_text);
+        self.text_range = Some(next_caret..next_caret);
+        self.text_state.anchor = next_caret;
+        self.text_state.focus = next_caret;
+        self.text_state.direction = Direction::Forward;
+        self.text_state.last_synced_range = self.text_range.clone();
+        for fx in self.keep_caret_visible() {
+            if !effects.contains(&fx) {
+                effects.push(fx);
+            }
+        }
+        if !effects.contains(&crate::Effect::View) {
+            effects.push(crate::Effect::View);
+        }
+        effects
     }
 
     /// `Cmd`/`Ctrl`+`K` inside a note: the selected text must be a valid link (`http(s)://`, `file://`,
@@ -1381,6 +1635,40 @@ mod tests {
     }
 
     #[test]
+    fn note_edit_chords_toggle_lists_autosize_copy_paste_and_clear_format() {
+        let (mut core, editing) = note_session("Alpha\nBeta");
+        core.text_range = None;
+
+        // Shift+Cmd+C toggles checklist on/off.
+        core.dispatch(crate::Event::TextKey(chord("c", true, false, true)), &editing);
+        assert_eq!(core.board().unwrap().get("n1").unwrap().text, "☐ Alpha\n☐ Beta");
+        core.dispatch(crate::Event::TextKey(chord("c", true, false, true)), &editing);
+        assert_eq!(core.board().unwrap().get("n1").unwrap().text, "Alpha\nBeta");
+
+        // Shift+Cmd+B toggles bulleted list on/off.
+        core.dispatch(crate::Event::TextKey(chord("b", true, false, true)), &editing);
+        assert_eq!(core.board().unwrap().get("n1").unwrap().text, "• Alpha\n• Beta");
+        core.dispatch(crate::Event::TextKey(chord("b", true, false, true)), &editing);
+        assert_eq!(core.board().unwrap().get("n1").unwrap().text, "Alpha\nBeta");
+
+        // Shift+Cmd+A toggles auto-size on/off.
+        let was_auto = core.board().unwrap().get("n1").unwrap().text_box.is_none();
+        core.dispatch(crate::Event::TextKey(chord("a", true, false, true)), &editing);
+        assert_eq!(core.board().unwrap().get("n1").unwrap().text_box.is_none(), !was_auto);
+        core.dispatch(crate::Event::TextKey(chord("a", true, false, true)), &editing);
+        assert_eq!(core.board().unwrap().get("n1").unwrap().text_box.is_none(), was_auto);
+
+        // Bold + Alt+Shift+C copies format, Cmd+\ clears it, Alt+Shift+V restores it.
+        core.dispatch(crate::Event::TextKey(chord("b", true, false, false)), &editing);
+        assert!(core.board().unwrap().get("n1").unwrap().text_format.as_ref().unwrap().runs[0].bold);
+        core.dispatch(crate::Event::TextKey(chord("c", false, true, true)), &editing);
+        core.dispatch(crate::Event::TextKey(chord("\\", true, false, false)), &editing);
+        assert!(!core.board().unwrap().get("n1").unwrap().text_format.as_ref().unwrap().runs[0].bold);
+        core.dispatch(crate::Event::TextKey(chord("v", false, true, true)), &editing);
+        assert!(core.board().unwrap().get("n1").unwrap().text_format.as_ref().unwrap().runs[0].bold);
+    }
+
+    #[test]
     fn copy_paste_formatting_auto_size_and_style_actions_round_trip() {
         let mut core = crate::Core::new(Box::new(Store), 1);
         let mut src = crate::tool::place(crate::tool::Tool::Note, [0., 0.], 1., 0).unwrap();
@@ -1414,6 +1702,20 @@ mod tests {
         assert_eq!(core.board().unwrap().get("n2").unwrap().text_box.is_none(), !was_auto);
         core.dispatch(crate::Event::Run(crate::action::Action::ToggleNoteAutoSize), &st);
         assert_eq!(core.board().unwrap().get("n2").unwrap().text_box.is_none(), was_auto);
+
+        // Editing chords: Shift+Mod+H toggles yellow highlight, Shift+Mod+Y toggles note style.
+        let prev_compact = core.board().unwrap().get("n2").unwrap().compact;
+        let h_chord = crate::keys::parse_for("shift+mod+h", core.platform).unwrap();
+        let y_chord = crate::keys::parse_for("shift+mod+y", core.platform).unwrap();
+        core.style_key(&h_chord);
+        assert_eq!(
+            crate::edit::summarize_range(core.board().unwrap().get("n2").unwrap(), None).highlight.as_deref(),
+            Some(crate::panels::selection::HIGHLIGHTS[0].0)
+        );
+        core.style_key(&h_chord);
+        assert_eq!(crate::edit::summarize_range(core.board().unwrap().get("n2").unwrap(), None).highlight, None);
+        core.style_key(&y_chord);
+        assert_eq!(core.board().unwrap().get("n2").unwrap().compact, !prev_compact);
     }
 
     #[test]
@@ -1870,6 +2172,15 @@ pub fn note_action(core: &mut crate::Core, action: crate::action::Action) -> Vec
                 .map(|i| i.id.clone())
                 .collect();
             let Some(cmd) = crate::ops::edit(board, &ids, &Edit::Checklist) else { return Vec::new() };
+            core.commit_board(cmd)
+        }
+        Action::ToggleNumberedList => {
+            let ids: Vec<String> = selected
+                .iter()
+                .filter(|i| !i.locked && edit::is_compatible(i, &Edit::Numbered))
+                .map(|i| i.id.clone())
+                .collect();
+            let Some(cmd) = crate::ops::edit(board, &ids, &Edit::Numbered) else { return Vec::new() };
             core.commit_board(cmd)
         }
         Action::ToggleNoteAutoSize => {

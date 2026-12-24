@@ -4,7 +4,7 @@
 //! and iroh versions (spec §6.7, plan W1 step 1).
 
 use crate::mesh::{FLAG_RELAY_ONLY, PeerEntry};
-use crate::wire::{BlobReq, BlobResp, Ctrl, LIVE_MAX, LiveFrame, WirePresence};
+use crate::wire::{BlobReq, BlobResp, Ctrl, LIVE_MAX, LiveFrame, RtcEnvelope, RtcMsg, WirePresence};
 use crate::{ALPN, UserInfo, decode_peer, encode_ticket};
 use iroh::{EndpointAddr, SecretKey};
 use std::net::SocketAddr;
@@ -44,6 +44,11 @@ const CTRL_KEEP: &str = "0807626f6172642d310a6b6565702d6279746573";
 const CTRL_PRESENCE_LIVE: &str = "0907626f6172642d3103752d31034164610a141e0100000000000029400000000000000ac001000000000000f03f00000000000000400000000000003e40000000000000444002066974656d2d61066974656d2d6200000000000059c000000000000049c0000000000000944000000000008086400301ab02";
 const CTRL_COMMENTS_JOIN: &str = "0a07626f6172642d3103010203";
 const CTRL_COMMENTS_DOC: &str = "0b07626f6172642d310d636f6d6d656e742d6279746573";
+
+const CTRL_RTC_OFFER: &str = "0c0107626f6172642d31abababababababababababababababab0003763d30";
+const CTRL_RTC_ANSWER: &str = "0c0107626f6172642d31abababababababababababababababab0103763d30";
+const CTRL_RTC_ICE: &str = "0c0107626f6172642d31abababababababababababababababab020b63616e6469646174653a31013001";
+const CTRL_RTC_ABORT: &str = "0c0107626f6172642d31abababababababababababababababab030c6e6f742d656c696769626c65";
 
 const BLOB_REQ: &str = "07626f6172642d3140626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262628008";
 const BLOB_RESP_OK: &str = "0080208008";
@@ -159,12 +164,30 @@ fn ctrl_variants_match_wire_snapshot() {
     }
 }
 
+#[test]
+fn rtc_variants_match_wire_snapshot() {
+    let rtc = |msg| Ctrl::Rtc(RtcEnvelope { version: 1, board: "board-1".into(), nonce: [0xab; 16], msg });
+    let cases = [
+        (rtc(RtcMsg::Offer { sdp: "v=0".into() }), CTRL_RTC_OFFER),
+        (rtc(RtcMsg::Answer { sdp: "v=0".into() }), CTRL_RTC_ANSWER),
+        (rtc(RtcMsg::Ice { candidate: "candidate:1".into(), mid: "0".into(), index: 1 }), CTRL_RTC_ICE),
+        (rtc(RtcMsg::Abort { reason: "not-eligible".into() }), CTRL_RTC_ABORT),
+    ];
+    for (ctrl, expected) in cases {
+        let bytes = postcard::to_stdvec(&ctrl).unwrap();
+        assert_eq!(hex(&bytes), expected, "{ctrl:?}");
+        let Ctrl::Rtc(decoded) = postcard::from_bytes::<Ctrl>(&unhex(expected)).unwrap() else { panic!("not Rtc") };
+        let Ctrl::Rtc(original) = ctrl else { unreachable!() };
+        assert_eq!(decoded, original);
+    }
+}
+
 /// A build only knows the variants it was compiled with: a later variant (index
-/// 12 here) fails to decode, which is why the control reader skips such frames
+/// 13 here) fails to decode, which is why the control reader skips such frames
 /// instead of ending the connection (spec 5.3).
 #[test]
 fn an_unknown_variant_is_not_decodable_but_the_next_frame_is() {
-    assert!(postcard::from_bytes::<Ctrl>(&unhex("0c07626f6172642d3100")).is_err());
+    assert!(postcard::from_bytes::<Ctrl>(&unhex("0d07626f6172642d3100")).is_err());
     assert!(matches!(postcard::from_bytes::<Ctrl>(&unhex(CTRL_LEAVE)).unwrap(), Ctrl::Leave { .. }));
 }
 

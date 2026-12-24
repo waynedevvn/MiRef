@@ -1,11 +1,11 @@
 //! The headless host: one `Core`, one sync endpoint, commands in, JSON lines out.
-use crate::identity::{CLIENT_ID, KeyDevice, LocalSignIn};
+use crate::identity::{CLIENT_ID, KeyDevice, KeyFile, LocalSignIn, encode_hex};
 use crate::net::{apply_net_out, map_sync_event, to_user_info};
 use crate::store::{FolderStore, HostBlobs};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use ref_core::access::{self, Role, SignedAccess};
 use ref_core::settings::Value as Setting;
-use ref_core::{Core, Effect, Event, auth, fixtures, keep, library, net};
+use ref_core::{Core, Effect, Event, akey, auth, devsync, fixtures, keep, library, net};
 use ref_sync::{SyncConfig, SyncEvent, SyncHandle, UserInfo};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -54,6 +54,16 @@ pub struct Options {
     pub lan_only: bool,
     /// Write the JWKS of the local sign-in here, so a test keeper (`--certs`) accepts this host's tokens.
     pub certs_out: Option<PathBuf>,
+    /// Start on Home: no board is opened or hosted (devsync tests; boards come from the `new-board` family of commands).
+    pub home: bool,
+    /// Several hosts of one account share the Google key in this folder, and this host keeps its account key in
+    /// `<data>/account-key.json` and answers the core's key requests. Without it the host has no account key.
+    pub account_dir: Option<PathBuf>,
+    /// The sign-in has no ID token to give (`TokenQuiet` gets none, `Token` fails), as a desktop after an hour.
+    pub no_token: bool,
+    /// Home start: save "the keeper supports devsync" as an earlier Hello would have (`sync/devsync.json`), unless the
+    /// file exists. A device without any board never gets a Hello on the account connection, so it never learns it.
+    pub assume_supported: bool,
 }
 
 enum Sync {
@@ -69,12 +79,15 @@ pub struct Host {
     node: String,
     seed: u64,
     sign_in: Option<LocalSignIn>,
+    keyfile: Option<KeyFile>,
+    signed_in: bool,
     sync: Sync,
     /// Transport `Started` reached the core; emit `ready` and make the first link after it.
     started: bool,
     ready_sent: bool,
     links: Vec<String>,
     peers: BTreeMap<String, String>,
+    peer_paths: BTreeMap<String, ref_sync::PeerPath>,
     seen: BTreeSet<String>,
     last_tick: Instant,
     tick: Duration,
@@ -113,6 +126,11 @@ impl KeepTrace {
     }
 }
 
+/// Which board a trace line is about.
+fn of(board: &str) -> String {
+    format!(" @{}", board.get(board.len().saturating_sub(4)..).unwrap_or(board))
+}
+
 /// Short name of a frame going to the keeper: `out:Append`, ...
 fn to_keeper_name(bytes: &[u8]) -> String {
     use ref_keep::wire::ToKeeper as T;
@@ -127,6 +145,13 @@ fn to_keeper_name(bytes: &[u8]) -> String {
         Ok(T::Heads { .. }) => "Heads",
         Ok(T::Blobs { .. }) => "Blobs",
         Ok(T::Account { .. }) => "Account",
+        Ok(T::CardPut { .. }) => "CardPut",
+        Ok(T::CardGet { .. }) => "CardGet",
+        Ok(T::Mine) => "Mine",
+        Ok(T::KeyReg { .. }) => "KeyReg",
+        Ok(T::AccountResume { .. }) => "AccountResume",
+        Ok(T::DeviceAsk { .. }) => "DeviceAsk",
+        Ok(T::DeviceAnswer { .. }) => "DeviceAnswer",
         Err(_) => "?",
     };
     format!("out:{name}")
@@ -146,6 +171,14 @@ fn from_keeper_name(bytes: &[u8]) -> String {
         Ok(F::Heads { .. }) => "in:Heads".into(),
         Ok(F::Blobs { ids, .. }) => format!("in:Blobs {}", ids.len()),
         Ok(F::Account { .. }) => "in:Account".into(),
+        Ok(F::Mine { .. }) => "in:Mine".into(),
+        Ok(F::CardAck { why, .. }) => format!("in:CardAck {why}"),
+        Ok(F::Card { .. }) => "in:Card".into(),
+        Ok(F::KeyReg { why, .. }) => format!("in:KeyReg {why}"),
+        Ok(F::DeviceAck { why, .. }) => format!("in:DeviceAck {why}"),
+        Ok(F::DeviceAsk { .. }) => "in:DeviceAsk".into(),
+        Ok(F::DeviceAnswer { .. }) => "in:DeviceAnswer".into(),
+        Ok(F::DeviceGone { .. }) => "in:DeviceGone".into(),
         Err(_) => "in:?".into(),
     }
 }
@@ -188,7 +221,12 @@ impl Host {
         let mut core = Core::new(Box::new(FolderStore::with_lock_dir(library_root.clone(), opts.data.join("locks"))), seed);
         core.set_system_locales(vec!["en-US".into()]);
         core.set_device(Box::new(device));
-        let mut sign_in = opts.join.is_none().then(|| LocalSignIn::new(&opts.name, &opts.email));
+        let mut sign_in = match (&opts.join, &opts.account_dir) {
+            (Some(_), _) => None,
+            (None, Some(dir)) => Some(LocalSignIn::shared(dir, &opts.name, &opts.email)?),
+            (None, None) => Some(LocalSignIn::new(&opts.name, &opts.email)),
+        };
+        let keyfile = opts.account_dir.is_some().then(|| KeyFile(opts.data.join("account-key.json")));
         if let (Some(path), Some(sign_in)) = (&opts.certs_out, sign_in.as_mut()) {
             std::fs::write(path, sign_in.certs()?).with_context(|| format!("write {}", path.display()))?;
         }
@@ -200,11 +238,14 @@ impl Host {
             node,
             seed,
             sign_in,
+            keyfile,
+            signed_in: true,
             sync: Sync::Idle,
             started: false,
             ready_sent: false,
             links: Vec::new(),
             peers: BTreeMap::new(),
+            peer_paths: BTreeMap::new(),
             seen: BTreeSet::new(),
             last_tick: Instant::now(),
             tick: tick_every(),
@@ -212,9 +253,25 @@ impl Host {
             trace: KeepTrace { t0: Instant::now(), lines: Vec::new() },
         };
         host.dispatch(Event::Viewport([0., 0., 1440., 900.]));
-        if !host.opts.lan_only {
+        if host.opts.lan_only {
+            // Internet is the default Connection, so LAN only has to be set explicitly.
+            host.dispatch(Event::Set("syncConnection".into(), Setting::Text("lan".into())));
+        } else {
             host.dispatch(Event::Set("syncConnection".into(), Setting::Text("internet".into())));
             host.dispatch(Event::Set("syncRelayUrl".into(), Setting::Text(host.opts.relay.clone())));
+        }
+        if host.opts.assume_supported {
+            let file = host.library_root.join("sync/devsync.json");
+            if !file.exists() {
+                std::fs::create_dir_all(file.parent().expect("has a parent"))?;
+                std::fs::write(&file, br#"{"supported":true}"#)?;
+            }
+        }
+        if let (Some(addr), true) = (host.opts.keeper.clone(), host.opts.home) {
+            // The account work picks its keeper like a desktop start without a board: from the saved link keeper.
+            let file = host.library_root.join("sync/keeper.txt");
+            std::fs::create_dir_all(file.parent().expect("has a parent"))?;
+            std::fs::write(&file, addr.as_bytes())?;
         }
         if let Some(addr) = host.opts.keeper.clone() {
             let effects = keep::set_keeper(&mut host.core, Some(addr));
@@ -226,6 +283,9 @@ impl Host {
         } else {
             let user = host.sign_in.as_ref().map(|s| s.user.clone());
             host.dispatch(Event::Auth(auth::In::Status { user, client_id: CLIENT_ID.into() }));
+            if host.opts.home {
+                return Ok(host);
+            }
             let board = host.open_or_create_board()?;
             let effects = ref_core::sync::host(&mut host.core, &board);
             host.run(effects);
@@ -244,7 +304,13 @@ impl Host {
             ensure!(self.core.board_id() == Some(summary.id.as_str()), "could not open board {}", summary.id);
             return Ok(summary.id);
         }
-        let effects = library::create_fixture(&mut self.core, &self.opts.title, fixtures::board_items());
+        let title = self.opts.title.clone();
+        self.create_fixture_board(&title)
+    }
+
+    /// A new open board from the core fixtures, with the given images or a solid PNG for each plate.
+    fn create_fixture_board(&mut self, title: &str) -> Result<String> {
+        let effects = library::create_fixture(&mut self.core, title, fixtures::board_items());
         self.run(effects);
         let board = self.core.board_id().map(str::to_owned).context("could not create the fixture board")?;
         let mut given = Vec::new();
@@ -292,6 +358,12 @@ impl Host {
             let replies = match effect {
                 Effect::Net(out) => self.run_net(out),
                 Effect::Auth(out) => self.run_auth(out),
+                // A tab-capable core asks its shell to open a board (a remote board that arrived, say).
+                Effect::OpenIntent(intent) => {
+                    let effects = self.core.execute_open(intent.source);
+                    queue.extend(effects);
+                    Vec::new()
+                }
                 Effect::Copy(text) => {
                     if ref_core::sync::parse_board_link(&text).is_ok_and(|l| l.grant.is_some()) {
                         self.links.push(text.clone());
@@ -330,7 +402,7 @@ impl Host {
             "type": "ready", "node": self.node, "board": board, "ticket": ticket,
             "mode": if self.opts.join.is_none() && is_manager { "owner" } else { "guest" },
         }));
-        if self.opts.join.is_none() && is_manager {
+        if self.opts.join.is_none() && is_manager && !self.opts.home {
             let (role, approval) = (self.opts.role, self.opts.approval);
             if let Err(error) = self.make_link(role, approval) {
                 emit(json!({ "type": "coreError", "message": error.to_string() }));
@@ -386,13 +458,33 @@ impl Host {
                 }
                 Vec::new()
             }
+            // No board started the transport: the signed-in account does (as the desktop broker does).
+            net::Out::KeepAccount { addr: Some(addr) } if matches!(self.sync, Sync::Idle) && self.signed_in && self.sign_in.is_some() => {
+                let email = self.sign_in.as_ref().map(|s| s.user.email.clone()).unwrap_or_default();
+                let user = net::PeerUser { name: self.opts.name.clone(), email, color: "#4a90d9".into(), picture: String::new() };
+                let relay_url = (!self.opts.lan_only).then(|| self.opts.relay.clone());
+                let events = self.run_net(net::Out::Start { board: String::new(), user, relay_url });
+                if let Sync::Running { handle, .. } = &self.sync {
+                    if let Some(keeper) = self.opts.keeper.clone() {
+                        handle.keeper_set(Some(keeper));
+                    }
+                    handle.keeper_account(Some(addr));
+                }
+                self.trace.note("out:account on (started the transport)".into(), 0);
+                events
+            }
             other => {
                 match &other {
-                    net::Out::KeepOpen { after, .. } => self.trace.note(format!("out:Open after {after}"), 0),
-                    net::Out::KeepSend { frame, .. } => {
-                        self.trace.note(to_keeper_name(frame), 0);
+                    net::Out::KeepOpen { board, after, .. } => self.trace.note(format!("out:Open after {after}{}", of(board)), 0),
+                    net::Out::KeepClose { board } => self.trace.note(format!("out:Close{}", of(board)), 0),
+                    net::Out::KeepSend { board, frame } => {
+                        self.trace.note(format!("{}{}", to_keeper_name(frame), of(board)), 0);
                     }
-                    net::Out::KeepBlobs { blobs, .. } => self.trace.note(format!("out:blobs {}", blobs.len()), 0),
+                    net::Out::KeepBlobs { board, blobs } => self.trace.note(format!("out:blobs {}{}", blobs.len(), of(board)), 0),
+                    net::Out::KeepAccount { addr } => {
+                        self.trace.note(format!("out:account {}", if addr.is_some() { "on" } else { "off" }), 0);
+                    }
+                    net::Out::KeepAccountSend { frame } => self.trace.note(to_keeper_name(frame), 0),
                     _ => {}
                 }
                 if let Sync::Running { handle, user, .. } = &self.sync {
@@ -413,13 +505,40 @@ impl Host {
                 _ => Vec::new(),
             };
         };
+        let status = |signed_in: bool, user: &auth::User| auth::In::Status { user: signed_in.then(|| user.clone()), client_id: CLIENT_ID.into() };
         let reply = match out {
-            auth::Out::Status | auth::Out::SignIn => {
-                Ok(auth::In::Status { user: Some(sign_in.user.clone()), client_id: CLIENT_ID.into() })
+            auth::Out::Status => Ok(status(self.signed_in, &sign_in.user)),
+            auth::Out::SignIn => {
+                self.signed_in = true;
+                Ok(status(true, &sign_in.user))
             }
-            auth::Out::Token { nonce } => sign_in.token(&nonce).map(|token| auth::In::Token { nonce, token }),
+            auth::Out::SignOut => {
+                self.signed_in = false;
+                Ok(status(false, &sign_in.user))
+            }
+            auth::Out::TokenQuiet { .. } if self.opts.no_token || !self.signed_in => Ok(auth::In::NoToken),
+            auth::Out::Token { .. } if self.opts.no_token || !self.signed_in => Ok(auth::In::Failed("No ID token on this host.".into())),
+            auth::Out::Token { nonce } | auth::Out::TokenQuiet { nonce } => sign_in.token(&nonce).map(|token| auth::In::Token { nonce, token }),
             auth::Out::FetchCerts => sign_in.certs().map(auth::In::Certs),
-            auth::Out::SignOut | auth::Out::CancelSignIn => return Vec::new(),
+            auth::Out::CancelSignIn => return Vec::new(),
+            auth::Out::AccountKey { op } => {
+                let Some(file) = self.keyfile.as_ref().filter(|_| self.signed_in) else { return Vec::new() };
+                let sub = sign_in.user.sub.clone();
+                let answer = match op {
+                    auth::KeyOp::Load => Ok(file.load(&sub)),
+                    auth::KeyOp::Create => file.create(&sub).map(Some),
+                    auth::KeyOp::Store { key, key_gen } => file.store(&sub, key, key_gen).map(|()| Some((key, key_gen))),
+                };
+                Ok(match answer {
+                    Ok(found) => auth::In::AccountKey {
+                        sub,
+                        key: found.map(|f| f.0),
+                        key_gen: found.map_or(0, |f| f.1),
+                        problem: None,
+                    },
+                    Err(_) => auth::In::AccountKey { sub, key: None, key_gen: 0, problem: Some(auth::StoreProblem::Other("key file".into())) },
+                })
+            }
         };
         vec![Event::Auth(reply.unwrap_or_else(|e| auth::In::Failed(e.to_string())))]
     }
@@ -446,9 +565,11 @@ impl Host {
         for event in events {
             self.observe(&event);
             let what = match &event {
-                SyncEvent::KeeperUp { .. } => Some("in:up".to_owned()),
-                SyncEvent::KeeperDown { .. } => Some("in:down".to_owned()),
-                SyncEvent::KeeperFrame { bytes, .. } => Some(from_keeper_name(bytes)),
+                SyncEvent::KeeperUp { board } => Some(format!("in:up{}", of(board))),
+                SyncEvent::KeeperDown { board } => Some(format!("in:down{}", of(board))),
+                SyncEvent::KeeperFrame { board, bytes } => Some(format!("{}{}", from_keeper_name(bytes), of(board))),
+                SyncEvent::KeeperAccountUp => Some("in:accountUp".to_owned()),
+                SyncEvent::KeeperAccountFrame { bytes } => Some(from_keeper_name(bytes)),
                 SyncEvent::KeptBlob { .. } => Some("in:keptBlob".to_owned()),
                 SyncEvent::BlobReady { .. } => Some("in:blobReady".to_owned()),
                 _ => None,
@@ -491,7 +612,11 @@ impl Host {
             }
             SyncEvent::PeerDown { node, .. } => {
                 self.peers.remove(node);
+                self.peer_paths.remove(node);
                 emit(json!({ "type": "peerDown", "node": node }));
+            }
+            SyncEvent::PeerPath { node, path, .. } => {
+                self.peer_paths.insert(node.clone(), *path);
             }
             SyncEvent::PeerSeen { node, .. } => {
                 if self.seen.insert(node.clone()) {
@@ -508,6 +633,7 @@ impl Host {
     }
 
     fn stop_sync(&mut self) {
+        self.peer_paths.clear();
         if let Sync::Running { handle, .. } = std::mem::replace(&mut self.sync, Sync::Idle) {
             handle.shutdown();
         }
@@ -557,11 +683,34 @@ impl Host {
             "keep" => self.cmd_keep(rest),
             "keep-state" => self.cmd_keep_state(),
             "retry" => self.cmd_retry(),
+            "new-board" => self.cmd_new_board(rest),
+            "close-board" => self.act(library::close_board),
+            "open-board" => self.cmd_open_board(rest),
+            "boards" => self.cmd_boards(),
+            "remote" => self.cmd_remote(),
+            "refresh" => self.act(devsync::refresh),
+            "open-remote" => self.cmd_open_remote(rest),
+            "akey" => self.cmd_akey(),
+            "approve-device" => self.cmd_device(rest, true),
+            "refuse-device" => self.cmd_device(rest, false),
+            "ask-again" => self.act(akey::request_key),
+            "enter-code" => self.cmd_enter_code(rest),
+            "recovery-code" => Ok(json!({ "code": akey::recovery_code(&self.core) })),
+            "mark-code-saved" => self.act(akey::mark_code_saved),
+            "delete-board" => self.cmd_delete_board(rest),
+            "stop-sharing" => self.cmd_stop_sharing(rest),
+            "sign-out" => self.act(auth::sign_out),
+            "sign-in" => self.act(|core| auth::sign_in(core, None)),
+            "claim" => self.cmd_claim(rest),
             "help" => Ok(json!({ "commands": [
                 "move <name> <dx> <dy>", "note <text>", "approve <node> [view|edit]", "deny <node>",
                 "revoke <link id or url>", "remove-guest <node>", "link [view|edit] [approval]", "state",
                 "forge-move <name> <dx> <dy>", "add-image <path>", "delete <name>", "text <name> <text>",
-                "set-guest-role <node> view|edit", "blob <hash>", "doc-hash", "keep on|off", "keep-state", "retry", "quit"] })),
+                "set-guest-role <node> view|edit", "blob <hash>", "doc-hash", "keep on|off", "keep-state", "retry", "quit",
+                "new-board <title> [plain]", "close-board", "open-board <id|title>", "boards", "remote", "refresh",
+                "open-remote <title|keep>", "akey", "approve-device [id]", "refuse-device [id]", "ask-again",
+                "enter-code <code>", "recovery-code", "mark-code-saved", "delete-board <id|title> device|online",
+                "stop-sharing <id|title>", "sign-out", "sign-in", "claim yes|no"] })),
             other => Err(anyhow!("unknown command {other:?} (try help)")),
         };
         match result {
@@ -576,6 +725,141 @@ impl Host {
             Err(error) => emit(json!({ "type": "reply", "cmd": cmd, "ok": false, "message": error.to_string() })),
         }
         true
+    }
+
+    // ------------------------------------------------------------ account and Home commands (devsync tests)
+
+    fn act(&mut self, f: impl FnOnce(&mut Core) -> Vec<Effect>) -> Result<Value> {
+        let effects = f(&mut self.core);
+        self.run(effects);
+        Ok(json!({}))
+    }
+
+    /// A board of the library by id or by title.
+    fn find_board(&self, key: &str) -> Result<String> {
+        let boards = library::list(&self.core);
+        boards.iter().find(|b| b.id == key).or_else(|| boards.iter().find(|b| b.title == key))
+            .map(|b| b.id.clone()).with_context(|| format!("no board {key:?}"))
+    }
+
+    /// `new-board <title> [plain]`: a fixture board with images, or a plain one with one note. It opens.
+    fn cmd_new_board(&mut self, rest: &str) -> Result<Value> {
+        let (title, plain) = rest.strip_suffix(" plain").map_or((rest, false), |t| (t, true));
+        ensure!(!title.is_empty(), "new-board <title> [plain]");
+        let id = if plain {
+            let effects = library::create(&mut self.core, title, "");
+            self.run(effects);
+            let id = self.core.board_id().map(str::to_owned).context("could not create the board")?;
+            self.dispatch(Event::Paste(format!("note of {title}")));
+            let effects = library::save(&mut self.core);
+            self.run(effects);
+            id
+        } else {
+            self.create_fixture_board(title)?
+        };
+        Ok(json!({ "id": id }))
+    }
+
+    fn cmd_open_board(&mut self, rest: &str) -> Result<Value> {
+        let id = self.find_board(rest)?;
+        self.dispatch(Event::OpenBoard(id.clone()));
+        ensure!(self.core.board_id() == Some(id.as_str()), "could not open board {id}");
+        Ok(json!({ "id": id }))
+    }
+
+    fn cmd_boards(&self) -> Result<Value> {
+        let boards: Vec<Value> = library::list(&self.core).into_iter().map(|b| json!({
+            "id": b.id, "title": b.title,
+            "state": format!("{:?}", devsync::local_state(&self.core, &b.id)),
+            "onlineCopy": devsync::online_copy(&self.core, &b.id),
+        })).collect();
+        Ok(json!({ "boards": boards, "open": self.core.board_id() }))
+    }
+
+    fn cmd_remote(&self) -> Result<Value> {
+        let remote: Vec<Value> = devsync::remote_boards(&self.core).into_iter().map(|r| json!({
+            "keep": encode_hex(&r.keep), "board": r.board, "title": r.title,
+        })).collect();
+        let counts = devsync::counts(&self.core).map(|c| json!({ "active": c.active, "off": c.off, "limit": c.limit }));
+        Ok(json!({
+            "enabled": devsync::enabled(&self.core), "remote": remote, "unreadable": devsync::unreadable(&self.core),
+            "hidden": devsync::hidden(&self.core), "counts": counts,
+            "opening": devsync::opening(&self.core).map(|k| encode_hex(&k)),
+            "claim": devsync::claim_question(&self.core).map(|c| c.first_email),
+            "trace": self.trace.lines,
+        }))
+    }
+
+    /// `open-remote <title|keep id>`
+    fn cmd_open_remote(&mut self, rest: &str) -> Result<Value> {
+        let found = devsync::remote_boards(&self.core).into_iter()
+            .find(|r| encode_hex(&r.keep) == rest || r.title == rest).with_context(|| format!("no remote board {rest:?}"))?;
+        let effects = devsync::open_remote(&mut self.core, found.keep);
+        self.run(effects);
+        Ok(json!({ "board": found.board }))
+    }
+
+    fn cmd_akey(&self) -> Result<Value> {
+        let (kind, code, left, problem) = match akey::state(&self.core) {
+            akey::KeyState::Off => ("off", None, 0, None),
+            akey::KeyState::Checking => ("checking", None, 0, None),
+            akey::KeyState::Ready => ("ready", None, 0, None),
+            akey::KeyState::Asking { code, left_ms } => ("asking", Some(code), left_ms, None),
+            akey::KeyState::Problem(p) => ("problem", None, 0, Some(format!("{p:?}"))),
+        };
+        let requests: Vec<Value> = akey::requests(&self.core).into_iter().map(|r| json!({
+            "id": encode_hex(&r.id), "name": r.name, "code": r.code, "leftMs": r.left_ms, "clash": r.clash,
+        })).collect();
+        Ok(json!({
+            "state": kind, "code": code, "leftMs": left, "problem": problem, "requests": requests,
+            "hasRecoveryCode": akey::recovery_code(&self.core).is_some(), "codeSaved": akey::code_saved(&self.core),
+            "trace": self.trace.lines,
+        }))
+    }
+
+    /// `approve-device [id]` / `refuse-device [id]`: the first open request when no id is given.
+    fn cmd_device(&mut self, rest: &str, approve: bool) -> Result<Value> {
+        let requests = akey::requests(&self.core);
+        let found = requests.iter().find(|r| rest.is_empty() || encode_hex(&r.id) == rest).context("no such request")?;
+        let id = found.id;
+        let effects = if approve { akey::approve(&mut self.core, id) } else { akey::refuse(&mut self.core, id) };
+        self.run(effects);
+        Ok(json!({ "id": encode_hex(&id) }))
+    }
+
+    fn cmd_enter_code(&mut self, rest: &str) -> Result<Value> {
+        match akey::enter_code(&mut self.core, rest) {
+            Ok(effects) => {
+                self.run(effects);
+                Ok(json!({}))
+            }
+            Err(error) => bail!("{error:?}"),
+        }
+    }
+
+    fn cmd_delete_board(&mut self, rest: &str) -> Result<Value> {
+        let (key, mode) = rest.rsplit_once(' ').context("delete-board <id|title> device|online")?;
+        let mode = match mode {
+            "device" => devsync::DeleteMode::DeviceOnly,
+            "online" => devsync::DeleteMode::OnlineToo,
+            other => bail!("unknown mode {other:?}"),
+        };
+        let id = self.find_board(key.trim())?;
+        let effects = devsync::delete(&mut self.core, &id, mode);
+        self.run(effects);
+        Ok(json!({ "id": id }))
+    }
+
+    fn cmd_stop_sharing(&mut self, rest: &str) -> Result<Value> {
+        let id = self.find_board(rest)?;
+        let effects = ref_core::sync::stop_sharing(&mut self.core, &id);
+        self.run(effects);
+        Ok(json!({ "id": id }))
+    }
+
+    fn cmd_claim(&mut self, rest: &str) -> Result<Value> {
+        let yes = rest == "yes";
+        self.act(|core| devsync::answer_claim(core, yes))
     }
 
     /// `retry`: the LAN panel's Retry after a sync error (restarts the transport).
@@ -838,6 +1122,8 @@ impl Host {
         let effects = match rest {
             "on" => keep::turn_on(&mut self.core, &board)?,
             "off" => keep::turn_off(&mut self.core, &board)?,
+            // As a deleted board takes its online copy down.
+            "deleted" => keep::turn_off_deleted(&mut self.core, &board)?,
             _ => bail!("keep on|off"),
         };
         self.run(effects);
@@ -895,7 +1181,7 @@ impl Host {
             for n in board.items() {
                 items.push(json!({
                     "id": n.id, "name": n.name, "kind": n.kind, "x": n.x, "y": n.y, "width": n.width, "height": n.height,
-                    "box": [n.x, n.y, n.width, n.height], "rotation": n.rotation, "text": n.text, "asset": n.asset,
+                    "box": [n.x, n.y, n.width, n.height], "rotation": n.rotation, "text": n.text, "asset": n.asset, "fill": n.fill, "fontSize": n.font_size,
                 }));
                 if let Some(hash) = &n.asset {
                     assets.insert(hash.clone());
@@ -903,7 +1189,16 @@ impl Host {
             }
             have = assets.iter().filter(|h| ref_sync::BlobStore::has(&blobs, &board_id, h)).count();
         }
-        let peers: Vec<Value> = self.peers.iter().map(|(node, name)| json!({ "node": node, "name": name })).collect();
+        let peers: Vec<Value> = self.peers.iter().map(|(node, name)| json!({
+            "node": node, "name": name, "path": self.peer_paths.get(node).map(|path| path.as_str()),
+        })).collect();
+        #[cfg(debug_assertions)]
+        let rtc = match &self.sync {
+            Sync::Running { handle, .. } => handle.webrtc_bytes().map(|(sent, recv)| json!({ "sentBytes": sent, "recvBytes": recv })),
+            _ => None,
+        };
+        #[cfg(not(debug_assertions))]
+        let rtc: Option<Value> = None;
         json!({
             "type": "state",
             "node": self.node,
@@ -917,6 +1212,7 @@ impl Host {
             "guests": guests,
             "links": links,
             "peers": peers,
+            "webrtc": rtc,
             "seen": self.seen,
             "items": items,
             "docHash": self.doc_hash().ok(),

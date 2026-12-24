@@ -130,7 +130,7 @@ fn build_compact(core: &Core, state: &crate::action::State, pct: String) -> Node
             item("camera:fit", "fit-all.svg", &tr("Fit board"), !state.has_items),
         ],
     );
-    controls.push(Node::with(ZOOM_MENU, Widget::Popover { trigger: Box::new(trigger), open }, vec![menu]));
+    controls.push(Node::with(ZOOM_MENU, Widget::Popover { trigger: Box::new(trigger), open, width: None }, vec![menu]));
     Node::with("camera", Widget::Row { gap: theme::SPACE_6 }, controls)
 }
 

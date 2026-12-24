@@ -1,7 +1,8 @@
 // Shell effects from the core: open a URL, copy, full screen, screen wake lock, title, downloads.
 import type { App, PngRender, ShellEffect } from '../api';
 import {
-  copyOutput, downloadBlob, downloadFile, downloadFiles, downloadOutputs, type OutputSources, writeRichClipboard,
+  copyOutput, downloadBlob, downloadFile, downloadFiles, downloadOutputs, type OutputSources, parseSaveAsName,
+  writeRichClipboard,
 } from './clipboard';
 import { extractMediaFrame } from '../canvas/media';
 import { setMediaCpuPct } from '../media/workerPool';
@@ -20,10 +21,12 @@ export interface EffectRunner {
  */
 export function createEffects(
   root: HTMLElement,
-  app: Pick<App, 'key'> & Partial<Pick<App, 'framePng' | 'authCallback' | 'authCancelled' | 'file' | 'fileFailed'>>,
+  app: Pick<App, 'key'> & Partial<Pick<App, 'framePng' | 'authCallback' | 'authCancelled' | 'file' | 'fileFailed' | 'ui' | 'screenColor'>>,
   onChange: () => void,
   renderPng?: (req: PngRender) => Promise<Blob | null>,
   outputs?: OutputSources,
+  askName: (prompt: string, value: string) => string | null = (prompt, value) =>
+    typeof window.prompt === 'function' ? window.prompt(prompt, value) : null,
 ): EffectRunner {
   const doc = document as FsDoc;
   let wantFullscreen = false;
@@ -137,6 +140,24 @@ export function createEffects(
     run(effects) {
       for (const e of effects) {
         switch (e.kind) {
+          case 'pickScreenColor': {
+            const Picker = (window as Window & { EyeDropper?: new () => { open(): Promise<{ sRGBHex: string }> } }).EyeDropper;
+            if (!Picker) {
+              app.screenColor?.(e.request, null, false);
+              onChange();
+              break;
+            }
+            try {
+              void new Picker().open().then(
+                result => { app.screenColor?.(e.request, result.sRGBHex, true); onChange(); },
+                error => { app.screenColor?.(e.request, null, error?.name === 'AbortError'); onChange(); },
+              );
+            } catch {
+              app.screenColor?.(e.request, null, false);
+              onChange();
+            }
+            break;
+          }
           case 'authSignIn':
             signIn(e.url);
             break;
@@ -177,6 +198,16 @@ export function createEffects(
           case 'download':
             downloadFile(e.name, e.bytes);
             break;
+          case 'downloadAs': {
+            const chosen = askName(e.prompt, e.name);
+            if (chosen === null) break;
+            const parsed = parseSaveAsName(chosen, e.name);
+            if (!parsed) break;
+            downloadFile(parsed.fileName, e.bytes);
+            app.ui?.('topBar', 'topbar:title', parsed.stem);
+            onChange();
+            break;
+          }
           case 'downloadFiles':
             downloadFiles(e.files);
             break;

@@ -10,12 +10,16 @@ use crate::{Core, Effect};
 pub const NOTICE_TTL_MS: u64 = 4_000;
 /// Default auto-dismiss timeout for warning toasts (milliseconds).
 pub const WARN_TTL_MS: u64 = 6_000;
+/// A notice that can take something back stays longer.
+pub const UNDO_TTL_MS: u64 = 10_000;
 /// Maximum number of stacked toasts kept simultaneously.
 const MAX_TOASTS: usize = 5;
 
 /// Optional inline action button rendered inside a [`ToastItem`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToastAction {
+    /// Open the settings used to control online saving.
+    OpenSettings { label: String },
     /// Select and zoom to an existing board item (e.g. duplicate-image warning).
     ShowItem {
         /// Translated button label rendered in the toast.
@@ -23,6 +27,10 @@ pub enum ToastAction {
         /// Board item ID to select and fit in the viewport.
         item_id: String,
     },
+    /// Take a deleted board out of the trash.
+    RestoreBoard { label: String, board: String },
+    /// Withdraw the offer to give a board to someone.
+    CancelTransfer { label: String, board: String },
     /// Import the same `.pur` again as a new board (shown after reopening an earlier import).
     ImportCopy {
         /// Translated button label rendered in the toast.
@@ -76,6 +84,17 @@ pub struct State {
 /// Push a notice toast that auto-dismisses after [`NOTICE_TTL_MS`].
 pub fn push_notice(core: &mut Core, title: impl Into<String>, body: impl Into<String>) -> u64 {
     push_with_ttl(core, title, body, ToastTone::Notice, Some(NOTICE_TTL_MS))
+}
+
+pub(crate) fn online_saving_migrated(core: &mut Core) {
+    push_with_action(
+        core,
+        tr("Your boards now save online. You can change this in Settings."),
+        "",
+        ToastTone::Notice,
+        None,
+        Some(ToastAction::OpenSettings { label: tr("Open Settings").into_owned() }),
+    );
 }
 
 /// Push a warning toast that auto-dismisses after [`WARN_TTL_MS`].
@@ -169,6 +188,24 @@ fn run_toast_action(core: &mut Core, id: u64) -> Vec<Effect> {
     };
     let item = core.sync.toasts.items.remove(pos);
     let mut effects = vec![Effect::View];
+    if matches!(item.action, Some(ToastAction::OpenSettings { .. })) {
+        core.settings.ui_section = Some("system".into());
+        effects.extend(core.run_action(crate::action::Action::OpenSettings));
+        return effects;
+    }
+    if let Some(ToastAction::RestoreBoard { board, .. }) = &item.action {
+        return match crate::trash::undo(core, board) {
+            Ok(_) => effects,
+            Err(error) => {
+                push_error(core, tr("Couldn't restore the board"), error.to_string());
+                effects
+            }
+        };
+    }
+    if let Some(ToastAction::CancelTransfer { board, .. }) = &item.action {
+        effects.extend(access::cancel_transfer(core, board).unwrap_or_default());
+        return effects;
+    }
     if let Some(ToastAction::ImportCopy { name, bytes, .. }) = item.action {
         effects.extend(crate::library::import_new_copy(core, &name, bytes));
         return effects;
@@ -216,16 +253,71 @@ pub fn tick(core: &mut Core) -> Vec<Effect> {
     }
 }
 
+/// Whether the signed-in person may answer `board`'s requests from this device. The record names the account: the next
+/// one signed in here sees nothing of them.
+fn may_approve(core: &Core, board: &str) -> bool {
+    access::record(core, board).is_some_and(|r| {
+        matches!(access::my_role(core, &r, core.device.now_ms()), Some(access::Role::Owner | access::Role::Manager))
+    })
+}
+
+/// Open requests of one board that this device may answer (the Share and tab badges).
+pub fn request_count(core: &Core, board: &str) -> usize {
+    cut!();
+    let count = core.access.requests.get(board).map_or(0, |r| r.len());
+    if count > 0 && may_approve(core, board) { count } else { 0 }
+}
+
+/// One open request, as a system notification shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenRequest {
+    pub board: String,
+    /// Who asks: the verified email, otherwise the device. Stable across reconnects and restarts.
+    pub person: String,
+    pub title: String,
+    pub body: String,
+}
+
+/// Every open request this device may answer, over all boards this core knows.
+pub fn open_requests(core: &Core) -> Vec<OpenRequest> {
+    cut!();
+    let mut out = Vec::new();
+    for (board, requests) in &core.access.requests {
+        if requests.is_empty() || !may_approve(core, board) {
+            continue;
+        }
+        let body = access::board_title(core, board);
+        for (node, request) in requests {
+            let name = access::request_name(&request.user, request.verified);
+            let title = if access::is_upgrade_request(core, board, node) {
+                trf("{name} wants to edit", &[("name", &name)])
+            } else {
+                trf("{name} wants to join", &[("name", &name)])
+            };
+            let person = if request.verified && !request.user.email.is_empty() {
+                request.user.email.clone()
+            } else {
+                node.clone()
+            };
+            out.push(OpenRequest { board: board.clone(), person, title, body: body.clone() });
+        }
+    }
+    out
+}
+
+/// Boards whose request queue this device holds and may answer, answered ones included.
+pub fn request_boards(core: &Core) -> Vec<String> {
+    cut!();
+    core.access.requests.keys().filter(|board| may_approve(core, board)).cloned().collect()
+}
+
 fn active_request_board(core: &Core) -> Option<String> {
     if core.dialog == Some(Panel::Share) {
         return None;
     }
-    let me = core.device.node_id();
     let is_active = |board: &str| {
-        let count = core.access.requests.get(board).map_or(0, |r| r.len());
-        count > 0
-            && core.access.dismissed_alert.get(board).copied() != Some(count)
-            && access::record(core, board).is_some_and(|r| r.body.owner_node == me)
+        let count = request_count(core, board);
+        count > 0 && core.access.dismissed_alert.get(board).copied() != Some(count)
     };
     if let Some(id) = core.board_id.as_deref()
         && is_active(id)
@@ -253,29 +345,29 @@ fn active_wait_board(core: &Core) -> Option<String> {
 
 fn build_owner_request_alert(core: &Core, board: &str) -> Option<Node> {
     let requests = core.access.requests.get(board)?;
-    let first = requests.values().next()?;
-    let trimmed = first.user.name.trim();
-    let title = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(&first.user.email) {
-        first.user.email.clone()
+    let (first_node, first) = requests.iter().next()?;
+    let name = access::request_name(&first.user, first.verified);
+    let args = [("name", name.as_str()), ("board", &access::board_title(core, board))];
+    let title = if access::is_upgrade_request(core, board, first_node) {
+        trf("{name} wants to edit {board}", &args)
     } else {
-        format!("{trimmed} ({})", first.user.email)
+        trf("{name} wants to join {board}", &args)
     };
-    let board_title = access::board_title(core, board);
-    let extra = requests.len().saturating_sub(1);
-    let body = if extra == 0 {
-        trf("wants to join {board}", &[("board", &board_title)])
-    } else {
-        let extra_s = extra.to_string();
-        trf("and {count} more want to join {board}", &[("count", &extra_s), ("board", &board_title)])
-    };
+    let mut copy = vec![Node::leaf("toasts:access-request:title", Widget::Text { text: title, tone: Tone::Normal })];
+    // "Let in" acts at once and anyone can pick a name: show the address Google confirmed and the role it gives.
+    let mut about = Vec::new();
+    if !first.user.email.is_empty() && first.user.email != name {
+        about.push(first.user.email.clone());
+    }
+    about.push(crate::panels::share::role_label(crate::panels::share::request_role(core, board, first_node)).into_owned());
+    if requests.len() > 1 {
+        about.push(trf("{count} more waiting", &[("count", &(requests.len() - 1).to_string())]));
+    }
+    copy.push(Node::leaf("toasts:access-request:body", Widget::Text { text: about.join(", "), tone: Tone::Muted }));
     Some(Node::with(
         "toasts:access-request",
         Widget::Island { solid: true, gap: theme::SPACE_12 },
         vec![
-            Node::leaf(
-                "toasts:access-request:label",
-                Widget::Text { text: tr("Owner alert — join request").into_owned(), tone: Tone::Muted },
-            ),
             Node::leaf(
                 "toasts:access-request:icon",
                 Widget::Badge {
@@ -288,10 +380,7 @@ fn build_owner_request_alert(core: &Core, board: &str) -> Option<Node> {
             Node::with(
                 "toasts:access-request:copy",
                 Widget::Stack { gap: theme::SPACE_1 },
-                vec![
-                    Node::leaf("toasts:access-request:title", Widget::Text { text: title, tone: Tone::Normal }),
-                    Node::leaf("toasts:access-request:body", Widget::Text { text: body, tone: Tone::Muted }),
-                ],
+                copy,
             ),
             Node::with(
                 "toasts:access-request:actions",
@@ -301,6 +390,17 @@ fn build_owner_request_alert(core: &Core, board: &str) -> Option<Node> {
                         "toasts:access-request:review",
                         Widget::ActionButton {
                             label: tr("Review").into_owned(),
+                            icon: None,
+                            shortcut: None,
+                            kind: ButtonKind::Ghost,
+                            disabled: false,
+                        },
+                    ),
+                    Node::leaf(
+                        // The person shown is in the id: a stale or second click never admits someone else.
+                        format!("toasts:access-request:approve:{first_node}"),
+                        Widget::ActionButton {
+                            label: tr("Let in").into_owned(),
                             icon: None,
                             shortcut: None,
                             kind: ButtonKind::Gold,
@@ -322,36 +422,94 @@ fn build_owner_request_alert(core: &Core, board: &str) -> Option<Node> {
     ))
 }
 
-fn build_guest_wait_alert(core: &Core, pending: &access::Pending) -> Node {
-    let awaiting_approval = pending.waiting_for_approval(core.device.now_ms());
-    let title = if access::is_unreachable(core, pending) {
-        tr("The board owner is unreachable. Ask them to open MiRef, then reopen the invite link.")
-    } else if awaiting_approval {
-        tr("Waiting for the board owner")
-    } else {
-        tr("Connecting")
+/// A line over the open board: what happened, a short note, and what to do.
+fn board_alert(key: &str, icon: &str, title: String, note: std::borrow::Cow<'static, str>, actions: Vec<Node>) -> Node {
+    let mut children = vec![
+        Node::leaf(format!("toasts:{key}:icon"), Widget::Badge {
+            label: String::new(), tone: BadgeTone::Neutral, icon: Some(icon.into()), dot: false,
+        }),
+        Node::with(format!("toasts:{key}:copy"), Widget::Stack { gap: theme::SPACE_1 }, vec![
+            Node::leaf(format!("toasts:{key}:title"), Widget::Text { text: title, tone: Tone::Normal }),
+            Node::leaf(format!("toasts:{key}:body"), Widget::Text { text: note.into_owned(), tone: Tone::Muted }),
+        ]),
+    ];
+    if !actions.is_empty() {
+        children.push(Node::with(format!("toasts:{key}:actions"), Widget::Row { gap: theme::SPACE_6 }, actions));
+    }
+    Node::with(format!("toasts:{key}"), Widget::Island { solid: true, gap: theme::SPACE_12 }, children)
+}
+
+fn alert_button(id: &str, label: std::borrow::Cow<'static, str>, kind: ButtonKind) -> Node {
+    Node::leaf(id, Widget::ActionButton { label: label.into_owned(), icon: None, shortcut: None, kind, disabled: false })
+}
+
+/// The owner deleted the open board: this copy is all that is left of it here.
+fn build_gone_alert(core: &Core, board: &str) -> Node {
+    let title = match access::owner_info(core, board) {
+        Some((name, email)) if !access::display_name(&name, &email).is_empty() =>
+            trf("{name} deleted this board", &[("name", &access::display_name(&name, &email))]),
+        _ => tr("The owner deleted this board").into_owned(),
     };
+    if !core.caps.library {
+        return board_alert("board-gone", "trash.svg", title, tr("Ask the owner if you still need it."), Vec::new());
+    }
+    board_alert("board-gone", "trash.svg", title, tr("Keep a copy to go on working."), vec![
+        alert_button("toasts:board-gone:remove", tr("Remove from this device"), ButtonKind::Ghost),
+        alert_button("toasts:board-gone:keep", tr("Keep a copy"), ButtonKind::Gold),
+    ])
+}
+
+/// Someone wants to give the open board to the person here.
+fn offer_open(core: &Core) -> Option<&str> {
+    let board = core.board_id.as_deref()?;
+    (core.dialog != Some(Panel::Share) && !core.setting_drafts.contains_key(&offer_key(board))
+        && access::offered_to_me(core, board)).then_some(board)
+}
+
+fn offer_key(board: &str) -> String { format!(":toasts:offer-later:{board}") }
+
+fn build_offer_alert(core: &Core, board: &str) -> Node {
+    let name = access::owner_info(core, board).map(|(name, email)| access::display_name(&name, &email)).unwrap_or_default();
+    board_alert("board-offer", "user-plus.svg", trf("{name} wants to give you this board", &[("name", &name)]),
+        tr("You decide who gets in."), vec![
+            alert_button("toasts:board-offer:later", tr("Not now"), ButtonKind::Ghost),
+            alert_button("toasts:board-offer:take", tr("Take it"), ButtonKind::Gold),
+        ])
+}
+
+/// A member asked this signer for a link to pass on: one button sends it.
+fn build_invite_ask_alert(core: &Core) -> Option<Node> {
+    let (board, node) = core.access.invite_asks.iter().find_map(|(b, nodes)| nodes.iter().next().map(|n| (b, n)))?;
+    let name = access::person_name(core, board, node).unwrap_or_else(|| tr("Someone").into_owned());
+    let title = trf("{name} wants to invite people to {board}", &[("name", &name), ("board", &access::board_title(core, board))]);
+    let btn = |id: String, label: std::borrow::Cow<'static, str>, kind: ButtonKind| Node::leaf(id, Widget::ActionButton {
+        label: label.into_owned(), icon: None, shortcut: None, kind, disabled: false,
+    });
+    Some(Node::with("toasts:invite-ask", Widget::Island { solid: true, gap: theme::SPACE_12 }, vec![
+        Node::leaf("toasts:invite-ask:icon", Widget::Badge {
+            label: String::new(), tone: BadgeTone::Neutral, icon: Some("user-plus.svg".into()), dot: false,
+        }),
+        Node::with("toasts:invite-ask:copy", Widget::Stack { gap: theme::SPACE_1 }, vec![
+            Node::leaf("toasts:invite-ask:title", Widget::Text { text: title, tone: Tone::Normal }),
+            Node::leaf("toasts:invite-ask:body", Widget::Text {
+                text: tr("Send them a link they can pass on.").into_owned(), tone: Tone::Muted,
+            }),
+        ]),
+        Node::with("toasts:invite-ask:actions", Widget::Row { gap: theme::SPACE_6 }, vec![
+            btn(format!("toasts:invite-ask:dismiss:{board}|{node}"), tr("Not now"), ButtonKind::Ghost),
+            btn(format!("toasts:invite-ask:send:{board}|{node}"), tr("Send link"), ButtonKind::Gold),
+        ]),
+    ]))
+}
+
+fn build_guest_wait_alert(core: &Core, board: &str) -> Node {
+    let state = crate::panels::share::guest_state(core, board);
     let mut copy = vec![Node::leaf(
         "toasts:access-wait:title",
-        Widget::Text { text: title.into_owned(), tone: Tone::Normal },
+        Widget::Text { text: state.heading, tone: Tone::Normal },
     )];
-    if awaiting_approval {
-        copy.push(Node::leaf(
-            "toasts:access-wait:body",
-            Widget::Text {
-                text: tr("The board opens here as soon as they let you in.").into_owned(),
-                tone: Tone::Muted,
-            },
-        ));
-    }
-    let mut children = Vec::new();
-    if awaiting_approval {
-        children.push(Node::leaf(
-            "toasts:access-wait:label",
-            Widget::Text { text: tr("Guest alert — waiting for approval").into_owned(), tone: Tone::Muted },
-        ));
-    }
-    children.extend([
+    copy.extend(state.detail.map(|text| Node::leaf("toasts:access-wait:body", Widget::Text { text, tone: Tone::Muted })));
+    let children = vec![
         Node::leaf(
             "toasts:access-wait:icon",
             Widget::Badge {
@@ -380,7 +538,7 @@ fn build_guest_wait_alert(core: &Core, pending: &access::Pending) -> Node {
                 },
             )],
         ),
-    ]);
+    ];
     Node::with(
         "toasts:access-wait",
         Widget::Island { solid: true, gap: theme::SPACE_12 },
@@ -704,6 +862,16 @@ fn build_notice_banner(core: &Core) -> Option<Node> {
     ))
 }
 
+/// "Loading pictures 14/32 44%". Label, count and percent have places of their own, so running digits move nothing.
+fn build_loading_pill(progress: crate::sync::LoadProgress) -> Node {
+    let number = |id: &str, text: String| Node::leaf(id, Widget::TextStyled { text, tone: Tone::Normal, style: crate::ui::TextStyle::TabularValue });
+    Node::with("toasts:loading", Widget::Island { solid: true, gap: theme::SPACE_8 }, vec![
+        Node::leaf("toasts:loading:label", Widget::Text { text: tr("Loading pictures").into_owned(), tone: Tone::Muted }),
+        number("toasts:loading:count", format!("{}/{}", progress.loaded, progress.total)),
+        number("toasts:loading:percent", format!("{}%", progress.percent)),
+    ])
+}
+
 /// Build the toasts, busy pill, startup error, update banner and top-center alerts tree.
 pub fn build(core: &Core) -> Option<Node> {
     let mut alerts = Vec::new();
@@ -712,6 +880,9 @@ pub fn build(core: &Core) -> Option<Node> {
     }
     if let Some((title, detail)) = &core.media.startup_error {
         alerts.push(build_startup_error(title, detail, !core.library_folder().is_empty()));
+    }
+    if let Some(progress) = crate::sync::load_progress(core) {
+        alerts.push(build_loading_pill(progress));
     }
     if core.board.is_some()
         && let Some(machine) = core.library.locked_by.as_deref()
@@ -723,11 +894,19 @@ pub fn build(core: &Core) -> Option<Node> {
     {
         alerts.push(alert);
     }
-    if let Some(board) = active_wait_board(core)
-        && let Some(pending) = core.access.pending.get(&board)
-    {
-        alerts.push(build_guest_wait_alert(core, pending));
+    // Shown even over Share: the dialog has no other place for it.
+    if let Some(alert) = build_invite_ask_alert(core) {
+        alerts.push(alert);
     }
+    if let Some(board) = active_wait_board(core)
+    {
+        alerts.push(build_guest_wait_alert(core, &board));
+    }
+    if !crate::EMBED && core.board.is_some() && let Some(board) = core.board_id.as_deref() {
+        if crate::keep::deleted_by_owner(core, board) { alerts.push(build_gone_alert(core, board)); }
+        if let Some(board) = offer_open(core) { alerts.push(build_offer_alert(core, board)); }
+    }
+    alerts.extend(crate::panels::devices::request_alerts(core));
     if core.caps.library && let Some(version_alert) = &core.sync.toasts.version_alert {
         alerts.push(build_version_alert(version_alert));
     }
@@ -742,7 +921,9 @@ pub fn build(core: &Core) -> Option<Node> {
         .iter()
         .map(|item| {
             let children = match &item.action {
-                Some(ToastAction::ShowItem { label, .. } | ToastAction::ImportCopy { label, .. }) => vec![Node::leaf(
+                Some(ToastAction::ShowItem { label, .. } | ToastAction::ImportCopy { label, .. }
+                    | ToastAction::OpenSettings { label } | ToastAction::RestoreBoard { label, .. }
+                    | ToastAction::CancelTransfer { label, .. }) => vec![Node::leaf(
                     format!("toasts:item:{}:action", item.id),
                     Widget::ActionButton {
                         label: label.clone(),
@@ -767,6 +948,8 @@ pub fn build(core: &Core) -> Option<Node> {
         })
         .collect();
     if !core.auth.error.is_empty() && !core.auth.error_dismissed {
+        // A join that waited in the background until its sign-in ran out: nothing failed.
+        let again = core.auth.error == tr("Sign in again");
         let actions = if core.auth.configured == Some(false) {
             Vec::new()
         } else {
@@ -784,8 +967,8 @@ pub fn build(core: &Core) -> Option<Node> {
         stack_items.push(Node::with(
             "toasts:auth-error",
             Widget::Toast {
-                title: tr("Google sign-in failed").into_owned(),
-                body: core.auth.error.clone(),
+                title: if again { core.auth.error.clone() } else { tr("Google sign-in failed").into_owned() },
+                body: if again { String::new() } else { core.auth.error.clone() },
                 tone: ToastTone::Error,
                 dismissible: true,
             },
@@ -817,6 +1000,10 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     if value != Value::Click {
         return Vec::new();
     }
+    // The "Add this device?" alert over an open board carries the Devices panel's buttons.
+    if id.starts_with("devices:request:") {
+        return crate::panels::devices::handle(core, id, value).unwrap_or_default();
+    }
     if let Some(raw) = id.strip_prefix("toasts:item:") {
         if let Some(id_str) = raw.strip_suffix(":action")
             && let Ok(toast_id) = id_str.parse::<u64>()
@@ -842,10 +1029,82 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
             effects.push(Effect::View);
             effects
         }
+        "toasts:board-gone:remove" | "toasts:board-gone:keep" if !crate::EMBED && core.caps.library => {
+            let Some(board) = core.board_id.clone().filter(|b| crate::keep::deleted_by_owner(core, b)) else { return Vec::new() };
+            if id.ends_with(":remove") { return crate::devsync::delete_plain(core, &board); }
+            match crate::devsync::keep_own_copy(core, &board) {
+                Ok(effects) => {
+                    push_notice(core, tr("This copy is yours now"), "");
+                    effects
+                }
+                Err(error) => {
+                    push_error(core, tr("Couldn't copy the board"), error.to_string());
+                    vec![Effect::View]
+                }
+            }
+        }
+        "toasts:board-offer:later" | "toasts:board-offer:take" if !crate::EMBED => {
+            let Some(board) = offer_open(core).map(str::to_owned) else { return Vec::new() };
+            if id.ends_with(":later") {
+                core.setting_drafts.insert(offer_key(&board), "1".into());
+                return vec![Effect::View];
+            }
+            match access::accept_transfer(core, &board) {
+                Ok(mut effects) => {
+                    push_notice(core, tr("This board is yours now"), "");
+                    effects.push(Effect::View);
+                    effects
+                }
+                Err(error) => {
+                    push_error(core, tr("Couldn't update sharing"), error.to_string());
+                    vec![Effect::View]
+                }
+            }
+        }
         "toasts:access-request:review" => {
             core.access.share_board = active_request_board(core);
             core.dialog = Some(Panel::Share);
             vec![Effect::View]
+        }
+        // A click on the system notification: Share on that board.
+        _ if !crate::EMBED && id.starts_with("toasts:access-request:open:") => {
+            let board = &id["toasts:access-request:open:".len()..];
+            if request_count(core, board) == 0 { return Vec::new(); }
+            core.access.share_board = Some(board.to_owned());
+            core.popover = None;
+            core.dialog = Some(Panel::Share);
+            vec![Effect::View]
+        }
+        _ if !crate::EMBED && id.starts_with("toasts:invite-ask:") => {
+            let Some((action, target)) = id["toasts:invite-ask:".len()..].split_once(':') else { return Vec::new() };
+            let Some((board, node)) = target.split_once('|') else { return Vec::new() };
+            if !core.access.invite_asks.get(board).is_some_and(|n| n.contains(node)) { return Vec::new(); }
+            let (board, node) = (board.to_owned(), node.to_owned());
+            match action {
+                "send" => crate::panels::share::send_link_to(core, &board, &node),
+                "dismiss" => {
+                    access::drop_invite_ask(core, &board, &node);
+                    vec![Effect::View]
+                }
+                _ => Vec::new(),
+            }
+        }
+        _ if !crate::EMBED && id.starts_with("toasts:access-request:approve:") => {
+            let node = id["toasts:access-request:approve:".len()..].to_owned();
+            let Some(board) = active_request_board(core) else { return Vec::new() };
+            if !core.access.requests.get(&board).is_some_and(|r| r.contains_key(&node)) { return Vec::new(); }
+            let role = crate::panels::share::request_role(core, &board, &node);
+            match access::approve(core, &board, &node, role) {
+                Ok(mut effects) => {
+                    if !effects.contains(&Effect::View) { effects.push(Effect::View); }
+                    effects
+                }
+                Err(error) => {
+                    let msg = error.to_string();
+                    push_error(core, tr("Couldn't update sharing"), msg.clone());
+                    vec![Effect::Error(msg), Effect::View]
+                }
+            }
         }
         "toasts:access-request:dismiss" => {
             if let Some(board) = active_request_board(core) {
@@ -866,7 +1125,7 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
                         effects.extend(crate::access::show_ended(
                             core,
                             &board,
-                            tr("You cancelled your request.").into_owned(),
+                            tr("Request cancelled").into_owned(),
                         ));
                     } else {
                         crate::library::release_writer(core, &board);
@@ -1027,7 +1286,7 @@ mod tests {
     #[test]
     fn access_and_version_alerts_match_demo_strings() {
         let mut owner = access_core(7);
-        shared(&mut owner, "peer-a", Role::Editor);
+        crate::access::tests::shared_by_me(&mut owner, "peer-a", Role::Editor);
         owner.board_id = Some("board-1".into());
         owner.board = Some(crate::doc::Board::from_items("9682 Art direction", vec![], 1).unwrap());
         let reqs = owner.access.requests.entry("board-1".into()).or_default();
@@ -1048,17 +1307,30 @@ mod tests {
         let tree = build(&owner).unwrap();
         assert!(matches!(
             &tree.find("toasts:access-request:title").unwrap().widget,
-            Widget::Text { text, .. } if text == "Kien Pham (kien.pham@example.com)"
+            Widget::Text { text, .. } if text == "Kien Pham wants to join 9682 Art direction"
         ));
         assert!(matches!(
             &tree.find("toasts:access-request:body").unwrap().widget,
-            Widget::Text { text, .. } if text == "and 1 more want to join 9682 Art direction"
+            Widget::Text { text, .. } if text == "kien.pham@example.com, Can edit, 1 more waiting"
         ));
         assert!(matches!(
             &tree.find("toasts:version-alert").unwrap().widget,
             Widget::Toast { title, body, tone: ToastTone::Warn, dismissible: true }
                 if title == "Ana Nguyen removed 12 items"
                     && body == "The board from just before this is saved in Version history."
+        ));
+
+        // "Let in" admits the person shown, without opening Share; the next one takes the place.
+        handle(&mut owner, "toasts:access-request:approve:n1", Value::Click);
+        assert!(owner.dialog.is_none());
+        // A second (stale) click on Kien's button never admits Sofia, who now shows.
+        handle(&mut owner, "toasts:access-request:approve:n1", Value::Click);
+        assert!(!access::record(&owner, "board-1").unwrap().body.members.iter().any(|m| m.email == "sofia.chen@example.com"));
+        let record = access::record(&owner, "board-1").unwrap();
+        assert!(record.body.members.iter().any(|m| m.email == "kien.pham@example.com" && m.role == Role::Editor));
+        assert!(matches!(
+            &build(&owner).unwrap().find("toasts:access-request:title").unwrap().widget,
+            Widget::Text { text, .. } if text == "Sofia Chen wants to join 9682 Art direction"
         ));
 
         handle(&mut owner, "toasts:access-request:dismiss", Value::Click);
@@ -1076,14 +1348,99 @@ mod tests {
         let guest_tree = build(&guest).unwrap();
         assert!(matches!(
             &guest_tree.find("toasts:access-wait:title").unwrap().widget,
-            Widget::Text { text, .. } if text == "Waiting for the board owner"
+            Widget::Text { text, .. } if text == "Waiting for approval"
         ));
-        assert!(matches!(
-            &guest_tree.find("toasts:access-wait:body").unwrap().widget,
-            Widget::Text { text, .. } if text == "The board opens here as soon as they let you in."
-        ));
+        assert!(guest_tree.find("toasts:access-wait:body").is_none(), "no redundant help line");
         handle(&mut guest, "toasts:access-wait:cancel", Value::Click);
         assert!(!guest.access.pending.contains_key("board-1"));
+    }
+
+    fn asking(core: &mut Core, node: &str, email: &str) {
+        core.access.requests.entry("board-1".into()).or_default().insert(node.into(), Request {
+            node: node.into(), link: None, verified: true,
+            user: crate::auth::User { name: "Linh P.".into(), email: email.into(), ..Default::default() },
+        });
+    }
+
+    /// A second device that pinned the owner of board-1 and is listed there with `role`.
+    fn member_core(role: Role) -> Core {
+        use crate::panels::share::tests::joined_guest;
+        let (owner, mut member) = joined_guest(Role::Viewer);
+        let mut body = access::record(&owner, "board-1").unwrap().body;
+        let node = member.device.node_id();
+        body.guests.retain(|g| g.node != node);
+        body.members.retain(|m| !m.nodes.contains(&node));
+        body.members.push(access::Member {
+            email: "user8@example.com".into(), name: "User 8".into(), role,
+            nodes: vec![node], picture: String::new(), expires_ms: None, sub: String::new(),
+        });
+        body.rev += 1;
+        let record = access::sign(&owner, body).unwrap();
+        member.access.records.insert("board-1".into(), record);
+        assert!(access::record(&member, "board-1").is_some());
+        member
+    }
+
+    #[test]
+    fn manager_who_is_not_the_owner_sees_the_alert() {
+        let mut manager = member_core(Role::Manager);
+        asking(&mut manager, "n1", "linh.p@example.com");
+        assert!(build(&manager).unwrap().find("toasts:access-request:approve:n1").is_some());
+        assert_eq!(request_count(&manager, "board-1"), 1);
+    }
+
+    #[test]
+    fn viewer_gets_no_alert_and_no_count() {
+        let mut viewer = member_core(Role::Viewer);
+        asking(&mut viewer, "n1", "linh.p@example.com");
+        assert!(build(&viewer).is_none());
+        assert_eq!(request_count(&viewer, "board-1"), 0);
+        assert!(open_requests(&viewer).is_empty());
+    }
+
+    #[test]
+    fn count_clears_when_answered_and_survives_dismiss() {
+        let mut owner = access_core(7);
+        crate::access::tests::shared_by_me(&mut owner, "peer-a", Role::Editor);
+        owner.board_id = Some("board-1".into());
+        asking(&mut owner, "n1", "linh.p@example.com");
+        handle(&mut owner, "toasts:access-request:dismiss", Value::Click);
+        assert_eq!(request_count(&owner, "board-1"), 1);
+        let open = open_requests(&owner);
+        assert_eq!((open[0].person.as_str(), open[0].title.as_str()), ("linh.p@example.com", "Linh P. wants to join"));
+        access::deny(&mut owner, "board-1", "n1").unwrap();
+        assert_eq!(request_count(&owner, "board-1"), 0);
+        assert!(open_requests(&owner).is_empty());
+    }
+
+    #[test]
+    fn the_next_account_on_this_device_sees_no_requests_of_the_last_one() {
+        let mut owner = access_core(7);
+        crate::access::tests::shared_by_me(&mut owner, "peer-a", Role::Editor);
+        asking(&mut owner, "n1", "linh.p@example.com");
+        assert_eq!(request_count(&owner, "board-1"), 1);
+        owner.auth.user = Some(crate::auth::User { sub: "other".into(), email: "other@example.com".into(), ..Default::default() });
+        assert_eq!(request_count(&owner, "board-1"), 0);
+        assert!(open_requests(&owner).is_empty() && build(&owner).is_none());
+    }
+
+    #[test]
+    fn signed_out_device_counts_nothing() {
+        let mut owner = access_core(7);
+        shared(&mut owner, "peer-a", Role::Editor);
+        asking(&mut owner, "n1", "linh.p@example.com");
+        owner.auth.user = None;
+        assert_eq!(request_count(&owner, "board-1"), 0);
+    }
+
+    #[test]
+    fn notification_click_opens_share_on_that_board() {
+        let mut owner = access_core(7);
+        crate::access::tests::shared_by_me(&mut owner, "peer-a", Role::Editor);
+        asking(&mut owner, "n1", "linh.p@example.com");
+        handle(&mut owner, "toasts:access-request:open:board-1", Value::Click);
+        assert_eq!(owner.dialog, Some(Panel::Share));
+        assert_eq!(owner.access.share_board.as_deref(), Some("board-1"));
     }
 
     #[test]
@@ -1095,8 +1452,8 @@ mod tests {
             owner: "offline".into(), since, asked_at: None, approval_confirmed: false, retried: false, grant: None,
         });
         for (elapsed, expected) in [
-            (14_999, "Connecting"),
-            (15_000, "The board owner is unreachable. Ask them to open MiRef, then reopen the invite link."),
+            (14_999, "Connecting…"),
+            (15_000, "Owner offline"),
         ] {
             clock.set(since + elapsed);
             assert!(matches!(&build(&guest).unwrap().find("toasts:access-wait:title").unwrap().widget,
@@ -1249,6 +1606,7 @@ mod tests {
         owner.board = Some(crate::doc::Board::from_items("Test", vec![], 1).unwrap());
         shared(&mut owner, "peer-a", Role::Editor);
         owner.dialog = Some(Panel::Share);
+        owner.dispatch(Event::Ui(Panel::Share, "share:links:role".into(), Value::Text("viewer".into())), &Default::default());
         owner.dispatch(Event::Ui(Panel::Share, "share:copy".into(), Value::Click), &Default::default());
         owner.dispatch(Event::Ui(Panel::Share, "share:copy".into(), Value::Click), &Default::default());
         assert_eq!(owner.sync.toasts.items.len(), 1);

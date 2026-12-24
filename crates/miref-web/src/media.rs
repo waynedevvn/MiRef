@@ -79,12 +79,8 @@ pub fn lod_side(w: f64, h: f64, scale: f64, previous: u32, dpr: f64, native: u32
     ref_canvas::assets::lod_side(w.max(0.0), h.max(0.0), scale.max(0.0), previous, dpr.max(0.0), native.max(1))
 }
 
-/// Decode TIFF, QOI (and any format enabled in the workspace `image` crate) into RGBA8 pixels,
-/// downscaling to `max_side` when `max_side > 0`.
-pub fn decode_image(bytes: &[u8], max_side: u32) -> Option<RgbaData> {
-    if bytes.is_empty() {
-        return None;
-    }
+#[cfg(not(feature = "embed"))]
+fn full_decode(bytes: &[u8]) -> Option<DynamicImage> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_DECODE_DIM);
@@ -98,6 +94,19 @@ pub fn decode_image(bytes: &[u8], max_side: u32) -> Option<RgbaData> {
     if let Some(ori) = orientation {
         img.apply_orientation(ori);
     }
+    Some(img)
+}
+
+/// Decode TIFF, QOI (and any format enabled in the workspace `image` crate) into RGBA8 pixels,
+/// downscaling to `max_side` when `max_side > 0`.
+pub fn decode_image(bytes: &[u8], max_side: u32) -> Option<RgbaData> {
+    if bytes.is_empty() {
+        return None;
+    }
+    #[cfg(feature = "embed")]
+    let mut img = ref_core::embed::decode(bytes)?;
+    #[cfg(not(feature = "embed"))]
+    let mut img = full_decode(bytes)?;
     if max_side > 0 {
         let side = max_side.clamp(1, MAX_DECODE_DIM);
         if img.width() > side || img.height() > side {
