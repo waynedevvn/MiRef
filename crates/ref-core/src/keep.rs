@@ -1191,9 +1191,10 @@ pub(crate) fn opened_by_link(core: &Core, board: &str) -> bool {
     core.keep.run.get(board).is_some_and(|r| r.hinted)
 }
 
-/// The online copy of `board` answers this device now.
+/// The online copy of `board` opened for this device: its content is on the way. A refusal is an answer too, but
+/// brings nothing.
 pub(crate) fn answers(core: &Core, board: &str) -> bool {
-    core.keep.run.get(board).is_some_and(|r| r.opened && r.up)
+    core.keep.run.get(board).is_some_and(|r| r.up && r.state.is_some())
 }
 
 /// A link guest whose link (opened with its `k=`) the keeper refused: the link expired or was revoked.
@@ -4284,7 +4285,9 @@ pub(crate) mod tests {
         assert_eq!(k, keep);
         let proof: wire::LinkProof = wire::decode(&proof.unwrap()).unwrap();
         wire::verify_link_proof(&proof, &keep, &pk(9), &pk(KEEPER)).unwrap();
+        assert!(!answers(&g.core, B));
         g.frame(FromKeeper::Opened { keep, record: rec.clone(), state: kstate(1, 1) });
+        assert!(answers(&g.core, B));
         assert_eq!(g.key(1), o.key(1), "the key comes from the link's sealed copy");
         assert_eq!(link_role(&g.core, B), None);
         assert!(g.core.waiting_for_access());

@@ -13,6 +13,9 @@
   <style>
     /* The card the board itself opens with (share:wait-card in web/src/styles/ui.css): same size, place and colours,
        so nothing jumps when the viewer takes over. The colours are web/src/styles/tokens.css. */
+    html { background: #171513; } /* under the viewer too, before a board is drawn */
+    html[data-theme="light"] { background: #f3f1ed; }
+    body { margin: 0; }
     .invite {
       --bg: #171513; --card: #23201d; --well: #1b1917; --raised: #2d2925; --hover: #35302b;
       --edge: rgba(246, 235, 218, .17); --hair: rgba(246, 235, 218, .06); --top: rgba(255, 245, 230, .06);
