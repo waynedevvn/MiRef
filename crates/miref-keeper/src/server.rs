@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::endpoint::{Connection, Incoming, QuicTransportConfig, RecvStream, SendStream, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey};
 use ref_keep::wire::{
-    self as kwire, BlobGet, BlobGetResp, BlobPut, BlobPutResp, BlobReq, FromKeeper,
+    self as kwire, BlobGet, BlobGetResp, BlobPassResp, BlobPut, BlobPutResp, BlobReq, FromKeeper,
     REASON_BAD_REQUEST, REASON_BANNED, REASON_BUSY, REASON_LINK_EXPIRED, REASON_NOT_ALLOWED,
     REASON_OK, REASON_RATE_LIMITED, REASON_SIGN_IN_NEEDED, REASON_TURNED_OFF, ToKeeper,
 };
@@ -37,7 +37,7 @@ pub const MAX_KEEPER_FRAME: u32 = 129 * 1024 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
 const MAX_BLOB_REQ_FRAME: u32 = 4096;
 const CONN_OUTBOX_CAP: usize = 1024;
-const MAX_CONCURRENT_BLOBS_PER_CONN: usize = 8;
+const MAX_CONCURRENT_BLOBS_PER_CONN: usize = 32;
 const BLOB_IO_CHUNK: usize = 64 * 1024;
 const TRAFFIC_FLUSH_CHUNK: u64 = 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -56,6 +56,9 @@ pub struct ServerConfig {
     pub bind_udp: Option<u16>,
     pub limits: Limits,
     pub metrics_addr: Option<SocketAddr>,
+    /// Blobs for browsers over HTTPS (`crate::web_blobs`): the loopback address to listen on, and the public address
+    /// the web server hands on to it.
+    pub web_blobs: Option<(SocketAddr, String)>,
     /// Required when `limits.accounts == AccountsMode::Required`.
     pub account: Option<AccountConfig>,
     /// Optional R2 blob tier (`--r2 <file>`, off by default).
@@ -73,6 +76,8 @@ pub struct KeeperServer {
     shutdown_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
     metrics_task: Option<JoinHandle<()>>,
+    web_blobs_task: Option<JoinHandle<()>>,
+    web_blobs_bound: Option<SocketAddr>,
     certs_task: Option<JoinHandle<()>>,
     r2_backend: Option<Arc<R2BlobBackend>>,
 }
@@ -111,6 +116,7 @@ struct SharedState {
     next_conn_id: AtomicU64,
     max_conns_per_node: usize,
     max_control_frame: u32,
+    passes: Option<Arc<crate::web_blobs::Passes>>,
 }
 
 struct PlannedDelivery {
@@ -200,6 +206,17 @@ impl KeeperServer {
             (None, None)
         };
 
+        let (mut passes, mut web_blobs_task, mut web_blobs_bound) = (None, None, None);
+        if let Some((addr, url)) = &cfg.web_blobs {
+            let made = Arc::new(crate::web_blobs::Passes::new(url)?);
+            let listener = TcpListener::bind(addr).await.with_context(|| format!("binding web blobs listener on {addr}"))?;
+            web_blobs_bound = Some(listener.local_addr()?);
+            web_blobs_task = Some(tokio::spawn(crate::web_blobs::serve(
+                listener, Arc::clone(&made), Arc::clone(&keeper), shutdown_rx.clone(),
+            )));
+            passes = Some(made);
+        }
+
         let initial_stamp = file_stamp(&cfg.data_dir.join("bans.json"));
         let shared = Arc::new(SharedState {
             root: cfg.data_dir,
@@ -212,6 +229,7 @@ impl KeeperServer {
             next_conn_id: AtomicU64::new(1),
             max_conns_per_node,
             max_control_frame,
+            passes,
         });
 
         let accept_ep = ep.clone();
@@ -227,6 +245,8 @@ impl KeeperServer {
             shutdown_tx,
             task: Some(task),
             metrics_task,
+            web_blobs_task,
+            web_blobs_bound,
             certs_task,
             r2_backend,
         })
@@ -270,6 +290,10 @@ impl KeeperServer {
         self.metrics_bound
     }
 
+    pub fn web_blobs_addr(&self) -> Option<SocketAddr> {
+        self.web_blobs_bound
+    }
+
     /// Gracefully stop accepting connections, close the endpoint, and join server tasks.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
@@ -278,6 +302,9 @@ impl KeeperServer {
             let _ = task.await;
         }
         if let Some(task) = self.metrics_task.take() {
+            let _ = task.await;
+        }
+        if let Some(task) = self.web_blobs_task.take() {
             let _ = task.await;
         }
         if let Some(task) = self.certs_task.take() {
@@ -296,6 +323,9 @@ impl Drop for KeeperServer {
             task.abort();
         }
         if let Some(task) = self.metrics_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.web_blobs_task.take() {
             task.abort();
         }
         if let Some(task) = self.certs_task.take() {
@@ -366,6 +396,8 @@ pub async fn bind_endpoint(
     let transport = QuicTransportConfig::builder()
         .keep_alive_interval(Duration::from_secs(3))
         .max_idle_timeout(Some(Duration::from_secs(12).try_into()?))
+        // As in ref-sync's `transport_config`: steady speed for many small files.
+        .congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()))
         .build();
     let mut builder = match relay_url {
         None => Endpoint::builder(presets::Minimal),
@@ -1335,12 +1367,14 @@ async fn handle_blob_stream(
     let keep = match &req {
         BlobReq::Get(g) => g.keep,
         BlobReq::Put(p) => p.keep,
+        BlobReq::Pass(keep) => *keep,
     };
     if !conn_has_open(&shared, conn_id, &keep) {
         shared.metrics.inc_refusal(REASON_NOT_ALLOWED);
         let resp = match &req {
             BlobReq::Get(_) => kwire::encode(&BlobGetResp::Refused { why: REASON_NOT_ALLOWED }),
             BlobReq::Put(_) => kwire::encode(&BlobPutResp::Refused { why: REASON_NOT_ALLOWED }),
+            BlobReq::Pass(_) => kwire::encode(&BlobPassResp::Refused { why: REASON_NOT_ALLOWED }),
         };
         if let Ok(bytes) = resp {
             let _ = write_raw(&mut send, &bytes).await;
@@ -1352,7 +1386,32 @@ async fn handle_blob_stream(
     match req {
         BlobReq::Get(get) => handle_blob_get(conn_id, peer_node, get, send, shared).await,
         BlobReq::Put(put) => handle_blob_put(conn_id, peer_node, put, send, recv, shared).await,
+        BlobReq::Pass(keep) => handle_blob_pass(conn_id, peer_node, keep, send, shared).await,
     }
+}
+
+/// Give a reader of `keep` a web address for its blobs. Without one the stream is reset, as an older keeper does.
+async fn handle_blob_pass(conn_id: u64, peer_node: [u8; 32], keep: [u8; 16], mut send: SendStream, shared: Arc<SharedState>) {
+    let Some(passes) = shared.passes.clone() else {
+        let _ = send.reset(VarInt::from_u32(REASON_BAD_REQUEST as u32));
+        return;
+    };
+    let caller = Caller { node: peer_node, link: None, account: conn_account(&shared, conn_id) };
+    let s = Arc::clone(&shared);
+    let Ok(resp) = tokio::task::spawn_blocking(move || {
+        let now = now_ms();
+        match s.keeper.lock().expect("keeper mutex poisoned").may_read_blobs(&caller, &keep, now) {
+            Ok(()) => BlobPassResp::Ok { url: passes.address(&keep, now), ttl_ms: crate::web_blobs::PASS_TTL_MS as u32 },
+            Err(why) => {
+                s.metrics.inc_refusal(why);
+                BlobPassResp::Refused { why }
+            }
+        }
+    }).await else { return };
+    if let Ok(bytes) = kwire::encode(&resp) {
+        let _ = write_raw(&mut send, &bytes).await;
+    }
+    let _ = send.finish();
 }
 
 async fn handle_blob_get(
@@ -1766,7 +1825,7 @@ fn short_id(bytes: &[u8]) -> String {
     encode_hex(&bytes[..n])
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

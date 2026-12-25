@@ -122,6 +122,8 @@ export function attachPointer(
 ): PointerHandle {
   const win = options.win ?? window;
   const now = options.now ?? (() => performance.now());
+  /** When the finger moved, not when the page got to it: a busy phone handles the taps of a double tap late. */
+  const touchedAt = (e: Event) => (options.now || !(e.timeStamp > 0) ? now() : e.timeStamp);
   const panelSelector = options.panelSelector ?? DEFAULT_PANEL_SELECTOR;
   const clickIntervalMs = options.clickIntervalMs ?? DEFAULT_CLICK_INTERVAL_MS;
   const holdDelayMs = options.holdDelayMs ?? DEFAULT_HOLD_DELAY_MS;
@@ -290,7 +292,7 @@ export function attachPointer(
         // 0 → 1 finger: start single touch pointer.
         touches.set(e.pointerId, { id: e.pointerId, x, y });
         capture(e.pointerId);
-        const t = now();
+        const t = touchedAt(e);
         const second = !!lastTap && t - lastTap.time <= clickIntervalMs &&
           Math.hypot(x - lastTap.x, y - lastTap.y) <= TOUCH_CLICK_SLOP_PX;
         lastTap = null;
@@ -540,7 +542,7 @@ export function attachPointer(
           return;
         }
         if (kind === 'up' && !s.movedBeyondSlop && !s.holdFired) {
-          lastTap = { x: s.downX, y: s.downY, time: now() };
+          lastTap = { x: s.downX, y: s.downY, time: touchedAt(e) };
         }
         app.pointer(kind, e.pointerId, x, y, 0, mods, 'touch', kind === 'up' ? s.clicks : 0, s.pressure);
         notify();

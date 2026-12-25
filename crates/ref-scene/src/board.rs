@@ -100,7 +100,7 @@ pub fn content(f: &mut Frame, index: usize, i: &Item, hide_text: bool, cropping:
     let id = body(index);
     let (w, h) = (i.width as f32, i.height as f32);
     if let Some(source) = i.asset.as_deref().filter(|_| is_media(i)) {
-        media_content(f, index, i, cropping, source, false);
+        media_content(f, index, i, cropping, source, false, false);
     } else if matches!(i.kind, Kind::Table) {
         table(f, id, i);
     } else if i.kind == Kind::Chip {
@@ -157,7 +157,7 @@ fn tag_ink(item: &Item, style: ref_core::CanvasStyle) -> &str {
 }
 
 /// Draw image pixels using the item's geometry and the resolved source's media type.
-pub(crate) fn media_content(f: &mut Frame, index: usize, i: &Item, cropping: bool, source: &str, preview: bool) {
+pub(crate) fn media_content(f: &mut Frame, index: usize, i: &Item, cropping: bool, source: &str, preview: bool, arriving: bool) {
     let media = match (preview, i.kind) { (false, Kind::Gif) => 1, (false, Kind::Video) => 2, _ => 0 };
     let crop = if cropping { [0., 0., 1., 1.] } else { i.crop.unwrap_or([0., 0., 1., 1.]) }.map(|v| v as f32);
     let size = if cropping {
@@ -166,7 +166,7 @@ pub(crate) fn media_content(f: &mut Frame, index: usize, i: &Item, cropping: boo
     } else {
         [i.width as f32, i.height as f32]
     };
-    let flags = i.nearest as u8 | (i.grayscale as u8) << 1 | ((media != 0) as u8) << 2;
+    let flags = i.nearest as u8 | (i.grayscale as u8) << 1 | ((media != 0) as u8) << 2 | (arriving as u8) << 6;
     let (crop_shape, crop_mask) = if cropping {
         (0, None)
     } else {

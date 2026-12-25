@@ -370,6 +370,7 @@ fn blob_upload_resumable_download_and_corrupt_rejection() {
                         send.write_all(&bad_ct).await.unwrap();
                         send.finish().unwrap();
                     }
+                    BlobReq::Pass(_) => send.reset(13u32.into()).unwrap(), // as a keeper without web addresses
                     BlobReq::Get(_) => {
                         write_frame(&mut send, &BlobGetResp::Missing).await;
                         send.finish().unwrap();

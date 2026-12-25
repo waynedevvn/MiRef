@@ -1464,6 +1464,7 @@
   "Board closed": "畫板已關閉",
   "Others can join while you have it open.": "你開啟畫板時，其他人才能加入。",
   "Loading pictures": "正在載入圖片",
+  "Not loaded yet": "尚未載入",
   "Shared boards": "共享畫板",
   "Your shared boards": "查看共享畫板",
   "{name} can join once you open {board}.": "開啟 {board} 後，{name} 即可加入。",

@@ -21,6 +21,7 @@
 use crate::blobs::{self, BlobIo, SinkOutcome};
 use crate::node::{Msg, dial_backoff};
 use crate::rt::{self, Instant};
+use crate::web_blobs::WebPasses;
 use crate::{Events, KeptBlob, SyncEvent, valid_hash};
 use anyhow::{Result, anyhow, bail, ensure};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
@@ -164,12 +165,12 @@ pub(crate) async fn read_raw(r: &mut RecvStream) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-async fn write_msg<T: serde::Serialize>(w: &mut SendStream, msg: &T) -> Result<()> {
+pub(crate) async fn write_msg<T: serde::Serialize>(w: &mut SendStream, msg: &T) -> Result<()> {
     let body = kwire::encode(msg)?;
     write_raw(w, &body).await
 }
 
-async fn read_msg<T: serde::de::DeserializeOwned>(r: &mut RecvStream) -> Result<T> {
+pub(crate) async fn read_msg<T: serde::de::DeserializeOwned>(r: &mut RecvStream) -> Result<T> {
     let body = read_raw(r).await?;
     kwire::decode(&body)
 }
@@ -303,6 +304,7 @@ pub(crate) struct KeeperBoard {
 
 struct ActiveConn {
     conn: Connection,
+    web: Arc<WebPasses>,
     sid: usize,
     out: mpsc::UnboundedSender<Vec<u8>>,
     connected_at: Instant,
@@ -381,6 +383,11 @@ impl KeeperClient {
 
     pub(crate) fn conn(&self) -> Option<Connection> {
         self.conn.as_ref().map(|c| c.conn.clone())
+    }
+
+    /// Where this connection's blobs may be had over the web (browsers only).
+    pub(crate) fn web_passes(&self) -> Arc<WebPasses> {
+        self.conn.as_ref().map(|c| c.web.clone()).unwrap_or_default()
     }
 
     pub(crate) fn max_blob_bytes(&self) -> u64 {
@@ -810,6 +817,7 @@ impl KeeperClient {
 
         let mut active = ActiveConn {
             conn,
+            web: Arc::default(),
             sid,
             out,
             connected_at: now,
@@ -1063,11 +1071,42 @@ pub(crate) struct FetchReport {
     pub result: Result<()>,
 }
 
+/// Where the ciphertext of a download comes from.
+enum Body {
+    Quic(RecvStream),
+    #[cfg(target_arch = "wasm32")]
+    Web(crate::web_blobs::Reader),
+}
+
+impl Body {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
+        match self {
+            Self::Quic(recv) => Ok(recv.read(buf).await?),
+            #[cfg(target_arch = "wasm32")]
+            Self::Web(reader) => reader.read(buf).await,
+        }
+    }
+}
+
+/// Ask for one blob on a stream of its own: `(total, offset, stream)`.
+async fn ask_blob(conn: &Connection, keep: [u8; 16], blob: &KeptBlob, offset: u64, wait: Duration) -> Result<(u64, u64, RecvStream)> {
+    let (mut send, mut recv) = with_stall_timeout(wait, "open_bi", conn.open_bi()).await?;
+    let req = BlobReq::Get(BlobGet { keep, id: blob.id, offset });
+    with_stall_timeout(wait, "write_req", write_msg(&mut send, &req)).await?;
+    send.finish()?;
+    match with_stall_timeout(wait, "read_resp", read_msg::<BlobGetResp>(&mut recv)).await? {
+        BlobGetResp::Ok { total, offset } => Ok((total, offset, recv)),
+        BlobGetResp::Missing => Err(blobs::Missing.into()),
+        BlobGetResp::Refused { why } => Err(Refused { why }.into()),
+    }
+}
+
 /// Download and decrypt one blob from the keeper into `store`, resuming from any complete chunk
 /// already in `<final>.part` when `known_plain_len` is available.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_blob(
     conn: Connection,
+    web: Arc<WebPasses>,
     keep: [u8; 16],
     board: String,
     blob: KeptBlob,
@@ -1078,6 +1117,7 @@ pub(crate) async fn fetch_blob(
 ) -> FetchReport {
     fetch_blob_with_timeout(
         conn,
+        web,
         keep,
         board,
         blob,
@@ -1093,6 +1133,7 @@ pub(crate) async fn fetch_blob(
 #[allow(clippy::too_many_arguments)]
 async fn fetch_blob_with_timeout(
     conn: Connection,
+    web: Arc<WebPasses>,
     keep: [u8; 16],
     board: String,
     blob: KeptBlob,
@@ -1123,31 +1164,26 @@ async fn fetch_blob_with_timeout(
         _ => (0, 0),
     };
 
-    let (mut send, mut recv) = match with_stall_timeout(stall_timeout, "open_bi", conn.open_bi()).await {
-        Ok(pair) => pair,
-        Err(e) => return FetchReport { plain_len: known_plain_len, made_progress: false, result: Err(e) },
+    #[cfg(target_arch = "wasm32")]
+    if req_ct_offset == 0
+        && let Some(size) = web.elsewhere(&conn, keep, &board, &blob, max_blob_bytes, &*store, stall_timeout).await
+    {
+        events.send(SyncEvent::BlobProgress { board, hash: blob.hash, done: size, total: size });
+        return FetchReport { plain_len: Some(size), made_progress: true, result: Ok(()) };
+    }
+    #[cfg(target_arch = "wasm32")]
+    let direct = web.open(&conn, keep, &blob.id, req_ct_offset, stall_timeout).await.map(|(total, offset, r)| (total, offset, Body::Web(r)));
+    #[cfg(not(target_arch = "wasm32"))]
+    let direct = {
+        let _ = web;
+        None
     };
-    let req = BlobReq::Get(BlobGet { keep, id: blob.id, offset: req_ct_offset });
-    if let Err(e) = with_stall_timeout(stall_timeout, "write_req", write_msg(&mut send, &req)).await {
-        return FetchReport { plain_len: known_plain_len, made_progress: false, result: Err(e) };
-    }
-    if let Err(e) = send.finish() {
-        return FetchReport { plain_len: known_plain_len, made_progress: false, result: Err(e.into()) };
-    }
-
-    let (total_ct, resp_offset) = match with_stall_timeout(stall_timeout, "read_resp", read_msg::<BlobGetResp>(&mut recv)).await {
-        Ok(BlobGetResp::Ok { total, offset }) => (total, offset),
-        Ok(BlobGetResp::Missing) => {
-            return FetchReport { plain_len: known_plain_len, made_progress: false, result: Err(blobs::Missing.into()) };
-        }
-        Ok(BlobGetResp::Refused { why }) => {
-            return FetchReport {
-                plain_len: known_plain_len,
-                made_progress: false,
-                result: Err(Refused { why }.into()),
-            };
-        }
-        Err(e) => return FetchReport { plain_len: known_plain_len, made_progress: false, result: Err(e) },
+    let (total_ct, resp_offset, mut body) = match direct {
+        Some(direct) => direct,
+        None => match ask_blob(&conn, keep, &blob, req_ct_offset, stall_timeout).await {
+            Ok((total, offset, recv)) => (total, offset, Body::Quic(recv)),
+            Err(e) => return FetchReport { plain_len: known_plain_len, made_progress: false, result: Err(e) },
+        },
     };
 
     if total_ct > max_blob_bytes {
@@ -1232,7 +1268,7 @@ async fn fetch_blob_with_timeout(
     let mut ct_received = resp_offset;
 
     loop {
-        let n = match rt::timeout(stall_timeout, recv.read(&mut buf)).await {
+        let n = match rt::timeout(stall_timeout, body.read(&mut buf)).await {
             Ok(Ok(Some(n))) => n,
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
@@ -1936,7 +1972,7 @@ mod tests {
                             write_msg(&mut send, &BlobGetResp::Ok { total: 4096, offset: 0 }).await.unwrap();
                             let _ = send.finish();
                         }
-                        BlobReq::Get(_) | BlobReq::Put(_) => {
+                        BlobReq::Get(_) | BlobReq::Put(_) | BlobReq::Pass(_) => {
                             // Hold stream open without replying -> triggers stall timeout.
                             hold_srv.lock().await.push((send, recv));
                         }
@@ -1959,12 +1995,12 @@ mod tests {
 
             // 2. Download exceeding `max_blob_bytes` fails immediately as Corrupt (Finding 10).
             let over = KeptBlob { hash: "b".repeat(64), id: [0x11; 16], key: [4; 32], upload: false };
-            let rep = fetch_blob_with_timeout(cc.clone(), keep, "b1".into(), over, None, 1024, short, store.clone(), events.clone()).await;
+            let rep = fetch_blob_with_timeout(cc.clone(), Arc::default(), keep, "b1".into(), over, None, 1024, short, store.clone(), events.clone()).await;
             assert!(rep.result.unwrap_err().is::<blobs::Corrupt>());
 
             // 3. Stalled download times out cleanly instead of hanging (Finding 8).
             let stall_dl = KeptBlob { hash: "c".repeat(64), id: [0x33; 16], key: [5; 32], upload: false };
-            let rep = fetch_blob_with_timeout(cc.clone(), keep, "b1".into(), stall_dl, None, 65536, short, store.clone(), events).await;
+            let rep = fetch_blob_with_timeout(cc.clone(), Arc::default(), keep, "b1".into(), stall_dl, None, 65536, short, store.clone(), events).await;
             let err = rep.result.unwrap_err();
             assert!(err.to_string().contains("stalled"), "expected stall timeout, got {err:#}");
 

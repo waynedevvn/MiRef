@@ -108,3 +108,20 @@ comma-separated list and may be repeated (for example `--client-id <new-id> --cl
 client switch; the account hash still depends only on `sub`).
 Admin: `miref-keeper ls|rm|ban|unban ... --data /tmp/keeper`. Integration tests start a keeper in-process
 (`crates/miref-keeper/tests`, K8).
+
+## Pictures for browsers over HTTPS
+
+A page decrypts every packet of a relayed connection itself, on one thread. With `--web-blobs 127.0.0.1:9093
+--web-blobs-url https://<site>/pic` the keeper also serves its blobs, still encrypted, to the browser's own download.
+A reader who has the board open asks for an address over its keeper connection (`BlobReq::Pass`); the address opens that
+board's ciphertext for 10 minutes. Without the two options, or with an older keeper, pages read over the relay as before.
+
+The web server in front hands `/pic/` on and takes the prefix off (Caddy):
+
+```
+handle_path /pic/* {
+    reverse_proxy 127.0.0.1:9093
+}
+```
+
+The address is a permission, so keep `/pic/` out of the access log.

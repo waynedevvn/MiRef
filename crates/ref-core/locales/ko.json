@@ -1464,6 +1464,7 @@
   "Board closed": "보드가 닫혀 있음",
   "Others can join while you have it open.": "보드를 열어 둔 동안 다른 사람이 참여할 수 있습니다.",
   "Loading pictures": "이미지 불러오는 중",
+  "Not loaded yet": "아직 불러오지 않음",
   "Shared boards": "공유된 보드",
   "Your shared boards": "공유된 보드 보기",
   "{name} can join once you open {board}.": "{board}을(를) 열면 {name} 님이 참여할 수 있습니다.",

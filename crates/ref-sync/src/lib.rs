@@ -23,11 +23,13 @@ mod rt;
 mod webrtc;
 #[cfg(not(target_arch = "wasm32"))]
 mod wan;
+mod web_blobs;
+pub use web_blobs::open_kept_blob;
 mod wire;
 #[cfg(test)]
 mod wire_snapshot;
 
-pub use blobs::{BlobIo, BlobSink, BlobSource, BoxFuture, SinkOutcome};
+pub use blobs::{BlobIo, BlobSink, Elsewhere, BlobSource, BoxFuture, SinkOutcome};
 pub use board_policy::BoardRelay;
 pub use ref_keep::ALPN_KEEP;
 pub use wire::LiveFrame;
@@ -62,12 +64,14 @@ pub const ALPN: &[u8] = b"e18ref/2";
 pub const DISCOVERY_PORT: u16 = 47181;
 /// Most blob downloads running at once. Each file waits one round trip before its bytes flow (~150 ms on the
 /// relay, 10-20 ms of transfer for a 90 KB image), so more streams, not more bandwidth, bring images sooner.
-pub const MAX_PARALLEL_BLOBS: usize = 8;
+pub const MAX_PARALLEL_BLOBS: usize = 32;
 /// Most blobs a browser sends at once; further requests wait their turn.
 pub const MAX_WEB_SERVES: usize = 2;
-/// Most keeper blob streams (uploads + downloads) running at once, as many as the keeper serves per connection.
+/// Most keeper blob streams (uploads + downloads) running at once; the keeper serves 32 per connection.
 /// Pages too: 2 left a first open's images ~2 s later than 4 (keeper Q2 step 2, 50 images).
-pub const MAX_KEEPER_BLOBS: usize = 8;
+pub const MAX_KEEPER_BLOBS: usize = 24;
+/// Most keeper uploads among them: the keeper refuses a board's further uploads while too many of them are unfinished.
+pub const MAX_KEEPER_UPLOADS: usize = 8;
 /// Largest ephemeral live-edit payload carried inside `Ctrl::PresenceLive`.
 pub const MAX_LIVE_PRESENCE_BYTES: usize = 64 * 1024;
 

@@ -190,7 +190,10 @@ impl Remote {
 pub(crate) fn transport_config(rtc: bool) -> anyhow::Result<iroh::endpoint::QuicTransportConfigBuilder> {
     let mut tc = iroh::endpoint::QuicTransportConfig::builder()
         .keep_alive_interval(Duration::from_secs(3))
-        .max_idle_timeout(Some(Duration::from_secs(12).try_into()?));
+        .max_idle_timeout(Some(Duration::from_secs(12).try_into()?))
+        // Many small files over the relay: BBR keeps its speed from one to the next, where CUBIC took anything from
+        // 1.1 to 6.4 s for the same 100 pictures (25/12/2026, 54 ms round trip).
+        .congestion_controller_factory(std::sync::Arc::new(noq_proto::congestion::Bbr3Config::default()));
     if rtc {
         tc = tc.default_path_max_idle_timeout(PATH_IDLE_TIMEOUT).default_path_keep_alive_interval(PATH_KEEP_ALIVE);
     }

@@ -12,6 +12,11 @@ export interface Host {                       // TS side, given to wasm at start
   blobPut(board: string, hash: string, bytes: Uint8Array): void;
   blobRead(board: string, hash: string, offset: number, length: number): Promise<Uint8Array | null>;
   blobSize(board: string, hash: string): number | null;               // total bytes, for serving a blob in chunks
+  /**
+   * Fetches a kept blob from `url` in a worker, opens it with `key` and `id`, checks `hash` and stores it. Resolves with
+   * its size. Rejects with 'expired' (ask for a new address), 'large' (over `max` or the worker's own limit) or 'failed'.
+   */
+  blobFetch?(board: string, hash: string, url: string, key: Uint8Array, id: Uint8Array, max: number): Promise<number>;
   wake(): void;                                                  // state changed: schedule a frame
 }
 

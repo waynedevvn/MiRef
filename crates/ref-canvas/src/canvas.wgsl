@@ -232,6 +232,12 @@ fn glyph_cover(p: vec2f, shift: f32, scale: f32) -> f32 {
         result = s.fill*opacity*fill_coverage;
     }
     if s.params.y == 4.0 { result = s.fill*clamp(in.edge,0.0,1.0); }
+    if s.timing.y > 1.5 && (s.params.y < 2.0 || s.params.y == 4.0) {
+        // A picture on its way: a soft band of light crosses its stand-in every 1.6 s.
+        let along = in.local.x/max(s.rect.z*2.0,1e-6)+in.local.y/max(s.rect.w*2.0,1e-6)*0.25;
+        let band = (along-(fract(camera.state.x/1.6)*2.2-0.45))*3.2;
+        result = vec4f(min(result.rgb+vec3f(0.14*exp(-band*band)*result.a),vec3f(result.a)),result.a);
+    }
     if s.params.y == 7.0 {
         let det = duv_dx.x*duv_dy.y-duv_dy.x*duv_dx.y;
         let tpp = max(sqrt(abs(det)),1e-6);

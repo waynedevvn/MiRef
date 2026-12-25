@@ -40,6 +40,15 @@ pub use types::{
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub use media::{cpu_allocation_pct, set_cpu_allocation_pct, set_memory_release, worker_limit_for_pct};
 
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+static STILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The system asks for less motion: the stand-in of an arriving picture stays still.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub fn set_reduced_motion(on: bool) { STILL.store(on, std::sync::atomic::Ordering::Relaxed); }
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub(crate) fn reduced_motion() -> bool { STILL.load(std::sync::atomic::Ordering::Relaxed) }
+
 /// Applies `performanceMode`, `cpuAllocationPct`, and `useScreenColorProfile` process-wide and wakes
 /// all live render threads so open windows adopt the changes immediately.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]

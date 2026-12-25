@@ -44,15 +44,24 @@ export interface MediaWorkerDeps {
   fallbackHash?: boolean;
 }
 
+/** One kept blob: its web address and what opens it. */
+export interface KeptBlobRequest { url: string; key: Uint8Array; blobId: Uint8Array; hash: string; max: number }
+export type KeptBlobError = 'expired' | 'large' | 'failed';
+/** wasm `openKeptBlob`: the file in a blob's ciphertext; throws when it does not open or its hash is another. */
+export type OpenKeptBlob = (key: Uint8Array, id: Uint8Array, hash: string, ciphertext: Uint8Array) => Uint8Array;
+
 export type WorkerRequest =
   | { kind: 'init'; wasmModule?: WebAssembly.Module; fallbackHash?: boolean; noWasm?: boolean }
   | { kind: 'prepare'; id: number; board: string | null; name: string; mimeHint: string; bytes: Uint8Array }
   /** Render one edited output (`web/src/canvas/edit-output.ts`) from its original or an SVG raster. */
-  | { kind: 'edit'; id: number; source: Blob | ImageBitmap; edit: ImageEdit };
+  | { kind: 'edit'; id: number; source: Blob | ImageBitmap; edit: ImageEdit }
+  /** Fetch a kept blob, open and check it. */
+  | { kind: 'fetch'; id: number; blob: KeptBlobRequest };
 
 export type WorkerResponse =
   | { kind: 'ready' }
   | { kind: 'edited'; id: number; out?: Blob; error?: string }
+  | { kind: 'fetched'; id: number; bytes?: Uint8Array; error?: KeptBlobError }
   | {
       kind: 'result';
       id: number;
@@ -71,6 +80,8 @@ export interface MediaWorkerPool {
   prepare(req: PrepareJobRequest): Promise<PreparedFile>;
   /** Edited PNG of one image output, rendered off the main thread (sequential per worker). */
   edit(source: Blob | ImageBitmap, edit: ImageEdit): Promise<Blob>;
+  /** The file of a kept blob, fetched, opened and checked in a worker; rejects with a `KeptBlobError`. */
+  fetchKept(blob: KeptBlobRequest): Promise<Uint8Array>;
   destroy(): void;
 }
 

@@ -181,6 +181,10 @@ struct GpuBatch {
     multisampled: bool,
 }
 // GPU shape tags shared with canvas.wgsl. Tags 5 and 6 are lasso images and colour glyphs.
+/// Image flag: the picture is still on its way (`ref_core::sync::picture_arriving`).
+const ARRIVING: u8 = 0x40;
+/// A slow wash of light needs no more frames than this.
+const ARRIVING_FRAME: Duration = Duration::from_millis(33);
 const SDF_GLYPH_TAG: f32 = 7.;
 const PATH_MSAA_SAMPLES: u32 = 4;
 
@@ -296,6 +300,8 @@ pub(crate) struct Gpu {
     linked_paths: Arc<BTreeMap<String, PathBuf>>,
     image_nodes: Vec<ImageNode>, image_revision: u64,
     lod_pending: bool,
+    /// Stand-ins of arriving pictures are on screen, and when the last frame was drawn.
+    arriving: bool, drawn_at: Instant,
     /// MIREF_TIMING only: (images in view, all of them final and nothing queued, media_revision last presented).
     timing: (usize, bool, u64),
     gif_keys: HashSet<String>,
@@ -947,7 +953,7 @@ impl Gpu {
             pool,
             bounds:Bounds::default(),batches:vec![],cached_revision:u64::MAX,cached_structure:u64::MAX,media_revision:0,cached_media:u64::MAX,start:Instant::now(),
             linked_paths: Arc::default(),
-            last_view:View::default(),camera_changed:Instant::now(),backdrop:color(DEFAULT_BACKDROP,1.,u32::MAX),board_key:None,glyph_rebuild_pending:false,text_pending:false,text_last:HashMap::new(),text_more:false,text_owed:false,acquire_wait:Duration::ZERO,text_rects:HashMap::new(),text_live:HashSet::new(),native_sides:HashMap::new(),blob_paths:HashMap::new(),video_frame:false,has_text:false,image_nodes:vec![],image_revision:u64::MAX,lod_pending:false,timing:(0,false,u64::MAX),gif_keys:HashSet::new(),follower:Default::default(),texture_budget:TEXTURE_BUDGET,
+            last_view:View::default(),camera_changed:Instant::now(),backdrop:color(DEFAULT_BACKDROP,1.,u32::MAX),board_key:None,glyph_rebuild_pending:false,text_pending:false,text_last:HashMap::new(),text_more:false,text_owed:false,acquire_wait:Duration::ZERO,text_rects:HashMap::new(),text_live:HashSet::new(),native_sides:HashMap::new(),blob_paths:HashMap::new(),video_frame:false,has_text:false,image_nodes:vec![],image_revision:u64::MAX,lod_pending:false,arriving:false,drawn_at:Instant::now(),timing:(0,false,u64::MAX),gif_keys:HashSet::new(),follower:Default::default(),texture_budget:TEXTURE_BUDGET,
             parked_boards: VecDeque::new(),
             text_mode: initial_text_mode, glyphs, cached_glyph_epoch: u64::MAX,
             cached_text_fonts: ref_text::font_epoch(),
@@ -1625,6 +1631,7 @@ impl Gpu {
         let mut requests = Vec::new(); let mut playing = HashSet::new(); let mut video_playing = HashSet::new(); let mut video_pixels: f64 = 0.;
         let count = visible.len().max(1) as f64;
         self.lod_pending = false;
+        self.arriving = false;
         let mut live_ids = HashSet::new();
         let mut cached_first_frames = None;
         let timing = crate::timing::enabled() && !crate::timing::seen(crate::timing::ALL_VISIBLE);
@@ -1635,6 +1642,12 @@ impl Gpu {
             if image.source_kind == 1 {
                 if self.image_keys.remove(&id).is_some() { self.media_revision += 1; }
                 continue; // URL fetches are deliberately not enabled.
+            }
+            if image.flags & ARRIVING != 0 {
+                // No file yet: reading it would only fail. The flag goes with the frame that follows its arrival.
+                if self.image_keys.remove(&id).is_some() { self.media_revision += 1; }
+                self.arriving |= !crate::reduced_motion();
+                continue;
             }
             if image.media == 2 {
                 let key = format!("video:{id}");
@@ -2065,6 +2078,8 @@ impl Gpu {
                         build.add(shape, key.clone(), nearest, mesh);
                     } else {
                         shape.fill = placeholder;
+                        // Without a picture `timing.y` says whether light runs over the stand-in (canvas.wgsl).
+                        shape.timing[1] = if image.flags & ARRIVING != 0 && !crate::reduced_motion() { 2. } else { 0. };
                         build.add(shape, String::new(), false, mesh);
                     }
                 }
@@ -2406,6 +2421,7 @@ impl Gpu {
         Ok(RenderedImage { width, height, rgba })
     }
     pub(crate) fn draw(&mut self, scene: &Scene) -> bool {
+        self.drawn_at = Instant::now();
         if self.bounds.width <= 0. || self.bounds.height <= 0. { return false; }
         let Some(surface) = &self.surface else { return false; };
         let acquire = crate::timing::frame::span("c.acquire");
@@ -2446,7 +2462,7 @@ impl Gpu {
     }
     /// A fade is running, so every display frame differs.
     pub(crate) fn animating(&self) -> bool {
-        self.previous.values().any(|(_,born)| born.elapsed() < Duration::from_millis(120)) ||
+        (self.arriving && self.drawn_at.elapsed() >= ARRIVING_FRAME) || self.previous.values().any(|(_,born)| born.elapsed() < Duration::from_millis(120)) ||
             self.visible_keys.iter().filter_map(|key| self.textures.get(key)).any(|p| self.start.elapsed().as_secs_f32()-p.born < 0.12)
     }
     /// How long the render loop may sleep while it is active: until the next animation frame is due, at most a tick.
@@ -2466,7 +2482,7 @@ impl Gpu {
     pub(crate) fn plays_gif(&self) -> bool { self.gifs.values().any(|gif| gif.count > 1) }
     /// Work is pending that may produce a frame later.
     pub(crate) fn busy(&self) -> bool {
-        self.text_pending || self.text_more || self.lod_pending || self.glyphs.as_ref().is_some_and(|g| g.pending()) || self.gifs.values().any(|gif| gif.count > 1) || !self.videos.is_empty() || self.pool.as_ref().is_some_and(|p| p.pending() > 0)
+        self.arriving || self.text_pending || self.text_more || self.lod_pending || self.glyphs.as_ref().is_some_and(|g| g.pending()) || self.gifs.values().any(|gif| gif.count > 1) || !self.videos.is_empty() || self.pool.as_ref().is_some_and(|p| p.pending() > 0)
     }
     pub(crate) fn stats(&self) -> Stats {
         let atlas = self.glyphs.as_ref().map_or_else(Default::default, Glyphs::stats);

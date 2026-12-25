@@ -1,5 +1,6 @@
 // Host for the core: the platform adapters (W10) plus wake, blob progress and the "blob is stored" signal.
 import type { App, Host } from '../api';
+import type { KeptBlobRequest } from '../media/types';
 import type { Platform } from '../platform';
 
 export interface HostEvents {
@@ -7,6 +8,8 @@ export interface HostEvents {
   /** A blob is in IndexedDB; tell the core and the player. */
   blobStored(board: string, hash: string): void;
   progress(hash: string, fraction: number | null): void;
+  /** Fetches, opens and checks a kept blob off this thread; absent where no worker should do it. */
+  fetchKept?(blob: KeptBlobRequest): Promise<Uint8Array>;
   /** The core stored a blob of its own (an added image) that was not in the store yet; it is there now. */
   blobAdded?(board: string, hash: string): void;
 }
@@ -35,7 +38,8 @@ export function createHost(platform: Platform, events: HostEvents): AppHost {
   // checks for every blob) is never the open board: taking it made a drop look boardless, so the media worker did not
   // store the image and it waited behind every other IndexedDB write (mf8).
   const learn = (b: string) => { if (b) board = b; };
-  return {
+  const fetchKept = events.fetchKept;
+  const host: AppHost = {
     board: () => board,
     now: () => p.now(),
     storeWrite: (name, bytes) => { if (name !== NAME_FILE) p.storeWrite(name, bytes); },
@@ -90,6 +94,28 @@ export function createHost(platform: Platform, events: HostEvents): AppHost {
     blobSize: (b, hash) => p.blobSize(b, hash),
     wake: () => events.wake(),
   };
+  if (fetchKept) {
+    host.blobFetch = async (b, hash, url, key, blobId, max) => {
+      learn(b);
+      events.progress(hash, 0);
+      let bytes: Uint8Array;
+      try {
+        bytes = await fetchKept({ url, key, blobId, hash, max });
+      } catch (why) {
+        events.progress(hash, null);
+        throw why;
+      }
+      // Already here by another way meanwhile: the store has nothing to write.
+      const sink = host.blobOpen(b, hash, bytes.length);
+      if (sink >= 0) {
+        const taken = host.blobWrite(sink, bytes) !== false;
+        host.blobClose(sink, taken);
+        if (!taken) throw 'failed';
+      } else if (!host.blobHas(b, hash)) throw 'failed';
+      return bytes.length;
+    };
+  }
+  return host;
 }
 
 /** Tells the core a stored blob is ready, outside of any core call. */

@@ -17,6 +17,7 @@ import { assetBase, bootCard, DEFAULT_NAME, type BootCard } from './boot';
 import { IDENTITY_EDIT } from '../canvas/edit-output';
 import { workerEditSource } from '../canvas/svg';
 import { createMediaWorkerPool } from '../media';
+import { createKeptFetcher } from '../media/keptFetcher';
 import { downloadBlob, type OutputSources } from './clipboard';
 import { createEffects } from './effects';
 import { scheduleCanvasFonts } from './fonts';
@@ -116,8 +117,12 @@ export async function mountViewer(
   let wokeEarly = false;
   const wake = () => { if (input) input.wake(); else wokeEarly = true; };
 
+  // A phone keeps this to the page: another copy of the core's memory can cost it the tab.
+  const kept = wasmModule && !platform.phone && typeof Worker !== 'undefined' ? createKeptFetcher(wasmModule) : null;
+
   const host = createHost(platform, {
     wake,
+    fetchKept: kept ? (blob) => kept.fetch(blob) : undefined,
     blobStored(board, hash) {
       if (app) readyBlob(app, board, hash);
       player?.blobReady(hash);

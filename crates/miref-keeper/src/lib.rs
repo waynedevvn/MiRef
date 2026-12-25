@@ -15,6 +15,7 @@ pub mod metrics;
 pub mod relay;
 pub mod server;
 pub mod store;
+pub mod web_blobs;
 
 use crate::blobs::{BlobBackend, DiskBlobBackend};
 use crate::board::{Board, Caller, Target};
@@ -1021,17 +1022,41 @@ impl Keeper {
         if let Err(why) = board.check_subscriber(&caller, now_ms) {
             return BlobGetStart::Refused { why };
         }
+        self.open_blob(&req.keep, &req.id, req.offset, now_ms)
+    }
+
+    /// Whether `caller` may read `keep`'s blobs now (what a pass is given for, see `web_blobs`).
+    pub fn may_read_blobs(&mut self, caller: &Caller, keep: &[u8; 16], now_ms: u64) -> std::result::Result<(), u8> {
+        if self.bans.is_node_banned(&caller.node) || self.bans.is_board_banned(keep) { return Err(REASON_BANNED); }
+        self.evict_if_removed(keep);
+        let board = self.boards.get_mut(keep).ok_or(REASON_NOT_KEPT)?;
+        if board.is_off() { return Err(REASON_TURNED_OFF); }
+        board.check_subscriber(caller, now_ms).map(|_| ())
+    }
+
+    /// A read with a valid pass: the reader was checked when it got the pass, the board is checked now.
+    pub fn begin_pass_get(&mut self, keep: &[u8; 16], id: &[u8; 16], offset: u64, now_ms: u64) -> BlobGetStart {
+        if self.bans.is_board_banned(keep) { return BlobGetStart::Refused { why: REASON_BANNED }; }
+        self.evict_if_removed(keep);
+        match self.boards.get(keep) {
+            None => BlobGetStart::Refused { why: REASON_NOT_KEPT },
+            Some(board) if board.is_off() => BlobGetStart::Refused { why: REASON_TURNED_OFF },
+            Some(_) => self.open_blob(keep, id, offset, now_ms),
+        }
+    }
+
+    fn open_blob(&mut self, keep: &[u8; 16], id: &[u8; 16], offset: u64, now_ms: u64) -> BlobGetStart {
         if !self.traffic.allows_blob_get(now_ms, self.limits.monthly_traffic_bytes) {
             return BlobGetStart::Refused { why: REASON_BUSY };
         }
-        let Some(total) = self.blobs.size(&req.keep, &req.id).ok().flatten() else {
+        let Some(total) = self.blobs.size(keep, id).ok().flatten() else {
             return BlobGetStart::Missing;
         };
-        if req.offset > total {
+        if offset > total {
             return BlobGetStart::Refused { why: REASON_BAD_REQUEST };
         }
-        match self.blobs.open_read(&req.keep, &req.id, req.offset) {
-            Ok(Some(reader)) => BlobGetStart::Ok { total, offset: req.offset, reader },
+        match self.blobs.open_read(keep, id, offset) {
+            Ok(Some(reader)) => BlobGetStart::Ok { total, offset, reader },
             Ok(None) => BlobGetStart::Missing,
             Err(_) => BlobGetStart::Refused { why: REASON_BAD_REQUEST },
         }

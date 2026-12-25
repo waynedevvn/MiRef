@@ -17,7 +17,7 @@ use ref_keep::entry::{Entry, KIND_SNAPSHOT, KIND_UPDATE, Payload, open_entry, se
 use ref_keep::keys::{keep_id, keep_salt, prev_keys_seal, seal, seal_vv};
 use ref_keep::record::{AccountEntry, Acl, Head, KeeperAddr, NodeEntry, SignedKeep, sign};
 use ref_keep::wire::{
-    self as kwire, ACCOUNT_NEEDED, ACCOUNT_OFF, BlobGet, BlobGetResp, BlobPut, BlobPutResp,
+    self as kwire, ACCOUNT_NEEDED, ACCOUNT_OFF, BlobGet, BlobGetResp, BlobPassResp, BlobPut, BlobPutResp,
     BlobReq, CardRow, FromKeeper, REASON_BANNED, REASON_NO_WRITE, REASON_NOT_ALLOWED, REASON_NOT_KEPT,
     REASON_OK, REASON_OVER_LIMIT, REASON_SIGN_IN_NEEDED, REASON_STALE_REV, ToKeeper,
 };
@@ -65,6 +65,7 @@ async fn start_server_with_account(
         bind_udp: None,
         limits,
         metrics_addr: None,
+        web_blobs: Some(("127.0.0.1:0".parse().unwrap(), "https://example.com/pic".into())),
         account,
         r2: None,
     })
@@ -156,10 +157,30 @@ impl TestClient {
         Ok((resp, data))
     }
 
+    /// The web address of `keep`'s blobs.
+    async fn blob_pass(&self, keep: [u8; 16]) -> Result<BlobPassResp> {
+        let (mut send, mut recv) = self.conn.open_bi().await?;
+        let req = kwire::encode(&BlobReq::Pass(keep))?;
+        send.write_all(&(req.len() as u32).to_be_bytes()).await?;
+        send.write_all(&req).await?;
+        send.finish()?;
+        read_framed(&mut recv).await
+    }
+
     async fn close(self) {
         self.conn.close(0u32.into(), b"done");
         self.ep.close().await;
     }
+}
+
+async fn http_get(addr: SocketAddr, path: &str, more: &str) -> (String, Vec<u8>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: h\r\n{more}\r\n").as_bytes()).await.unwrap();
+    let mut all = Vec::new();
+    tokio::time::timeout(IO_TIMEOUT, s.read_to_end(&mut all)).await.unwrap().unwrap();
+    let end = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    (String::from_utf8(all[..end].to_vec()).unwrap(), all.split_off(end))
 }
 
 async fn read_framed<T: serde::de::DeserializeOwned>(r: &mut RecvStream) -> Result<T> {
@@ -456,6 +477,30 @@ async fn test_3_blob_upload_and_download_exact_ciphertext() {
     assert_eq!(get_resp, BlobGetResp::Ok { total: ct.len() as u64, offset: 0 });
     assert_eq!(downloaded, ct);
 
+    // The same over the web: only somebody who has the board open gets an address, and it opens this board's blobs.
+    let c_other = TestClient::connect(&signing_key(22), server.endpoint_addr()).await.unwrap();
+    assert_eq!(c_other.blob_pass(kid).await.unwrap(), BlobPassResp::Refused { why: REASON_NOT_ALLOWED });
+    let BlobPassResp::Ok { url, ttl_ms } = c_dl.blob_pass(kid).await.unwrap() else { panic!("no address") };
+    assert!(ttl_ms >= 60_000);
+    // The web server in front takes its own prefix off.
+    let path = url.strip_prefix("https://example.com/pic").unwrap();
+    let web = server.web_blobs_addr().unwrap();
+    let (head, body) = http_get(web, &format!("{path}{}", encode_hex(&bid)), "").await;
+    assert!(head.starts_with("HTTP/1.1 200 ") && head.contains(&format!("Content-Length: {}\r\n", ct.len())), "{head}");
+    assert_eq!(body, ct);
+    let (head, body) = http_get(web, &format!("{path}{}", encode_hex(&bid)), "Range: bytes=70000-\r\n").await;
+    assert!(head.starts_with("HTTP/1.1 206 ") && head.contains(&format!("Content-Range: bytes 70000-{}/{}\r\n", ct.len() - 1, ct.len())), "{head}");
+    assert_eq!(body, ct[70_000..]);
+    let made_up = path.replacen(&path[1..5], "ffff", 1);
+    for (path, status) in [
+        (format!("{path}{}", "0".repeat(32)), "404"), (format!("{path}../secret"), "404"), (format!("{path}{}/x", encode_hex(&bid)), "404"),
+        (format!("{made_up}{}", encode_hex(&bid)), "403"), ("/".into(), "403"),
+    ] {
+        let (head, body) = http_get(web, &path, "").await;
+        assert!(head.starts_with(&format!("HTTP/1.1 {status} ")) && body.is_empty(), "{path}: {head}");
+    }
+
+    c_other.close().await;
     c_up.close().await;
     c_dl.close().await;
     server.shutdown().await;

@@ -2705,6 +2705,13 @@ mod wasm_api {
         obj.into()
     }
 
+    /// For the media worker: the file in a kept blob's ciphertext, checked against its hash.
+    #[wasm_bindgen(js_name = openKeptBlob)]
+    pub fn open_kept_blob_js(key: &[u8], id: &[u8], hash: &str, ciphertext: &[u8]) -> Result<Vec<u8>, JsValue> {
+        let (Ok(key), Ok(id)) = (key.try_into(), id.try_into()) else { return Err("bad key".into()) };
+        ref_sync::open_kept_blob(key, id, hash, ciphertext).map_err(|e| e.to_string().into())
+    }
+
     fn adjust_blob_location<'a>(host: &dyn HostPort, board: &'a str, asset: &str) -> Option<(&'a str, u64)> {
         host.blob_size(board, asset).map(|size| (board, size))
             .or_else(|| host.blob_size("", asset).map(|size| ("", size)))

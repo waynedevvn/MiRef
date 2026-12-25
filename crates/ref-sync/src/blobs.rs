@@ -78,6 +78,24 @@ pub trait BlobIo: MaybeSendSync + 'static {
         let _ = (board, hash, offset);
         Box::pin(async { Ok(None) })
     }
+    /// Fetch the kept blob `(board, hash)` from `url`, open it ([`crate::open_kept_blob`]) and store it, all away from
+    /// this thread; resolves with its plain size. `None`: this store has no such place. Browsers only.
+    fn fetch_elsewhere(&self, board: &str, hash: &str, url: &str, key: &[u8; 32], id: &[u8; 16], max_bytes: u64)
+        -> Option<BoxFuture<'static, std::result::Result<u64, Elsewhere>>>
+    {
+        let _ = (board, hash, url, key, id, max_bytes);
+        None
+    }
+}
+
+/// Why [`BlobIo::fetch_elsewhere`] brought nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Elsewhere {
+    /// The address is over: ask for a new one.
+    Expired,
+    /// Too large to hold in one piece: read it in pieces instead.
+    Large,
+    Failed,
 }
 
 /// The peer does not have the blob (or may not serve it to us).

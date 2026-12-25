@@ -199,6 +199,8 @@ export class TextureCache {
   private blobs = new Map<string, Blob>();
   /** Assets whose blob is not stored yet: not asked again until `blobReady`. */
   private missing = new Set<string>();
+  /** How often each original arrived: one that comes while a decode is looking for it must not count as missing. */
+  private arrivals = new Map<string, number>();
   /** Native sizes learned from file headers. */
   private natives = new Map<string, [number, number]>();
   private generation = 0;
@@ -239,6 +241,7 @@ export class TextureCache {
 
   /** The original arrived: try it again. */
   blobReady(hash: string) {
+    this.arrivals.set(hash, (this.arrivals.get(hash) ?? 0) + 1);
     if (this.missing.delete(hash)) this.onChange();
   }
 
@@ -393,6 +396,7 @@ export class TextureCache {
     const { req, side } = job;
     const stale = () => this.dead || gen !== this.generation || signal.aborted || !this.wanted.has(prefix);
     let bitmap: ImageBitmap | undefined;
+    const arrived = this.arrivals.get(req.asset);
     try {
       const usesMips = !req.nearest && side >= MIP_MIN && side <= MIP_MAX;
       let blob = usesMips ? await this.mipFor(req.asset, side) : undefined;
@@ -404,7 +408,8 @@ export class TextureCache {
       }
       if (stale()) return;
       if (!blob) {
-        this.missing.add(req.asset);
+        if (this.arrivals.get(req.asset) === arrived) this.missing.add(req.asset);
+        else this.onChange(); // it came after we looked: ask again in the next frame
         return;
       }
       const aspect = req.width / Math.max(1e-6, req.height);

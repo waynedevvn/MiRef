@@ -317,6 +317,17 @@ pub struct BlobPut {
 pub enum BlobReq {
     Get(BlobGet),
     Put(BlobPut),
+    /// Ask for a web address under which a browser may read this board's blobs for a while. A keeper that does not
+    /// know the question, or has no such address, resets the stream.
+    Pass([u8; 16]),
+}
+
+/// Keeper reply to [`BlobReq::Pass`]: `GET <url><blob id, 32 hex>` answers with the ciphertext (`Range: bytes=N-` to
+/// resume). The address itself is the permission, so it lasts only `ttl_ms`; it opens nothing but ciphertext.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlobPassResp {
+    Ok { url: String, ttl_ms: u32 },
+    Refused { why: u8 },
 }
 
 /// Keeper reply to [`BlobGet`]; `Ok` is followed by raw ciphertext bytes `offset..total`.

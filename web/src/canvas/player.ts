@@ -107,6 +107,8 @@ interface View {
   graphics?: Graphics;
   // image
   placeholder?: Graphics;
+  /** Since when the picture is awaited. */
+  waitingSince?: number;
   progress?: Graphics;
   sprite?: Sprite;
   mask?: Graphics;
@@ -122,6 +124,12 @@ interface View {
 }
 
 const PLACEHOLDER = { dark: 0x343941, light: 0xe0e3e8 };
+/** Stand-ins of pictures on their way: a frame this often, and none once nothing came for this long. */
+const PULSE_FRAME_MS = 40;
+const PULSE_REST_MS = 10_000;
+const REDUCED_MOTION = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+const n0 = (v: number) => (Number.isFinite(v) ? v : 0);
+
 const PROGRESS = { dark: 0x6b7280, light: 0xa3aab6 };
 const FADE_MS = 120;
 /** Text is rastered at the exact zoom step once the zoom has not moved for this long. */
@@ -161,6 +169,9 @@ export class FramePlayer {
   private textPending = false;
   private lastCamera = '';
   private progress = new Map<string, number>();
+  /** When a piece of any picture last came, and the timer of the next pulse of the stand-ins. */
+  private lastPieceAt = 0;
+  private pulseTimer?: ReturnType<typeof setTimeout>;
   private lost = false;
   private contextLostCount = 0;
   private restores = 0;
@@ -342,6 +353,7 @@ export class FramePlayer {
   /** The original of `hash` is stored now (after `App.blobReady`). */
   blobReady(hash: string) {
     this.progress.delete(hash);
+    this.lastPieceAt = performance.now();
     this.cache.blobReady(hash);
     this.media.blobReady(hash);
     this.requestRender();
@@ -454,6 +466,7 @@ export class FramePlayer {
 
   /** Download progress 0..1 of a missing blob, null when unknown. Shown on its placeholder. */
   setProgress(hash: string, fraction: number | null) {
+    this.lastPieceAt = performance.now();
     if (fraction == null) this.progress.delete(hash);
     else this.progress.set(hash, Math.max(0, Math.min(1, fraction)));
     this.requestRender();
@@ -901,6 +914,7 @@ export class FramePlayer {
     const nearVisible: string[] = [];
     const mediaCands: MediaCandidate[] = [];
     let animating = false;
+    let waiting = false;
     this.drawn = 0;
     this.runsDrawn = 0;
     this.syncTextMode();
@@ -981,6 +995,13 @@ export class FramePlayer {
       } else if (v.sprite) v.sprite.alpha = alphaOf(v.node.tint);
       // Only stands in for a picture that is not here yet: behind one with see-through parts it would show for good.
       if (v.placeholder) v.placeholder.visible = !v.sprite?.visible || v.fadeFrom !== undefined;
+      // On its way: the stand-in breathes, each picture a little after its neighbour. It rests once nothing comes.
+      if (v.placeholder) {
+        if (tex) v.waitingSince = undefined; else v.waitingSince ??= now;
+        const comes = !tex && !REDUCED_MOTION() && now - Math.max(this.lastPieceAt, v.waitingSince ?? 0) < PULSE_REST_MS;
+        v.placeholder.alpha = comes ? 0.72 + 0.28 * Math.cos(now / 260 - (n0(v.node.world[4]) + n0(v.node.world[5])) / 180) : 1;
+        waiting ||= comes;
+      }
       this.drawProgress(v, op, req.scale);
     }
     // Evict first, so nothing destroyed this frame stays bound during render().
@@ -1013,6 +1034,10 @@ export class FramePlayer {
     }
 
     if (animating || this.media.playing()) this.requestRender();
+    else if (waiting) {
+      clearTimeout(this.pulseTimer);
+      this.pulseTimer = setTimeout(() => this.requestRender(), PULSE_FRAME_MS);
+    }
     if (this.textPending) {
       clearTimeout(this.settleTimer);
       const settleDelay = SETTLE_MS - (now - this.lastScaleAt) + 1;

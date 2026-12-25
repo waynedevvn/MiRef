@@ -63,6 +63,35 @@ describe('TextureCache levels', () => {
   });
 });
 
+describe('TextureCache and pictures still on their way', () => {
+  it('asks again for a picture that arrives while it is being looked for', async () => {
+    let stored: Blob | undefined;
+    let answer: (() => void) | undefined;
+    let looked = 0, changes = 0;
+    const renderer = { name: 'webgl', texture: { initSource() {} } } as unknown as Renderer;
+    const asked: number[] = [];
+    const c = new TextureCache(renderer, {
+      // The store looks, finds nothing, and its answer takes a while.
+      blob: () => { looked += 1; const now = stored; return new Promise((r) => { answer = () => r(now); }); },
+    }, () => { changes += 1; }, budgetsFor(false), 1, undefined,
+    { decode: (async (r: Asked) => { asked.push(r.side); throw new Error('stop'); }) as never, destroy() {} });
+    frame(c, req());
+    await flush();
+    stored = new Blob([new Uint8Array([1])]);
+    c.blobReady('a');
+    answer!();
+    await flush();
+    expect(c.isMissing('a')).toBe(false);
+    expect(changes).toBeGreaterThan(0);
+    frame(c, req());
+    await flush();
+    answer!();
+    await flush();
+    await flush();
+    expect([looked, asked.length]).toEqual([2, 1]);
+  });
+});
+
 describe('level helpers', () => {
   it('pow2Ceil, sideForBytes, and bytesForSide', () => {
     expect(pow2Ceil(800)).toBe(1024);

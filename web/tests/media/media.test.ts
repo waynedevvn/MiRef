@@ -9,6 +9,8 @@ import { sizeFromHeader } from '../../src/canvas/image-size';
 import { createMockApp } from '../../src/mock';
 import { BlobStore, openDb } from '../../src/platform';
 import { putBlobFromWorker, StorageQuotaError } from '../../src/platform/worker';
+import { createKeptFetcher } from '../../src/media/keptFetcher';
+import { fetchKeptBlob, MAX_KEPT_FETCH } from '../../src/media/media.worker';
 import {
   attachMediaIn,
   createMediaWorkerPool,
@@ -753,5 +755,39 @@ describe('attachMediaIn (batching, refusal before reading, worker errors, picker
     expect(drop.text).toBe(payload);
     expect(drop.files).toEqual([]);
     media.destroy();
+  });
+});
+
+describe('kept blobs opened in a worker', () => {
+  const blob = { url: 'https://x/pic/p/1', key: new Uint8Array(32), blobId: new Uint8Array(16), hash: 'h', max: 1e9 };
+  const answer = (status: number, body: Uint8Array | null, length = body?.length ?? 0) => (async () =>
+    new Response(body as BodyInit | null, { status, headers: { 'content-length': String(length) } })) as unknown as typeof fetch;
+
+  it('opens what came, and says why when nothing did', async () => {
+    const open = vi.fn((_k: Uint8Array, _i: Uint8Array, _h: string, ct: Uint8Array) => ct.map((b) => b + 1));
+    expect([...await fetchKeptBlob(blob, open, answer(200, new Uint8Array([1, 2])))]).toEqual([2, 3]);
+    await expect(fetchKeptBlob(blob, open, answer(403, null))).rejects.toBe('expired');
+    await expect(fetchKeptBlob(blob, open, answer(503, null))).rejects.toBe('failed');
+    await expect(fetchKeptBlob(blob, open, answer(200, new Uint8Array(1), MAX_KEPT_FETCH + 1))).rejects.toBe('large');
+    await expect(fetchKeptBlob({ ...blob, max: 1 }, open, answer(200, new Uint8Array(2)))).rejects.toBe('large');
+    await expect(fetchKeptBlob(blob, () => { throw new Error('bad'); }, answer(200, new Uint8Array(2)))).rejects.toThrow('bad');
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets the workers go once nothing is asked, and starts new ones later', async () => {
+    vi.useFakeTimers();
+    try {
+      let made = 0, gone = 0;
+      const pool = () => { made += 1; return { fetchKept: async () => new Uint8Array(1), destroy: () => { gone += 1; } } as never; };
+      const kept = createKeptFetcher({} as WebAssembly.Module, pool, 1000);
+      await Promise.all([kept.fetch(blob), kept.fetch(blob)]);
+      expect([made, gone]).toEqual([1, 0]);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect([made, gone]).toEqual([1, 1]);
+      await kept.fetch(blob);
+      kept.destroy();
+      expect([made, gone]).toEqual([2, 2]);
+      await expect(kept.fetch(blob)).rejects.toBe('failed');
+    } finally { vi.useRealTimers(); }
   });
 });

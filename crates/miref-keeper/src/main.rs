@@ -22,7 +22,7 @@ use std::path::PathBuf;
 
 const USAGE: &str = "\
 usage:
-  miref-keeper serve --data <dir> --key <file> [--relay <url>] [--bind-udp <port>] [--founders <file>] [--limits <file>] [--metrics <addr>] [--accounts off|required] [--client-id <id>[,<id>...]] [--account-key <file>] [--certs <file>] [--r2 <file>]
+  miref-keeper serve --data <dir> --key <file> [--relay <url>] [--bind-udp <port>] [--founders <file>] [--limits <file>] [--metrics <addr>] [--web-blobs <addr> --web-blobs-url <https url>] [--accounts off|required] [--client-id <id>[,<id>...]] [--account-key <file>] [--certs <file>] [--r2 <file>]
   miref-keeper ls --data <dir>
   miref-keeper rm <keep id> --data <dir>
   miref-keeper ban <keep id or node id> --data <dir>
@@ -44,6 +44,7 @@ struct ServeArgs {
     founders: Option<PathBuf>,
     limits: Option<PathBuf>,
     metrics: Option<SocketAddr>,
+    web_blobs: Option<(SocketAddr, String)>,
     accounts: Option<AccountsMode>,
     client_ids: Vec<String>,
     account_key: Option<PathBuf>,
@@ -133,6 +134,7 @@ fn run_serve(args: ServeArgs) -> Result<()> {
         bind_udp: args.bind_udp,
         limits,
         metrics_addr: args.metrics,
+        web_blobs: args.web_blobs,
         account,
         r2,
     };
@@ -230,6 +232,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cmd> {
             let mut founders = None;
             let mut limits = None;
             let mut metrics = None;
+            let (mut web_blobs, mut web_blobs_url) = (None, None);
             let mut accounts = None;
             let mut client_ids = Vec::new();
             let mut account_key = None;
@@ -252,6 +255,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cmd> {
                     }
                     "--founders" => founders = Some(PathBuf::from(val()?)),
                     "--limits" => limits = Some(PathBuf::from(val()?)),
+                    "--web-blobs" => {
+                        let s = val()?;
+                        web_blobs = Some(s.parse::<SocketAddr>().with_context(|| format!("bad --web-blobs {s:?}"))?);
+                    }
+                    "--web-blobs-url" => web_blobs_url = Some(val()?),
                     "--metrics" => {
                         let s = val()?;
                         metrics = Some(s.parse::<SocketAddr>().with_context(|| format!("bad --metrics {s:?}"))?);
@@ -286,6 +294,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cmd> {
                 founders,
                 limits,
                 metrics,
+                web_blobs: match (web_blobs, web_blobs_url) {
+                    (Some(addr), Some(url)) => Some((addr, url)),
+                    (None, None) => None,
+                    _ => bail!("--web-blobs and --web-blobs-url go together\n{USAGE}"),
+                },
                 accounts,
                 client_ids,
                 account_key,

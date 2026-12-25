@@ -32,7 +32,15 @@ pub trait HostPort: 'static {
         let _ = (board, hash, offset, length);
         Box::pin(async { None })
     }
+    /// `Host.blobFetch`: a worker fetches a kept blob, opens and checks it, and the shell stores it. `None`: no worker.
+    fn blob_fetch(&self, board: &str, hash: &str, url: &str, key: &[u8; 32], id: &[u8; 16], max: u64) -> Option<BlobFetchFuture> {
+        let _ = (board, hash, url, key, id, max);
+        None
+    }
 }
+
+/// Plain size of a blob the shell fetched and stored itself.
+pub type BlobFetchFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, ref_sync::Elsewhere>>>>;
 
 /// Validated startup options decoded from JS `StartOptions`.
 pub struct ParsedStartOptions {
@@ -47,7 +55,7 @@ pub struct ParsedStartOptions {
 
 #[cfg(target_arch = "wasm32")]
 pub mod js {
-    use super::{BlobReadFuture, HostPort, ParsedStartOptions};
+    use super::{BlobFetchFuture, BlobReadFuture, HostPort, ParsedStartOptions};
     use ref_core::library::MediaLimits;
     use crate::input::decode_platform;
     use js_sys::{Array, Function, Map, Reflect, Uint8Array};
@@ -69,6 +77,7 @@ pub mod js {
         blob_put: Option<Function>,
         blob_read: Option<Function>,
         blob_size: Option<Function>,
+        blob_fetch: Option<Function>,
     }
 
     fn require_fn(obj: &JsValue, name: &str) -> Result<Function, JsValue> {
@@ -98,12 +107,33 @@ pub mod js {
                 blob_put: optional_fn(&host, "blobPut"),
                 blob_read: optional_fn(&host, "blobRead"),
                 blob_size: optional_fn(&host, "blobSize"),
+                blob_fetch: optional_fn(&host, "blobFetch"),
                 this: host,
             })
         }
     }
 
     impl HostPort for JsHost {
+        fn blob_fetch(&self, board: &str, hash: &str, url: &str, key: &[u8; 32], id: &[u8; 16], max: u64) -> Option<BlobFetchFuture> {
+            use ref_sync::Elsewhere;
+            let args = Array::of2(&board.into(), &hash.into());
+            args.push(&url.into());
+            args.push(&Uint8Array::from(&key[..]).into());
+            args.push(&Uint8Array::from(&id[..]).into());
+            args.push(&(max as f64).into());
+            let answer = self.blob_fetch.as_ref()?.apply(&self.this, &args).ok()?.dyn_into::<js_sys::Promise>().ok()?;
+            Some(Box::pin(async move {
+                match wasm_bindgen_futures::JsFuture::from(answer).await {
+                    Ok(size) => size.as_f64().filter(|n| *n >= 0.).map(|n| n as u64).ok_or(Elsewhere::Failed),
+                    Err(e) => Err(match e.as_string().as_deref() {
+                        Some("expired") => Elsewhere::Expired,
+                        Some("large") => Elsewhere::Large,
+                        _ => Elsewhere::Failed,
+                    }),
+                }
+            }))
+        }
+
         fn now_ms(&self) -> u64 {
             let Ok(val) = self.now.call0(&self.this) else {
                 return 0;

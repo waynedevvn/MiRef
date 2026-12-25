@@ -5,6 +5,7 @@ import { editedPng } from '../canvas/edit-output';
 import { StorageQuotaError } from '../platform/worker';
 import { prepareInWorker, toOwnedBytes } from './media.worker';
 import type {
+  KeptBlobRequest,
   MediaWorkerDeps,
   MediaWorkerPool,
   PreparedFile,
@@ -38,6 +39,12 @@ interface PendingJob {
 interface PendingEdit {
   resolve: (png: Blob) => void;
   reject: (err: Error) => void;
+}
+
+interface PendingFetch {
+  resolve: (bytes: Uint8Array) => void;
+  /** A `KeptBlobError`, not an Error: the core reads it. */
+  reject: (why: unknown) => void;
 }
 
 interface WorkerSlot {
@@ -80,6 +87,7 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Cpu
   const slots: WorkerSlot[] = [];
   const jobs = new Map<number, PendingJob>();
   const edits = new Map<number, PendingEdit>();
+  const fetches = new Map<number, PendingFetch>();
   let wasmModule: WebAssembly.Module | undefined = options.wasmModule;
   let seq = 0;
   let broken = false;
@@ -97,6 +105,14 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Cpu
           edits.delete(msg.id);
           if (msg.out) job?.resolve(msg.out);
           else job?.reject(new Error(msg.error || 'Edit failed'));
+          return;
+        }
+        if (msg.kind === 'fetched') {
+          slot.inFlight.delete(msg.id);
+          const job = fetches.get(msg.id);
+          fetches.delete(msg.id);
+          if (msg.bytes) job?.resolve(msg.bytes);
+          else job?.reject(msg.error ?? 'failed');
           return;
         }
         if (msg.kind !== 'result') return;
@@ -120,6 +136,8 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Cpu
         broken = true;
         const err = new Error(ev.message || 'Media worker error');
         for (const id of slot.inFlight) {
+          fetches.get(id)?.reject('failed');
+          fetches.delete(id);
           const job = jobs.get(id) ?? edits.get(id);
           if (job) {
             jobs.delete(id);
@@ -219,6 +237,24 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Cpu
         slot.worker.postMessage({ kind: 'edit', id, source, edit }, transfer);
       });
     },
+    fetchKept(blob: KeptBlobRequest): Promise<Uint8Array> {
+      if (destroyed || options.localDeps || broken || typeof Worker === 'undefined') return Promise.reject('failed');
+      if (slots.length === 0) {
+        try {
+          spawn();
+        } catch {
+          broken = true;
+          return Promise.reject('failed');
+        }
+      }
+      const id = ++seq;
+      const slot = pickSlot();
+      return new Promise<Uint8Array>((resolve, reject) => {
+        fetches.set(id, { resolve, reject });
+        slot.inFlight.add(id);
+        slot.worker.postMessage({ kind: 'fetch', id, blob });
+      });
+    },
     destroy() {
       if (destroyed) return;
       destroyed = true;
@@ -226,8 +262,10 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Cpu
       for (const s of slots) s.worker.terminate();
       slots.length = 0;
       for (const j of [...jobs.values(), ...edits.values()]) j.reject(new Error('Media worker pool closed'));
+      for (const j of fetches.values()) j.reject('failed');
       jobs.clear();
       edits.clear();
+      fetches.clear();
     },
   };
   livePools.add(pool);

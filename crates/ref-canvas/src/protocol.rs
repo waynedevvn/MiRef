@@ -196,7 +196,7 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, Error> {
                 let size = [r.positive(true)?, r.positive(true)?];
                 let crop = r.floats()?;
                 let flags = r.u8()?;
-                if flags & !0x3f != 0 || crop[2] < 0. || crop[3] < 0. { return Err(Error("Invalid image flags or crop")); }
+                if flags & !0x7f != 0 || crop[2] < 0. || crop[3] < 0. { return Err(Error("Invalid image flags or crop")); }
                 let adjust = if flags & 0x08 != 0 {
                     let values = r.floats::<12>()?;
                     let [exposure, contrast, highlights, shadows, saturation, temperature, tint,
@@ -311,7 +311,7 @@ mod tests {
     #[test]
     fn markup_render_decodes_shaped_image_payloads() {
         let points = [[0.25_f32, 0.], [1., 0.], [0.5, 1.]];
-        for flags in [0x11, 0x21] {
+        for flags in [0x11, 0x21, 0x51] {
             let mut body = vec![4];
             body.extend(7u32.to_le_bytes());
             body.extend([0, 0]);

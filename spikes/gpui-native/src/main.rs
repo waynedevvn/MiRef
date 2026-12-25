@@ -1627,6 +1627,7 @@ impl Studio {
 
     /// `performanceMode`, `cpuAllocationPct` and `useScreenColorProfile`: canvas modes plus the media worker share.
     fn apply_perf(mode: &str, cpu_pct: u8, screen_profile: bool) {
+        ref_canvas::set_reduced_motion(crate::platform::reduced_motion());
         ref_canvas::configure_perf(mode, cpu_pct, screen_profile);
         media_prep::set_cpu_allocation_pct(cpu_pct);
     }

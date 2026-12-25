@@ -101,6 +101,8 @@ pub struct State {
     pub(crate) lan_fallback: BTreeSet<String>,
     pub(crate) local_cursor: Option<[f64; 2]>,
     pub(crate) loading_shown: bool,
+    /// [`pictures_come`] at the last tick.
+    pictures_come: bool,
     /// The page is hidden: teammates see neither a pointer nor a selection until it shows again.
     pub(crate) away: bool,
     pub(crate) local_drag_rect: Option<[f64; 4]>,
@@ -1534,6 +1536,13 @@ pub fn tick(core: &mut Core) -> Vec<Effect> {
     // The loading line comes after a moment and goes when nothing arrives any more.
     let loading = load_progress(core).is_some();
     if std::mem::replace(&mut core.sync.loading_shown, loading) != loading { effects.push(Effect::View); }
+    // The last one who has the pictures left, or the first one came: what stands in for them changes.
+    let come = pictures_come(core);
+    if std::mem::replace(&mut core.sync.pictures_come, come) != come
+        && open_session(core).is_some_and(|s| !s.want.is_empty())
+    {
+        effects.push(Effect::BoardChanged);
+    }
     effects.extend(crate::panels::import_progress::tick(core));
     // Catch-up entries whose last one did not come: import them before the keep state is saved.
     for entry in keep::take_held(core) {
@@ -2978,6 +2987,26 @@ fn confirm_pending_upload(core: &mut Core, board: &str, hash: &str) -> bool {
     }
     core.sync.confirmed_blobs.entry(board.to_owned()).or_default().insert(hash.to_owned());
     remove_pending_upload(core, board, hash)
+}
+
+/// The original `hash` of the open board is wanted and somebody who may have it is connected: it is on its way.
+pub fn picture_arriving(core: &Core, hash: &str) -> bool {
+    pictures_come(core) && open_session(core).is_some_and(|s| s.want.contains(hash))
+}
+
+/// Said on a picture that is wanted while nobody who has it is there.
+pub const NOT_LOADED: &str = crate::i18n::tr_key("Not loaded yet");
+
+/// The original `hash` of the open board is wanted, whoever is there now.
+pub fn picture_wanted(core: &Core, hash: &str) -> bool {
+    open_session(core).is_some_and(|s| s.want.contains(hash))
+}
+
+fn open_session(core: &Core) -> Option<&Session> { core.sync.sessions.get(core.board_id.as_deref()?) }
+
+fn pictures_come(core: &Core) -> bool {
+    open_session(core).is_some_and(|s| !s.peers.is_empty())
+        || core.board_id.as_deref().is_some_and(|id| keep::answers(core, id))
 }
 
 /// Pictures of the open board that are here, of how many, and how far along the rest is.
@@ -4659,8 +4688,16 @@ pub(crate) mod tests {
         progress(&mut guest, 'b', 60);
         clock.set(clock.get() + LOAD_SHOW_MS);
         assert!(load_progress(&guest).is_some());
+        // Nobody who has them is here: they are wanted, but not on their way; the board is drawn again when that changes.
+        assert!(picture_wanted(&guest, &hash('c')) && !picture_arriving(&guest, &hash('c')));
+        tick(&mut guest);
+        guest.sync.sessions.get_mut("board-1").unwrap().peers.insert("p".into(), Default::default());
+        assert!(picture_arriving(&guest, &hash('c')) && !picture_arriving(&guest, &hash('a')), "a is here already");
+        assert!(tick(&mut guest).contains(&Effect::BoardChanged));
+        assert!(!tick(&mut guest).contains(&Effect::BoardChanged));
         guest.sync.sessions.get_mut("board-1").unwrap().want.clear();
         assert_eq!(load_progress(&guest), None, "all here");
+        assert!(!picture_arriving(&guest, &hash('c')));
     }
 
     #[test]
@@ -5881,7 +5918,7 @@ pub(crate) mod tests {
 
         // 2
         #[test]
-        fn a_link_with_k_opens_the_keeper_at_once_and_one_without_k_probes_after_four_seconds() {
+        fn a_link_with_k_opens_the_keeper_at_once_and_one_without_k_probes_after_a_second() {
             let mut t = link_guest(access::Role::Editor);
             let keep = head(&t.rec).keep_id;
             // `k=` says the board is kept: no wait for the ticket peer (plan Q2: open within 3 s).
@@ -5895,7 +5932,7 @@ pub(crate) mod tests {
             // Without `k=`: the id comes from the ticket node.
             let mut g = Node::new(10);
             assert!(opens(&open_link_in(&mut g.core, url.split("&k=").next().unwrap(), false)).is_empty());
-            assert!(opens(&g.ticks(3_500)).is_empty());
+            assert!(opens(&g.ticks(500)).is_empty());
             let salt = ref_keep::keys::keep_salt(B);
             let from_ticket = ref_keep::keys::keep_id(&salt, &ref_keep::decode_hex_exact::<32>(&t.o.id()).unwrap());
             assert_eq!(opens(&g.ticks(500)), vec![from_ticket]);

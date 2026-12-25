@@ -24,32 +24,44 @@ export interface Core {
   installLocale?: (locale: string, json: string) => void;
 }
 
-/** Reads a copy of the download only to count it: the original response keeps the browser's cache of compiled code. */
-async function count(res: Response, onBytes: (bytes: number) => void): Promise<void> {
-  try {
-    const reader = res.clone().body?.getReader();
-    if (!reader) return;
-    for (let bytes = 0; ;) {
-      const { done, value } = await reader.read();
-      if (done) return;
-      onBytes(bytes += value.byteLength);
-    }
-  } catch { /* the compile reports a broken download */ }
+/** Reads a body to its end and says how many bytes came so far. */
+async function read(body: ReadableStream<Uint8Array>, onBytes?: (bytes: number) => void): Promise<Uint8Array[]> {
+  const reader = body.getReader();
+  const parts: Uint8Array[] = [];
+  for (let bytes = 0; ;) {
+    const { done, value } = await reader.read();
+    if (done) return parts;
+    parts.push(value);
+    onBytes?.(bytes += value.byteLength);
+  }
 }
 
-/** Compiles while the bytes stream in; falls back to a whole download when the server's type is not wasm. */
+/** Safari, and every browser on an iPhone or iPad. */
+function isWebKit(): boolean {
+  return /AppleWebKit\//.test(navigator.userAgent) && !/Chrome\//.test(navigator.userAgent);
+}
+
+/**
+ * Compiles while the bytes stream in. Safari gets the whole file first: on GitHub's Macs the page sometimes never came
+ * up with its streaming compile.
+ */
 async function compile(url: string, onBytes?: (bytes: number) => void): Promise<WebAssembly.Module> {
-  if (typeof WebAssembly.compileStreaming === 'function') {
+  if (!isWebKit() && typeof WebAssembly.compileStreaming === 'function') {
     try {
-      const res = await fetch(url);
-      if (onBytes) void count(res, onBytes);
-      return await WebAssembly.compileStreaming(res);
+      return await WebAssembly.compileStreaming(fetch(url).then((res) => {
+        // A copy is read only to count it: the original response keeps the browser's cache of compiled code.
+        const copy = onBytes && res.clone().body;
+        if (copy) read(copy, onBytes).catch(() => { /* the compile reports a broken download */ });
+        return res;
+      }));
     } catch (e) {
       console.warn('miref: streaming compile failed, compiling the whole file', e);
     }
   }
   const res = await fetch(url);
-  return WebAssembly.compile(await res.arrayBuffer());
+  if (!res.ok) throw new Error(`miref: the core did not load (${res.status})`);
+  const bytes = res.body ? await new Blob(await read(res.body, onBytes) as BlobPart[]).arrayBuffer() : await res.arrayBuffer();
+  return WebAssembly.compile(bytes);
 }
 
 /** Starts the download and streaming compile at once; resolves when the module is ready. */

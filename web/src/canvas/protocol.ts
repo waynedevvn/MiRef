@@ -400,7 +400,7 @@ export function decodeFrame(bytes: Uint8Array): DecodedFrame {
         const cropW = r.f32();
         const cropH = r.f32();
         const flags = r.u8();
-        if ((flags & ~0x3f) !== 0 || cropW < 0 || cropH < 0) {
+        if ((flags & ~0x7f) !== 0 || cropW < 0 || cropH < 0) {
           throw new Error('Invalid image flags or crop');
         }
         let adjust: Float32Array | undefined;

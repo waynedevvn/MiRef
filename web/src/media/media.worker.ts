@@ -6,7 +6,10 @@ import { editedPng } from '../canvas/edit-output';
 import { sizeFromHeader } from '../canvas/image-size';
 import { isQuotaError, putBlobFromWorker } from '../platform/worker';
 import type {
+  KeptBlobError,
+  KeptBlobRequest,
   MediaWorkerDeps,
+  OpenKeptBlob,
   PreparedFile,
   PreparedMeta,
   PrepareJobRequest,
@@ -19,6 +22,7 @@ interface WasmMediaExports {
   default: (input?: unknown) => Promise<unknown>;
   initSync?: (input: unknown) => unknown;
   prepareMedia?: PrepareMedia;
+  openKeptBlob?: OpenKeptBlob;
 }
 
 // Same optional glob pattern as web/src/app/wasm.ts so builds and tests work before E9 exports `prepareMedia`.
@@ -129,9 +133,30 @@ export async function prepareInWorker(
   return { name: req.name, bytes: req.bytes, meta, stored };
 }
 
+/** A blob is opened in one piece, so three copies of it exist for a moment: larger ones are read in pieces instead. */
+export const MAX_KEPT_FETCH = 32 * 1024 * 1024;
+const KEPT_TIMEOUT_MS = 120_000;
+
+export async function fetchKeptBlob(b: KeptBlobRequest, open: OpenKeptBlob | undefined, fetchFn: typeof fetch = fetch): Promise<Uint8Array> {
+  if (!open) throw 'failed' satisfies KeptBlobError;
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), KEPT_TIMEOUT_MS);
+  try {
+    const res = await fetchFn(b.url, { credentials: 'omit', cache: 'no-store', signal: abort.signal });
+    const size = Number(res.headers.get('content-length') ?? NaN);
+    const refused: KeptBlobError | null = res.status === 403 ? 'expired' : !res.ok ? 'failed'
+      : !(size <= Math.min(b.max, MAX_KEPT_FETCH)) ? 'large' : null;
+    if (refused) { abort.abort(); throw refused; }
+    return toOwnedBytes(open(b.key, b.blobId, b.hash, new Uint8Array(await res.arrayBuffer())));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // ---- Worker global entry point ----
 
 let wasmPreparePromise: Promise<PrepareMediaLike | undefined> | null = null;
+let openKept: OpenKeptBlob | undefined;
 let fallbackHash = false;
 let releaseInit: () => void = () => {};
 /** Resolves on the first `init`: `prepare` jobs wait for it so wasm starts once, with the pool's module. */
@@ -149,6 +174,7 @@ async function initWasmPrepare(wasmModule?: WebAssembly.Module): Promise<Prepare
     } else {
       await mod.default();
     }
+    openKept = mod.openKeptBlob;
     if (typeof mod.prepareMedia === 'function') {
       return mod.prepareMedia;
     }
@@ -182,6 +208,17 @@ if (typeof (globalThis as { WorkerGlobalScope?: unknown }).WorkerGlobalScope !==
         scope.postMessage({ kind: 'edited', id: msg.id, out: await editedPng(msg.source, msg.edit) });
       } catch (err) {
         scope.postMessage({ kind: 'edited', id: msg.id, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+    if (msg.kind === 'fetch') {
+      try {
+        await initGate;
+        await wasmPreparePromise!;
+        const bytes = await fetchKeptBlob(msg.blob, openKept);
+        scope.postMessage({ kind: 'fetched', id: msg.id, bytes }, [bytes.buffer as ArrayBuffer]);
+      } catch (err) {
+        scope.postMessage({ kind: 'fetched', id: msg.id, error: err === 'expired' || err === 'large' ? err : 'failed' });
       }
       return;
     }

@@ -23,7 +23,7 @@ pub const KEEP_FLUSH_LIVE_MS: u64 = 2_000;
 /// Wait before an `Append` while no live peer is confirmed.
 pub const KEEP_FLUSH_SOLO_MS: u64 = 200;
 /// Wait with no ticket peer answer before probing the keeper (spec 8.6, D8).
-pub const KEEP_PROBE_WAIT_MS: u64 = 4_000;
+pub const KEEP_PROBE_WAIT_MS: u64 = 1_000;
 /// Largest number of signer candidates tried during a D8 probe.
 pub const MAX_PROBE_CANDIDATES: usize = 8;
 /// Log size after which a writer uploads a snapshot.

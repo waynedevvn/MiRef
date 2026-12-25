@@ -619,6 +619,18 @@ impl ref_sync::BlobIo for WebBlobIo {
         })
     }
 
+    fn fetch_elsewhere(&self, board: &str, hash: &str, url: &str, key: &[u8; 32], id: &[u8; 16], max: u64)
+        -> Option<ref_sync::BoxFuture<'static, Result<u64, ref_sync::Elsewhere>>>
+    {
+        let fetched = self.host.blob_fetch(board, hash, url, key, id, max)?;
+        let (store, board, hash) = (self.store.clone(), board.to_owned(), hash.to_owned());
+        Some(Box::pin(async move {
+            let size = fetched.await?;
+            store.borrow_mut().mark_blob_landed(&board, &hash);
+            Ok(size)
+        }))
+    }
+
     /// Serve a stored blob in [`SERVE_SLICE`] reads through `Host.blobRead`; the size comes from
     /// `Host.blobSize` (the store's index), so the bytes are never all in wasm memory at once.
     fn open_source(

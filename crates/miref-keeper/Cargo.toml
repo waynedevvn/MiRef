@@ -13,6 +13,7 @@ anyhow = "1"
 base64 = "0.22"
 blake3 = "1"
 iroh = "1.5.0"
+noq-proto = { version = "1.5.0", default-features = false }
 libc = "0.2"
 postcard = { version = "1", features = ["use-std"] }
 ref-keep = { path = "../ref-keep" }

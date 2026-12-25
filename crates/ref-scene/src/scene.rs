@@ -201,6 +201,8 @@ struct MediaDraw<'a> {
     preview: bool,
     badge: Option<&'static str>,
     missing: Option<&'a str>,
+    /// Wanted and on its way: the canvas draws a moving stand-in and does not look for the file yet.
+    arriving: bool,
 }
 
 fn media_draw<'a>(core: &'a Core, item: &'a Item) -> MediaDraw<'a> {
@@ -213,13 +215,18 @@ fn media_draw<'a>(core: &'a Core, item: &'a Item) -> MediaDraw<'a> {
             preview: link.preview,
             badge: link.badge,
             missing: link.hash.is_none().then(|| display::missing_name(core, item)),
+            arriving: false,
         };
     }
     // Embedded images in the streaming web viewer continue to request their usual source.
     if cfg!(not(target_arch = "wasm32")) && ref_editor::valid_hash(hash)
         && !display::original_available(core, hash)
     {
-        return MediaDraw { missing: Some(display::missing_name(core, item)), ..MediaDraw::default() };
+        if ref_core::sync::picture_arriving(core, hash) {
+            return MediaDraw { source: Some(hash), arriving: true, ..MediaDraw::default() };
+        }
+        let badge = ref_core::sync::picture_wanted(core, hash).then_some(ref_core::sync::NOT_LOADED);
+        return MediaDraw { missing: Some(display::missing_name(core, item)), badge, ..MediaDraw::default() };
     }
     MediaDraw { source: Some(hash), ..MediaDraw::default() }
 }
@@ -828,7 +835,7 @@ impl SceneBuilder {
                 board::link_badge(f, index, item, cropping, None);
             }
             if let Some(source) = media.source {
-                board::media_content(f, index, item, cropping, source, media.preview);
+                board::media_content(f, index, item, cropping, source, media.preview, media.arriving);
             } else {
                 board::content(f, index, item, hide, cropping, style);
             }

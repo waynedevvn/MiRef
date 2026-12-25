@@ -22,7 +22,7 @@ use crate::rt::{self, Instant, MissedTickBehavior};
 use crate::PeerPath;
 use crate::wire::{self, Ctrl, LiveFrame, WirePresence};
 use crate::{
-    BlobPolicy, Command, EpSlot, Events, KeptBlob, MAX_KEEPER_BLOBS, MAX_LIVE_PRESENCE_BYTES, MAX_PARALLEL_BLOBS, Presence, SyncEvent, UserInfo,
+    BlobPolicy, Command, EpSlot, Events, KeptBlob, MAX_KEEPER_BLOBS, MAX_KEEPER_UPLOADS, MAX_LIVE_PRESENCE_BYTES, MAX_PARALLEL_BLOBS, Presence, SyncEvent, UserInfo,
     board_tag, decode_peer, lod, valid_board_id, valid_hash,
 };
 use iroh::endpoint::{Connection, PathList};
@@ -494,16 +494,46 @@ enum BlobFrom {
     Keeper,
 }
 
-/// Choose the highest-priority blob source (spec §11 + mesh rule L1):
-/// LAN peer > keeper > member device > guest (guests wait `BLOB_MEMBER_WAIT` while `members_first`).
-fn pick_blob_source<T: Copy>(members_first: bool, sources: &[(T, BlobTier)], held_for: Option<Duration>) -> BlobPick<T> {
-    let Some(&(id, tier)) = sources.iter().min_by_key(|(_, tier)| *tier) else {
-        return BlobPick::Nothing;
-    };
-    if tier != BlobTier::Guest {
-        return BlobPick::From(id);
+/// Most downloads one source of this kind gives this device at once. Every source keeps its own count, so a slow one
+/// is busy longer and is asked for fewer files: the load finds its balance without measuring anybody's line.
+const fn source_slots(tier: BlobTier) -> usize {
+    match tier {
+        BlobTier::Lan => crate::MAX_PARALLEL_BLOBS,
+        BlobTier::Keeper => crate::MAX_KEEPER_BLOBS,
+        BlobTier::Member => 8,
+        BlobTier::Guest => 3,
     }
-    if mesh::blob_source_ok(members_first, false, held_for) { BlobPick::From(id) } else { BlobPick::Hold }
+}
+
+/// Choose where a blob comes from (spec §11 + mesh rule L1). `sources`: who has it, and how many downloads from them
+/// already run. A LAN peer goes first, then the keeper. Everybody else who has it shares the work: the least busy one
+/// is asked. A blob only one guest has waits `BLOB_MEMBER_WAIT` while `members_first`, so that a picture somebody just
+/// pasted is not pulled out of them by all the others at once.
+fn pick_blob_source<T: Copy>(members_first: bool, sources: &[(T, BlobTier, usize)], held_for: Option<Duration>) -> BlobPick<T> {
+    let guests = sources.iter().filter(|(_, tier, _)| *tier == BlobTier::Guest).count();
+    if guests == sources.len() && guests == 1 && !mesh::blob_source_ok(members_first, false, held_for) {
+        return BlobPick::Hold;
+    }
+    sources
+        .iter()
+        .filter(|(_, tier, busy)| *busy < source_slots(*tier))
+        .min_by_key(|(_, tier, busy)| match tier {
+            BlobTier::Lan => (0, *busy, 0),
+            BlobTier::Keeper => (1, *busy, 0),
+            // Shares of their slots, in 24ths; a member wins a draw.
+            tier => (2, *busy * 24 / source_slots(*tier), *tier as usize),
+        })
+        .map_or(BlobPick::Nothing, |(id, ..)| BlobPick::From(*id))
+}
+
+/// Several devices that want the same pictures from one another ask for them in different orders, so each soon has
+/// something the others miss (as torrents do). The order is stable for one device.
+fn spread_order(me: &EndpointId, hash: &str) -> [u8; 8] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(me.as_bytes()).update(hash.as_bytes());
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
+    out
 }
 
 /// The wait start of a blob after one pick: kept while held, cleared once it
@@ -2763,7 +2793,15 @@ impl Node {
             return None;
         }
         let lan_only = self.board_policy(board).is_lan_only();
-        let mut sources: Vec<(BlobFrom, BlobTier)> = self
+        let busy = |from: BlobFrom| {
+            self.fetching.values().filter(|f| **f == from).count()
+                + starts.iter().filter(|s| match (&s.target, from) {
+                    (BlobTarget::Peer(id, _), BlobFrom::Peer(of)) => *id == of,
+                    (BlobTarget::Keeper { .. }, BlobFrom::Keeper) => true,
+                    _ => false,
+                }).count()
+        };
+        let mut sources: Vec<(BlobFrom, BlobTier, usize)> = self
             .peers
             .iter()
             .filter(|(id, p)| {
@@ -2772,7 +2810,7 @@ impl Node {
                     && p.haves.get(board).is_some_and(|h| h.contains(hash))
                     && self.failed.get(&(BlobFrom::Peer(**id), hash.to_owned())).is_none_or(|until| *until <= now)
             })
-            .map(|(id, _)| (BlobFrom::Peer(*id), self.peer_blob_tier(board, id, now)))
+            .map(|(id, _)| (BlobFrom::Peer(*id), self.peer_blob_tier(board, id, now), busy(BlobFrom::Peer(*id))))
             .collect();
 
         let keeper_blob = if keeper_slots_left > 0
@@ -2784,7 +2822,7 @@ impl Node {
             None
         };
         if keeper_blob.is_some() {
-            sources.push((BlobFrom::Keeper, BlobTier::Keeper));
+            sources.push((BlobFrom::Keeper, BlobTier::Keeper, busy(BlobFrom::Keeper)));
         }
 
         let held_for = self.blob_held.get(&key).map(|t| now.saturating_duration_since(*t));
@@ -2804,7 +2842,26 @@ impl Node {
         })
     }
 
-    /// Start downloads (up to MAX_PARALLEL_BLOBS) and keeper uploads (within MAX_KEEPER_BLOBS).
+    /// [`spread_order`] for the boards whose pictures come from other people; what is on screen stays first.
+    fn spread(&self, mut candidates: Vec<(String, String)>) -> Vec<(String, String)> {
+        let shared: HashSet<&str> = self.boards.keys().map(String::as_str)
+            .filter(|b| self.peers.values().filter(|p| p.boards.contains(*b)).count() >= 2)
+            .collect();
+        if shared.is_empty() { return candidates; }
+        let shown: HashSet<(&str, &str)> = self.priority.iter()
+            .flat_map(|(b, list)| list.iter().map(move |h| (b.as_str(), h.as_str()))).collect();
+        // A stable sort: boards keep their order, and one that is not shared keeps its own.
+        let place: HashMap<String, usize> = candidates.iter().rev().enumerate().map(|(i, (b, _))| (b.clone(), i)).collect();
+        candidates.sort_by_cached_key(|(b, h)| {
+            let key = if shared.contains(b.as_str()) && self.keeper.downloadable(b, h).is_none() {
+                (!shown.contains(&(b.as_str(), h.as_str())), spread_order(&self.me, h))
+            } else { (false, [0; 8]) };
+            (std::cmp::Reverse(place[b]), key)
+        });
+        candidates
+    }
+
+    /// Start downloads (up to MAX_PARALLEL_BLOBS) and keeper uploads (within MAX_KEEPER_UPLOADS).
     fn schedule(&mut self) {
         let now = Instant::now();
         let mut starts = vec![];
@@ -2817,6 +2874,7 @@ impl Node {
             &self.priority_order,
             |b, h| self.cfg.blobs.has(b, h),
         );
+        let candidates = self.spread(candidates);
         let mut members_first: HashMap<&str, bool> = HashMap::new();
         let base_keeper_streams = self.keeper_active_streams();
         let mut queued_keeper_starts = 0usize;
@@ -2860,10 +2918,12 @@ impl Node {
                     self.fetching.insert((board.clone(), hash.clone()), BlobFrom::Keeper);
                     let known_plain_len = self.keeper.plain_lens.get(&(board.clone(), hash.clone())).copied();
                     let max_blob_bytes = self.keeper.max_blob_bytes();
+                    let web = self.keeper.web_passes();
                     let (tx, store, events) = (self.tx.clone(), self.cfg.blobs.clone(), self.events.clone());
                     rt::spawn(async move {
                         let report = keeper::fetch_blob(
                             conn,
+                            web,
                             keep,
                             board.clone(),
                             blob,
@@ -2884,8 +2944,8 @@ impl Node {
                 }
             }
         }
-        // Schedule pending keeper uploads within MAX_KEEPER_BLOBS.
-        while self.keeper_active_streams() < MAX_KEEPER_BLOBS {
+        // Schedule pending keeper uploads within MAX_KEEPER_UPLOADS.
+        while self.keeper.uploading.len() < MAX_KEEPER_UPLOADS && self.keeper_active_streams() < MAX_KEEPER_BLOBS {
             let Some(conn) = self.keeper.conn() else { break };
             let Some((board, keep, blob)) = self.keeper.next_upload(now) else { break };
             let hash = blob.hash.clone();
@@ -3538,7 +3598,7 @@ mod tests {
     fn a_blob_source_must_be_a_member_while_one_is_connected_until_the_wait_is_over() {
         // Spec §11 order: LAN peer > keeper > member > guest (after BLOB_MEMBER_WAIT when members_first).
         let (lan, keeper, member, guest) =
-            ((1, BlobTier::Lan), (2, BlobTier::Keeper), (3, BlobTier::Member), (4, BlobTier::Guest));
+            ((1, BlobTier::Lan, 0), (2, BlobTier::Keeper, 0), (3, BlobTier::Member, 0), (4, BlobTier::Guest, 0));
         let after = Some(mesh::BLOB_MEMBER_WAIT);
         assert_eq!(pick_blob_source(true, &[guest], None), BlobPick::Hold);
         assert_eq!(pick_blob_source(true, &[guest], after), BlobPick::From(4));
@@ -3548,6 +3608,49 @@ mod tests {
         assert_eq!(pick_blob_source(true, &[guest, member, keeper], None), BlobPick::From(2));
         assert_eq!(pick_blob_source(true, &[guest, member], None), BlobPick::From(3));
         assert_eq!(pick_blob_source::<u8>(true, &[], after), BlobPick::Nothing);
+        // Two guests have it: no wait, and the free one is asked.
+        assert_eq!(pick_blob_source(true, &[(4, BlobTier::Guest, 1), (5, BlobTier::Guest, 0)], None), BlobPick::From(5));
+        // The owner is busy: the guests who have it help. Once everybody is busy it waits for a free place.
+        assert_eq!(pick_blob_source(true, &[(3, BlobTier::Member, 1), guest], None), BlobPick::From(4));
+        assert_eq!(pick_blob_source(true, &[(3, BlobTier::Member, 1), (4, BlobTier::Guest, 1)], None), BlobPick::From(3));
+        assert_eq!(pick_blob_source(true, &[(3, BlobTier::Member, 8), (4, BlobTier::Guest, 3)], None), BlobPick::Nothing);
+        assert_eq!(pick_blob_source(true, &[(2, BlobTier::Keeper, crate::MAX_KEEPER_BLOBS), member], None), BlobPick::From(3));
+    }
+
+    /// One owner, four people opening the board together, every file the same size: with one order for all the owner
+    /// sends everything four times; asking in different orders and from one another it sends little more than once.
+    #[test]
+    fn people_opening_a_board_together_take_the_load_off_its_owner() {
+        let files: Vec<String> = (0..60).map(|i| blake3::hash(&[i as u8]).to_hex().to_string()).collect();
+        let ids: Vec<EndpointId> = (1..=4u8).map(|i| iroh::SecretKey::from_bytes(&[i; 32]).public()).collect();
+        let sent_by_owner = |spread: bool| {
+            let mut have: Vec<HashSet<&str>> = vec![HashSet::new(); 4];
+            let (mut sent, mut rounds) = (0, 0);
+            while have.iter().any(|h| h.len() < files.len()) {
+                rounds += 1;
+                assert!(rounds < 1000);
+                let mut got = Vec::new();
+                for (me, id) in ids.iter().enumerate() {
+                    let mut order: Vec<&str> = files.iter().map(String::as_str).filter(|f| !have[me].contains(f)).collect();
+                    if spread { order.sort_by_key(|f| spread_order(id, f)); }
+                    let mut busy = [0usize; 5];
+                    for f in order {
+                        let mut sources = vec![(4usize, BlobTier::Member, busy[4])];
+                        sources.extend((0..4).filter(|o| *o != me && have[*o].contains(f)).map(|o| (o, BlobTier::Guest, busy[o])));
+                        if let BlobPick::From(from) = pick_blob_source(true, &sources, None) {
+                            busy[from] += 1;
+                            sent += usize::from(from == 4);
+                            got.push((me, f));
+                        }
+                    }
+                }
+                for (me, f) in got { have[me].insert(f); }
+            }
+            (sent, rounds)
+        };
+        let (alone, together) = (sent_by_owner(false), sent_by_owner(true));
+        assert!(together.0 * 10 <= alone.0 * 7 && together.1 <= alone.1, "{alone:?} {together:?}");
+        eprintln!("owner sends {} files in {} rounds in one order, {} in {} when spread", alone.0, alone.1, together.0, together.1);
     }
 
     #[test]

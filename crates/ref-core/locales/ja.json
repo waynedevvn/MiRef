@@ -1464,6 +1464,7 @@
   "Board closed": "ボードは閉じています",
   "Others can join while you have it open.": "開いている間、他の人が参加できます。",
   "Loading pictures": "画像を読み込み中",
+  "Not loaded yet": "まだ読み込まれていません",
   "Shared boards": "共有ボード",
   "Your shared boards": "共有ボードを見る",
   "{name} can join once you open {board}.": "{board}を開くと{name}が参加できます。",
