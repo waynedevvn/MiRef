@@ -300,8 +300,11 @@ fn copy_now(core: &mut Core, board: &str, pick: &Pick) -> anyhow::Result<Vec<Eff
     let (mut effects, url, body) = make_url(core, board, pick)?;
     if let Some(url) = url {
         core.setting_drafts.insert(COPY_DONE_KEY.into(), board.to_owned());
-        let body = if local_only(core, board) { tr("This link works nearby.") } else { body };
-        toasts::push_notice(core, tr("Link copied"), body);
+        if local_only(core, board) {
+            toasts::push_warn(core, tr("Link copied"), tr("Only people on your network can open it."));
+        } else {
+            toasts::push_notice(core, tr("Link copied"), body);
+        }
         effects.push(Effect::Copy(url));
     }
     if !effects.contains(&Effect::View) {
@@ -742,6 +745,9 @@ enum GuestStep {
     Ended,
 }
 
+/// Reaching the owner takes longer than this: say what the wait is for.
+const LOOKING_MS: u64 = 3_000;
+
 /// Where a join stands: one heading and at most one line.
 pub(crate) struct GuestState {
     step: GuestStep,
@@ -777,20 +783,22 @@ pub(crate) fn guest_state(core: &Core, board: &str) -> GuestState {
     if sync::board_error(core, board).is_some() {
         return state(GuestStep::Failed, tr("Can't connect"), Some(tr("Check your internet.")));
     }
-    if access::is_unreachable(core, pending) {
-        if access::held_link_ticket(core, board).is_some_and(|t| sync::peer_ticket_relay(t).is_none()) {
-            return state(
-                GuestStep::LocalOnly,
-                tr("Link unavailable"),
-                Some(tr("Ask for a new one.")),
-            );
+    if access::is_unreachable(core, board, pending) {
+        if access::is_nearby_link(core, board) {
+            return state(GuestStep::LocalOnly, tr("Can't reach the owner"), Some(tr("This link only works on their network.")));
         }
         return state(GuestStep::Away, tr("Owner offline"), None);
     }
     if pending.waiting_for_approval(core.device.now_ms()) {
         return state(GuestStep::Waiting, tr("Waiting for approval"), None);
     }
-    state(GuestStep::Connecting, tr("Connecting…"), None)
+    let waited = core.device.now_ms().saturating_sub(pending.since);
+    let detail = if pending.asked_at.is_some() || keep::answers(core, board) {
+        Some(tr("Getting board…"))
+    } else {
+        (waited >= LOOKING_MS).then(|| tr("Waiting for the owner's device…"))
+    };
+    state(GuestStep::Connecting, tr("Connecting…"), detail)
 }
 
 /// Try to reach the owner of a pending join again.
@@ -838,12 +846,12 @@ fn build_guest_waiting(core: &Core, board: &str) -> Node {
     // A viewer has no board list to go back to: an ended join has nothing to close.
     let viewer = !core.caps.library;
     let (mark, detail) = match state.step {
-        GuestStep::Connecting => (BoardMark::Opening, tr("This takes a few seconds.")),
+        GuestStep::Connecting => (BoardMark::Opening, state.detail.map_or(tr("Connecting…"), Into::into)),
         GuestStep::Password => (BoardMark::Locked, tr("Ask the person who sent the link.")),
         GuestStep::Failed => (BoardMark::Problem, tr("Check your internet.")),
         GuestStep::Away => (BoardMark::Waiting, tr("Keep MiRef open or try later.")),
         GuestStep::Waiting => (BoardMark::Waiting, tr("The board opens once you are let in.")),
-        GuestStep::LocalOnly => (BoardMark::Ended, tr("Ask for a new one.")),
+        GuestStep::LocalOnly => (BoardMark::Problem, tr("This link only works on their network.")),
         GuestStep::Ended if state.heading == tr("Request declined") => (BoardMark::Ended, tr("Talk to the owner if you need this board.")),
         GuestStep::Ended => (BoardMark::Ended, state.detail.map_or("".into(), Into::into)),
     };
@@ -865,7 +873,7 @@ fn build_guest_waiting(core: &Core, board: &str) -> Node {
         GuestStep::Password => Vec::new(),
         GuestStep::Connecting if viewer && !core.access.pending.contains_key(board) => Vec::new(),
         GuestStep::Connecting => vec![cancel(&tr("Cancel"))],
-        GuestStep::Failed | GuestStep::Away => vec![
+        GuestStep::Failed | GuestStep::Away | GuestStep::LocalOnly => vec![
             cancel(&tr("Cancel")),
             action_btn("share:try-again", &tr("Try again"), None, ButtonKind::Gold, false),
         ],
@@ -876,12 +884,16 @@ fn build_guest_waiting(core: &Core, board: &str) -> Node {
             }
             foot
         }
-        GuestStep::LocalOnly | GuestStep::Ended if viewer =>
+        GuestStep::Ended if viewer =>
             vec![action_btn("share:boards", &tr("Your shared boards"), None, ButtonKind::Surface, false)],
-        GuestStep::LocalOnly => vec![action_btn("share:cancel-request", &tr("Close"), None, ButtonKind::Surface, false)],
         GuestStep::Ended => vec![action_btn("share:done", &tr("Close"), None, ButtonKind::Surface, false)],
     });
-    let mut children = vec![join_card("share:wait-card", mark, text("share:waiting", heading), line, field_node, actions)];
+    let mut card = join_card("share:wait-card", mark, text("share:waiting", heading), line, field_node, actions);
+    if state.step == GuestStep::Connecting {
+        // Right above the buttons. No size is known before the board is here, so the bar moves.
+        card.children.insert(card.children.len() - 1, Node::leaf("share:progress", Widget::Progress { percent: None }));
+    }
+    let mut children = vec![card];
     if state.step != GuestStep::Password {
         children.extend(account_row(core, board));
     }
@@ -991,7 +1003,8 @@ fn share_status(core: &Core, board: &str) -> Status {
         }
         if local_only(core, board) {
             return Status::new(online_word_label(OnlineWord::OnlyHere), BadgeTone::Warn)
-                .here(here);
+                .here(here)
+                .button("share:status:go-online", tr("Share online"));
         }
         if waits || owner_copy_blocked(core, Some(board)) {
             return preparing();
@@ -1061,7 +1074,8 @@ fn share_status(core: &Core, board: &str) -> Status {
         return Status::new(tr("Ready to share"), BadgeTone::Neutral);
     }
     if !sync::internet_mode(core) && owner {
-        return Status::new(online_word_label(OnlineWord::OnlyHere), BadgeTone::Warn);
+        return Status::new(online_word_label(OnlineWord::OnlyHere), BadgeTone::Warn)
+            .button("share:status:go-online", tr("Share online"));
     }
     // Shared and closed: links and people reach the online copy, or nobody until the board is open.
     if is_closed(core, board) && sync::config(core, board).lan && online_word(core, board).is_none() {
@@ -2180,6 +2194,10 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     if id == "share:status:turn-on" && value == Value::Click {
         return crate::panels::devices::toggle_saving_online(core, &board);
     }
+    // The setting "Only people on my network" is what keeps every link of this device on that network.
+    if id == "share:status:go-online" && value == Value::Click {
+        return crate::panels::settings::allow_internet(core);
+    }
     if id == "share:online:delete" && value == Value::Click {
         return crate::panels::devices::ask_delete_online(core, &board);
     }
@@ -2664,7 +2682,7 @@ pub(crate) mod tests {
                 &connecting.find("share:waiting").unwrap().widget,
                 Widget::Text { text, .. } if text == "Opening board…"
             ));
-            assert_eq!(shown(&connecting, "share:waiting-detail"), "This takes a few seconds.");
+            assert_eq!(shown(&connecting, "share:waiting-detail"), "Getting board…");
 
             let guest_node = guest.device.node_id();
             let reply = access::on_message(&mut owner, board, &guest_node, &bytes).unwrap();
@@ -3058,7 +3076,7 @@ pub(crate) mod tests {
         let fx = handle(&mut core, "share:copy", Value::Click);
         assert!(copy_fx(&fx).is_some());
         assert!(build(&core).unwrap().find("share:lan-confirm").is_none());
-        assert_eq!(core.sync.toasts.items.last().unwrap().body, "This link works nearby.");
+        assert_eq!(core.sync.toasts.items.last().unwrap().body, "Only people on your network can open it.");
         core.sync.ticket.clear();
         internet(&mut core, true);
         let fx = handle(&mut core, "share:copy", Value::Click);
@@ -3117,13 +3135,15 @@ pub(crate) mod tests {
             guest.board_id = Some("board-2".into());
             guest.dialog = Some(Panel::Share);
             assert_eq!(shown(&build(&guest).unwrap(), "share:waiting"), "Opening board…");
+            clock.set(clock.get() + 6_000);
+            let early = shown(&build(&guest).unwrap(), "share:waiting");
+            assert_eq!(early == "Opening board…", sync::peer_ticket_relay(&ticket).is_some(), "{early}");
             clock.set(clock.get() + 10 * 60_000);
             let tree = build(&guest).unwrap();
             shown_for.push((shown(&tree, "share:waiting"), tree.find("share:waiting-detail").map(|_| shown(&tree, "share:waiting-detail")).unwrap_or_default(), tree.find("share:try-again").is_some()));
         }
         assert_eq!(shown_for, vec![
-            ("Link unavailable".to_owned(),
-                "Ask for a new one.".to_owned(), false),
+            ("Can't reach the owner".to_owned(), "This link only works on their network.".to_owned(), true),
             ("Owner offline".to_owned(), "Keep MiRef open or try later.".to_owned(), true),
         ]);
     }
@@ -3192,7 +3212,7 @@ pub(crate) mod tests {
             let tree = build(core).unwrap();
             let card = tree.children[0].clone();
             assert!(matches!(card.id.as_str(), "share:wait-card" | "share:signin-card"), "{}", card.id);
-            card.children.iter().filter(|n| n.id != "share:password:input").map(|n| match &n.widget {
+            card.children.iter().filter(|n| !matches!(n.id.as_str(), "share:password:input" | "share:progress")).map(|n| match &n.widget {
                 Widget::BoardMark { .. } => "mark",
                 Widget::Text { .. } => "text",
                 Widget::Row { .. } => "actions",
@@ -3291,10 +3311,31 @@ pub(crate) mod tests {
         internet(&mut core, false);
         core.sync.firewall_blocked = true;
         core.platform = crate::Platform::Windows;
-        assert_eq!(status_line(&core), ("Only on this device".into(), BadgeTone::Warn, None));
+        assert_eq!(status_line(&core), ("Only on this device".into(), BadgeTone::Warn, Some("share:status:go-online".into())));
         let tree = build(&core).unwrap();
         assert!(tree.find("share:firewall-hint").is_none());
         assert!(tree.find("share:status:sub").is_none());
+        // One click and the links of this device work everywhere.
+        handle(&mut core, "share:status:go-online", Value::Click);
+        assert!(sync::internet_mode(&core));
+        assert_ne!(status_line(&core).0, "Only on this device");
+    }
+
+    #[test]
+    fn an_opening_board_says_what_it_waits_for() {
+        let owner = access_core(7).device.node_id();
+        let (mut guest, clock) = access::tests::core_with_clock(8);
+        sync::open_link(&mut guest, &sync::make_grant_link("board-2", &relay_ticket(&owner, RELAY), "lnk1", "sec1"));
+        guest.board_id = Some("board-2".into());
+        guest.dialog = Some(Panel::Share);
+        let line = |core: &Core| shown(&build(core).unwrap(), "share:waiting-detail");
+        assert_eq!(line(&guest), "Connecting…");
+        assert!(matches!(build(&guest).unwrap().find("share:progress").unwrap().widget, Widget::Progress { percent: None }));
+        clock.set(clock.get() + LOOKING_MS);
+        assert_eq!(line(&guest), "Waiting for the owner's device…");
+        guest.access.pending.get_mut("board-2").unwrap().asked_at = Some(clock.get());
+        assert_eq!(line(&guest), "Getting board…");
+        assert_eq!(shown(&build(&guest).unwrap(), "share:waiting"), "Opening board…");
     }
 
     #[test]

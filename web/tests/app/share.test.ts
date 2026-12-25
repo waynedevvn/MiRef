@@ -54,6 +54,28 @@ it('starts at once without a board in the address, and for a board opened from t
   }
 });
 
+it('says at once when a link only opens on the network of its owner', () => {
+  const invite = readFileSync(new URL('../../../website/b/boot.js', import.meta.url), 'utf8');
+  const node = '2a'.repeat(32);
+  const relay = `${node}01001868747470733a2f2f72656c61792e746573742e636f6d2f`;
+  for (const [ticket, keep, nearby] of [
+    [`${node}010100c0a80105c03e`, '', true], [`${node}010100c0a80105c03e`, `&k=${'0'.repeat(32)}`, false], [relay, '', false], [node, '', false],
+  ] as const) {
+    const elements = new Map<string, EventTarget & { textContent?: string }>();
+    const element = (id: string) => {
+      if (!elements.has(id)) elements.set(id, Object.assign(new EventTarget(), { hidden: true, style: {} }));
+      return elements.get(id)!;
+    };
+    const document = Object.assign(new EventTarget(), { getElementById: element, querySelector: () => null });
+    runInNewContext(invite, {
+      window: {}, document, navigator: { userAgent: 'Desktop' }, setTimeout: vi.fn(),
+      location: { pathname: '/b/board', search: '', hash: `#t=${ticket}&l=a&s=b${keep}`, origin: 'https://test.example' },
+    });
+    document.dispatchEvent(new Event('DOMContentLoaded'));
+    expect(element('lead').textContent === "It only opens on the owner's network.", ticket + keep).toBe(nearby);
+  }
+});
+
 function effectHarness(open: () => object | null) {
   const origin = 'https://test.example';
   const window = Object.assign(new EventTarget(), { location: { origin }, open });

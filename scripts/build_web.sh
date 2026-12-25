@@ -84,14 +84,16 @@ const viteHtml = fs.readFileSync(path.join(src, 'index.html'), 'utf8');
 const entry = (viteHtml.match(/<script[^>]+type="module"[^>]+src="\.\/([^"]+)"/) || [])[1];
 const css = (viteHtml.match(/<link[^>]+rel="stylesheet"[^>]+href="\.\/([^"]+)"/) || [])[1] || '';
 if (!entry) throw new Error('build_web: no entry script in the Vite index.html');
+// Bytes of the core once unpacked: the page shows how much of it is here.
+const size = Math.max(0, ...rows.filter(([n]) => n.endsWith('.wasm')).map(([, raw]) => raw));
 const page = fs.readFileSync(path.join(pageDir, 'index.html'), 'utf8');
-const slot = '<meta name="miref-web" content="" data-build="dev" data-entry="" data-css="">';
+const slot = '<meta name="miref-web" content="" data-build="dev" data-entry="" data-css="" data-size="">';
 if (!page.includes(slot)) throw new Error('build_web: website/b/index.html lost its miref-web meta');
 const pageOut = path.join(outRoot, 'b');
 fs.rmSync(pageOut, { recursive: true, force: true });
 fs.mkdirSync(pageOut, { recursive: true });
 fs.writeFileSync(path.join(pageOut, 'index.html'),
-  page.replace(slot, `<meta name="miref-web" content="/web/${build}/" data-build="${build}" data-entry="${entry}" data-css="${css}">`));
+  page.replace(slot, `<meta name="miref-web" content="/web/${build}/" data-build="${build}" data-entry="${entry}" data-css="${css}" data-size="${size}">`));
 fs.copyFileSync(path.join(pageDir, 'boot.js'), path.join(pageOut, 'boot.js'));
 const authOut = path.join(outRoot, 'auth');
 fs.mkdirSync(authOut, { recursive: true });

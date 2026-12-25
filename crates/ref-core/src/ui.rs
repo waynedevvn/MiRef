@@ -640,6 +640,11 @@ pub enum Widget {
         /// What it shows.
         state: BoardMark,
     },
+    /// A thin bar that fills while something loads.
+    Progress {
+        /// How much is done (0 to 100); `None` while that cannot be known: the bar moves.
+        percent: Option<u32>,
+    },
     /// Board library card with thumbnail preview frame (`.studio-card` + `.art-frame`).
     ThumbnailCard {
         /// Board title shown beneath the thumbnail.

@@ -3,66 +3,114 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#16171a">
+  <meta name="theme-color" content="#171513">
   <meta name="robots" content="noindex">
   <meta name="referrer" content="no-referrer">
   <title>You're invited to a board</title>
   <link rel="icon" type="image/svg+xml" href="/assets/miref-mark.svg?v=beta2">
-  <meta name="miref-web" content="" data-build="dev" data-entry="" data-css="">
+  <meta name="miref-web" content="" data-build="dev" data-entry="" data-css="" data-size="">
   <script src="/b/boot.js"></script>
-  <link rel="stylesheet" href="/styles.css?v=beta24">
   <style>
-    .invite { min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; }
-    .invite-card {
-      width: min(460px, 100%); background: var(--surface); border: 1px solid var(--line);
-      border-radius: 14px; box-shadow: var(--shadow); padding: 28px 24px; display: grid; gap: 16px;
+    /* The card the board itself opens with (share:wait-card in web/src/styles/ui.css): same size, place and colours,
+       so nothing jumps when the viewer takes over. The colours are web/src/styles/tokens.css. */
+    .invite {
+      --bg: #171513; --card: #23201d; --well: #1b1917; --raised: #2d2925; --hover: #35302b;
+      --edge: rgba(246, 235, 218, .17); --hair: rgba(246, 235, 218, .06); --top: rgba(255, 245, 230, .06);
+      --strong: #f6f1e9; --quiet: #a1978b; --blue: #7c9cff; --blue-hover: #9bb4ff; --blue-ink: #19283e;
+      --bad: #e58583; --shade: rgba(6, 5, 4, .48);
+      position: fixed; inset: 0; overflow: auto; box-sizing: border-box; padding: 16px;
+      display: flex; flex-direction: column; align-items: center; background: var(--bg); color: var(--strong);
+      font: 500 14px/20px "Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
     }
-    .invite-card h1 { font-size: 1.6rem; line-height: 1.2; letter-spacing: -.015em; margin: 0; }
-    .invite-card p { margin: 0; color: var(--muted); }
-    .invite-actions { display: flex; flex-wrap: wrap; gap: 10px; }
-    .invite-link {
-      font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted);
-      background: var(--surface-2); border-radius: 8px; padding: 8px 10px; overflow-wrap: anywhere;
-      max-height: 4.4em; overflow: hidden;
+    [data-theme="light"] .invite {
+      --bg: #f3f1ed; --card: #fcfaf7; --well: #ebe6de; --raised: #f0ece5; --hover: #e6e0d6;
+      --edge: rgba(24, 21, 18, .18); --hair: rgba(24, 21, 18, .08); --top: rgba(255, 255, 255, .7);
+      --strong: #1b1815; --quiet: #6c645b; --blue: #3b5bdb; --blue-hover: #2f4bc0; --blue-ink: #fff;
+      --bad: #b23a37; --shade: rgba(24, 21, 18, .1);
     }
-    .invite-note { font-size: 14px; }
-    .invite-error { color: #ff8a8a; }
+    .invite * { box-sizing: border-box; }
     .invite [hidden] { display: none !important; }
-    .invite-name { display: grid; gap: 8px; }
-    .invite-name label { font-weight: 600; }
+    .invite::before { content: ""; flex: 0 1 calc(50% - 148px); }
+    .invite-card {
+      flex: none; width: min(380px, 100%); overflow: hidden; border: 1px solid var(--edge); border-radius: 16px;
+      background: var(--card); box-shadow: inset 0 1px 0 var(--top), 0 2px 12px var(--shade);
+    }
+    .invite-main { min-height: 246px; padding: 30px 28px 26px; display: flex; flex-direction: column; align-items: center; text-align: center; }
+    .invite-main svg { display: block; flex: none; }
+    .invite h1 { margin: 14px 0 0; min-height: 24px; font-size: 18px; font-weight: 700; line-height: 24px; letter-spacing: -.01em; }
+    .invite p { font-variant-numeric: tabular-nums; margin: 6px 0 0; min-height: 20px; color: var(--quiet); }
+    .invite-actions { width: 100%; margin-top: 18px; display: flex; flex-wrap: wrap; gap: 8px; }
+    .invite-button {
+      flex: 1 1 130px; min-height: 44px; padding: 0 14px; display: inline-flex; align-items: center; justify-content: center;
+      border: 1px solid var(--edge); border-radius: 10px; background: var(--raised); color: var(--strong);
+      font: inherit; font-weight: 600; white-space: nowrap; text-decoration: none; cursor: pointer;
+    }
+    .invite-button:hover { background: var(--hover); }
+    .invite-button.is-first { border-color: transparent; background: var(--blue); color: var(--blue-ink); }
+    .invite-button.is-first:hover { background: var(--blue-hover); }
+    .invite-name { width: 100%; margin-top: 14px; }
     .invite-name input {
-      font: inherit; color: var(--text, inherit); background: var(--surface-2); border: 1px solid var(--line);
-      border-radius: 8px; padding: 10px 12px; min-height: 44px;
+      width: 100%; min-height: 44px; padding: 0 12px; border: 1px solid var(--edge); border-radius: 10px;
+      background: var(--well); color: inherit; font: inherit; font-size: 16px;
     }
-    .invite-copy { justify-self: start; font: inherit; font-size: 13px; color: var(--muted); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; }
-    .invite-busy::after {
-      content: ""; display: inline-block; width: .9em; height: .9em; margin-left: .5em; vertical-align: -.1em;
-      border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: invite-spin .8s linear infinite;
+    .invite-name input::placeholder { color: var(--quiet); }
+    .invite-name .invite-actions { margin-top: 10px; }
+    .invite-bar { position: relative; flex: none; width: 168px; height: 3px; margin-top: 9px; border-radius: 2px; overflow: hidden; background: var(--edge); }
+    .invite-bar span { position: absolute; inset: 0 auto 0 0; width: 40%; border-radius: 2px; background: var(--blue); animation: invite-bar 1.4s linear infinite; }
+    .invite-bar.is-known span { animation: none; transition: width .2s linear; }
+    .invite-foot { min-height: 52px; padding: 0 16px; display: flex; align-items: center; justify-content: space-between; border-top: 1px solid var(--hair); }
+    .invite-foot > * {
+      min-height: 44px; padding: 0 12px; display: inline-flex; align-items: center; border: 0; border-radius: 10px;
+      background: none; color: var(--quiet); font: inherit; font-size: 13px; text-decoration: none; cursor: pointer;
     }
-    @keyframes invite-spin { to { transform: rotate(360deg); } }
-    @media (prefers-reduced-motion: reduce) { .invite-busy::after { animation: none; } }
+    .invite-foot > :hover { color: var(--strong); }
+    .invite :is(a, button, input):focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+
+    /* The board mark of web/src/ui/widgets/BoardMark.svelte. */
+    .invite .frame { fill: var(--well); stroke: var(--edge); stroke-width: 1.5; }
+    .invite .gap { fill: var(--card); }
+    .invite .badge, .invite .sign { display: none; }
+    .invite .sign { stroke: #181512; stroke-width: 2; stroke-linecap: round; }
+    .is-problem .tile { opacity: .55; }
+    .is-problem .badge, .is-problem .sign { display: inline; }
+    .is-opening .tile { animation: invite-tile 1.6s ease-in-out infinite; }
+    .is-opening .tile:nth-of-type(3) { animation-delay: .2s; }
+    .is-opening .tile:nth-of-type(4) { animation-delay: .4s; }
+    .is-problem.is-bad p { color: var(--bad); }
+    @keyframes invite-tile { 0%, 100% { opacity: .25; } 40% { opacity: 1; } }
+    @keyframes invite-bar { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+    @media (prefers-reduced-motion: reduce) { .is-opening .tile, .invite-bar span { animation: none; } }
   </style>
 </head>
 <body>
   <main class="invite">
-    <section class="invite-card" aria-live="polite">
-      <a class="brand" href="/" aria-label="MiRef home">
-        <img class="for-dark" src="/assets/miref-wordmark.svg?v=beta2" alt="" width="122" height="36">
-        <img class="for-light" src="/assets/miref-wordmark-light.svg?v=beta2" alt="" width="122" height="36">
-      </a>
-      <h1 id="title">You're invited to a board</h1>
-      <p id="lead" hidden></p>
-      <div class="invite-actions">
-        <button id="view" class="button button-primary" type="button" hidden>Open in browser</button>
-        <a id="open" class="button button-secondary" href="#">Open in MiRef</a>
+    <section id="card" class="invite-card" aria-live="polite">
+      <div class="invite-main">
+        <svg width="80" height="64" viewBox="0 0 80 64" fill="none" aria-hidden="true">
+          <rect class="frame" x="5" y="3" width="66" height="50" rx="9" />
+          <rect class="tile" x="13" y="11" width="22" height="34" rx="3" fill="#df84a4" />
+          <rect class="tile" x="39" y="11" width="24" height="15" rx="3" fill="#67be94" />
+          <rect class="tile" x="39" y="30" width="24" height="15" rx="3" fill="#dca74e" />
+          <g class="badge"><circle class="gap" cx="67" cy="52" r="12.5" /><circle cx="67" cy="52" r="10" fill="#e0a952" /></g>
+          <path class="sign" d="M67 47v5.5M67 56.5v.01" />
+        </svg>
+        <h1 id="title">You're invited to a board</h1>
+        <p id="lead">Where do you want to open it?</p>
+        <div id="bar" class="invite-bar" role="progressbar" aria-label="Loading MiRef" hidden><span id="bar-fill"></span></div>
+        <div id="actions" class="invite-actions">
+          <button id="view" class="invite-button is-first" type="button" hidden>Open in browser</button>
+          <a id="open" class="invite-button" href="#">Open in MiRef</a>
+        </div>
+        <form id="name-form" class="invite-name" hidden>
+          <input id="guest-name" name="name" type="text" maxlength="64" autocomplete="nickname" placeholder="Your name" aria-label="Your name">
+          <div class="invite-actions"><button class="invite-button is-first" type="submit">Open board</button></div>
+        </form>
       </div>
-      <form id="name-form" class="invite-name" hidden>
-        <label for="guest-name">Your name</label>
-        <input id="guest-name" name="name" type="text" maxlength="64" autocomplete="nickname" placeholder="Your name">
-        <div class="invite-actions"><button class="button button-primary" type="submit">Open board</button></div>
-      </form>
-      <p class="invite-note">No MiRef yet? <a href="/">Download for Mac or Windows</a></p>
-      <button id="copy" class="invite-copy" type="button">Copy link</button>
+      <div id="foot" class="invite-foot">
+        <a href="/">Download MiRef</a>
+        <button id="copy" type="button">Copy link</button>
+      </div>
     </section>
   </main>
 </body>

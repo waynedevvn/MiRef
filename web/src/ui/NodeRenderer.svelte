@@ -21,6 +21,7 @@
     IconButtonWidget,
     IslandWidget,
     BoardMarkWidget,
+    ProgressWidget,
     KbdWidget,
     PopoverWidget,
     RowWidget,
@@ -67,6 +68,7 @@
   import Menu from './widgets/Menu.svelte';
   import Tabs from './widgets/Tabs.svelte';
   import BoardMark from './widgets/BoardMark.svelte';
+  import Progress from './widgets/Progress.svelte';
   import Kbd from './widgets/Kbd.svelte';
   import Stepper from './widgets/Stepper.svelte';
   import Custom from './widgets/Custom.svelte';
@@ -202,6 +204,8 @@
   <Tabs {node} widget={cast<TabsWidget>(node.widget)} {panel} />
 {:else if node.widget.type === 'boardMark'}
   <BoardMark {node} widget={cast<BoardMarkWidget>(node.widget)} />
+{:else if node.widget.type === 'progress'}
+  <Progress {node} widget={cast<ProgressWidget>(node.widget)} />
 {:else if node.widget.type === 'kbd'}
   <Kbd {node} widget={cast<KbdWidget>(node.widget)} />
 {:else if node.widget.type === 'stepper'}

@@ -371,6 +371,9 @@ fn render_join_card(
             (Widget::Text { text, tone }, _) => style_text(div(), theme::TYPE_CONTROL_BODY)
                 .mt(px(6.0)).h(px(20.0)).line_height(px(20.0)).whitespace_nowrap()
                 .text_color(col(if *tone == Tone::Error { theme::DANGER } else { theme::MUTED })).child(text.clone()).into_any_element(),
+            // In the space above the buttons, which stay where they are without it.
+            (Widget::Progress { .. }, _) => div().w(px(168.0)).mt(px(9.0)).mb(px(-12.0))
+                .child(render_node(studio, child, ctx, window, cx)).into_any_element(),
             (Widget::Field { .. }, _) => div().w_full().mt(px(14.0)).child(render_node(studio, child, ctx, window, cx)).into_any_element(),
             (Widget::Row { .. }, _) => div().w_full().mt(px(if has_field { 10.0 } else { 18.0 }))
                 .child(render_node(studio, child, ctx, window, cx)).into_any_element(),
@@ -379,6 +382,21 @@ fn render_join_card(
         card = card.child(line);
     }
     card.into_any_element()
+}
+
+/// A thin bar: filled to `percent`, or a piece that runs along it while the size is not known.
+fn render_progress(id: &str, percent: Option<u32>) -> AnyElement {
+    let piece = div().absolute().top_0().h_full().rounded_full().bg(col(theme::ACCENT));
+    let piece = match percent {
+        Some(done) => piece.left_0().w(relative(done.min(100) as f32 / 100.0)).into_any_element(),
+        None if crate::platform::reduced_motion() => piece.left(relative(0.3)).w(relative(0.4)).into_any_element(),
+        None => piece.w(relative(0.4)).with_animation(
+            SharedString::from(format!("progress-{id}")),
+            Animation::new(std::time::Duration::from_millis(1400)).repeat(),
+            |piece, delta| piece.left(relative(1.4 * delta - 0.4)),
+        ).into_any_element(),
+    };
+    div().relative().w_full().h(px(3.0)).rounded_full().overflow_hidden().bg(col(theme::LINE_STRONG)).child(piece).into_any_element()
 }
 
 /// The small board of the join card: three tiles and a badge.
@@ -1115,6 +1133,7 @@ fn render_node(
             render_slider(studio, &node.id, label, *value, *min, *max, display, *disabled, ctx.panel, cx)
         }
         Widget::BoardMark { state } => render_board_mark(*state),
+        Widget::Progress { percent } => render_progress(&node.id, *percent),
         Widget::Kbd { keys, boxed } => {
             if matches!(
                 node.id.as_str(),
@@ -3556,9 +3575,11 @@ fn render_island(
             .flex().justify_end().whitespace_nowrap().text_color(col(theme::INK)).child(text);
         return div()
             .id("ui-island-toasts-loading")
-            .w(px(264.0))
-            .h(px(34.0))
+            .relative()
+            .w(px(280.0))
+            .h(px(46.0))
             .px(px(theme::SPACE_14))
+            .pb(px(9.0))
             .rounded(px(theme::R_MD))
             .bg(col(theme::ISLAND_SOLID_FLOAT))
             .border_1()
@@ -3571,6 +3592,11 @@ fn render_island(
                 .whitespace_nowrap().text_color(col(theme::MUTED)).child(part(0)))
             .child(number(part(1)))
             .child(number(part(2)).w(px(36.0)))
+            .children(node.find("toasts:loading:bar").and_then(|bar| match bar.widget {
+                Widget::Progress { percent } => Some(div().absolute().left(px(theme::SPACE_14)).right(px(theme::SPACE_14))
+                    .bottom(px(9.0)).child(render_progress(&bar.id, percent))),
+                _ => None,
+            }))
             .into_any_element();
     }
     if node.id == "toasts:busy" {
@@ -5291,7 +5317,8 @@ fn render_dialog_frame(
         .bg(col(theme::ISLAND_SOLID))
         .border_1()
         .border_color(col(theme::LINE_STRONG))
-        .shadow(shadows_with_spec(&theme::SHADOW_DIALOG))
+        // Nothing lies behind the join card: a wide shadow on the empty dark window only shows as rings.
+        .shadow(shadows_with_spec(if bare { &theme::SHADOW_DIALOG[1..] } else { &theme::SHADOW_DIALOG }))
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())

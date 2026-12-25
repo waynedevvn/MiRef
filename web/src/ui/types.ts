@@ -271,6 +271,12 @@ export interface BoardMarkWidget {
   state: 'opening' | 'locked' | 'waiting' | 'problem' | 'ended';
 }
 
+export interface ProgressWidget {
+  type: 'progress';
+  /** 0 to 100; null while the size is not known. */
+  percent: number | null;
+}
+
 export interface KbdWidget {
   type: 'kbd';
   keys: string;
@@ -401,6 +407,7 @@ export type KnownWidget =
   | MenuWidget
   | TabsWidget
   | BoardMarkWidget
+  | ProgressWidget
   | KbdWidget
   | StepperWidget
   | GridWidget

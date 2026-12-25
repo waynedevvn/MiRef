@@ -1186,6 +1186,16 @@ pub(crate) fn access_pending(core: &Core, board: &str) -> bool {
     access::record(core, board).is_some_and(|r| head.access_rev < r.body.rev) || stale(core, board, &head, &acl)
 }
 
+/// The link that opened `board` named its online copy (`k=`).
+pub(crate) fn opened_by_link(core: &Core, board: &str) -> bool {
+    core.keep.run.get(board).is_some_and(|r| r.hinted)
+}
+
+/// The online copy of `board` answers this device now.
+pub(crate) fn answers(core: &Core, board: &str) -> bool {
+    core.keep.run.get(board).is_some_and(|r| r.opened && r.up)
+}
+
 /// A link guest whose link (opened with its `k=`) the keeper refused: the link expired or was revoked.
 pub(crate) fn link_refused(core: &Core, board: &str) -> bool {
     my_role(core, board).is_none()

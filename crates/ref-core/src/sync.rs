@@ -50,7 +50,7 @@ pub(crate) struct Session {
     held_live: Option<crate::live::LivePresence>,
     pub(crate) progress: BTreeMap<String, (u64, u64)>,
     /// Pictures are arriving: since when, and when the last piece came (ms).
-    arriving: Option<(u64, u64)>,
+    pub(crate) arriving: Option<(u64, u64)>,
     sent: Vec<u8>,
     /// Version vector last known to have been confirmed by at least one peer (persisted in `boards/<id>/synced-version.bin`).
     synced: Option<Vec<u8>>,
@@ -3022,7 +3022,7 @@ pub(crate) fn load_progress(core: &Core) -> Option<LoadProgress> {
 }
 
 /// Blob hashes the open board's items (and their asset posters) reference.
-fn referenced_blobs(core: &Core) -> BTreeSet<String> {
+pub(crate) fn referenced_blobs(core: &Core) -> BTreeSet<String> {
     let mut referenced = BTreeSet::new();
     let Some(doc) = core.board.as_ref() else {
         return referenced;
@@ -4652,6 +4652,7 @@ pub(crate) mod tests {
         assert!(tick(&mut guest).contains(&Effect::View), "the line appears");
         let tree = crate::panels::toasts::build(&guest).unwrap();
         assert!(matches!(&tree.find("toasts:loading:count").unwrap().widget, crate::ui::Widget::TextStyled { text, .. } if text == "1/4"));
+        assert!(matches!(tree.find("toasts:loading:bar").unwrap().widget, crate::ui::Widget::Progress { percent: Some(37) }));
         // The others leave: the line goes, and comes back with the next piece.
         clock.set(clock.get() + LOAD_QUIET_MS);
         assert_eq!(load_progress(&guest), None);

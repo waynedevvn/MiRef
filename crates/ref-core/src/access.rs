@@ -17,6 +17,8 @@ const MAX_REQUESTS: usize = 50;
 const REQUEST_TTL_MS: u64 = 30 * 24 * 3600 * 1000;
 const REQUEST_GAP_MS: u64 = 2_000;
 const OWNER_REPLY_MS: u64 = 15_000;
+/// The same for a link that names no way in but the owner's own network: a device there answers at once.
+const NEARBY_REPLY_MS: u64 = 6_000;
 const APPROVAL_FALLBACK_MS: u64 = 2_000;
 // Give the owner-side rate limit a margin for differences in request transit time.
 const JOIN_RETRY_MS: u64 = REQUEST_GAP_MS + 500;
@@ -1167,8 +1169,16 @@ pub(crate) fn initials(name: &str, email: &str) -> String {
     if out.is_empty() { "?".into() } else { out.to_uppercase() }
 }
 
-pub(crate) fn is_unreachable(core: &Core, pending: &Pending) -> bool {
-    pending.asked_at.is_none() && core.device.now_ms().saturating_sub(pending.since) >= OWNER_REPLY_MS
+pub(crate) fn is_unreachable(core: &Core, board: &str, pending: &Pending) -> bool {
+    let wait = if is_nearby_link(core, board) { NEARBY_REPLY_MS } else { OWNER_REPLY_MS };
+    pending.asked_at.is_none() && core.device.now_ms().saturating_sub(pending.since) >= wait
+}
+
+/// The link was copied on a device that shares on its own network only: it carries addresses there and nothing else,
+/// and no online copy answers for it.
+pub(crate) fn is_nearby_link(core: &Core, board: &str) -> bool {
+    held_link_ticket(core, board).is_some_and(|t| t.trim().len() > 64 && crate::sync::peer_ticket_relay(t).is_none())
+        && !crate::keep::opened_by_link(core, board)
 }
 
 fn display(name: &str, email: &str) -> String {

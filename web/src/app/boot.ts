@@ -5,8 +5,12 @@ export interface BootCard {
   /** Where the build lives, for example `/web/<build>/`; icons and fonts sit under it. */
   base: string;
   build: string;
+  /** Bytes of the core once unpacked; 0 when the page does not know. */
+  size?: number;
   askGuestName: boolean;
   askName(fallback: string): Promise<string>;
+  /** How much of MiRef itself is here (0 to 1). */
+  progress?(done: number): void;
   hide(): void;
   fail(): void;
 }

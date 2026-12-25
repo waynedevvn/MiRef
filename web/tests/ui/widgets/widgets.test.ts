@@ -223,7 +223,7 @@ describe('edit panel widgets (E10)', { timeout: 20000 }, () => {
     const password = [leaf('share:password:input', { type: 'field', label: '', value: '', placeholder: 'Mật khẩu', maxLen: 128, error: '', disabled: false })];
     const open = [button('share:password:submit', 'Mở bảng', 'gold')];
     const states: [string, Record<string, Node>][] = [
-      ['opening', card('opening', 'Đang mở bảng…', detail('Chỉ mất vài giây.'), [], [button('share:cancel-request', 'Hủy', 'ghost')])],
+      ['opening', card('opening', 'Đang mở bảng…', detail('Đang kết nối…'), [leaf('share:progress', { type: 'progress', percent: null })], [button('share:cancel-request', 'Hủy', 'ghost')])],
       ['waiting', card('waiting', 'Đang chờ phê duyệt', detail('Bảng sẽ mở khi bạn được cho vào.'), [], [button('share:cancel-request', 'Hủy yêu cầu', 'ghost'), button('share:keep-waiting', 'Chờ ở nền', 'gold')])],
       ['problem', card('problem', 'Không thể kết nối', detail(''), [], [])],
       ['ended', card('ended', 'Yêu cầu bị từ chối', detail('Hãy nhắn chủ bảng nếu bạn cần vào.'), [], [], false)],

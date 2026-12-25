@@ -122,6 +122,7 @@ fn tag_of(widget: &Widget) -> &'static str {
         Widget::Badge { .. } => "badge",
         Widget::Slider { .. } => "slider",
         Widget::BoardMark { .. } => "boardMark",
+        Widget::Progress { .. } => "progress",
         Widget::Kbd { .. } => "kbd",
         Widget::ThumbnailCard { .. } => "thumbnailCard",
         Widget::Tabs { .. } => "tabs",

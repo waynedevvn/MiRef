@@ -862,13 +862,14 @@ fn build_notice_banner(core: &Core) -> Option<Node> {
     ))
 }
 
-/// "Loading pictures 14/32 44%". Label, count and percent have places of their own, so running digits move nothing.
+/// "Loading pictures 14/32 44%" over a bar. Label, count and percent have places of their own, so running digits move nothing.
 fn build_loading_pill(progress: crate::sync::LoadProgress) -> Node {
     let number = |id: &str, text: String| Node::leaf(id, Widget::TextStyled { text, tone: Tone::Normal, style: crate::ui::TextStyle::TabularValue });
     Node::with("toasts:loading", Widget::Island { solid: true, gap: theme::SPACE_8 }, vec![
         Node::leaf("toasts:loading:label", Widget::Text { text: tr("Loading pictures").into_owned(), tone: Tone::Muted }),
         number("toasts:loading:count", format!("{}/{}", progress.loaded, progress.total)),
         number("toasts:loading:percent", format!("{}%", progress.percent)),
+        Node::leaf("toasts:loading:bar", Widget::Progress { percent: Some(progress.percent) }),
     ])
 }
 

@@ -24,11 +24,26 @@ export interface Core {
   installLocale?: (locale: string, json: string) => void;
 }
 
+/** Reads a copy of the download only to count it: the original response keeps the browser's cache of compiled code. */
+async function count(res: Response, onBytes: (bytes: number) => void): Promise<void> {
+  try {
+    const reader = res.clone().body?.getReader();
+    if (!reader) return;
+    for (let bytes = 0; ;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      onBytes(bytes += value.byteLength);
+    }
+  } catch { /* the compile reports a broken download */ }
+}
+
 /** Compiles while the bytes stream in; falls back to a whole download when the server's type is not wasm. */
-async function compile(url: string): Promise<WebAssembly.Module> {
+async function compile(url: string, onBytes?: (bytes: number) => void): Promise<WebAssembly.Module> {
   if (typeof WebAssembly.compileStreaming === 'function') {
     try {
-      return await WebAssembly.compileStreaming(fetch(url));
+      const res = await fetch(url);
+      if (onBytes) void count(res, onBytes);
+      return await WebAssembly.compileStreaming(res);
     } catch (e) {
       console.warn('miref: streaming compile failed, compiling the whole file', e);
     }
@@ -38,7 +53,7 @@ async function compile(url: string): Promise<WebAssembly.Module> {
 }
 
 /** Starts the download and streaming compile at once; resolves when the module is ready. */
-export async function loadCore(allLocales = true): Promise<Core> {
+export async function loadCore(allLocales = true, onBytes?: (bytes: number) => void): Promise<Core> {
   const load = Object.values(modules)[0];
   if (!load) {
     console.warn('miref: no wasm build, using the mock app');
@@ -49,7 +64,7 @@ export async function loadCore(allLocales = true): Promise<Core> {
   const wasmModule = load();
   const [mod, compiled, catalogs] = await Promise.all([
     wasmModule,
-    url ? url().then(compile) : null,
+    url ? url().then((u) => compile(u, onBytes)) : null,
     wasmModule.then((mod) => allLocales && mod.installLocaleCatalog ? import('./localeCatalogs') : undefined),
   ]);
   // When a compiled module is unavailable, wasm-bindgen streams the file next to the JS module.

@@ -588,6 +588,25 @@ pub fn share_guest_waiting(core: &mut Core) {
     });
 }
 
+/// A guest whose board is still opening: the owner's device has not answered yet.
+pub fn share_guest_opening(core: &mut Core) {
+    share_guest_waiting(core);
+    let since = core.device.now_ms().saturating_sub(5_000);
+    let Some(board) = core.board_id.clone() else { return };
+    let Some(pending) = core.access.pending.get_mut(&board) else { return };
+    (pending.since, pending.asked_at, pending.approval_confirmed) = (since, None, false);
+}
+
+/// Half of the open board's pictures are still coming in.
+pub fn loading_pictures(core: &mut Core) {
+    let Some(board) = core.board_id.clone() else { return };
+    let all = crate::sync::referenced_blobs(core);
+    let now = core.device.now_ms();
+    let session = core.sync.sessions.entry(board).or_default();
+    session.want = all.iter().take(all.len() / 2).cloned().collect();
+    session.arriving = Some((now.saturating_sub(2_000), now));
+}
+
 /// The Shared tab of Your boards, over the demo library.
 pub fn shared_boards(core: &mut Core) {
     let boards: Vec<String> = crate::library::list(core).into_iter().map(|b| b.id).take(2).collect();

@@ -14,7 +14,7 @@ names=(01-home 02-home-empty 03-settings 04-shortcuts 05-about 10-board 11-board
   22-markup-draw 22-markup-select-menu 22-markup-draw-menu 22-markup-crop
   22-layers 23-markup-adjust 23-media-player 24-crop-rotate 25-arrange 26-empty-board 27-busy-update 30-versions
   31-share-signed-out 32-share-owner 33-share-guest-waiting 34-access-alerts 35-lan 36-import-media
-  37-import-pur 38-toasts)
+  37-import-pur 38-toasts 43-share-guest-opening 44-loading-pictures)
 if (($#)); then names=("$@"); fi
 
 pid=""

@@ -71,7 +71,8 @@ function el(cls: string, parent?: HTMLElement): HTMLDivElement {
 export async function startViewer(): Promise<Viewer | null> {
   const card = bootCard();
   const base = assetBase(card);
-  const corePromise = loadCore(); // download and streaming compile run while storage opens and the name is asked
+  const size = card?.size ?? 0;
+  const corePromise = loadCore(true, size > 0 ? (bytes) => card?.progress?.(Math.min(1, bytes / size)) : undefined); // download and streaming compile run while storage opens and the name is asked
   try {
     const platform = await openPlatform();
     const [name, nodeKey, core] = await Promise.all([

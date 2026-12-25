@@ -1269,6 +1269,19 @@ pub fn handle(core: &mut Core, id: &str, value: Value) -> Vec<Effect> {
     }
 }
 
+/// Turn "Only people on my network" off, from the Share dialog.
+pub(crate) fn allow_internet(core: &mut Core) -> Vec<Effect> {
+    cut!();
+    match settings::save_key(&*core.store, &mut core.settings, "syncConnection", settings::Value::Text("internet".into())) {
+        Ok(()) => {
+            let mut effects = core.on_setting_applied("syncConnection");
+            effects.extend([Effect::SettingsChanged, Effect::View]);
+            effects
+        }
+        Err(error) => vec![Effect::Error(error.to_string())],
+    }
+}
+
 fn invalid(core: &mut Core, key: &str, draft: String, spec: &settings::Spec) -> Vec<Effect> {
     let message = error_text(&spec.kind);
     core.setting_drafts.insert(key.into(), draft);

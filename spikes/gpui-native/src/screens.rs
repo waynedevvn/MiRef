@@ -22,6 +22,8 @@ const SCREEN_NAMES: &[&str] = &[
     "40-shared-boards",
     "41-trash",
     "42-delete-board",
+    "43-share-guest-opening",
+    "44-loading-pictures",
 ];
 
 fn ui_state(studio: &Studio) -> ref_core::action::State { studio.core.ui_state(false, false) }
@@ -354,7 +356,7 @@ pub(crate) fn apply(studio: &mut Studio, screen: &str, window: &mut Window, cx: 
                 "20-table" => &[(1, [1172., 318.])],
                 _ => &[],
             };
-            if !matches!(screen, "26-empty-board" | "30-versions" | "31-share-signed-out" | "33-share-guest-waiting") {
+            if !matches!(screen, "26-empty-board" | "30-versions" | "31-share-signed-out" | "33-share-guest-waiting" | "43-share-guest-opening") {
                 ref_core::fixtures::peers(&mut studio.core, cursors);
             }
             if matches!(screen, "14-slideshow" | "15-selection-image" | "17-properties" | "18-context-menu" | "19-main-menu"
@@ -493,6 +495,8 @@ pub(crate) fn apply(studio: &mut Studio, screen: &str, window: &mut Window, cx: 
                     remote(studio, screen);
                 }
                 "39-share-guest-link" => { run(studio, Action::Share); ref_core::fixtures::share_guest_link(&mut studio.core); }
+                "43-share-guest-opening" => { run(studio, Action::Share); ref_core::fixtures::share_guest_opening(&mut studio.core); }
+                "44-loading-pictures" => ref_core::fixtures::loading_pictures(&mut studio.core),
                 "34-access-alerts" => { ref_core::fixtures::share_access_alerts(&mut studio.core); remote(studio, screen); }
                 "35-lan" => { run(studio, Action::LanSync); ref_core::fixtures::lan_session(&mut studio.core); remote(studio, screen); }
                 "38-toasts" => {
