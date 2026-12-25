@@ -19,7 +19,16 @@ export interface AssetSource {
   /** A stored WebP level (`mips` store, `hash@side`). */
   mip?(hash: string, side: number): Promise<Blob | Uint8Array | undefined>;
   putMip?(hash: string, side: number, data: Blob): Promise<void>;
+  /** What stands in for an original that is not here: the hash of a small copy, and a blur in a few pixels. */
+  smallFile?(hash: string): string | undefined;
+  smallLook?(hash: string): { width: number; height: number; data: Uint8Array } | null;
 }
+
+/** Levels of the stand-ins: below every real level (1 and up), so the picture's own replace them. */
+const LOOK_LEVEL = 0.1, SMALL_SIDE = 512;
+const smallLevel = (side: number) => 0.2 + side / 1024;
+/** Blurs drawn into textures per frame: a board of thousands stays smooth. */
+const LOOKS_PER_FRAME = 48;
 
 /** `ref_canvas::assets::lod_side`, the same formula; `App.lodSide` is used instead when given. */
 export function lodSide(width: number, height: number, scale: number, previous: number, dpr: number, native: number): number {
@@ -85,7 +94,8 @@ interface Ready {
   bitmap: ImageBitmap; prefix: string; side: number; nearest: boolean; bytes: number;
   path: DecodePath; fromMip: boolean; blobBytes: number; webpBytes: number; native?: [number, number];
 }
-interface Job { req: VisibleImage; side: number }
+/** `small`: decode this small copy instead of the original. */
+interface Job { req: VisibleImage; side: number; small?: { file: string; px: number } }
 
 export interface TextureStats {
   gpuBytes: number;
@@ -199,6 +209,7 @@ export class TextureCache {
   private blobs = new Map<string, Blob>();
   /** Assets whose blob is not stored yet: not asked again until `blobReady`. */
   private missing = new Set<string>();
+  private looksLeft = LOOKS_PER_FRAME;
   /** How often each original arrived: one that comes while a decode is looking for it must not count as missing. */
   private arrivals = new Map<string, number>();
   /** Native sizes learned from file headers. */
@@ -228,6 +239,39 @@ export class TextureCache {
   ) {
     const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
     this.decoder = decoder ?? workerDecoder(Math.max(2, Math.min(4, cores - 1)));
+  }
+
+  /** Until the original is here: its small copy once that arrived, and a blur before. */
+  private standIn(req: VisibleImage, prefix: string, best: Entry | undefined) {
+    const file = this.source.smallFile?.(req.asset);
+    // No larger than it shows, and within this picture's share, so that all of them fit at once.
+    const long = Math.max(req.width, req.height), short = Math.max(1e-6, Math.min(req.width, req.height));
+    const px = Math.max(32, Math.min(SMALL_SIDE, this.levels.get(prefix) ?? SMALL_SIDE, sideForBytes(this.fairShare(prefix), long / short, !req.nearest)));
+    const level = smallLevel(px);
+    if (best && best.side >= level) return;
+    const small = TextureCache.key(prefix, level), look = TextureCache.key(prefix, LOOK_LEVEL);
+    if (file && !this.missing.has(file) && !this.deferred.has(small) && !this.active.has(small) && !this.ready.has(small)) {
+      this.queued.set(small, { req, side: level, small: { file, px } });
+    }
+    if (best || this.active.has(look) || this.ready.has(look) || this.deferred.has(look)) return;
+    if (this.looksLeft <= 0) { this.onChange(); return; }
+    const pixels = this.source.smallLook?.(req.asset);
+    if (!pixels) return;
+    this.looksLeft -= 1;
+    const ctrl = new AbortController();
+    const gen = this.generation;
+    this.active.set(look, ctrl);
+    const data = new Uint8ClampedArray(pixels.data);
+    if (req.gray) desaturateRgba(data);
+    void createImageBitmap(new ImageData(data, pixels.width, pixels.height), { premultiplyAlpha: 'premultiply' }).then((bitmap) => {
+      if (this.dead || gen !== this.generation || ctrl.signal.aborted) { bitmap.close(); return; }
+      const bytes = bitmap.width * bitmap.height * 4;
+      this.ready.set(look, { bitmap, prefix, side: LOOK_LEVEL, nearest: req.nearest, bytes, path: 'direct', fromMip: false, blobBytes: 0, webpBytes: 0 });
+      this.pendingBytes += bytes;
+    }).catch(() => { this.deferred.add(look); }).finally(() => {
+      if (this.active.get(look) === ctrl) this.active.delete(look);
+      if (!this.dead && gen === this.generation) this.onChange();
+    });
   }
 
   private get maxDecodes() { return Math.max(2, Math.min(4, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4) - 1); }
@@ -270,6 +314,7 @@ export class TextureCache {
 
   beginFrame(visible: VisibleImage[], interactive: boolean, nearVisible: Iterable<string> = []) {
     const prevLevels = this.levels;
+    this.looksLeft = LOOKS_PER_FRAME;
     this.wanted.clear();
     this.nearWanted.clear();
     this.weights.clear();
@@ -315,7 +360,7 @@ export class TextureCache {
     for (const [key, job] of order) {
       if (!this.wanted.has(job.prefix)) { this.dropReady(key, job); continue; }
       // During a gesture, first pictures go before sharper levels of pictures already drawn.
-      if (interactive && (this.byPrefix.get(job.prefix)?.size ?? 0) > 0) continue;
+      if (interactive && job.side >= 1 && this.bestSide(job.prefix) >= 1) continue;
       this.ready.delete(key);
       this.pendingBytes = Math.max(0, this.pendingBytes - job.bytes);
       this.upload(key, job);
@@ -340,6 +385,7 @@ export class TextureCache {
         !this.active.has(key) && !this.ready.has(key)) {
       this.queued.set(key, { req, side });
     }
+    if ((!best || best.side < 1) && this.missing.has(req.asset)) this.standIn(req, prefix, best);
     if (best) { best.touched = now; return best.texture; }
     return undefined;
   }
@@ -355,7 +401,7 @@ export class TextureCache {
       for (const [key, job] of order) {
         if (this.active.size >= this.maxDecodes || this.pendingBytes >= this.budgets.pendingBytes) break;
         const prefix = TextureCache.prefixOfKey(key);
-        if (interactive && (this.byPrefix.get(prefix)?.size ?? 0) > 0 && this.ready.size >= 2) continue;
+        if (interactive && this.bestSide(prefix) >= 1 && this.ready.size >= 2) continue;
         this.queued.delete(key);
         const ctrl = new AbortController();
         const gen = this.generation;
@@ -393,22 +439,23 @@ export class TextureCache {
   }
 
   private async decode(key: string, prefix: string, job: Job, gen: number, signal: AbortSignal) {
-    const { req, side } = job;
+    const { req, side, small } = job;
     const stale = () => this.dead || gen !== this.generation || signal.aborted || !this.wanted.has(prefix);
     let bitmap: ImageBitmap | undefined;
-    const arrived = this.arrivals.get(req.asset);
+    const file = small?.file ?? req.asset;
+    const arrived = this.arrivals.get(file);
     try {
-      const usesMips = !req.nearest && side >= MIP_MIN && side <= MIP_MAX;
+      const usesMips = !small && !req.nearest && side >= MIP_MIN && side <= MIP_MAX;
       let blob = usesMips ? await this.mipFor(req.asset, side) : undefined;
       const fromMip = !!blob;
-      if (!blob) blob = await this.blobFor(req.asset);
+      if (!blob) blob = await this.blobFor(file);
       if (!blob && usesMips) {
         // Original not here (evicted, or the peer has not answered): a smaller stored level is better than nothing.
         for (let s = side / 2; s >= MIP_MIN && !blob; s /= 2) blob = await this.mipFor(req.asset, s);
       }
       if (stale()) return;
       if (!blob) {
-        if (this.arrivals.get(req.asset) === arrived) this.missing.add(req.asset);
+        if (this.arrivals.get(file) === arrived) this.missing.add(file);
         else this.onChange(); // it came after we looked: ask again in the next frame
         return;
       }
@@ -420,7 +467,7 @@ export class TextureCache {
       } else {
         try {
           out = await this.decoder.decode({
-            blob, side, aspect, nearest: req.nearest, gray: req.gray,
+            blob, side: small?.px ?? side, aspect, nearest: req.nearest, gray: req.gray,
             encode: usesMips && !fromMip && !!this.source.putMip,
           }, signal);
         } catch (err) {
@@ -430,7 +477,7 @@ export class TextureCache {
         }
       }
       bitmap = out.bitmap;
-      if (out.native && !fromMip) this.natives.set(req.asset, out.native);
+      if (out.native && !fromMip && !small) this.natives.set(req.asset, out.native);
       if (out.webp && this.source.putMip) void this.source.putMip(req.asset, side, out.webp).catch(() => {});
       if (!bitmap) throw new Error('no bitmap');
       if (stale()) { bitmap.close(); return; }
@@ -513,7 +560,7 @@ export class TextureCache {
       this.evictions++;
       this.deferred.add(best.key);
       if ((this.levels.get(best.prefix) ?? 0) > best.fallbackSide) {
-        this.levels.set(best.prefix, best.fallbackSide);
+        this.levels.set(best.prefix, Math.max(1, best.fallbackSide));
       }
     }
     if (this.gpuBytes + needed <= hardLimit) return true;
@@ -546,6 +593,8 @@ export class TextureCache {
 
   private upload(key: string, job: Ready) {
     const { bitmap, prefix, side, nearest, path, fromMip, blobBytes, webpBytes, native } = job;
+    // The picture itself, or a better stand-in, came first.
+    if (side < 1 && this.bestSide(prefix) > side) { bitmap.close(); return; }
     const bw = bitmap.width, bh = bitmap.height;
     if (bw <= 0 || bh <= 0) {
       bitmap.close();

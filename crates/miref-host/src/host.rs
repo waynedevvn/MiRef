@@ -64,6 +64,8 @@ pub struct Options {
     /// Home start: save "the keeper supports devsync" as an earlier Hello would have (`sync/devsync.json`), unless the
     /// file exists. A device without any board never gets a Hello on the account connection, so it never learns it.
     pub assume_supported: bool,
+    /// Behave as an app from before small copies of pictures.
+    pub no_small: bool,
 }
 
 enum Sync {
@@ -378,6 +380,12 @@ impl Host {
                 Effect::Notice(message) => {
                     emit(json!({ "type": "notice", "message": message }));
                     Vec::new()
+                }
+                Effect::MakeSmall(_) if self.opts.no_small => Vec::new(),
+                Effect::MakeSmall(job) => {
+                    let store = crate::store::FolderStore::new(self.library_root.clone());
+                    let made = job.assets.iter().filter_map(|asset| ref_core::small::make_stored(&store, &job.board, asset)).collect();
+                    vec![Event::SmallMade { board: job.board, made }]
                 }
                 _ => Vec::new(),
             };

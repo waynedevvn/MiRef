@@ -132,6 +132,8 @@ pub mod versions;
 pub mod trash;
 /// Linked images: link mode beside embedding (`links.json`, status checks, retention, jobs).
 pub mod linked_images;
+/// Small copies that stand in for pictures on their way.
+pub mod small;
 /// Board access: signed member lists, roles, requests and Google identity checks.
 pub mod access;
 /// Google sign-in state and the messages exchanged with the shell's sign-in flow.
@@ -457,6 +459,8 @@ pub enum Event {
     LinkedImported(linked_images::ImportDone),
     /// Source statuses checked ([`Effect::CheckLinkedImages`]).
     LinkedChecked(linked_images::CheckDone),
+    /// Result of [`Effect::MakeSmall`].
+    SmallMade { board: String, made: Vec<small::Made> },
     /// A repair folder was scanned ([`Effect::ScanLinkedFolder`]).
     LinkedFolderScanned(linked_images::RelinkScanDone),
     /// Originals read off-thread ([`Effect::ReadLinkedOriginals`]).
@@ -830,6 +834,9 @@ pub enum Effect {
     ImportLinkedImages(linked_images::ImportJob),
     /// Stat and, when needed, hash each linked source; answer with [`Event::LinkedChecked`].
     CheckLinkedImages(linked_images::CheckJob),
+    /// Make small copies off the UI thread ([`small::make`]), store their files in the board and answer with
+    /// [`Event::SmallMade`], also when none could be made.
+    MakeSmall(small::Job),
     /// Scan a folder for the sources of Missing/Changed links; answer with [`Event::LinkedFolderScanned`].
     ScanLinkedFolder(linked_images::RelinkScanJob),
     /// Read and check original bytes through their links; answer with [`Event::LinkedOriginals`].
@@ -1072,6 +1079,7 @@ pub struct Core {
     pub(crate) versions: versions::State,
     /// Link records, statuses and the H → path map of the open board.
     pub(crate) linked: linked_images::State,
+    pub(crate) small: small::State,
     pub(crate) access: access::State,
     pub(crate) auth: auth::State,
     pub(crate) akey: akey::State,
@@ -1275,6 +1283,7 @@ impl Core {
             library: library::State::default(),
             versions: versions::State::default(),
             linked: linked_images::State::default(),
+            small: small::State::default(),
             access: access::State::new(),
             auth: auth::State::default(),
             akey: akey::State::default(),
@@ -1554,11 +1563,12 @@ impl Core {
         sync::flush(self)
     }
 
-    /// Ids of the open board's items that show the stored file `hash` (as original, preview or poster).
+    /// Ids of the open board's items that show the stored file `hash` (as original, preview, small copy or poster).
     pub fn items_showing(&self, hash: &str) -> Vec<String> {
         let Some(board) = &self.board else { return Vec::new() };
         board.items().into_iter()
-            .filter(|item| linked_images::carry::media_hashes(item, &self.library.assets).any(|h| h == hash))
+            .filter(|item| linked_images::carry::media_hashes(item, &self.library.assets).any(|h| h == hash)
+                || item.asset.as_deref().and_then(|asset| board.small_file(asset)) == Some(hash))
             .map(|item| item.id.clone())
             .collect()
     }
@@ -3454,7 +3464,7 @@ impl Core {
         if EMBED && matches!(event, Event::OpenBoard(_) | Event::OpenLink(_) | Event::ExecuteOpen(_) | Event::Net(_)
             | Event::Account(_) | Event::Auth(_) | Event::UpdateStatus(_) | Event::Notices(_) | Event::ShowUpdate(_)
             | Event::ImportStep { .. } | Event::ImportFinish { .. } | Event::StartupRetried(_) | Event::CapturedRegion(_)
-            | Event::Folder { .. } | Event::LinkedImported(_) | Event::LinkedChecked(_) | Event::LinkedFolderScanned(_)
+            | Event::Folder { .. } | Event::LinkedImported(_) | Event::SmallMade { .. } | Event::LinkedChecked(_) | Event::LinkedFolderScanned(_)
             | Event::LinkedOriginals(_) | Event::LibraryFolderSwitched { .. } | Event::AvatarCached { .. }
             | Event::AppWindows(_) | Event::LogContent(_) | Event::CloseRequested | Event::ExternalPurSaved { .. }
             | Event::GlobalShortcut(_) | Event::SpaceMouse { .. })
@@ -4047,6 +4057,7 @@ impl Core {
             Event::Folder { purpose, path } => library::on_folder_picked(self, &purpose, path),
             Event::LinkedImported(done) => linked_images::on_event_imported(self, done),
             Event::LinkedChecked(done) => linked_images::on_event_checked(self, done),
+            Event::SmallMade { board, made } => small::on_made(self, &board, made),
             Event::LinkedFolderScanned(done) => linked_images::on_event_scanned(self, done),
             Event::LinkedOriginals(done) => linked_images::on_event_originals(self, done),
             Event::LibraryFolderSwitched { path, result } => library::on_folder_switched(self, path, result),

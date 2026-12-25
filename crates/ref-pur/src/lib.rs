@@ -23,6 +23,7 @@ mod html;
 mod metrics;
 #[cfg(feature = "native")]
 mod patch;
+pub mod look;
 pub mod probe;
 #[cfg(feature = "native")]
 pub mod decode;

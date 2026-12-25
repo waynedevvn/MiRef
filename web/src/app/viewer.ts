@@ -4,6 +4,7 @@
 // adds no text.
 // Pixi compiles shaders and uniform sync with `new Function` unless this is loaded; the /b/ CSP has no unsafe-eval.
 import 'pixi.js/unsafe-eval';
+import { makeSmallCopies } from './small';
 import { mount } from 'svelte';
 import type { App, ShellEffect, StartOptions } from '../api';
 import { FramePlayer, blobStoreSource } from '../canvas';
@@ -149,7 +150,11 @@ export async function mountViewer(
   player = await FramePlayer.create({
     host: surface,
     app: core,
-    assets: blobStoreSource(platform.blobs, embed ? () => '' : host.board),
+    assets: {
+      ...blobStoreSource(platform.blobs, embed ? () => '' : host.board),
+      smallFile: (hash) => core.smallFile?.(hash),
+      smallLook: (hash) => core.smallLook?.(hash) ?? null,
+    },
     phone: platform.phone,
   });
   const frames = player;
@@ -230,6 +235,15 @@ export async function mountViewer(
   // pulled on the next frame, goes through here to its owner (plan review finding 11).
   const dispatch = (batch: ShellEffect[]) => {
     const rest = editing.handleEffects(batch);
+    for (const e of rest) {
+      if (e.kind === 'makeSmall') {
+        void makeSmallCopies(core, e.board, e.assets, {
+          read: (board, hash) => platform.blobs.read(board, hash),
+          make: kept && ((source) => kept.makeSmall(source)),
+          store: async (board, hash, bytes) => { host.blobPut(board, hash, bytes); await platform.blobs.settled(); },
+        }).then(wake);
+      }
+    }
     if (rest.some((e) => e.kind === 'focusUi')) panels.applyEffects(rest);
     effects.run(rest);
     for (const m of rest) if (m.kind === 'media') frames.mediaEffect(m);

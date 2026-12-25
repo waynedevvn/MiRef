@@ -139,6 +139,8 @@ pub enum ShellEffect {
     PickFile { purpose: String, extensions: Vec<String>, multiple: bool },
     ReadClipboard,
     Fetch { url: String, purpose: String },
+    /// `Effect::MakeSmall`: answered with `smallMade`.
+    MakeSmall { board: String, assets: Vec<String> },
     FocusUi { id: Option<String> },
     /// `Effect::CopyRich`: ONE clipboard item with the MiRef text and/or a Pixi-rendered PNG.
     CopyRich {
@@ -1412,6 +1414,18 @@ impl AppCore {
         self.dispatch_event(Event::FilePrepared { purpose: purpose.to_owned(), name: name.to_owned(), hash });
     }
 
+    /// The answer to `makeSmall`: a line `<asset> <look>[ <file>]` per copy, files already in the store.
+    pub fn small_made(&mut self, board: &str, made: &str) {
+        let made = made.lines().filter_map(|line| {
+            let mut words = line.split(' ');
+            let (asset, look) = (words.next()?.to_owned(), words.next()?.to_owned());
+            let file = words.next().map(str::to_owned);
+            if let Some(file) = &file { self.store_state.borrow_mut().mark_own_blob(board, file); }
+            Some(ref_core::small::Made { asset, look, file })
+        }).collect();
+        self.dispatch_event(Event::SmallMade { board: board.to_owned(), made });
+    }
+
     /// A `pickFile` or `fetch` effect failed (or the shell's store refused the bytes).
     pub fn file_failed(&mut self, purpose: &str, message: &str) {
         let was_https = self.pending_https_fetches.remove(purpose);
@@ -2107,6 +2121,9 @@ impl AppCore {
                         let multiple = purpose == "add-media";
                         self.effects.push(ShellEffect::PickFile { purpose, extensions, multiple });
                     }
+                    Effect::MakeSmall(job) => {
+                        self.effects.push(ShellEffect::MakeSmall { board: job.board, assets: job.assets });
+                    }
                     Effect::ReadClipboard => {
                         self.effects.push(ShellEffect::ReadClipboard);
                     }
@@ -2385,6 +2402,7 @@ fn effect_variant_name(effect: &Effect) -> &'static str {
         Effect::CopyRich { .. } => "CopyRich",
         Effect::ImageOutputs { .. } => "ImageOutputs",
         Effect::ReadClipboard => "ReadClipboard",
+        Effect::MakeSmall(_) => "MakeSmall",
         Effect::Net(_) => "Net",
         Effect::Auth(_) => "Auth",
         Effect::Account(_) => "Account",
@@ -2600,6 +2618,11 @@ mod wasm_api {
                 set_prop(&obj, "extensions", list.into());
                 set_prop(&obj, "multiple", JsValue::from_bool(multiple));
             }
+            ShellEffect::MakeSmall { board, assets } => {
+                set_prop(&obj, "kind", JsValue::from_str("makeSmall"));
+                set_prop(&obj, "board", JsValue::from_str(&board));
+                set_prop(&obj, "assets", assets.iter().map(|a| JsValue::from_str(a)).collect::<Array>().into());
+            }
             ShellEffect::ReadClipboard => {
                 set_prop(&obj, "kind", JsValue::from_str("readClipboard"));
             }
@@ -2703,6 +2726,12 @@ mod wasm_api {
         set_prop(&obj, "dhash", media.dhash.map_or(JsValue::NULL, |d| js_sys::BigInt::from(d).into()));
         set_prop(&obj, "animated", JsValue::from_bool(media.animated));
         obj.into()
+    }
+
+    /// For the media worker: the blur of a picture the browser shrank to at most 100 px.
+    #[wasm_bindgen(js_name = pictureLook)]
+    pub fn picture_look_js(width: u32, height: u32, rgba: &[u8]) -> Option<String> {
+        ref_core::small::look_of(width, height, rgba)
     }
 
     /// For the media worker: the file in a kept blob's ciphertext, checked against its hash.
@@ -3542,6 +3571,30 @@ mod wasm_api {
             let Some(meta) = meta else { return false };
             self.with(|inner| inner.file_prepared(purpose, name, meta));
             true
+        }
+
+        /// The answer to a `makeSmall` effect: a line `<asset> <look>[ <file>]` per copy.
+        #[wasm_bindgen(js_name = smallMade)]
+        pub fn small_made(&self, board: &str, made: &str) {
+            self.with(|inner| inner.small_made(board, made));
+        }
+
+        /// Hash of the small copy of a picture, if it has one.
+        #[wasm_bindgen(js_name = smallFile)]
+        pub fn small_file(&self, asset: &str) -> Option<String> {
+            self.inner.try_borrow().ok().and_then(|inner| ref_core::small::of(&inner.core, asset)?.file.map(str::to_owned))
+        }
+
+        /// The blur of a picture as `{ width, height, data }`, or `null`.
+        #[wasm_bindgen(js_name = smallLook)]
+        pub fn small_look(&self, asset: &str) -> JsValue {
+            let pixels = self.inner.try_borrow().ok().and_then(|inner| ref_core::small::blur(&inner.core, asset));
+            let Some((width, height, data)) = pixels else { return JsValue::NULL };
+            let obj = Object::new();
+            set_prop(&obj, "width", JsValue::from_f64(f64::from(width)));
+            set_prop(&obj, "height", JsValue::from_f64(f64::from(height)));
+            set_prop(&obj, "data", Uint8Array::from(data.as_slice()).into());
+            obj.into()
         }
 
         #[wasm_bindgen(js_name = fileFailed)]

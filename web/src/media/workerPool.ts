@@ -10,6 +10,7 @@ import type {
   MediaWorkerPool,
   PreparedFile,
   PrepareJobRequest,
+  SmallCopy,
   WorkerResponse,
 } from './types';
 
@@ -88,6 +89,7 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Cpu
   const jobs = new Map<number, PendingJob>();
   const edits = new Map<number, PendingEdit>();
   const fetches = new Map<number, PendingFetch>();
+  const smalls = new Map<number, (copy: SmallCopy | null) => void>();
   let wasmModule: WebAssembly.Module | undefined = options.wasmModule;
   let seq = 0;
   let broken = false;
@@ -115,6 +117,12 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Cpu
           else job?.reject(msg.error ?? 'failed');
           return;
         }
+        if (msg.kind === 'small') {
+          slot.inFlight.delete(msg.id);
+          smalls.get(msg.id)?.(msg.copy);
+          smalls.delete(msg.id);
+          return;
+        }
         if (msg.kind !== 'result') return;
         slot.inFlight.delete(msg.id);
         const job = jobs.get(msg.id);
@@ -138,6 +146,8 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Cpu
         for (const id of slot.inFlight) {
           fetches.get(id)?.reject('failed');
           fetches.delete(id);
+          smalls.get(id)?.(null);
+          smalls.delete(id);
           const job = jobs.get(id) ?? edits.get(id);
           if (job) {
             jobs.delete(id);
@@ -255,9 +265,29 @@ export function createMediaWorkerPool(options: MediaWorkerPoolOptions = {}): Cpu
         slot.worker.postMessage({ kind: 'fetch', id, blob });
       });
     },
+    makeSmall(source: Blob): Promise<SmallCopy | null> {
+      if (destroyed || options.localDeps || broken || typeof Worker === 'undefined') return Promise.resolve(null);
+      if (slots.length === 0) {
+        try {
+          spawn();
+        } catch {
+          broken = true;
+          return Promise.resolve(null);
+        }
+      }
+      const id = ++seq;
+      const slot = pickSlot();
+      return new Promise((resolve) => {
+        smalls.set(id, resolve);
+        slot.inFlight.add(id);
+        slot.worker.postMessage({ kind: 'small', id, source });
+      });
+    },
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      for (const done of smalls.values()) done(null);
+      smalls.clear();
       livePools.delete(pool);
       for (const s of slots) s.worker.terminate();
       slots.length = 0;

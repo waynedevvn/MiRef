@@ -132,6 +132,7 @@ pub struct Board {
     comment: String,
     committed: Vec<Node>,
     committed_index: HashMap<String, usize>,
+    small: BTreeMap<String, String>,
     groups: BTreeMap<String, Group>,
     preview: BTreeMap<String, Node>,
     /// Locally created text draft being edited before first commit; survives `clear_preview` and `import_batch`.
@@ -172,6 +173,7 @@ impl Board {
         let view = editor.view()?;
         let committed_index = index_by_id(&view.items);
         Ok(Self {
+            small: editor.small(),
             editor,
             title: view.title,
             comment: view.comment,
@@ -209,6 +211,7 @@ impl Board {
         let view = editor.view()?;
         let committed_index = index_by_id(&view.items);
         Ok(Self {
+            small: editor.small(),
             editor,
             title: view.title,
             comment: view.comment,
@@ -740,6 +743,23 @@ impl Board {
         self.editor.endorse(tag).map_err(|error| anyhow!(error))
     }
 
+    /// Small copies of the board's pictures by the hash of their original, as the document holds them.
+    pub fn small(&self) -> &BTreeMap<String, String> {
+        &self.small
+    }
+
+    /// Hash of the small copy of `asset`, if it has one.
+    pub fn small_file(&self, asset: &str) -> Option<&str> {
+        ref_editor::SmallPicture::parse(self.small.get(asset)?).file
+    }
+
+    /// Record small copies; not a step of undo.
+    pub fn set_small(&mut self, entries: &[(String, String)]) -> Result<()> {
+        self.editor.set_small(entries).map_err(|error| anyhow!(error))?;
+        self.small.extend(entries.iter().cloned());
+        Ok(())
+    }
+
     /// Export updates missing from the given encoded version vector.
     pub fn updates_since(&self, version: &[u8]) -> Result<Vec<u8>> {
         self.editor.updates_since(version)
@@ -772,12 +792,15 @@ impl Board {
     ) -> Result<Change> {
         let view = self.editor.import_updates_batch_verified(updates, verify)?;
         let next_index = index_by_id(&view.items);
+        let small = self.editor.small();
+        let looks_new = |item: &Node| item.asset.as_ref().is_some_and(|asset| small.get(asset) != self.small.get(asset));
         let changed = view.items.iter()
-            .filter(|item| self.committed_index.get(&item.id).and_then(|&i| self.committed.get(i)) != Some(*item))
+            .filter(|item| self.committed_index.get(&item.id).and_then(|&i| self.committed.get(i)) != Some(*item) || looks_new(item))
             .map(|item| item.id.clone()).collect();
         let deleted = self.committed.iter()
             .filter(|old| !next_index.contains_key(&old.id))
             .map(|item| item.id.clone()).collect();
+        self.small = small;
         self.committed = view.items;
         self.committed_index = next_index;
         self.groups_changed |= self.groups != view.groups;

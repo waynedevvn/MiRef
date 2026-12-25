@@ -1636,6 +1636,23 @@ impl Services {
         }
     }
 
+    /// Run `Effect::MakeSmall` off the UI thread and report `Event::SmallMade`.
+    pub fn make_small(&self, job: ref_core::small::Job) {
+        let root = self.library_root.read().unwrap().clone();
+        let tx = self.media_tx.clone();
+        let wake = self.wake_tx.clone();
+        let board = job.board.clone();
+        let spawned = std::thread::Builder::new().name("miref-small".into()).spawn(move || {
+            let made = crate::media_prep::make_small(&crate::store::FileStore::with_root(root), &job);
+            let _ = tx.send(ServiceEvent::Core(Event::SmallMade { board: job.board, made }));
+            let _ = wake.try_send(());
+        });
+        if spawned.is_err() {
+            let _ = self.media_tx.send(ServiceEvent::Core(Event::SmallMade { board, made: Vec::new() }));
+            let _ = self.wake_tx.try_send(());
+        }
+    }
+
     /// Run `Effect::ScanLinkedFolder` off the UI thread and report `Event::LinkedFolderScanned`.
     pub fn scan_linked_folder(&self, job: ref_core::linked_images::RelinkScanJob) {
         let cancel = Arc::new(AtomicBool::new(false));

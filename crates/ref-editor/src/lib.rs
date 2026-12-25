@@ -24,6 +24,9 @@ const TAG_SHAPES: &str = "studio:tagShapes";
 const TAG_SHAPE_KEY: &str = "tagShape";
 /// Side map used only for empty-semantics endorsing commits (signing over current DAG frontiers).
 const ENDORSE: &str = "studio:endorse";
+/// Side map `asset hash -> "<blur>"` or `"<blur> <hash of a small copy>"`; older readers skip it, and this one skips
+/// further words.
+const SMALL: &str = "studio:small";
 /// Undo depth used until `Editor::set_undo_limit` is called.
 pub const DEFAULT_UNDO_LIMIT: usize = 200;
 
@@ -264,6 +267,23 @@ pub struct LinkedImage {
 /// Lowercase 64-digit hex content hash.
 pub fn valid_hash(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// What stands in for a picture until its original is here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmallPicture<'a> {
+    /// Blur of the picture: `thumbhash` bytes in base64.
+    pub look: &'a str,
+    /// Hash of a small copy, where the original is heavy enough to need one.
+    pub file: Option<&'a str>,
+}
+
+impl<'a> SmallPicture<'a> {
+    /// Read what the document holds: `"<blur>"` or `"<blur> <hash>"`.
+    pub fn parse(text: &'a str) -> Self {
+        let mut words = text.split(' ');
+        Self { look: words.next().unwrap_or_default(), file: words.next().filter(|file| valid_hash(file)) }
+    }
 }
 
 /// Binding syntax emitted by the board's ID generator.
@@ -1065,6 +1085,22 @@ impl Editor {
     /// Append a no-op endorsing commit referencing all current DAG frontiers without touching undo history.
     pub fn endorse(&mut self, tag: &str) -> Result<()> {
         self.doc.get_map(ENDORSE).insert("at", tag)?;
+        self.doc.commit();
+        Ok(())
+    }
+    /// Small copies ([`SmallPicture::parse`]) by the hash of their original.
+    pub fn small(&self) -> std::collections::BTreeMap<String, String> {
+        let mut out = std::collections::BTreeMap::new();
+        self.doc.get_map(SMALL).for_each(|asset, value| {
+            let ValueOrContainer::Value(LoroValue::String(raw)) = value else { return };
+            if valid_hash(asset) && raw.len() <= 256 { out.insert(asset.to_owned(), raw.to_string()); }
+        });
+        out
+    }
+    /// Record small copies without touching undo history.
+    pub fn set_small(&mut self, entries: &[(String, String)]) -> Result<()> {
+        let map = self.doc.get_map(SMALL);
+        for (asset, small) in entries { map.insert(asset, small.as_str())?; }
         self.doc.commit();
         Ok(())
     }

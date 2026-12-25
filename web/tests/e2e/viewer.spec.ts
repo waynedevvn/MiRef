@@ -38,8 +38,8 @@ async function imagesDrawn(page: Page, host: Host): Promise<void> {
     const have = new Set((await images(page)).map((b) => b.source));
     return [...want].every((h) => have.has(h));
   }, { timeout: 30000, message: 'an image node for every image item' }).toBe(true);
-  await expect.poll(async () => (await stats(page)).images, { timeout: 30000, message: 'image textures drawn' })
-    .toBeGreaterThan(0);
+  await expect.poll(async () => { const s = await stats(page); return s.images > 0 && s.textures.decoded > 0; },
+    { timeout: 30000, message: 'a picture drawn, not only its blur' }).toBe(true);
 }
 
 /** A point on the canvas (page coordinates) at the centre of an image node. */

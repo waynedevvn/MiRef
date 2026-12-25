@@ -3956,6 +3956,7 @@ impl Studio {
                     }
                 }
                 Effect::ImportLinkedImages(job) => self.services.import_linked_images(job),
+                Effect::MakeSmall(job) => self.services.make_small(job),
                 Effect::CheckLinkedImages(job) => self.services.check_linked_images(job),
                 Effect::ScanLinkedFolder(job) => self.services.scan_linked_folder(job),
                 Effect::ReadLinkedOriginals(job) => self.services.read_linked_originals(job),

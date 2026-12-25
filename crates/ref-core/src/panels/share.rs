@@ -957,11 +957,14 @@ impl Status {
     }
 }
 
-/// Images this device still gets from the others: `(here, all)`.
-fn receiving(session: &sync::Session) -> Option<(usize, usize)> {
+/// Images this device still gets from the others: `(here, all)`. Small copies are not counted.
+pub(crate) fn receiving(core: &Core, session: &sync::Session) -> Option<(usize, usize)> {
     if session.progress.is_empty() && session.want.is_empty() { return None; }
-    let done = session.have.len();
-    Some((done, (done + session.want.len()).max(session.progress.len())))
+    let small: std::collections::BTreeSet<&str> = crate::small::shown(core).into_iter().map(|(_, file)| file).collect();
+    let count = |hashes: &mut dyn Iterator<Item = &String>| hashes.filter(|h| !small.contains(h.as_str())).count();
+    let (done, want) = (count(&mut session.have.iter()), count(&mut session.want.iter()));
+    if want == 0 && !small.is_empty() { return None; }
+    Some((done, (done + want).max(count(&mut session.progress.keys()))))
 }
 
 fn receiving_status((done, total): (usize, usize)) -> Status {
@@ -1009,7 +1012,7 @@ fn share_status(core: &Core, board: &str) -> Status {
         if waits || owner_copy_blocked(core, Some(board)) {
             return preparing();
         }
-        if let Some(images) = receiving(session) {
+        if let Some(images) = receiving(core, session) {
             return receiving_status(images);
         }
         let images = keep::images(core, board);
@@ -1789,7 +1792,7 @@ fn build_member(core: &Core, board: &str, record: &access::SignedAccess) -> Node
     let status = if sync::board_error(core, board).is_some() {
         Some(Status::new(tr("Can't connect"), BadgeTone::Danger).status_sub(tr("Check your internet.")).button("share:try-again", tr("Try again")))
     } else if let Some(session) = session {
-        receiving(session).map(receiving_status)
+        receiving(core, session).map(receiving_status)
     } else {
         Some(Status::new(tr("Disconnected"), BadgeTone::Neutral))
     };

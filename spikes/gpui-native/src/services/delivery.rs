@@ -450,6 +450,7 @@ pub enum BackgroundEffect {
     ReadLog,
     ImportLinkedImages(ref_core::linked_images::ImportJob),
     CheckLinkedImages(ref_core::linked_images::CheckJob),
+    MakeSmall(ref_core::small::Job),
     ScanLinkedFolder(ref_core::linked_images::RelinkScanJob),
     ReadLinkedOriginals(ref_core::linked_images::OriginalsJob),
     CancelLinkedJob(u64),
@@ -695,6 +696,7 @@ pub fn route_effects<W: Copy>(
             Effect::ImportLinkedImages(job) => {
                 routed.background.push(BackgroundEffect::ImportLinkedImages(job))
             }
+            Effect::MakeSmall(job) => routed.background.push(BackgroundEffect::MakeSmall(job)),
             Effect::CheckLinkedImages(job) => {
                 routed.background.push(BackgroundEffect::CheckLinkedImages(job))
             }

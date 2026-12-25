@@ -2263,7 +2263,19 @@ fn on_net_inner(core: &mut Core, incoming: net::In) -> Result<Vec<Effect>> {
             if is_open {
                 core.invalidate_adjust_histogram(&hash);
             }
-            let mut effects = blobs(core, &board);
+            // One small copy changes nothing else that is wanted: a big board has as many of them as pictures.
+            let small = is_open && crate::small::shown(core).iter().any(|(_, file)| *file == hash);
+            let mut effects = match core.sync.sessions.get_mut(&board) {
+                Some(session) if small => {
+                    session.prioritized.retain(|h| h != &hash);
+                    if session.have.insert(hash.clone()) {
+                        vec![Effect::Net(net::Out::HaveBlobs { board, hashes: vec![hash] })]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ => blobs(core, &board),
+            };
             effects.push(Effect::View);
             if is_open { effects.push(Effect::BoardChanged); }
             Ok(effects)
@@ -3038,7 +3050,7 @@ pub(crate) fn load_progress(core: &Core) -> Option<LoadProgress> {
         return None;
     }
     // Counted from what is on the board now: a picture deleted while it loads leaves both numbers.
-    let on_board = referenced_blobs(core);
+    let on_board = original_blobs(core);
     let missing = on_board.iter().filter(|hash| session.want.contains(*hash)).count();
     if missing == 0 { return None; }
     let (total, loaded) = (on_board.len(), on_board.len() - missing);
@@ -3050,8 +3062,15 @@ pub(crate) fn load_progress(core: &Core) -> Option<LoadProgress> {
     Some(LoadProgress { loaded, total, percent: percent.min(99) })
 }
 
-/// Blob hashes the open board's items (and their asset posters) reference.
+/// Blob hashes the open board's items (their asset posters and small copies too) reference.
 pub(crate) fn referenced_blobs(core: &Core) -> BTreeSet<String> {
+    let mut referenced = original_blobs(core);
+    referenced.extend(crate::small::shown(core).into_iter().map(|(_, file)| file.to_owned()));
+    referenced
+}
+
+/// [`referenced_blobs`] without the small copies: what a person counts as the board's pictures.
+fn original_blobs(core: &Core) -> BTreeSet<String> {
     let mut referenced = BTreeSet::new();
     let Some(doc) = core.board.as_ref() else {
         return referenced;
@@ -3821,11 +3840,12 @@ fn import_updates(
     Ok(effects)
 }
 
-fn blobs(core: &mut Core, id: &str) -> Vec<Effect> {
+pub(crate) fn blobs(core: &mut Core, id: &str) -> Vec<Effect> {
     if core.board_id.as_deref() != Some(id) { return vec![]; }
     // The keeper's image list goes next to `WantBlobs` / `HaveBlobs` (kept boards that pass the gate only).
     let mut effects = keep::blobs(core, id);
     effects.extend(peer_blobs(core, id));
+    effects.extend(crate::small::plan(core, id));
     effects
 }
 
@@ -3837,6 +3857,9 @@ fn peer_blobs(core: &mut Core, id: &str) -> Vec<Effect> {
         .filter(|hash| crate::library::has_blob(core, Some(id), hash))
         .cloned()
         .collect();
+    // A small copy is of no use beside its original.
+    let spare: BTreeSet<String> = crate::small::shown(core).into_iter()
+        .filter(|(asset, _)| present.contains(*asset)).map(|(_, file)| file.to_owned()).collect();
     let Some(session) = core.sync.sessions.get_mut(id) else { return vec![]; };
     let (mut have, mut want) = (Vec::new(), Vec::new());
     for hash in hashes {
@@ -3844,7 +3867,7 @@ fn peer_blobs(core: &mut Core, id: &str) -> Vec<Effect> {
             session.want.remove(&hash);
             session.progress.remove(&hash);
             if session.have.insert(hash.clone()) { have.push(hash); }
-        } else if local_links.contains(&hash) {
+        } else if local_links.contains(&hash) || spare.contains(&hash) {
             session.want.remove(&hash);
             session.progress.remove(&hash);
             session.have.remove(&hash);
@@ -3884,17 +3907,30 @@ pub fn request_blob(core: &mut Core, board: &str, hash: &str) -> Vec<Effect> {
     effects
 }
 
-/// Wanted blobs: on-demand originals first, then items on screen in draw order, without repeats.
+/// Wanted blobs: on-demand originals first, then the small copies of the whole board (on screen first), then the
+/// originals on screen in draw order, without repeats.
 fn visible_wanted(core: &Core, id: &str) -> Vec<String> {
     let (Some(board), Some(session)) = (core.board.as_ref(), core.sync.sessions.get(id)) else { return vec![] };
     let [vx, vy, vw, vh] = core.viewport;
     let mut out: Vec<String> = session.on_demand.iter().filter(|h| session.want.contains(*h)).cloned().collect();
-    for item in board.items() {
-        if !core.modes.shows(item) { continue; }
+    let on_screen = |item: &ref_editor::Node| {
         let r = core.camera.rect_to_screen([item.x, item.y, item.width, item.height]);
-        if r[0] + r[2] >= vx && r[1] + r[3] >= vy && r[0] <= vx + vw && r[1] <= vy + vh {
+        core.modes.shows(item) && r[0] + r[2] >= vx && r[1] + r[3] >= vy && r[0] <= vx + vw && r[1] <= vy + vh
+    };
+    let mut listed: BTreeSet<String> = out.iter().cloned().collect();
+    for seen in [true, false] {
+        for item in board.items() {
+            let Some(file) = item.asset.as_deref().and_then(|asset| board.small_file(asset)) else { continue };
+            if session.want.contains(file) && !listed.contains(file) && on_screen(item) == seen {
+                listed.insert(file.to_owned());
+                out.push(file.to_owned());
+            }
+        }
+    }
+    for item in board.items() {
+        if on_screen(item) {
             for hash in crate::linked_images::carry::media_hashes(item, &core.library.assets) {
-                if session.want.contains(hash) && !out.iter().any(|h| h == hash) {
+                if session.want.contains(hash) && listed.insert(hash.to_owned()) {
                     out.push(hash.to_owned());
                 }
             }

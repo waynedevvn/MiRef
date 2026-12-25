@@ -50,18 +50,22 @@ export type KeptBlobError = 'expired' | 'large' | 'failed';
 /** wasm `openKeptBlob`: the file in a blob's ciphertext; throws when it does not open or its hash is another. */
 export type OpenKeptBlob = (key: Uint8Array, id: Uint8Array, hash: string, ciphertext: Uint8Array) => Uint8Array;
 
+/** A picture's blur and, where it helps, a small copy of it with its hash. */
+export interface SmallCopy { look: string; file?: Uint8Array; hash?: string }
 export type WorkerRequest =
   | { kind: 'init'; wasmModule?: WebAssembly.Module; fallbackHash?: boolean; noWasm?: boolean }
   | { kind: 'prepare'; id: number; board: string | null; name: string; mimeHint: string; bytes: Uint8Array }
   /** Render one edited output (`web/src/canvas/edit-output.ts`) from its original or an SVG raster. */
   | { kind: 'edit'; id: number; source: Blob | ImageBitmap; edit: ImageEdit }
   /** Fetch a kept blob, open and check it. */
-  | { kind: 'fetch'; id: number; blob: KeptBlobRequest };
+  | { kind: 'fetch'; id: number; blob: KeptBlobRequest }
+  | { kind: 'small'; id: number; source: Blob };
 
 export type WorkerResponse =
   | { kind: 'ready' }
   | { kind: 'edited'; id: number; out?: Blob; error?: string }
   | { kind: 'fetched'; id: number; bytes?: Uint8Array; error?: KeptBlobError }
+  | { kind: 'small'; id: number; copy: SmallCopy | null }
   | {
       kind: 'result';
       id: number;
@@ -82,6 +86,8 @@ export interface MediaWorkerPool {
   edit(source: Blob | ImageBitmap, edit: ImageEdit): Promise<Blob>;
   /** The file of a kept blob, fetched, opened and checked in a worker; rejects with a `KeptBlobError`. */
   fetchKept(blob: KeptBlobRequest): Promise<Uint8Array>;
+  /** Blur and small copy of an original, or null when it cannot be read. */
+  makeSmall(source: Blob): Promise<SmallCopy | null>;
   destroy(): void;
 }
 

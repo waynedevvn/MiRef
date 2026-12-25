@@ -92,6 +92,84 @@ describe('TextureCache and pictures still on their way', () => {
   });
 });
 
+describe('TextureCache and what stands in for a picture', () => {
+  const setup = () => {
+    const files = new Map<string, Blob>();
+    const asked: number[] = [];
+    const renderer = { name: 'webgl', texture: { initSource() {} } } as unknown as Renderer;
+    vi.stubGlobal('ImageData', class { constructor(public data: Uint8ClampedArray, public width: number, public height: number) {} });
+    vi.stubGlobal('createImageBitmap', async (d: { width: number; height: number }) => ({ width: d.width, height: d.height, close() {} }));
+    const c = new TextureCache(renderer, {
+      blob: async (hash) => files.get(hash),
+      smallFile: (hash) => (hash === 'a' ? 's' : undefined),
+      smallLook: (hash) => (hash === 'a' ? { width: 4, height: 3, data: new Uint8Array(48) } : null),
+    }, () => {}, budgetsFor(false), 1, undefined, {
+      decode: (async (r: Asked) => {
+        asked.push(r.side);
+        return { bitmap: { width: r.side, height: r.side, close() {} }, native: [800, 600] };
+      }) as never,
+      destroy() {},
+    });
+    // The width of what is drawn after a few frames; undefined for nothing.
+    const shown = async (asset = 'a') => {
+      let width: number | undefined;
+      for (let i = 0; i < 6; i++) {
+        c.beginFrame([req({ asset })], false);
+        width = c.get(req({ asset }))?.source.width;
+        c.endFrame(false);
+        await flush();
+      }
+      return width;
+    };
+    const arrive = (hash: string) => { files.set(hash, new Blob([new Uint8Array([1])])); c.blobReady(hash); };
+    return { c, asked, shown, arrive };
+  };
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('draws the blur, then the small copy, then the picture, and nothing twice', async () => {
+    const { c, asked, shown, arrive } = setup();
+    expect(await shown()).toBe(4);
+    arrive('s');
+    expect(await shown()).toBe(512);
+    expect(c.isMissing('a')).toBe(true);
+    arrive('a');
+    expect(await shown()).toBe(1024);
+    expect(asked).toEqual([512, 1024]);
+    expect(c.stats().textures).toBe(1);
+  });
+
+  it('fits small copies of a crowded board into the budget, each decoded once', async () => {
+    const { c, asked } = setup();
+    const files = 200;
+    const source = (c as unknown as { source: { blob: unknown; smallFile: unknown; smallLook: unknown } }).source;
+    source.blob = async (h: string) => (h.startsWith('s') ? new Blob([new Uint8Array([1])]) : undefined);
+    source.smallFile = (h: string) => `s${h}`;
+    source.smallLook = () => null;
+    c.budgets.textureBytes = 96 * MiB;
+    const all = Array.from({ length: files }, (_, i) => req({ asset: `p${i}`, width: 600, height: 600 }));
+    for (let i = 0; i < 150; i++) {
+      c.beginFrame(all, false);
+      for (const r of all) c.get(r);
+      c.endFrame(false);
+      await flush();
+    }
+    expect(asked.length).toBe(files);
+    expect(new Set(asked)).toEqual(new Set([256]));
+    expect(c.evictions).toBe(0);
+    expect(c.stats().textures).toBe(files);
+  });
+
+  it('never goes back to a stand-in, and shows none where the board has none', async () => {
+    const { asked, shown, arrive } = setup();
+    arrive('a');
+    expect(await shown()).toBe(1024);
+    arrive('s');
+    expect(await shown()).toBe(1024);
+    expect(asked).toEqual([1024]);
+    expect(await shown('plain')).toBeUndefined();
+  });
+});
+
 describe('level helpers', () => {
   it('pow2Ceil, sideForBytes, and bytesForSide', () => {
     expect(pow2Ceil(800)).toBe(1024);

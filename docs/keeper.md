@@ -125,3 +125,10 @@ handle_path /pic/* {
 ```
 
 The address is a permission, so keep `/pic/` out of the access log.
+
+## Small copies
+
+A shared board says for each picture what stands in for it (`studio:small` in the document, `ref_core::small`): a blur of about
+25 bytes and, for heavy pictures, a JPEG or PNG at most 512 px long. Devices that may edit the board make them, also for boards
+from before Beta 70. The keeper stores the small files like any other picture and cannot tell them apart. Whoever opens the board
+asks for all small files first, then for the originals. Exports, copies and edits always read the original.

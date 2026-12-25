@@ -1130,7 +1130,12 @@ fn board_images<'a>(core: &'a Core, board: &str) -> Option<BTreeSet<&'a str>> {
 }
 
 fn image_hashes<'a>(doc: &'a Board, catalog: &'a BTreeMap<String, crate::library::Asset>) -> BTreeSet<&'a str> {
-    doc.items().into_iter().flat_map(|node| crate::linked_images::carry::media_hashes(node, catalog)).collect()
+    doc.items().into_iter()
+        .flat_map(|node| {
+            let small = node.asset.as_deref().and_then(|asset| doc.small_file(asset));
+            crate::linked_images::carry::media_hashes(node, catalog).chain(small)
+        })
+        .collect()
 }
 
 fn local_link_originals(core: &Core, board: &str) -> BTreeSet<String> {
@@ -1164,7 +1169,13 @@ pub(crate) fn images(core: &Core, board: &str) -> Images {
     };
     let local_links = local_link_originals(core, board);
     let verified = core.keep.link_verified.get(board);
-    for hash in assets {
+    // Small copies travel along; a person counts pictures.
+    let small: BTreeSet<&str> = if core.board_id.as_deref() == Some(board) {
+        crate::small::shown(core).into_iter().map(|(_, file)| file).collect()
+    } else {
+        BTreeSet::new()
+    };
+    for hash in assets.into_iter().filter(|hash| !small.contains(hash)) {
         if st.uploaded.contains_key(hash) || listed(hash) {
             out.done += 1;
         } else if r.is_some_and(|r| r.failed.contains(hash)) {
@@ -3398,17 +3409,25 @@ fn blob_list(core: &mut Core, board: &str, now: u64, preflight: bool) -> Vec<Eff
     let uploader = upload_key(core, board).is_some();
     let local_links = local_link_originals(core, board);
     let verified = core.keep.link_verified.get(board);
+    // Only the device that made a small copy has it; it is of no use beside its original.
+    let (mut copies, mut spare) = (BTreeSet::<String>::new(), BTreeSet::<String>::new());
+    if !closed {
+        for (asset, file) in crate::small::shown(core) {
+            if crate::library::has_blob(core, Some(board), asset) { spare.insert(file.to_owned()); }
+            copies.insert(file.to_owned());
+        }
+    }
     let mut files: Vec<_> = hashes.into_iter().filter_map(|h| {
         let file = ref_keep::decode_hex_exact::<32>(&h.to_ascii_lowercase()).ok()?;
         let have = crate::library::has_blob(core, Some(board), h)
             && (!local_links.contains(h) || verified.is_some_and(|set| set.contains(h)));
         // Background jobs never download bytes. Local links continue reading their source after acknowledgement.
-        (have || (!closed && !local_links.contains(h))).then(|| (h.to_owned(), file, have))
+        (have || (!closed && !local_links.contains(h) && !spare.contains(h))).then(|| (h.to_owned(), file, have))
     }).collect();
     if let Some(doc) = core.board.as_ref().filter(|_| !closed) {
         let previews: BTreeSet<_> = doc.items().into_iter()
             .filter_map(|node| node.linked_image.as_ref().map(|link| link.preview.as_str())).collect();
-        files.sort_by_key(|(hash, _, _)| !previews.contains(hash.as_str()));
+        files.sort_by_key(|(hash, _, _)| !previews.contains(hash.as_str()) && !copies.contains(hash));
     }
     let mut effects = if uploader && preflight {
         crate::linked_images::carry::stage_for_keeper(core, board, &known)
@@ -3438,7 +3457,7 @@ fn blob_list(core: &mut Core, board: &str, now: u64, preflight: bool) -> Vec<Eff
             None => {
                 if !uploader || !have || failed { continue; }
                 let since = *r.missing_since.entry(hash.clone()).or_insert(now);
-                let due = added.contains(&hash) || first || (member && now.saturating_sub(since) >= KEEP_BLOB_GRACE_MS);
+                let due = added.contains(&hash) || first || copies.contains(&hash) || (member && now.saturating_sub(since) >= KEEP_BLOB_GRACE_MS);
                 if due {
                     list.push(net::KeptBlob {
                         id: blob::blob_id(&key, &file), key: blob::blob_key(&key, &file), hash, upload: true,

@@ -11,13 +11,14 @@ use std::time::Duration;
 
 const USAGE: &str = "usage: miref-host --data <dir> --relay <url> [--images <dir>] [--role view|edit] [--approval] \
 [--join <guest link>] [--name <name>] [--email <owner email>] [--title <board title>] \
-[--keeper <node id>@<relay>] [--lan-only] [--certs-out <file>] [--home] [--account-dir <dir>] [--no-token] [--assume-supported]";
+[--keeper <node id>@<relay>] [--lan-only] [--certs-out <file>] [--home] [--account-dir <dir>] [--no-token] [--assume-supported] [--no-small]";
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options> {
     let (mut data, mut relay, mut images, mut join) = (None, None, None, None);
     let (mut role, mut approval) = (Role::Viewer, false);
     let (mut keeper, mut lan_only, mut certs_out) = (None, false, None);
     let (mut home, mut account_dir, mut no_token, mut assume_supported) = (false, None, false, false);
+    let mut no_small = false;
     let (mut name, mut email, mut title) = (None, "host@miref.local".to_owned(), "MiRef host board".to_owned());
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value\n{USAGE}"));
@@ -38,6 +39,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options> {
             "--account-dir" => account_dir = Some(PathBuf::from(value()?)),
             "--no-token" => no_token = true,
             "--assume-supported" => assume_supported = true,
+            "--no-small" => no_small = true,
             "-h" | "--help" => bail!("{USAGE}"),
             other => bail!("unknown argument {other:?}\n{USAGE}"),
         }
@@ -60,6 +62,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options> {
         account_dir,
         no_token,
         assume_supported,
+        no_small,
     })
 }
 

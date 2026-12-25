@@ -162,6 +162,21 @@ pub fn prepare_drop(store: &dyn Store, board: &str, media: Vec<(usize, ResolvedM
     out
 }
 
+/// Small copies of stored originals, one worker slot each. A picture that cannot be read is left out.
+pub fn make_small(store: &crate::store::FileStore, job: &ref_core::small::Job) -> Vec<ref_core::small::Made> {
+    let make = |asset: &String| {
+        let _slot = global_gate().acquire();
+        ref_core::small::make_stored(store, &job.board, asset)
+    };
+    // Two at a time: this runs behind whatever the person does.
+    let half = job.assets.len().div_ceil(2).max(1);
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = job.assets.chunks(half)
+            .map(|part| scope.spawn(move || part.iter().filter_map(make).collect::<Vec<_>>())).collect();
+        runs.into_iter().flat_map(|run| run.join().unwrap_or_default()).collect()
+    })
+}
+
 /// Publish downloaded bytes when they are supported media and prime their metadata, so the core places
 /// them as `Event::FilePrepared`. `None` means the bytes are not media it can take this way (an HTML
 /// page, an unsupported container): the shell then sends the plain `Event::File`.

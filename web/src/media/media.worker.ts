@@ -4,6 +4,7 @@
 import type { PrepareMedia } from '../api';
 import { editedPng } from '../canvas/edit-output';
 import { sizeFromHeader } from '../canvas/image-size';
+import { type PictureLook, smallCopy } from '../canvas/small-copy';
 import { isQuotaError, putBlobFromWorker } from '../platform/worker';
 import type {
   KeptBlobError,
@@ -23,6 +24,7 @@ interface WasmMediaExports {
   initSync?: (input: unknown) => unknown;
   prepareMedia?: PrepareMedia;
   openKeptBlob?: OpenKeptBlob;
+  pictureLook?: PictureLook;
 }
 
 // Same optional glob pattern as web/src/app/wasm.ts so builds and tests work before E9 exports `prepareMedia`.
@@ -157,6 +159,7 @@ export async function fetchKeptBlob(b: KeptBlobRequest, open: OpenKeptBlob | und
 
 let wasmPreparePromise: Promise<PrepareMediaLike | undefined> | null = null;
 let openKept: OpenKeptBlob | undefined;
+let lookOf: PictureLook | undefined;
 let fallbackHash = false;
 let releaseInit: () => void = () => {};
 /** Resolves on the first `init`: `prepare` jobs wait for it so wasm starts once, with the pool's module. */
@@ -175,6 +178,7 @@ async function initWasmPrepare(wasmModule?: WebAssembly.Module): Promise<Prepare
       await mod.default();
     }
     openKept = mod.openKeptBlob;
+    lookOf = mod.pictureLook;
     if (typeof mod.prepareMedia === 'function') {
       return mod.prepareMedia;
     }
@@ -209,6 +213,16 @@ if (typeof (globalThis as { WorkerGlobalScope?: unknown }).WorkerGlobalScope !==
       } catch (err) {
         scope.postMessage({ kind: 'edited', id: msg.id, error: err instanceof Error ? err.message : String(err) });
       }
+      return;
+    }
+    if (msg.kind === 'small') {
+      let copy = null;
+      try {
+        await initGate;
+        const prepare = await wasmPreparePromise!;
+        if (lookOf) copy = await smallCopy(msg.source, lookOf, async (file) => (await prepare?.(file))?.hash);
+      } catch { /* no copy of this one */ }
+      scope.postMessage({ kind: 'small', id: msg.id, copy });
       return;
     }
     if (msg.kind === 'fetch') {

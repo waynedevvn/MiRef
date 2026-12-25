@@ -7,6 +7,7 @@ use ref_core::linked_images::display;
 use ref_core::select::{HandleMetrics, Marquee, SelectionOverlay};
 use ref_core::{Core, theme};
 use ref_editor::{Kind, LineEnd, Node as Item, ShapeKind, StrokeStyle, Table, TextFormat};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
@@ -197,7 +198,7 @@ fn connector_hover_subpaths(cam: &Camera, item: &Item) -> Vec<(bool, Vec<[f64; 2
 
 #[derive(Default, Hash)]
 struct MediaDraw<'a> {
-    source: Option<&'a str>,
+    source: Option<Cow<'a, str>>,
     preview: bool,
     badge: Option<&'static str>,
     missing: Option<&'a str>,
@@ -211,7 +212,7 @@ fn media_draw<'a>(core: &'a Core, item: &'a Item) -> MediaDraw<'a> {
     };
     if let Some(link) = display::pixels(core, item) {
         return MediaDraw {
-            source: link.hash,
+            source: link.hash.map(Cow::Borrowed),
             preview: link.preview,
             badge: link.badge,
             missing: link.hash.is_none().then(|| display::missing_name(core, item)),
@@ -222,13 +223,24 @@ fn media_draw<'a>(core: &'a Core, item: &'a Item) -> MediaDraw<'a> {
     if cfg!(not(target_arch = "wasm32")) && ref_editor::valid_hash(hash)
         && !display::original_available(core, hash)
     {
-        if ref_core::sync::picture_arriving(core, hash) {
-            return MediaDraw { source: Some(hash), arriving: true, ..MediaDraw::default() };
+        let arriving = ref_core::sync::picture_arriving(core, hash);
+        // Named with the original, so the canvas passes from one to the next without an empty frame.
+        if let Some(file) = ref_core::small::here(core, hash) {
+            return MediaDraw { source: Some(format!("{file}~{hash}").into()), preview: true, ..MediaDraw::default() };
+        }
+        if let Some(small) = ref_core::small::of(core, hash) {
+            let badge = (!arriving && ref_core::sync::picture_wanted(core, hash)).then_some(ref_core::sync::NOT_LOADED);
+            return MediaDraw {
+                source: Some(format!("look:{}~{hash}", small.look).into()), preview: true, badge, arriving, ..MediaDraw::default()
+            };
+        }
+        if arriving {
+            return MediaDraw { source: Some(hash.into()), arriving: true, ..MediaDraw::default() };
         }
         let badge = ref_core::sync::picture_wanted(core, hash).then_some(ref_core::sync::NOT_LOADED);
         return MediaDraw { missing: Some(display::missing_name(core, item)), badge, ..MediaDraw::default() };
     }
-    MediaDraw { source: Some(hash), ..MediaDraw::default() }
+    MediaDraw { source: Some(hash.into()), ..MediaDraw::default() }
 }
 
 /// Frame state one canvas keeps between sends.
@@ -834,7 +846,7 @@ impl SceneBuilder {
             } else if self.media_labels.borrow_mut().remove(&index) {
                 board::link_badge(f, index, item, cropping, None);
             }
-            if let Some(source) = media.source {
+            if let Some(source) = media.source.as_deref() {
                 board::media_content(f, index, item, cropping, source, media.preview, media.arriving);
             } else {
                 board::content(f, index, item, hide, cropping, style);

@@ -1010,7 +1010,9 @@ pub fn retention(core: &Core, board_id: &str) -> Result<Retention> {
     // A failed save must leave enough bytes to reopen the last complete document.
     let bytes = core.store.read(&format!("boards/{board_id}/doc.loro"))
         .context(crate::i18n::tr("Board not found on device"))?;
-    let view = ref_editor::Editor::from_snapshot(&bytes)?.view()?;
+    let saved = ref_editor::Editor::from_snapshot(&bytes)?;
+    let view = saved.view()?;
+    let mut small = saved.small();
     for node in &view.items {
         out.add_node(node, links);
     }
@@ -1027,6 +1029,7 @@ pub fn retention(core: &Core, board_id: &str) -> Result<Retention> {
         for (item, link) in board.history_link_items()? {
             out.add_link(&item, &link, links);
         }
+        small.extend(board.small().iter().map(|(asset, copy)| (asset.clone(), copy.clone())));
         let history = board.history_assets();
         out.catalog.extend(history.iter().map(|h| h.to_ascii_lowercase()));
         let required = if links.is_none() { history } else { board.history_blobs() };
@@ -1048,6 +1051,8 @@ pub fn retention(core: &Core, board_id: &str) -> Result<Retention> {
             }
         }
     }
+    let kept: Vec<String> = small.into_iter().filter(|(asset, _)| out.catalog.contains(asset)).filter_map(|(_, copy)| ref_editor::SmallPicture::parse(&copy).file.map(str::to_owned)).collect();
+    out.blobs.extend(kept);
     #[cfg(not(target_arch = "wasm32"))]
     out.blobs.extend(managed_source_blobs(core, board_id)?);
     Ok(out)

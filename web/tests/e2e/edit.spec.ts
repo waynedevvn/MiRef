@@ -479,6 +479,21 @@ test('drop, paste and the picker add images; the host holds their blobs', { tag:
   await expect.poll(() => page.evaluate(() => window.__miref!.viewer!.app.pending().uploads.length), { timeout: 15000 }).toBe(0);
 });
 
+// The others see what is coming before the file is there.
+test('a heavy picture gets a small copy that reaches the host', async ({ page, editHost, baseURL }) => {
+  await openLive(page, editHost.link, baseURL!);
+  await expect(dockShown(page)).toBeVisible();
+  const heavy = makePng(1200, 900, true);
+  const hash = blake3Hex(heavy);
+  await giveFiles(page, 'drop', [{ name: 'heavy.png', type: 'image/png', bytes: heavy }]);
+  await expectHostBlob(editHost, hash, page);
+  await expect.poll(() => page.evaluate((h) => {
+    const { app } = window.__miref!.viewer!;
+    return [app.smallFile?.(h)?.length, (app.smallLook?.(h)?.width ?? 0) > 0];
+  }, hash), { timeout: 15000 }).toEqual([64, true]);
+  await expect.poll(() => page.evaluate(() => window.__miref!.viewer!.app.pending().uploads.length), { timeout: 15000 }).toBe(0);
+});
+
 // A measurement (annotations only; budget in the report), Chromium engines only (longtask entries): FULL=1.
 test('five photos dropped at once: long tasks on the main thread', { tag: ['@perf', '@pixel'] }, async ({ page, editHost, baseURL }, info) => {
   await openLive(page, editHost.link, baseURL!);

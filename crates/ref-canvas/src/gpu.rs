@@ -28,6 +28,13 @@ fn key_source(key: &str) -> &str {
     head.rsplit_once('@').map_or(head, |(source, _side)| source)
 }
 
+/// The picture a source shows. A stand-in is named `<small file>~<original>` or `look:<blur>~<original>`.
+fn picture_of(source: &str) -> &str { source.rsplit_once('~').map_or(source, |(_, original)| original) }
+fn look_of(source: &str) -> Option<&str> { source.strip_prefix("look:")?.split('~').next() }
+/// Longest side of a decoded blur.
+const LOOK_SIDE: u32 = 32;
+const LOOKS_PER_FRAME: usize = 48;
+
 #[derive(Default)]
 struct ImageLod {
     zoom_side: u32,
@@ -1279,7 +1286,7 @@ impl Gpu {
         let mut cached = HashMap::new();
         for (key, picture) in &self.textures {
             if !key.ends_with("#0") { continue; }
-            let source = key_source(key);
+            let source = picture_of(key_source(key));
             if let Some((side, best)) = cached.get_mut(source) {
                 if picture.side > *side { (*side, *best) = (picture.side, key.clone()); }
             } else {
@@ -1536,6 +1543,7 @@ impl Gpu {
             root_views.insert(root,(camera,margin.transformed(camera.inverse().unwrap_or(Transform::IDENTITY))));
         }
         let mut visible = Vec::new();
+        let mut looks_left = LOOKS_PER_FRAME;
         self.near_sources.clear();
         self.visible_keys.clear();
         self.visible_keys.extend(self.text_live.iter().cloned());
@@ -1643,7 +1651,9 @@ impl Gpu {
                 if self.image_keys.remove(&id).is_some() { self.media_revision += 1; }
                 continue; // URL fetches are deliberately not enabled.
             }
-            if image.flags & ARRIVING != 0 {
+            let look = look_of(&image.source);
+            self.arriving |= image.flags & ARRIVING != 0 && look.is_some() && !crate::reduced_motion();
+            if image.flags & ARRIVING != 0 && look.is_none() {
                 // No file yet: reading it would only fail. The flag goes with the frame that follows its arrival.
                 if self.image_keys.remove(&id).is_some() { self.media_revision += 1; }
                 self.arriving |= !crate::reduced_motion();
@@ -1724,7 +1734,7 @@ impl Gpu {
                 lod_source.clone_from(&image.source);
                 *lod = ImageLod::default();
             }
-            let side = lod.update(needed, native, fair);
+            let side = if look.is_some() { LOOK_SIDE } else { lod.update(needed, native, fair) };
             let source = format!("{}@{side}",image.source);
             let command = self.media.get(&id).cloned();
             let animate = image.media == 1 && image.flags & 4 != 0 && w.min(h) >= 48.
@@ -1774,8 +1784,21 @@ impl Gpu {
                 gif.index
             } else { 0 };
             let key = format!("{source}#{frame}");
+            // A blur is a few bytes in the name itself: no file, no decode queue.
+            // A few per frame: a board of thousands stays smooth.
+            if look.is_some() && looks_left == 0 && !self.textures.contains_key(&key) { self.lod_pending = true; }
+            if let Some(text) = look && looks_left > 0 && !self.textures.contains_key(&key) && !self.failures.contains(&key) {
+                looks_left -= 1;
+                let pixels = ref_pur::look::decode(text)
+                    .and_then(|(w, h, rgba)| image::RgbaImage::from_raw(w, h, rgba))
+                    .and_then(|rgba| crate::anim::rgba_to_premul_bgra(&rgba, false).ok());
+                match pixels {
+                    Some(pixels) => self.upload(key.clone(), pixels),
+                    None => { self.failures.insert(key.clone()); }
+                }
+            }
             let current = self.image_keys.get(&id)
-                .filter(|key| key_source(key) == image.source && self.textures.contains_key(*key));
+                .filter(|key| picture_of(key_source(key)) == picture_of(&image.source) && self.textures.contains_key(*key));
             let keep_existing = self.camera_changed.elapsed() < Duration::from_millis(180)
                 && image.media == 0 && current.is_some_and(|key| !key.starts_with("preview:"));
             if keep_existing && !self.textures.contains_key(&key) && !self.failures.contains(&key) { self.lod_pending = true; }
@@ -1783,7 +1806,7 @@ impl Gpu {
                 else if let Some(current) = current { Some(current.clone()) }
                 else {
                     cached_first_frames.get_or_insert_with(|| self.cached_first_frames())
-                        .get(&image.source).map(|(_, key)| key).filter(|key| self.textures.contains_key(*key))
+                        .get(picture_of(&image.source)).map(|(_, key)| key).filter(|key| self.textures.contains_key(*key))
                         .cloned().or_else(|| self.textures.contains_key(&preview).then_some(preview))
                 };
             if let Some(selected) = selected {
@@ -1824,7 +1847,7 @@ impl Gpu {
             self.image_lods.retain(|id, _| scene.nodes.get(id).is_some_and(|entry| matches!(entry.content, Content::Image(_))));
             let old_keys = self.image_keys.len();
             self.image_keys.retain(|id,key| scene.nodes.get(id).is_some_and(|entry| match &entry.content {
-                Content::Image(image) => image.source_kind == 0 && if image.media == 2 { key.starts_with("video:") || key_source(key) == format!("poster:{}",image.source) } else { key_source(key) == image.source },
+                Content::Image(image) => image.source_kind == 0 && if image.media == 2 { key.starts_with("video:") || key_source(key) == format!("poster:{}",image.source) } else { picture_of(key_source(key)) == picture_of(&image.source) },
                 _ => false,
             }));
             if old_keys != self.image_keys.len() { self.media_revision += 1; }
@@ -1876,7 +1899,8 @@ impl Gpu {
             self.textures.len().saturating_sub(1), self.textures.values().map(|p| p.bytes).sum::<u64>() as f64/1048576., glyphs, pages);
         crate::timing::mark(crate::timing::ALL_VISIBLE);
     }
-    fn blob(&mut self, board: &Board, id: &str) -> Option<std::path::PathBuf> {
+    fn blob(&mut self, board: &Board, source: &str) -> Option<std::path::PathBuf> {
+        let id = source.split('~').next()?;
         if let Some(path) = self.blob_paths.get(id).filter(|path| path.is_file()) { return Some(path.clone()); }
         if let Some(path) = assets::find_blob(&board.root, board.board.as_deref(), board.active.as_deref(), id) {
             self.blob_paths.insert(id.to_owned(), path.clone());
@@ -2061,8 +2085,8 @@ impl Gpu {
                     let current = self.image_keys.get(&id).filter(|key| self.textures.contains_key(*key));
                     let (mut shape, lasso_vertices) = Self::image_geometry(base, image, current.is_some());
                     let mesh = lasso_vertices.as_deref();
-                    let placeholder = if scene.header.as_ref().is_some_and(|h| h.flags & 2 != 0) { 0x343941ff } else { 0xe0e3e8ff };
-                    let placeholder = color(placeholder, alpha, tint);
+                    let placeholder_rgb = if scene.header.as_ref().is_some_and(|h| h.flags & 2 != 0) { 0x343941ff } else { 0xe0e3e8ff };
+                    let placeholder = color(placeholder_rgb, alpha, tint);
                     if let Some(key) = current {
                         let nearest = image.flags & 1 != 0;
                         let previous = self.previous.get(&id).filter(|(old,_)| self.textures.contains_key(old));
@@ -2076,6 +2100,14 @@ impl Gpu {
                         shape.timing[0] = if image.media == 0 { self.textures[key].born } else { -1. };
                         shape.timing[3] = f32::from(key.starts_with("video:") && use_p3());
                         build.add(shape, key.clone(), nearest, mesh);
+                        if image.flags & ARRIVING != 0 && !crate::reduced_motion() {
+                            // Only light: the blur below stays what it is.
+                            let mut light = shape;
+                            light.fill = color(placeholder_rgb, alpha * 0.25, tint);
+                            light.stroke = [0.;4];
+                            light.timing = [0., 2., 0., 0.];
+                            build.add(light, String::new(), false, mesh);
+                        }
                     } else {
                         shape.fill = placeholder;
                         // Without a picture `timing.y` says whether light runs over the stand-in (canvas.wgsl).
@@ -2613,6 +2645,9 @@ impl Gpu {
         let Content::Image(image) = &entry.content else {
             return Err("Scene node is not a media item".into());
         };
+        if picture_of(&image.source) != image.source {
+            return Err("The picture is not loaded yet".into()); // only a stand-in is here
+        }
         if image.media == 2 {
             let key = format!("video:{node_id}");
             if let Some(video) = self.videos.get(&node_id)
@@ -3983,6 +4018,41 @@ mod tests {
         gpu.update_media(&scene, &board, mailbox);
         assert_eq!(gpu.image_keys[&1], key);
         assert_eq!(gpu.previous[&1].0, preview);
+    }
+
+    #[test]
+    fn a_stand_in_stays_until_the_next_one_is_ready() {
+        let Ok(mut gpu) = Gpu::new(None) else { return; };
+        let original = "a".repeat(64);
+        let blur = ref_pur::look::encode(2, 1, &[255, 0, 0, 255, 0, 0, 255, 255]).unwrap();
+        let (look, small) = (format!("look:{blur}~{original}"), format!("{}~{original}", "5".repeat(64)));
+        let board = Board { binding_gen: 1, ..Board::default() };
+        let mailbox = Arc::new(Mailbox::default());
+        gpu.set_bounds(Bounds { width: 128., height: 128., dpr: 2. });
+        gpu.rebind(&board);
+        let pixels = || Pixels { width: 128, height: 128, bytes: vec![255; 128 * 128 * 4], mips: vec![] };
+        let mut show = |gpu: &mut Gpu, source: &str| {
+            let mut scene = image_scene(source, 0);
+            let Content::Image(image) = &mut scene.nodes.get_mut(&1).unwrap().content else { unreachable!() };
+            image.native = [128, 128];
+            gpu.update_media(&scene, &board, mailbox.clone());
+            gpu.image_keys.get(&1).cloned()
+        };
+        // The blur needs no file, and neither of the next two leaves the picture empty while it is read.
+        let blurred = show(&mut gpu, &look);
+        assert_eq!(blurred, Some(format!("{look}@32#0")));
+        assert_eq!(show(&mut gpu, &small), blurred);
+        let key = format!("{small}@128#0");
+        gpu.upload(key.clone(), pixels());
+        assert_eq!(show(&mut gpu, &small), Some(key.clone()));
+        assert_eq!(gpu.previous[&1].0, blurred.unwrap(), "one fades into the other");
+        assert_eq!(show(&mut gpu, &original), Some(key));
+        let full = format!("{original}@128#0");
+        gpu.upload(full.clone(), pixels());
+        assert_eq!(show(&mut gpu, &original), Some(full));
+        // Another picture in the same place starts empty.
+        assert_eq!(show(&mut gpu, &"b".repeat(64)), None);
+        assert_eq!(show(&mut gpu, "look:nonsense~c"), None);
     }
 
     #[test]

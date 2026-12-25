@@ -119,6 +119,11 @@ export interface App {
   /** A fetch reply or `replace` pick already stored in IndexedDB: metadata only, no bytes into wasm. False: send `file`. */
   filePrepared?(purpose: string, name: string, prepared: PreparedDropMeta): boolean;
   fileFailed(purpose: string, message: string): void;
+  /** The answer to a `makeSmall` effect: a line `<asset> <look>[ <file>]` per copy. */
+  smallMade?(board: string, made: string): void;
+  /** Hash of a picture's small copy, and its blur: what stands in until the original is here. */
+  smallFile?(asset: string): string | undefined;
+  smallLook?(asset: string): Rgba | null;
   accepts(name: string, size: number): string | null;          // null: ok, else the core's message
   primeMedia(hash: string, dhash: bigint | null): void;
   overlay(): string | null;                                    // ref_scene::overlay as JSON, with the cursor name
@@ -205,6 +210,8 @@ export type ShellEffect =
   | { kind: 'pickFile'; purpose: string; extensions: string[]; multiple: boolean }
   | { kind: 'readClipboard' }
   | { kind: 'fetch'; url: string; purpose: string }
+  /** Make small copies of these stored originals and answer with `App.smallMade`. */
+  | { kind: 'makeSmall'; board: string; assets: string[] }
   | { kind: 'authSignIn'; url: string }
   | { kind: 'authCancel' }
   | { kind: 'focusUi'; id: string | null }
