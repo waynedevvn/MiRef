@@ -242,6 +242,15 @@ describe('edit panel widgets (E10)', { timeout: 20000 }, () => {
       });
     }
     expect(seen.opening[0]).toBe(900 / 2 - 148);
+    await update(states[0][1]);
+    expect(await page.locator('[data-node-id="share:progress"]').boundingBox()).toMatchObject({ width: 168, height: 3 });
+    await update({ loading: leaf('toasts:loading', { type: 'island', solid: true, gap: 8 }, [
+      text('toasts:loading:label', 'Đang tải ảnh', 'muted'), text('toasts:loading:count', '14/32'), text('toasts:loading:percent', '44%'),
+      leaf('toasts:loading:bar', { type: 'progress', percent: 44 }),
+    ]) });
+    const pill = (await page.locator('[data-node-id="toasts:loading"]').boundingBox())!, bar = (await page.locator('[data-node-id="toasts:loading:bar"]').boundingBox())!;
+    expect([pill.height, Math.round(bar.x - pill.x), Math.round(pill.x + pill.width - bar.x - bar.width), Math.round(pill.y + pill.height - bar.y - bar.height)]).toEqual([46, 15, 15, 10]);
+    await update(states.at(-1)![1]);
     const centre = (q: string) => page.locator(q).first().evaluate((e) => { const r = e.getBoundingClientRect(); return Math.round(r.left + r.width / 2); });
     expect(await centre('[data-node-id="share:mark"]')).toBe(await centre('.miref-dialog'));
     for (const name of ['waiting', 'problem', 'ended']) expect(seen[name], name).toEqual(seen.opening);

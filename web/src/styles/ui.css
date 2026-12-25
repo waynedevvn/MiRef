@@ -2461,7 +2461,7 @@ button.miref-toggle[data-node-id="sel:line:shadow"] {
   width: 36px;
 }
 
-.miref-progress[data-node-id="toasts:loading:bar"] {
+.miref-island .miref-progress[data-node-id="toasts:loading:bar"] {
   position: absolute;
   right: 14px;
   bottom: 9px;
@@ -2470,7 +2470,7 @@ button.miref-toggle[data-node-id="sel:line:shadow"] {
 }
 
 /* In the space above the buttons, which stay where they are without it. */
-.miref-progress[data-node-id="share:progress"] {
+.miref-dialog .miref-progress[data-node-id="share:progress"] {
   width: 168px;
   margin: 9px 0 -12px;
 }
