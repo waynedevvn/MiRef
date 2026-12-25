@@ -68,9 +68,13 @@ async function compile(url: string, onBytes?: (bytes: number) => void): Promise<
 export async function loadCore(allLocales = true, onBytes?: (bytes: number) => void): Promise<Core> {
   const load = Object.values(modules)[0];
   if (!load) {
-    console.warn('miref: no wasm build, using the mock app');
-    const { createMockApp } = await import('../mock'); // only in builds without the wasm
-    return { real: false, module: null, start: () => createMockApp() };
+    // `scripts/build_web.sh` always has the wasm: the mock is left out there.
+    if (import.meta.env.VITE_NO_MOCK) throw new Error('miref: built without its core');
+    else {
+      console.warn('miref: no wasm build, using the mock app');
+      const { createMockApp } = await import('../mock');
+      return { real: false, module: null, start: () => createMockApp() };
+    }
   }
   const url = Object.values(wasmUrls)[0];
   const wasmModule = load();

@@ -38,7 +38,7 @@ else
   echo "build_web: crates/miref-web does not exist yet, skipping the wasm step (the mock app is used)."
 fi
 
-(cd web && pnpm install --frozen-lockfile >/dev/null && pnpm exec vite build --base ./ --outDir "$WORK/vite" --emptyOutDir)
+(cd web && pnpm install --frozen-lockfile >/dev/null && VITE_NO_MOCK=1 pnpm exec vite build --base ./ --outDir "$WORK/vite" --emptyOutDir)
 
 # Static assets: icons and fonts shared with the desktop shell.
 mkdir -p "$WORK/vite/icons" "$WORK/vite/fonts"
