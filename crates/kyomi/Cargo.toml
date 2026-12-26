@@ -1,0 +1,17 @@
+[package]
+name = "kyomi"
+version = "0.1.0"
+edition = "2024"
+description = "Lossless picture format: smaller than PNG and lossless WebP, fast to open, no unsafe code"
+license = "PolyForm-Noncommercial-1.0.0 OR LicenseRef-PolyForm-Internal-Use-1.0.0"
+publish = false
+
+[features]
+# PNG <-> kyomi, and the command line tool
+png = ["dep:png"]
+
+[dependencies]
+png = { version = "0.18", optional = true }
+
+[lib]
+path = "kyomi.rs"

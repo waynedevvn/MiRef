@@ -139,7 +139,7 @@ not come within four quiet seconds is not waited for any more.
 
 ## Added PNG pictures
 
-A PNG that is dropped, pasted or downloaded into a board is kept as a [Kyomi](https://github.com/waynedevvn/kyomi) file when that
+A PNG that is dropped, pasted or downloaded into a board is kept as a [Kyomi](../crates/kyomi/kyomi.rs) file when that
 is at least 8 % smaller (`ref_core::pack`; in a browser `web/src/canvas/kyomi.ts` with the wasm module of `crates/miref-kyomi`).
 Pixels, colour profile, EXIF and notes stay the same. It keeps its `.png` name, and whatever leaves the board (save, copy, drag,
 export, PureRef file) is a PNG again: no other program opens Kyomi files. PNGs with 16 bits, animation or unusual colour

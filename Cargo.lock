@@ -2925,7 +2925,6 @@ dependencies = [
 [[package]]
 name = "kyomi"
 version = "0.1.0"
-source = "git+https://github.com/waynedevvn/kyomi?tag=v0.1.0#a5bf36a1a8c621879b1e78f53da97fc764651ac9"
 dependencies = [
  "png 0.18.1",
 ]
