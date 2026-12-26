@@ -16,7 +16,7 @@ If you make Kyomi, or any work based on it, available to other people, in any fo
 
 you must show this credit where the people who use your product can readily see it:
 
-    Based on Kyomi by Wayne - https://github.com/waynedevvn/kyomi
+    Based on Kyomi by Wayne - https://github.com/waynedevvn/MiRef
 
 Show it in both places that exist for your product:
 
