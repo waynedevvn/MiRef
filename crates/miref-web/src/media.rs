@@ -1,7 +1,6 @@
 //! Text rasterisation (`ref_text::raster_run`), LOD calculation (`ref_canvas::assets::lod_side`),
 //! image decoding for TIFF/QOI (`image`), and font registration (`ref_text::add_font`).
-use image::{DynamicImage, ImageDecoder, ImageReader, Limits, imageops::FilterType};
-use std::io::Cursor;
+use image::{DynamicImage, ImageDecoder, Limits, imageops::FilterType};
 
 const MAX_DECODE_DIM: u32 = 16_384;
 const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
@@ -81,14 +80,13 @@ pub fn lod_side(w: f64, h: f64, scale: f64, previous: u32, dpr: f64, native: u32
 
 #[cfg(not(feature = "embed"))]
 fn full_decode(bytes: &[u8]) -> Option<DynamicImage> {
-    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut decoder = ref_pur::probe::decoder(bytes).ok()?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_DECODE_DIM);
     limits.max_image_height = Some(MAX_DECODE_DIM);
     limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
-    reader.limits(limits);
+    decoder.set_limits(limits).ok()?;
 
-    let mut decoder = reader.into_decoder().ok()?;
     let orientation = decoder.orientation().ok();
     let mut img = DynamicImage::from_decoder(decoder).ok()?;
     if let Some(ori) = orientation {
@@ -491,6 +489,7 @@ pub fn glyph_stats() -> GlyphStatsData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
     use std::sync::Mutex;
 
     /// Serialises tests touching process-global `ref_text` font epoch and thread-local `BRIDGE`.

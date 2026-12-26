@@ -101,7 +101,7 @@ function rand(): number {
  * An RGB PNG of `w`×`h` with a random gradient (so every call gives a new blob). `noise` fills every pixel with
  * random bytes, which makes the file about `w*h*3` bytes (for upload-time checks).
  */
-export function makePng(w = 320, h = 200, noise = false): Buffer {
+export function makePng(w = 320, h = 200, noise = false, note = true): Buffer {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(w, 0);
   ihdr.writeUInt32BE(h, 4);
@@ -117,8 +117,9 @@ export function makePng(w = 320, h = 200, noise = false): Buffer {
     }
   }
   const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  return Buffer.concat([sig, chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw, { level: noise ? 0 : 6 })),
-    chunk('IEND', new Uint8Array())]);
+  // A PNG with a chunk nobody knows stays the file it is; without one the page keeps it as a lighter Kyomi file.
+  return Buffer.concat([sig, chunk('IHDR', ihdr), ...(note ? [chunk('miTt', Buffer.from('test'))] : []),
+    chunk('IDAT', deflateSync(raw, { level: noise ? 0 : 6 })), chunk('IEND', new Uint8Array())]);
 }
 
 /**

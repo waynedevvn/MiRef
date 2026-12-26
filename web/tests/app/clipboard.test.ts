@@ -194,14 +194,14 @@ describe('copyOutput', () => {
     expect(s.log).toEqual(['read:h1', 'edit:h1']);
   });
 
-  it('Cmd/Ctrl+C of an original that is not stored here writes the private payload now, with the render, never fetching', async () => {
+  it('Cmd/Ctrl+C of an original that is not stored here writes the private payload now, and the render when it does not come', async () => {
     const c = promiseHarness([MIREF_CLIPBOARD_TYPE]);
     const s = sources({}, false);
     const fallback = { rect: [0, 0, 10, 10] as [number, number, number, number], scale: 1, nodeIds: [1] };
     expect(await copyOutput(payload, item(), fallback, s.src, c.deps)).toBe('rich');
     expect(Object.keys(c.entries[0])).toEqual([MIREF_CLIPBOARD_TYPE, 'image/png']);
     expect(await (await c.entries[0]['image/png']).text()).toBe('render');
-    expect(s.log).toEqual(['render']);
+    expect(s.log).toEqual(['read:h1', 'render']);
   });
 });
 

@@ -133,6 +133,8 @@ pub mod trash;
 /// Linked images: link mode beside embedding (`links.json`, status checks, retention, jobs).
 pub mod linked_images;
 /// Small copies that stand in for pictures on their way.
+#[cfg(all(feature = "cpu-export", not(target_arch = "wasm32")))]
+pub mod pack;
 pub mod small;
 /// Board access: signed member lists, roles, requests and Google identity checks.
 pub mod access;
@@ -912,6 +914,8 @@ struct ShellState {
     title: String,
     camera: Camera,
     viewport: [f64; 4],
+    /// Only in a page, where a selected picture needs its original.
+    selection: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -1486,6 +1490,14 @@ impl Core {
     /// Whether the active pointer device is coarse (touch).
     pub fn coarse_pointer(&self) -> bool {
         self.coarse_pointer
+    }
+
+    /// A page fetches the original of a picture only when it shows sharper than its small copy at `density` device
+    /// pixels per logical pixel. Without this call every original on screen is fetched.
+    pub fn set_screen_density(&mut self, density: f64) -> Vec<Effect> {
+        if self.sync.screen_density == Some(density) { return Vec::new(); }
+        self.sync.screen_density = Some(density);
+        sync::prioritize_visible(self)
     }
 
     /// Layout hint for a phone-sized window (spec 2026-11-22 phone layout). When `true` the top bar, dock, camera,
@@ -3429,6 +3441,7 @@ impl Core {
             title: self.board.as_ref().map(|b| b.title().to_owned()).unwrap_or_default(),
             camera: self.camera,
             viewport: self.viewport,
+            selection: if self.sync.screen_density.is_some() { self.selection.clone() } else { Vec::new() },
         }
     }
 
@@ -3439,7 +3452,7 @@ impl Core {
         if now.stage != before.stage { effects.push(Effect::Fullscreen(now.stage)); }
         if now.awake != before.awake { effects.push(Effect::KeepAwake(now.awake)); }
         if now.title != before.title { effects.push(Effect::Title(now.title)); }
-        if now.camera != before.camera || now.viewport != before.viewport {
+        if now.camera != before.camera || now.viewport != before.viewport || now.selection != before.selection {
             effects.extend(sync::prioritize_visible(self));
         }
         effects

@@ -1,5 +1,6 @@
 // Native pixel size from an image file header, so a decode never asks for more pixels than the file has when the
-// frame says the size is not known yet (nativeW/H = 16384). PNG, JPEG, GIF, WebP, BMP. Anything else: null.
+// frame says the size is not known yet (nativeW/H = 16384). PNG, JPEG, GIF, WebP, BMP, Kyomi. Anything else: null.
+import { isKyomi } from './kyomi';
 
 /** Reads up to `limit` bytes from the start of the blob, growing in steps (JPEG EXIF can push SOF far in). */
 export async function imageSize(blob: Blob, limit = 1 << 20): Promise<[number, number] | null> {
@@ -18,6 +19,7 @@ export function sizeFromHeader(b: Uint8Array): [number, number] | null | undefin
   if (b.length < 26) return b.length === 0 ? null : undefined;
   // PNG: IHDR right after the signature.
   if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return ok(v.getUint32(16), v.getUint32(20));
+  if (isKyomi(b)) return ok(v.getUint32(12, true), v.getUint32(16, true));
   // GIF: logical screen size.
   if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return ok(v.getUint16(6, true), v.getUint16(8, true));
   // BMP: BITMAPINFOHEADER (height may be negative for top-down rows).

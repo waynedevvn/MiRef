@@ -20,6 +20,7 @@ import { workerEditSource } from '../canvas/svg';
 import { createMediaWorkerPool } from '../media';
 import { createKeptFetcher } from '../media/keptFetcher';
 import { downloadBlob, type OutputSources } from './clipboard';
+import { portable } from '../canvas/kyomi';
 import { createEffects } from './effects';
 import { scheduleCanvasFonts } from './fonts';
 import { coreFiles, createHost, NAME_FILE, readyBlob } from './host';
@@ -198,6 +199,7 @@ export async function mountViewer(
   const outputs: OutputSources = {
     has: (board, hash) => platform.blobs.has(board, hash),
     read: (board, hash, mime) => platform.blobs.readOriginal(board, hash, { type: mime }),
+    portable,
     edit: async (source, item) => editPool.edit(await workerSource(source, item.mime), item.edit ?? IDENTITY_EDIT),
     toPng: async (source, mime) => editPool.edit(await workerSource(source, mime), IDENTITY_EDIT),
     render: (req) => frames.renderSelectionPng(req),

@@ -247,6 +247,20 @@ describe('media worker pipeline (originals, IndexedDB write, pool sizing)', () =
     expect(stored).toEqual(heicBytes);
   });
 
+  it('stores a PNG as the lighter picture where the browser can make one, under its own name', async () => {
+    const [png, webp] = [new Uint8Array([1, 2, 3]), new Uint8Array([4, 5])];
+    const seen: Uint8Array[] = [], stored: unknown[] = [];
+    const deps = {
+      prepareMedia: (b: Uint8Array) => { seen.push(b); return { hash: 'h', mime: 'image/webp', width: 8, height: 8, dhash: null }; },
+      writeBlob: async (_b: string, _h: string, d: unknown) => { stored.push(d); return 0; },
+      pack: async (b: Uint8Array) => (b === png ? webp : null),
+    };
+    const out = await prepareInWorker({ board: 'b', name: 'a.png', mimeHint: 'image/png', bytes: png }, deps);
+    expect([out.name, out.bytes, seen, stored]).toEqual(['a.png', webp, [webp], [webp]]);
+    const embed = await prepareInWorker({ board: '', name: 'a.png', mimeHint: 'image/png', bytes: png }, deps);
+    expect(embed.bytes).toBe(png); // a page that embeds the board gets its own file back
+  });
+
   it('hands .pur/.mir archives to the core without preparing or storing them', async () => {
     const writeBlob = vi.fn(async () => 0);
     const prepareMedia = vi.fn(() => ({ hash: 'h', mime: '', width: 0, height: 0, dhash: null }));

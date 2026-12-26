@@ -124,6 +124,7 @@ jobs:
       - run: |
           source scripts/web_env.sh
           wasm-pack build crates/miref-web --target web --dev --out-dir "$PWD/web/src/wasm" -- --features dev-links
+          scripts/build_kyomi.sh
           rm -f web/src/wasm/.gitignore
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

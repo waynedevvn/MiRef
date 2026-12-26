@@ -4934,6 +4934,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kyomi"
+version = "0.1.0"
+source = "git+https://github.com/waynedevvn/kyomi?tag=v0.1.0#a5bf36a1a8c621879b1e78f53da97fc764651ac9"
+dependencies = [
+ "png 0.18.1",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7891,6 +7899,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "freedraw",
  "image",
+ "kyomi",
  "libc",
  "loro",
  "md5",
@@ -7964,6 +7973,7 @@ dependencies = [
  "base64 0.22.1",
  "image",
  "js-sys",
+ "kyomi",
  "libc",
  "md5",
  "rav1d",

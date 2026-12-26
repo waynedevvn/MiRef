@@ -92,6 +92,7 @@ export function createHost(platform: Platform, events: HostEvents): AppHost {
       return p.blobRead(b, hash, offset, length);
     },
     blobSize: (b, hash) => p.blobSize(b, hash),
+    blobNeed: (b, hash) => p.blobNeed!(b, hash),
     wake: () => events.wake(),
   };
   if (fetchKept) {

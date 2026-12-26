@@ -335,12 +335,12 @@ fn active_wait_board(core: &Core) -> Option<String> {
     if core.dialog == Some(Panel::Share) {
         return None;
     }
-    if let Some(id) = core.board_id.as_deref()
-        && core.access.pending.contains_key(id)
-    {
+    // A link guest who already sees the online copy waits for nothing, whoever is there.
+    let waits = |id: &str| core.access.pending.contains_key(id) && crate::keep::link_role(core, id).is_none();
+    if let Some(id) = core.board_id.as_deref().filter(|id| waits(id)) {
         return Some(id.to_owned());
     }
-    core.access.pending.keys().next().cloned()
+    core.access.pending.keys().find(|id| waits(id)).cloned()
 }
 
 fn build_owner_request_alert(core: &Core, board: &str) -> Option<Node> {

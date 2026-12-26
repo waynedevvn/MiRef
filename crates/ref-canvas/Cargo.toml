@@ -5,6 +5,7 @@ edition = "2024"
 license = "PolyForm-Noncommercial-1.0.0 OR LicenseRef-PolyForm-Internal-Use-1.0.0"
 
 [dev-dependencies]
+kyomi = { git = "https://github.com/waynedevvn/kyomi", tag = "v0.1.0", features = ["png"] }
 png = "0.18.1"
 ref-core = { path = "../ref-core", default-features = false }
 ref-editor = { path = "../ref-editor" }

@@ -4,6 +4,7 @@
 import type { PrepareMedia } from '../api';
 import { editedPng } from '../canvas/edit-output';
 import { sizeFromHeader } from '../canvas/image-size';
+import { packPng } from '../canvas/kyomi';
 import { type PictureLook, smallCopy } from '../canvas/small-copy';
 import { isQuotaError, putBlobFromWorker } from '../platform/worker';
 import type {
@@ -121,18 +122,20 @@ export async function prepareInWorker(
   }
   const writeBlob = deps.writeBlob ?? ((board, hash, data) => putBlobFromWorker(board, hash, data));
   // Every format is stored as the original bytes (HEIC included): browsers that cannot decode it
-  // show a placeholder and the original still saves, syncs and exports unchanged.
-  const meta = await prepareMedia(req.bytes);
+  // show a placeholder and the original still saves, syncs and exports unchanged. Only a PNG is kept as a lighter
+  // Kyomi file with the same pixels.
+  const bytes = (req.board && await (deps.pack ?? packPng)(req.bytes)) || req.bytes;
+  const meta = await prepareMedia(bytes);
   if (!meta) {
     // Unreadable header: nothing is stored; the core refuses the file with its own message.
-    return { name: req.name, bytes: req.bytes, meta: null, stored: false };
+    return { name: req.name, bytes, meta: null, stored: false };
   }
   let stored = false;
   if (req.board && meta.hash) {
-    await writeBlob(req.board, meta.hash, req.bytes);
+    await writeBlob(req.board, meta.hash, bytes);
     stored = true;
   }
-  return { name: req.name, bytes: req.bytes, meta, stored };
+  return { name: req.name, bytes, meta, stored };
 }
 
 /** A blob is opened in one piece, so three copies of it exist for a moment: larger ones are read in pieces instead. */

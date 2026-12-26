@@ -1,5 +1,6 @@
 // The small copy of a picture, as `ref_core::small` makes it in the app: decoded, shrunk and encoded by the browser.
 import type { SmallCopy } from '../media/types';
+import { drawable } from './kyomi';
 
 /** wasm `pictureLook`: the blur of RGBA pixels no longer than `LOOK_SIDE`. */
 export type PictureLook = (width: number, height: number, rgba: Uint8Array) => string | undefined;
@@ -10,7 +11,7 @@ const SIDE = 512, LOOK_SIDE = 100, WORTH_BYTES = 96 * 1024, WORTH_FACTOR = 3;
 /** The copy is left out where it saves little. Null, or a throw, where this browser cannot read the picture. */
 export async function smallCopy(source: Blob, lookOf: PictureLook, hashOf: (file: Uint8Array) => Promise<string | undefined>): Promise<SmallCopy | null> {
   if (typeof OffscreenCanvas === 'undefined') return null;
-  const picture = await createImageBitmap(source);
+  const picture = await createImageBitmap(await drawable(source));
   const draw = (side: number) => {
     const scale = Math.min(1, side / Math.max(picture.width, picture.height));
     const canvas = new OffscreenCanvas(Math.max(1, Math.round(picture.width * scale)), Math.max(1, Math.round(picture.height * scale)));

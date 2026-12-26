@@ -143,6 +143,40 @@ fn dhash_for(mime: &str, bytes: &[u8]) -> Option<u64> {
     library::is_supported_image_mime(mime).then(|| ref_core::dedup::dhash_from_bytes(bytes)).flatten()
 }
 
+/// Large pictures are packed one at a time: each needs a few hundred megabytes while it runs.
+static LARGE_PACK: Mutex<()> = Mutex::new(());
+
+fn pack(bytes: &[u8]) -> Option<Vec<u8>> {
+    let _slot = global_gate().acquire();
+    let _large = (bytes.len() > 4 << 20).then(|| LARGE_PACK.lock().unwrap_or_else(|e| e.into_inner()));
+    ref_core::pack::pack(bytes)
+}
+
+/// Make added PNG pictures smaller without loss (`ref_core::pack`), as many at a time as the worker gate lets run.
+pub fn pack_drop(resolved: &mut ref_core::drop::ResolvedDrop) {
+    let entries: Vec<_> = resolved.entries.iter_mut()
+        .filter(|entry| matches!(entry, ref_core::drop::ResolvedEntry::Media { mime, .. } if mime == "image/png")).collect();
+    let queue = Mutex::new(entries.into_iter());
+    std::thread::scope(|scope| {
+        for _ in 0..worker_limit().min(8) {
+            scope.spawn(|| loop {
+                let Some(entry) = queue.lock().unwrap_or_else(|e| e.into_inner()).next() else { break };
+                let ref_core::drop::ResolvedEntry::Media { file, hash, mime, .. } = entry else { continue };
+                if let Some(packed) = pack(&file.bytes) {
+                    *hash = blake3::hash(&packed).to_hex().to_string();
+                    *mime = ref_pur::probe::KYOMI.into();
+                    file.bytes = packed;
+                }
+            });
+        }
+    });
+}
+
+/// The owner asked for PNG files in "Reduce imported image size".
+pub fn keeps_png(optimize: Option<&ref_core::library::AutoOptimize>) -> bool {
+    optimize.is_some_and(|o| o.format == ref_core::export::FileFormat::Png || !o.rules.is_empty())
+}
+
 /// Store every resolved media file (in the drop's own order) and report which entries failed.
 pub fn prepare_drop(store: &dyn Store, board: &str, media: Vec<(usize, ResolvedMedia)>) -> PreparedDrop {
     let mut out = PreparedDrop::default();
@@ -186,9 +220,14 @@ pub fn prepare_fetched(
     bytes: &[u8],
     optimize: Option<&ref_core::library::AutoOptimize>,
 ) -> Option<PreparedFetch> {
-    let _slot = global_gate().acquire();
-    let optimized = optimize.and_then(|opts| library::optimize_import("", bytes, opts));
+    let optimized = optimize.and_then(|opts| {
+        let _slot = global_gate().acquire();
+        library::optimize_import("", bytes, opts)
+    });
     let bytes = optimized.as_ref().map_or(bytes, |(_, b)| b.as_slice());
+    let packed = if keeps_png(optimize) { None } else { pack(bytes) };
+    let bytes = packed.as_deref().unwrap_or(bytes);
+    let _slot = global_gate().acquire();
     // A malformed header is never published: the core refuses the plain file instead.
     let (mime, width, height) = library::probe_media(bytes)?;
     if !library::is_supported_media_mime(&mime) {
@@ -273,6 +312,49 @@ mod tests {
 
     fn payload(files: Vec<DropFile>) -> DropPayload {
         DropPayload { items: vec![DropItem { local_files: files, ..Default::default() }], ..Default::default() }
+    }
+
+    /// Heavy enough to be packed: noise in the low bits, stored without any PNG filter.
+    fn heavy_png(tint: u8) -> Vec<u8> {
+        let mut seed = 7u32;
+        let pixels: Vec<u8> = (0..300 * 200u32).flat_map(|i| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let n = (seed >> 29) as u8;
+            [(i % 300 / 2) as u8 + n, (i / 300) as u8 + n, tint + n, 255]
+        }).collect();
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, 300, 200);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_filter(png::Filter::NoFilter);
+        enc.write_header().unwrap().write_image_data(&pixels).unwrap();
+        out
+    }
+
+    #[test]
+    fn dropped_and_fetched_pngs_are_stored_packed_under_their_png_name() {
+        let dir = tempfile::tempdir().unwrap();
+        board_folder(dir.path());
+        let store = CountingStore::new(dir.path().to_owned());
+        let files: Vec<_> = (0..5).map(|i| DropFile { name: format!("{i}.png"), bytes: heavy_png(i * 20) })
+            .chain([DropFile { name: "small.png".into(), bytes: png(1) }]).collect();
+        let pixels: Vec<_> = files.iter().map(|f| image::load_from_memory(&f.bytes).unwrap().into_rgba8()).collect();
+        let first = files[0].bytes.clone();
+        let mut resolved = ref_core::drop::resolve_drop(payload(files), 1 << 24);
+        pack_drop(&mut resolved);
+        let prepared = prepare_drop(&store, "bd", resolved.take_media());
+        assert!(prepared.failed.is_empty());
+        let mimes: Vec<_> = prepared.primed.iter().map(|p| p.mime.as_str()).collect();
+        let packed = ref_pur::probe::KYOMI;
+        assert_eq!(mimes, [packed, packed, packed, packed, packed, "image/png"]);
+        for (media, pixels) in prepared.primed.iter().zip(&pixels) {
+            let stored = store.read(&library::blob_path(Some("bd"), &media.hash).unwrap()).unwrap();
+            assert_eq!(blake3::hash(&stored).to_hex().as_str(), media.hash);
+            assert_eq!(&ref_pur::probe::load(&stored).unwrap().into_rgba8(), pixels);
+        }
+        assert!(matches!(&resolved.entries[0], ref_core::drop::ResolvedEntry::MediaPrimed { name, .. } if name == "0.png"));
+        let fetched = prepare_fetched(&store, "bd", &first, None).unwrap();
+        assert_eq!((fetched.hash.as_str(), fetched.media.mime.as_str()), (prepared.primed[0].hash.as_str(), packed));
     }
 
     /// Board `bd`'s folder exists before any of its blobs do: the library writes `doc.loro` when it

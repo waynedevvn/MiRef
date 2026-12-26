@@ -1898,6 +1898,7 @@ fn prepare_resolved(
     if let Some(opts) = &target.optimize {
         resolved.optimize_media(opts);
     }
+    if !crate::media_prep::keeps_png(target.optimize.as_ref()) { crate::media_prep::pack_drop(&mut resolved); }
     // Take the raw media out (leaving MediaPrimed slots in their place) and prepare it here; boards,
     // URL fetches, embeds and text stay resolved and apply as they are.
     let media = resolved.take_media();

@@ -191,6 +191,8 @@ export interface OutputSources {
   has(board: string, hash: string): boolean;
   /** The original Blob (asks the core for a missing one and waits, bounded: `BlobStore.readOriginal`). */
   read(board: string, hash: string, mime: string): Promise<Blob>;
+  /** That Blob as other programs open it: a packed PNG is a PNG again. */
+  portable?(original: Blob): Promise<Blob>;
   /** The edited PNG of `item` from its source Blob. */
   edit(source: Blob, item: ImageOutput): Promise<Blob>;
   /** A PNG rendition of a non-PNG original, for apps that only paste PNG. */
@@ -208,9 +210,9 @@ export interface OutputSources {
 }
 
 /** The bytes one output writes: the original as it is, or its edited PNG. */
-async function outputBlob(item: ImageOutput, src: OutputSources): Promise<Blob> {
-  const original = await src.read(item.board, item.hash, item.mime);
-  return item.edit ? src.edit(original, item) : original;
+async function outputBlob(item: ImageOutput, src: OutputSources, read = src.read(item.board, item.hash, item.mime)): Promise<Blob> {
+  const original = await read, file = await (src.portable?.(original) ?? original);
+  return item.edit ? src.edit(file, item) : file;
 }
 
 async function clipboardWithOriginal(text: string, hash: string, source: Blob): Promise<string> {
@@ -249,6 +251,8 @@ export async function downloadOutputs(items: ImageOutput[], src: OutputSources):
   return failed;
 }
 
+const ORIGINAL_SOON_MS = 5_000;
+
 /** Clipboard keys for a non-PNG original: the plain or `web ` type the browser says it can write, if any. */
 export function exactClipboardType(mime: string, Item: ClipboardItemClass | undefined): string | null {
   if (mime === 'image/png' || !Item?.supports) return null;
@@ -266,8 +270,8 @@ export function exactClipboardType(mime: string, Item: ClipboardItemClass | unde
  * - `text` (the Cmd/Ctrl+C payload) first, so pasting inside MiRef still reads the items;
  * - `image/png`: the PNG original, the edited PNG, or a PNG rendition of a non-PNG original;
  * - the exact original type too, only when `ClipboardItem.supports` accepts it.
- * With `text`, an original that is not stored locally is not fetched here: the item gets the selection render
- * instead (`fallback`). "Copy image" (no `text`) never falls back to a screen render: an original that cannot be
+ * With `text`, an original that is not stored locally gets a moment to arrive; after that the item gets the
+ * selection render instead (`fallback`). "Copy image" (no `text`) never falls back to a screen render: an original that cannot be
  * read fails the copy, and a PNG rendition of a non-PNG original is announced (`copiedAsPng`). Returns what was
  * written.
  */
@@ -295,12 +299,10 @@ export async function copyOutput(
   }
   const rendered = () => (fallback && src.render ? src.render(fallback) : Promise.resolve(null))
     .then((png) => png ?? Promise.reject(new Error('no image')));
-  if (text && !local) {
-    if (fallback && src.render) entries['image/png'] = rendered();
-  } else {
-    const bytes = original
-      ? original.then((source) => item.edit ? src.edit(source, item) : source)
-      : outputBlob(item, src);
+  if (text && !local && !(fallback && src.render)) { /* nothing to show for it */ } else {
+    const read = outputBlob(item, src, original ?? undefined);
+    // Only its small copy was here: the original gets a moment to come.
+    const bytes = text && !local ? Promise.race([read, new Promise<never>((_, no) => { setTimeout(no, ORIGINAL_SOON_MS); })]) : read;
     bytes.catch(() => {});
     const exact = item.edit ? null : exactClipboardType(item.mime, Item);
     if (exact) entries[exact] = bytes.then((b) => (b.type === item.mime ? b : b.slice(0, b.size, item.mime)));

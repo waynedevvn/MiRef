@@ -124,7 +124,7 @@ pub fn build(core: &Core) -> Option<Node> {
             let asset = core.library.assets.get(&hash);
             let name = asset.map(|a| a.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| node.name.clone());
             let detail = asset.map_or_else(String::new, |a| {
-                let kind = a.mime.rsplit('/').next().unwrap_or_default().to_uppercase();
+                let kind = library::file_mime(&a.mime).rsplit('/').next().unwrap_or_default().to_uppercase();
                 format!("{kind} · {}×{} · {}", a.width.round(), a.height.round(), library::format_bytes(a.size))
             });
             let storage = linked_images::storage_of(core, node);

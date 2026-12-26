@@ -211,3 +211,42 @@ test('main thread is never blocked over 50 ms while a 12 MP JPEG is prepared in 
   // E15 acceptance: no main-thread long task > 50 ms while preparing a 12 MP JPEG.
   expect(result.maxLongTaskMs).toBeLessThanOrEqual(50);
 });
+
+test('a PNG is kept as a Kyomi file and comes back with every pixel', async ({ page }) => {
+  const got = await page.evaluate(async () => {
+    const { drawable, isKyomi, packPng, portable } = await import('/src/canvas/kyomi.ts' as string) as typeof import('../../src/canvas/kyomi');
+    const { decode } = await import('/src/canvas/decode.worker.ts' as string) as typeof import('../../src/canvas/decode.worker');
+    const read = async (source: Blob | ImageData) => {
+      const picture = await createImageBitmap(source);
+      const ctx = new OffscreenCanvas(picture.width, picture.height).getContext('2d')!;
+      ctx.drawImage(picture, 0, 0);
+      return ctx.getImageData(0, 0, picture.width, picture.height).data;
+    };
+    const out = [];
+    let seed = 7;
+    for (const alpha of [255, 120]) {
+      const image = new ImageData(400, 300);
+      for (let i = 0; i < image.data.length; i += 4) {
+        const x = (i / 4) % 400, y = Math.floor(i / 1600);
+        const grain = (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 29;
+        image.data.set([x / 2 + grain, y / 2 + grain, 90 + grain, alpha], i);
+      }
+      const canvas = new OffscreenCanvas(400, 300);
+      canvas.getContext('2d')!.putImageData(image, 0, 0);
+      const png = await canvas.convertToBlob({ type: 'image/png' });
+      const file = await packPng(new Uint8Array(await png.arrayBuffer()));
+      if (!file) { out.push({ made: false }); continue; }
+      const kept = new Blob([file as BlobPart]);
+      const [want, drawn, back] = [await read(png), await read(await drawable(kept)), await portable(kept)];
+      const left = await read(back);
+      const small = await decode({ id: 0, blob: kept, side: 100, aspect: 1, nearest: false, gray: false, encode: false });
+      out.push({
+        made: isKyomi(file), smaller: file.length < png.size * 0.92, drawn: want.every((v, i) => v === drawn[i]),
+        left: back.type === 'image/png' && want.every((v, i) => v === left[i]), small: [small.bitmap!.width, small.bitmap!.height], native: small.native,
+      });
+    }
+    return out;
+  });
+  const fine = { made: true, smaller: true, drawn: true, left: true, small: [100, 75], native: [400, 300] };
+  expect(got).toEqual([fine, fine]);
+});

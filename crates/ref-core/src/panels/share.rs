@@ -961,8 +961,10 @@ impl Status {
 pub(crate) fn receiving(core: &Core, session: &sync::Session) -> Option<(usize, usize)> {
     if session.progress.is_empty() && session.want.is_empty() { return None; }
     let small: std::collections::BTreeSet<&str> = crate::small::shown(core).into_iter().map(|(_, file)| file).collect();
+    let settled = crate::small::settled(core);
     let count = |hashes: &mut dyn Iterator<Item = &String>| hashes.filter(|h| !small.contains(h.as_str())).count();
-    let (done, want) = (count(&mut session.have.iter()), count(&mut session.want.iter()));
+    let mut missing = session.want.iter().filter(|h| !settled.contains(h.as_str()));
+    let (done, want) = (count(&mut session.have.iter()), count(&mut missing));
     if want == 0 && !small.is_empty() { return None; }
     Some((done, (done + want).max(count(&mut session.progress.keys()))))
 }

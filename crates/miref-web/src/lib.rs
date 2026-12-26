@@ -488,7 +488,7 @@ struct AdjustPixelRead {
 
 #[cfg(any(target_arch = "wasm32", test))]
 fn load_pixels(bytes: &[u8]) -> Option<image::DynamicImage> {
-    if cfg!(feature = "embed") { ref_core::embed::decode(bytes) } else { image::load_from_memory(bytes).ok() }
+    if cfg!(feature = "embed") { ref_core::embed::decode(bytes) } else { ref_pur::probe::load(bytes).ok() }
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -909,7 +909,8 @@ impl AppCore {
             }
             _ => [0.0, 0.0, w.max(1.0), h.max(1.0)],
         };
-        let mut effects = self.dispatch_raw(Event::Viewport(area));
+        let mut effects = self.core.set_screen_density(dpr);
+        effects.extend(self.dispatch_raw(Event::Viewport(area)));
         if w > 0.0 && h > 0.0 {
             let compact = compact_layout(w, h);
             if compact != self.core.compact_layout() {
@@ -2746,8 +2747,14 @@ mod wasm_api {
             .or_else(|| host.blob_size("", asset).map(|size| ("", size)))
     }
 
+    /// [`adjust_blob_location`] once an original that only had its small copy here arrived.
+    async fn fetched_blob_location<'a>(host: &dyn HostPort, board: &'a str, asset: &str) -> Option<(&'a str, u64)> {
+        if adjust_blob_location(host, board, asset).is_none() { host.blob_need(board, asset).await; }
+        adjust_blob_location(host, board, asset)
+    }
+
     async fn read_adjust_blob(host: &dyn HostPort, board: &str, asset: &str) -> Option<Vec<u8>> {
-        let (board, size) = adjust_blob_location(host, board, asset)?;
+        let (board, size) = fetched_blob_location(host, board, asset).await?;
         host.blob_read(board, asset, 0, size).await
     }
 
@@ -2769,7 +2776,7 @@ mod wasm_api {
     ) -> Option<String> {
         let mut originals = std::collections::BTreeMap::new();
         for hash in &request.hashes {
-            let (board, size) = adjust_blob_location(host, &request.board, hash)?;
+            let (board, size) = fetched_blob_location(host, &request.board, hash).await?;
             if size > max { return None; }
             let bytes = host.blob_read(board, hash, 0, size).await?;
             originals.insert(hash.clone(), bytes);

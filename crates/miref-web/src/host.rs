@@ -32,6 +32,11 @@ pub trait HostPort: 'static {
         let _ = (board, hash, offset, length);
         Box::pin(async { None })
     }
+    /// `Host.blobNeed`: ends once an original that is not here yet arrived, or did not come in time.
+    fn blob_need(&self, board: &str, hash: &str) -> Pin<Box<dyn Future<Output = ()>>> {
+        let _ = (board, hash);
+        Box::pin(async {})
+    }
     /// `Host.blobFetch`: a worker fetches a kept blob, opens and checks it, and the shell stores it. `None`: no worker.
     fn blob_fetch(&self, board: &str, hash: &str, url: &str, key: &[u8; 32], id: &[u8; 16], max: u64) -> Option<BlobFetchFuture> {
         let _ = (board, hash, url, key, id, max);
@@ -78,6 +83,7 @@ pub mod js {
         blob_read: Option<Function>,
         blob_size: Option<Function>,
         blob_fetch: Option<Function>,
+        blob_need: Option<Function>,
     }
 
     fn require_fn(obj: &JsValue, name: &str) -> Result<Function, JsValue> {
@@ -108,6 +114,7 @@ pub mod js {
                 blob_read: optional_fn(&host, "blobRead"),
                 blob_size: optional_fn(&host, "blobSize"),
                 blob_fetch: optional_fn(&host, "blobFetch"),
+                blob_need: optional_fn(&host, "blobNeed"),
                 this: host,
             })
         }
@@ -213,6 +220,15 @@ pub mod js {
                 .as_f64()
                 .filter(|n| n.is_finite() && *n >= 0.0)
                 .map(|n| n.trunc() as u64)
+        }
+
+        fn blob_need(&self, board: &str, hash: &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+            let asked = self.blob_need.as_ref().and_then(|need| need.call2(&self.this, &board.into(), &hash.into()).ok());
+            Box::pin(async move {
+                if let Some(Ok(promise)) = asked.map(|asked| asked.dyn_into::<js_sys::Promise>()) {
+                    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+                }
+            })
         }
 
         fn blob_read(&self, board: &str, hash: &str, offset: u64, length: u64) -> BlobReadFuture {

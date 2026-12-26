@@ -114,6 +114,50 @@ pub fn here<'a>(core: &'a Core, asset: &str) -> Option<&'a str> {
     library::has_blob(core, core.board_id.as_deref(), file).then_some(file)
 }
 
+/// Which pictures need no original on this screen: their small copy is as sharp there. Only a page that fetches what it
+/// shows ([`Core::set_screen_density`]) has any; the app keeps every original.
+pub(crate) struct Enough<'a> {
+    core: &'a Core,
+    selected: BTreeSet<&'a str>,
+}
+
+impl<'a> Enough<'a> {
+    pub(crate) fn on(core: &'a Core) -> Self {
+        let page = core.sync.screen_density.is_some();
+        Self { core, selected: core.selection.iter().filter(|_| page).map(String::as_str).collect() }
+    }
+
+    /// The small copy of what `item` shows does, and is here or (`coming`) on its way.
+    pub(crate) fn shows(&self, item: &ref_editor::Node, coming: bool) -> bool {
+        let core = self.core;
+        let Some(density) = core.sync.screen_density else { return false };
+        // Animations need every frame and pixel art its exact pixels; a selected picture may be copied or adjusted next.
+        if item.kind != Kind::Image || item.nearest || self.selected.contains(item.id.as_str())
+            || carry::active_link(item).is_some()
+        {
+            return false;
+        }
+        let [_, _, cw, ch] = item.crop.unwrap_or([0., 0., 1., 1.]);
+        let long = (item.width / cw.max(1e-6)).max(item.height / ch.max(1e-6));
+        long * core.camera.zoom * density <= f64::from(SIDE) && item.asset.as_deref().is_some_and(|asset| {
+            here(core, asset).is_some()
+                || coming && of(core, asset).and_then(|small| small.file).is_some_and(|file| sync::picture_wanted(core, file))
+        })
+    }
+}
+
+/// Originals no item of the open board needs now.
+pub(crate) fn settled(core: &Core) -> BTreeSet<&str> {
+    let Some(board) = core.board.as_ref().filter(|_| core.sync.screen_density.is_some()) else { return BTreeSet::new() };
+    let (enough, mut settled, mut needed) = (Enough::on(core), BTreeSet::new(), BTreeSet::new());
+    for item in board.items() {
+        let Some(asset) = item.asset.as_deref() else { continue };
+        if enough.shows(item, false) { settled.insert(asset); } else { needed.insert(asset); }
+    }
+    settled.retain(|asset| !needed.contains(asset));
+    settled
+}
+
 /// Small copies of the pictures the open board shows, in board order.
 pub(crate) fn shown(core: &Core) -> Vec<(&str, &str)> {
     let Some(board) = core.board.as_ref() else { return Vec::new() };
@@ -313,6 +357,68 @@ mod tests {
         let session = &guest.sync.sessions["board-1"];
         assert_eq!(session.want, [hash('a'), hash('b')].into());
         assert_eq!(crate::panels::share::receiving(&guest, session), Some((0, 2)));
+    }
+
+    fn asked(effects: &[Effect]) -> Option<Vec<String>> {
+        effects.iter().rev().find_map(|e| match e {
+            Effect::Net(net::Out::PrioritizeBlobs { hashes, .. }) => Some(hashes.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_page_fetches_an_original_only_when_it_shows_sharper_than_its_small_copy() {
+        let mut guest = core(8);
+        // 100 units long each: 200 device pixels on this screen.
+        let mut gif = picture("gif", 'd', 10.);
+        gif.kind = Kind::Gif;
+        let mut pixels = picture("pixels", 'e', 10.);
+        pixels.nearest = true;
+        let mut cut = picture("cut", 'c', 10.);
+        cut.crop = Some([0., 0., 0.1, 1.]);
+        let mut items = vec![picture("a", 'a', 0.), picture("plain", 'b', 0.), gif, pixels, cut];
+        for item in &mut items { (item.width, item.height) = (100., 100.); }
+        open(&mut guest, items);
+        for (asset, file) in [('a', '1'), ('d', '2'), ('e', '3'), ('c', '4')] {
+            note(&mut guest, asset, Some(file));
+            put(&guest, &hash(file));
+        }
+        assert_eq!(asked(&sync::blobs(&mut guest, "board-1")).unwrap(), ['a', 'c', 'd', 'e', 'b'].map(hash), "the app takes all");
+        assert_eq!(asked(&guest.set_screen_density(2.)).unwrap(), ['c', 'd', 'e', 'b'].map(hash));
+        let session = &guest.sync.sessions["board-1"];
+        assert_eq!(crate::panels::share::receiving(&guest, session), Some((0, 4)), "a looks as it should");
+        // Zoomed in until its small copy is too coarse, and out again.
+        guest.camera.zoom = 2.6;
+        assert_eq!(asked(&sync::prioritize_visible(&mut guest)).unwrap(), ['a', 'c', 'd', 'e', 'b'].map(hash));
+        guest.camera.zoom = 1.;
+        assert_eq!(asked(&sync::prioritize_visible(&mut guest)).unwrap(), ['c', 'd', 'e', 'b'].map(hash));
+        // Selected, to copy or adjust it: the next thing needs the original.
+        let state = guest.ui_state(false, false);
+        let effects = guest.dispatch(Event::Run(crate::action::Action::SelectAll), &state);
+        assert_eq!(asked(&effects).unwrap(), ['a', 'c', 'd', 'e', 'b'].map(hash));
+        let effects = guest.dispatch(Event::Run(crate::action::Action::ClearSelection), &guest.ui_state(false, false));
+        assert_eq!(asked(&effects).unwrap(), ['c', 'd', 'e', 'b'].map(hash));
+        // An export asks for it all the same.
+        assert_eq!(asked(&guest.request_blob("board-1", &hash('a'))).unwrap()[0], hash('a'));
+    }
+
+    #[test]
+    fn a_page_waits_a_moment_for_small_copies_and_then_takes_the_originals() {
+        let (mut guest, clock) = crate::access::tests::core_with_clock(8);
+        open(&mut guest, vec![picture("a", 'a', 0.), picture("b", 'b', 0.)]);
+        guest.set_screen_density(1.);
+        for (asset, file) in [('a', '1'), ('b', '2')] { note(&mut guest, asset, Some(file)); }
+        assert_eq!(asked(&sync::blobs(&mut guest, "board-1")).unwrap(), ['1', '2'].map(hash));
+        clock.set(clock.get() + 3_000);
+        put(&guest, &hash('1'));
+        guest.dispatch(Event::Net(net::In::BlobReady { board: "board-1".into(), hash: hash('1') }), &Default::default());
+        clock.set(clock.get() + 3_000);
+        assert_eq!(asked(&sync::tick(&mut guest)), None, "one came a moment ago");
+        clock.set(clock.get() + 1_000);
+        assert_eq!(asked(&sync::tick(&mut guest)).unwrap(), ['2', 'b'].map(hash), "its small copy does not come");
+        // Something else arriving does not take that back.
+        guest.sync.sessions.get_mut("board-1").unwrap().arriving = Some((clock.get(), clock.get()));
+        assert_eq!(asked(&sync::prioritize_visible(&mut guest)), None);
     }
 
     #[test]

@@ -37,6 +37,8 @@ export interface MediaWorkerDeps {
   prepareMedia?: PrepareMediaLike;
   convertHeic?: HeicConverter;
   writeBlob?: BlobWriter;
+  /** `packPng`, injectable for tests. */
+  pack?: (png: Uint8Array) => Promise<Uint8Array | null>;
   /**
    * Tests only: hash with SHA-256 and header sizes when no `prepareMedia` is available. Production never does: the
    * core would not match that hash, so without wasm the file goes to the core unprepared instead.

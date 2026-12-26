@@ -5,6 +5,9 @@
 //! once, a mirror alone does not. Malformed or truncated headers give `None` instead of an
 //! invented size, so callers can reject them or retry on more bytes.
 
+/// The MIME type of a kyomi picture: how MiRef keeps an added PNG. No other program knows it.
+pub const KYOMI: &str = "image/x-kyomi";
+
 /// What a header probe found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Probe {
@@ -38,6 +41,10 @@ pub fn probe(bytes: &[u8]) -> Option<Probe> {
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
         return bmff(bytes);
     }
+    if let Some((width, height)) = kyomi::size(bytes) {
+        return (width > 0 && height > 0)
+            .then_some(Probe { mime: KYOMI, width, height, orientation: 1, animated: false, scalable_fallback: false });
+    }
     if let Some(p) = svg(bytes) {
         return Some(p);
     }
@@ -61,7 +68,10 @@ pub fn pureref_format(mime: &str) -> Option<&'static str> {
 
 /// The decoder of a picture, within 32768 px a side and 256 MiB. An embedded board knows the formats a browser hands
 /// over (PNG, JPEG, WebP, GIF); every other build knows all of them.
-fn decoder(bytes: &[u8]) -> image::ImageResult<Box<dyn image::ImageDecoder + '_>> {
+pub fn decoder(bytes: &[u8]) -> image::ImageResult<Box<dyn image::ImageDecoder + '_>> {
+    if let Some(dimensions) = kyomi::size(bytes) {
+        return Ok(Box::new(Kyomi { file: bytes, dimensions }));
+    }
     let input = std::io::Cursor::new(bytes);
     #[cfg(feature = "embed")]
     {
@@ -83,6 +93,21 @@ fn decoder(bytes: &[u8]) -> image::ImageResult<Box<dyn image::ImageDecoder + '_>
     }
     #[cfg(not(feature = "embed"))]
     Ok(Box::new(image::ImageReader::new(input).with_guessed_format()?.into_decoder()?))
+}
+
+struct Kyomi<'a> { file: &'a [u8], dimensions: (u32, u32) }
+impl image::ImageDecoder for Kyomi<'_> {
+    fn dimensions(&self) -> (u32, u32) { self.dimensions }
+    fn color_type(&self) -> image::ColorType { image::ColorType::Rgba8 }
+    fn icc_profile(&mut self) -> image::ImageResult<Option<Vec<u8>>> { Ok(kyomi::extras(self.file).ok().and_then(|e| e.icc)) }
+    fn read_image(self, buf: &mut [u8]) -> image::ImageResult<()> {
+        let picture = kyomi::decode(self.file, buf.len() / 4).map_err(|e| {
+            image::ImageError::Decoding(image::error::DecodingError::new(image::error::ImageFormatHint::Name("kyomi".into()), e))
+        })?;
+        buf.copy_from_slice(&picture.rgba);
+        Ok(())
+    }
+    fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> image::ImageResult<()> { (*self).read_image(buf) }
 }
 
 /// Decode a picture as stored (no orientation applied). Like `image::load_from_memory`, a picture whose pixels need

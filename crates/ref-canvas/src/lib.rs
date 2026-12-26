@@ -80,21 +80,23 @@ pub(crate) fn sniff_special_file(path: &std::path::Path) -> Option<&'static str>
     if let Some(mime) = ref_pur::probe::bmff_image_mime(&head) {
         return Some(mime);
     }
-    ref_pur::probe::probe(&head).map(|p| p.mime).filter(|m| *m == "image/svg+xml")
+    ref_pur::probe::probe(&head).map(|p| p.mime).filter(|m| matches!(*m, "image/svg+xml" | ref_pur::probe::KYOMI))
 }
 
-/// Decode an SVG or AVIF file (bounded to `side`), or `None` for any other format.
+/// Decode an SVG, AVIF or kyomi file (bounded to `side`), or `None` for any other format.
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) fn decode_rust_file(path: &std::path::Path, side: u32) -> Option<Result<image::RgbaImage, String>> {
-    let mime = sniff_special_file(path).filter(|m| matches!(*m, "image/svg+xml" | "image/avif"))?;
+    let mime = sniff_special_file(path).filter(|m| *m != "image/heic")?;
     let side = side.clamp(1, 16384);
     Some(std::fs::read(path).map_err(|e| format!("Open image failed: {e}")).and_then(|bytes| {
-        let decoded = if mime == "image/avif" {
-            ref_pur::decode::avif_rgba(&bytes, side)
-        } else {
-            ref_pur::decode::svg_rgba(&bytes, side)
+        let decoded = match mime {
+            "image/avif" => ref_pur::decode::avif_rgba(&bytes, side),
+            "image/svg+xml" => ref_pur::decode::svg_rgba(&bytes, side),
+            _ => ref_pur::probe::load(&bytes).map_err(Into::into).map(|img| {
+                if img.width().max(img.height()) > side { img.resize(side, side, image::imageops::FilterType::Triangle) } else { img }.into_rgba8()
+            }),
         };
-        decoded.map_err(|e| format!("{} decode failed: {e:#}", if mime == "image/avif" { "AVIF" } else { "SVG" }))
+        decoded.map_err(|e| format!("{mime} decode failed: {e:#}"))
     }))
 }
 
@@ -104,6 +106,38 @@ pub const MAX_TEXTURE_BUDGET: u64 = 4096 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use crate::linux::raster::decode_image;
+    #[cfg(target_os = "macos")]
+    use crate::macos::raster::decode_image;
+    #[cfg(target_os = "windows")]
+    use crate::windows::raster::decode_image;
+
+    /// A packed PNG draws exactly as the PNG did, in full size and smaller, with and without a colour profile.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn a_packed_png_draws_like_the_png() {
+        use image::ImageEncoder as _;
+        let image = image::RgbaImage::from_fn(300, 200, |x, y| image::Rgba([x as u8, y as u8, (x * y / 60) as u8, if x < 150 { 255 } else { y as u8 }]));
+        // macOS has a profile at hand, and is the only system that uses it
+        for profile in [None, std::fs::read("/System/Library/ColorSync/Profiles/Display P3.icc").ok()] {
+            let mut png = Vec::new();
+            let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+            if let Some(profile) = &profile { encoder.set_icc_profile(profile.clone()).unwrap(); }
+            encoder.write_image(&image, 300, 200, image::ExtendedColorType::Rgba8).unwrap();
+            let dir = std::env::temp_dir();
+            let [a, b] = ["png", "kyo"].map(|ext| dir.join(format!("ref-canvas-{}-{}.{ext}", std::process::id(), profile.is_some())));
+            std::fs::write(&b, kyomi::png::pack(&png, 60_000).unwrap()).unwrap();
+            std::fs::write(&a, png).unwrap();
+            for side in [4096, 90] {
+                let [(a, ..), (b, ..)] = [&a, &b].map(|path| decode_image(path, side, 0).unwrap());
+                assert_eq!((a.width, a.height), (b.width, b.height));
+                assert!(a.bytes == b.bytes, "side {side}, profile {}", profile.is_some());
+            }
+            let _ = (std::fs::remove_file(a), std::fs::remove_file(b));
+        }
+    }
+
     use crate::protocol::{self, Content, Draw, Geometry, Node, Op, Subpath, Transform};
     use crate::scene::Scene;
 

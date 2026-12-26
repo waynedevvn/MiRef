@@ -431,7 +431,8 @@ fn load_item_image(library_root: &Path, board_id: Option<&str>, asset: Option<&s
         .or_else(|| {
             ref_core::library::legacy_blob_path(hash)
                 .and_then(|rel| std::fs::read(library_root.join(rel)).ok())
-        })?;
+        })
+        .map(ref_core::pack::portable)?;
     let format = image_format_from_bytes(&bytes)?;
     Some(Arc::new(gpui_kit::Image::from_bytes(format, bytes)))
 }

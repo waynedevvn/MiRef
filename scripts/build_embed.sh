@@ -35,7 +35,7 @@ fs.writeFileSync(html, page.replace('</title>', `</title>
     <link rel="modulepreload" crossorigin href="./assets/${loader}">`));
 // Everything the page asks for before its first paint; a file left out costs a slow line a round trip each. One language is
 // fetched when the page asks for it (`locales`), the development stand-in and the other catalogs never.
-const locale = /^(de|es|fr|ja|ko|pt-BR|vi|zh-CN|zh-TW)-[\w-]+\.js$/, first = files.filter((f) => /\.(js|css|wasm)$/.test(f) && !locale.test(f) && !/^(mock|localeCatalogs)-/.test(f));
+const locale = /^(de|es|fr|ja|ko|pt-BR|vi|zh-CN|zh-TW)-[\w-]+\.js$/, first = files.filter((f) => /\.(js|css|wasm)$/.test(f) && !locale.test(f) && !/^(mock|localeCatalogs|kyomi)[-_]/.test(f));
 if (![entry, loader, wasm].every((f) => first.includes(f))) throw new Error('build_embed: ahead.json misses a file');
 fs.writeFileSync(path.join(dir, 'ahead.json'), JSON.stringify({ files: first.map((f) => 'assets/' + f),
   locales: Object.fromEntries(files.filter((f) => locale.test(f)).map((f) => [locale.exec(f)[1], 'assets/' + f])) }));

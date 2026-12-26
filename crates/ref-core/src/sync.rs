@@ -63,6 +63,8 @@ pub(crate) struct Session {
     pub(crate) want: BTreeSet<String>,
     /// Wanted on-screen blobs last sent with `PrioritizeBlobs`.
     prioritized: Vec<String>,
+    /// Small copies are waited for since then (ms); [`SMALL_GIVEN_UP`] once their originals are asked for instead.
+    small_since: Option<u64>,
     /// Originals an output asked for with [`request_blob`]: wanted first, wherever their items are.
     pub(crate) on_demand: Vec<String>,
     /// `Out::CommentsJoin` went out for this session (the transport repeats it to later `CAP_SHARE2` peers).
@@ -103,6 +105,9 @@ pub struct State {
     pub(crate) loading_shown: bool,
     /// [`pictures_come`] at the last tick.
     pictures_come: bool,
+    /// Device pixels per logical pixel of a page that fetches originals only when they show sharper than their small
+    /// copy; `None` (the app) fetches them all.
+    pub(crate) screen_density: Option<f64>,
     /// The page is hidden: teammates see neither a pointer nor a selection until it shows again.
     pub(crate) away: bool,
     pub(crate) local_drag_rect: Option<[f64; 4]>,
@@ -1541,7 +1546,13 @@ pub fn tick(core: &mut Core) -> Vec<Effect> {
     if std::mem::replace(&mut core.sync.pictures_come, come) != come
         && open_session(core).is_some_and(|s| !s.want.is_empty())
     {
+        if let Some(session) = core.board_id.as_ref().and_then(|id| core.sync.sessions.get_mut(id)) { session.small_since = None; }
         effects.push(Effect::BoardChanged);
+    }
+    // Small copies that do not come: their originals are asked for after all.
+    if core.sync.screen_density.is_some() && open_session(core).is_some_and(|s| s.small_since.is_some_and(|since| since != SMALL_GIVEN_UP))
+    {
+        effects.extend(prioritize_visible(core));
     }
     effects.extend(crate::panels::import_progress::tick(core));
     // Catch-up entries whose last one did not come: import them before the keep state is saved.
@@ -3014,6 +3025,10 @@ pub fn picture_wanted(core: &Core, hash: &str) -> bool {
     open_session(core).is_some_and(|s| s.want.contains(hash))
 }
 
+fn small_copies_wanted(core: &Core) -> bool {
+    crate::small::shown(core).iter().any(|(_, file)| picture_wanted(core, file))
+}
+
 fn open_session(core: &Core) -> Option<&Session> { core.sync.sessions.get(core.board_id.as_deref()?) }
 
 fn pictures_come(core: &Core) -> bool {
@@ -3051,11 +3066,12 @@ pub(crate) fn load_progress(core: &Core) -> Option<LoadProgress> {
     }
     // Counted from what is on the board now: a picture deleted while it loads leaves both numbers.
     let on_board = original_blobs(core);
-    let missing = on_board.iter().filter(|hash| session.want.contains(*hash)).count();
+    let settled = crate::small::settled(core);
+    let missing = on_board.iter().filter(|hash| session.want.contains(*hash) && !settled.contains(hash.as_str())).count();
     if missing == 0 { return None; }
     let (total, loaded) = (on_board.len(), on_board.len() - missing);
     let partly: f64 = session.progress.iter()
-        .filter(|(hash, (_, size))| *size > 0 && on_board.contains(*hash) && session.want.contains(*hash))
+        .filter(|(hash, (_, size))| *size > 0 && on_board.contains(*hash) && session.want.contains(*hash) && !settled.contains(hash.as_str()))
         .map(|(_, (done, size))| *done as f64 / *size as f64)
         .sum();
     let percent = ((loaded as f64 + partly) * 100. / total as f64) as u32;
@@ -3907,8 +3923,12 @@ pub fn request_blob(core: &mut Core, board: &str, hash: &str) -> Vec<Effect> {
     effects
 }
 
+/// Nothing came for this long: small copies still missing are not waited for any more.
+const SMALL_WAIT_MS: u64 = 4_000;
+const SMALL_GIVEN_UP: u64 = u64::MAX;
+
 /// Wanted blobs: on-demand originals first, then the small copies of the whole board (on screen first), then the
-/// originals on screen in draw order, without repeats.
+/// originals on screen in draw order, without repeats. A page leaves out originals whose small copy is as sharp.
 fn visible_wanted(core: &Core, id: &str) -> Vec<String> {
     let (Some(board), Some(session)) = (core.board.as_ref(), core.sync.sessions.get(id)) else { return vec![] };
     let [vx, vy, vw, vh] = core.viewport;
@@ -3927,8 +3947,10 @@ fn visible_wanted(core: &Core, id: &str) -> Vec<String> {
             }
         }
     }
+    let coming = session.small_since.is_some_and(|since| since != SMALL_GIVEN_UP);
+    let enough = crate::small::Enough::on(core);
     for item in board.items() {
-        if on_screen(item) {
+        if on_screen(item) && !enough.shows(item, coming) {
             for hash in crate::linked_images::carry::media_hashes(item, &core.library.assets) {
                 if session.want.contains(hash) && listed.insert(hash.to_owned()) {
                     out.push(hash.to_owned());
@@ -3942,6 +3964,17 @@ fn visible_wanted(core: &Core, id: &str) -> Vec<String> {
 /// Send the on-screen wanted blobs; an empty list (nothing wanted on screen) drops off-screen requests.
 /// `always` re-sends an unchanged non-empty list (after sync events); camera moves send only changes.
 fn prioritize(core: &mut Core, id: &str, always: bool) -> Vec<Effect> {
+    if core.sync.screen_density.is_some() {
+        let now = core.device.now_ms();
+        let waits = small_copies_wanted(core);
+        if let Some(session) = core.sync.sessions.get_mut(id) {
+            session.small_since = waits.then(|| {
+                let since = session.small_since.unwrap_or(now);
+                let last = session.arriving.map_or(since, |(_, last)| last.max(since));
+                if since == SMALL_GIVEN_UP || now.saturating_sub(last) >= SMALL_WAIT_MS { SMALL_GIVEN_UP } else { since }
+            });
+        }
+    }
     let visible = visible_wanted(core, id);
     let Some(session) = core.sync.sessions.get_mut(id) else { return vec![] };
     let changed = session.prioritized != visible;

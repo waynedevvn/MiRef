@@ -4310,10 +4310,13 @@ pub(crate) mod tests {
         assert_eq!(g.key(1), o.key(1), "the key comes from the link's sealed copy");
         assert_eq!(link_role(&g.core, B), None);
         assert!(g.core.waiting_for_access());
+        let pill = |core: &Core| crate::panels::toasts::build(core).is_some_and(|tree| tree.find("toasts:access-wait").is_some());
+        assert!(pill(&g.core));
         let res = give_entry(&mut g, &rec, 1, snap.clone());
         g.core.board = Some(Board::from_snapshot(&res.accepted[0].doc, 9).unwrap());
         assert_eq!(link_role(&g.core, B), Some(Role::Editor));
         assert!(!g.core.waiting_for_access() && g.core.board_visible() && writer(&g.core, B));
+        assert!(!pill(&g.core), "the board is there: nothing to wait for");
         g.edit("guest edit");
         let (_, e) = appends(&g.ticks(300)).remove(0);
         assert_eq!(e.author, keys::link_key(B, &edit.0, &edit.1).verifying_key().to_bytes());

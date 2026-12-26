@@ -2,14 +2,14 @@
 # Checks for the web viewer and editor: wasm32 cargo check, wire snapshot, document schema freeze, editor panel lists,
 # logic-leak search, wasm and JS size budgets, pnpm check.
 # WASM_BUDGET_BYTES overrides the brotli budget of the wasm file (default 3.43 MiB, as build_web.sh), JS_BR_LIMIT that of all JS and CSS
-# (default 0.45 MB, as build_web.sh); SKIP_BUILD=1 reuses the newest dist/web build.
+# (default 0.455 MB, as build_web.sh); SKIP_BUILD=1 reuses the newest dist/web build.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 # shellcheck source=web_env.sh
 source scripts/web_env.sh
 BUDGET="${WASM_BUDGET_BYTES:-${WASM_BR_LIMIT:-3600000}}" # the same limit as build_web.sh
-JS_BUDGET="${JS_BR_LIMIT:-450000}"
+JS_BUDGET="${JS_BR_LIMIT:-455000}"
 
 step() { printf '\n== %s\n' "$*"; }
 
@@ -59,7 +59,7 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then bash scripts/build_web.sh >/dev/null; fi
 MANIFEST="$(ls -t dist/web/*/manifest.json 2>/dev/null | head -1)"
 [ -n "$MANIFEST" ] || { echo "check_web: no dist/web build (no manifest.json)" >&2; exit 1; }
 BUILD_DIR="$(dirname "$MANIFEST")"
-WASM_BR="$(find "$BUILD_DIR" -name '*.wasm.br' | head -1)"
+WASM_BR="$(find "$BUILD_DIR" -name 'miref_web*.wasm.br' | head -1)"
 [ -n "$WASM_BR" ] || { echo "check_web: no .wasm.br in $BUILD_DIR" >&2; exit 1; }
 SIZE="$(wc -c <"$WASM_BR" | tr -d ' ')"
 echo "$WASM_BR: $SIZE bytes (budget $BUDGET)"

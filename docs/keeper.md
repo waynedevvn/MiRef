@@ -132,3 +132,18 @@ A shared board says for each picture what stands in for it (`studio:small` in th
 25 bytes and, for heavy pictures, a JPEG or PNG at most 512 px long. Devices that may edit the board make them, also for boards
 from before Beta 70. The keeper stores the small files like any other picture and cannot tell them apart. Whoever opens the board
 asks for all small files first, then for the originals. Exports, copies and edits always read the original.
+
+The app fetches every original. A browser fetches one only when it shows sharper than its small copy (more than 512 device pixels
+long), when it is selected, or when something needs it: a copy, an export, a colour pick (`small::Enough`). A small copy that does
+not come within four quiet seconds is not waited for any more.
+
+## Added PNG pictures
+
+A PNG that is dropped, pasted or downloaded into a board is kept as a [Kyomi](https://github.com/waynedevvn/kyomi) file when that
+is at least 8 % smaller (`ref_core::pack`; in a browser `web/src/canvas/kyomi.ts` with the wasm module of `crates/miref-kyomi`).
+Pixels, colour profile, EXIF and notes stay the same. It keeps its `.png` name, and whatever leaves the board (save, copy, drag,
+export, PureRef file) is a PNG again: no other program opens Kyomi files. PNGs with 16 bits, animation or unusual colour
+descriptions are kept as they are, and so are pictures already on a board and those of imported boards.
+
+MiRef before this version shows a missing picture for Kyomi files, and so for pictures added to a shared board by a newer one.
+Whole boards saved to a file keep their pictures as they are stored, so they need this version too.

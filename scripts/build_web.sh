@@ -24,8 +24,8 @@ rm -rf "$WORK"; mkdir -p "$WORK"
 trap 'rm -rf "$WORK"' EXIT
 # Size gate (plan W6): the build fails when the wasm is over this many brotli bytes (3.2 MB).
 WASM_BR_LIMIT="${WASM_BR_LIMIT:-3600000}"  # ~3.43 MiB (was 3.2 MiB per docs/specs/2026-11-24-sdf-text.md; raised 01/12 for fidelity + PureRef paste, 03/12 for PureRef parity v2)
-# Size gate (plan E17): all JS and CSS of the build (app, decode and media workers) together, brotli (0.45 MB).
-JS_BR_LIMIT="${JS_BR_LIMIT:-450000}"
+# Size gate (plan E17): all JS and CSS of the build (app, decode and media workers) together, brotli (0.455 MB; raised 26/12 for Kyomi pictures).
+JS_BR_LIMIT="${JS_BR_LIMIT:-455000}"
 
 if [ -d crates/miref-web ]; then
   # Size-tuned release for the web: opt-level z, fat LTO, keep symbols for wasm-bindgen.
@@ -34,6 +34,7 @@ if [ -d crates/miref-web ]; then
   for f in web/src/wasm/*_bg.wasm; do
     wasm-opt -Os --all-features "$f" -o "$f.opt" && mv "$f.opt" "$f"
   done
+  scripts/build_kyomi.sh
 else
   echo "build_web: crates/miref-web does not exist yet, skipping the wasm step (the mock app is used)."
 fi

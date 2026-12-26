@@ -479,6 +479,19 @@ test('drop, paste and the picker add images; the host holds their blobs', { tag:
   await expect.poll(() => page.evaluate(() => window.__miref!.viewer!.app.pending().uploads.length), { timeout: 15000 }).toBe(0);
 });
 
+test('a plain PNG reaches the host as a lighter picture with its name', async ({ page, editHost, baseURL }) => {
+  await openLive(page, editHost.link, baseURL!);
+  await expect(dockShown(page)).toBeVisible();
+  const before = new Set((await hostItems(editHost)).map((i) => i.id));
+  const png = makePng(900, 700, false, false);
+  await giveFiles(page, 'drop', [{ name: 'plain.png', type: 'image/png', bytes: png }]);
+  let asset: string | null | undefined;
+  await expect.poll(async () => (asset = (await hostItems(editHost)).find((i) => !before.has(i.id))?.asset) ?? '', { timeout: 15000 }).toMatch(/^[0-9a-f]{64}$/);
+  await expectHostBlob(editHost, asset!, page);
+  expect(asset).not.toBe(blake3Hex(png));
+  expect((await hostItems(editHost)).find((i) => i.asset === asset)?.name).toBe('plain.png');
+});
+
 // The others see what is coming before the file is there.
 test('a heavy picture gets a small copy that reaches the host', async ({ page, editHost, baseURL }) => {
   await openLive(page, editHost.link, baseURL!);

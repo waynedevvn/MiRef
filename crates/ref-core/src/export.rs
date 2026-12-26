@@ -46,6 +46,17 @@ pub(crate) fn linked_originals<'a>(
 }
 
 fn read_output_original(core: &Core, item: &Node) -> Result<Vec<u8>> {
+    read_stored_original(core, item).map(portable)
+}
+
+/// A stored picture as other programs open it.
+fn portable(bytes: Vec<u8>) -> Vec<u8> {
+    #[cfg(all(feature = "cpu-export", not(target_arch = "wasm32")))]
+    let bytes = crate::pack::portable(bytes);
+    bytes
+}
+
+fn read_stored_original(core: &Core, item: &Node) -> Result<Vec<u8>> {
     let hash = item.asset.as_deref().context(tr("Original image file is unavailable."))?;
     if !core.caps.media_bytes {
         anyhow::bail!("{}", tr("Original image file is unavailable."));
@@ -68,8 +79,7 @@ fn read_output_original(core: &Core, item: &Node) -> Result<Vec<u8>> {
 fn decode_source(bytes: &[u8]) -> Result<image::DynamicImage> {
     // Crops and masks are normalized to the upright image (asset sizes are upright), so EXIF turns apply once here.
     let decoded = (|| -> image::ImageResult<image::DynamicImage> {
-        let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(image::ImageError::IoError)?;
-        let mut decoder = reader.into_decoder()?;
+        let mut decoder = ref_pur::probe::decoder(bytes)?;
         let orientation = image::ImageDecoder::orientation(&mut decoder).unwrap_or(image::metadata::Orientation::NoTransforms);
         let mut decoded = image::DynamicImage::from_decoder(decoder)?;
         decoded.apply_orientation(orientation);
@@ -725,7 +735,7 @@ pub(super) fn build_svg_with_originals(
                 let adjust = it.adjust.filter(|adjust| !adjust.is_identity());
                 let key = (id.to_owned(), it.adjust_key(), svg_sharpen_crop_key(it));
                 if let std::collections::btree_map::Entry::Vacant(entry) = data_urls.entry(key.clone())
-                    && let Some(mut bytes) = originals.get(id).cloned().or_else(|| library::blob(core, id))
+                    && let Some(mut bytes) = originals.get(id).cloned().or_else(|| library::blob(core, id)).map(super::portable)
                 {
                     let original_mime = super::output_mime(core.library.assets.get(id), Some(&bytes));
                     // The SVG `<image>` stretches its href to the upright item size: an EXIF-turned original
@@ -1090,10 +1100,10 @@ fn single_image_item(core: &Core) -> Result<(&Node, Option<&library::Asset>)> {
     Ok((item, core.library.assets.get(asset_id)))
 }
 
-/// The sniffed MIME of `bytes`, else the catalog's.
+/// The MIME type a picture leaves the board with: the sniffed one of `bytes`, else the catalog's.
 fn output_mime(asset: Option<&library::Asset>, bytes: Option<&[u8]>) -> String {
     let sniffed = bytes.map(|b| library::sniff_mime_and_dims(b).0).filter(|m| m != "application/octet-stream");
-    sniffed.or_else(|| asset.map(|a| a.mime.clone()).filter(|m| !m.is_empty()))
+    sniffed.or_else(|| asset.map(|a| library::file_mime(&a.mime).to_owned()).filter(|m| !m.is_empty()))
         .unwrap_or_else(|| "application/octet-stream".to_owned())
 }
 
@@ -2543,7 +2553,7 @@ pub fn export_board_folder(core: &Core) -> Vec<Effect> {
                     .map(|a| a.name.as_str())
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&it.name);
-                let Some(bytes) = originals.remove(aid).or_else(|| library::blob(core, aid)) else {
+                let Some(bytes) = originals.remove(aid).or_else(|| library::blob(core, aid)).map(portable) else {
                     warnings.push(if label.trim().is_empty() { aid.to_owned() } else { label.to_owned() });
                     continue;
                 };
@@ -2588,7 +2598,7 @@ pub fn export_original_media(core: &Core) -> Vec<Effect> {
                     .map(|a| a.name.as_str())
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&it.name);
-                let Some(bytes) = originals.remove(aid).or_else(|| library::blob(core, aid)) else {
+                let Some(bytes) = originals.remove(aid).or_else(|| library::blob(core, aid)).map(portable) else {
                     warnings.push(if label.trim().is_empty() { aid.to_owned() } else { label.to_owned() });
                     continue;
                 };
@@ -3955,7 +3965,7 @@ fn render_items_png(
                 if let Some((cached_url, cached_cropped)) = chunk_urls.get(&key) {
                     href = Some(cached_url.clone());
                     pre_cropped = *cached_cropped;
-                } else if let Some(bytes) = originals.get(id).cloned().or_else(|| library::blob(core, id)) {
+                } else if let Some(bytes) = originals.get(id).cloned().or_else(|| library::blob(core, id)).map(portable) {
                     let original_mime = output_mime(core.library.assets.get(id), Some(&bytes));
                     let svg_safe = matches!(
                         original_mime.as_str(),
@@ -4221,6 +4231,22 @@ mod v2_tests {
             let got = expand_name_template(template, "My Board", stem, index, count, (640, 480));
             assert_eq!(got, want, "{template}");
             assert!(!got.contains('/') && !got.contains('\\') && !got.contains(".."), "{got}");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_packed_png_leaves_the_board_as_a_png() {
+        let (image, png) = crate::pack::tests::photo(true, None);
+        let kept = crate::pack::pack(&png).unwrap();
+        for (name, out_name, out_mime) in [("shot.png", "shot.png", "image/png"), ("shot", "shot.png", "image/png")] {
+            let core = board_with_images(&[(name, kept.clone())]);
+            let item = core.board().unwrap().items().into_iter().find(|n| n.kind == Kind::Image).unwrap().clone();
+            let (saved, mime, bytes) = image_output_bytes(&core, &item).unwrap();
+            assert_eq!((saved.as_str(), mime.as_str()), (out_name, out_mime));
+            assert_eq!(image::load_from_memory(&bytes).unwrap().into_rgba8(), image);
+            assert_eq!(export_names(&core, &[&item], &ImagesOptions::default()), [out_name]);
+            assert_eq!(library::sniff_mime_and_dims(&export_image_bytes(&core, &item, &ImagesOptions::default()).unwrap()).0, out_mime);
         }
     }
 

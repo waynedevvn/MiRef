@@ -4,6 +4,7 @@
 import { imageSize } from './image-size';
 import { desaturateRgba } from './desaturate';
 import { animHandler, type AnimRequest, type AnimResponse } from './webp-anim';
+import { drawable } from './kyomi';
 import { SVG_HEAD_BYTES, isSvgHead, svgBitmap } from './svg';
 
 export interface DecodeRequest {
@@ -57,17 +58,18 @@ export async function decode(req: DecodeRequest): Promise<Omit<DecodeResponse, '
     h = Math.max(1, Math.round(a >= 1 ? req.side / a : req.side));
   }
   const quality: ResizeQuality = req.nearest ? 'pixelated' : 'high';
+  const source = await drawable(req.blob);
   let bitmap: ImageBitmap;
   const full = native && w === native[0] && h === native[1];
   let path: DecodePath = full ? 'direct' : 'resize';
   try {
     bitmap = full
-      ? await createImageBitmap(req.blob, { premultiplyAlpha: 'premultiply' })
-      : await createImageBitmap(req.blob, { resizeWidth: w, resizeHeight: h, resizeQuality: quality, premultiplyAlpha: 'premultiply' });
+      ? await createImageBitmap(source, { premultiplyAlpha: 'premultiply' })
+      : await createImageBitmap(source, { resizeWidth: w, resizeHeight: h, resizeQuality: quality, premultiplyAlpha: 'premultiply' });
   } catch {
     // Some builds reject the options object for some types: decode, then scale through a canvas.
     path = 'canvas-fallback';
-    bitmap = await createImageBitmap(req.blob);
+    bitmap = await createImageBitmap(source);
   }
   if (bitmap.width > w + 2 || bitmap.height > h + 2 || req.gray || req.encode) {
     const canvas = new OffscreenCanvas(Math.min(bitmap.width, w), Math.min(bitmap.height, h));

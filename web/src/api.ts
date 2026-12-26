@@ -17,6 +17,8 @@ export interface Host {                       // TS side, given to wasm at start
    * its size. Rejects with 'expired' (ask for a new address), 'large' (over `max` or the worker's own limit) or 'failed'.
    */
   blobFetch?(board: string, hash: string, url: string, key: Uint8Array, id: Uint8Array, max: number): Promise<number>;
+  /** Ends once an original that is not here yet arrived, or did not come in time. */
+  blobNeed?(board: string, hash: string): Promise<unknown>;
   wake(): void;                                                  // state changed: schedule a frame
 }
 

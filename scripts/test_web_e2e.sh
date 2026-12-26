@@ -73,6 +73,7 @@ if [ "${SKIP_WASM:-0}" = 1 ] && [ -f "$ROOT/web/src/wasm/miref_web_bg.wasm" ]; t
 else
   say "building the debug wasm (dev-links)"
   (cd "$ROOT" && wasm-pack build crates/miref-web --target web --dev --out-dir "$ROOT/web/src/wasm" -- --features dev-links)
+  "$ROOT/scripts/build_kyomi.sh"
 fi
 
 # 4. The e2e bundle (app + a test handle, see web/tests/e2e/vite.config.ts) in a temp folder.

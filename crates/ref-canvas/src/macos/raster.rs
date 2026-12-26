@@ -111,14 +111,14 @@ pub unsafe fn take_image(image: Ref) -> Result<Pixels,String> {
     }
 }
 
-/// Formats ImageIO cannot read are rasterized in Rust first (SVG via `resvg`, QOI via `image`)
-/// and handed to ImageIO as an untagged (sRGB) PNG, so colour management stays in one place.
+/// Formats ImageIO cannot read are rasterized in Rust first (SVG via `resvg`, QOI and kyomi through `ref_pur`) and
+/// handed to ImageIO as an uncompressed PNG with their colour profile, if any, so colour management stays in one place.
 fn rust_decoded_png(path: &Path, side: u32) -> Option<Result<Vec<u8>,String>> {
     use std::io::Read;
     let mut head = Vec::with_capacity(64 * 1024);
     std::fs::File::open(path).ok()?.take(64 * 1024).read_to_end(&mut head).ok()?;
     let mime = ref_pur::probe::probe(&head).map(|p| p.mime)?;
-    if !matches!(mime, "image/svg+xml" | "image/qoi") { return None; }
+    if !matches!(mime, "image/svg+xml" | "image/qoi" | ref_pur::probe::KYOMI) { return None; }
     Some((|| {
         let bytes = std::fs::read(path).map_err(|e| format!("Open image failed: {e}"))?;
         let rgba = if mime == "image/svg+xml" {
@@ -126,8 +126,15 @@ fn rust_decoded_png(path: &Path, side: u32) -> Option<Result<Vec<u8>,String>> {
         } else {
             ref_pur::probe::decode_upright(&bytes).map_err(|e| format!("Image decode failed: {e:#}"))?.into_rgba8()
         };
-        let mut png = Vec::new();
-        rgba.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        use image::{ImageDecoder as _, ImageEncoder as _, codecs::png::{CompressionType, FilterType, PngEncoder}};
+        let mut png = Vec::with_capacity(rgba.len() + rgba.len() / 1000 + 4096);
+        let mut encoder = PngEncoder::new_with_quality(&mut png, CompressionType::Uncompressed, FilterType::NoFilter);
+        if mime == ref_pur::probe::KYOMI
+            && let Some(icc) = ref_pur::probe::decoder(&bytes).and_then(|mut d| d.icc_profile()).ok().flatten()
+        {
+            encoder.set_icc_profile(icc).map_err(|e| e.to_string())?;
+        }
+        encoder.write_image(&rgba, rgba.width(), rgba.height(), image::ExtendedColorType::Rgba8).map_err(|e| e.to_string())?;
         Ok(png)
     })())
 }

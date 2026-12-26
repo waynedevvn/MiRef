@@ -41,6 +41,7 @@ export async function openPlatform(opts: { phone?: boolean; factory?: IDBFactory
     blobPut: (b, h, bytes) => blobs.putAndForget(b, h, bytes),
     blobRead: (b, h, o, l) => blobs.readRange(b, h, o, l),
     blobSize: (b, h) => blobs.size(b, h),
+    blobNeed: (b, h) => blobs.readOriginal(b, h).catch(() => {}),
   };
   return { files, blobs, keys, host, phone };
 }

@@ -89,6 +89,11 @@ pub fn is_supported_image_mime(mime: &str) -> bool {
     mime.starts_with("image/")
 }
 
+/// The type a stored picture has outside MiRef: a packed PNG is a PNG to people and to other programs.
+pub fn file_mime(mime: &str) -> &str {
+    if mime == ref_pur::probe::KYOMI { "image/png" } else { mime }
+}
+
 /// Whether `mime` is an image or video MiRef stores as an original.
 pub fn is_supported_media_mime(mime: &str) -> bool {
     mime.starts_with("image/") || mime.starts_with("video/")
@@ -3402,7 +3407,7 @@ pub fn export_pur_legacy(_core: &mut Core) -> Vec<Effect> { Vec::new() }
 
 /// Whether PureRef 1.x needs `bytes` re-encoded as an upright PNG (mirrors `ref_pur` `v1::png_for`).
 pub fn legacy_converts(bytes: &[u8], grayscale: bool) -> bool {
-    grayscale || ref_pur::probe::probe(bytes).is_none_or(|p| p.mime != "image/png" || p.orientation != 1)
+    grayscale || ref_pur::probe::probe(bytes).is_none_or(|p| file_mime(p.mime) != "image/png" || p.orientation != 1)
 }
 
 /// Export a library row without replacing the current document or selection.
@@ -3831,6 +3836,8 @@ fn export_contents(core: &Core, board: &Board, board_id: Option<&str>, legacy: b
 /// images (SVG, QOI, …) become an upright PNG. The 1.x stream (wasm) re-encodes to PNG itself.
 #[cfg(feature = "cpu-export")]
 fn pur_payload(bytes: Vec<u8>) -> Option<(Vec<u8>, &'static str, bool)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let bytes = crate::pack::portable(bytes);
     let mime = ref_pur::probe::probe(&bytes)?.mime;
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -7470,8 +7477,9 @@ pub fn plan_manage(core: &Core, op: ManageOp, ids: &[String]) -> Result<ManagePl
         let key = (hash.clone(), if op == ManageOp::DiscardCrop { crop.unwrap_or_default().map(f64::to_bits).to_vec() } else { Vec::new() });
         if !done.contains_key(&key) {
             let Some(bytes) = blob(core, &hash) else { continue };
-            let mime = sniff_mime_and_dims(&bytes).0;
-            let same = match mime.as_str() {
+            let sniffed = sniff_mime_and_dims(&bytes).0;
+            let mime = file_mime(&sniffed);
+            let same = match mime {
                 "image/png" => FileFormat::Png,
                 "image/jpeg" => FileFormat::Jpg,
                 "image/bmp" => FileFormat::Bmp,
@@ -7480,7 +7488,7 @@ pub fn plan_manage(core: &Core, op: ManageOp, ids: &[String]) -> Result<ManagePl
             let name = asset.map(|a| a.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| node.name.clone());
             let out = match op {
                 ManageOp::Convert(format) => {
-                    if format == FileFormat::Original || format.mime() == Some(mime.as_str()) {
+                    if format == FileFormat::Original || format.mime() == Some(mime) {
                         continue;
                     }
                     Some((with_ext(&name, format.ext().unwrap_or("png")), encode_as(&decode_upright_rgba(&bytes)?, format)?))

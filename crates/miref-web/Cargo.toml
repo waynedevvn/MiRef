@@ -18,6 +18,7 @@ ref-canvas = { path = "../ref-canvas" }
 ref-core = { path = "../ref-core", default-features = false }
 ref-editor = { path = "../ref-editor" }
 ref-keep = { path = "../ref-keep" }
+ref-pur = { path = "../ref-pur", default-features = false }
 ref-scene = { path = "../ref-scene" }
 ref-sync = { path = "../ref-sync" }
 ref-text = { path = "../ref-text" }
